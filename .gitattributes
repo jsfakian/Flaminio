@@ -1,3 +1,5 @@
 # Preserve pinned upstream bytes and unified-diff context. Hygiene verifies both.
 dataplane/vendor/libublk/** -whitespace
 dataplane/vendor/libublk.patch -whitespace
+# This malformed-input regression must retain its extra final newline.
+dataplane/fuzz/regressions/run_mark/seed-extra-newline -whitespace

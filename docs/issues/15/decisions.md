@@ -87,6 +87,9 @@ The permanent-delete adapter uses the real ReplicaCore and `permanently_fenced` 
 preflight, with separate ideal deletion/disk history; its omitted-guard control checks the MAX
 sentinel across partial-delete recovery. Parser extraction exposes inert bounded decoded values
 only, with production using the same functions and no authority-granting constructor.
+The run-mark `seed-extra-newline` regression deliberately ends with a second newline. Its
+file-specific whitespace attribute preserves that malformed input; other local source/corpus
+files retain ordinary whitespace checks.
 
 ## Approvals
 
