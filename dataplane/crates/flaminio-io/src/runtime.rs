@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use flaminio_net::handoff::VerifiedHandoff;
 use flaminio_node::clock::{ClockDomain, SuccessPermit};
-use flaminio_node::engine::{Engine, Input, Output};
+use flaminio_node::engine::{DeleteReply, Engine, Input, Output};
 use flaminio_store::BlockDevice;
 use flaminio_uring::EventFd;
 
@@ -62,6 +62,8 @@ impl Entry {
 }
 pub(crate) struct Registry {
     pub entries: BTreeMap<String, Arc<Entry>>,
+    /// Attempt-specific completion flags, set by the engine's reply owner, never the socket.
+    deletes: BTreeMap<String, Arc<AtomicBool>>,
     pub marks: BTreeMap<String, u64>,
     pub limit: usize,
     pub running: usize,
@@ -104,6 +106,7 @@ impl Runtime {
         Arc::new(Self {
             registry: Mutex::new(Registry {
                 entries: BTreeMap::new(),
+                deletes: BTreeMap::new(),
                 marks,
                 limit,
                 running: 0,
@@ -123,6 +126,35 @@ impl Runtime {
     pub(crate) fn send(&self, input: Input) {
         let _ = self.sender.send(input);
         (self.wake)();
+    }
+    pub(crate) fn delete(
+        &self,
+        volume: &str,
+        reply: mpsc::Sender<Result<usize, String>>,
+    ) -> Result<(), String> {
+        let mut registry = self.registry.lock().expect("registry");
+        if registry.entries.contains_key(volume) {
+            return Err("volume is attached or attaching here".into());
+        }
+        registry
+            .deletes
+            .retain(|_, done| !done.load(Ordering::Acquire));
+        if registry.deletes.contains_key(volume) {
+            return Err("a delete is under way".into());
+        }
+        let completed = Arc::new(AtomicBool::new(false));
+        registry.deletes.insert(volume.into(), completed.clone());
+        // Reservation and queueing are atomic with respect to reserve(). The reply guard
+        // releases this attempt even on send failure or when the engine drops queued input.
+        self.sender
+            .send(Input::DeleteReplicas {
+                volume: volume.into(),
+                reply: DeleteReply::tracked(reply, completed),
+            })
+            .map_err(|_| "the node is shutting down".to_string())?;
+        drop(registry);
+        (self.wake)();
+        Ok(())
     }
     pub(crate) fn take_id(&self) -> Result<u32, String> {
         let mut next = self.next_id.lock().expect("id counter");
@@ -177,6 +209,12 @@ impl Runtime {
             ));
         }
         let mut registry = self.registry.lock().expect("registry");
+        registry
+            .deletes
+            .retain(|_, done| !done.load(Ordering::Acquire));
+        if registry.deletes.contains_key(volume) {
+            return Err(format!("{volume}: volume is pending deletion"));
+        }
         if let Some(entry) = registry.entries.get(volume) {
             return Err(format!(
                 "{volume} is {} here",
@@ -785,8 +823,12 @@ mod tests {
     use crate::test_support::{Fixture, NONCE, proof};
 
     fn runtime() -> Arc<Runtime> {
+        runtime_with_inputs().0
+    }
+
+    fn runtime_with_inputs() -> (Arc<Runtime>, mpsc::Receiver<Input>) {
         let fixture = Fixture::new();
-        Runtime::new(
+        let runtime = Runtime::new(
             fixture.engine.clock_domain().clone(),
             fixture.tx,
             Arc::new(|| {}),
@@ -796,7 +838,39 @@ mod tests {
             1,
             Default::default(),
             0,
-        )
+        );
+        (runtime, fixture.rx)
+    }
+
+    #[test]
+    fn deletion_admission_belongs_to_the_queued_attempt_not_the_socket_waiter() {
+        let (runtime, inputs) = runtime_with_inputs();
+        let (reply, answer) = mpsc::channel();
+        runtime.delete("v", reply).unwrap();
+        let input = inputs.try_recv().unwrap();
+        assert!(answer.recv_timeout(Duration::ZERO).is_err());
+        drop(answer); // The socket's deadline does not release admission.
+        assert!(runtime.reserve("v", proof("v", 5, &NONCE)).is_err());
+        let (reply, _) = mpsc::channel();
+        assert_eq!(
+            runtime.delete("v", reply).unwrap_err(),
+            "a delete is under way"
+        );
+        let old = runtime.registry.lock().unwrap().deletes["v"].clone();
+        drop(input); // Actual engine completion or dropped work releases only this attempt.
+        let (reply, _) = mpsc::channel();
+        runtime.delete("v", reply).unwrap();
+        let newer = inputs.try_recv().unwrap();
+        old.store(true, Ordering::Release);
+        assert!(runtime.reserve("v", proof("v", 5, &NONCE)).is_err());
+        drop(newer);
+        let reservation = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        for state in [State::Starting, State::Running, State::Stopping] {
+            reservation.entry.data.lock().unwrap().state = state;
+            let (reply, _) = mpsc::channel();
+            assert!(runtime.delete("v", reply).is_err());
+        }
+        assert!(inputs.try_recv().is_err());
     }
 
     #[test]

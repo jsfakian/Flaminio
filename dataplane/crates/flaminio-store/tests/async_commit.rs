@@ -88,6 +88,36 @@ fn nothing_is_applied_before_the_commit_is_durable() {
 }
 
 #[test]
+fn invalid_chunk_deletion_does_not_settle_unrelated_writes() {
+    let mut s = store();
+    let data = blocks(1, 0, 16);
+    assert!(matches!(
+        s.start_write_batch(&[req(0, &data, 1)]).unwrap(),
+        Started::InFlight
+    ));
+    for keys in [
+        vec![],
+        vec![key(0), key(0)],
+        vec![key(0), key(99)],
+        vec![key(0); s.delete_batch_limit() + 1],
+    ] {
+        assert!(s.delete_chunks(&keys).is_err());
+        assert!(
+            s.device().in_flight(),
+            "preflight does not wait for a commit"
+        );
+        assert_eq!(read(&s, 0, 16 * 4096), vec![0; 16 * 4096]);
+    }
+    s.delete_chunks(&[key(0)]).unwrap();
+    assert!(!s.device().in_flight());
+    assert!(s.chunks().is_empty());
+    assert!(
+        s.poll_write_batch(false).unwrap().unwrap()[0].is_ok(),
+        "valid deletion settles earlier writes in order"
+    );
+}
+
+#[test]
 fn other_changes_wait_for_the_commit_in_flight() {
     let mut s = store();
     let data = blocks(1, 0, 16);

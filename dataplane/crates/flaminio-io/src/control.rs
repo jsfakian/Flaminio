@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::token::TokenKey;
 use flaminio_node::clock::ClockDomain;
-use flaminio_node::engine::Input;
 
 use crate::node::base64_decode;
 use crate::runtime::{Identity, Runtime};
@@ -245,23 +244,9 @@ pub(crate) fn seconds(d: Duration) -> String {
 /// Deletes this node's replicas of a volume deleted from the metadata service.
 fn delete(runtime: &Runtime, volume: &str) -> String {
     let (reply, answer) = mpsc::channel();
-    {
-        let registry = runtime.registry.lock().expect("registry");
-        if registry.entries.contains_key(volume) {
-            return format!("error: {volume}: volume is attached or attaching here");
-        }
-        if runtime
-            .sender
-            .send(Input::DeleteReplicas {
-                volume: volume.to_string(),
-                reply,
-            })
-            .is_err()
-        {
-            return format!("error: {volume}: the node is shutting down");
-        }
+    if let Err(why) = runtime.delete(volume, reply) {
+        return format!("error: {volume}: {why}");
     }
-    (runtime.wake)();
     match answer.recv_timeout(DELETE_LIMIT) {
         Ok(Ok(n)) => format!("ok {n} replicas deleted"),
         Ok(Err(e)) => format!("error: {volume}: {e}"),
@@ -275,6 +260,7 @@ fn delete(runtime: &Runtime, volume: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flaminio_node::engine::Input;
     use std::sync::atomic::Ordering;
     type Wake = Arc<dyn Fn() + Send + Sync>;
 

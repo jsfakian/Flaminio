@@ -61,6 +61,33 @@ actions. Logs: `/tmp/15-u2-{tests,clippy,fuzz-clippy,fmt-check,clock-interop}.lo
 These establish local implementation behavior, not physical held-fd/queue-failure/6.8 kernel
 qualification. Independent full acceptance and all required hardware/performance gates remain pending.
 
+### U3 — incremental replica deletion
+
+Store deletion now preflights the entire batch before even settling unrelated pending writes,
+then writes one deletion plan/commit. `begin_delete` makes MAX durable before listing chunks or
+forgetting replica/core evidence. Engine turns delete at most 256 chunks within the actual
+journal-record budget, with separate pending and active states. Failed work remains pending
+for retry; socket timeout does not cancel it. Registry admission and attempt-specific atomic
+reply guards exclude concurrent attachment without taking Registry while Core is held.
+Successful delete replies use a fresh single-use clock success permit.
+
+The pure `flaminio_repl::replica::permanently_fenced(epoch)` predicate is shared with the service's
+early Hello guard. It rejects a recovered MAX fence before preflight or older-incarnation
+cleanup; normal equal-fence behavior remains unchanged. U5 must model this sentinel and catch
+an omitted permanent-admission guard.
+
+Focused validation passes: 48 Store tests, 72 node unit tests, 42 IO binary tests (two native
+tests intentionally ignored here), the held-staged-groups integration test, touched-crate
+all-target Clippy and formatting/whitespace. Coverage includes 40 crash/cache combinations,
+fence-before-forget/partial-delete recovery, a 257-chunk two-turn delete, inter-turn Hello/Attach
+refusal and timeout admission ownership. Root `make lint sim clock-interop` passes before
+commit, including 20,000 seeds, all release tests and the two native tests / 73 actions;
+log: `/tmp/flaminio-15-u3-validation.log`.
+
+Independent acceptance still owes the explicit nonpoisoning OutOfSpace/retry case and the rest
+of the full matrix. At the default cap, 16,384 chunks require 64 deletion commits plus the
+initial fence; the physical 50-second result remains pending.
+
 ## Review rounds
 
 ### Plan review round 1 — 976e7d5

@@ -16,6 +16,12 @@ use crate::extent::{Extent, ExtentSet};
 use crate::msg::{FromReplica, Request, Response, ToReplica};
 use crate::types::{Block, ChunkIdx, Epoch, Value, Version, VolumeId};
 
+/// A durable MAX fence belongs to permanent replica deletion. No session, including one
+/// at MAX or for a newer incarnation of the name, may adopt the chunks behind it.
+pub const fn permanently_fenced(epoch: Epoch) -> bool {
+    epoch == Epoch::MAX
+}
+
 /// What the caller does with a request, in the order the requests arrived on their session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action<P> {

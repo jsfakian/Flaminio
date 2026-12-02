@@ -876,6 +876,44 @@ fn delete_volume_deletes_a_chunk_fenced_at_the_highest_epoch() {
 }
 
 #[test]
+fn incremental_delete_fences_before_forgetting_and_resumes_after_crashes() {
+    let mut s = service();
+    s.hello(&accepted(7, 1, &[0, 1, 2, 3])).unwrap();
+    let before = s.store().device().flushes();
+    let _work = s.begin_delete("pvc-1").unwrap();
+    assert_eq!(
+        s.store().device().flushes() - before,
+        1,
+        "one durable fence first"
+    );
+    assert!(s.vols.is_empty());
+    let image = s.into_store().into_device().crash(3);
+    let mut s = ReplicaService::new(store_on(image));
+    assert!(
+        s.store()
+            .chunks()
+            .iter()
+            .all(|c| c.fenced_epoch == u64::MAX)
+    );
+    for epoch in [8, u64::MAX] {
+        let mut a = accepted(epoch, 2, &[0, 1, 2, 3]);
+        a.claims.first_epoch = epoch;
+        let before = s.store().device().mutations();
+        assert!(s.hello(&a).unwrap_err().contains("permanently fenced"));
+        assert_eq!(s.store().device().mutations(), before);
+    }
+    let mut work = s.begin_delete("pvc-1").unwrap();
+    let before = s.store().device().flushes();
+    assert_eq!(s.delete_step(&mut work, 2).unwrap(), None);
+    assert_eq!(s.store().device().flushes() - before, 1, "one batch commit");
+    let mut s = ReplicaService::new(store_on(s.into_store().into_device().crash(9)));
+    assert_eq!(s.store().chunks().len(), 2);
+    assert!(s.hello(&accepted(8, 3, &[0, 1])).is_err());
+    assert_eq!(s.delete_volume("pvc-1").unwrap(), 2);
+    assert!(s.store().chunks().is_empty());
+}
+
+#[test]
 fn staged_writes_are_answered_after_their_own_commit() {
     let mut s = deferred_service();
     let (sess, _) = s.hello(&accepted(1, 1, &[0])).unwrap();

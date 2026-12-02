@@ -84,6 +84,12 @@ pub struct ReplicaService<D: BlockDevice> {
     hold_staged: bool,
 }
 
+/// A durably fenced volume's remaining deletion work. Only a successful batch advances it.
+pub struct Deletion {
+    keys: Vec<ChunkKey>,
+    deleted: usize,
+}
+
 /// What [`ReplicaService::start`] did with a batch of requests.
 #[derive(Debug)]
 pub struct Progress {
@@ -248,6 +254,11 @@ impl<D: BlockDevice> ReplicaService<D> {
             return Err("placed chunks must be unique and within the volume".into());
         }
         let uuid = volume_uuid(&a.claims.volume);
+        // MAX is the permanent-delete sentinel, including for a Hello at MAX itself.
+        // Test this before older-incarnation cleanup can forget any retained evidence.
+        if flaminio_repl::replica::permanently_fenced(self.volume_fence(&a.claims.volume)) {
+            return Err("epoch: volume is permanently fenced for deletion".into());
+        }
         if let Some(reason) = self.unsupported.get(&uuid) {
             return Err(format!("volume unsupported on this node: {reason}"));
         }
@@ -921,23 +932,52 @@ impl<D: BlockDevice> ReplicaService<D> {
         self.fenced_epoch(s) == s.epoch
     }
 
-    /// Deletes every chunk replica of the volume named `volume` from the store, and forgets the
-    /// volume: for a volume deleted from the metadata service. Its sessions are not valid any
-    /// more (their requests get "unknown volume"). Scans the store so chunks still survive a
-    /// process restart that forgot `vols`. Returns how many replicas were deleted. The caller
-    /// settles a held group first (docs/issues/10, S5), as for `hello`.
-    pub fn delete_volume(&mut self, volume: &str) -> Result<usize, String> {
+    /// Durably fences all remaining chunks before listing them or forgetting any volatile
+    /// sessions/evidence. The caller settles its held groups before this and each delete step.
+    pub fn begin_delete(&mut self, volume: &str) -> Result<Deletion, String> {
         let uuid = volume_uuid(volume);
+        self.store
+            .fence(uuid, u64::MAX)
+            .map_err(|e| format!("fence deleted volume: {e}"))?;
+        let keys = self
+            .store
+            .chunks()
+            .into_iter()
+            .filter(|chunk| chunk.key.volume == uuid)
+            .map(|chunk| chunk.key)
+            .collect();
         if let Some(v) = self.vols.remove(&uuid) {
             self.core.remove_volume(v.id);
         }
-        // Every chunk, whatever its fence.
-        let deleted = self
-            .store
-            .delete_volume(uuid, None)
-            .map_err(|e| format!("delete chunks: {e}"))?;
         self.unsupported.remove(&uuid);
-        Ok(deleted)
+        Ok(Deletion { keys, deleted: 0 })
+    }
+
+    /// Deletes at most `k` chunks through one store batch. Returns the total only when done.
+    /// A failed batch leaves the work unchanged, so a later begin_delete can resume from disk.
+    pub fn delete_step(&mut self, work: &mut Deletion, k: usize) -> Result<Option<usize>, String> {
+        if k == 0 {
+            return Err("delete step must contain at least one chunk".into());
+        }
+        let n = k.min(self.store.delete_batch_limit()).min(work.keys.len());
+        if !work.keys.is_empty() {
+            self.store
+                .delete_chunks(&work.keys[work.keys.len() - n..])
+                .map_err(|e| format!("delete chunks: {e}"))?;
+            work.keys.truncate(work.keys.len() - n);
+            work.deleted += n;
+        }
+        Ok(work.keys.is_empty().then_some(work.deleted))
+    }
+
+    /// Synchronous convenience for callers without an engine turn loop.
+    pub fn delete_volume(&mut self, volume: &str) -> Result<usize, String> {
+        let mut work = self.begin_delete(volume)?;
+        loop {
+            if let Some(deleted) = self.delete_step(&mut work, 256)? {
+                return Ok(deleted);
+            }
+        }
     }
 
     /// The epoch the volume of session `s` is fenced at now.

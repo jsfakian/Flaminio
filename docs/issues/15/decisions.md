@@ -56,6 +56,17 @@ the actual live eventfd identity, not a per-device queue index. A backlog batch 
 the next batch immediately after releasing Core; quarantine ignores stale maintenance deadlines
 while retaining drain turns. These preserve isolation and deadline behavior across devices.
 
+U3 distinguishes permanent MAX fencing from ordinary equal-fence sessions through the pure
+`flaminio_repl::replica::permanently_fenced` predicate. The service checks it before any Hello
+preflight or old-incarnation cleanup, closing the MAX-equality sentinel edge without an on-disk
+change. U5 supplies its independent deletion history and omitted-guard mutation check.
+
+Deletion admission uses attempt-specific atomic completion tokens. Engine reply/drop can finish
+the token under Core without acquiring Registry; socket timeout leaves the actual job/token
+owned by the engine, and an old attempt cannot clear a newer one. Batch preflight precedes
+`Store::guard`, so malformed input cannot settle unrelated writes. Each turn is capped at 256
+chunks and the journal's actual record budget; physical timing remains a required measurement.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

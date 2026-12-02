@@ -1244,8 +1244,47 @@ impl<D: BlockDevice> Store<D> {
         self.guard(|s| {
             let slot = s.state.slot_of(key)?;
             s.check_epoch(slot, epoch)?;
-            s.run(|_| Ok(Plan::records(vec![Record::ChunkDelete { slot }])))
+            let records = s.chunk_deletions(&[key])?;
+            s.run(|_| Ok(Plan::records(records.clone())))
         })
+    }
+
+    /// Deletes a nonempty, unique set of existing chunks in one journal batch and commit.
+    /// The whole set is validated before any deletion; an oversized batch is refused rather
+    /// than split. As with other mutations, outstanding writes land first and read pins keep
+    /// retired data clusters unavailable until their reads finish.
+    pub fn delete_chunks(&mut self, keys: &[ChunkKey]) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
+        // Even settlement belongs after preflight: an invalid batch must not launch or
+        // complete unrelated queued writes. In-flight writes cannot change chunk slots.
+        let records = self.chunk_deletions(keys)?;
+        self.guard(|s| s.run(|_| Ok(Plan::records(records.clone()))))
+    }
+
+    /// The maximum number of chunk deletions that fit in one configured journal batch.
+    pub fn delete_batch_limit(&self) -> usize {
+        (self.config.max_batch_bytes - flaminio_format::journal::BATCH_HEADER_LEN)
+            / Record::ChunkDelete { slot: 0 }.encoded_len()
+    }
+
+    fn chunk_deletions(&self, keys: &[ChunkKey]) -> Result<Vec<Record<'static>>, StoreError> {
+        if keys.is_empty() || keys.len() > self.delete_batch_limit() {
+            return Err(StoreError::invalid(
+                "chunk deletion batch is empty or too large",
+            ));
+        }
+        let mut slots = HashSet::with_capacity(keys.len());
+        let mut records = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let slot = self.state.slot_of(key)?;
+            if !slots.insert(slot) {
+                return Err(StoreError::invalid("duplicate chunk in deletion batch"));
+            }
+            records.push(Record::ChunkDelete { slot });
+        }
+        Ok(records)
     }
 
     /// Deletes every chunk replica of `volume` fenced below `below` (`None`: all of them), and

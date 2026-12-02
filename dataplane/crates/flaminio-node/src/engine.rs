@@ -259,6 +259,46 @@ pub enum IoError {
     Unreadable,
 }
 
+/// A delete's reply and optional node admission token. Completion belongs to the engine,
+/// even if the socket stops waiting. Dropping queued work also releases its own token.
+pub struct DeleteReply {
+    reply: mpsc::Sender<Result<usize, String>>,
+    completed: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl From<mpsc::Sender<Result<usize, String>>> for DeleteReply {
+    fn from(reply: mpsc::Sender<Result<usize, String>>) -> Self {
+        Self {
+            reply,
+            completed: None,
+        }
+    }
+}
+
+impl DeleteReply {
+    pub fn tracked(
+        reply: mpsc::Sender<Result<usize, String>>,
+        completed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            reply,
+            completed: Some(completed),
+        }
+    }
+
+    fn send(self, result: Result<usize, String>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+impl Drop for DeleteReply {
+    fn drop(&mut self) {
+        if let Some(completed) = &self.completed {
+            completed.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub enum Input {
     Net(NetEvent),
     Meta {
@@ -301,10 +341,10 @@ pub enum Input {
         generation: u64,
     },
     /// Delete the local replicas of a volume deleted from the metadata service (see
-    /// `ReplicaService::delete_volume`). Refused while this node is its target.
+    /// `ReplicaService::begin_delete`). Refused while this node is its target.
     DeleteReplicas {
         volume: String,
-        reply: mpsc::Sender<Result<usize, String>>,
+        reply: DeleteReply,
     },
     /// Nothing: wakes the engine's driver.
     Nop,
@@ -727,6 +767,9 @@ pub struct Engine<D: BlockDevice> {
     attaching: BTreeMap<String, Attaching>,
     /// Validated targets whose first output is held until the driver's durable mark.
     prepared: BTreeMap<String, TargetRt>,
+    /// Retained after a failed delete; only finishing deletion clears this admission bar.
+    pending_delete: BTreeSet<String>,
+    deleting: Option<Deleting>,
     next_attempt: u64,
     keys: BTreeMap<Key, (String, NodeId, u64)>,
     next_key: Key,
@@ -783,6 +826,17 @@ pub struct Engine<D: BlockDevice> {
     deaf_until: Option<Instant>,
 }
 
+struct Deleting {
+    volume: String,
+    work: crate::replica::Deletion,
+    reply: DeleteReply,
+}
+
+// 16,384 chunks (4 TiB at 256 MiB/chunk) take 64 deletion commits at the default
+// journal budget. Each turn releases the engine between commits; disk timing is qualified
+// by S7's lab measurement, not inferred from this count.
+const DELETE_CHUNKS_PER_TURN: usize = 256;
+
 impl<D: BlockDevice> Engine<D> {
     pub fn new(
         cfg: EngineConfig,
@@ -812,6 +866,8 @@ impl<D: BlockDevice> Engine<D> {
             targets: BTreeMap::new(),
             attaching: BTreeMap::new(),
             prepared: BTreeMap::new(),
+            pending_delete: BTreeSet::new(),
+            deleting: None,
             next_attempt: 1,
             keys: BTreeMap::new(),
             next_key: 1,
@@ -961,6 +1017,11 @@ impl<D: BlockDevice> Engine<D> {
         );
         self.net.send(NetCommand::Quarantine);
         self.service.invalidate_clock();
+        if let Some(deleting) = self.deleting.take() {
+            deleting
+                .reply
+                .send(Err("clock quarantined; operator restart required".into()));
+        }
         self.conns.clear();
         self.keys.clear();
         self.local.clear();
@@ -1078,7 +1139,7 @@ impl<D: BlockDevice> Engine<D> {
                 why: "clock quarantined; operator restart required".into(),
             }),
             Input::DeleteReplicas { reply, .. } => {
-                let _ = reply.send(Err("clock quarantined; operator restart required".into()));
+                reply.send(Err("clock quarantined; operator restart required".into()));
             }
             Input::InspectLocal { reply, .. } => {
                 let _ = reply.send(None);
@@ -1111,7 +1172,7 @@ impl<D: BlockDevice> Engine<D> {
             t = t.min(self.next_register);
         }
         // Relative timers only wake the driver; every awakened transition resamples BOOTTIME.
-        if !self.targets.is_empty() {
+        if !self.targets.is_empty() || self.deleting.is_some() {
             t = t.min(Instant::now() + Duration::from_millis(10));
         }
         if let Some(gather) = self.gather {
@@ -1140,6 +1201,14 @@ impl<D: BlockDevice> Engine<D> {
                 proof,
                 generation,
             } => {
+                if self.pending_delete.contains(&volume) {
+                    self.out.push(Output::AttachFailed {
+                        volume,
+                        generation,
+                        why: "volume is pending deletion".into(),
+                    });
+                    return true;
+                }
                 if generation == 0
                     || !proof.is_current(&self.nonce, Purpose::Normal)
                     || !proof.matches_target(&volume, &self.cfg.node, proof.claims().epoch)
@@ -1248,20 +1317,31 @@ impl<D: BlockDevice> Engine<D> {
             Input::Deafen { until } => self.deaf_until = Some(until),
             Input::Detach { volume, generation } => self.detach(&volume, generation),
             Input::DeleteReplicas { volume, reply } => {
-                let r = if self.targets.contains_key(&volume)
+                if self.targets.contains_key(&volume)
                     || self.attaching.contains_key(&volume)
                     || self.prepared.contains_key(&volume)
                 {
-                    Err(format!("{volume} is attached here"))
+                    reply.send(Err(format!("{volume} is attached here")));
+                } else if self.deleting.is_some() {
+                    reply.send(Err("a delete is under way".into()));
                 } else {
+                    self.pending_delete.insert(volume.clone());
                     self.settle_local(now);
                     if self.admit() {
-                        self.service.delete_volume(&volume)
+                        match self.service.begin_delete(&volume) {
+                            Ok(work) => {
+                                self.deleting = Some(Deleting {
+                                    volume,
+                                    work,
+                                    reply,
+                                })
+                            }
+                            Err(why) => reply.send(Err(why)),
+                        }
                     } else {
-                        Err("clock quarantined; operator restart required".into())
+                        reply.send(Err("clock quarantined; operator restart required".into()));
                     }
-                };
-                let _ = reply.send(r);
+                }
             }
             Input::Nop => {}
             Input::Stop => {
@@ -1311,6 +1391,49 @@ impl<D: BlockDevice> Engine<D> {
             self.drain(now, &v);
         }
         self.flush_local(now);
+        self.delete_turn(now);
+    }
+
+    fn delete_turn(&mut self, now: Instant) {
+        let Some(mut deleting) = self.deleting.take() else {
+            return;
+        };
+        self.settle_local(now);
+        if !self.admit() {
+            deleting
+                .reply
+                .send(Err("clock quarantined; operator restart required".into()));
+            return;
+        }
+        let result = self
+            .service
+            .delete_step(&mut deleting.work, DELETE_CHUNKS_PER_TURN);
+        // A commit may have blocked across a clock fault. Never publish new success after it.
+        if !self.admit() {
+            deleting
+                .reply
+                .send(Err("clock quarantined; operator restart required".into()));
+            return;
+        }
+        match result {
+            Ok(Some(n)) => {
+                let permit = self
+                    .sample()
+                    .and_then(|sample| self.clock.success_permit(sample).ok());
+                let Some(permit) = permit else {
+                    self.invalidate_clock();
+                    deleting
+                        .reply
+                        .send(Err("clock quarantined; operator restart required".into()));
+                    return;
+                };
+                self.pending_delete.remove(&deleting.volume);
+                permit.consume();
+                deleting.reply.send(Ok(n));
+            }
+            Ok(None) => self.deleting = Some(deleting),
+            Err(why) => deleting.reply.send(Err(why)),
+        }
     }
 
     /// Sends what queued for the local replica and routes the targets' outputs, without
@@ -1371,6 +1494,10 @@ impl<D: BlockDevice> Engine<D> {
                 replies,
             } => {
                 if deaf {
+                    return;
+                }
+                if self.pending_delete.contains(&accepted.claims.volume) {
+                    let _ = replies.try_send(Reply::Close("volume is pending deletion".into()));
                     return;
                 }
                 // A Hello fences the store, which settles it: a held group starts first.
@@ -4399,6 +4526,116 @@ mod metadata_tests {
         assert!(f.engine.take_output().is_empty());
         assert_eq!(domain.status().generation.number(), 1);
     }
+    #[test]
+    fn replica_deletion_advances_one_bounded_batch_and_keeps_admission_closed() {
+        let mut f = Fixture::new(1);
+        let dev = MemDevice::new(16 << 30);
+        Store::format(
+            &dev,
+            &FormatOptions {
+                disk_uuid: Uuid([15; 16]),
+                cluster_uuid: Uuid::NIL,
+                format_nonce: 15,
+                created_unix_secs: 0,
+                layout: LayoutParams {
+                    journal_size: Some(16 << 20),
+                    ..Default::default()
+                },
+                label: String::new(),
+            },
+        )
+        .unwrap();
+        f.engine.service = ReplicaService::new(Store::open(dev, StoreConfig::default()).unwrap());
+        let accepted = Accepted {
+            peer_node: "fl-b".into(),
+            req: 1,
+            epoch: 7,
+            session: 1,
+            claims: Claims {
+                volume: "w".into(),
+                epoch: 7,
+                node: "fl-b".into(),
+                issued_at: 0,
+                first_epoch: 1,
+            },
+            size: (DELETE_CHUNKS_PER_TURN as u64 + 1) << 20,
+            chunk_size: 1 << 20,
+            chunks: (0..=DELETE_CHUNKS_PER_TURN as u32).collect(),
+        };
+        f.engine.service.hello(&accepted).unwrap();
+        let (reply, answer) = mpsc::channel();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: DeleteReply::tracked(reply, completed.clone()),
+        });
+        assert_eq!(
+            f.engine.service.store().chunks().len(),
+            DELETE_CHUNKS_PER_TURN + 1
+        );
+        assert!(answer.try_recv().is_err());
+        f.engine.turn();
+        assert_eq!(f.engine.service.store().chunks().len(), 1);
+        assert!(!completed.load(Ordering::Acquire));
+        assert!(f.engine.targets.contains_key("v"));
+        let (reply, second) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: reply.into(),
+        });
+        assert!(
+            second
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("under way")
+        );
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            proof: proof(),
+            generation: 2,
+        });
+        assert!(f.engine.take_output().iter().any(|o| matches!(o, Output::AttachFailed { volume, why, .. } if volume == "w" && why.contains("pending deletion"))));
+        let (replies, peer) = channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 900,
+            accepted: Box::new(accepted),
+            replies,
+        }));
+        assert!(
+            matches!(peer.try_recv().unwrap(), Reply::Close(why) if why.contains("pending deletion"))
+        );
+        // A timed-out caller no longer waits, but the next turn still finishes the deletion.
+        drop(answer);
+        f.engine.turn();
+        assert!(completed.load(Ordering::Acquire));
+        assert!(f.engine.deleting.is_none());
+        assert!(!f.engine.pending_delete.contains("w"));
+        assert!(f.engine.service.store().chunks().is_empty());
+    }
+
+    #[test]
+    fn clock_fault_ends_delete_reply_but_preserves_pending_fence() {
+        let mut f = Fixture::new(1);
+        let (reply, answer) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: reply.into(),
+        });
+        assert!(f.engine.deleting.is_some());
+        f.clock.fail_after(0);
+        f.engine.turn();
+        assert!(
+            answer
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("clock quarantined")
+        );
+        assert!(f.engine.deleting.is_none());
+        assert!(f.engine.pending_delete.contains("w"));
+    }
+
     #[test]
     fn stale_attachment_generation_cannot_submit_or_detach_a_current_target() {
         let mut f = Fixture::new(1);

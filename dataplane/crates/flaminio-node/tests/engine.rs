@@ -2773,8 +2773,9 @@ fn holding_staged_groups() {
     let (tx, rx) = mpsc::channel();
     h.engine.handle(Input::DeleteReplicas {
         volume: "w".into(),
-        reply: tx,
+        reply: tx.into(),
     });
+    h.engine.turn();
     rx.recv_timeout(Duration::from_secs(5))
         .unwrap()
         .expect("deleted");
