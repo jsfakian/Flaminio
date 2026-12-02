@@ -10,13 +10,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_MARK: u64 = 21;
 
-pub(crate) fn valid_volume(volume: &str) -> bool {
-    let b = volume.as_bytes();
-    (1..=128).contains(&b.len())
-        && b[0].is_ascii_alphanumeric()
-        && b.iter()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
-}
+pub(crate) use flaminio_io::text::{decode_epoch as decode, valid_volume};
 
 /// The ordered durability boundary is injectable without adding a production override.
 pub(crate) trait MarkFs {
@@ -199,7 +193,11 @@ impl<F: MarkFs> RunMarks<F> {
         if !valid_volume(volume) {
             return Err("invalid volume name".into());
         }
-        if epoch == 0 || self.marks.get(volume).is_some_and(|&old| epoch <= old) {
+        if !flaminio_repl::admission::target_epoch_allowed(
+            epoch,
+            self.marks.get(volume).copied().unwrap_or(0),
+            0,
+        ) {
             return Err("epoch: at or below the volume's durable run mark".into());
         }
         Ok(())
@@ -228,17 +226,6 @@ impl<F: MarkFs> RunMarks<F> {
         self.marks.insert(volume.to_string(), epoch);
         Ok(())
     }
-}
-
-fn decode(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() as u64 > MAX_MARK {
-        return None;
-    }
-    let digits = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    if digits.is_empty() || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 #[cfg(test)]

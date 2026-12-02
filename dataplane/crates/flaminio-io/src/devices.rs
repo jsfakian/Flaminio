@@ -11,39 +11,9 @@ use std::time::{Duration, Instant};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::{UblkError, UblkFlags, sys};
 
-pub(crate) const MAX_ID: u32 = 1_048_575;
+pub(crate) use flaminio_io::text::{MAX_ID, Rdev, Record, RecordedInfo, canonical_boot, parse_id};
 pub(crate) const RECORDS: &str = "/run/flaminio/ublk";
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
-
-pub(crate) fn parse_id(s: &str) -> Option<u32> {
-    if s.is_empty()
-        || s.len() > 7
-        || (s.len() > 1 && s.starts_with('0'))
-        || !s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    s.parse().ok().filter(|id| *id <= MAX_ID)
-}
-
-pub(crate) fn nonzero(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok().filter(|v| *v != 0)
-}
-
-pub(crate) fn canonical_boot(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            }
-        })
-        && s.bytes().any(|b| b != b'0' && b != b'-')
-}
 
 pub(crate) fn boot_uuid() -> Result<String, String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -70,33 +40,10 @@ pub(crate) fn deletion_policy() -> bool {
     flaminio_uring::device::kernel_release().is_ok_and(|s| async_delete(&s))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Rdev {
-    pub major: u32,
-    pub minor: u32,
-}
-impl std::fmt::Display for Rdev {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.major, self.minor)
-    }
-}
-impl Rdev {
-    pub(crate) fn parse(s: &str) -> Option<Self> {
-        let (major, minor) = s.split_once(':')?;
-        let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if !decimal(major) || !decimal(minor) {
-            return None;
-        }
-        Some(Self {
-            major: major.parse().ok()?,
-            minor: minor.parse().ok()?,
-        })
-    }
-    fn from_raw(rdev: u64) -> Self {
-        Self {
-            major: libc::major(rdev),
-            minor: libc::minor(rdev),
-        }
+fn rdev_from_raw(rdev: u64) -> Rdev {
+    Rdev {
+        major: libc::major(rdev),
+        minor: libc::minor(rdev),
     }
 }
 
@@ -121,7 +68,7 @@ impl HeldDevice {
         if !meta.file_type().is_block_device() {
             return Err(io::Error::other("ublk path is not a block device"));
         }
-        let rdev = Rdev::from_raw(meta.rdev());
+        let rdev = rdev_from_raw(meta.rdev());
         let named = fs::read_to_string(sysfs.join(format!("ublkb{id}/dev")))?;
         if Rdev::parse(named.trim_end_matches('\n')) != Some(rdev) {
             return Err(io::Error::other(
@@ -137,87 +84,17 @@ impl HeldDevice {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecordedInfo {
-    pub id: u32,
-    pub queues: u16,
-    pub depth: u16,
-    pub bytes: u32,
-    pub flags: u64,
-    pub uid: u32,
-    pub gid: u32,
-}
-impl From<sys::ublksrv_ctrl_dev_info> for RecordedInfo {
-    fn from(i: sys::ublksrv_ctrl_dev_info) -> Self {
-        Self {
-            id: i.dev_id,
-            queues: i.nr_hw_queues,
-            depth: i.queue_depth,
-            bytes: i.max_io_buf_bytes,
-            flags: i.flags,
-            uid: i.owner_uid,
-            gid: i.owner_gid,
-        }
+pub(crate) fn recorded_info(i: sys::ublksrv_ctrl_dev_info) -> RecordedInfo {
+    RecordedInfo {
+        id: i.dev_id,
+        queues: i.nr_hw_queues,
+        depth: i.queue_depth,
+        bytes: i.max_io_buf_bytes,
+        flags: i.flags,
+        uid: i.owner_uid,
+        gid: i.owner_gid,
     }
 }
-#[derive(Clone, Debug)]
-pub(crate) struct Record {
-    pub volume: String,
-    pub instance: u64,
-    pub generation: u64,
-    pub info: Option<RecordedInfo>,
-}
-impl Record {
-    // Fixed line grammar: VOLUME INSTANCE GEN [ID QUEUES DEPTH BYTES FLAGS UID GID]\n.
-    fn encode(&self) -> String {
-        let mut s = format!("{} {} {}", self.volume, self.instance, self.generation);
-        if let Some(i) = &self.info {
-            s.push_str(&format!(
-                " {} {} {} {} {} {} {}",
-                i.id, i.queues, i.depth, i.bytes, i.flags, i.uid, i.gid
-            ));
-        }
-        s.push('\n');
-        s
-    }
-    pub(crate) fn decode(bytes: &[u8], id: u32) -> Option<Self> {
-        if bytes.len() > 4096 || !bytes.ends_with(b"\n") {
-            return None;
-        }
-        let s = std::str::from_utf8(&bytes[..bytes.len() - 1]).ok()?;
-        let v: Vec<&str> = s.split(' ').collect();
-        if ![3, 10].contains(&v.len()) || !crate::epochs::valid_volume(v[0]) {
-            return None;
-        }
-        let mut r = Self {
-            volume: v[0].into(),
-            instance: nonzero(v[1])?,
-            generation: nonzero(v[2])?,
-            info: None,
-        };
-        if v.len() == 10 {
-            let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            if !v[3..].iter().all(|s| decimal(s)) || parse_id(v[3])? != id {
-                return None;
-            }
-            r.info = Some(RecordedInfo {
-                id,
-                queues: v[4].parse().ok()?,
-                depth: v[5].parse().ok()?,
-                bytes: v[6].parse().ok()?,
-                flags: v[7].parse().ok()?,
-                uid: v[8].parse().ok()?,
-                gid: v[9].parse().ok()?,
-            });
-            let i = r.info.as_ref()?;
-            if i.queues == 0 || i.depth == 0 || i.bytes == 0 {
-                return None;
-            }
-        }
-        Some(r)
-    }
-}
-
 /// Holding this object retains the exclusive directory flock for the whole node process.
 pub(crate) struct Records {
     dir: PathBuf,
@@ -473,7 +350,7 @@ pub(crate) fn cleanup(
             if record
                 .info
                 .as_ref()
-                .is_none_or(|saved| *saved != RecordedInfo::from(info))
+                .is_none_or(|saved| *saved != recorded_info(info))
                 || info.flags & sys::UBLK_F_USER_RECOVERY as u64 != 0
             {
                 eprintln!("flaminio-io: unknown or mismatched ublk {id} left alone");

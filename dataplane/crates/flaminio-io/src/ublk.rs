@@ -929,7 +929,7 @@ fn add_device(
             Ok(ctrl) => {
                 // Explicit cleanup owns deletion on both release paths; Drop may never retry.
                 ctrl.disown();
-                record.info = Some(ctrl.dev_info().into());
+                record.info = Some(crate::devices::recorded_info(ctrl.dev_info()));
                 if let Err(e) = records.update(id, &record) {
                     devices::delete(ctrl, records.clone(), asynchronous);
                     return Err(format!("record returned ublk identity: {e}"));

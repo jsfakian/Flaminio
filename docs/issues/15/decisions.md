@@ -74,6 +74,20 @@ matches only the actual historical usage responses (including merged #83 syntax)
 lifecycle path retains #83's challenge/proof requirement. Malformed identities and other errors
 never select legacy behavior.
 
+U5 composes the new durable mark with #83's stricter nonce barrier. A single volatile-mark
+fault can lose acknowledged persistent state while the nonce still refuses an old Start;
+its independent append-only Persist/Start/Recover oracle therefore reports RunMarkDurability,
+without claiming a two-target or stale-data witness. The old-Start refusal remains tested.
+The old-process handoff control instead retains an issued but never-started old proof, whose
+epoch is above the durable mark, so its single nonce fault is not masked by the new mark.
+No second guard is disabled for either witness.
+
+Target epoch admission is shared through pure `repl::admission::target_epoch_allowed`.
+The permanent-delete adapter uses the real ReplicaCore and `permanently_fenced` before service
+preflight, with separate ideal deletion/disk history; its omitted-guard control checks the MAX
+sentinel across partial-delete recovery. Parser extraction exposes inert bounded decoded values
+only, with production using the same functions and no authority-granting constructor.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

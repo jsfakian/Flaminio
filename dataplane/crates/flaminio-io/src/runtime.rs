@@ -13,7 +13,9 @@ use flaminio_node::engine::{DeleteReply, Engine, Input, Output};
 use flaminio_store::BlockDevice;
 use flaminio_uring::EventFd;
 
-use crate::devices::{HeldDevice, Rdev};
+use crate::devices::HeldDevice;
+#[cfg(test)]
+use crate::devices::Rdev;
 use crate::ublk::{Event, Waiter};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -221,11 +223,11 @@ impl Runtime {
                 entry.data.lock().expect("entry").state.name()
             ));
         }
-        if registry
-            .marks
-            .get(volume)
-            .is_some_and(|mark| claims.epoch <= *mark)
-        {
+        if !flaminio_repl::admission::target_epoch_allowed(
+            claims.epoch,
+            registry.marks.get(volume).copied().unwrap_or(0),
+            0,
+        ) {
             return Err(format!(
                 "{volume}: epoch: at or below the volume's durable run mark"
             ));
@@ -416,7 +418,7 @@ impl Runtime {
             };
             let mut data = entry.data.lock().expect("entry");
             if let Some(expected) = identity
-                && !expected.matches(self, &entry, &data)
+                && !identity_matches(expected, self, &entry, &data)
             {
                 return format!("error: {volume}: identity: stale attachment");
             }
@@ -492,38 +494,21 @@ impl Drop for Reservation {
     }
 }
 
-pub(crate) struct Identity {
-    pub boot: String,
-    pub instance: u64,
-    pub generation: u64,
-    pub first_epoch: u64,
-    pub rdev: Rdev,
-    pub diskseq: u64,
-}
-impl Identity {
-    pub(crate) fn parse(words: &[&str]) -> Option<Self> {
-        if words.len() != 6 || !crate::devices::canonical_boot(words[0]) {
-            return None;
-        }
-        Some(Self {
-            boot: words[0].into(),
-            instance: crate::devices::nonzero(words[1])?,
-            generation: crate::devices::nonzero(words[2])?,
-            first_epoch: crate::devices::nonzero(words[3])?,
-            rdev: Rdev::parse(words[4])?,
-            diskseq: crate::devices::nonzero(words[5])?,
-        })
-    }
-    fn matches(&self, runtime: &Runtime, entry: &Entry, data: &EntryData) -> bool {
-        self.boot == runtime.boot
-            && self.instance == runtime.instance
-            && self.generation == entry.generation
-            && self.first_epoch == entry.proof.claims().first_epoch
-            && data
-                .held
-                .as_ref()
-                .is_some_and(|h| h.rdev == self.rdev && h.diskseq == self.diskseq)
-    }
+pub(crate) use flaminio_io::text::Identity;
+fn identity_matches(
+    identity: &Identity,
+    runtime: &Runtime,
+    entry: &Entry,
+    data: &EntryData,
+) -> bool {
+    identity.boot == runtime.boot
+        && identity.instance == runtime.instance
+        && identity.generation == entry.generation
+        && identity.first_epoch == entry.proof.claims().first_epoch
+        && data
+            .held
+            .as_ref()
+            .is_some_and(|h| h.rdev == identity.rdev && h.diskseq == identity.diskseq)
 }
 struct Route {
     generation: u64,
@@ -917,6 +902,33 @@ mod tests {
         }
         let text = "01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12";
         let identity = Identity::parse(&text.split_whitespace().collect::<Vec<_>>()).unwrap();
+        // Each valid-but-stale field must refuse before changing the captured entry.
+        for (field, value) in [
+            (0, "11234567-89ab-cdef-0123-456789abcdef"),
+            (1, "8"),
+            (2, "2"),
+            (3, "2"),
+            (4, "260:83"),
+            (4, "259:84"),
+            (5, "13"),
+        ] {
+            let mut words: Vec<_> = text.split_whitespace().collect();
+            words[field] = value;
+            let stale = Identity::parse(&words).unwrap();
+            assert_eq!(
+                runtime.detach("v", Some(&stale)),
+                "error: v: identity: stale attachment"
+            );
+            let data = entry.data.lock().unwrap();
+            assert!(!data.detach);
+            assert_eq!(data.id, Some(83));
+            assert!(data.held.is_some());
+            drop(data);
+            assert!(Arc::ptr_eq(
+                runtime.registry.lock().unwrap().entries.get("v").unwrap(),
+                &entry
+            ));
+        }
         assert_eq!(runtime.detach("v", Some(&identity)), "ok detached");
         assert_eq!(runtime.detach("v", Some(&identity)), "ok absent");
         let replacement = runtime.reserve("v", proof("v", 6, &NONCE)).unwrap();

@@ -1237,12 +1237,11 @@ impl<D: BlockDevice> Engine<D> {
                     });
                     return true;
                 }
-                if self
-                    .run_marks
-                    .get(&volume)
-                    .is_some_and(|&old| proof.claims().epoch <= old)
-                    || proof.claims().epoch <= self.service.volume_fence(&volume)
-                {
+                if !flaminio_repl::admission::target_epoch_allowed(
+                    proof.claims().epoch,
+                    self.run_marks.get(&volume).copied().unwrap_or(0),
+                    self.service.volume_fence(&volume),
+                ) {
                     self.out.push(Output::AttachFailed {
                         volume,
                         generation,
@@ -2457,16 +2456,20 @@ impl<D: BlockDevice> Engine<D> {
             ));
         }
         let claims = a.proof.claims();
-        if self
-            .run_marks
-            .get(volume)
-            .is_some_and(|&old| v.epoch <= old)
-        {
+        if !flaminio_repl::admission::target_epoch_allowed(
+            v.epoch,
+            self.run_marks.get(volume).copied().unwrap_or(0),
+            0,
+        ) {
             return Err(
                 "epoch: at or below the volume's durable run mark; obtain a new-epoch Attach handoff".into(),
             );
         }
-        if v.epoch <= self.service.volume_fence(volume) {
+        if !flaminio_repl::admission::target_epoch_allowed(
+            v.epoch,
+            0,
+            self.service.volume_fence(volume),
+        ) {
             return Err("epoch: at or below the local replica's durable fence".into());
         }
         // Validated record/member caps bound this map to 1 + N*(R+1), below u32::MAX.

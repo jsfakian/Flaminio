@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/flaminio/flaminio/meta/domain"
 	"google.golang.org/grpc/codes"
 )
 
@@ -347,4 +349,85 @@ func TestLegacyUsageDoesNotAuthorizePreProofDaemon(t *testing.T) {
 	if _, err := dp.DeviceInfo(context.Background(), "v"); !errors.Is(err, errLegacyDeviceInfo) {
 		t.Fatalf("legacy grammar not recognized: %v", err)
 	}
+}
+
+// The daemon and CSI consume one corpus so ASCII IDs and lifetime bounds cannot drift.
+func TestSharedControlTextVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/control-text-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		IDs []struct {
+			Value string
+			Valid bool
+		} `json:"ids"`
+		UblkIDs []struct {
+			Value string
+			Valid bool
+		} `json:"ublk_ids"`
+		Lifetimes []struct {
+			Words []string
+			Valid bool
+		} `json:"lifetimes"`
+	}
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vectors.IDs {
+		if got := domain.ValidID(v.Value); got != v.Valid {
+			t.Errorf("ID %q: %v", v.Value, got)
+		}
+	}
+	for _, v := range vectors.UblkIDs {
+		if got := validUblkPath("/dev/ublkb" + v.Value); got != v.Valid {
+			t.Errorf("ublk %q: %v", v.Value, got)
+		}
+	}
+	for _, v := range vectors.Lifetimes {
+		w := v.Words
+		answer := "v running " + strings.Join(w[:4], " ") + " /dev/ublkb1 " + strings.Join(w[4:], " ")
+		_, err := parseDeviceInfo("v", answer)
+		if (err == nil) != v.Valid {
+			t.Errorf("lifetime %q: %v", w, err)
+		}
+	}
+}
+
+func FuzzControlReplies(f *testing.F) {
+	for _, seed := range []string{"none", "v starting 12345678-1234-1234-1234-123456789abc 1 2 3", "v running 12345678-1234-1234-1234-123456789abc 1 2 3 /dev/ublkb1 259:1 4", "limit 8 v running w starting", "limit 1 v running v stopping", "v starting", "v running /dev/ublkb1 259:1 2 3", strings.Repeat("x", 4097)} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, answer string) {
+		if list, err := parseList(answer); err == nil {
+			if list.Limit < 1 || list.Limit > 16 || len(list.Entries) > list.Limit {
+				t.Fatal("invalid list admitted")
+			}
+			seen := make(map[string]bool)
+			for _, entry := range list.Entries {
+				if !domain.ValidID(entry.Volume) || !validState(entry.State) || seen[entry.Volume] {
+					t.Fatal("invalid or duplicate list entry")
+				}
+				seen[entry.Volume] = true
+			}
+		}
+		if status, err := parseVolumeStatus("v", answer); err == nil && status.State != "" {
+			if status.Volume != "v" || !validState(status.State) {
+				t.Fatal("invalid status admitted")
+			}
+			if status.Device != "" && (!validUblkPath(status.Device) || status.Instance == 0 || status.Generation == 0) {
+				t.Fatal("invalid status lifetime")
+			}
+		}
+		id, err := parseDeviceInfo("v", answer)
+		if err != nil || id.State == "" {
+			return
+		}
+		if id.Volume != "v" || id.Instance == 0 || id.Generation == 0 || id.FirstEpoch == 0 {
+			t.Fatal("invalid identity admitted")
+		}
+		if id.State != "starting" && (!validUblkPath(id.Device) || id.Diskseq == 0) {
+			t.Fatal("invalid device admitted")
+		}
+	})
 }

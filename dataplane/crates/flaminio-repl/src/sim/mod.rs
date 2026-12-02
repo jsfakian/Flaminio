@@ -22,8 +22,11 @@
 pub mod check;
 pub mod create_recovery;
 pub mod lease_clock;
+#[cfg(test)]
+mod permanent_delete;
 pub mod placement_admission;
 pub mod process_handoff;
+pub mod run_marks;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -227,13 +230,15 @@ pub struct Report {
     pub host_suspends: u64,
 }
 
-/// Deliberate bugs to inject into every replica and target of a run.
+/// Deliberate faults for cluster runs and focused service models.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Bugs {
     pub target: crate::target::Bugs,
     pub replica: crate::replica::Bugs,
     pub skip_clock_invalidation: bool,
+    pub volatile_run_mark: bool,
+    pub omit_permanent_admission_guard: bool,
 }
 
 /// A scripted step, for scenario tests: exact failures at exact times.
@@ -359,6 +364,8 @@ struct Node {
     suspend: Option<(u64, u64)>,
     expected_suspend_fault: bool,
     process: Process,
+    run_marks: BTreeMap<u32, Epoch>,
+    last_start: Option<(VolumeMeta, Credentials)>,
     replica: Replica,
     /// Exact simulator-only records; independent of the bounded production representation.
     uncertainty: Uncertainty,
@@ -408,6 +415,7 @@ pub struct Sim {
     history: Vec<HistOp>,
     clock_history: Vec<ClockEvent>,
     issuance_history: Vec<Issuance>,
+    mark_history: Vec<run_marks::Event>,
     faulted_processes: BTreeSet<(NodeId, u64)>,
     chaos: bool,
     report: Report,
@@ -490,6 +498,8 @@ impl Sim {
                     suspend: None,
                     expected_suspend_fault: false,
                     process: Process::new(1),
+                    run_marks: BTreeMap::new(),
+                    last_start: None,
                     replica,
                     uncertainty,
                     target: None,
@@ -517,6 +527,7 @@ impl Sim {
             history: Vec::new(),
             clock_history: Vec::new(),
             issuance_history: Vec::new(),
+            mark_history: Vec::new(),
             faulted_processes: BTreeSet::new(),
             chaos: true,
             report: Report::default(),
@@ -1236,6 +1247,13 @@ impl Sim {
             epoch: view.epoch,
         };
         let n = &mut self.nodes[node as usize];
+        if !crate::admission::target_epoch_allowed(
+            view.epoch,
+            n.run_marks.get(&VOL).copied().unwrap_or(0),
+            n.replica.core.fenced(VOL),
+        ) {
+            return;
+        }
         // Applying the coherent higher metadata epoch retires the previous lifetime first.
         n.process.stop();
         if !n
@@ -1253,6 +1271,21 @@ impl Sim {
             self.check_failure.get_or_insert(error);
             return;
         }
+        // Models the driver's complete file-sync/rename/directory-sync acknowledgement.
+        // This precedes Target::new, whose first outputs are Hello, even with no local chunk.
+        n.run_marks.insert(VOL, view.epoch);
+        self.mark_history.push(run_marks::Event::Persist {
+            node,
+            volume: VOL,
+            epoch: view.epoch,
+        });
+        self.mark_history.push(run_marks::Event::Start {
+            node,
+            volume: VOL,
+            process: n.inc,
+            epoch: view.epoch,
+        });
+        n.last_start = Some((view.clone(), credentials));
         // The previous target on this node goes away: its operations stay unanswered.
         n.client.clear();
         n.fast.clear();
@@ -1610,6 +1643,10 @@ impl Sim {
         n.wake_at = None;
         n.replica.restart();
         n.uncertainty.restart();
+        #[cfg(test)]
+        if self.bugs.volatile_run_mark {
+            n.run_marks.clear();
+        }
         self.check_uncertainty(node);
         self.report.crashes += 1;
     }
@@ -1630,6 +1667,15 @@ impl Sim {
         n.expected_suspend_fault = false;
         n.process = Process::new(n.inc.checked_add(1).expect("process identity overflow"));
         let inc = n.inc;
+        self.mark_history.push(run_marks::Event::Recover {
+            node,
+            marks: n.run_marks.clone(),
+        });
+        // Re-submit the last accepted Start as a new control request after restart. Network
+        // packet incarnation filtering must not hide this persisted-client retry.
+        if let Some((view, credentials)) = n.last_start.clone() {
+            self.send(META, node, None, Body::Start { view, credentials });
+        }
         if self.script.is_none() {
             self.at(self.now + 1, Ev::ClientStep { node, inc });
         }
@@ -1845,6 +1891,7 @@ impl Sim {
         if let Some(error) = &self.check_failure {
             return Err(error.clone());
         }
+        run_marks::check_history(&self.mark_history)?;
         check_clock_history(&self.clock_history)?;
         for n in &self.nodes {
             n.uncertainty.check_core(&n.replica.core, VOL)?;

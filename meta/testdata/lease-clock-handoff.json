@@ -27,11 +27,6 @@
           "expect_mutation": true
         },
         {
-          "op": "target_start",
-          "slot": "old",
-          "expect_started": true
-        },
-        {
           "op": "clock_fault"
         },
         {

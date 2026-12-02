@@ -110,7 +110,58 @@ change promotes already-locked `x/sys v0.49.0` to direct; `go.sum` is unchanged.
 `make lint hygiene` passes; log `/tmp/flaminio-15-u4-validation.log`. No live devices or mounts
 were tested. The raw-block restart matrix and its conditional fallback remain pending kernel gates.
 
+### U5 — executable models and production parser coverage
+
+Pure target-epoch admission is shared by the simulator, Engine, Registry and durable marks.
+Per-node/per-volume simulator marks survive supported crashes; independent append-only
+Persist/Start/Recover observations catch the `volatile_run_mark` control as RunMarkDurability.
+The nonce still refuses old starts, so this is not reported as a stale-data/two-target witness.
+The old-process nonce control uses an issued but never-started old proof above the durable mark.
+The existing shared fixture remains 15 schedules with 72 actions after removing that initial Start.
+
+The permanent-delete adapter uses real ReplicaCore and the shared MAX predicate before service
+preflight, with independent ideal deletion/disk history across partial-delete recovery. A single
+omitted-guard mutation is caught; normal equal-fence behavior remains valid.
+
+Production uses inert bounded decoders extracted into IO's text library. Shared Go/Rust
+ID/lifetime vectors, direct-socket rejection and each conditional-detach tuple field are covered.
+Three new registered Rust fuzz targets cover control requests, device records and run marks;
+each completed 5,000 ASan/libFuzzer runs on explicit nightly. Go native fuzz tests cover the
+production reply/scalar parsers. No authority constructor, dependency/lockfile update or vendor
+change was introduced.
+
+Affected Rust tests and all 194 replication release tests/controls, CSI tests/race/vet,
+touched-crate/locked-fuzz Clippy, all ten fuzz regression targets and formatting pass.
+Root `make lint sim contracts` passes before commit: 20,000 seeds, 194 release tests, metadata
+interoperability and native replay of all 72 actions. Logs: `/tmp/15-u5-*.log` and
+`/tmp/flaminio-15-u5-validation.log`. Full independent acceptance and hardware gates remain pending.
+
 ## Review rounds
+
+### Workflow increment — a26e892a8b7badf67bc200074c0905db1b221341
+
+At the user's request, shared skills now retain per-focus/part review checkpoints across
+fixes, resumed work, CI/lab corrections and conformance reruns. One fresh combined code/security
+reviewer inspected only `e8a04c5de45910f07897a54755ad0b038916944c..a26e892a8b7badf67bc200074c0905db1b221341`
+for the non-runtime workflow increment. Built-in review was unavailable; manual fallback was used.
+No Low-or-worse findings or Nits. All four canonical skills pass the skill validator.
+
+Scope W is the exact 15-file manifest of `a26e892`: five `.claude/agents` reviewer/implementer
+instructions; the four pipeline `.claude/skills/*/SKILL.md` files and shared review-loop reference;
+their four thin `.cursor/skills` metadata mirrors; and `docs/issues/README.md`.
+Those paths are unchanged from issue base `2ffc555` through `e8a04c5`, so the scoped review
+covers their complete issue delta.
+Forward checks covered completed versus incomplete reviews, asymmetric code/security boundaries,
+new paths, CI corrections, conformance rows and changed-base integration after rebase. The actual
+U3→U4 Rust delta is empty and correctly carries coverage forward without another Rust reviewer.
+
+| Loop | Part/focus | Paths | Base | Reviewed head | Completion | Open IDs |
+|---|---|---|---|---|---|---|
+| code | W/code | exact W manifest above | `e8a04c5de45910f07897a54755ad0b038916944c` | `a26e892a8b7badf67bc200074c0905db1b221341` | complete, clear | none |
+| code | W/security | exact W manifest above | `e8a04c5de45910f07897a54755ad0b038916944c` | `a26e892a8b7badf67bc200074c0905db1b221341` | complete, clear | none |
+
+Application review follows independent acceptance. W's completed coverage is carried forward;
+any later workflow change is reviewed only from its checkpoint.
 
 ### Plan review round 1 — 976e7d5
 

@@ -1897,3 +1897,71 @@ fn piecewise_clock_inverse_resumes_from_current_ideal_time() {
     assert_eq!(physical.local(10 * SEC), 10 * SEC);
     assert_eq!(physical.real_at(1, 10 * SEC), Some(10 * SEC));
 }
+
+fn run_mark_crash_scenario(bugs: Bugs) -> Result<(), String> {
+    let mut sim = Sim::scripted(scenario_config(2, 1), vec![vec![1]], Vec::new()).with_bugs(bugs);
+    // Node 0 has no local replica: its replica fence cannot stand in for the mark.
+    let (view, credentials) = sim.attach(0).unwrap();
+    let epoch = view.epoch;
+    sim.start_target(0, view.clone(), credentials.clone());
+    assert!(sim.nodes[0].target.is_some());
+    assert_eq!(sim.nodes[0].replica.core.fenced(VOL), 0);
+    assert_eq!(sim.nodes[0].run_marks.get(&VOL), Some(&epoch));
+    sim.crash(0);
+    sim.restart(0);
+    // Old proof is refused by the current-process nonce even under the mark-loss mutation.
+    sim.start_target(0, view, credentials);
+    assert!(sim.nodes[0].target.is_none());
+    run_marks::check_history(&sim.mark_history)
+}
+
+#[test]
+fn catches_volatile_run_mark_without_weakening_process_nonce() {
+    run_mark_crash_scenario(Bugs::default()).unwrap();
+    let error = run_mark_crash_scenario(Bugs {
+        volatile_run_mark: true,
+        ..Bugs::default()
+    })
+    .unwrap_err();
+    assert!(error.contains("RunMarkDurability"), "{error}");
+}
+
+#[test]
+fn run_marks_are_independent_per_node_and_volume_and_precede_output() {
+    use run_marks::Event::*;
+    let mut marks = BTreeMap::new();
+    let mut history = Vec::new();
+    for (node, volume) in [(0, 1), (0, 2), (1, 1)] {
+        let mark = marks.get(&(node, volume)).copied().unwrap_or(0);
+        assert!(crate::admission::target_epoch_allowed(7, mark, 0));
+        marks.insert((node, volume), 7);
+        history.push(Persist {
+            node,
+            volume,
+            epoch: 7,
+        });
+        history.push(Start {
+            node,
+            volume,
+            process: 1,
+            epoch: 7,
+        });
+        assert!(!crate::admission::target_epoch_allowed(7, 7, 0));
+        assert!(!crate::admission::target_epoch_allowed(6, 7, 0));
+        assert!(crate::admission::target_epoch_allowed(8, 7, 0));
+    }
+    history.push(Recover {
+        node: 0,
+        marks: BTreeMap::from([(1, 7), (2, 7)]),
+    });
+    run_marks::check_history(&history).unwrap();
+    assert!(
+        run_marks::check_history(&[Start {
+            node: 0,
+            volume: 1,
+            process: 1,
+            epoch: 7
+        }])
+        .is_err()
+    );
+}

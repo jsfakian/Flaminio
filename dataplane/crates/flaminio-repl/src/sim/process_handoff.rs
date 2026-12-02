@@ -260,6 +260,7 @@ pub fn run_schedule(schedule: &Schedule, mutation: Mutation) -> Result<ScheduleR
     let mut owner = schedule.initial_target;
     let mut process = Process::new(1);
     let mut available = true;
+    let mut run_mark = 0;
     let mut issued = Vec::new();
     let mut slots: BTreeMap<String, Credentials> = BTreeMap::new();
     let mut report = ScheduleReport {
@@ -367,9 +368,12 @@ pub fn run_schedule(schedule: &Schedule, mutation: Mutation) -> Result<ScheduleR
                     incarnation: schedule.first_epoch,
                     epoch,
                 };
-                let started =
-                    owner == schedule.node && process.start(credentials, expected, mutation);
+                let started = owner == schedule.node
+                    && (process.live == Some(expected)
+                        || crate::admission::target_epoch_allowed(epoch, run_mark, 0))
+                    && process.start(credentials, expected, mutation);
                 if started {
+                    run_mark = epoch;
                     report.started += 1;
                     if let Some(fence) = &mut report.local_fence {
                         *fence = (*fence).max(epoch);

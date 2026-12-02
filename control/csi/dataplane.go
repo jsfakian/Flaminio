@@ -192,6 +192,13 @@ func (s ControlSocket) List(ctx context.Context) (NodeVolumes, error) {
 	if err != nil {
 		return NodeVolumes{}, err
 	}
+	return parseList(answer)
+}
+
+func parseList(answer string) (NodeVolumes, error) {
+	if len(answer) > 4095 {
+		return NodeVolumes{}, errors.New("data plane: oversized list")
+	}
 	f := strings.Split(answer, " ")
 	if len(f) < 2 || f[0] != "limit" || (len(f)-2)%2 != 0 {
 		return NodeVolumes{}, fmt.Errorf("data plane: invalid list %q", answer)
@@ -227,6 +234,9 @@ func (s ControlSocket) DeviceInfo(ctx context.Context, volume string) (DeviceIde
 }
 
 func parseDeviceInfo(volume, answer string) (DeviceIdentity, error) {
+	if len(answer) > 4095 {
+		return DeviceIdentity{}, errors.New("data plane: oversized device-info")
+	}
 	if answer == "none" {
 		return DeviceIdentity{}, nil
 	}
@@ -273,8 +283,18 @@ func (s ControlSocket) VolumeStatus(ctx context.Context, volume string) (DeviceI
 		return DeviceIdentity{}, errors.New("data plane: invalid volume id")
 	}
 	answer, err := s.command(ctx, "status "+volume)
-	if err != nil || answer == "none" {
+	if err != nil {
 		return DeviceIdentity{}, err
+	}
+	return parseVolumeStatus(volume, answer)
+}
+
+func parseVolumeStatus(volume, answer string) (DeviceIdentity, error) {
+	if len(answer) > 4095 || !domain.ValidID(volume) {
+		return DeviceIdentity{}, errors.New("data plane: invalid volume status")
+	}
+	if answer == "none" {
+		return DeviceIdentity{}, nil
 	}
 	f := strings.Split(answer, " ")
 	bad := func() (DeviceIdentity, error) {

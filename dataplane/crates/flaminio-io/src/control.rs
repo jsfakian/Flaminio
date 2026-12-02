@@ -89,20 +89,13 @@ pub(crate) fn serve(
     let mutation = words
         .first()
         .is_some_and(|word| ["attach", "detach", "detach-device", "delete"].contains(word));
-    let volume = words.get(1).copied();
-    let names_volume = words.first().is_some_and(|word| {
-        ["attach", "detach", "detach-device", "delete", "device-info"].contains(word)
-    }) || (words.first() == Some(&"status") && words.len() > 1);
+    let decoded = flaminio_io::text::decode_control(line.as_bytes());
     let mut answer = if mutation && observer.sample().is_err() {
         "error: clock quarantined; operator restart required".into()
-    } else if !line.ends_with('\n') {
-        match volume {
-            Some(volume) => format!("error: {volume}: unterminated or oversized command"),
-            None => "error: unterminated or oversized command".into(),
-        }
-    } else if names_volume && volume.is_some_and(|v| !crate::epochs::valid_volume(v)) {
-        format!("error: {}: invalid volume name", volume.unwrap_or_default())
+    } else if let Err(error) = &decoded {
+        format!("error: {error}")
     } else {
+        let words = decoded.unwrap_or_default();
         match words.as_slice() {
         ["clock-status"] => crate::clock::status(&clock.domain),
         ["attach-challenge"] => match observer.sample().and_then(|sample| observer.success_permit(sample)) {
@@ -302,7 +295,7 @@ mod tests {
         let mut unknown = handoff[..70].to_vec();
         unknown[4] = 2;
         unknown.extend_from_slice(signer().sign(&unknown).as_ref());
-        let lines = [
+        let mut lines = vec![
             "attach".into(),
             "attach v".into(),
             format!("attach v {encoded_token}"),
@@ -314,6 +307,44 @@ mod tests {
             format!("attach v {encoded_token} {}", rawurl(&unknown)),
             format!("attach v {encoded_token} {encoded_handoff} 1 extra"),
         ];
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../control/csi/testdata/control-text-vectors.json"
+        ))
+        .unwrap();
+        for case in vectors["ids"].as_array().unwrap() {
+            let volume = case["value"].as_str().unwrap();
+            // A newline terminates the first protocol command rather than belonging to a name.
+            if case["valid"] == false && !volume.contains('\n') && !volume.is_empty() {
+                for command in ["detach", "delete", "status", "device-info"] {
+                    lines.push(format!("{command} {volume}"));
+                }
+                lines.push(format!("attach {volume} {encoded_token} {encoded_handoff}"));
+                lines.push(format!(
+                    "detach-device {volume} 12345678-1234-1234-1234-123456789abc 1 2 3 259:1 4"
+                ));
+            }
+        }
+        for case in vectors["lifetimes"].as_array().unwrap() {
+            if case["valid"] == false {
+                let words: Vec<_> = case["words"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap())
+                    .collect();
+                lines.push(format!("detach-device v {}", words.join(" ")));
+            }
+        }
+        for command in [
+            "detach v extra",
+            "delete v extra",
+            "status v extra",
+            "device-info v extra",
+            "detach-device v",
+            "list extra",
+        ] {
+            lines.push(command.into());
+        }
         let domain = Arc::new(
             ClockDomain::new(
                 Arc::new(Clock::default()),

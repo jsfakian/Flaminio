@@ -309,3 +309,20 @@ func TestNodeNewMountWrongDeviceIsInternal(t *testing.T) {
 		t.Fatal("fd leak or unexpected unmount")
 	}
 }
+
+func FuzzDeviceTextScalars(f *testing.F) {
+	for _, seed := range []string{"/dev/ublkb0", "/dev/ublkb1048575", "/dev/ublkb1048576", "/dev/ublkb01", "259:42", "4294967296:1", "1:2:3", "-1:0"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		if validUblkPath(text) && !ublkPath.MatchString(text) {
+			t.Fatal("invalid path admitted")
+		}
+		if number, err := parseDeviceNumber(text); err == nil {
+			again, err := parseDeviceNumber(number.String())
+			if err != nil || number != again {
+				t.Fatal("device number round-trip changed value")
+			}
+		}
+	})
+}

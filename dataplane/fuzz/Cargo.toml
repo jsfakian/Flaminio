@@ -91,5 +91,29 @@ doc = false
 bench = false
 required-features = ["fuzzing"]
 
+[[bin]]
+name = "control_request"
+path = "fuzz_targets/control_request.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "device_record"
+path = "fuzz_targets/device_record.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "run_mark"
+path = "fuzz_targets/run_mark.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
 [patch.crates-io]
 libublk = { path = "../vendor/libublk" }
