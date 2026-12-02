@@ -69,6 +69,9 @@ struct Vol {
 /// Replication sessions on one replica store.
 pub struct ReplicaService<D: BlockDevice> {
     store: Store<D>,
+    /// One-shot fault at the real deletion/store boundary; absent from production builds.
+    #[cfg(test)]
+    pub(crate) delete_fault: Option<flaminio_store::StoreError>,
     core: ReplicaCore,
     vols: BTreeMap<Uuid, Vol>,
     /// Unsupported held inventories retain their durable chunks/fences, but open no session.
@@ -139,6 +142,8 @@ impl<D: BlockDevice> ReplicaService<D> {
     pub(crate) fn with_budget(store: Store<D>, budget: u32) -> Self {
         let mut s = Self {
             store,
+            #[cfg(test)]
+            delete_fault: None,
             core: ReplicaCore::with_budget(budget),
             vols: BTreeMap::new(),
             unsupported: BTreeMap::new(),
@@ -961,6 +966,10 @@ impl<D: BlockDevice> ReplicaService<D> {
         }
         let n = k.min(self.store.delete_batch_limit()).min(work.keys.len());
         if !work.keys.is_empty() {
+            #[cfg(test)]
+            if let Some(error) = self.delete_fault.take() {
+                return Err(format!("delete chunks: {error}"));
+            }
             self.store
                 .delete_chunks(&work.keys[work.keys.len() - n..])
                 .map_err(|e| format!("delete chunks: {e}"))?;
@@ -1024,7 +1033,12 @@ fn fill(reply: &mut Option<Reply>, req: u64, r: Result<(), StoreError>) {
                 *reply = Some(Reply::Send(Frame::Ok { req }));
             }
         }
-        Err(e) => *reply = Some(Reply::Close(e.to_string())),
+        Err(e) => {
+            if matches!(e, StoreError::OutOfSpace(_)) {
+                eprintln!("flaminio-node: local replica write failed: {e}");
+            }
+            *reply = Some(Reply::Close(e.to_string()));
+        }
     }
 }
 

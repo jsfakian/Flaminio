@@ -21,6 +21,7 @@ type fixtureDeviceFS struct {
 	openErr, statErr, seqErr error
 	active, closes, opens    int
 	readPaths                []string
+	trace                    *[]string
 }
 
 func newFixtureDeviceFS() *fixtureDeviceFS {
@@ -40,6 +41,9 @@ func (f *fixtureDeviceFS) readFile(path string) ([]byte, error) {
 	return f.sysfs, nil
 }
 func (f *fixtureDeviceFS) open(string) (openDevice, error) {
+	if f.trace != nil {
+		*f.trace = append(*f.trace, "open")
+	}
 	if f.openErr != nil {
 		return nil, f.openErr
 	}
@@ -58,6 +62,9 @@ func (f *fixtureOpenDevice) Close() error {
 		return errors.New("double close")
 	}
 	f.closed = true
+	if f.fs.trace != nil {
+		*f.fs.trace = append(*f.fs.trace, "close")
+	}
 	f.fs.active--
 	f.fs.closes++
 	return nil
@@ -155,9 +162,13 @@ type identityDataplane struct {
 	infoErr                error
 	attachErr              error
 	infoCalls, attachCalls int
+	trace                  *[]string
 }
 
 func (d *identityDataplane) DeviceInfo(context.Context, string) (DeviceIdentity, error) {
+	if d.trace != nil {
+		*d.trace = append(*d.trace, "device-info")
+	}
 	d.infoCalls++
 	if d.infoErr != nil {
 		return DeviceIdentity{}, d.infoErr
@@ -180,7 +191,7 @@ func seededProofNode(dp Dataplane, mnt Mounter, volume string) *Node {
 }
 
 func TestNodeIdentityChangeAndForeignMountHaveNoToolEffects(t *testing.T) {
-	for _, name := range []string{"diskseq", "generation", "first-epoch", "boot", "instance", "rdev", "path", "none", "starting", "stopping", "foreign-mount"} {
+	for _, name := range []string{"diskseq", "generation", "first-epoch", "boot", "instance", "rdev", "path", "volume", "none", "starting", "stopping", "foreign-mount"} {
 		t.Run(name, func(t *testing.T) {
 			first, next := fixtureIdentity("v"), fixtureIdentity("v")
 			mnt := newFakeMounter()
@@ -199,6 +210,8 @@ func TestNodeIdentityChangeAndForeignMountHaveNoToolEffects(t *testing.T) {
 				next.Rdev.Minor++
 			case "path":
 				next.Device = "/dev/ublkb2"
+			case "volume":
+				next.Volume = "w"
 			case "none":
 				next = DeviceIdentity{}
 			case "starting":
@@ -234,12 +247,15 @@ func TestNodeKeepsPinThroughFilesystemAndBlockEffects(t *testing.T) {
 	for _, raw := range []bool{false, true} {
 		mnt := newFakeMounter()
 		fs := mnt.devices.(*fixtureDeviceFS)
+		var trace []string
+		fs.trace = &trace
 		mnt.toolCheck = func() {
+			trace = append(trace, "tool")
 			if fs.active != 1 {
 				t.Fatalf("tool without held fd: active=%d", fs.active)
 			}
 		}
-		dp := &identityDataplane{identities: []DeviceIdentity{fixtureIdentity("v")}}
+		dp := &identityDataplane{identities: []DeviceIdentity{fixtureIdentity("v")}, trace: &trace}
 		n := seededProofNode(dp, mnt, "v")
 		dir := t.TempDir()
 		stage, target := filepath.Join(dir, "stage"), filepath.Join(dir, "target")
@@ -255,6 +271,33 @@ func TestNodeKeepsPinThroughFilesystemAndBlockEffects(t *testing.T) {
 		}
 		if fs.active != 0 || fs.opens != fs.closes {
 			t.Fatal("device fd leaked")
+		}
+		// Each effect uses two independent authoritative replies around the open, and
+		// every tool/check runs before Close. A later path never supplies expected identity.
+		var infos int
+		var opened bool
+		for _, event := range trace {
+			switch event {
+			case "device-info":
+				infos++
+			case "open":
+				if infos != 1 || opened {
+					t.Fatalf("open order: %v", trace)
+				}
+				opened = true
+			case "tool":
+				if infos != 2 || !opened {
+					t.Fatalf("tool before repeated identity: %v", trace)
+				}
+			case "close":
+				if infos != 2 || !opened {
+					t.Fatalf("close order: %v", trace)
+				}
+				infos, opened = 0, false
+			}
+		}
+		if infos != 0 || opened {
+			t.Fatalf("incomplete pin sequence: %v", trace)
 		}
 		// A foreign target is preserved on an idempotent retry, including raw block.
 		mnt.mounts[target] = "/dev/ublkb2"

@@ -395,6 +395,9 @@ pub(crate) fn log_output(o: &Output) {
             eprintln!("flaminio-io: deposed as the target of {volume}: it moved to another node")
         }
         Output::Detached { volume, .. } => eprintln!("flaminio-io: detached {volume}"),
+        Output::TargetFailed { volume, .. } => {
+            eprintln!("flaminio-io: stopping {volume}: local store failed")
+        }
         Output::Done { .. }
         | Output::LocalRead(_)
         | Output::Piece { .. }

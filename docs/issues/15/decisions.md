@@ -101,6 +101,20 @@ Multi-volume duration is measured over repeated complete finite-SIZE write/verif
 separate logs. A fixed SIZE alone cannot certify ten minutes; short overlap and completion gaps
 must fail the campaign rather than claim conformance. All physical measurements remain pending.
 
+### Acceptance findings — 2026-12-03
+
+- **A15-S5-OOS:** local replica space exhaustion must log the actual exhausted pool, as
+  S5/design require. An actual two-target, small-store fixture found no diagnostic. The store
+  remains healthy and reads still work; logging this error does not change ordinary replica
+  outage waiting or make a recoverable full pool a poisoned store.
+- **A15-S6-STORE-ERROR:** a terminal local store failure must fail both targets' writes, as
+  S6 and the author's settled decision require. A real device-write fault poisoned the store,
+  but both frontend operations stayed pending after request timeouts with a healthy clock and
+  fresh metadata. Handle terminal store failure through the existing generation-safe target
+  failure/teardown path. Ordinary disconnected-replica waiting and recoverable `OutOfSpace`
+  keep their existing replication semantics; a generic session `Close` is not a terminal-store
+  oracle. Regression tests must distinguish these cases.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

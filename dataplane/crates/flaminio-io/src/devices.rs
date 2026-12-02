@@ -100,6 +100,9 @@ pub(crate) struct Records {
     dir: PathBuf,
     _lock: File,
 }
+fn trusted_records_directory(directory: bool, uid: u32, mode: u32) -> bool {
+    directory && uid == 0 && mode & 0o7777 == 0o700
+}
 impl Records {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
         if let Some(parent) = dir.parent() {
@@ -121,7 +124,7 @@ impl Records {
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         }
         let m = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-        if !m.is_dir() || m.uid() != 0 || m.mode() & 0o7777 != 0o700 {
+        if !trusted_records_directory(m.is_dir(), m.uid(), m.mode()) {
             return Err(
                 "ublk records directory must be root-owned mode 0700 and not a symlink".into(),
             );
@@ -319,10 +322,74 @@ pub(crate) fn cleanup(
     asynchronous: bool,
     wait_deletes: bool,
 ) -> Result<(), String> {
+    cleanup_with(records, asynchronous, wait_deletes, &KernelCleanup)
+}
+
+/// The trusted cleanup policy is shared with the fake kernel; only kernel operations and
+/// time/waits differ. No cleanup authority or alternate root is exposed outside this module.
+trait CleanupOps {
+    type Control;
+    fn get(&self, id: u32, asynchronous: bool) -> Result<Self::Control, UblkError>;
+    fn info(&self, ctrl: &Self::Control) -> sys::ublksrv_ctrl_dev_info;
+    fn delete(
+        &self,
+        ctrl: Self::Control,
+        records: Arc<Records>,
+        asynchronous: bool,
+    ) -> Option<mpsc::Receiver<()>>;
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
+    fn wait(&self, receiver: mpsc::Receiver<()>, duration: Duration) -> bool;
+}
+struct KernelCleanup;
+impl CleanupOps for KernelCleanup {
+    type Control = UblkCtrl;
+    fn get(&self, id: u32, asynchronous: bool) -> Result<UblkCtrl, UblkError> {
+        existing(id, asynchronous)
+    }
+    fn info(&self, ctrl: &UblkCtrl) -> sys::ublksrv_ctrl_dev_info {
+        ctrl.dev_info()
+    }
+    fn delete(
+        &self,
+        ctrl: UblkCtrl,
+        records: Arc<Records>,
+        asynchronous: bool,
+    ) -> Option<mpsc::Receiver<()>> {
+        let id = ctrl.dev_info().dev_id;
+        if asynchronous {
+            delete_result(id, &records, ctrl.del_dev());
+            None
+        } else {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let result = init_control_ring().and_then(|_| ctrl.del_dev());
+                delete_result(id, &records, result);
+                let _ = tx.send(());
+            });
+            Some(rx)
+        }
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+    fn wait(&self, receiver: mpsc::Receiver<()>, duration: Duration) -> bool {
+        receiver.recv_timeout(duration).is_ok()
+    }
+}
+fn cleanup_with<K: CleanupOps>(
+    records: Arc<Records>,
+    asynchronous: bool,
+    wait_deletes: bool,
+    kernel: &K,
+) -> Result<(), String> {
     records
         .remove_temporaries()
         .map_err(|e| format!("remove record temporaries: {e}"))?;
-    let deadline = Instant::now() + CLEANUP_LIMIT;
+    let deadline = kernel.now() + CLEANUP_LIMIT;
     let mut pending = Vec::new();
     for id in records.ids()? {
         match records.read(id) {
@@ -335,7 +402,7 @@ pub(crate) fn cleanup(
     loop {
         let mut retry = Vec::new();
         for (id, record) in pending {
-            let ctrl = match existing(id, asynchronous) {
+            let ctrl = match kernel.get(id, asynchronous) {
                 Ok(ctrl) => ctrl,
                 Err(e) if absent(&e) => {
                     let _ = records.remove(id);
@@ -346,7 +413,7 @@ pub(crate) fn cleanup(
                     continue;
                 }
             };
-            let info = ctrl.dev_info();
+            let info = kernel.info(&ctrl);
             if record
                 .info
                 .as_ref()
@@ -360,23 +427,14 @@ pub(crate) fn cleanup(
                 retry.push((id, record));
                 continue;
             }
-            if asynchronous {
-                delete_result(id, &records, ctrl.del_dev());
-            } else {
-                let records = records.clone();
-                let (tx, rx) = mpsc::channel();
-                thread::spawn(move || {
-                    let result = init_control_ring().and_then(|_| ctrl.del_dev());
-                    delete_result(id, &records, result);
-                    let _ = tx.send(());
-                });
+            if let Some(rx) = kernel.delete(ctrl, records.clone(), asynchronous) {
                 deleting.push((id, rx));
             }
         }
         if retry.is_empty() {
             break;
         }
-        if Instant::now() >= deadline {
+        if kernel.now() >= deadline {
             for (id, _) in retry {
                 eprintln!(
                     "flaminio-io: recorded ublk {id} still not dead after 5 s; keeping record"
@@ -384,17 +442,14 @@ pub(crate) fn cleanup(
             }
             break;
         }
-        thread::sleep(
-            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        kernel.sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(kernel.now())),
         );
         pending = retry;
     }
     if wait_deletes {
         for (id, rx) in deleting {
-            if rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .is_err()
-            {
+            if !kernel.wait(rx, deadline.saturating_duration_since(kernel.now())) {
                 eprintln!("flaminio-io: ublk {id} still held open; keeping record");
             }
         }
@@ -405,6 +460,280 @@ pub(crate) fn cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "flaminio-record-acceptance-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+        fn records(&self) -> Arc<Records> {
+            // Policy tests below vary root ownership facts separately. This non-root fixture
+            // begins after directory admission and uses the real no-follow record I/O/flock.
+            let lock = File::open(&self.0).unwrap();
+            flaminio_uring::device::lock_exclusive(&lock).unwrap();
+            Arc::new(Records {
+                dir: self.0.clone(),
+                _lock: lock,
+            })
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn info(id: u32) -> sys::ublksrv_ctrl_dev_info {
+        sys::ublksrv_ctrl_dev_info {
+            dev_id: id,
+            nr_hw_queues: 2,
+            queue_depth: 128,
+            max_io_buf_bytes: 524288,
+            state: sys::UBLK_S_DEV_DEAD as u16,
+            ..Default::default()
+        }
+    }
+    fn record(id: u32) -> Record {
+        Record {
+            volume: "v".into(),
+            instance: 1,
+            generation: 1,
+            info: Some(recorded_info(info(id))),
+        }
+    }
+    struct FakeKernel {
+        base: Instant,
+        elapsed: Cell<Duration>,
+        devices: BTreeMap<u32, sys::ublksrv_ctrl_dev_info>,
+        query_errors: BTreeMap<u32, i32>,
+        delete_errors: BTreeMap<u32, i32>,
+        blocked: BTreeSet<u32>,
+        calls: RefCell<Vec<(String, u32)>>,
+        waits: RefCell<Vec<Duration>>,
+        held: RefCell<Vec<mpsc::Sender<()>>>,
+    }
+    impl FakeKernel {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                elapsed: Cell::new(Duration::ZERO),
+                devices: BTreeMap::new(),
+                query_errors: BTreeMap::new(),
+                delete_errors: BTreeMap::new(),
+                blocked: BTreeSet::new(),
+                calls: RefCell::new(Vec::new()),
+                waits: RefCell::new(Vec::new()),
+                held: RefCell::new(Vec::new()),
+            }
+        }
+    }
+    impl CleanupOps for FakeKernel {
+        type Control = sys::ublksrv_ctrl_dev_info;
+        fn get(&self, id: u32, _: bool) -> Result<Self::Control, UblkError> {
+            self.calls.borrow_mut().push(("get".into(), id));
+            if let Some(errno) = self.query_errors.get(&id) {
+                return Err(UblkError::OtherError(-errno));
+            }
+            self.devices
+                .get(&id)
+                .copied()
+                .ok_or(UblkError::OtherError(-libc::ENODEV))
+        }
+        fn info(&self, ctrl: &Self::Control) -> Self::Control {
+            *ctrl
+        }
+        fn delete(
+            &self,
+            ctrl: Self::Control,
+            records: Arc<Records>,
+            asynchronous: bool,
+        ) -> Option<mpsc::Receiver<()>> {
+            let id = ctrl.dev_id;
+            self.calls.borrow_mut().push(("delete".into(), id));
+            if self.blocked.contains(&id) {
+                assert!(!asynchronous);
+                let (tx, rx) = mpsc::channel();
+                self.held.borrow_mut().push(tx);
+                return Some(rx);
+            }
+            delete_result(
+                id,
+                &records,
+                self.delete_errors
+                    .get(&id)
+                    .map_or(Ok(0), |errno| Err(UblkError::OtherError(-errno))),
+            );
+            None
+        }
+        fn now(&self) -> Instant {
+            self.base + self.elapsed.get()
+        }
+        fn sleep(&self, duration: Duration) {
+            self.elapsed.set(self.elapsed.get() + duration);
+        }
+        fn wait(&self, receiver: mpsc::Receiver<()>, duration: Duration) -> bool {
+            self.waits.borrow_mut().push(duration);
+            if receiver.try_recv().is_ok() {
+                true
+            } else {
+                self.sleep(duration);
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn record_files_are_bounded_nofollow_exclusive_and_keep_foreign_targets_unchanged() {
+        use std::os::unix::fs::symlink;
+        let temp = Temp::new();
+        let records = temp.records();
+        let outside = temp.0.join("foreign");
+        fs::write(&outside, b"untouched").unwrap();
+        symlink(&outside, temp.0.join("83")).unwrap();
+        assert!(records.create(83, &record(83)).is_err());
+        assert!(records.read(83).is_err());
+        fs::remove_file(temp.0.join("83")).unwrap();
+        records.create(83, &record(83)).unwrap();
+        symlink(&outside, temp.0.join(".83.tmp")).unwrap();
+        records.update(83, &record(83)).unwrap();
+        assert!(records.read(83).unwrap().is_some());
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        fs::write(temp.0.join("84"), vec![b'1'; 4097]).unwrap();
+        assert!(records.read(84).unwrap().is_none());
+        for invalid in ["01", "-1", "1048576", "10000000"] {
+            fs::write(temp.0.join(invalid), b"malformed").unwrap();
+        }
+        let mut ids = records.ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, [83, 84]);
+        assert!(trusted_records_directory(true, 0, 0o40700));
+        for facts in [
+            (false, 0, 0o700),
+            (true, 1, 0o700),
+            (true, 0, 0o755),
+            (true, 0, 0o1700),
+        ] {
+            assert!(!trusted_records_directory(facts.0, facts.1, facts.2));
+        }
+        let second = File::open(&temp.0).unwrap();
+        assert!(flaminio_uring::device::lock_exclusive(&second).is_err());
+    }
+
+    #[test]
+    fn first_id_is_above_present_and_all_recorded_ids_and_respects_the_floor() {
+        let temp = Temp::new();
+        let records = temp.records();
+        let sysfs = temp.0.join("sysfs");
+        fs::create_dir(&sysfs).unwrap();
+        fs::write(sysfs.join("ublkc9"), b"").unwrap();
+        fs::write(temp.0.join("12"), b"malformed but reserves this id").unwrap();
+        fs::write(temp.0.join(".999.tmp"), b"ignored").unwrap();
+        assert_eq!(records.first_id(&sysfs, -1).unwrap(), 13);
+        assert_eq!(records.first_id(&sysfs, 20).unwrap(), 20);
+        fs::write(sysfs.join("ublkc1048575"), b"").unwrap();
+        assert_eq!(records.first_id(&sysfs, -1).unwrap(), MAX_ID + 1);
+        fs::remove_file(sysfs.join("ublkc1048575")).unwrap();
+        fs::write(temp.0.join("1048575"), b"unreadable record").unwrap();
+        assert_eq!(records.first_id(&sysfs, -1).unwrap(), MAX_ID + 1);
+    }
+
+    #[test]
+    fn cleanup_only_deletes_recorded_dead_matching_nonrecovery_devices() {
+        let temp = Temp::new();
+        let records = temp.records();
+        let mut kernel = FakeKernel::new();
+        for id in 0..15 {
+            records.create(id, &record(id)).unwrap();
+            kernel.devices.insert(id, info(id));
+        }
+        // Every identity field matters, with a matching recorded DEAD device as the control.
+        kernel.devices.get_mut(&1).unwrap().nr_hw_queues += 1;
+        kernel.devices.get_mut(&2).unwrap().queue_depth += 1;
+        kernel.devices.get_mut(&3).unwrap().max_io_buf_bytes += 1;
+        kernel.devices.get_mut(&4).unwrap().flags = 1 << 20;
+        kernel.devices.get_mut(&5).unwrap().owner_uid = 1;
+        kernel.devices.get_mut(&6).unwrap().owner_gid = 1;
+        kernel.devices.get_mut(&7).unwrap().flags = sys::UBLK_F_USER_RECOVERY as u64;
+        kernel.devices.get_mut(&8).unwrap().state = sys::UBLK_S_DEV_LIVE as u16;
+        kernel.devices.get_mut(&9).unwrap().dev_id = 90;
+        let mut unknown = record(10);
+        unknown.info = None;
+        records.update(10, &unknown).unwrap();
+        kernel.devices.remove(&11); // ENODEV removes only its record
+        kernel.query_errors.insert(12, libc::EIO);
+        kernel.delete_errors.insert(13, libc::EIO);
+        kernel.delete_errors.insert(14, libc::ENODEV);
+        kernel.devices.insert(99, info(99)); // unrecorded dead device never queried
+        fs::write(temp.0.join("01"), b"invalid name").unwrap();
+        fs::write(temp.0.join("15"), vec![b'1'; 4097]).unwrap();
+        let before: BTreeMap<_, _> = (1..=13)
+            .filter(|id| *id != 11)
+            .map(|id| (id, fs::read(temp.0.join(id.to_string())).unwrap()))
+            .collect();
+        cleanup_with(records.clone(), true, true, &kernel).unwrap();
+        let mut deleted: Vec<_> = kernel
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(op, _)| op == "delete")
+            .map(|(_, id)| *id)
+            .collect();
+        deleted.sort();
+        assert_eq!(deleted, [0, 13, 14]);
+        for id in [0, 11, 14] {
+            assert!(!temp.0.join(id.to_string()).exists());
+        }
+        for (id, bytes) in before {
+            assert_eq!(fs::read(temp.0.join(id.to_string())).unwrap(), bytes);
+        }
+        assert_eq!(kernel.elapsed.get(), CLEANUP_LIMIT);
+        assert!(
+            kernel
+                .calls
+                .borrow()
+                .iter()
+                .all(|(_, id)| *id != 99 && *id != 15)
+        );
+    }
+
+    #[test]
+    fn old_kernel_cleanup_has_one_aggregate_wait_and_preserves_blocked_delete_records() {
+        let temp = Temp::new();
+        let records = temp.records();
+        let mut kernel = FakeKernel::new();
+        for id in 0..3 {
+            records.create(id, &record(id)).unwrap();
+            kernel.devices.insert(id, info(id));
+            kernel.blocked.insert(id);
+        }
+        cleanup_with(records.clone(), false, true, &kernel).unwrap();
+        assert_eq!(
+            *kernel.waits.borrow(),
+            [CLEANUP_LIMIT, Duration::ZERO, Duration::ZERO]
+        );
+        assert_eq!(kernel.elapsed.get(), CLEANUP_LIMIT);
+        assert_eq!(records.ids().unwrap().len(), 3);
+        let temp = Temp::new();
+        let records = temp.records();
+        let mut kernel = FakeKernel::new();
+        records.create(1, &record(1)).unwrap();
+        kernel.devices.insert(1, info(1));
+        kernel.blocked.insert(1);
+        cleanup_with(records.clone(), false, false, &kernel).unwrap();
+        assert!(
+            kernel.waits.borrow().is_empty(),
+            "startup must never wait for DEL_DEV"
+        );
+        assert!(temp.0.join("1").exists());
+    }
     #[test]
     fn record_identity_and_kernel_release_parsers_are_bounded() {
         assert_eq!(parse_id("1048575"), Some(MAX_ID));

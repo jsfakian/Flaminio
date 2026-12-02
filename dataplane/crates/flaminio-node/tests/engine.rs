@@ -3367,6 +3367,58 @@ fn fake_meta_atomically_refuses_unsupported_batches() {
 }
 
 #[test]
+fn terminal_store_failure_preserves_held_and_submitted_device_work() {
+    use flaminio_node::engine::IoError;
+    for pipeline in [false, true] {
+        let mut h = Holding::new_with_pipelined(
+            if pipeline {
+                "failed-store-pipeline"
+            } else {
+                "failed-store-held"
+            },
+            pipeline,
+        );
+        h.engine.set_commit_target_bytes(0);
+        h.engine.set_commit_gather(Duration::ZERO);
+        h.write(721, 0, 4096);
+        h.engine.flush();
+        h.write(722, 64 << 10, 64 << 10);
+        h.engine.flush();
+        let submitted = h.engine.device().commits_in_flight();
+        assert_eq!(submitted, if pipeline { 2 } else { 1 });
+        assert_eq!(h.engine.service().store().holds_group(), !pipeline);
+        h.engine.device().fail_commit();
+        h.engine.turn();
+        assert!(h.engine.service().store().is_poisoned());
+        let mut out = test_outputs(&mut h.engine);
+        for _ in 0..4 {
+            h.engine.turn();
+            out.extend(test_outputs(&mut h.engine));
+        }
+        for op in [721, 722] {
+            assert_eq!(out.iter().filter(|o| matches!(o,
+                Output::Done { op: done, result: Err(IoError::StoreFailed), permit: None, .. }
+                    if *done == op
+            )).count(), 1, "{out:?}");
+        }
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Done { result: Ok(_), .. }))
+        );
+        // Only the failed commit's actual completion has retired. Other submitted I/O and
+        // any held Store group keep their ownership through target removal and later turns.
+        assert_eq!(h.engine.device().commits_in_flight(), submitted - 1);
+        assert_eq!(h.engine.service().store().holds_group(), !pipeline);
+        assert_eq!(h.engine.attachment_generation("v"), None);
+        if pipeline {
+            h.engine.device().complete();
+            h.engine.turn();
+            assert!(test_outputs(&mut h.engine).is_empty());
+        }
+    }
+}
+
+#[test]
 fn clock_quarantine_keeps_submitted_and_held_writes_until_their_real_completions() {
     use flaminio_node::clock::ClockFault;
     for pipeline in [false, true] {

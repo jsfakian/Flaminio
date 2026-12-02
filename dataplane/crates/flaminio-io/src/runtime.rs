@@ -19,6 +19,8 @@ use crate::devices::Rdev;
 use crate::ublk::{Event, Waiter};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+type WaitObserver = Box<dyn FnMut(Instant) -> Instant + Send>;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum State {
     Starting,
@@ -60,6 +62,18 @@ impl Entry {
     pub(crate) fn stopping(data: &mut EntryData) {
         data.state = State::Stopping;
         data.since.get_or_insert_with(Instant::now);
+    }
+    fn stopping_notice(data: &mut EntryData, now: Instant) -> bool {
+        if data
+            .since
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(300))
+            && !data.logged
+        {
+            data.logged = true;
+            true
+        } else {
+            false
+        }
     }
 }
 pub(crate) struct Registry {
@@ -313,6 +327,9 @@ impl Runtime {
                 }
                 | Output::Deposed {
                     volume, generation, ..
+                }
+                | Output::TargetFailed {
+                    volume, generation, ..
                 } => (volume, *generation),
                 _ => unreachable!("I/O output left router"),
             };
@@ -325,7 +342,7 @@ impl Runtime {
             };
             if let Some(entry) = entry {
                 crate::node::log_output(&output);
-                if matches!(output, Output::Deposed { .. }) {
+                if matches!(output, Output::Deposed { .. } | Output::TargetFailed { .. }) {
                     {
                         let mut data = entry.data.lock().expect("entry");
                         if data.state != State::Starting {
@@ -407,6 +424,9 @@ impl Runtime {
     }
     /// Capture and compare under registry -> entry; the waiter holds this Arc, never a later V.
     pub(crate) fn detach(&self, volume: &str, identity: Option<&Identity>) -> String {
+        self.detach_within(volume, identity, Duration::from_secs(30))
+    }
+    fn detach_within(&self, volume: &str, identity: Option<&Identity>, within: Duration) -> String {
         let (entry, already_stopped, held) = {
             let mut r = self.registry.lock().expect("registry");
             let Some(entry) = r.entries.get(volume).cloned() else {
@@ -445,7 +465,7 @@ impl Runtime {
         let data = entry.data.lock().expect("entry");
         let (data, _) = entry
             .ended
-            .wait_timeout_while(data, Duration::from_secs(30), |d| !d.ended)
+            .wait_timeout_while(data, within, |d| !d.ended)
             .expect("detach wait");
         if !data.ended {
             format!("error: {volume}: the device did not stop within 30 s")
@@ -466,15 +486,10 @@ impl Runtime {
         let r = self.registry.lock().expect("registry");
         for (volume, entry) in &r.entries {
             let mut data = entry.data.lock().expect("entry");
-            if data
-                .since
-                .is_some_and(|at| at.elapsed() >= Duration::from_secs(300))
-                && !data.logged
-            {
+            if Entry::stopping_notice(&mut data, Instant::now()) {
                 eprintln!(
                     "flaminio-io: {volume}: stopping for over 5 minutes; root detach required"
                 );
-                data.logged = true;
             }
         }
     }
@@ -519,6 +534,8 @@ pub(crate) struct Core<D: BlockDevice> {
     pub engine: Engine<D>,
     routes: HashMap<u64, Route>,
     next_op: u64,
+    #[cfg(test)]
+    before_piece: Option<Box<dyn FnOnce() + Send>>,
 }
 impl<D: BlockDevice> Deref for Core<D> {
     type Target = Engine<D>;
@@ -533,9 +550,23 @@ impl<D: BlockDevice> DerefMut for Core<D> {
 }
 impl<D: BlockDevice> Core<D> {
     fn outputs(&mut self, origin: Option<RawFd>) -> (Vec<Output>, Vec<Arc<EventFd>>) {
+        let outputs = self.engine.take_output();
+        self.route_outputs(outputs, origin)
+    }
+    fn route_outputs(
+        &mut self,
+        outputs: Vec<Output>,
+        origin: Option<RawFd>,
+    ) -> (Vec<Output>, Vec<Arc<EventFd>>) {
         let mut lifecycle = Vec::new();
         let mut wakes: Vec<Arc<EventFd>> = Vec::new();
-        for output in self.engine.take_output() {
+        #[cfg(test)]
+        if outputs.iter().any(|o| matches!(o, Output::Piece { .. }))
+            && let Some(pause) = self.before_piece.take()
+        {
+            pause();
+        }
+        for output in outputs {
             let (generation, op, event, last, permit) = match output {
                 Output::Done {
                     generation,
@@ -619,6 +650,8 @@ pub(crate) struct Node<D: BlockDevice> {
     pub core: Mutex<Core<D>>,
     pub runtime: Arc<Runtime>,
     pub eventfd: Arc<EventFd>,
+    #[cfg(test)]
+    waiting: Mutex<Option<WaitObserver>>,
 }
 impl<D: BlockDevice> Node<D> {
     pub(crate) fn new(engine: Engine<D>, runtime: Arc<Runtime>, eventfd: Arc<EventFd>) -> Self {
@@ -627,9 +660,13 @@ impl<D: BlockDevice> Node<D> {
                 engine,
                 routes: HashMap::new(),
                 next_op: 1,
+                #[cfg(test)]
+                before_piece: None,
             }),
             runtime,
             eventfd,
+            #[cfg(test)]
+            waiting: Mutex::new(None),
         }
     }
     pub(crate) fn pump(&self, origin: Option<RawFd>) {
@@ -736,7 +773,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                 std::process::exit(if result.is_ok() { 0 } else { 1 });
             })
     }
-    fn drive(&self, inputs: mpsc::Receiver<Input>) -> std::io::Result<()> {
+    pub(crate) fn drive(&self, inputs: mpsc::Receiver<Input>) -> std::io::Result<()> {
         let mut turn = Instant::now();
         let mut report = turn + Duration::from_secs(10);
         loop {
@@ -796,6 +833,13 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                 self.runtime.report();
                 report = Instant::now() + Duration::from_secs(10);
             }
+            #[cfg(test)]
+            let next = self
+                .waiting
+                .lock()
+                .expect("wait observer")
+                .as_mut()
+                .map_or(next, |observer| observer(next));
             self.eventfd
                 .wait(next.saturating_duration_since(Instant::now()))?;
         }
@@ -1014,5 +1058,1478 @@ mod tests {
             .unwrap()
             .unwrap();
         worker.join().unwrap();
+    }
+
+    fn held(id: u32) -> HeldDevice {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "flaminio-held-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        HeldDevice {
+            _file: file,
+            rdev: Rdev {
+                major: 259,
+                minor: id,
+            },
+            diskseq: 12,
+        }
+    }
+
+    fn live_node() -> (Arc<Node<flaminio_store::MemDevice>>, mpsc::Receiver<Input>) {
+        let fixture = Fixture::new();
+        let fd = Arc::new(EventFd::new().unwrap());
+        let wake = {
+            let fd = fd.clone();
+            Arc::new(move || fd.signal()) as Wake
+        };
+        let runtime = Runtime::new(
+            fixture.engine.clock_domain().clone(),
+            fixture.tx,
+            wake,
+            "01234567-89ab-cdef-0123-456789abcdef".into(),
+            7,
+            "fl-a".into(),
+            8,
+            Default::default(),
+            0,
+        );
+        let node = Arc::new(Node::new(fixture.engine, runtime.clone(), fd));
+        let access = node.clone() as Arc<dyn EngineAccess>;
+        runtime.access.set(Arc::downgrade(&access)).ok().unwrap();
+        (node, fixture.rx)
+    }
+
+    #[test]
+    fn concurrent_reservations_cannot_oversubscribe_and_late_starts_keep_their_slot() {
+        let (runtime, inputs) = runtime_with_inputs();
+        runtime.registry.lock().unwrap().limit = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(18));
+        let workers: Vec<_> = (0..17)
+            .map(|i| {
+                let runtime = runtime.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let volume = format!("v{i}");
+                    let proof = proof(&volume, 5, &NONCE);
+                    barrier.wait();
+                    runtime.reserve(&volume, proof)
+                })
+            })
+            .collect();
+        barrier.wait();
+        let mut reserved = Vec::new();
+        for worker in workers {
+            match worker.join().unwrap() {
+                Ok(mut r) => {
+                    r.begun = true;
+                    reserved.push(r);
+                }
+                Err(why) => assert!(why.contains(": limit:"), "{why}"),
+            }
+        }
+        assert_eq!(reserved.len(), 8);
+        let old = reserved.pop().unwrap().entry.clone();
+        // A caller timeout does not remove a device whose startup has begun.
+        drop(reserved);
+        assert_eq!(runtime.registry.lock().unwrap().entries.len(), 8);
+        old.data.lock().unwrap().state = State::Running;
+        assert!(runtime.reserve("next", proof("next", 5, &NONCE)).is_err());
+        runtime.remove(&old);
+        assert!(runtime.reserve("next", proof("next", 5, &NONCE)).is_ok());
+        assert!(
+            inputs.try_recv().is_err(),
+            "reservation cannot consult metadata"
+        );
+    }
+
+    #[test]
+    fn reservations_validate_claims_marks_and_names_before_slot_or_metadata() {
+        use crate::test_support::{credentials, token_key};
+        let (runtime, inputs) = runtime_with_inputs();
+        for volume in ["", "../v", "a b", &"a".repeat(129)] {
+            assert!(runtime.reserve(volume, proof("v", 5, &NONCE)).is_err());
+        }
+        assert!(runtime.reserve("w", proof("v", 5, &NONCE)).is_err());
+        let (token, handoff) = credentials("v", "fl-b", 5, 1, &NONCE);
+        let wrong_node = token_key()
+            .verify_handoff(
+                &token,
+                &handoff,
+                &NONCE,
+                flaminio_net::handoff::Purpose::Normal,
+            )
+            .unwrap();
+        assert!(runtime.reserve("v", wrong_node).is_err());
+        runtime.registry.lock().unwrap().marks.insert("v".into(), 5);
+        for epoch in [4, 5] {
+            assert!(
+                runtime
+                    .reserve("v", proof("v", epoch, &NONCE))
+                    .err()
+                    .unwrap()
+                    .contains(": epoch:")
+            );
+        }
+        assert!(runtime.registry.lock().unwrap().entries.is_empty());
+        assert!(inputs.try_recv().is_err());
+        let v = "a".repeat(128);
+        assert!(runtime.reserve(&v, proof(&v, 5, &NONCE)).is_ok());
+        assert!(runtime.reserve("v", proof("v", 6, &NONCE)).is_ok());
+    }
+
+    #[test]
+    fn list_bound_and_legacy_status_cover_all_entry_states() {
+        let runtime = runtime();
+        runtime.registry.lock().unwrap().limit = 16;
+        let mut reservations = Vec::new();
+        for i in 0..16 {
+            let name = format!("{i:02}{}", "v".repeat(126));
+            let mut r = runtime.reserve(&name, proof(&name, 5, &NONCE)).unwrap();
+            r.begun = true;
+            r.entry.data.lock().unwrap().state = State::Stopping;
+            reservations.push(r);
+        }
+        assert!(runtime.list().len() < 4096);
+        assert_eq!(runtime.status(None), "ok none");
+        for (i, state) in [State::Starting, State::Running, State::Stopping]
+            .into_iter()
+            .enumerate()
+        {
+            let entry = &reservations[i].entry;
+            let mut data = entry.data.lock().unwrap();
+            data.state = state;
+            data.id = Some(i as u32);
+            data.held = Some(held(i as u32));
+            drop(data);
+            assert!(runtime.status(Some(&entry.volume)).contains(state.name()));
+        }
+        assert_eq!(
+            runtime.status(None),
+            format!("ok {} /dev/ublkb1", reservations[1].entry.volume)
+        );
+        assert_eq!(runtime.status(Some("missing")), "ok none");
+    }
+
+    #[test]
+    fn exact_live_retry_returns_the_existing_device_and_cannot_restart_a_dead_target() {
+        let (node, inputs) = live_node();
+        let mut reservation = node.runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        reservation.begun = true;
+        reservation.entry.data.lock().unwrap().id = Some(83);
+        node.running(&reservation.entry, held(83), false)
+            .unwrap()
+            .consume();
+        assert_eq!(
+            node.runtime.existing_retry("v", &proof("v", 5, &NONCE)),
+            Some(Ok(83))
+        );
+        assert!(
+            node.runtime
+                .existing_retry("v", &proof("v", 6, &NONCE))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            inputs.try_recv().is_err(),
+            "retry must create no new engine start"
+        );
+        node.core.lock().unwrap().handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        assert!(
+            node.runtime
+                .existing_retry("v", &proof("v", 5, &NONCE))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn detach_waits_for_its_generation_with_both_final_stop_interleavings() {
+        for end_first in [false, true] {
+            let (node, _inputs) = live_node();
+            let mut r = node.runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+            r.begun = true;
+            let old = r.entry.clone();
+            old.data.lock().unwrap().id = Some(83);
+            node.running(&old, held(83), false).unwrap().consume();
+            if end_first {
+                node.device_ended(&old, true);
+            }
+            let runtime = node.runtime.clone();
+            let (tx, rx) = mpsc::channel();
+            let detach = std::thread::spawn(move || {
+                tx.send(runtime.detach("v", None)).unwrap();
+            });
+            if !end_first {
+                old.stops
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                // Stop/delete may block on its device thread; these locks remain available.
+                assert!(node.core.try_lock().is_ok());
+                assert!(node.runtime.registry.try_lock().is_ok());
+                assert!(node.runtime.list().contains("v stopping"));
+                assert!(node.runtime.reserve("w", proof("w", 5, &NONCE)).is_ok());
+                node.device_ended(&old, true);
+            }
+            let answered = if end_first {
+                Some(rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            } else {
+                None
+            };
+            let replacement = node.runtime.reserve("v", proof("v", 6, &NONCE)).unwrap();
+            assert_eq!(
+                answered.unwrap_or_else(|| rx.recv_timeout(Duration::from_secs(2)).unwrap()),
+                "ok"
+            );
+            detach.join().unwrap();
+            node.device_ended(&old, true); // duplicate finalization cannot touch new V
+            node.runtime.remove(&old);
+            assert!(Arc::ptr_eq(
+                &node.runtime.registry.lock().unwrap().entries["v"],
+                &replacement.entry
+            ));
+            assert!(!replacement.entry.data.lock().unwrap().detach);
+            assert_eq!(node.runtime.registry.lock().unwrap().running, 0);
+        }
+    }
+
+    #[test]
+    fn stopping_report_is_emitted_once_at_five_minutes_and_stale_deposition_is_ignored() {
+        let runtime = runtime();
+        let mut r = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        r.begun = true;
+        let old = r.entry.clone();
+        {
+            let mut data = old.data.lock().unwrap();
+            Entry::stopping(&mut data);
+            let since = data.since.unwrap();
+            assert!(!Entry::stopping_notice(
+                &mut data,
+                since + Duration::from_secs(299)
+            ));
+            assert!(Entry::stopping_notice(
+                &mut data,
+                since + Duration::from_secs(300)
+            ));
+            assert!(!Entry::stopping_notice(
+                &mut data,
+                since + Duration::from_secs(600)
+            ));
+        }
+        runtime.remove(&old);
+        let newer = runtime.reserve("v", proof("v", 6, &NONCE)).unwrap();
+        runtime.route(vec![Output::Deposed {
+            volume: "v".into(),
+            generation: old.generation,
+        }]);
+        assert_eq!(newer.entry.data.lock().unwrap().state.name(), "starting");
+        assert!(newer.entry.stops.lock().unwrap().try_recv().is_err());
+        assert!(newer.entry.answers.lock().unwrap().try_recv().is_err());
+    }
+
+    #[test]
+    fn detach_timeout_retains_the_stopping_entry_until_its_actual_final_stop() {
+        let (node, _inputs) = live_node();
+        let mut r = node.runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        r.begun = true;
+        r.entry.data.lock().unwrap().id = Some(83);
+        node.running(&r.entry, held(83), false).unwrap().consume();
+        // The private duration seam executes the actual 30-second timeout branch without
+        // adding thirty seconds to each hermetic test invocation.
+        for _ in 0..2 {
+            assert_eq!(
+                node.runtime.detach_within("v", None, Duration::ZERO),
+                "error: v: the device did not stop within 30 s"
+            );
+            assert!(node.runtime.list().contains("v stopping"));
+            assert!(r.entry.data.lock().unwrap().held.is_some());
+        }
+        assert!(node.core.try_lock().is_ok());
+        assert!(node.runtime.registry.try_lock().is_ok());
+        node.device_ended(&r.entry, true);
+        assert!(node.runtime.registry.lock().unwrap().entries.is_empty());
+        assert!(r.entry.data.lock().unwrap().held.is_none());
+    }
+
+    #[test]
+    fn ten_thousand_inputs_with_two_lock_contenders_keep_engine_wait_and_turns_bounded() {
+        let (node, inputs) = live_node();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let contenders: Vec<_> = (0..2)
+            .map(|_| {
+                let node = node.clone();
+                let stopped = stopped.clone();
+                std::thread::spawn(move || {
+                    while !stopped.load(Ordering::Acquire) {
+                        drop(node.core.lock().unwrap());
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..10_000 {
+            node.runtime.send(Input::Nop);
+        }
+        let worker_node = node.clone();
+        let worker = std::thread::spawn(move || worker_node.drive(inputs).unwrap());
+        let (tx, rx) = mpsc::channel();
+        node.runtime.send(Input::InspectLocal {
+            volume: "v".into(),
+            offset: 0,
+            len: 4096,
+            reply: tx,
+        });
+        let complete = rx.recv_timeout(Duration::from_secs(5));
+        node.runtime.send(Input::Stop);
+        worker.join().unwrap();
+        stopped.store(true, Ordering::Release);
+        for contender in contenders {
+            contender.join().unwrap();
+        }
+        assert!(
+            complete.is_ok(),
+            "input sentinel did not complete: {complete:?}"
+        );
+        let metrics = node.runtime.metrics.lock().unwrap();
+        assert!(
+            metrics.lock_wait < Duration::from_millis(100),
+            "lock wait {:?}",
+            metrics.lock_wait
+        );
+        assert!(
+            metrics.lateness < Duration::from_millis(100),
+            "turn lateness {:?}",
+            metrics.lateness
+        );
+    }
+
+    #[test]
+    fn remote_piece_is_routed_before_local_completion_while_the_engine_lock_is_paused() {
+        use flaminio_metaclient::pb;
+        use flaminio_net::frame::Frame;
+        use flaminio_node::engine::Io;
+        use flaminio_node::net::NetEvent;
+        let mut fixture = Fixture::unattached(Some(pb::Volume {
+            id: "v".into(),
+            size_bytes: 2 << 20,
+            chunk_bytes: 1 << 20,
+            replicas: 1,
+            min_isr: 1,
+            epoch: 5,
+            target: "fl-a".into(),
+            chunks: ["fl-a", "fl-b"]
+                .into_iter()
+                .map(|node| pb::ChunkMeta {
+                    replicas: vec![node.into()],
+                    isr: vec![node.into()],
+                    ..Default::default()
+                })
+                .collect(),
+        }));
+        fixture.engine.handle(Input::Attach {
+            volume: "v".into(),
+            generation: 1,
+            proof: fixture.proof.clone(),
+        });
+        assert!(
+            fixture
+                .drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { .. }))
+        );
+        // The real Target opens local req 1, then remote req 2/key 1. Its fake network
+        // peer answers the actual production input; no target or routing model is used.
+        fixture.engine.handle(Input::Net(NetEvent::Reply {
+            key: 1,
+            frame: Frame::Fenced {
+                req: 2,
+                uncertain: vec![(1, vec![])],
+            },
+        }));
+        fixture.drain();
+        let runtime = runtime();
+        let node = Arc::new(Node::new(
+            fixture.engine,
+            runtime,
+            Arc::new(EventFd::new().unwrap()),
+        ));
+        let (tx, rx) = smol::channel::unbounded();
+        node.core.lock().unwrap().submit(
+            1,
+            "v".into(),
+            Io::ReadDirect {
+                offset: (1 << 20) - 4096,
+                len: 8192,
+            },
+            tx,
+            Arc::new(EventFd::new().unwrap()),
+        );
+        node.pump(None);
+        let lr = match rx.try_recv().unwrap() {
+            Event::Local(lr) => lr,
+            _ => panic!("expected local half"),
+        };
+        let mut bytes = vec![0x99; 8192];
+        let plan = node
+            .core
+            .lock()
+            .unwrap()
+            .plan_local_read(&lr, &mut bytes[..4096])
+            .unwrap();
+        assert!(plan.reads().is_empty()); // new, known-zero local chunk
+        assert_eq!(&bytes[..4096], &[0; 4096]);
+        let (paused, pause) = mpsc::channel();
+        node.core.lock().unwrap().before_piece = Some(Box::new(move || {
+            paused.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }));
+        let remote_node = node.clone();
+        let remote = std::thread::spawn(move || {
+            let mut core = remote_node.core.lock().unwrap();
+            core.handle(Input::Net(NetEvent::Reply {
+                key: 1,
+                frame: Frame::Data {
+                    req: 6,
+                    data: vec![0x77; 4096],
+                },
+            }));
+            drop(core);
+            remote_node.pump(None);
+        });
+        pause.recv_timeout(Duration::from_secs(2)).unwrap();
+        let local_node = node.clone();
+        let (started, starting) = mpsc::channel();
+        let local = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let mut core = local_node.core.lock().unwrap();
+            core.local_read_done(&lr, Some(plan), true);
+            drop(core);
+            local_node.pump(None);
+        });
+        starting.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Deliberately never wait for local completion before the fixed pause releases.
+        remote.join().unwrap();
+        local.join().unwrap();
+        match rx.try_recv().unwrap() {
+            Event::Piece { at, data } => bytes[at..at + data.len()].copy_from_slice(&data),
+            _ => panic!("Done overtook the remote data"),
+        }
+        assert!(matches!(rx.try_recv().unwrap(), Event::Done(Ok(None))));
+        assert_eq!(&bytes[..4096], &[0; 4096]);
+        assert_eq!(&bytes[4096..], &[0x77; 4096]);
+        assert!(rx.try_recv().is_err());
+        assert!(node.core.lock().unwrap().no_routes());
+    }
+
+    #[test]
+    fn two_real_targets_share_commits_keep_same_tag_routes_and_discard_a_detached_generations_reads()
+     {
+        use flaminio_node::engine::Io;
+        use std::sync::atomic::AtomicUsize;
+        let mut fixture = Fixture::new();
+        let meta = fixture.metadata.clone();
+        {
+            let mut v = meta.lock().unwrap();
+            v.id = "w".into();
+        }
+        fixture.engine.handle(Input::Attach {
+            volume: "w".into(),
+            generation: 2,
+            proof: proof("w", 5, &NONCE),
+        });
+        assert!(
+            fixture.drain().iter().any(
+                |o| matches!(o, Output::Attached { volume, generation: 2, .. } if volume == "w")
+            )
+        );
+        let node = Node::new(fixture.engine, runtime(), Arc::new(EventFd::new().unwrap()));
+        let before = node.core.lock().unwrap().device().flushes();
+        let (vtx, vrx) = smol::channel::unbounded();
+        let (wtx, wrx) = smol::channel::unbounded();
+        let vwake = Arc::new(EventFd::new().unwrap());
+        let wwake = Arc::new(EventFd::new().unwrap());
+        {
+            let mut core = node.core.lock().unwrap();
+            core.add_arrivals(1, Arc::new(AtomicUsize::new(2)));
+            core.add_arrivals(2, Arc::new(AtomicUsize::new(3)));
+            assert_eq!(core.arrivals(), 5);
+            for (volume, generation, tx, wake, byte) in [
+                ("v", 1, vtx.clone(), vwake.clone(), 0x11),
+                ("w", 2, wtx.clone(), wwake.clone(), 0x22),
+            ] {
+                core.submit(
+                    generation,
+                    volume.into(),
+                    Io::Write {
+                        offset: 0,
+                        data: vec![byte; 4096].into(),
+                    },
+                    tx,
+                    wake,
+                );
+            }
+        }
+        node.pump(None);
+        assert_eq!(
+            node.core.lock().unwrap().device().flushes() - before,
+            1,
+            "both targets must share one durable commit"
+        );
+        assert!(matches!(vrx.try_recv().unwrap(), Event::Done(Ok(None))));
+        assert!(matches!(wrx.try_recv().unwrap(), Event::Done(Ok(None))));
+        {
+            let mut core = node.core.lock().unwrap();
+            core.submit(
+                1,
+                "v".into(),
+                Io::ReadDirect {
+                    offset: 0,
+                    len: 4096,
+                },
+                vtx.clone(),
+                vwake.clone(),
+            );
+            core.submit(
+                2,
+                "w".into(),
+                Io::Read {
+                    offset: 0,
+                    len: 4096,
+                },
+                wtx.clone(),
+                wwake.clone(),
+            );
+        }
+        node.pump(None);
+        let old = match vrx.try_recv().unwrap() {
+            Event::Local(lr) => lr,
+            _ => panic!("expected direct local read"),
+        };
+        let old_plan = node
+            .core
+            .lock()
+            .unwrap()
+            .plan_local_read(&old, &mut vec![0; 4096])
+            .unwrap();
+        assert!(
+            matches!(wrx.try_recv().unwrap(), Event::Done(Ok(Some(data))) if data == vec![0x22;4096])
+        );
+        node.core.lock().unwrap().handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        node.pump(None);
+        assert!(matches!(
+            vrx.try_recv().unwrap(),
+            Event::Done(Err(flaminio_node::engine::IoError::NotAttached))
+        ));
+        node.purge(1);
+        assert_eq!(node.core.lock().unwrap().arrivals(), 3);
+        {
+            let mut v = meta.lock().unwrap();
+            v.id = "v".into();
+            v.epoch = 6;
+        }
+        node.core.lock().unwrap().handle(Input::Attach {
+            volume: "v".into(),
+            generation: 3,
+            proof: proof("v", 6, &NONCE),
+        });
+        for _ in 0..12 {
+            let mut core = node.core.lock().unwrap();
+            while let Ok(input) = fixture.rx.try_recv() {
+                core.handle(input);
+            }
+            core.turn();
+            for output in core.take_output() {
+                if let Output::MarkEpoch {
+                    volume, generation, ..
+                } = output
+                {
+                    core.handle(Input::Marked { volume, generation });
+                }
+            }
+        }
+        {
+            let mut core = node.core.lock().unwrap();
+            assert_eq!(core.attachment_generation("v"), Some(3));
+            assert!(core.try_fast_read("v", 1, 0, 4096).is_none());
+            assert!(core.plan_local_read(&old, &mut vec![0; 4096]).is_err());
+            core.local_read_done(&old, Some(old_plan), true);
+            assert!(core.take_output().is_empty());
+            core.submit(
+                3,
+                "v".into(),
+                Io::Read {
+                    offset: 0,
+                    len: 4096,
+                },
+                vtx,
+                vwake,
+            );
+            core.submit(
+                2,
+                "w".into(),
+                Io::Read {
+                    offset: 0,
+                    len: 4096,
+                },
+                wtx,
+                wwake,
+            );
+        }
+        node.pump(None);
+        assert!(
+            matches!(vrx.try_recv().unwrap(), Event::Done(Ok(Some(data))) if data == vec![0x11;4096])
+        );
+        assert!(
+            matches!(wrx.try_recv().unwrap(), Event::Done(Ok(Some(data))) if data == vec![0x22;4096])
+        );
+        assert!(node.core.lock().unwrap().no_routes());
+        assert!(vrx.try_recv().is_err());
+        assert!(wrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn async_commits_follow_first_and_last_devices_and_sync_override() {
+        for sync in [false, true] {
+            let (node, _inputs) = live_node();
+            node.core
+                .lock()
+                .unwrap()
+                .set_commit_target_bytes(flaminio_node::engine::DEFAULT_COMMIT_TARGET_BYTES);
+            assert!(!node.core.lock().unwrap().holding());
+            let mut r = node.runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+            r.begun = true;
+            r.entry.data.lock().unwrap().id = Some(83);
+            node.running(&r.entry, held(83), sync).unwrap().consume();
+            assert_eq!(node.core.lock().unwrap().holding(), !sync);
+            node.device_ended(&r.entry, true);
+            assert!(!node.core.lock().unwrap().holding());
+            assert_eq!(node.runtime.registry.lock().unwrap().running, 0);
+        }
+    }
+
+    #[test]
+    fn gather_and_arrival_deadlines_armed_by_a_queue_wake_the_input_worker() {
+        use flaminio_node::engine::Io;
+        use flaminio_store::MemDevice;
+        use std::sync::atomic::AtomicUsize;
+
+        struct Worker {
+            node: Arc<Node<MemDevice>>,
+            resume: Option<mpsc::Sender<()>>,
+            thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+        }
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                if let Some(resume) = self.resume.take() {
+                    let _ = resume.send(());
+                }
+                self.node.runtime.send(Input::Stop);
+                let result = self.thread.take().unwrap().join();
+                if !std::thread::panicking() {
+                    result.unwrap().unwrap();
+                }
+            }
+        }
+
+        for (arriving, overdue) in [(0, false), (1, false), (0, true), (1, true)] {
+            let (node, inputs) = live_node();
+            let (waiting, waits) = mpsc::channel();
+            let (parked, parked_rx) = mpsc::channel();
+            let (resume, resumed) = mpsc::channel();
+            let eventfd = node.eventfd.clone();
+            let mut first_wait = true;
+            *node.waiting.lock().unwrap() = Some(Box::new(move |next| {
+                if std::mem::take(&mut first_wait) {
+                    // This is the real worker, before its real ppoll. Remove earlier
+                    // wakes before allowing the queue to arm its new deadline.
+                    eventfd.drain();
+                    parked.send(()).unwrap();
+                    resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+                    // Make that one stale wait outlast the wake bound. Only pump's
+                    // real eventfd signal can promptly advance the worker; later
+                    // waits use the production deadline unchanged.
+                    return Instant::now() + Duration::from_secs(2);
+                }
+                let _ = waiting.send((next, Instant::now()));
+                next
+            }));
+            let worker_node = node.clone();
+            let mut worker = Worker {
+                node: node.clone(),
+                resume: Some(resume),
+                thread: Some(std::thread::spawn(move || worker_node.drive(inputs))),
+            };
+            parked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (tx, rx) = smol::channel::unbounded();
+            let (initial_due, due, flushes) = {
+                let mut core = node.core.lock().unwrap();
+                core.set_async_commits(true);
+                core.set_commit_target_bytes(8 << 20);
+                core.set_commit_gather(Duration::from_millis(2));
+                // Land a two-write group so the next group's count target is two.
+                // One request on its own may correctly launch early by the count rule.
+                let (prime, primed) = smol::channel::unbounded();
+                for offset in [0, 64 << 10] {
+                    core.submit(
+                        1,
+                        "v".into(),
+                        Io::Write {
+                            offset,
+                            data: vec![0x33; 64 << 10].into(),
+                        },
+                        prime.clone(),
+                        Arc::new(EventFd::new().unwrap()),
+                    );
+                }
+                for _ in 0..3 {
+                    core.flush();
+                    core.outputs(None);
+                }
+                assert!(matches!(primed.try_recv(), Ok(Event::Done(Ok(None)))));
+                assert!(matches!(primed.try_recv(), Ok(Event::Done(Ok(None)))));
+                // Sample before arrivals can make an already-due gather report
+                // its extended deadline, and before copying the next write.
+                let due = core.next_wakeup();
+                core.add_arrivals(1, Arc::new(AtomicUsize::new(arriving)));
+                core.submit(
+                    1,
+                    "v".into(),
+                    Io::Write {
+                        offset: 128 << 10,
+                        data: vec![0x44; 64 << 10].into(),
+                    },
+                    tx,
+                    Arc::new(EventFd::new().unwrap()),
+                );
+                core.flush();
+                assert!(core.outputs(None).0.is_empty());
+                assert!(
+                    rx.try_recv().is_err(),
+                    "positive control must arm a held group"
+                );
+                (
+                    due,
+                    due + if arriving > 0 {
+                        Duration::from_millis(8)
+                    } else {
+                        Duration::ZERO
+                    },
+                    core.device().flushes(),
+                )
+            };
+            if overdue {
+                // Instrumentation or scheduling can let the deadline pass before
+                // pump or the worker runs. An immediate launch is then correct.
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+            node.pump(None);
+            let released = Instant::now();
+            worker.resume.take().unwrap().send(()).unwrap();
+            let awakened = waits.recv_timeout(Duration::from_millis(100));
+            let mut observed = None;
+            if awakened.is_ok() {
+                while Instant::now() < due + Duration::from_secs(1) {
+                    if node.core.lock().unwrap().device().flushes() > flushes {
+                        observed = Some(Instant::now());
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            // Stop only after recording the wake result: its own signal must not
+            // satisfy the queue-wake oracle. Drop also releases and joins on panic.
+            drop(worker);
+            let first = awakened.expect("queue signal must wake the worker within 100 ms");
+            assert!(first.1 - released < Duration::from_millis(100));
+            let at = observed.expect("input worker failed to release the armed group");
+            assert!(matches!(rx.try_recv(), Ok(Event::Done(Ok(None)))));
+            let planned: Vec<_> = std::iter::once(first).chain(waits.try_iter()).collect();
+            for &(next, sampled) in &planned {
+                let deadline = if sampled < initial_due {
+                    initial_due
+                } else {
+                    due
+                };
+                if sampled < deadline {
+                    assert!(
+                        next <= deadline,
+                        "worker must wait no later than its armed deadline"
+                    );
+                }
+            }
+            let late = at.saturating_duration_since(due);
+            eprintln!(
+                "acceptance: arrivals={arriving}, overdue={overdue}, worker wake {:?}, deadline lateness {late:?}, exact gather/arrival waits {}/{}",
+                first.1 - released,
+                planned.iter().any(|&(next, _)| next == initial_due),
+                planned.iter().any(|&(next, _)| next == due),
+            );
+            assert!(at >= due, "held group launched before its deadline");
+            assert!(
+                late < Duration::from_millis(100),
+                "deadline launch exceeded the engine bound: {late:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_socket_reports_each_state_and_quarantine_gates_new_conditional_detach() {
+        use crate::test_support::token_key;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let (node, inputs) = live_node();
+        let runtime = &node.runtime;
+        let (ctl, requests) = mpsc::channel();
+        let clock = crate::control::ClockControl {
+            domain: runtime.clock.clone(),
+            nonce: NONCE,
+            key: token_key(),
+        };
+        let command = |line: &str| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            writeln!(client, "{line}").unwrap();
+            crate::control::serve(server, &ctl, runtime, &clock);
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            answer.trim_end_matches('\n').to_string()
+        };
+        assert_eq!(command("status"), "ok none");
+        assert_eq!(command("device-info v"), "ok none");
+        let mut r = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        r.begun = true;
+        for state in [State::Starting, State::Running, State::Stopping] {
+            {
+                let mut data = r.entry.data.lock().unwrap();
+                data.state = state;
+                if state != State::Starting {
+                    data.id = Some(83);
+                    data.held = Some(held(83));
+                }
+            }
+            assert!(command("status v").starts_with(&format!("ok v {}", state.name())));
+            assert!(command("device-info v").starts_with(&format!(
+                "ok v {} 01234567-89ab-cdef-0123-456789abcdef 7 1 1",
+                state.name()
+            )));
+            assert_eq!(command("list"), format!("ok limit 8 v {}", state.name()));
+            assert_eq!(
+                command("status"),
+                if state == State::Running {
+                    "ok v /dev/ublkb83"
+                } else {
+                    "ok none"
+                }
+            );
+        }
+        let identity = "01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12";
+        r.entry.data.lock().unwrap().stopped = true;
+        assert_eq!(
+            command(&format!("detach-device v {identity}")),
+            "ok detached"
+        );
+        assert_eq!(command(&format!("detach-device v {identity}")), "ok absent");
+        let replacement = runtime.reserve("v", proof("v", 6, &NONCE)).unwrap();
+        assert_eq!(
+            command(&format!("detach-device v {identity}")),
+            "error: v: identity: stale attachment"
+        );
+        assert!(!replacement.entry.data.lock().unwrap().detach);
+        assert!(inputs.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+        runtime
+            .clock
+            .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+        for line in [
+            format!("detach-device v {identity}"),
+            "delete v".into(),
+            "detach v".into(),
+        ] {
+            assert_eq!(
+                command(&line),
+                "error: clock quarantined; operator restart required"
+            );
+        }
+        assert!(!replacement.entry.data.lock().unwrap().detach);
+        assert!(inputs.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_pool_exhaustion_logs_the_pool_and_affects_another_target() {
+        const CHILD: &str = "FLAMINIO_TEST_LOCAL_POOL_EXHAUSTION";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime::tests::local_pool_exhaustion_logs_the_pool_and_affects_another_target", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "fixture failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let logs = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                logs.lines().any(|line| line.contains("data clusters")),
+                "A15-S5-OOS: local exhaustion must log the pool that ran out; stderr was:\n{logs}"
+            );
+            return;
+        }
+        use flaminio_metaclient::pb;
+        use flaminio_node::engine::Io;
+        let mut f = Fixture::unattached(Some(pb::Volume {
+            id: "v".into(),
+            size_bytes: 1 << 30,
+            chunk_bytes: 1 << 30,
+            replicas: 1,
+            min_isr: 1,
+            epoch: 5,
+            target: "fl-a".into(),
+            chunks: vec![pb::ChunkMeta {
+                replicas: vec!["fl-a".into()],
+                isr: vec!["fl-a".into()],
+                ..Default::default()
+            }],
+        }));
+        f.engine.handle(Input::Attach {
+            volume: "v".into(),
+            generation: 1,
+            proof: f.proof.clone(),
+        });
+        assert!(
+            f.drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { .. }))
+        );
+        f.metadata.lock().unwrap().id = "w".into();
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            generation: 2,
+            proof: proof("w", 5, &NONCE),
+        });
+        assert!(
+            f.drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { volume, .. } if volume == "w"))
+        );
+        let capacity = f.engine.service().store().stats().data_clusters;
+        let cluster = f.engine.cluster_size();
+        let mut exhausted = false;
+        for i in 0..=capacity {
+            let op = 10_000 + i;
+            f.engine.handle(Input::Io {
+                volume: "v".into(),
+                generation: 1,
+                op,
+                io: Io::Write {
+                    offset: i * cluster,
+                    data: vec![0x11; 4096].into(),
+                },
+            });
+            let out = f.drain();
+            if !out
+                .iter()
+                .any(|o| matches!(o, Output::Done { op: done, result: Ok(_), .. } if *done == op))
+            {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(exhausted, "fixture did not exhaust its real data allocator");
+        let stats = f.engine.service().store().stats();
+        assert_eq!(stats.data_used, capacity);
+        f.engine.handle(Input::Io {
+            volume: "w".into(),
+            generation: 2,
+            op: 99_999,
+            io: Io::Write {
+                offset: 0,
+                data: vec![0x22; 4096].into(),
+            },
+        });
+        assert!(!f.drain().iter().any(|o| matches!(
+            o,
+            Output::Done {
+                op: 99_999,
+                result: Ok(_),
+                ..
+            }
+        )));
+        assert_eq!(f.engine.attachment_generation("v"), Some(1));
+        assert_eq!(f.engine.attachment_generation("w"), Some(2));
+        assert!(f.engine.clock_domain().status().is_healthy());
+        f.engine.service().store().fsck(false).unwrap();
+        for (volume, generation, offset, op) in [("v", 1, 0, 100_001), ("w", 2, cluster, 100_002)] {
+            f.engine.handle(Input::Io {
+                volume: volume.into(),
+                generation,
+                op,
+                io: Io::Read { offset, len: 4096 },
+            });
+        }
+        let out = f.drain();
+        assert!(out.iter().any(|o| matches!(o, Output::Done { op: 100_001, result: Ok(Some(data)), .. } if data == &vec![0x11;4096])));
+        assert!(out.iter().any(|o| matches!(o, Output::Done { op: 100_002, result: Ok(Some(data)), .. } if data == &vec![0;4096])));
+    }
+
+    #[test]
+    fn a_real_store_error_fails_both_targets_writes() {
+        use flaminio_node::engine::Io;
+        let mut f = Fixture::new();
+        f.metadata.lock().unwrap().id = "w".into();
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            generation: 2,
+            proof: proof("w", 5, &NONCE),
+        });
+        assert!(
+            f.drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { volume, .. } if volume == "w"))
+        );
+        f.engine.device().fail_after(Some(0));
+        for (volume, generation, op) in [("v", 1, 200_001), ("w", 2, 200_002)] {
+            f.engine.handle(Input::Io {
+                volume: volume.into(),
+                generation,
+                op,
+                io: Io::Write {
+                    offset: 4096,
+                    data: vec![0x44; 4096].into(),
+                },
+            });
+        }
+        let mut out = f.drain();
+        // Respect ordinary outage waiting: advance the actual qualified elapsed clock,
+        // feeding real timeout/heartbeat/refresh turns rather than forcing deposition.
+        for seconds in 1..=4 {
+            f.clock.ns.store(seconds * 1_000_000_000, Ordering::SeqCst);
+            out.extend(f.drain());
+            assert!(f.engine.clock_domain().status().is_healthy());
+        }
+        for op in [200_001, 200_002] {
+            assert!(out.iter().any(|o| matches!(o, Output::Done { op: done, result: Err(_), permit: None, .. } if *done == op)),
+                "A15-S6-STORE-ERROR: failed local store must fail both writes; op {op}, outputs {out:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_store_failure_keeps_completed_success_and_fails_each_pending_write_once() {
+        use flaminio_node::engine::{Io, IoError};
+        let mut f = Fixture::new();
+        f.metadata.lock().unwrap().id = "w".into();
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            generation: 2,
+            proof: proof("w", 5, &NONCE),
+        });
+        assert!(f.drain().iter().any(|o| matches!(
+            o, Output::Attached { volume, .. } if volume == "w"
+        )));
+        f.engine.handle(Input::Io {
+            volume: "v".into(),
+            generation: 1,
+            op: 200_004,
+            io: Io::Write {
+                offset: 4096,
+                data: vec![0x33; 4096].into(),
+            },
+        });
+        // Leave the durable success in the engine's output batch while the next writes fail.
+        f.engine.flush();
+        f.engine.device().fail_after(Some(0));
+        for (volume, generation, op) in [("v", 1, 200_005), ("w", 2, 200_006)] {
+            f.engine.handle(Input::Io {
+                volume: volume.into(),
+                generation,
+                op,
+                io: Io::Write {
+                    offset: 8192,
+                    data: vec![0x44; 4096].into(),
+                },
+            });
+        }
+        let mut out = f.drain();
+        out.extend(f.drain());
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(
+                    o,
+                    Output::Done {
+                        op: 200_004,
+                        result: Ok(_),
+                        permit: Some(_),
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        for (volume, generation, op) in [("v", 1, 200_005), ("w", 2, 200_006)] {
+            assert_eq!(out.iter().filter(|o| matches!(o,
+                Output::Done { generation: g, op: done, result: Err(IoError::StoreFailed), permit: None }
+                    if *g == generation && *done == op
+            )).count(), 1);
+            assert_eq!(out.iter().filter(|o| matches!(o,
+                Output::TargetFailed { volume: v, generation: g } if v == volume && *g == generation
+            )).count(), 1);
+        }
+    }
+
+    #[test]
+    fn terminal_store_failure_stops_only_the_captured_device_generation() {
+        let runtime = runtime();
+        let mut r = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        r.begun = true;
+        let old = r.entry.clone();
+        old.data.lock().unwrap().state = State::Running;
+        runtime.route(vec![Output::TargetFailed {
+            volume: "v".into(),
+            generation: old.generation,
+        }]);
+        assert_eq!(old.data.lock().unwrap().state.name(), "stopping");
+        assert!(!old.live.load(Ordering::SeqCst));
+        old.stops.lock().unwrap().try_recv().unwrap();
+        assert!(matches!(
+            old.answers.lock().unwrap().try_recv().unwrap(),
+            Output::TargetFailed { .. }
+        ));
+        runtime.remove(&old);
+        let newer = runtime.reserve("v", proof("v", 6, &NONCE)).unwrap();
+        runtime.route(vec![Output::TargetFailed {
+            volume: "v".into(),
+            generation: old.generation,
+        }]);
+        assert_eq!(newer.entry.data.lock().unwrap().state.name(), "starting");
+        assert!(newer.entry.stops.lock().unwrap().try_recv().is_err());
+        assert!(newer.entry.answers.lock().unwrap().try_recv().is_err());
+    }
+
+    #[test]
+    fn terminal_store_failure_cancels_prepared_and_unpublished_targets() {
+        use flaminio_node::engine::{Io, IoError};
+        for marked in [false, true] {
+            let mut f = Fixture::new();
+            f.metadata.lock().unwrap().id = "w".into();
+            f.engine.handle(Input::Attach {
+                volume: "w".into(),
+                generation: 2,
+                proof: proof("w", 5, &NONCE),
+            });
+            while let Ok(input) = f.rx.try_recv() {
+                f.engine.handle(input);
+            }
+            assert!(f.engine.take_output().iter().any(|o| matches!(
+                o,
+                Output::MarkEpoch { volume, generation: 2, .. } if volume == "w"
+            )));
+            // Queue actual local work, then fail its device. Marking W starts its Hello by
+            // settling that work; the fault must cancel W before that Hello can succeed.
+            f.engine.device().fail_after(Some(0));
+            f.engine.handle(Input::Io {
+                volume: "v".into(),
+                generation: 1,
+                op: 200_003,
+                io: Io::Write {
+                    offset: 4096,
+                    data: vec![0x44; 4096].into(),
+                },
+            });
+            if marked {
+                f.engine.handle(Input::Marked {
+                    volume: "w".into(),
+                    generation: 2,
+                });
+            }
+            let mut out = f.drain();
+            assert!(f.engine.service().store().is_poisoned());
+            assert_eq!(f.engine.service().volume_fence("w"), 0);
+            assert!(
+                f.engine
+                    .service()
+                    .store()
+                    .chunks()
+                    .iter()
+                    .all(|c| { c.key.volume != flaminio_node::volume_uuid("w") })
+            );
+            assert_eq!(f.engine.attachment_generation("v"), None);
+            assert_eq!(f.engine.attachment_generation("w"), None);
+            assert!(out.iter().any(|o| matches!(
+                o,
+                Output::AttachFailed { volume, generation: 2, .. }
+                    | Output::TargetFailed { volume, generation: 2 } if volume == "w"
+            )));
+            let calls = f.meta_calls.lock().unwrap().len();
+            f.engine.handle(Input::Marked {
+                volume: "w".into(),
+                generation: 2,
+            });
+            f.engine.handle(Input::Attach {
+                volume: "w".into(),
+                generation: 3,
+                proof: proof("w", 6, &NONCE),
+            });
+            out.extend(f.drain());
+            assert_eq!(f.meta_calls.lock().unwrap().len(), calls);
+            assert!(out.iter().any(|o| matches!(
+                o,
+                Output::AttachFailed { volume, generation: 3, .. } if volume == "w"
+            )));
+            assert_eq!(
+                out.iter()
+                    .filter(|o| matches!(
+                        o,
+                        Output::Done {
+                            op: 200_003,
+                            result: Err(IoError::StoreFailed),
+                            permit: None,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            assert!(!out.iter().any(|o| matches!(
+                o,
+                Output::Attached { .. }
+                    | Output::MarkEpoch { .. }
+                    | Output::Done { result: Ok(_), .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn an_ordinary_disconnected_last_isr_keeps_its_write_waiting() {
+        use flaminio_metaclient::pb;
+        use flaminio_node::{engine::Io, net::NetEvent};
+        let mut f = Fixture::unattached(Some(pb::Volume {
+            id: "v".into(),
+            size_bytes: 1 << 20,
+            chunk_bytes: 1 << 20,
+            replicas: 1,
+            min_isr: 1,
+            epoch: 5,
+            target: "fl-a".into(),
+            chunks: vec![pb::ChunkMeta {
+                replicas: vec!["fl-b".into()],
+                isr: vec!["fl-b".into()],
+                ..Default::default()
+            }],
+        }));
+        f.engine.handle(Input::Attach {
+            volume: "v".into(),
+            generation: 1,
+            proof: f.proof.clone(),
+        });
+        assert!(
+            f.drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { .. }))
+        );
+        f.engine.handle(Input::Net(NetEvent::Lost {
+            key: 1,
+            why: "ordinary disconnected peer".into(),
+        }));
+        f.engine.handle(Input::Io {
+            volume: "v".into(),
+            generation: 1,
+            op: 400_001,
+            io: Io::Write {
+                offset: 0,
+                data: vec![0x55; 4096].into(),
+            },
+        });
+        for seconds in 0..=4 {
+            f.clock.ns.store(seconds * 1_000_000_000, Ordering::SeqCst);
+            let out = f.drain();
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, Output::Done { op: 400_001, .. })),
+                "an ordinary last-ISR outage must keep waiting, not fail/ack: {out:?}"
+            );
+            assert_eq!(f.engine.attachment_generation("v"), Some(1));
+            assert!(f.engine.clock_domain().status().is_healthy());
+            f.engine.service().store().fsck(false).unwrap();
+        }
+    }
+
+    #[test]
+    fn deletion_turns_preserve_two_targets_io_heartbeats_and_renewed_leases() {
+        use flaminio_metaclient::Call;
+        use flaminio_net::{frame::Frame, session::Accepted, token::Claims};
+        use flaminio_node::{engine::Io, net::NetEvent};
+        const CHUNKS: usize = 1025;
+        // Five actual bounded deletion turns, on a sparse memory store with enough slots.
+        // Logical elapsed time exceeds the original lease. No physical timing is claimed.
+        let mut f = Fixture::configured(None, 64 << 30, Some(Duration::from_nanos(1)));
+        f.engine.handle(Input::Attach {
+            volume: "v".into(),
+            generation: 1,
+            proof: f.proof.clone(),
+        });
+        assert!(
+            f.drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { volume, .. } if volume == "v"))
+        );
+        f.metadata.lock().unwrap().id = "w".into();
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            generation: 2,
+            proof: proof("w", 5, &NONCE),
+        });
+        assert!(
+            f.drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { volume, .. } if volume == "w"))
+        );
+        let (replies, peer) = smol::channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 500,
+            replies,
+            accepted: Box::new(Accepted {
+                peer_node: "fl-b".into(),
+                req: 1,
+                epoch: 5,
+                session: 1,
+                claims: Claims {
+                    volume: "x".into(),
+                    epoch: 5,
+                    node: "fl-b".into(),
+                    issued_at: 0,
+                    first_epoch: 1,
+                },
+                size: (CHUNKS as u64) << 20,
+                chunk_size: 1 << 20,
+                chunks: (0..CHUNKS as u32).collect(),
+            }),
+        }));
+        assert!(matches!(
+            peer.try_recv(),
+            Ok(flaminio_node::replica::Reply::Send(Frame::Fenced { .. }))
+        ));
+        let (reply, answer) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "x".into(),
+            reply: reply.into(),
+        });
+        assert_eq!(f.engine.service().volume_fence("x"), u64::MAX);
+        f.meta_calls.lock().unwrap().clear();
+        let mut remaining = CHUNKS;
+        for step in 0..5 {
+            let before = f.engine.device().flushes();
+            let heartbeat_before = f
+                .meta_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, Call::NodeHeartbeat(_)))
+                .count();
+            f.clock
+                .ns
+                .store((step + 1) * 2_000_000_000, Ordering::SeqCst);
+            for (volume, generation, op, byte) in [
+                ("v", 1, 300_000 + step * 2, 0x11),
+                ("w", 2, 300_001 + step * 2, 0x22),
+            ] {
+                // W stays idle past its original lease, so its successful fast reads
+                // require peer heartbeats rather than leases refreshed by write replies.
+                if volume == "w" && step < 3 {
+                    continue;
+                }
+                f.engine.handle(Input::Io {
+                    volume: volume.into(),
+                    generation,
+                    op,
+                    io: Io::Write {
+                        offset: step * 4096,
+                        data: vec![byte; 4096].into(),
+                    },
+                });
+            }
+            // Exactly one turn: calling Fixture::drain would accidentally finish all five.
+            f.engine.turn();
+            while let Ok(input) = f.rx.try_recv() {
+                f.engine.handle(input);
+            }
+            f.engine.flush();
+            let out = f.engine.take_output();
+            for op in [300_000 + step * 2, 300_001 + step * 2] {
+                if op % 2 == 1 && step < 3 {
+                    continue;
+                }
+                assert!(out.iter().any(|o| matches!(o, Output::Done { op: done, result: Ok(None), permit: Some(_), .. } if *done == op)), "step {step}: {out:?}");
+            }
+            assert_eq!(
+                f.engine.device().flushes() - before,
+                2,
+                "one shared I/O commit and one delete commit per turn"
+            );
+            remaining = remaining.saturating_sub(256);
+            let disk_remaining = f
+                .engine
+                .service()
+                .store()
+                .chunks()
+                .iter()
+                .filter(|c| c.key.volume == flaminio_node::volume_uuid("x"))
+                .count();
+            assert_eq!(disk_remaining, remaining);
+            let heartbeat_after = f
+                .meta_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, Call::NodeHeartbeat(_)))
+                .count();
+            assert!(
+                heartbeat_after > heartbeat_before,
+                "node heartbeat stalled in delete step {step}"
+            );
+            for (volume, generation, expected) in
+                [("v", 1, 0x11), ("w", 2, if step < 3 { 0 } else { 0x22 })]
+            {
+                let fast = f
+                    .engine
+                    .try_fast_read(volume, generation, step * 4096, 4096)
+                    .expect("target lease was not renewed between deletion turns");
+                let mut bytes = vec![0; 4096];
+                let plan = f.engine.plan_fast_read(&fast, 0, &mut bytes).unwrap();
+                for read in plan.reads() {
+                    f.engine
+                        .device()
+                        .read_at(
+                            read.device_offset,
+                            &mut bytes[read.buf_offset..read.buf_offset + read.len],
+                        )
+                        .unwrap();
+                }
+                plan.verify(&bytes).unwrap();
+                assert_eq!(bytes, vec![expected; 4096]);
+                f.engine.finish_plan(plan);
+                f.engine
+                    .finish_fast_read(volume, generation, fast, true)
+                    .unwrap()
+                    .consume();
+            }
+            assert!(f.engine.clock_domain().status().is_healthy());
+            if remaining > 0 {
+                assert!(answer.try_recv().is_err());
+            }
+        }
+        assert_eq!(answer.try_recv().unwrap().unwrap(), CHUNKS);
+        assert_eq!(f.engine.attachment_generation("v"), Some(1));
+        assert_eq!(f.engine.attachment_generation("w"), Some(2));
     }
 }

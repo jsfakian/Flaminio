@@ -704,6 +704,12 @@ impl<D: BlockDevice> Store<D> {
         &self.dev
     }
 
+    /// True after a terminal device or consistency failure. Only reopening the store can
+    /// recover it; individual request errors, including exhausted pools, do not poison it.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Gives the device back, without checkpointing. Recovery on the next open is cheap.
     pub fn into_device(self) -> D {
         self.dev

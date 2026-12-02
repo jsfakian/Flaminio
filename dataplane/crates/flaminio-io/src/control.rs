@@ -307,6 +307,21 @@ mod tests {
             format!("attach v {encoded_token} {}", rawurl(&unknown)),
             format!("attach v {encoded_token} {encoded_handoff} 1 extra"),
         ];
+        let mut bad_token = token.clone();
+        *bad_token.last_mut().unwrap() ^= 1;
+        let mut bad_handoff = handoff.clone();
+        *bad_handoff.last_mut().unwrap() ^= 1;
+        lines.push(format!("attach v {} {encoded_handoff}", b64(&bad_token)));
+        lines.push(format!("attach v {encoded_token} {}", rawurl(&bad_handoff)));
+        for (volume, node, first, nonce) in [
+            ("w", "fl-a", 1, NONCE),
+            ("v", "fl-b", 1, NONCE),
+            ("v", "fl-a", 0, NONCE),
+            ("v", "fl-a", 1, [84; 32]),
+        ] {
+            let (token, handoff) = credentials(volume, node, 5, first, &nonce);
+            lines.push(format!("attach v {} {}", b64(&token), rawurl(&handoff)));
+        }
         let vectors: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../control/csi/testdata/control-text-vectors.json"
         ))

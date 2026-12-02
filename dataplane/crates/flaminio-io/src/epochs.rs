@@ -231,6 +231,302 @@ impl<F: MarkFs> RunMarks<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            Self(std::env::temp_dir().join(format!(
+                "flaminio-mark-order-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )))
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[derive(Default)]
+    struct Trace {
+        events: Vec<String>,
+        fail: Option<String>,
+    }
+    impl Trace {
+        fn step(&mut self, step: String) -> io::Result<()> {
+            self.events.push(step.clone());
+            if self.fail.as_ref() == Some(&step) {
+                // A one-shot failure also lets the real cleanup run.
+                self.fail = None;
+                return Err(io::Error::other(format!("injected {step}")));
+            }
+            Ok(())
+        }
+    }
+    struct RecordingFs(Rc<RefCell<Trace>>);
+    struct RecordingFile {
+        file: File,
+        trace: Rc<RefCell<Trace>>,
+        written: bool,
+    }
+    impl Write for RecordingFile {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if !self.written {
+                self.trace.borrow_mut().step("write".into())?;
+                self.written = true;
+            }
+            self.file.write(data)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+    impl RecordingFs {
+        fn step(&self, op: &str, path: &Path) -> io::Result<()> {
+            self.0.borrow_mut().step(format!("{op}:{}", path.display()))
+        }
+    }
+    impl MarkFs for RecordingFs {
+        type File = RecordingFile;
+        fn directory(&self, path: &Path) -> io::Result<bool> {
+            self.step("directory", path)?;
+            DiskFs.directory(path)
+        }
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            self.step("sync-directory", path)?;
+            DiskFs.sync_directory(path)
+        }
+        fn names(&self, path: &Path) -> io::Result<Vec<String>> {
+            DiskFs.names(path)
+        }
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            DiskFs.read(path)
+        }
+        fn unlink(&self, path: &Path) -> io::Result<()> {
+            self.step("unlink", path)?;
+            DiskFs.unlink(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Self::File> {
+            self.step("create-exclusive", path)?;
+            Ok(RecordingFile {
+                file: DiskFs.create(path)?,
+                trace: self.0.clone(),
+                written: false,
+            })
+        }
+        fn sync_file(&self, file: &Self::File) -> io::Result<()> {
+            self.0.borrow_mut().step("sync-file".into())?;
+            DiskFs.sync_file(&file.file)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.step("rename", to)?;
+            DiskFs.rename(from, to)
+        }
+    }
+
+    #[test]
+    fn mark_durability_has_every_directory_and_file_barrier_in_order() {
+        let temp = Temp::new();
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        let mut marks = RunMarks::with_fs(&temp.0, RecordingFs(trace.clone())).unwrap();
+        let dir = temp.0.join("epochs");
+        assert_eq!(
+            trace.borrow().events,
+            [
+                format!("directory:{}", temp.0.display()),
+                format!("sync-directory:{}", temp.0.parent().unwrap().display()),
+                format!("directory:{}", dir.display()),
+                format!("sync-directory:{}", temp.0.display()),
+            ]
+        );
+        let tmp = dir.join(".v.tmp");
+        fs::write(&tmp, "left over before rename").unwrap();
+        trace.borrow_mut().events.clear();
+        marks.persist("v", 17).unwrap();
+        assert_eq!(
+            trace.borrow().events,
+            [
+                format!("unlink:{}", tmp.display()),
+                format!("create-exclusive:{}", tmp.display()),
+                "write".into(),
+                "sync-file".into(),
+                format!("rename:{}", dir.join("v").display()),
+                format!("sync-directory:{}", dir.display()),
+            ]
+        );
+        assert_eq!(marks.snapshot().get("v"), Some(&17));
+        assert_eq!(fs::read(dir.join("v")).unwrap(), b"17\n");
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn each_persist_failure_leaves_no_temporary_or_acknowledged_mark_and_can_retry() {
+        for operation in [
+            "unlink",
+            "create-exclusive",
+            "write",
+            "sync-file",
+            "rename",
+            "sync-directory",
+        ] {
+            let temp = Temp::new();
+            let trace = Rc::new(RefCell::new(Trace::default()));
+            let mut marks = RunMarks::with_fs(&temp.0, RecordingFs(trace.clone())).unwrap();
+            let dir = temp.0.join("epochs");
+            let tmp = dir.join(".v.tmp");
+            let failure = match operation {
+                "write" | "sync-file" => operation.into(),
+                "unlink" | "create-exclusive" => format!("{operation}:{}", tmp.display()),
+                "rename" => format!("rename:{}", dir.join("v").display()),
+                _ => format!("sync-directory:{}", dir.display()),
+            };
+            trace.borrow_mut().fail = Some(failure);
+            let error = marks.persist("v", 17).unwrap_err();
+            assert!(
+                error.starts_with("run mark: injected"),
+                "{operation}: {error}"
+            );
+            assert!(!marks.snapshot().contains_key("v"), "{operation}");
+            assert!(!tmp.exists(), "{operation}");
+            // Directory sync may fail after rename. A retry in this process must still use
+            // the complete sequence, and reopening must conservatively retain that mark.
+            let reopened = RunMarks::open(&temp.0).unwrap();
+            if operation == "sync-directory" {
+                assert!(reopened.check("v", 17).is_err());
+            }
+            marks.persist("v", 18).unwrap();
+            assert_eq!(marks.snapshot().get("v"), Some(&18));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_removes_stray_temporaries_and_confines_bad_marks_to_their_volume() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = Temp::new();
+        drop(RunMarks::open(&temp.0).unwrap());
+        let dir = temp.0.join("epochs");
+        let outside = temp.0.join("outside");
+        fs::write(&outside, "do not touch").unwrap();
+        symlink(&outside, dir.join(".v.tmp")).unwrap();
+        fs::write(dir.join("bad"), "01\n").unwrap();
+        fs::write(dir.join("huge"), vec![b'1'; 4097]).unwrap();
+        symlink(&outside, dir.join("linked")).unwrap();
+        let marks = RunMarks::open(&temp.0).unwrap();
+        for volume in ["bad", "huge", "linked"] {
+            assert!(marks.check(volume, u64::MAX).is_err());
+        }
+        assert!(marks.check("other", 1).is_ok());
+        assert!(!dir.join(".v.tmp").symlink_metadata().is_ok());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(RunMarks::open(&temp.0).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp.0.join("link");
+        symlink(&temp.0, &link).unwrap();
+        assert!(RunMarks::open(&link).is_err());
+    }
+
+    #[test]
+    fn actual_attach_driver_acknowledges_only_a_complete_mark_and_tears_down_each_failed_generation()
+     {
+        use crate::runtime::{Node, Runtime};
+        use crate::test_support::Fixture;
+        use flaminio_node::engine::Input;
+        use flaminio_uring::EventFd;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        for operation in [
+            "success",
+            "unlink",
+            "create-exclusive",
+            "write",
+            "sync-file",
+            "rename",
+            "sync-directory",
+        ] {
+            let fixture = Fixture::unattached(None);
+            let fd = Arc::new(EventFd::new().unwrap());
+            let wake = {
+                let fd = fd.clone();
+                Arc::new(move || fd.signal()) as Arc<dyn Fn() + Send + Sync>
+            };
+            let runtime = Runtime::new(
+                fixture.engine.clock_domain().clone(),
+                fixture.tx,
+                wake,
+                "01234567-89ab-cdef-0123-456789abcdef".into(),
+                7,
+                "fl-a".into(),
+                8,
+                Default::default(),
+                0,
+            );
+            let node = Arc::new(Node::new(fixture.engine, runtime.clone(), fd));
+            let mut reservation = runtime.reserve("v", fixture.proof).unwrap();
+            reservation.begun = true;
+            let temp = Temp::new();
+            let trace = Rc::new(RefCell::new(Trace::default()));
+            let mut marks = RunMarks::with_fs(&temp.0, RecordingFs(trace.clone())).unwrap();
+            trace.borrow_mut().events.clear();
+            let dir = temp.0.join("epochs");
+            let tmp = dir.join(".v.tmp");
+            trace.borrow_mut().fail = match operation {
+                "success" => None,
+                "write" | "sync-file" => Some(operation.into()),
+                "unlink" | "create-exclusive" => Some(format!("{operation}:{}", tmp.display())),
+                "rename" => Some(format!("rename:{}", dir.join("v").display())),
+                _ => Some(format!("sync-directory:{}", dir.display())),
+            };
+            let worker_node = node.clone();
+            let worker = std::thread::spawn(move || worker_node.drive(fixture.rx).unwrap());
+            let result = crate::ublk::prepare_attachment(
+                &node,
+                &reservation.entry,
+                &mut marks,
+                Instant::now() + Duration::from_secs(2),
+            );
+            runtime.send(Input::Stop);
+            worker.join().unwrap();
+            let core = node.core.lock().unwrap();
+            if operation == "success" {
+                assert_eq!(result.unwrap(), 2 << 20);
+                assert_eq!(
+                    core.attachment_generation("v"),
+                    Some(reservation.entry.generation)
+                );
+                assert_eq!(marks.snapshot().get("v"), Some(&5));
+                assert_eq!(
+                    trace.borrow().events.last(),
+                    Some(&format!("sync-directory:{}", dir.display()))
+                );
+                assert!(
+                    !core.service().store().chunks().is_empty(),
+                    "positive control must execute Hello"
+                );
+            } else {
+                assert!(
+                    result.unwrap_err().starts_with("run mark: injected"),
+                    "{operation}"
+                );
+                assert!(
+                    runtime.registry.lock().unwrap().entries.is_empty(),
+                    "{operation}"
+                );
+                assert!(reservation.entry.data.lock().unwrap().ended, "{operation}");
+                assert_eq!(core.attachment_generation("v"), None, "{operation}");
+                assert!(
+                    core.service().store().chunks().is_empty(),
+                    "Hello escaped on {operation}"
+                );
+                assert!(!marks.snapshot().contains_key("v"), "{operation}");
+            }
+            assert!(!tmp.exists(), "{operation}");
+        }
+    }
 
     #[test]
     fn run_mark_codec_accepts_only_positive_canonical_epochs() {

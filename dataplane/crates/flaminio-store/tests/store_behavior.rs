@@ -308,6 +308,30 @@ fn delete_chunks_preflights_the_whole_batch_and_commits_once() {
 }
 
 #[test]
+fn sixteen_thousand_chunks_delete_in_exactly_sixty_four_bounded_commits() {
+    // Sparse memory backing qualifies the actual 16,384-key store path, not physical timing.
+    let dev = MemDevice::new(1 << 40);
+    Store::format(&dev, &options(16)).unwrap();
+    let mut store = Store::open(dev, StoreConfig::default()).unwrap();
+    let keys: Vec<_> = (0..16_384).map(key).collect();
+    for &key in &keys {
+        store.create_chunk(key, MIB, 16_384 * MIB, 7).unwrap();
+    }
+    store.fence(key(0).volume, u64::MAX).unwrap();
+    store.checkpoint().unwrap();
+    let before = store.device().flushes();
+    for batch in keys.chunks(256) {
+        store.delete_chunks(batch).unwrap();
+    }
+    assert_eq!(store.device().flushes() - before, 64);
+    assert!(store.chunks().is_empty());
+    store.fsck(false).unwrap();
+    let recovered = reopen(store);
+    assert!(recovered.chunks().is_empty());
+    recovered.fsck(false).unwrap();
+}
+
+#[test]
 fn multi_block_chunk_deletion_is_atomic_across_crashes() {
     let dev = MemDevice::new(8 << 30);
     Store::format(&dev, &options(16)).unwrap();

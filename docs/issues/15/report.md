@@ -152,6 +152,110 @@ Existing node, clock-handoff, lab-deletion, reference and failover-policy fixtur
 No lab, real block device or benchmark was run. Physical/kernel, raw-block restart, large-delete
 timing and S12 measurements remain pending. Root lint log: `/tmp/flaminio-15-u6-validation.log`.
 
+## Tests
+
+### Independent acceptance
+
+The independent test engineer exercised S1–S13 through production-shared private seams and
+reported two initial failures: **A15-S5-OOS** (missing local pool diagnostic) and
+**A15-S6-STORE-ERROR** (terminal poisoned store left both writes pending). The preserved
+pre-fix patch is `/tmp/flaminio-15-acceptance-before-fix.patch`, SHA-256
+`c0f3fffcb8b70e91fc42a6a82292c65cc41cc29745bfd377882f008c9eb6151b`.
+The fresh fix implementer reproduced both failures and fixed them without weakening the
+original acceptance tests.
+
+Added coverage includes concurrent admission, monotone paced IDs and ceilings, stale generations,
+cross-volume routes, a real split read paused under the router lock, MarkFs durability and
+failure teardown, tuple pins, trusted records/cleanup and both detach/stop interleavings.
+The deadline test observes the real worker wake and actual commit launch; MemDevice completion
+latency is not an io_uring completion-wake measurement. The 10,000-input/two-contender test
+checks the approved 100 ms bounds locally.
+
+Actual 1,025-chunk deletion runs five turns with another target's I/O and metadata heartbeats
+between turns. One target stays idle beyond its original five-second lease, and verified fast
+reads require peer-heartbeat renewal; the final two turns write both targets. A separate
+16,384-chunk Store test recovers empty after exactly 64 bounded commits. The delete-error retry
+uses an explicitly injected nonpoisoning OutOfSpace at the real delete boundary, since deleting
+does not allocate new pages. It retains pending fencing and retries on the same live Store.
+
+Temporary omissions/reorderings of file/directory sync, routing before unlock, delete-pending
+retention, timer wake, node heartbeat and target tick are caught. The initial continuous-write
+deletion fixture did not catch omitted target tick because writes renewed the lease; retaining
+an idle target strengthened that oracle. All mutations were restored. Ordinary disconnected
+last-ISR waiting remains a separate passing control.
+
+Affected Rust packages/Clippy, CSI tests, the 2,000-case crash campaign and the large-delete test
+pass apart from the two preserved failures before fixes. Hardware-only cases remain in Lab.
+Detailed evidence: `/tmp/flaminio-15-acceptance-handback.txt` and `/tmp/15-acceptance-*.log`.
+
+### Acceptance fixes
+
+**A15-S5-OOS resolved:** the replica service logs actual typed `OutOfSpace` with the exhausted
+pool. Its recoverable session behavior and healthy reads are retained.
+**A15-S6-STORE-ERROR resolved:** a read-only Store poison observation triggers the existing
+generation-safe target cleanup. A distinct local `TargetFailed` lifecycle event requests device
+shutdown outside Core. Pending writes fail once; prepared attachments and late marks cannot
+revive the failed target. This changes neither generic `Close` nor ISR outage waiting.
+
+Additional regressions cover prepared/unpublished targets, stale lifecycle generations, already
+completed durable success and held/pipelined commit ownership through actual completion.
+Delete fences, #83 clock rules and submitted buffers retain their existing lifetimes.
+Both original regression failures reproduce before the fixes and pass afterward, alongside the
+ordinary disconnected-last-ISR control. Final affected packages pass **230 tests**, with two
+existing native tests ignored and no failure exclusions. All-target Clippy and formatting pass.
+Logs: `/tmp/15-fix-before-{oos,store-error}.log`, `/tmp/15-fix-packages.log`,
+`/tmp/15-fix-clippy.log`; details `/tmp/15-fix-handback.txt`.
+
+### Main integration
+
+Merged `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` (PR #108, the fuzz toml lockfile update)
+without rewriting issue history. The integration commit is
+`7bdb3cf34cd4529c2186754c585c36c7fb2f934d`. No runtime base contract changed; the new review
+base is `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57`. W's reviewed head remains an ancestor.
+
+### Integrated validation
+
+`make lint test race hygiene contracts sim` passes, including 20,000 simulator seeds, all 194
+release model tests and both native handoff fixtures replaying all 72 actions. `make miri`
+passes both aligned-buffer strict-provenance tests; this does not cover syscall-driven code.
+Logs: `/tmp/flaminio-15-full-checks.log`, `/tmp/flaminio-15-final-miri.log`.
+
+The first ASan run exposed a scheduling assumption in the new deadline test: a correctly
+expired two-millisecond gather timer can launch immediately without recording a future wait.
+A fresh test engineer changed only the private test hook/oracle. A parked real wait independently
+observes the real queue signal, then the actual commit launch is checked against its deadline
+and the approved 100 ms bound. Future waits may be earlier maintenance turns; an expired
+deadline need not appear as a future wait. Cleanup releases and joins the worker on failure.
+The omitted-real-signal control still fails within 100 ms, and reinstating the old assertion
+fails on deliberately overdue but correctly handled timers. Normal, ASan/LSan and TSan focused
+runs pass without disabling sanitizer options. No production behavior changed.
+Evidence: `/tmp/15-deadline-handback.txt` and `/tmp/15-deadline-*.log`.
+The full rerun replaced the original sanitizer log; its failure excerpt is retained at
+`/tmp/flaminio-15-initial-sanitize-failure.txt`, and the complete deterministic old-oracle
+failure remains at `/tmp/15-deadline-control-old-exact-oracle.log`.
+After the private hook correction, `make lint test` passes again
+(`/tmp/flaminio-15-final-lint-test.log`). The full quick sanitizer rerun is recorded when it ends.
+
+## Lab
+
+No shared-lab or real-device campaign has run for this implementation. Local fake-backend,
+temporary-file, injected-fact and model tests do not qualify the following gates:
+
+| Gate | State |
+|---|---|
+| Two distinct verified volumes with at least ten minutes of measured concurrent completions; detach/depose one and retain the other | pending |
+| Node-fault campaign with roles swapped; unaffected volume verified before target failover | pending |
+| Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | pending |
+| Forced queue pre-loop, set-params and start failures, both copy modes, exit-before-delete and synchronous-delete fallback | pending |
+| Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | pending |
+| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | pending |
+| 16,384-chunk delete timing and concurrent I/O/heartbeat progress | pending |
+| Physical-host pinned A/B reads and writes, raw normalization, repetitions/spread and S12 bounds | pending |
+
+The conditional pre-6.9 volume-limit fallback has not been selected: it requires the specified
+6.8 gate result. #74 privilege separation and #75 QoS are not landed; their second-to-land
+obligations remain in the approved design. The PR must stay draft while these gates are pending.
+
 ## Review rounds
 
 ### Workflow increment — a26e892a8b7badf67bc200074c0905db1b221341
