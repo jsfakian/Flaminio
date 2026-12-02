@@ -115,6 +115,8 @@ round is not permission to re-review its unchanged scope after more work arrives
    - `## ADRs`: those relied on, and any proposed by the design
    Commit it with the docs the design lists (`docs/followups.md`,
    `docs/lab.md`, …) if not already in.
+   Transcribing completed results/checkpoints does not reopen their own review. A new
+   contract, accepted risk or operator instruction in those docs still needs delta review.
 7. **Only if the loop ended clear and conformance is PASS:**
    a. If the design proposed an ADR, set it to **Accepted** and add its
       row to `docs/adr/README.md`'s index; the design approval covered it.

@@ -32,8 +32,10 @@ Reviews are incremental. `report.md` records each focus/part's exact reviewed ba
 paths, completion and open finding IDs. The first pass covers unreviewed issue changes once;
 later fixes, tests, units, CI/lab corrections and resumed work use only that checkpoint's
 new diff. Unchanged parts carry their result forward, and completed unit reviews are not
-repeated as an aggregate final audit. The final gate requires coverage of every changed path
-and no open Low-or-worse findings; see the linked loop rules for checkpoint recovery.
+repeated as an aggregate final audit. The final gate requires coverage of implementation,
+test and contract changes and no open Low-or-worse findings. Transcribed check results and
+checkpoint bookkeeping do not recursively reopen their own review; new behavior, accepted
+risks and operator instructions still need delta review. See the loop rules for recovery.
 
 ## Conventions
 

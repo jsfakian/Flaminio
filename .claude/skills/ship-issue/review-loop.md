@@ -43,14 +43,18 @@ clearance and coverage are separate. An interrupted or partial review does not a
   from the delta. Disposition the prior open findings, then report new regressions.
 - **No delta:** carry the prior result forward without another reviewer. Open findings stay
   open until a changed, reviewed fix resolves them.
+- **Bookkeeping:** append completed review/check/conformance results and their checkpoints
+  without recursively reviewing that record. This covers evidence transcription only;
+  new behavior, contracts, accepted risks or operator instructions require a delta review.
 - **Resume:** verify the recorded head is an ancestor of the new head. After rewritten history,
   recover equivalent reviewed coverage with `git range-diff`; record any coverage that cannot
   be recovered and review that gap explicitly, including integration with changed base
   contracts. Equivalent issue patches do not establish that changed callees remain compatible.
   Do not silently restart a full review.
 
-A loop is clear only when all required focuses cover the final changed paths and no Low-or-
-worse finding remains. The report's checkpoint is the authority for the next brief.
+A loop is clear only when all required focuses cover the implementation, tests and contract
+changes and no Low-or-worse finding remains. Bookkeeping cites its completed evidence.
+The report's checkpoint is the authority for the next brief.
 
 ## Rounds
 
