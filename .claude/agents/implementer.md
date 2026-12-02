@@ -29,6 +29,8 @@ with the smallest change, and add a regression test for each that fails
 without the fix; touch nothing else. Prefer removing a rule or mechanism
 to guarding it. If you're confident a finding is wrong, say so plainly in
 your summary instead of ignoring it.
+Preserve the report's review checkpoints and identify the new fix commit/files so the next
+review covers only that delta; do not reset coverage or refactor already-reviewed scope.
 
 Process (building from the design):
 1. Read your scope's sections of `docs/issues/<n>/design.md` and the rules

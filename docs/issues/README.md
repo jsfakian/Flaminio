@@ -28,6 +28,13 @@ checks, which need the shared lab and can take hours, run later on request
 Approvals are recorded in `decisions.md`, under `## Approvals`, with the date. Nothing is
 implemented before both the spec and the design are approved.
 
+Reviews are incremental. `report.md` records each focus/part's exact reviewed base/head,
+paths, completion and open finding IDs. The first pass covers unreviewed issue changes once;
+later fixes, tests, units, CI/lab corrections and resumed work use only that checkpoint's
+new diff. Unchanged parts carry their result forward, and completed unit reviews are not
+repeated as an aggregate final audit. The final gate requires coverage of every changed path
+and no open Low-or-worse findings; see the linked loop rules for checkpoint recovery.
+
 ## Conventions
 
 - **Branch:** `issue/<n>-<short-slug>`, from an up-to-date `origin/main`, checked out in the

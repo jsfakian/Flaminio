@@ -1,12 +1,12 @@
 ---
 name: ship-spec
 description: >-
-  Implement an approved docs/issues/<n>/design.md end to end and
+  Implement an approved docs/issues/NUMBER/design.md end to end and
   unattended (implementation and its tests, a code-review +
   security-review loop that fixes findings and reviews again until clear,
   a conformance check against the spec), then open a draft PR.
   With "lab", run the design's lab checks, record them and mark the PR
-  ready. Third and final stage of the issue -> spec -> design -> ship
+  ready. Third and final stage of the issue, spec, design and ship
   pipeline. Use only after a human has approved both spec and design.
 ---
 

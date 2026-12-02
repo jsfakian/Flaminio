@@ -1,10 +1,10 @@
 ---
 name: issue-to-spec
 description: >-
-  Turn a GitHub issue (#n) into docs/issues/<n>/intent.md and spec.md
+  Turn a GitHub issue (#n) into docs/issues/NUMBER/intent.md and spec.md
   (terms, the invariant, numbered rules S1…Sn, tests) via the planner
-  agent, review it in a loop until clear, then stop for human approval. First stage of the issue -> spec ->
-  design -> ship pipeline. Use when asked to spec out, scope, or plan an
+  agent, review it in a loop until clear, then stop for human approval. First stage of the issue,
+  spec, design and ship pipeline. Use when asked to spec out, scope, or plan an
   issue before implementing it.
 ---
 
@@ -39,6 +39,8 @@ commits, resuming): `docs/issues/README.md`.
    same `planner` (SendMessage), so it keeps what it has read; settled
    choices go to `docs/issues/<n>/decisions.md` under `## Choices`
    (create it in the style of `docs/issues/14/decisions.md`).
+   Record exact reviewed SHAs and scope in `report.md`; follow-up and resumed reviews use
+   only the delta from that completed checkpoint, with affected code/contracts as context.
 7. Show the spec's full content in the conversation, with the loop's
    rounds (findings by severity, what changed) and anything left open.
 8. **Stop.** Ask whether the spec is approved as written or needs

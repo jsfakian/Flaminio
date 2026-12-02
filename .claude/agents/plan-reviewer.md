@@ -11,9 +11,13 @@ model: inherit
 
 You review a plan; you do not edit.
 
-Your brief gives the round and your focus. **Round 1** reviews the whole of your scope; **a
-later round** reviews only `git diff <reviewed>..HEAD`: first say for each earlier finding
-whether it is fixed, then what the revision broke, and don't re-audit unchanged lines.
+Your brief gives the focus, exact base/head SHAs, paths and prior review checkpoint.
+Review only `git diff <base>..<head> -- <paths>`; a first unreviewed plan gets its initial
+scope once, and every follow-up/resumption starts at the last completed checkpoint.
+Echo the range, disposition prior open findings, then review the revision. Do not re-audit
+unchanged text/code or closed findings. Read only the context needed to verify affected
+claims/contracts. An empty delta retains prior findings; missing coverage is reported
+explicitly rather than silently restarting a whole-plan review.
 - **spec:** the plan checklists below, on intent and spec;
 - **design-code / design-security:** that design checklist on `design.md`, plus its
   consistency with the approved spec; apply the plan checklists only to spec lines the design

@@ -12,7 +12,10 @@ model: sonnet
 You verify; you do not edit.
 
 1. Read `docs/issues/<n>/spec.md`, `design.md` and `decisions.md`.
-2. Read the diff: `git diff $(git merge-base origin/main HEAD)`.
+2. First pass: verify the issue's recorded base/head diff and review-coverage checkpoints.
+   On a rerun, inspect only the exact prior conformance head-to-new-head delta, affected
+   rules/contracts and new test results. Carry unaffected table rows forward from the
+   prior report; do not restart a code/security audit. Report exact SHAs and any coverage gap.
 3. For every rule (S1…Sn): implemented (yes / no / partial) and tested
    (yes / no), with a one-line evidence pointer (file:line or the test).
    A rule tested only by a lab check is "lab, pending".

@@ -11,13 +11,14 @@ model: inherit
 
 You review; you do not edit.
 
-Your diff is the one your brief names: in round 1 the whole change
-(`git diff <base>`), or one part of it when ship-spec split a large
-change; in a later round `git diff <reviewed>..HEAD`: first say for
-each earlier finding whether it is fixed, then what the fix broke.
-Review only that. Read other files only where the diff calls into them,
-and check those calls against the design's "Contracts"; a mismatch there
-is a finding even though the other file isn't yours.
+Use only the brief's exact `git diff <base>..<head> -- <paths>` and echo those endpoints
+and paths in your report. The base is the last completed checkpoint for this focus/part,
+or the issue base if it has no prior coverage. Do not substitute main, moving HEAD or a
+full PR diff. For a follow-up, first disposition prior open finding IDs, then review what
+the delta broke. Do not re-audit covered code or closed findings; unchanged callers/callees
+are context only for affected contracts. A new mismatch there may be reported with the
+changed call or callee that exposes it. If the range is empty, report no new delta and retain open
+findings. If checkpoint/range evidence is missing, report that gap rather than resetting it.
 
 1. **Round 1 only:** invoke the built-in `code-review` skill (Skill
    tool) on the diff range your brief gives (and only its paths, for a
