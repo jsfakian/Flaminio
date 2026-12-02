@@ -719,13 +719,17 @@ except (ValueError,AssertionError): sys.exit("load did not cover the replica sto
 
 # node up|down|status [VM selector, default all]: the data VMs' nodes, replicas only.
 cmd_node() {
-    local action=${1:-status} vm
-    for vm in $(vms_of "${2:-all}"); do
+    local action=${1:-status} vm env selected
+    selected=$(vms_of "${2:-all}") || return
+    for vm in $selected; do
         case "$action" in
-            up) ENV_VARS=$(node_env "$vm") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" up ;;
+            up)
+                env=$(node_env "$vm") || return
+                ENV_VARS=$env run_on_vm "$vm" "$SCRIPTS/guest/node.sh" up || return
+                ;;
             down | status)
                 [[ $action == status ]] && log "$vm"
-                run_on_vm "$vm" "$SCRIPTS/guest/node.sh" "$action"
+                run_on_vm "$vm" "$SCRIPTS/guest/node.sh" "$action" || return
                 ;;
             *) die "usage: node up|down|status [VM]" ;;
         esac
@@ -736,7 +740,7 @@ cmd_node() {
 # deletes its replicas too, and waits for its tombstone to go (delete_volume).
 cmd_vol() {
     valid_id "$VOL" || die "invalid volume id"
-    local out vm rc
+    local out vm rc env
     case "${1:-show}" in
         create)
             out=$(metactl "$VM_A" "$VM_A" create "$VOL" "$VOL_SIZE" 2 1 "$VOL_CHUNK")
@@ -746,7 +750,7 @@ cmd_vol() {
             valid_id "$VOL" || die "invalid volume id"
             vm=$(vms_of "${2:-a}")
             valid_id "$vm" || die "select one target node"
-            run_on_vm "$vm" "$SCRIPTS/guest/node.sh" challenge >/dev/null
+            run_on_vm "$vm" "$SCRIPTS/guest/node.sh" challenge >/dev/null || return
             # The volume moves: the other nodes let go of it first (best effort: a node that
             # is down lets go anyway, and a newer epoch deposes it).
             local other
@@ -754,9 +758,10 @@ cmd_vol() {
                 [[ $other == "$vm" ]] && continue
                 ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$other" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || true
             done
-            out=$(metactl "$VM_A" "$VM_A" attach "$VOL" "$vm")
+            out=$(metactl "$VM_A" "$VM_A" attach "$VOL" "$vm") || return
             log "attached $VOL to $vm at epoch $(jq -r .volume.epoch <<<"$out")"
-            ENV_VARS="$(guest_env "VOLUME=$VOL") $(node_env "$vm")" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" attach
+            env=$(node_env "$vm") || return
+            ENV_VARS="$(guest_env "VOLUME=$VOL") $env" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" attach
             ;;
         detach)
             vm=$(vms_of "${2:-a}")
@@ -849,10 +854,12 @@ ensure_nodes() {
 }
 
 wait_isr_full() {
-    local start=$SECONDS
-    while [[ $(vol_degraded) != 0 ]]; do
+    local start=$SECONDS degraded
+    while true; do
+        degraded=$(vol_degraded) || return
+        [[ $degraded != 0 ]] || return 0
         ((SECONDS - start < ${1:-900})) || die "ISR not full after ${1:-900} s"
-        sleep 5
+        sleep 5 || return
     done
 }
 
@@ -1751,7 +1758,7 @@ delete_volume() {
     local vol=$1 format=${2:-} stopped vm out rc start pending="" node
     valid_id "$vol" || die "'$vol' is not a volume id"
     # Detached everywhere, before the metadata service forgets where it is attached.
-    stopped=$(detach_all "$vol")
+    stopped=$(detach_all "$vol") || return
     rc=0
     meta_retry delete "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
@@ -1872,18 +1879,23 @@ cmd_vol_confirm() {
 # Every reset formats NODE's store and starts it again (write_volume), even after a raw run: so
 # wbench is deleted first, while NODE still holds its replicas, and nothing else may be there.
 write_reset() {
-    local node=$1 side=$2 rf=$3 host
-    host=$(vmvar "$node" HOST)
-    ENV_VARS=$(node_env "$node") run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
+    local node=$1 side=$2 rf=$3 host env
+    host=$(vmvar "$node" HOST) || return
+    env=$(node_env "$node") || return
+    ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
     # A connection lost mid-run can leave fio running in the VM.
-    vssh "$node" "sudo pkill -x fio; while pgrep -x fio >/dev/null; do sleep 1; done" || true
-    delete_wbench "$node"
-    cmd_node down "$(vms_of "$node")" >/dev/null
-    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" discard 2>/dev/null
-    ENV_VARS="IMAGE=$LIBVIRT_POOL_PATH/$node-data.img" run_on_host "$host" "$SCRIPTS/host/reset-disk.sh" reset
-    sleep "${IDLE:-300}"
-    host_drop_caches "$node"
-    [[ $side == flaminio ]] && write_volume "$node" "$rf"
+    vssh "$node" 'set -e; sudo pkill -x fio || test "$?" -eq 1
+        while true; do
+            rc=0; pgrep -x fio >/dev/null || rc=$?
+            case $rc in 0) sleep 1 ;; 1) break ;; *) exit "$rc" ;; esac
+        done' || return
+    delete_wbench "$node" || return
+    cmd_node down "$(vms_of "$node")" >/dev/null || return
+    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" discard 2>/dev/null || return
+    ENV_VARS="IMAGE=$LIBVIRT_POOL_PATH/$node-data.img" run_on_host "$host" "$SCRIPTS/host/reset-disk.sh" reset || return
+    sleep "${IDLE:-300}" || return
+    host_drop_caches "$node" || return
+    if [[ $side == flaminio ]]; then write_volume "$node" "$rf" || return; fi
     return 0
 }
 
@@ -1898,7 +1910,7 @@ delete_wbench() { delete_volume wbench "$1"; }
 # NODE's heartbeat is in, and every chunk must have a replica there.
 write_volume() {
     local node=$1 rf=$2 out rc start=$SECONDS
-    FORMAT=1 cmd_node up "$(vms_of "$node")" >/dev/null
+    FORMAT=1 cmd_node up "$(vms_of "$node")" >/dev/null || return
     while true; do
         rc=0
         meta_try nodes || rc=$?
@@ -1914,17 +1926,18 @@ write_volume() {
         ((SECONDS - start < 60)) || die "$node is not alive in the metadata service 60 s after its node started"
         sleep 2
     done
-    out=$(metactl "$VM_A" "$VM_A" create wbench 16G "$rf" 1 256M "$node")
+    out=$(metactl "$VM_A" "$VM_A" create wbench 16G "$rf" 1 256M "$node") || return
     jq -e --arg n "$node" 'all(.volume.chunks[]; .replicas | index($n))' <<<"$out" >/dev/null ||
         die "wbench has chunks without a replica on $node: $(jq -c '[.volume.chunks[].replicas | join("+")] | unique' <<<"$out")"
     attach_wbench "$node"
 }
 
 attach_wbench() {
-    local node=$1
+    local node=$1 env
     run_on_vm "$node" "$SCRIPTS/guest/node.sh" challenge >/dev/null || return
     metactl "$VM_A" "$VM_A" attach wbench "$node" >/dev/null || return
-    ENV_VARS="VOLUME=wbench $(node_env "$node")" run_on_vm "$node" "$SCRIPTS/guest/node.sh" attach >/dev/null
+    env=$(node_env "$node") || return
+    ENV_VARS="VOLUME=wbench $env" run_on_vm "$node" "$SCRIPTS/guest/node.sh" attach >/dev/null
 }
 
 # The integrity check after each Flaminio run (the plan's second run, for writes): fio writes
@@ -1985,14 +1998,15 @@ cmd_bench_writes_retrying() {
 # 460 MB/s for 1M writes at QD1). The raw side rewrites one span, while the store allocates
 # over the whole disk, so without this its steady state would keep paying for first writes.
 write_whole() {
-    local node=$1 side=$2 rf=$3
+    local node=$1 side=$2 rf=$3 env
     if [[ $side == flaminio ]]; then
-        ENV_VARS=$(node_env "$node") run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
-        delete_wbench "$node"
-        cmd_node down "$(vms_of "$node")" >/dev/null
+        env=$(node_env "$node") || return
+        ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
+        delete_wbench "$node" || return
+        cmd_node down "$(vms_of "$node")" >/dev/null || return
     fi
-    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" whole
-    [[ $side == flaminio ]] && write_volume "$node" "$rf"
+    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" whole || return
+    if [[ $side == flaminio ]]; then write_volume "$node" "$rf" || return; fi
     return 0
 }
 
@@ -2152,7 +2166,7 @@ write_start() {
     meta_retry volumes || rc=$?
     ((rc != 255)) || lost "$VM_A"
     ((rc == 0)) || meta_failed volumes "$META_ERR"
-    ids=$(jq -r '.ids // [] | .[]' <<<"$META_OUT")
+    ids=$(jq -r '.ids // [] | .[]' <<<"$META_OUT") || return
     for id in $ids; do
         valid_id "$id" || die "invalid volume id in metadata listing"
         rc=0
@@ -2179,7 +2193,7 @@ write_start() {
         die "$node holds replicas of ${on[*]}, and the campaign formats its disk: move them away (metactl drain) or delete them first"
     if ((found)); then
         log "removing $VOL before the write campaign ($node's disk will be reset)"
-        delete_volume "$VOL" "$node"
+        delete_volume "$VOL" "$node" || return
     fi
 }
 
@@ -2187,8 +2201,8 @@ write_start() {
 write_restore() {
     local node=$1
     log "restoring $node: a clean store"
-    delete_wbench "$node"
-    cmd_node down "$(vms_of "$node")" >/dev/null
+    delete_wbench "$node" || return
+    cmd_node down "$(vms_of "$node")" >/dev/null || return
     FORMAT=1 cmd_node up "$(vms_of "$node")" >/dev/null
 }
 

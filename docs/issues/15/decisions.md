@@ -115,6 +115,22 @@ must fail the campaign rather than claim conformance. All physical measurements 
   keep their existing replication semantics; a generic session `Close` is not a terminal-store
   oracle. Regression tests must distinguish these cases.
 
+### Code review round 1 — 2026-12-03
+
+- **B1-S1 (Medium):** startup must complete the state-directory and epochs-directory parent
+  barriers even when those directories exist: they may remain visible after an interrupted or
+  failed sync. Retrying on the same filesystem must not acknowledge marks before both required
+  barriers succeed. This implements the existing S11 durability contract; #83 nonce protection
+  is retained, and no stale-target exploit is inferred from a missing mark alone.
+- **B1-C1 and D-C1 (Low):** daemon and CSI nofollow guards need direct non-hardware opener
+  regressions, distinct from injected identity comparisons. Use owned temporary symlinks/files
+  and precise refusal boundaries; keep real block/sysfs/diskseq qualification pending.
+- **E15-R1-1 (High):** A/B reset/preflight/stop/switch/fio/checksum/collection failures must
+  propagate through metric capture and nested helpers. Global errexit is insufficient in
+  command substitutions. No later destructive operation or accepted metric follows a failed
+  required step; SSH 255 retains its meaning. Negative hermetic fixtures enforce this existing
+  fail-closed operator contract.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

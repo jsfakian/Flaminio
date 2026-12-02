@@ -142,17 +142,16 @@ impl RunMarks {
 impl<F: MarkFs> RunMarks<F> {
     pub(crate) fn with_fs(state_dir: &Path, fs: F) -> Result<Self, String> {
         for dir in [state_dir.to_path_buf(), state_dir.join("epochs")] {
-            let created = fs
-                .directory(&dir)
+            fs.directory(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
-            if created {
-                let parent = dir
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                fs.sync_directory(parent)
-                    .map_err(|e| format!("sync {}: {e}", parent.display()))?;
-            }
+            // An earlier mkdir may have survived a process exit or failed parent fsync.
+            // Existing directories need the same barrier before any mark can be acknowledged.
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs.sync_directory(parent)
+                .map_err(|e| format!("sync {}: {e}", parent.display()))?;
         }
         let dir = state_dir.join("epochs");
         let mut marks = BTreeMap::new();
@@ -360,6 +359,77 @@ mod tests {
         assert_eq!(marks.snapshot().get("v"), Some(&17));
         assert_eq!(fs::read(dir.join("v")).unwrap(), b"17\n");
         assert!(!tmp.exists());
+    }
+
+    fn check_startup_retry(state_parent: bool) {
+        let temp = Temp::new();
+        let parent = if state_parent {
+            temp.0.parent().unwrap()
+        } else {
+            &temp.0
+        };
+        let failure = format!("sync-directory:{}", parent.display());
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        // Every retry uses the same real directories left by mkdir before the failed
+        // parent fsync. No successful initializer may reach the attach driver's Marked.
+        for _ in 0..3 {
+            trace.borrow_mut().fail = Some(failure.clone());
+            let error = RunMarks::with_fs(&temp.0, RecordingFs(trace.clone()))
+                .err()
+                .expect("startup must retry the failed parent barrier");
+            assert!(error.starts_with(&format!("sync {}: injected", parent.display())));
+            assert!(!temp.0.join("epochs/v").exists());
+            assert!(!trace.borrow().events.iter().any(|e| e == "sync-file"));
+        }
+        trace.borrow_mut().events.clear();
+        let mut marks = RunMarks::with_fs(&temp.0, RecordingFs(trace.clone())).unwrap();
+        assert_eq!(trace.borrow().events, startup_events(&temp.0));
+        marks.persist("v", 17).unwrap();
+        assert_eq!(marks.snapshot().get("v"), Some(&17));
+    }
+
+    #[test]
+    fn startup_retries_state_parent_barrier_after_repeated_failures() {
+        check_startup_retry(true);
+    }
+
+    #[test]
+    fn startup_retries_epochs_parent_barrier_after_repeated_failures() {
+        check_startup_retry(false);
+    }
+
+    fn startup_events(state: &Path) -> Vec<String> {
+        vec![
+            format!("directory:{}", state.display()),
+            format!("sync-directory:{}", state.parent().unwrap().display()),
+            format!("directory:{}", state.join("epochs").display()),
+            format!("sync-directory:{}", state.display()),
+        ]
+    }
+
+    fn check_interrupted_startup(interrupted_directory: &str) {
+        let temp = Temp::new();
+        // Model a process exit after mkdir but before the matching parent fsync.
+        assert!(DiskFs.directory(&temp.0).unwrap());
+        if interrupted_directory == "epochs" {
+            DiskFs.sync_directory(temp.0.parent().unwrap()).unwrap();
+            assert!(DiskFs.directory(&temp.0.join("epochs")).unwrap());
+        }
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        let mut marks = RunMarks::with_fs(&temp.0, RecordingFs(trace.clone())).unwrap();
+        assert_eq!(trace.borrow().events, startup_events(&temp.0));
+        marks.persist("v", 17).unwrap();
+        assert_eq!(marks.snapshot().get("v"), Some(&17));
+    }
+
+    #[test]
+    fn startup_syncs_existing_state_after_interrupted_initialization() {
+        check_interrupted_startup("state");
+    }
+
+    #[test]
+    fn startup_syncs_existing_epochs_after_interrupted_initialization() {
+        check_interrupted_startup("epochs");
     }
 
     #[test]

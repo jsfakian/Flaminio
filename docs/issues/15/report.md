@@ -234,7 +234,9 @@ The full rerun replaced the original sanitizer log; its failure excerpt is retai
 `/tmp/flaminio-15-initial-sanitize-failure.txt`, and the complete deterministic old-oracle
 failure remains at `/tmp/15-deadline-control-old-exact-oracle.log`.
 After the private hook correction, `make lint test` passes again
-(`/tmp/flaminio-15-final-lint-test.log`). The full quick sanitizer rerun is recorded when it ends.
+(`/tmp/flaminio-15-final-lint-test.log`). The full `make sanitize QUICK=1` rerun passes both
+ASan/LSan and TSan at source commit `842420b506c9abec0a8854d814218a4bb18c19c8`
+(`/tmp/flaminio-15-final-sanitize.log`).
 
 ## Lab
 
@@ -292,6 +294,106 @@ The changed skills validate; unchanged W paths carry their prior coverage forwar
 
 Application review follows independent acceptance. W's completed coverage is carried forward;
 any later workflow change is reviewed only from its checkpoint.
+
+### Application round 1 — 842420b506c9abec0a8854d814218a4bb18c19c8
+
+The first unreviewed application increments use exact base
+`f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` and exact head
+`842420b506c9abec0a8854d814218a4bb18c19c8`, partitioned by the exact path arrays in
+[review-scope.json](review-scope.json). A, B1, B2 and C each receive independent code and
+security reviewers; D and E each receive a combined reviewer. Built-in review tools are
+unavailable, so canonical-role manual review is used. Completed results/checkpoints are
+recorded as each focus returns; pending reviews claim no completed coverage.
+
+W is unchanged since its completed checkpoint and carries forward without another audit.
+Generated metadata fixtures are validated through contracts; pinned stock libublk is verified
+against provenance, while its two logical patches and integration contracts are reviewed.
+
+Completed checkpoints use the exact manifest arrays **at each reviewed head**, with generated
+exclusions above. At round 1's head D has 11 paths and E has 32. The fix round assigns the new
+Linux opener test to D and the new refusal fixture to E; those new files have no round-1 coverage.
+
+| Part/focus | Base | Reviewed head | Completion | Open IDs |
+|---|---|---|---|---|
+| A/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| A/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| B1/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | B1-C1 |
+| B1/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | B1-S1 |
+| B2/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| B2/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| C/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| C/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| D/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | D-C1 |
+| D/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | D-C1 |
+| E/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | E15-R1-1 |
+| E/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | E15-R1-1 |
+
+**B1-C1 — Low:** `HeldDevice::open` has no direct regression for its nofollow/type guards;
+existing held identities are synthetic fixtures. Add safe temporary-file/symlink tests of the
+real opener and precise rejection boundary so omitting those guards fails the tests. Real
+block identity/mismatch remains a pending kernel gate. No functional defect or additional
+finding/Nit was reported in these three completed focuses. Evidence:
+`/tmp/15-review-r1-{A-code,A-security,B1-code}.txt`.
+
+**B1-S1 — Medium (confidence 0.97):** startup only syncs a state/epochs directory's parent when
+it creates that directory. A failed/interrupted parent sync leaves it present, so the next
+startup can persist and acknowledge marks without completing the parent barrier. Both
+boundaries reproduce with injected MarkFs over the unchanged production initializer. Complete
+both parent barriers on startup, including existing directories, and add same-filesystem retry
+regressions. Lost mark durability is the finding; no stale-target exploit bypassing #83 nonce
+is claimed. Evidence: `/tmp/15-review-r1-B1-security.txt`,
+`/tmp/15-b1-startup-sync-repro.{rs,log}`.
+
+B2 code and security report no findings or Nits. Both independently verified the cached
+published libublk 0.4.8 archive SHA/VCS commit, complete upstream inventory/file hashes and
+exact patch reconstruction of every vendored byte. Reports:
+`/tmp/15-review-r1-B2-{code,security}.txt`.
+
+C code and security report no findings or Nits. Reports:
+`/tmp/15-review-r1-C-{code,security}.txt`.
+
+**D-C1 — Low:** Go's real Linux `hostDeviceFS.open` nofollow flag has no direct regression;
+existing pin tests inject the opener, and the nominal temporary symlink test fails path grammar
+before opening. An isolated overlay removing only `O_NOFOLLOW` leaves those tests passing.
+Add a direct safe temporary-symlink opener test requiring ELOOP and no handle; no root/block
+device is needed. This is coverage of a present guard, not a confirmed current path exploit.
+Report: `/tmp/15-review-r1-D-combined.txt`.
+
+**E15-R1-1 — High (confidence 0.99):** A/B measurement helpers called in command substitutions
+rely on errexit, which Bash clears there. A failed reset-time clock/preflight or checksum
+verification can be followed by raw/whole-disk work or accepted metrics. The safe callback
+reproducer demonstrates both failures returning success. Explicitly propagate all required
+and transitively invoked operation failures, retaining SSH 255, and add negative fixtures
+asserting no later destructive step or accepted result. Report/reproducer:
+`/tmp/15-review-r1-E-combined.txt`, `/tmp/15-E-errexit-repro.sh`.
+
+Initial round complete: one High, one Medium and two Low findings; no Nits. A fresh implementer
+is assigned only these four fixes. Follow-up reviewers use `842420b506c9abec0a8854d814218a4bb18c19c8`
+to the fix commit for changed B1/D/E paths; unchanged A/B2/C/W coverage carries forward.
+
+Round-1 fix preparation:
+
+- B1-S1: both parent barriers now run on every validated initialization. Four real-directory
+  RecordingFs regressions fail on the old initializer for both boundary retries and crash
+  leftovers, then pass with ordered barriers before persistence.
+- B1-C1: direct daemon symlink/regular-file refusal tests and a private extraction of the same
+  open/type code let a read-only `/dev/null` case prove the type boundary. Canonical filename
+  admission is unchanged. Omitting either nofollow or the type guard fails the new tests.
+- D-C1: direct Linux opener, regular-file/fstat positive control and real lstat classification
+  pass; the nofollow-omission overlay fails the new symlink test. CSI race/vet and Darwin
+  compile also pass.
+- E15-R1-1: required A/B and transitive shared helper operations propagate failures explicitly,
+  without relying on shell options. SSH 255 and documented integrity status 2 are retained.
+  All 68 nested refusal cases and two full campaign failures pass. Old wrappers, and fixed
+  wrappers with old nested reset/stop helpers, fail the new controls. No subsequent destructive
+  step, accepted row or summary follows the injected refusal.
+
+Fresh implementer evidence: `/tmp/15-r1-fix-handback.txt` and `/tmp/15-r1-*.log`.
+Root's changed-IO ASan/LSan + TSan check passes
+(`/tmp/flaminio-15-r1-io-sanitize.log`). Unchanged crates retain their complete sanitizer
+coverage at `842420b506c9abec0a8854d814218a4bb18c19c8`; no unsafe/lifetime code changed in this fix.
+Root `make lint test contracts` also passes, including both native fixtures and all 72 replay
+actions (`/tmp/flaminio-15-r1-checks.log`).
 
 ### Plan review round 1 — 976e7d5
 

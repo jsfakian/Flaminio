@@ -44,6 +44,7 @@ run_on_vm() {
         'bench-reads.sh job'|'bench-writes.sh job')
             printf '%s\t1000\t1000\t10\t20\t0\n' "${6}"
             ;;
+        'bench-reads.sh verify') [[ ${REFUSE_VERIFY:-0} == 0 ]] || return 42 ;;
     esac
     return 0
 }
@@ -106,5 +107,21 @@ BENCH_HASH=$FAKE_HASH AB_RAW=/fixture/raw bench_ab_write flaminio 2 4k randwrite
 rg -qx 'reset fl-b flaminio 2' "$STATE/events"
 rg -qx 'whole fl-b flaminio 2' "$STATE/events"
 rg -qx 'integrity fl-b' "$STATE/events"
+# Exercise the campaign caller's tested-status context too: a helper refusal must not
+# become a TSV value or a summary, and no later campaign phase may start.
+: >"$STATE/events"
+rc=0
+LOCAL_STATE_DIR="$STATE/refused-read" REFUSE_VERIFY=1 cmd_bench_ab >"$STATE/refused-out" || rc=$?
+[[ $rc == 42 ]]
+if rg -q '^write-start ' "$STATE/events"; then echo 'write phase followed a read checksum refusal' >&2; exit 1; fi
+[[ -z $(find "$STATE/refused-read" -name summary.json -print) ]]
+write_reset() { record 'reset-refused'; return 255; }
+: >"$STATE/events"
+rc=0
+LOCAL_STATE_DIR="$STATE/refused-write" cmd_bench_ab >"$STATE/refused-out" || rc=$?
+[[ $rc == 255 && $(tail -1 "$STATE/events") == reset-refused ]]
+[[ -z $(find "$STATE/refused-write" -name summary.json -print) ]]
+if rg -q $'\twrite-' "$STATE/refused-write"/bench/*/runs.tsv; then echo 'accepted refused write metric' >&2; exit 1; fi
 echo 'bench-ab-harness-test: pinned archives, all-profile admission before startup, reads before resets, alternating sides, shared raw, RF2 placement and W1/W2 bindings pass'
 bash "$root/scripts/tools/bench-node-test.sh"
+bash "$root/scripts/tools/bench-ab-failures-test.sh"

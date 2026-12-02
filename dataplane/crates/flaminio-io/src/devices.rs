@@ -60,15 +60,7 @@ impl HeldDevice {
         {
             return Err(io::Error::other("device path does not name its ublk disk"));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.file_type().is_block_device() {
-            return Err(io::Error::other("ublk path is not a block device"));
-        }
-        let rdev = rdev_from_raw(meta.rdev());
+        let (file, rdev) = Self::open_block(path)?;
         let named = fs::read_to_string(sysfs.join(format!("ublkb{id}/dev")))?;
         if Rdev::parse(named.trim_end_matches('\n')) != Some(rdev) {
             return Err(io::Error::other(
@@ -81,6 +73,18 @@ impl HeldDevice {
             rdev,
             diskseq,
         })
+    }
+
+    fn open_block(path: &Path) -> io::Result<(File, Rdev)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_block_device() {
+            return Err(io::Error::other("ublk path is not a block device"));
+        }
+        Ok((file, rdev_from_raw(meta.rdev())))
     }
 }
 
@@ -491,6 +495,36 @@ mod tests {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+
+    #[test]
+    fn held_device_open_refuses_symlinks_and_regular_files_before_sysfs() {
+        use std::os::unix::fs::symlink;
+        let temp = Temp::new();
+        let path = temp.0.join("ublkb15");
+        let target = temp.0.join("regular");
+        fs::write(&target, b"untouched").unwrap();
+        symlink(&target, &path).unwrap();
+        let sysfs = temp.0.join("absent-sysfs");
+        let error = HeldDevice::open(&path, &sysfs, 15).err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"untouched").unwrap();
+        let error = HeldDevice::open(&path, &sysfs, 15).err().unwrap();
+        assert_eq!(error.to_string(), "ublk path is not a block device");
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert_eq!(fs::read(&path).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn held_device_open_block_refuses_character_devices() {
+        // /dev/null is safe to open read-only but cannot pass the unchanged ublkbN name
+        // gate. Exercise the same private syscall/type boundary used by HeldDevice::open.
+        let error = HeldDevice::open_block(Path::new("/dev/null"))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "ublk path is not a block device");
+    }
+
     fn info(id: u32) -> sys::ublksrv_ctrl_dev_info {
         sys::ublksrv_ctrl_dev_info {
             dev_id: id,
