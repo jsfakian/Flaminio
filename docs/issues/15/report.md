@@ -4,6 +4,8 @@ Implementation started 2026-12-02 from merged main
 `2ffc555be9dae2f99ce758d32af22cf50b5c9546` after PR #107 / #83. The approved clear plan is
 implemented in [ordered units](units.md). The older plan-only remote branch is preserved.
 No lab or destructive host checks are authorized; their required results remain pending.
+Local implementation, independent acceptance and incremental code/security reviews are complete.
+Final conformance is recorded separately from the pending physical qualification.
 
 ## Implementation units
 
@@ -258,6 +260,13 @@ The conditional pre-6.9 volume-limit fallback has not been selected: it requires
 6.8 gate result. #74 privilege separation and #75 QoS are not landed; their second-to-land
 obligations remain in the approved design. The PR must stay draft while these gates are pending.
 
+## ADRs
+
+Existing accepted decisions remain in force: 0003 (kernel baseline), 0005 (replica-confirmed
+leases, constrained by the current implemented protocol), 0017 (uncertainty covers), 0018
+(representable geometry) and 0020 (qualified clocks/quarantine). No ADR is proposed, accepted
+or amended by this implementation. ADR 0007 remains proposed; its status is not changed here.
+
 ## Review rounds
 
 ### Workflow increment — a26e892a8b7badf67bc200074c0905db1b221341
@@ -394,6 +403,41 @@ Root's changed-IO ASan/LSan + TSan check passes
 coverage at `842420b506c9abec0a8854d814218a4bb18c19c8`; no unsafe/lifetime code changed in this fix.
 Root `make lint test contracts` also passes, including both native fixtures and all 72 replay
 actions (`/tmp/flaminio-15-r1-checks.log`).
+
+### Application round 2 — 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8
+
+One fix commit addresses all four round-1 findings. Fresh reviewers inspect only
+`842420b506c9abec0a8854d814218a4bb18c19c8..7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8`
+in changed B1/D/E paths. Later-round Sonnet is unavailable, so default-model medium-effort
+manual review is used; the safety security focus retains the default model.
+
+| Part/focus | Base | Reviewed head | Completion | Open IDs |
+|---|---|---|---|---|
+| B1/code | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| B1/security | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| D/code | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| D/security | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| E/code | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| E/security | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+
+B1-C1, B1-S1 and D-C1 are closed with no new findings or Nits. B1's delta consists only of
+`devices.rs`/`epochs.rs`; D adds only `device_linux_test.go`, including the guard-omission
+control. Reports: `/tmp/15-review-r2-B1-{code,security}.txt`,
+`/tmp/15-review-r2-D-combined.txt`.
+
+E15-R1-1 is also closed with no new findings or Nits. E's combined reviewer re-ran the
+successful harness, all 68 refusals, both campaign failures and all four old-source controls,
+plus the real remote-cleanup fragment under seven inert kill/query/wait callbacks. The new
+failure fixture has complete delta coverage. Report: `/tmp/15-review-r2-E-combined.txt`.
+
+Final application code/security state: **clear in two rounds**. All four initial findings are
+closed; no Low-or-worse finding remains. Evidence-only result transcription does not reopen
+its own review. No lab, real SSH/fio/device or destructive action was used by reviewers.
+
+Exact diff checks confirm A/B2/C/W have no changes. Their completed checkpoints remain
+`842420b506c9abec0a8854d814218a4bb18c19c8` (A/B2/C) and
+`7878b537b4c4a0744db9dd0d7b19a78a646f5a15` (W), carried through the new head without another
+review. No aggregate rescan follows the completed parts.
 
 ### Plan review round 1 — 976e7d5
 

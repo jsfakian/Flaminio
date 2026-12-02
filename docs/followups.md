@@ -175,8 +175,9 @@ trusted device cleanup records, authoritative CSI device pinning and bounded rep
 Queue threads retain the existing fast-read rules under the shared engine lock. Process-bound
 handoffs and clock quarantine from #83 remain required.
 
-Local Rust/Go, model, fuzz, sanitizer and interoperability checks are recorded in the report;
-independent acceptance and review follow implementation. Required physical qualification is
+Local Rust/Go, model, fuzz, sanitizer and interoperability checks are recorded in the report.
+Independent acceptance and incremental code/security review are complete, with all findings
+addressed. Required physical qualification is
 still open: held-device/queue-failure cases, the 6.8 deletion gate, raw-block restart matrix,
 two-volume fio/fault/deposition checks, the 16,384-chunk deletion bound and S12 A/B measurements.
 Current unqualified VMs cannot supply those results. No lab test or performance result is
