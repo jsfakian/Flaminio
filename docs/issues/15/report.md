@@ -5,7 +5,7 @@ Implementation started 2026-12-02 from merged main
 implemented in [ordered units](units.md). The older plan-only remote branch is preserved.
 No lab or destructive host checks are authorized; their required results remain pending.
 Local implementation, independent acceptance and incremental code/security reviews are complete.
-Final conformance is recorded separately from the pending physical qualification.
+Final local conformance is PASS; the required physical qualification remains pending.
 
 ## Implementation units
 
@@ -804,3 +804,37 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Conformance
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | devices.rs:54; runtime.rs:928,1253,1415,1533; ublk.rs:2000,2043: lifetime tuple, monotone paced IDs/ceiling, captured detach and ordered generation routes; physical held-fd/ID qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:786,1028,1363,1702,1722: sole worker, bounded batches, real wake/deadline and 100 ms local contention checks, async commit transitions; busy physical volumes lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | control/csi/device.go:97,127; device_test.go:193,246,338; dataplane_test.go:242,305; device_linux_test.go:12: double identity check, held pin, foreign-mount refusal, state/error mapping and exact legacy discovery; real block/raw-restart matrix lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | devices.rs:628,665,683,742; scripts/tools/bench-node-test.sh; native_handoff_tests.rs: trusted bounded records/flock, foreign-device refusal and aggregate delete wait; legacy startup paths remain refused under recorded ADR 0020 integration; kernel/restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | report.md:218; full lint/test/race/hygiene/contracts/sim, native 72-action handoff replay, ASan/LSan/TSan and aligned-buffer Miri evidence; no API/proto, generated API, format codec, metadata-service or ADR-file delta. |
+
+Contract drift: none. Revision-5 device-info/detach-device grammar, tuple comparisons and server/client error behavior agree. Legacy attach success/plain-status replies remain compatible; attach VOLUME TOKEN HANDOFF [MS], current-process proof/nonce/clock quarantine and refusal of old startup paths follow the explicitly recorded ADR 0020/#83 integration decisions. Cleanup records and run-mark files match their documented private grammars. No frame, protobuf or binary on-disk encoding change requires regeneration. CLI limit/state-directory/cleanup and operator commands match docs/help. #79 ownership/conditional-detach client and unlanded #74/#75 compositions remain their documented later obligations.
+ADR conformance: consistent. Accepted 0003, 0005 (subject to stricter implemented takeover protocol), 0017, 0018 and 0020 remain binding. ADR 0007 exists in docs/adr and its index as Proposed; no acceptance or amendment is claimed. The conditional pre-6.9 limit fallback awaits the required 6.8 gate and is not prematurely selected.
+Scope drift: none. Every base-to-head changed path is assigned exactly to the recorded review manifests; no manifest path is absent from the diff. New runtime/devices/epochs/text/test-support and CSI device files are implementation decomposition of the approved scope; the shared script fixtures implement the planned script checks. Existing cli.rs needs no change because its serve rule is retained. The vendored source/generated-fixture exclusions have explicit provenance/contracts coverage. Workflow W was separately authorized and reviewed. No unreviewed application path remains.
+Docs: done. The design has no standalone Docs section; the required README, architecture, lab, performance, followups, format semantics, CI, report and Makefile help updates are present. Historical approved plan text is interpreted with the recorded integration decisions. Physical qualification is explicitly pending, with no physical clock/kernel/performance claim; PR must remain draft and Part of #15.
+Open review findings: none. A15-S5-OOS and A15-S6-STORE-ERROR were reproduced and fixed; B1-C1, B1-S1, D-C1 and E15-R1-1 are closed by complete round-2 code/security reviews. No accepted waiver substitutes for a missing local requirement.
+
+Immutable endpoints: base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; final candidate head a6b7e8eda5c140f21dd92a4cd220c98070f603d7. First conformance pass; read-only source verification, no lab or repeated broad checks.
+
+Review coverage: A/B2/C code and security are complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8 and have empty path deltas through the candidate. B1/D/E code and security are complete CLEAR at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8 following only their 842420b506c9abec0a8854d814218a4bb18c19c8..7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8 fix delta. The versioned manifests have D=11/E=32 at round 1 and D=12/E=33 at round 2, covering both added test files. W is complete CLEAR at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15 and unchanged. The only post-round-2 changes are completed-result transcription in docs/issues/15/report.md and followups status; no behavioral/operator-contract delta. Coverage gaps: none.
+
+Validation evidence: report.md:218-241 records full initial lint/test/race/hygiene/contracts/sim, full quick ASan/LSan+TSan and two aligned-buffer Miri tests. report.md:399-405 records final make lint test contracts and changed-IO ASan/LSan+TSan; round-2 reports and /tmp/15-r1-fix-handback.txt record CSI tests/race/vet/Darwin compile, successful harness, 68 refusal cases, two campaign negatives and old-source/omitted-guard controls. Unchanged checks carry forward because the fix contains no model, dependency, other-Go or unsafe-lifetime change. Earlier acceptance failures are historical before/after evidence, not current findings.
+
+Qualification limits: report.md:243-261 lists the remaining physical clock/admitted-host, held-fd/ID, queue failure, Linux 6.8/newer-kernel, foreign-record restart, root/raw-block, large-delete timing, two-volume/fault/deposition and S12 gates. PASS is local conformance with approved qualification pending; it does not close #15 or permit a ready/merge claim.

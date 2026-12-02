@@ -22,6 +22,10 @@ Then independent acceptance → full required checks → partitioned code/securi
 loop → final conformance → PR. Keep one fix commit per review round and wait for the user's merge
 before another issue.
 
+Current state: implementation, independent acceptance, both incremental application review
+rounds and final local conformance are complete. All findings are closed. Required physical
+qualification remains pending; the pull request stays draft and does not close #15.
+
 ## Landed-contract integration
 
 The older plan's standalone-token syntax and startup attach references predate accepted ADR
