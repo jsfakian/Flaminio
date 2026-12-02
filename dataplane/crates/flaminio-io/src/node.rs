@@ -34,6 +34,7 @@ const USAGE: &str = "\
 usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:PORT[,IP:PORT...]
                         --pki DIR --trust-domain TD [options]
       --clock-contract PATH root-owned physical-boottime-v1 deployment attestation (required)
+      --state-dir DIR      durable per-volume run marks (default /var/lib/flaminio)
       --advertise IP:PORT  replication address registered for this node (default: --listen)
       --format             format the device first (refuses an existing Flaminio disk
                            unless --force)
@@ -86,6 +87,7 @@ token.pub (the metadata service's token key). Runs in the foreground.";
 #[derive(Clone)]
 pub(crate) struct NodeConfig {
     pub clock_contract: PathBuf,
+    pub state_dir: PathBuf,
     pub device: String,
     pub format: bool,
     pub force: bool,
@@ -120,6 +122,7 @@ pub(crate) struct NodeConfig {
 fn parse(args: &[String]) -> Result<NodeConfig, String> {
     let mut c = NodeConfig {
         clock_contract: PathBuf::new(),
+        state_dir: PathBuf::from("/var/lib/flaminio"),
         device: String::new(),
         format: false,
         force: false,
@@ -158,6 +161,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         let addr = |s: String| s.parse::<SocketAddr>().map_err(|e| format!("{s}: {e}"));
         match flag.as_str() {
             "--clock-contract" => c.clock_contract = value()?.into(),
+            "--state-dir" => c.state_dir = value()?.into(),
             "--device" => c.device = value()?,
             "--format" => c.format = true,
             "--force" => c.force = true,
@@ -247,6 +251,7 @@ pub(crate) struct Parts<D: BlockDevice> {
     pub engine: Engine<D>,
     pub inputs: mpsc::Receiver<Input>,
     pub sender: mpsc::Sender<Input>,
+    pub marks: crate::epochs::RunMarks,
 }
 
 /// Starts everything but the engine's own thread: store, replica service, network thread,
@@ -257,6 +262,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     wake: Wake,
     admission: &crate::clock::Admission,
 ) -> Result<Parts<D>, String> {
+    let marks = crate::epochs::RunMarks::open(&c.state_dir)?;
     format_if_asked(&dev, &c.device, c.format, c.force)?;
     let config = StoreConfig {
         allocation: if c.first_fit {
@@ -343,7 +349,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         max_io: 256,
         heartbeat: Some(Duration::from_secs(3)),
     };
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         cfg,
         service,
         net,
@@ -351,10 +357,12 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         admission.domain.clone(),
         admission.nonce,
     );
+    engine.load_run_marks(marks.snapshot())?;
     Ok(Parts {
         engine,
         inputs: rx,
         sender: tx,
+        marks,
     })
 }
 
@@ -370,7 +378,36 @@ pub(crate) fn drive_until<D: BlockDevice>(
     loop {
         let now = Instant::now();
         p.engine.turn();
-        for o in p.engine.take_output() {
+        for mut o in p.engine.take_output() {
+            if let Output::MarkEpoch {
+                volume,
+                generation,
+                epoch,
+            } = &o
+            {
+                // This driver owns the unattached engine directly; no engine mutex is held
+                // across filesystem operations. U2 keeps this work on the attach driver.
+                match p.marks.persist(volume, *epoch) {
+                    Ok(()) => {
+                        p.engine.handle(Input::Marked {
+                            volume: volume.clone(),
+                            generation: *generation,
+                        });
+                        continue;
+                    }
+                    Err(why) => {
+                        p.engine.handle(Input::Detach {
+                            volume: volume.clone(),
+                            generation: *generation,
+                        });
+                        o = Output::AttachFailed {
+                            volume: volume.clone(),
+                            generation: *generation,
+                            why,
+                        };
+                    }
+                }
+            }
             log_output(&o);
             if stop(&o) {
                 return Some(o);
@@ -400,18 +437,24 @@ pub(crate) fn log_output(o: &Output) {
             volume,
             epoch,
             size,
+            ..
         } => {
             eprintln!(
                 "flaminio-io: target of {volume} at epoch {epoch} ({} MiB)",
                 size >> 20
             )
         }
-        Output::AttachFailed { volume, why } => eprintln!("flaminio-io: attach {volume}: {why}"),
-        Output::Deposed { volume } => {
+        Output::AttachFailed { volume, why, .. } => {
+            eprintln!("flaminio-io: attach {volume}: {why}")
+        }
+        Output::Deposed { volume, .. } => {
             eprintln!("flaminio-io: deposed as the target of {volume}: it moved to another node")
         }
-        Output::Detached { volume } => eprintln!("flaminio-io: detached {volume}"),
-        Output::Done { .. } | Output::LocalRead(_) | Output::Piece { .. } => {}
+        Output::Detached { volume, .. } => eprintln!("flaminio-io: detached {volume}"),
+        Output::Done { .. }
+        | Output::LocalRead(_)
+        | Output::Piece { .. }
+        | Output::MarkEpoch { .. } => {}
     }
 }
 
@@ -450,6 +493,7 @@ fn serve_replicas<D: BlockDevice>(p: Parts<D>) -> Result<(), String> {
         engine,
         inputs,
         sender,
+        marks: _,
     } = p;
     let _keep = sender;
     engine.run(inputs, |o| log_output(&o));

@@ -526,6 +526,7 @@ struct Shared<D: BlockDevice = UringDevice> {
     waiters: Mutex<HashMap<u64, (u16, Waiter)>>,
     next_op: AtomicU64,
     volume: String,
+    generation: u64,
     /// The ublk device's id: a deposed target stops its device.
     dev_id: i32,
     /// Local reads are checked against their checksums (off only for experiments).
@@ -638,15 +639,33 @@ impl<D: BlockDevice> EngineCtx<D> {
             };
             let _ = self.observe();
             match o {
-                Output::Done { op, result, permit } => {
+                Output::Done {
+                    generation,
+                    op,
+                    result,
+                    permit,
+                } if generation == self.shared.generation => {
                     if let Some(permit) = permit {
                         permit.consume();
                     }
                     deliver(op, Event::Done(result), true)
                 }
-                Output::LocalRead(lr) => deliver(lr.op, Event::Local(lr), false),
-                Output::Piece { op, at, data, .. } => deliver(op, Event::Piece { at, data }, false),
-                Output::Deposed { ref volume } if *volume == self.shared.volume => {
+                Output::LocalRead(lr) if lr.generation == self.shared.generation => {
+                    deliver(lr.op, Event::Local(lr), false)
+                }
+                Output::Piece {
+                    generation,
+                    op,
+                    at,
+                    data,
+                    ..
+                } if generation == self.shared.generation => {
+                    deliver(op, Event::Piece { at, data }, false)
+                }
+                Output::Deposed {
+                    ref volume,
+                    generation,
+                } if *volume == self.shared.volume && generation == self.shared.generation => {
                     self.shared.live.store(false, Ordering::SeqCst);
                     log_output(&o);
                     // Every I/O would fail from now on. Stopping the device frees the node
@@ -659,7 +678,10 @@ impl<D: BlockDevice> EngineCtx<D> {
                         }
                     });
                 }
-                Output::Detached { ref volume } if *volume == self.shared.volume => {
+                Output::Detached {
+                    ref volume,
+                    generation,
+                } if *volume == self.shared.volume && generation == self.shared.generation => {
                     self.shared.live.store(false, Ordering::SeqCst);
                     log_output(&o);
                 }
@@ -698,6 +720,7 @@ impl<D: BlockDevice> EngineCtx<D> {
             .insert(op, (self.qid, waiter));
         self.engine().handle(Input::Io {
             volume: self.shared.volume.clone(),
+            generation: self.shared.generation,
             op,
             io,
         });
@@ -715,6 +738,7 @@ pub type Slot = Arc<Mutex<Option<Parts<UringDevice>>>>;
 #[derive(Clone)]
 pub struct LiveDevice {
     pub volume: String,
+    pub generation: u64,
     pub id: i32,
     pub proof: VerifiedHandoff,
     pub live: Arc<AtomicBool>,
@@ -844,6 +868,7 @@ pub fn serve_node(
         "flaminio-io: serving replicas; control socket {}",
         c.control.display()
     );
+    let mut next_generation = 1u64;
     loop {
         {
             let mut guard = slot.lock().expect("slot");
@@ -860,10 +885,14 @@ pub fn serve_node(
                 let request = AttachRequest {
                     volume,
                     proof,
+                    generation: next_generation,
                     // The target's start and adding the device end by then: the rest is left
                     // for starting the device (docs/issues/6).
                     steps_by: deadline.checked_sub(START_LIMIT).unwrap_or(deadline),
                 };
+                next_generation = next_generation
+                    .checked_add(1)
+                    .ok_or("attachment generations exhausted; restart the node")?;
                 let result = if Instant::now() >= request.steps_by {
                     // No step would have any time left.
                     Err(format!(
@@ -889,6 +918,7 @@ pub fn serve_node(
 struct AttachRequest {
     volume: String,
     proof: VerifiedHandoff,
+    generation: u64,
     /// When the target's start and adding the device must have ended: the caller's deadline
     /// less `START_LIMIT`, which is left for starting the device.
     steps_by: Instant,
@@ -908,6 +938,7 @@ fn attach_and_serve(
     let AttachRequest {
         volume,
         proof,
+        generation,
         steps_by,
     } = request;
     let size = {
@@ -916,6 +947,7 @@ fn attach_and_serve(
         parts.engine.handle(Input::Attach {
             volume: volume.clone(),
             proof: proof.clone(),
+            generation,
         });
         let wait = METADATA_LIMIT.min(steps_by.saturating_duration_since(Instant::now()));
         match drive_until(parts, wait, |o| {
@@ -930,6 +962,7 @@ fn attach_and_serve(
                 // target that no device serves (docs/issues/6, S3).
                 parts.engine.handle(Input::Detach {
                     volume: volume.clone(),
+                    generation,
                 });
                 // Say so when the wait was cut short: then the caller's time ran out too.
                 let cut = if wait < METADATA_LIMIT {
@@ -948,7 +981,7 @@ fn attach_and_serve(
         c,
         slot,
         attached,
-        (&volume, size, proof),
+        (&volume, generation, size, proof),
         efd,
         reply,
         steps_by,
@@ -956,7 +989,7 @@ fn attach_and_serve(
     *attached.lock().expect("attached") = None;
     // Whatever stopped the device, the target ends with it.
     if let Some(parts) = slot.lock().expect("slot").as_mut() {
-        parts.engine.handle(Input::Detach { volume });
+        parts.engine.handle(Input::Detach { volume, generation });
     }
     result
 }
@@ -1009,7 +1042,7 @@ fn run_device(
     c: &NodeConfig,
     slot: &Slot,
     attached: &Attached,
-    (volume, size, proof): (&str, u64, VerifiedHandoff),
+    (volume, generation, size, proof): (&str, u64, u64, VerifiedHandoff),
     efd: Arc<EventFd>,
     reply: &mpsc::Sender<String>,
     add_by: Instant,
@@ -1049,6 +1082,7 @@ fn run_device(
         mut engine,
         inputs,
         sender,
+        marks,
     }) = slot.lock().expect("slot").take()
     else {
         return Err("the engine is not with the main thread".into());
@@ -1066,7 +1100,7 @@ fn run_device(
     // left by a device that stopped mid-copy cannot hold the next one's commits.
     let (holding, cluster_size) = (engine.holding(), engine.cluster_size());
     let arrivals = Arc::new(AtomicUsize::new(0));
-    engine.set_arrivals(arrivals.clone());
+    engine.add_arrivals(generation, arrivals.clone());
     let mut wakes = vec![efd];
     for _ in 1..c.queues {
         wakes.push(Arc::new(
@@ -1088,6 +1122,7 @@ fn run_device(
         waiters: Mutex::new(HashMap::new()),
         next_op: AtomicU64::new(1),
         volume: volume.to_string(),
+        generation,
         dev_id: ctrl.dev_info().dev_id as i32,
         verify,
         poll: Duration::from_micros(c.poll_us),
@@ -1149,6 +1184,7 @@ fn run_device(
         ready_shared.live.store(true, Ordering::SeqCst);
         *ready_attached.lock().expect("attached") = Some(LiveDevice {
             volume: ready_vol.clone(),
+            generation,
             id,
             proof: proof.clone(),
             live: ready_shared.live.clone(),
@@ -1168,11 +1204,13 @@ fn run_device(
         return Err("a queue thread still holds the engine".into());
     };
     let mut engine = shared.engine.into_inner().expect("engine");
+    engine.remove_arrivals(generation);
     engine.set_async_commits(false);
     *slot.lock().expect("slot") = Some(Parts {
         engine,
         inputs: shared.inputs.into_inner().expect("inputs"),
         sender: shared.sender,
+        marks,
     });
     result?;
     eprintln!("flaminio-io: {volume} detached; serving replicas");
@@ -1772,7 +1810,10 @@ async fn fast_read_zc<Q: QueueIo, D: BlockDevice>(
     offset: u64,
     len: u64,
 ) -> bool {
-    let Some(fast) = ctx.engine().try_fast_read(&ctx.shared.volume, offset, len) else {
+    let Some(fast) =
+        ctx.engine()
+            .try_fast_read(&ctx.shared.volume, ctx.shared.generation, offset, len)
+    else {
         return false;
     };
     let mut ok = true;
@@ -1791,7 +1832,9 @@ async fn fast_read_zc<Q: QueueIo, D: BlockDevice>(
             break;
         }
     }
-    let served = ctx.engine().finish_fast_read(&ctx.shared.volume, fast, ok);
+    let served = ctx
+        .engine()
+        .finish_fast_read(&ctx.shared.volume, ctx.shared.generation, fast, ok);
     ctx.pump();
     if let Some(permit) = served {
         permit.consume();
@@ -1810,7 +1853,10 @@ async fn fast_read_copy<Q: QueueIo, D: BlockDevice>(
     offset: u64,
     len: u64,
 ) -> bool {
-    let Some(fast) = ctx.engine().try_fast_read(&ctx.shared.volume, offset, len) else {
+    let Some(fast) =
+        ctx.engine()
+            .try_fast_read(&ctx.shared.volume, ctx.shared.generation, offset, len)
+    else {
         return false;
     };
     let mut ok = true;
@@ -1868,7 +1914,9 @@ async fn fast_read_copy<Q: QueueIo, D: BlockDevice>(
     for (plan, _, _) in plans {
         ctx.engine().finish_plan(plan);
     }
-    let served = ctx.engine().finish_fast_read(&ctx.shared.volume, fast, ok);
+    let served = ctx
+        .engine()
+        .finish_fast_read(&ctx.shared.volume, ctx.shared.generation, fast, ok);
     ctx.pump();
     if let Some(permit) = served {
         permit.consume();
@@ -2007,6 +2055,7 @@ mod clock_acceptance {
         let observer = domain.observer();
         let arrivals = Arc::new(AtomicUsize::new(0));
         let shared = Arc::new(Shared {
+            generation: 1,
             engine: Mutex::new(f.engine),
             inputs: Mutex::new(f.rx),
             sender: f.tx,
@@ -2349,6 +2398,7 @@ mod clock_acceptance {
         {
             let mut e = ctx.engine();
             e.handle(Input::Io {
+                generation: 1,
                 volume: "v".into(),
                 op: 101,
                 io: Io::Write {
@@ -2386,9 +2436,9 @@ mod clock_acceptance {
     fn fast_completion_revalidates_exact_lease_boundary_without_a_ticker() {
         for us in [4_999_999, 5_000_000, 5_000_001] {
             let mut f = Fixture::new();
-            let fast = f.engine.try_fast_read("v", 0, 4096).unwrap();
+            let fast = f.engine.try_fast_read("v", 1, 0, 4096).unwrap();
             f.clock.ns.store(us * 1000, Ordering::SeqCst);
-            let permit = f.engine.finish_fast_read("v", fast, true);
+            let permit = f.engine.finish_fast_read("v", 1, fast, true);
             assert_eq!(
                 permit.is_some(),
                 us < 5_000_000,
@@ -2399,7 +2449,7 @@ mod clock_acceptance {
     #[test]
     fn quarantine_preserves_real_store_pins_until_the_planned_read_finishes() {
         let mut f = Fixture::new();
-        let fast = f.engine.try_fast_read("v", 0, 4096).unwrap();
+        let fast = f.engine.try_fast_read("v", 1, 0, 4096).unwrap();
         let mut bytes = vec![0; 4096];
         let plan = f.engine.plan_fast_read(&fast, 0, &mut bytes).unwrap();
         assert!(!plan.reads().is_empty());
@@ -2450,7 +2500,10 @@ mod clock_acceptance {
             ("v", "fl-a", NONCE),
         ] {
             let mut f = Fixture::new();
-            f.engine.handle(Input::Detach { volume: "v".into() });
+            f.engine.handle(Input::Detach {
+                generation: 1,
+                volume: "v".into(),
+            });
             f.drain();
             let before = f.engine.service().store().chunks();
             // Every envelope and nested capability has a valid signature/digest. Epoch6
@@ -2460,6 +2513,7 @@ mod clock_acceptance {
                 .verify_handoff(&token, &handoff, &nonce, Purpose::Normal)
                 .unwrap();
             f.engine.handle(Input::Attach {
+                generation: 1,
                 volume: "v".into(),
                 proof,
             });

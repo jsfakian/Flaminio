@@ -10,6 +10,12 @@ pub enum ElapsedSource {
     Monotonic,
 }
 
+/// Effective process owner used to validate private daemon state directories.
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and returns the calling process's effective UID.
+    unsafe { libc::geteuid() }
+}
+
 fn clock_id(source: ElapsedSource) -> libc::clockid_t {
     match source {
         ElapsedSource::Boottime => libc::CLOCK_BOOTTIME,

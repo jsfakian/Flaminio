@@ -245,16 +245,17 @@ fn delete(engine: &mpsc::Sender<Input>, wake: &Wake, volume: &str) -> String {
 }
 
 fn detach(engine: &mpsc::Sender<Input>, wake: &Wake, attached: &Attached, volume: &str) -> String {
-    let id = match attached.lock().expect("attached").clone() {
+    let (id, generation) = match attached.lock().expect("attached").clone() {
         Some(device) if device.volume == volume => {
             device.live.store(false, Ordering::SeqCst);
-            device.id
+            (device.id, device.generation)
         }
         _ => return format!("error: {volume} is not attached here"),
     };
     // End the target first, so pending I/O fails cleanly; then stop the device.
     let _ = engine.send(Input::Detach {
         volume: volume.to_string(),
+        generation,
     });
     wake();
     if let Err(e) = UblkCtrl::new_simple(id).and_then(|c| c.kill_dev()) {

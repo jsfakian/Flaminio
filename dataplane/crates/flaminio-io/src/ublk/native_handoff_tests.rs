@@ -119,6 +119,7 @@ fn make_engine(
     );
     (
         Arc::new(Shared {
+            generation: 1,
             engine: Mutex::new(engine),
             inputs: Mutex::new(rx),
             sender: tx,
@@ -147,7 +148,21 @@ fn pump(node: &Shared<MemDevice>) -> Vec<Output> {
         e.handle(i);
     }
     e.turn();
-    e.take_output()
+    let mut out = e.take_output();
+    for output in &out {
+        if let Output::MarkEpoch {
+            volume, generation, ..
+        } = output
+        {
+            // The bridge uses a fake publication/device sink; no real target is published.
+            e.handle(Input::Marked {
+                volume: volume.clone(),
+                generation: *generation,
+            });
+        }
+    }
+    out.extend(e.take_output());
+    out
 }
 fn socket_command(
     line: &str,
@@ -183,6 +198,7 @@ fn socket_command(
         }) = requests.try_recv()
         {
             node.engine.lock().unwrap().handle(Input::Attach {
+                generation: 1,
                 volume: volume.clone(),
                 proof: proof.clone(),
             });
@@ -204,6 +220,7 @@ fn socket_command(
                         .unwrap();
                     node.live.store(true, Ordering::SeqCst);
                     *attached.lock().unwrap() = Some(LiveDevice {
+                        generation: 1,
                         volume: v,
                         id: 83,
                         proof,
@@ -238,6 +255,7 @@ fn reconciled_io(
     previously_written: bool,
 ) {
     node.engine.lock().unwrap().handle(Input::Io {
+        generation: 1,
         volume: volume.into(),
         op: 9001,
         io: Io::Read {
@@ -250,6 +268,7 @@ fn reconciled_io(
         let _ = pump(peer);
         for output in pump(node) {
             if let Output::Done {
+                generation: _,
                 op: 9001,
                 result,
                 permit,
@@ -271,6 +290,7 @@ fn reconciled_io(
         "ordinary full-ISR fencing/reconciliation never served read"
     );
     node.engine.lock().unwrap().handle(Input::Io {
+        generation: 1,
         volume: volume.into(),
         op: 9002,
         io: Io::Write {
@@ -283,6 +303,7 @@ fn reconciled_io(
         let _ = pump(peer);
         for output in pump(node) {
             if let Output::Done {
+                generation: _,
                 op: 9002,
                 result,
                 permit,
@@ -494,6 +515,7 @@ fn native_handoff_fixture() {
                 }
                 Step::StopTarget => {
                     node.engine.lock().unwrap().handle(Input::Detach {
+                        generation: 1,
                         volume: volume.clone(),
                     });
                     *attached.lock().unwrap() = None;

@@ -3,6 +3,36 @@
 Settled in plan reviews 1–4. Reviewers take these as given. Each line gives the choice, the
 reason, and where it came from: rounds 1–4, prefixed F, M, Q and U; "author" for the first draft.
 
+## Implementation integration — 2026-12-02
+
+Implementation starts from merged main `2ffc555be9dae2f99ce758d32af22cf50b5c9546` after
+#83 / PR #107, on `issue/15-multi-volume-runtime`. Preserve the older plan-only remote branch.
+The [implementation units](units.md) retain the approved rules and record the changed baseline.
+
+Accepted ADR 0020 and #83's current-process handoff now bind target startup. The older plan's
+standalone-token `attach` syntax and `--attach`/`--token` startup retry references are historical:
+retain `attach VOLUME TOKEN HANDOFF [MS]` and the existing refusal of legacy startup/serve paths.
+No alternate proof, startup flag or unverified-token route is introduced. Verified signatures,
+nonce/purpose/capability binding, current metadata epoch and FirstEpoch checks remain required.
+
+Attachment generations are independent of the process clock generation, random process nonce
+and metadata-attempt counters. Clock quarantine remains process-wide, including the existing
+exact global mutation refusal; #15's volume-specific error prefixes apply after that gate.
+Device-specific failures are isolated by attachment generation without reopening clock admission.
+The durable per-volume run mark adds its barrier before any new target Hello while preserving
+all existing fencing, reconciliation, completion-permit and buffer-lifetime rules.
+
+No lab or destructive host check is authorized. Required kernel, raw-block, fio/fault and
+performance evidence remains pending; local fixtures cannot settle the conditional 6.8 gate
+or hardware qualification. #74/#75 remain second-to-land compositions, without invented APIs.
+
+U1 retains a prepared target's initial outputs until `Marked`, after both metadata replies and
+the verified claims have passed validation. Persistence occurs outside the engine mutex; failed
+metadata or mark work detaches only the requested attachment generation. Existing test drivers
+explicitly acknowledge marks and reconcile before Attached. Known stale epochs are refused
+before metadata access, as S11 requires. The unused unverified API/feature is removed; fuzzing
+retains its existing signed-body parser path rather than relying on unauthenticated decoding.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

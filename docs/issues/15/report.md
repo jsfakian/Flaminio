@@ -1,5 +1,36 @@
 # Issue #15 — report
 
+Implementation started 2026-12-02 from merged main
+`2ffc555be9dae2f99ce758d32af22cf50b5c9546` after PR #107 / #83. The approved clear plan is
+implemented in [ordered units](units.md). The older plan-only remote branch is preserved.
+No lab or destructive host checks are authorized; their required results remain pending.
+
+## Implementation units
+
+### U1 — generations and durable epoch barrier
+
+Attachment generations now accompany engine operations, outputs and fast/local read checks;
+stale generations cannot submit or detach a replacement. Prepared targets wait for the explicit
+`MarkEpoch` → durable file/rename/directory synchronization → `Marked` barrier before Hello.
+Private `MarkFs`/`RunMarks`, `--state-dir`, per-volume mark loading/refusal and local-fence checks
+provide the persistent bound even without a local chunk. Filesystem work runs outside the
+engine mutex. Device arrivals are summed and gather/arrivals deadlines are exposed for U2's
+input thread.
+
+The unused unverified-token API/feature and its redundant fuzz invocation are removed; the
+existing signed-body mutations retain parser coverage. #83's opaque verified proof, nonce,
+clock generation and quarantine/permit rules remain binding.
+
+Focused changed-package tests, all 21 engine integration tests, ordinary and locked-fuzz Clippy,
+formatting and whitespace pass. Existing test drivers explicitly acknowledge the durable mark
+and run the same reconciliation turn as the real driver before exposing Attached; stale epochs
+are now refused before metadata access. Repository lint and the real native handoff bridge pass
+before the unit commit (two native tests / 73 actions). Logs: `/tmp/15-u1-{final-tests,clippy,fuzz-clippy,epochs-tests}.log`
+and `/tmp/flaminio-15-u1-validation.log`.
+
+These are implementation checks. The independent design-matrix tests, simulator durability
+oracle/mutation, shared registry/router/device lifetime and full project checks remain later units.
+
 ## Review rounds
 
 ### Plan review round 1 — 976e7d5

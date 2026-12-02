@@ -6,6 +6,7 @@
 //!   current-process agent/admin Attach handoff. Legacy `serve`/`replica` starts refuse.
 
 mod cli;
+mod epochs;
 use flaminio_io::clock;
 #[cfg(target_os = "linux")]
 mod control;

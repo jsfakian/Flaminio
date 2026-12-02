@@ -945,6 +945,19 @@ impl<D: BlockDevice> ReplicaService<D> {
         self.core.fenced(s.vol)
     }
 
+    /// Highest durable fence of the named volume, including chunks recovered before a Hello.
+    /// A target must not start at or below it, even when no session currently names it.
+    pub fn volume_fence(&self, volume: &str) -> u64 {
+        let uuid = volume_uuid(volume);
+        self.store
+            .chunks()
+            .into_iter()
+            .filter(|chunk| chunk.key.volume == uuid)
+            .map(|chunk| chunk.fenced_epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The chunk size of a volume known here.
     pub fn chunk_size_of(&self, id: VolumeId) -> Option<u64> {
         self.vols

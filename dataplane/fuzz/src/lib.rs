@@ -14,7 +14,7 @@ use flaminio_format::meta::{
 use flaminio_format::page::{PAGE_PAYLOAD_LEN, PageType, new_page, payload_mut, seal};
 use flaminio_format::superblock::Superblock;
 use flaminio_net::frame::Frame;
-use flaminio_net::token::{MAX_LEN as TOKEN_MAX_LEN, TokenKey, decode_unverified};
+use flaminio_net::token::{MAX_LEN as TOKEN_MAX_LEN, TokenKey};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::sync::LazyLock;
 
@@ -178,11 +178,9 @@ pub fn repl_frame(data: &[u8]) {
 /// as it is (the length and signature checks), then signed as a token body, so mutations also
 /// reach the claims parser behind the signature check, as the CRC repairs do for the on-disk
 /// targets. The body is also signed as version 2 (the version byte set, docs/issues/30), so the
-/// first epoch's rules are reached from every input, and the input is decoded without its
-/// signature, as the target's own replica decodes its attach token.
+/// first epoch's rules are reached from every input without an unverified production API.
 pub fn capability_token(data: &[u8]) {
     let _ = TOKEN_KEY.verify(data);
-    let _ = decode_unverified(data);
     // A body too long for any token is refused before its signature: not worth signing.
     if data.len() + SIGNATURE_LEN <= TOKEN_MAX_LEN {
         let mut token = data.to_vec();

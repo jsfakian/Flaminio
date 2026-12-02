@@ -201,6 +201,7 @@ impl Fixture {
             proof,
         };
         f.engine.handle(Input::Attach {
+            generation: 1,
             volume: "v".into(),
             proof: f.proof.clone(),
         });
@@ -210,6 +211,7 @@ impl Fixture {
             "{out:?}"
         );
         f.engine.handle(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op: 100,
             io: Io::Write {
@@ -222,6 +224,7 @@ impl Fixture {
             out.iter().any(|o| matches!(
                 o,
                 Output::Done {
+                    generation: _,
                     op: 100,
                     result: Ok(_),
                     permit: Some(_)
@@ -238,6 +241,19 @@ impl Fixture {
                 self.engine.handle(i);
             }
             self.engine.turn();
+            let batch = self.engine.take_output();
+            for o in &batch {
+                if let Output::MarkEpoch {
+                    volume, generation, ..
+                } = o
+                {
+                    self.engine.handle(Input::Marked {
+                        volume: volume.clone(),
+                        generation: *generation,
+                    });
+                }
+            }
+            out.extend(batch);
             out.extend(self.engine.take_output());
         }
         out
