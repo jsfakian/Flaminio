@@ -121,7 +121,8 @@ geometry-vectors: ## Check shared volume-geometry admission vectors in Go and Ru
 ##@ Checks (CI runs these too: docs/ci.md)
 
 .PHONY: hygiene race contracts miri sanitize
-hygiene: ## Advisories and licenses (cargo-deny), unused crates, rustdoc, staticcheck, govulncheck, go.mod
+hygiene: ## Advisories/licenses, vendored source integrity, unused crates, rustdoc and Go checks
+	python3 $(DATAPLANE)/vendor/check-libublk.py
 	cd $(DATAPLANE) && $(CARGO) deny check
 	cd $(DATAPLANE)/fuzz && $(CARGO) deny check
 	cd $(DATAPLANE) && $(CARGO) machete

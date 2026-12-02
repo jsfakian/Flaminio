@@ -1,0 +1,41 @@
+--- a/src/ctrl.rs
++++ b/src/ctrl.rs
+@@ -1255,7 +1255,11 @@
+         };
+ 
+         dev.detect_features();
+-        dev.handle_device_lifecycle(config.id)?;
++        if let Err(error) = dev.handle_device_lifecycle(config.id) {
++            // A refused ADD_DEV did not create a device that this handle owns.
++            dev.mark_deleted();
++            return Err(error);
++        }
+ 
+         log::info!(
+             "ctrl: device {} flags {:x} created",
+@@ -1298,7 +1302,11 @@
+         };
+ 
+         dev.detect_features_async().await;
+-        dev.handle_device_lifecycle_async(config.id).await?;
++        if let Err(error) = dev.handle_device_lifecycle_async(config.id).await {
++            // A refused ADD_DEV did not create a device that this handle owns.
++            dev.mark_deleted();
++            return Err(error);
++        }
+ 
+         log::info!(
+             "ctrl/async: device {} flags {:x} created",
+--- a/src/io.rs
++++ b/src/io.rs
+@@ -1107,9 +1107,7 @@
+     /// count is `nr_hw_queues * io_threads_per_queue`.
+     pub fn wait_for_buffer_registration(&self, nr_hw_queues: usize) -> Result<(), UblkError> {
+         let nr_hw_queues = nr_hw_queues * self.io_threads_per_queue as usize;
+-        if (self.dev_info.flags
+-            & (crate::sys::UBLK_F_AUTO_BUF_REG | crate::sys::UBLK_F_USER_COPY) as u64)
+-            != 0
++        if (self.dev_info.flags & crate::sys::UBLK_F_USER_COPY as u64) != 0
+         {
+             return Ok(());
+         }

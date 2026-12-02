@@ -1,6 +1,12 @@
 //! Same schedules as the independent model, through actual mTLS Attach CAS, both signatures,
 //! the daemon's socket handler and Engine. Only device publication/completion is a fake sink.
 use super::*;
+use std::collections::HashMap;
+
+struct BridgeNode {
+    node: Arc<Node<MemDevice>>,
+    inputs: Mutex<mpsc::Receiver<Input>>,
+}
 use crate::test_support::{Clock, signer, token_key};
 use flaminio_format::{layout::LayoutParams, mkfs::FormatOptions};
 use flaminio_metaclient::{Config, MetaClient};
@@ -32,7 +38,7 @@ fn make_engine(
     node: &str,
     nonce: [u8; 32],
     image: Option<MemDevice>,
-) -> (Arc<Shared<MemDevice>>, Arc<Clock>) {
+) -> (Arc<BridgeNode>, Arc<Clock>) {
     let clock = Arc::new(Clock::default());
     let domain = Arc::new(
         ClockDomain::new(clock.clone(), ClockQualification::new(1, 1, 1000).unwrap()).unwrap(),
@@ -117,59 +123,71 @@ fn make_engine(
         domain,
         nonce,
     );
+    let eventfd = Arc::new(EventFd::new().unwrap());
+    let wake: Arc<dyn Fn() + Send + Sync> = {
+        let fd = eventfd.clone();
+        Arc::new(move || fd.signal())
+    };
+    let runtime = Runtime::new(
+        engine.clock_domain().clone(),
+        tx,
+        wake,
+        "01234567-89ab-cdef-0123-456789abcdef".into(),
+        1,
+        node.into(),
+        8,
+        Default::default(),
+        0,
+    );
+    let core = Arc::new(Node::new(engine, runtime.clone(), eventfd));
+    let access = core.clone() as Arc<dyn crate::runtime::EngineAccess>;
+    runtime.access.set(Arc::downgrade(&access)).ok().unwrap();
     (
-        Arc::new(Shared {
-            generation: 1,
-            engine: Mutex::new(engine),
+        Arc::new(BridgeNode {
+            node: core,
             inputs: Mutex::new(rx),
-            sender: tx,
-            fd: -1,
-            device: "memory".into(),
-            staged: AtomicBool::new(false),
-            live: Arc::new(AtomicBool::new(true)),
-            waiters: Mutex::new(HashMap::new()),
-            next_op: AtomicU64::new(1000),
-            volume: String::new(),
-            dev_id: -1,
-            verify: true,
-            poll: Duration::ZERO,
-            defer_taskrun: false,
-            wakes: vec![],
-            holding: false,
-            cluster_size: 65536,
-            arrivals: Arc::new(AtomicUsize::new(0)),
         }),
         clock,
     )
 }
-fn pump(node: &Shared<MemDevice>) -> Vec<Output> {
-    let mut e = node.engine.lock().unwrap();
+
+fn pump(node: &BridgeNode) -> Vec<Output> {
+    let mut e = node.node.core.lock().unwrap();
     while let Ok(i) = node.inputs.lock().unwrap().try_recv() {
         e.handle(i);
     }
     e.turn();
     let mut out = e.take_output();
+    drop(e);
     for output in &out {
         if let Output::MarkEpoch {
-            volume, generation, ..
+            volume,
+            generation,
+            epoch,
         } = output
         {
-            // The bridge uses a fake publication/device sink; no real target is published.
-            e.handle(Input::Marked {
+            // Private fake durability/device sink; no real target is published.
+            node.node
+                .runtime
+                .registry
+                .lock()
+                .unwrap()
+                .marks
+                .insert(volume.clone(), *epoch);
+            node.node.core.lock().unwrap().handle(Input::Marked {
                 volume: volume.clone(),
                 generation: *generation,
             });
         }
     }
-    out.extend(e.take_output());
+    out.extend(node.node.core.lock().unwrap().take_output());
     out
 }
 fn socket_command(
     line: &str,
-    node: &Arc<Shared<MemDevice>>,
-    peer: &Arc<Shared<MemDevice>>,
+    node: &Arc<BridgeNode>,
+    peer: &Arc<BridgeNode>,
     nonce: [u8; 32],
-    attached: &Attached,
 ) -> String {
     let (mut client, server) = UnixStream::pair().unwrap();
     client
@@ -177,62 +195,57 @@ fn socket_command(
         .unwrap();
     let (ctl, requests) = mpsc::channel();
     let clock = crate::control::ClockControl {
-        domain: node.engine.lock().unwrap().clock_domain().clone(),
+        domain: node.node.core.lock().unwrap().clock_domain().clone(),
         nonce,
         key: token_key(),
     };
-    let sender = node.sender.clone();
-    let attached_clone = attached.clone();
-    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let worker = thread::spawn(move || {
-        crate::control::serve(server, &ctl, &sender, &wake, &attached_clone, &clock)
-    });
+    let runtime = node.node.runtime.clone();
+    let worker = thread::spawn(move || crate::control::serve(server, &ctl, &runtime, &clock));
     writeln!(client, "{line}").unwrap();
     let mut pending = None;
     for _ in 0..1000 {
         if let Ok(Control::Attach {
-            volume,
-            proof,
+            mut reservation,
             reply,
             ..
         }) = requests.try_recv()
         {
-            node.engine.lock().unwrap().handle(Input::Attach {
-                generation: 1,
-                volume: volume.clone(),
-                proof: proof.clone(),
+            reservation.begun = true;
+            let entry = reservation.entry.clone();
+            node.node.core.lock().unwrap().handle(Input::Attach {
+                generation: entry.generation,
+                volume: entry.volume.clone(),
+                proof: entry.proof.clone(),
             });
-            pending = Some((volume, proof, reply));
+            pending = Some((entry, reply));
         }
         let _ = pump(peer);
         for output in pump(node) {
             match output {
                 Output::Attached { volume, .. } => {
-                    let (v, proof, reply) = pending
+                    let (entry, reply) = pending
                         .take()
                         .expect("attach output without socket request");
-                    assert_eq!(v, volume);
-                    let permit = node
-                        .engine
-                        .lock()
-                        .unwrap()
-                        .attachment_permit(&v, &proof)
-                        .unwrap();
-                    node.live.store(true, Ordering::SeqCst);
-                    *attached.lock().unwrap() = Some(LiveDevice {
-                        generation: 1,
-                        volume: v,
-                        id: 83,
-                        proof,
-                        live: node.live.clone(),
-                        engine: Arc::downgrade(&(node.clone() as Arc<dyn EngineAccess>)),
-                    });
-                    permit.consume();
+                    assert_eq!(entry.volume, volume);
+                    entry.data.lock().unwrap().id = Some(83);
+                    // Fake device sink only; authorization and publication use production Node.
+                    let held = devices::HeldDevice {
+                        _file: std::fs::File::open("/dev/null").unwrap(),
+                        rdev: devices::Rdev {
+                            major: 259,
+                            minor: 83,
+                        },
+                        diskseq: 83,
+                    };
+                    node.node.running(&entry, held, true).unwrap().consume();
                     reply.send("ok /dev/ublkb83".into()).unwrap();
                 }
                 Output::AttachFailed { why, .. } => {
-                    if let Some((_, _, reply)) = pending.take() {
-                        reply.send(format!("error: {why}")).unwrap();
+                    if let Some((entry, reply)) = pending.take() {
+                        node.node.runtime.remove(&entry);
+                        reply
+                            .send(format!("error: {}: {why}", entry.volume))
+                            .unwrap();
                     }
                 }
                 _ => {}
@@ -248,14 +261,16 @@ fn socket_command(
     worker.join().unwrap();
     answer.trim().into()
 }
-fn reconciled_io(
-    node: &Shared<MemDevice>,
-    peer: &Shared<MemDevice>,
-    volume: &str,
-    previously_written: bool,
-) {
-    node.engine.lock().unwrap().handle(Input::Io {
-        generation: 1,
+fn reconciled_io(node: &BridgeNode, peer: &BridgeNode, volume: &str, previously_written: bool) {
+    let generation = node
+        .node
+        .core
+        .lock()
+        .unwrap()
+        .attachment_generation(volume)
+        .unwrap();
+    node.node.core.lock().unwrap().handle(Input::Io {
+        generation,
         volume: volume.into(),
         op: 9001,
         io: Io::Read {
@@ -289,8 +304,15 @@ fn reconciled_io(
         read,
         "ordinary full-ISR fencing/reconciliation never served read"
     );
-    node.engine.lock().unwrap().handle(Input::Io {
-        generation: 1,
+    let generation = node
+        .node
+        .core
+        .lock()
+        .unwrap()
+        .attachment_generation(volume)
+        .unwrap();
+    node.node.core.lock().unwrap().handle(Input::Io {
+        generation,
         volume: volume.into(),
         op: 9002,
         io: Io::Write {
@@ -338,7 +360,6 @@ fn native_handoff_fixture() {
         let mut nonce = nonce_bytes(1);
         let (mut node, mut clock) = make_engine(&dir, "fl-a", nonce, None);
         let (peer, _) = make_engine(&dir, "fl-b", [83; 32], None);
-        let attached: Attached = Arc::new(Mutex::new(None));
         let mut slots: HashMap<String, (Vec<u8>, Vec<u8>)> = HashMap::new();
         let mut previously_written = false;
         for step in schedule.steps {
@@ -349,13 +370,12 @@ fn native_handoff_fixture() {
                     drop(node);
                     (node, clock) = make_engine(&dir, "fl-a", nonce, None);
                     assert_eq!(
-                        socket_command("attach-challenge", &node, &peer, nonce, &attached),
+                        socket_command("attach-challenge", &node, &peer, nonce),
                         format!("ok {}", hex(&nonce))
                     );
                 }
                 Step::Restart { nonce: n } => {
-                    let image = node.engine.lock().unwrap().device().crash(0);
-                    *attached.lock().unwrap() = None;
+                    let image = node.node.core.lock().unwrap().device().crash(0);
                     drop(node);
                     nonce = nonce_bytes(n);
                     (node, clock) = make_engine(&dir, "fl-a", nonce, Some(image));
@@ -365,35 +385,29 @@ fn native_handoff_fixture() {
                     let _ = pump(&node);
                     assert!(
                         !node
-                            .engine
+                            .node
+                            .core
                             .lock()
                             .unwrap()
                             .clock_domain()
                             .status()
                             .is_healthy()
                     );
-                    let status: serde_json::Value = serde_json::from_str(&socket_command(
-                        "clock-status",
-                        &node,
-                        &peer,
-                        nonce,
-                        &attached,
-                    ))
-                    .unwrap();
+                    let status: serde_json::Value =
+                        serde_json::from_str(&socket_command("clock-status", &node, &peer, nonce))
+                            .unwrap();
                     assert_eq!(status["state"], "quarantined");
                     assert_eq!(status["generation"], 1);
                     assert_eq!(status["reason"], "sample_failed");
                     assert!(
-                        socket_command("attach-challenge", &node, &peer, nonce, &attached)
+                        socket_command("attach-challenge", &node, &peer, nonce)
                             .contains("operator restart required")
                     );
                     assert!(
-                        socket_command(&format!("delete {volume}"), &node, &peer, nonce, &attached)
+                        socket_command(&format!("delete {volume}"), &node, &peer, nonce)
                             .contains("operator restart required")
                     );
-                    assert!(
-                        socket_command("status", &node, &peer, nonce, &attached).starts_with("ok ")
-                    );
+                    assert!(socket_command("status", &node, &peer, nonce).starts_with("ok "));
                 }
                 Step::MetadataAvailable { available } => {
                     std::fs::write(dir.join("available"), if available { "1" } else { "0" })
@@ -478,13 +492,20 @@ fn native_handoff_fixture() {
                     expect_started,
                 } => {
                     let (token, handoff) = slots.get(&slot).unwrap();
-                    let before = node.engine.lock().unwrap().service().store().stats().chunks;
+                    let before = node
+                        .node
+                        .core
+                        .lock()
+                        .unwrap()
+                        .service()
+                        .store()
+                        .stats()
+                        .chunks;
                     let answer = socket_command(
                         &format!("attach {volume} {} {} 1000", b64(token), rawurl(handoff)),
                         &node,
                         &peer,
                         nonce,
-                        &attached,
                     );
                     assert_eq!(
                         answer.starts_with("ok /dev/ublkb83"),
@@ -494,7 +515,14 @@ fn native_handoff_fixture() {
                     );
                     if !expect_started {
                         assert_eq!(
-                            node.engine.lock().unwrap().service().store().stats().chunks,
+                            node.node
+                                .core
+                                .lock()
+                                .unwrap()
+                                .service()
+                                .store()
+                                .stats()
+                                .chunks,
                             before
                         );
                     } else {
@@ -503,7 +531,8 @@ fn native_handoff_fixture() {
                     }
                     if !schedule.local_replica {
                         assert!(
-                            node.engine
+                            node.node
+                                .core
                                 .lock()
                                 .unwrap()
                                 .service()
@@ -514,11 +543,21 @@ fn native_handoff_fixture() {
                     }
                 }
                 Step::StopTarget => {
-                    node.engine.lock().unwrap().handle(Input::Detach {
-                        generation: 1,
+                    let entry = node
+                        .node
+                        .runtime
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .get(&volume)
+                        .cloned()
+                        .unwrap();
+                    node.node.core.lock().unwrap().handle(Input::Detach {
+                        generation: entry.generation,
                         volume: volume.clone(),
                     });
-                    *attached.lock().unwrap() = None;
+                    node.node.runtime.remove(&entry);
                 }
                 Step::TamperCapability { slot, field, value } => {
                     let (token, _) = slots.get_mut(&slot).unwrap();
@@ -564,7 +603,6 @@ fn native_handoff_fixture() {
     let nonce = nonce_bytes(303);
     let (node, clock) = make_engine(&dir, "fl-a", nonce, None);
     let (peer, peer_clock) = make_engine(&dir, "fl-b", [83; 32], None);
-    let attached: Attached = Arc::new(Mutex::new(None));
     let issue = || {
         let output = Command::new(dir.join("flaminio-meta"))
             .args([
@@ -606,8 +644,7 @@ fn native_handoff_fixture() {
             ),
             &node,
             &peer,
-            nonce,
-            &attached
+            nonce
         )
         .starts_with("ok ")
     );
@@ -621,16 +658,16 @@ fn native_handoff_fixture() {
         b64(&retained_token),
         rawurl(&retained_handoff)
     );
-    assert!(
-        socket_command(&retained_command, &node, &peer, nonce, &attached)
-            .contains("existing device lifetime")
-    );
+    assert!(socket_command(&retained_command, &node, &peer, nonce).contains("is running here"));
     // A busy response cannot return/adopt the older device for a newer epoch.
     assert_eq!(
-        attached
+        node.node
+            .runtime
+            .registry
             .lock()
             .unwrap()
-            .as_ref()
+            .entries
+            .get(volume)
             .unwrap()
             .proof
             .capability(),
@@ -652,9 +689,19 @@ fn native_handoff_fixture() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(deposed, "higher metadata epoch did not depose old target");
-    node.live.store(false, Ordering::SeqCst);
-    *attached.lock().unwrap() = None; // fake device stop/drain sink
-    assert!(socket_command(&retained_command, &node, &peer, nonce, &attached).starts_with("ok "));
+    let entry = node
+        .node
+        .runtime
+        .registry
+        .lock()
+        .unwrap()
+        .entries
+        .get(volume)
+        .cloned()
+        .unwrap();
+    node.node.device_ended(&entry, true);
+    node.node.runtime.remove(&entry); // fake device stop/drain sink
+    assert!(socket_command(&retained_command, &node, &peer, nonce).starts_with("ok "));
     let before = std::fs::read(dir.join("state.json")).unwrap();
     let refused = Command::new(dir.join("flaminio-meta"))
         .args([

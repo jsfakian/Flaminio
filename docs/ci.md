@@ -25,7 +25,8 @@ What the targets check:
   plane, and in [`dataplane/fuzz/deny.toml`](../dataplane/fuzz/deny.toml), a copy with the
   libfuzzer-sys exception, for the fuzz crate's own lockfile), unused
   crates (cargo-machete), rustdoc with warnings as errors, staticcheck, govulncheck, and that
-  `go.mod` and `go.sum` are tidy and verified.
+  `go.mod` and `go.sum` are tidy and verified. The pinned libublk source copy and its approved
+  patches are checked by `dataplane/vendor/check-libublk.py` before dependency checks.
 - **`race`:** every Go test under the race detector, in random order. Every Go test package checks
   at its end that no goroutine its tests started is still running (`goleak`, in its
   `main_test.go`).

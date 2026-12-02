@@ -7,17 +7,15 @@
 //! A root-only control socket accepts targets only with an authorized agent/admin Attach
 //! handoff bound to the healthy daemon's current unpredictable challenge.
 //!
-//! One thread, the engine, owns the store and every state machine:
-//! - **Network and metadata threads** hand it their events through a channel, and wake it.
-//! - **With a ublk device,** the engine lives on the device's queue thread. That thread waits on
-//!   its io_uring, so the wake-up is an eventfd read queued on the same ring, and a 10 ms timeout
-//!   drives the engine's ticks.
+//! One shared engine owns the store and every state machine. Its dedicated input thread runs
+//! with or without devices; queue threads submit and flush I/O under the same engine mutex.
+//! Network, metadata and commit events wake the input thread through its node-wide eventfd.
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flaminio_metaclient::MetaClient;
 use flaminio_net::tls::Files;
@@ -78,7 +76,9 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
                            for events). Not with --poll-us
       --first-fit          new data goes to the lowest free clusters, reusing freed space,
                            instead of continuing from the last allocation: for comparing
-      --id N               ublk device id (default: first free)
+      --id N               floor for monotone ublk ids (default: above all present/recorded ids)
+      --max-volumes N      attached/starting/stopping devices, 1 to 16 (default 8). Each costs
+                          depth × --io-buf per queue (64 MiB by default), virtual until touched
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
 
 PKI directory: io.crt and io.key (this node's data-plane identity), ca.crt (the CA bundle) and
@@ -103,6 +103,7 @@ pub(crate) struct NodeConfig {
     pub depth: u16,
     pub io_buf: u32,
     pub id: i32,
+    pub max_volumes: usize,
     pub control: PathBuf,
     pub zero_copy: bool,
     pub no_verify: bool,
@@ -138,6 +139,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         depth: 128,
         io_buf: 512 << 10,
         id: -1,
+        max_volumes: 8,
         control: PathBuf::from("/run/flaminio/node.sock"),
         zero_copy: false,
         no_verify: false,
@@ -179,6 +181,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
                     u32::try_from(parse_size(&value()?)?).map_err(|_| "--io-buf too large")?
             }
             "--id" => c.id = value()?.parse().map_err(|_| "invalid --id")?,
+            "--max-volumes" => c.max_volumes = value()?.parse().map_err(|_| "invalid --max-volumes")?,
             "--control" => c.control = value()?.into(),
             "--zero-copy" => c.zero_copy = true,
             "--no-verify" => c.no_verify = true,
@@ -225,6 +228,12 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
     }
     if c.clock_contract.as_os_str().is_empty() {
         return Err("node requires --clock-contract PATH".into());
+    }
+    if !(1..=16).contains(&c.max_volumes) {
+        return Err("--max-volumes must be 1 to 16".into());
+    }
+    if c.id < -1 || c.id > 1048575 {
+        return Err("--id must be -1 or 0 to 1048575".into());
     }
     // A write or read travels as one frame of at most 1 MiB of data.
     if c.io_buf == 0 || c.io_buf > (1 << 20) || !c.io_buf.is_multiple_of(4096) {
@@ -364,71 +373,6 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         sender: tx,
         marks,
     })
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// Drives the engine on this thread until `stop` says so, or until `limit` passes. Returns
-/// the output that stopped it.
-pub(crate) fn drive_until<D: BlockDevice>(
-    p: &mut Parts<D>,
-    limit: Duration,
-    mut stop: impl FnMut(&Output) -> bool,
-) -> Option<Output> {
-    let end = Instant::now() + limit;
-    loop {
-        let now = Instant::now();
-        p.engine.turn();
-        for mut o in p.engine.take_output() {
-            if let Output::MarkEpoch {
-                volume,
-                generation,
-                epoch,
-            } = &o
-            {
-                // This driver owns the unattached engine directly; no engine mutex is held
-                // across filesystem operations. U2 keeps this work on the attach driver.
-                match p.marks.persist(volume, *epoch) {
-                    Ok(()) => {
-                        p.engine.handle(Input::Marked {
-                            volume: volume.clone(),
-                            generation: *generation,
-                        });
-                        continue;
-                    }
-                    Err(why) => {
-                        p.engine.handle(Input::Detach {
-                            volume: volume.clone(),
-                            generation: *generation,
-                        });
-                        o = Output::AttachFailed {
-                            volume: volume.clone(),
-                            generation: *generation,
-                            why,
-                        };
-                    }
-                }
-            }
-            log_output(&o);
-            if stop(&o) {
-                return Some(o);
-            }
-        }
-        if now >= end {
-            return None;
-        }
-        let wait = p
-            .engine
-            .next_wakeup()
-            .min(end)
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_micros(100));
-        if let Ok(i) = p.inputs.recv_timeout(wait) {
-            p.engine.handle(i);
-            while let Ok(i) = p.inputs.try_recv() {
-                p.engine.handle(i);
-            }
-        }
-    }
 }
 
 pub(crate) fn log_output(o: &Output) {
@@ -577,6 +521,17 @@ mod tests {
         .expect("ok");
         assert_eq!((c.flush_coalesce, c.commit_target_mib), (2, Some(0)));
         assert!(parse(&args(&["--flush-coalesce", "1"])).is_ok());
+    }
+
+    #[test]
+    fn volume_limit_is_bounded_before_startup_effects() {
+        assert_eq!(parse(&args(&[])).unwrap().max_volumes, 8);
+        for limit in ["1", "16"] {
+            assert!(parse(&args(&["--max-volumes", limit])).is_ok());
+        }
+        for limit in ["0", "17", "18446744073709551616"] {
+            assert!(parse(&args(&["--max-volumes", limit])).is_err());
+        }
     }
 
     #[test]

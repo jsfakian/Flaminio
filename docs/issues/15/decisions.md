@@ -33,6 +33,29 @@ explicitly acknowledge marks and reconcile before Attached. Known stale epochs a
 before metadata access, as S11 requires. The unused unverified API/feature is removed; fuzzing
 retains its existing signed-body parser path rather than relying on unauthenticated decoding.
 
+U2 preserves #83's exact-live-proof retry before refusing an epoch already in the run mark:
+only an existing running entry with the matching capability and a fresh engine attachment
+permit may return its current device. It creates no entry or target and writes no new mark.
+Other duplicate states or claims retain their refusal. This composes the older S1 duplicate
+rule with the landed lost-reply contract without authorizing any old-epoch new start.
+
+U2's private cleanup record uses one bounded line:
+`VOLUME INSTANCE GEN [ID QUEUES DEPTH BYTES FLAGS UID GID]` plus newline, with checked decimal
+fields. The short form is the pre-add reservation; the full form records returned kernel
+`dev_info`. This fixes the implementation grammar without changing an external protocol.
+The two vendored libublk fixes apply to the pinned source in both lock graphs; its provenance
+and integrity check are maintained alongside the copy and run in hygiene.
+Upstream contains trailing whitespace, and the exact unified patch has blank context lines.
+Keep those pinned bytes: root attributes disable whitespace checking only for the upstream
+tree and its patch, while the integrity checker verifies them. Local source retains the
+ordinary whitespace check.
+
+Synchronous-delete workers initialize their own libublk control ring: that dependency is
+thread-local, while the store's rings have no fixed issuer constraint. Wake suppression uses
+the actual live eventfd identity, not a per-device queue index. A backlog batch of 64 schedules
+the next batch immediately after releasing Core; quarantine ignores stale maintenance deadlines
+while retaining drain turns. These preserve isolation and deadline behavior across devices.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

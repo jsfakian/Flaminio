@@ -1,0 +1,3 @@
+# Preserve pinned upstream bytes and unified-diff context. Hygiene verifies both.
+dataplane/vendor/libublk/** -whitespace
+dataplane/vendor/libublk.patch -whitespace

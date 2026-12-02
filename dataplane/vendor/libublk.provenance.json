@@ -1,0 +1,139 @@
+{
+  "crate": "libublk",
+  "version": "0.4.8",
+  "registry": "https://crates.io/api/v1/crates/libublk/0.4.8/download",
+  "archive_sha256": "212246283957aba80cbd6f04586d19eb57cf94aa49232c2a8a6b25b72c356239",
+  "upstream_commit": "7ae2f0997d2aa00b58df7a628a013b4d19fbe2c1",
+  "omitted": [
+    "Cargo.lock",
+    "Cargo.toml.orig",
+    ".cargo_vcs_info.json"
+  ],
+  "files": {
+    ".github/workflows/ci.yml": {
+      "upstream_sha256": "29ce4a0d13365ea5062cc59dda7f556fc6cb747b74672a4313eb29f489c99d74",
+      "vendored_sha256": "29ce4a0d13365ea5062cc59dda7f556fc6cb747b74672a4313eb29f489c99d74"
+    },
+    ".gitignore": {
+      "upstream_sha256": "8bb8d2e2566907ff7a6b010a35c59a87dff95f94863bcfd18d026657bb18aee4",
+      "vendored_sha256": "8bb8d2e2566907ff7a6b010a35c59a87dff95f94863bcfd18d026657bb18aee4"
+    },
+    ".rustfmt.toml": {
+      "upstream_sha256": "2ca3ba8097142ee2e8589d7a689930345d41ffd6c6dbd322061a13cd2adaf311",
+      "vendored_sha256": "2ca3ba8097142ee2e8589d7a689930345d41ffd6c6dbd322061a13cd2adaf311"
+    },
+    "CLAUDE.md": {
+      "upstream_sha256": "f17657f90fe9ebfa3d2551257ee7267336c5e459452f53a880b4a2df9389168e",
+      "vendored_sha256": "f17657f90fe9ebfa3d2551257ee7267336c5e459452f53a880b4a2df9389168e"
+    },
+    "Cargo.toml": {
+      "upstream_sha256": "e8502f974fd4389ca9d3f85b6dbb69faa6cf7738febff6a1615f9caac1a25dad",
+      "vendored_sha256": "e8502f974fd4389ca9d3f85b6dbb69faa6cf7738febff6a1615f9caac1a25dad"
+    },
+    "LICENSE-APACHE": {
+      "upstream_sha256": "50c251c17d806e62aa8cc19b889411fd19851988847be698aa4c73f7e29c7c9f",
+      "vendored_sha256": "50c251c17d806e62aa8cc19b889411fd19851988847be698aa4c73f7e29c7c9f"
+    },
+    "LICENSE-MIT": {
+      "upstream_sha256": "ea20775307beda328c43683aec322564c9cb9766fdb31d09805596395210c397",
+      "vendored_sha256": "ea20775307beda328c43683aec322564c9cb9766fdb31d09805596395210c397"
+    },
+    "README.md": {
+      "upstream_sha256": "98cca7c52cecf751bf8d2577afc875a02fb4637b0d5c694769173efe7fecbb52",
+      "vendored_sha256": "98cca7c52cecf751bf8d2577afc875a02fb4637b0d5c694769173efe7fecbb52"
+    },
+    "ci/.gitignore": {
+      "upstream_sha256": "de5cd3bbc5a07b28592fff15a85f20cb74c861a789cb2806add96adca9f2d9d6",
+      "vendored_sha256": "de5cd3bbc5a07b28592fff15a85f20cb74c861a789cb2806add96adca9f2d9d6"
+    },
+    "ci/mkosi.build": {
+      "upstream_sha256": "f3e2de63c44e4bc94e07c3a38f7620f03dccb62a071ade0b5a03dabb7a7e26dc",
+      "vendored_sha256": "f3e2de63c44e4bc94e07c3a38f7620f03dccb62a071ade0b5a03dabb7a7e26dc"
+    },
+    "ci/mkosi.conf": {
+      "upstream_sha256": "e9c42f446255864f0cebb22330362c58b560eed62bd8e476cf4d7de8bde69128",
+      "vendored_sha256": "e9c42f446255864f0cebb22330362c58b560eed62bd8e476cf4d7de8bde69128"
+    },
+    "ci/mkosi.default.d/10-ubdsrv.conf": {
+      "upstream_sha256": "5740db34536e2cf3855d9af0b0be5d9097ba76b8412007f6c6f8af010dd17726",
+      "vendored_sha256": "5740db34536e2cf3855d9af0b0be5d9097ba76b8412007f6c6f8af010dd17726"
+    },
+    "ci/mkosi.default.d/fedora/10-fedora.conf": {
+      "upstream_sha256": "43f3ed1dafcf14587297115d1861111238a80e92a8fd8aaf7991b11835e883f7",
+      "vendored_sha256": "43f3ed1dafcf14587297115d1861111238a80e92a8fd8aaf7991b11835e883f7"
+    },
+    "ci/mkosi.extra/etc/modules-load.d/ublk-drv.conf": {
+      "upstream_sha256": "9208f9983fdec442ac1d281d963916507aa99ca97fe3ab41e64b7c5213d6c812",
+      "vendored_sha256": "9208f9983fdec442ac1d281d963916507aa99ca97fe3ab41e64b7c5213d6c812"
+    },
+    "examples/batch.rs": {
+      "upstream_sha256": "61170dcf3a117b8defba33273890f3a599cc96745e02b9d23029a49131d888d7",
+      "vendored_sha256": "61170dcf3a117b8defba33273890f3a599cc96745e02b9d23029a49131d888d7"
+    },
+    "examples/loop.rs": {
+      "upstream_sha256": "d1b538e42b3d9ba33497ad19b6ef2852977b14f9232b893e03255a8013339e0b",
+      "vendored_sha256": "d1b538e42b3d9ba33497ad19b6ef2852977b14f9232b893e03255a8013339e0b"
+    },
+    "examples/null.rs": {
+      "upstream_sha256": "a50ba3c0c2e34548a48bdaab68c6b962c427f3eba6ad6c96674e6a254443b54e",
+      "vendored_sha256": "a50ba3c0c2e34548a48bdaab68c6b962c427f3eba6ad6c96674e6a254443b54e"
+    },
+    "examples/ramdisk.rs": {
+      "upstream_sha256": "dfc40a6c0ae86c87cd5c67ba58119df2aa92018a574eed2c31b4ec09a2c5056b",
+      "vendored_sha256": "dfc40a6c0ae86c87cd5c67ba58119df2aa92018a574eed2c31b4ec09a2c5056b"
+    },
+    "src/bindings.rs": {
+      "upstream_sha256": "ce43240e61af7b428248cd85f2562ff41facb3b5faac3309ec8d4cef0e2c5e4e",
+      "vendored_sha256": "ce43240e61af7b428248cd85f2562ff41facb3b5faac3309ec8d4cef0e2c5e4e"
+    },
+    "src/ctrl.rs": {
+      "upstream_sha256": "86c6569e17168e0679898476e375f6d987b8b713d24503528c10ccb30f1ca7e7",
+      "vendored_sha256": "04cfa0d8f1e942883592332a989e6619ba8592b0b5da6d5b06d2f0431b697641"
+    },
+    "src/ctrl_async.rs": {
+      "upstream_sha256": "9bb8f03a40dc794f2ca437564751087e31a0603c6c74a0886676cfb12cd23b8d",
+      "vendored_sha256": "9bb8f03a40dc794f2ca437564751087e31a0603c6c74a0886676cfb12cd23b8d"
+    },
+    "src/helpers.rs": {
+      "upstream_sha256": "3fd86958292643638c4dcbeb4590b33af345a97aa288dbef002693f4f8ef6d41",
+      "vendored_sha256": "3fd86958292643638c4dcbeb4590b33af345a97aa288dbef002693f4f8ef6d41"
+    },
+    "src/io.rs": {
+      "upstream_sha256": "6b223eae710d795091c5c4c69a6d995184477320ca4ca3e074f815af44c94dca",
+      "vendored_sha256": "d18fe85a28abb5f0a61fb7e16ef84f6a877dd6744ffec828fc059777016954fa"
+    },
+    "src/io_batch.rs": {
+      "upstream_sha256": "9641157f65dabc0bf64bf681da2eda506eaaf46df0a185c15b1d2f597bd5bd29",
+      "vendored_sha256": "9641157f65dabc0bf64bf681da2eda506eaaf46df0a185c15b1d2f597bd5bd29"
+    },
+    "src/lib.rs": {
+      "upstream_sha256": "107044941dfa53ca4689787ed4cca7bf295545f54352b4014bb92a9d6ce68a72",
+      "vendored_sha256": "107044941dfa53ca4689787ed4cca7bf295545f54352b4014bb92a9d6ce68a72"
+    },
+    "src/sys.rs": {
+      "upstream_sha256": "078c20b48304a5d0695e3e0326a0e58aad9d01e842089b8749e18b0231152c0c",
+      "vendored_sha256": "078c20b48304a5d0695e3e0326a0e58aad9d01e842089b8749e18b0231152c0c"
+    },
+    "src/test_helpers.rs": {
+      "upstream_sha256": "9240d6f1fa9ae1db163d0450d519138f8e050def2acbe874e93c97e18dc6a3e6",
+      "vendored_sha256": "9240d6f1fa9ae1db163d0450d519138f8e050def2acbe874e93c97e18dc6a3e6"
+    },
+    "src/uring_async.rs": {
+      "upstream_sha256": "e6a3707c41ee38d6ef930577137c22eb4f2328da1e896c8384f58005fc2862c6",
+      "vendored_sha256": "e6a3707c41ee38d6ef930577137c22eb4f2328da1e896c8384f58005fc2862c6"
+    },
+    "tests/basic.rs": {
+      "upstream_sha256": "3809bb6d1bd657191111c49a2690d06deae9453f595b8fa574c9acd70dcef79a",
+      "vendored_sha256": "3809bb6d1bd657191111c49a2690d06deae9453f595b8fa574c9acd70dcef79a"
+    },
+    "utils/ublk_chown.sh": {
+      "upstream_sha256": "de0ac8ebd1016ba1b3c9fbaa46bb9421a315f36652a035ec31cdc3156b39fb97",
+      "vendored_sha256": "de0ac8ebd1016ba1b3c9fbaa46bb9421a315f36652a035ec31cdc3156b39fb97"
+    },
+    "utils/ublk_user_id_rs.rs": {
+      "upstream_sha256": "01197040b78b30c6a6950dc8a1a4e3fe1614ff07eba59dded4d37fe25e2d4caa",
+      "vendored_sha256": "01197040b78b30c6a6950dc8a1a4e3fe1614ff07eba59dded4d37fe25e2d4caa"
+    }
+  },
+  "patch_sha256": "21c7f6b028f300500a763bd4234ee9d6c03be5276c2a05541be7e4216c7de7bf"
+}

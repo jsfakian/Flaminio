@@ -31,6 +31,36 @@ and `/tmp/flaminio-15-u1-validation.log`.
 These are implementation checks. The independent design-matrix tests, simulator durability
 oracle/mutation, shared registry/router/device lifetime and full project checks remain later units.
 
+### U2 — shared runtime and device ownership
+
+The shared Core owns the engine and routes, with node-wide operation IDs and generation-aware
+registry entries. I/O outputs are routed under Core's lock; queue wakes and lifecycle delivery
+follow after unlock. The sole input worker handles bounded batches of 64, immediately continues
+when a backlog remains, observes engine deadlines and continues drain turns during quarantine.
+Device-specific stop/delete/wait work runs on device or deletion threads. The existing store
+rings have no fixed-thread issuer constraint; per-queue experimental issuer rings remain private.
+
+Device ownership includes monotone IDs, held block-device identity/diskseq, strict lifetime
+commands, bounded trusted cleanup records and a records-directory flock. Kernel-dependent
+deletion uses asynchronous deletion on 6.9+ and disowned synchronous deletion workers otherwise;
+each worker initializes libublk's thread-local control ring. The pre-6.9 limit fallback remains
+unselected pending the required gate. Panics abort through the first-main hook/release profile.
+
+Pinned libublk 0.4.8 is vendored with the two approved logical fixes: failed adds disarm automatic
+deletion (sync and async paths), and automatic-buffer registration still waits for queue setup.
+Both Cargo graphs use the local patch. Provenance, patch and integrity manifest are recorded
+under `dataplane/vendor`; `make hygiene` checks the copy. No production dependency version upgrade.
+
+Affected tests pass (77, plus two separately run native tests), including guarded reservation,
+captured stale/replacement detach, a no-device worker/join, cross-device same-index routing/wakes,
+limits/codecs and child-process abort. Scoped/fuzz Clippy and formatting pass. Root's
+`make lint hygiene clock-interop` passes on the final source, with all 73 authenticated replay
+actions. Logs: `/tmp/15-u2-{tests,clippy,fuzz-clippy,fmt-check,clock-interop}.log` and
+`/tmp/flaminio-15-u2-validation.log`.
+
+These establish local implementation behavior, not physical held-fd/queue-failure/6.8 kernel
+qualification. Independent full acceptance and all required hardware/performance gates remain pending.
+
 ## Review rounds
 
 ### Plan review round 1 — 976e7d5
