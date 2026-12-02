@@ -88,6 +88,28 @@ Independent acceptance still owes the explicit nonpoisoning OutOfSpace/retry cas
 of the full matrix. At the default cap, 16,384 chunks require 64 deletion commits plus the
 initial fence; the physical 50-second result remains pending.
 
+Quick AddressSanitizer and ThreadSanitizer also pass on frozen Rust source `c02beed` while
+Go-only U4 proceeds. Log: `/tmp/flaminio-15-rust-units-sanitize.log`. This covers local runtime,
+store and frontend tests, without qualifying the pending physical/kernel cases.
+
+### U4 — CSI identity and limits
+
+CSI now reads the daemon's limit and strictly parses bounded ASCII control replies and lifetime
+fields. Only actual historical usage responses select legacy discovery; #83's current challenge,
+own-agent issuance, signed handoff and retained retry remain required. Retained proofs are keyed
+by volume, with exact prefixed timeout/drop/starting retries and per-volume unstage clearing.
+
+Stage/publish pin the authoritative expected device through tools and mount/bind verification:
+ublk path/Lstat/sysfs validation, no-follow open, fstat/rdev/diskseq comparison and repeated full
+device-info tuple. Existing foreign targets are refused without unmount. The Linux backend has
+private device-fact/ioctl test seams; non-Linux device effects fail closed. No #79 ownership or
+conditional-detach client is introduced.
+
+CSI/command tests, CSI race tests, scoped vet, gofmt and `go mod tidy -diff` pass. The only module
+change promotes already-locked `x/sys v0.49.0` to direct; `go.sum` is unchanged. Root
+`make lint hygiene` passes; log `/tmp/flaminio-15-u4-validation.log`. No live devices or mounts
+were tested. The raw-block restart matrix and its conditional fallback remain pending kernel gates.
+
 ## Review rounds
 
 ### Plan review round 1 — 976e7d5

@@ -67,6 +67,13 @@ owned by the engine, and an old attempt cannot clear a newer one. Batch prefligh
 `Store::guard`, so malformed input cannot settle unrelated writes. Each turn is capped at 256
 chunks and the journal's actual record budget; physical timing remains a required measurement.
 
+U4 replaces #83's single retained-proof slot with a map keyed by volume. Each retry still
+checks the daemon's fresh challenge/current nonce and preserves own-agent only-if-target
+issuance and exact handoff reuse; unstage clears that volume's retained proof. Legacy discovery
+matches only the actual historical usage responses (including merged #83 syntax), while every
+lifecycle path retains #83's challenge/proof requirement. Malformed identities and other errors
+never select legacy behavior.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

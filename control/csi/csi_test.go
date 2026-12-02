@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
@@ -205,6 +206,14 @@ func (f *fakeDataplane) Status(context.Context) (string, string, error) {
 	return f.volume, f.device, nil
 }
 
+func (f *fakeDataplane) List(context.Context) (NodeVolumes, error) {
+	return NodeVolumes{Limit: 1}, nil
+}
+
+func (f *fakeDataplane) DeviceInfo(context.Context, string) (DeviceIdentity, error) {
+	return DeviceIdentity{}, errLegacyDeviceInfo
+}
+
 func (f *fakeDataplane) AttachChallenge(context.Context) ([]byte, error) {
 	return bytes.Repeat([]byte{1}, 32), nil
 }
@@ -215,7 +224,10 @@ func (f *fakeDataplane) Attach(_ context.Context, volume string, token, _ []byte
 		return f.device, nil
 	}
 	f.token = bytes.Clone(token)
-	f.volume, f.device = volume, "/dev/ublk-"+volume
+	f.volume, f.device = volume, "/dev/ublkb1"
+	if volume == "pvc-2" {
+		f.device = "/dev/ublkb2"
+	}
 	f.tokens++
 	return f.device, nil
 }
@@ -231,25 +243,46 @@ func (f *fakeDataplane) Detach(_ context.Context, volume string) error {
 func (f *fakeDataplane) Delete(context.Context, string) error { return nil }
 
 type fakeMounter struct {
-	fs      map[string]string // device -> signature
-	mounts  map[string]string // target -> source
-	formats int
+	HostMounter
+	fs                               map[string]string // device -> signature
+	mounts                           map[string]string // target -> source
+	formats                          int
+	probes, mountCalls, unmountCalls int
+	toolCheck                        func()
 }
 
-func (f *fakeMounter) FSType(_ context.Context, dev string) (string, error) { return f.fs[dev], nil }
+func newFakeMounter() *fakeMounter {
+	return &fakeMounter{HostMounter: HostMounter{devices: newFixtureDeviceFS()}, fs: map[string]string{}, mounts: map[string]string{}}
+}
+
+func (f *fakeMounter) FSType(_ context.Context, dev string) (string, error) {
+	if f.toolCheck != nil {
+		f.toolCheck()
+	}
+	f.probes++
+	return f.fs[dev], nil
+}
 
 func (f *fakeMounter) Format(_ context.Context, dev, fs string) error {
+	if f.toolCheck != nil {
+		f.toolCheck()
+	}
 	f.fs[dev] = fs
 	f.formats++
 	return nil
 }
 
 func (f *fakeMounter) Mount(_ context.Context, source, target, _ string, _ []string) error {
+	if f.toolCheck != nil {
+		f.toolCheck()
+	}
+	f.mountCalls++
 	f.mounts[target] = source
 	return nil
 }
 
 func (f *fakeMounter) Unmount(_ context.Context, target string) error {
+	f.unmountCalls++
 	delete(f.mounts, target)
 	return nil
 }
@@ -257,6 +290,31 @@ func (f *fakeMounter) Unmount(_ context.Context, target string) error {
 func (f *fakeMounter) IsMountPoint(target string) (bool, error) {
 	_, ok := f.mounts[target]
 	return ok, nil
+}
+
+func (f *fakeMounter) mountDevice(target string) (deviceNumber, bool, error) {
+	if f.toolCheck != nil {
+		f.toolCheck()
+	}
+	if _, ok := f.mounts[target]; !ok {
+		return deviceNumber{}, false, nil
+	}
+	rdev, err := f.blockDevice(target)
+	return rdev, true, err
+}
+
+func (f *fakeMounter) blockDevice(path string) (deviceNumber, error) {
+	if f.toolCheck != nil {
+		f.toolCheck()
+	}
+	for i := 0; i <= len(f.mounts); i++ {
+		if source, ok := f.mounts[path]; ok {
+			path = source
+		} else {
+			return f.HostMounter.blockDevice(path)
+		}
+	}
+	return deviceNumber{}, errors.New("cyclic fake mount")
 }
 
 func TestNode(t *testing.T) {
@@ -272,7 +330,7 @@ func TestNode(t *testing.T) {
 		first[name] = v.Epoch
 	}
 	dp := &fakeDataplane{}
-	mnt := &fakeMounter{fs: map[string]string{}, mounts: map[string]string{}}
+	mnt := newFakeMounter()
 	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: mnt}
 	dir := t.TempDir()
 	staging, target := filepath.Join(dir, "staging"), filepath.Join(dir, "target")
@@ -292,7 +350,7 @@ func TestNode(t *testing.T) {
 	}
 	// Staging starts the target under a new epoch, formats the empty device and mounts it.
 	wantCode(t, "stage", stage("pvc-1"), codes.OK)
-	if dp.volume != "pvc-1" || epoch("pvc-1") != first["pvc-1"]+2 || mnt.formats != 1 || mnt.mounts[staging] != "/dev/ublk-pvc-1" {
+	if dp.volume != "pvc-1" || epoch("pvc-1") != first["pvc-1"]+2 || mnt.formats != 1 || mnt.mounts[staging] != "/dev/ublkb1" {
 		t.Fatalf("after stage: dataplane %+v epoch %d mounter %+v", dp, epoch("pvc-1"), mnt)
 	}
 	// Staging again (a kubelet retry) changes nothing.
@@ -328,7 +386,7 @@ func TestNode(t *testing.T) {
 
 	// A device with something else on it is never formatted.
 	_, _ = n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-2", StagingTargetPath: staging})
-	mnt.fs["/dev/ublk-pvc-2"] = "xfs"
+	mnt.fs["/dev/ublkb2"] = "xfs"
 	wantCode(t, "stage over another filesystem", stage("pvc-2"), codes.FailedPrecondition)
 	if mnt.formats != 2 {
 		t.Fatalf("formats %d", mnt.formats)
@@ -521,28 +579,31 @@ func TestNodeRetainsProcessProofAcrossKubeletRetriesAndClearsOnUnstage(t *testin
 	}
 	before := epoch()
 	dp := &handoffDataplane{fakeDataplane: fakeDataplane{volume: "pvc-proof", device: "/dev/scalar-must-not-be-adopted"}, nonce: bytes.Repeat([]byte{1}, 32), failures: []error{io.ErrUnexpectedEOF, controlError("pvc-proof has an existing device lifetime; retry this handoff only after that device stops")}}
-	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: &fakeMounter{fs: map[string]string{}, mounts: map[string]string{}}}
+	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: newFakeMounter()}
 	for i := 0; i < 2; i++ {
 		dev, err := n.device(ctx, "pvc-proof")
-		if err == nil || dev != "" {
-			t.Fatalf("ambiguous retry adopted scalar status: %q %v", dev, err)
+		if err == nil || dev != nil {
+			t.Fatalf("ambiguous retry adopted scalar status: %v %v", dev, err)
 		}
-		if epoch() != before+1 || n.attachment == nil || dp.detaches != 0 {
+		if epoch() != before+1 || n.attachments["pvc-proof"] == nil || dp.detaches != 0 {
 			t.Fatal("retry lost proof, reminted or detached")
 		}
 	}
 	dev, err := n.device(ctx, "pvc-proof")
-	if err != nil || dev != "/dev/ublkb83" {
-		t.Fatalf("exact retry %q %v", dev, err)
+	if err != nil || dev.path != "/dev/ublkb83" {
+		t.Fatalf("exact retry %v %v", dev, err)
 	}
+	_ = dev.Close()
 	for i := 1; i < len(dp.seenTokens); i++ {
 		if !bytes.Equal(dp.seenTokens[0], dp.seenTokens[i]) || !bytes.Equal(dp.seenHandoffs[0], dp.seenHandoffs[i]) {
 			t.Fatal("retry changed issued credentials")
 		}
 	}
 	dp.nonce = bytes.Repeat([]byte{2}, 32)
-	if _, err := n.device(ctx, "pvc-proof"); err != nil {
+	if pin, err := n.device(ctx, "pvc-proof"); err != nil {
 		t.Fatal(err)
+	} else {
+		_ = pin.Close()
 	}
 	if epoch() != before+2 || bytes.Equal(dp.seenTokens[0], dp.seenTokens[3]) {
 		t.Fatal("new daemon reused old process proof")
@@ -550,7 +611,7 @@ func TestNodeRetainsProcessProofAcrossKubeletRetriesAndClearsOnUnstage(t *testin
 	if _, err := n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-proof", StagingTargetPath: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
-	if n.attachment != nil {
+	if n.attachments["pvc-proof"] != nil {
 		t.Fatal("unstage retained credentials")
 	}
 	dp.challengeErr = io.EOF
@@ -561,5 +622,76 @@ func TestNodeRetainsProcessProofAcrossKubeletRetriesAndClearsOnUnstage(t *testin
 	}
 	if epoch() != prior || len(dp.seenTokens) != calls {
 		t.Fatal("failed challenge reached metadata or attach")
+	}
+}
+
+type multiProofDataplane struct {
+	fakeDataplane
+	live   map[string]DeviceIdentity
+	proofs map[string][]byte
+	starts map[string]int
+}
+
+func (d *multiProofDataplane) DeviceInfo(_ context.Context, volume string) (DeviceIdentity, error) {
+	return d.live[volume], nil
+}
+func (d *multiProofDataplane) Attach(_ context.Context, volume string, token, _ []byte) (string, error) {
+	if info, ok := d.live[volume]; ok {
+		if !bytes.Equal(d.proofs[volume], token) {
+			return "", controlError(volume + " has an existing device lifetime; retry this handoff only after that device stops")
+		}
+		return info.Device, nil
+	}
+	info := fixtureIdentity(volume)
+	if volume == "pvc-b" {
+		info.Device = "/dev/ublkb2"
+		info.Generation = 2
+	}
+	d.live[volume] = info
+	d.proofs[volume] = bytes.Clone(token)
+	d.starts[volume]++
+	return info.Device, nil
+}
+func (d *multiProofDataplane) Detach(_ context.Context, volume string) error {
+	delete(d.live, volume)
+	return nil
+}
+
+func TestNodeRetainsIndependentProofsForSeveralVolumes(t *testing.T) {
+	m := metaFixture(t)
+	c := &Controller{Meta: m}
+	ctx := context.Background()
+	before := map[string]uint64{}
+	for _, volume := range []string{"pvc-a", "pvc-b"} {
+		if _, err := c.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: volume, VolumeCapabilities: []*csi.VolumeCapability{blockCap()}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: volume, NodeId: "a", VolumeCapability: blockCap()}); err != nil {
+			t.Fatal(err)
+		}
+		v, err := m.GetVolume(ctx, volume)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[volume] = v.Epoch
+	}
+	dp := &multiProofDataplane{fakeDataplane: fakeDataplane{volume: "some-other-volume", device: "/dev/ublkb99"}, live: map[string]DeviceIdentity{}, proofs: map[string][]byte{}, starts: map[string]int{}}
+	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: newFakeMounter()}
+	for _, volume := range []string{"pvc-a", "pvc-b", "pvc-a", "pvc-b"} {
+		pin, err := n.device(ctx, volume)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pin.Close()
+		v, err := m.GetVolume(ctx, volume)
+		if err != nil || v.Epoch != before[volume]+1 || dp.starts[volume] != 1 {
+			t.Fatalf("%s reminted or restarted: epoch=%v starts=%d err=%v", volume, v, dp.starts[volume], err)
+		}
+	}
+	if _, err := n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-a", StagingTargetPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if n.attachments["pvc-a"] != nil || n.attachments["pvc-b"] == nil {
+		t.Fatal("unstage cleared another volume's proof")
 	}
 }

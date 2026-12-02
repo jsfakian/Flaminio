@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,10 @@ import (
 type Dataplane interface {
 	// Status returns the attached volume and its device, or empty strings.
 	Status(ctx context.Context) (volume, device string, err error)
+	// List reports the configured limit and every entry, including starting and stopping.
+	List(ctx context.Context) (NodeVolumes, error)
+	// DeviceInfo returns the daemon's authoritative lifetime, or its absence.
+	DeviceInfo(ctx context.Context, volume string) (DeviceIdentity, error)
 	// AttachChallenge returns the healthy daemon's process nonce, before metadata issues a handoff.
 	AttachChallenge(ctx context.Context) ([]byte, error)
 	// Attach starts or revalidates the exact target lifetime bound to token and handoff.
@@ -82,18 +87,29 @@ func (s ControlSocket) command(ctx context.Context, line string) (string, error)
 	if _, err := fmt.Fprintf(conn, "%s\n", line); err != nil {
 		return "", fmt.Errorf("data plane: %w", err)
 	}
-	answer, err := bufio.NewReader(conn).ReadString('\n')
+	answer, err := bufio.NewReader(io.LimitReader(conn, 4096)).ReadString('\n')
 	if err != nil {
+		if len(answer) == 4096 {
+			return "", errors.New("data plane: answer too long")
+		}
 		return "", fmt.Errorf("data plane: no answer: %w", err)
 	}
-	answer = strings.TrimSpace(answer)
+	answer = strings.TrimSuffix(answer, "\n")
+	for _, b := range []byte(answer) {
+		if b < 0x20 || b > 0x7e {
+			return "", errors.New("data plane: answer not printable")
+		}
+	}
 	if answer == "ok" {
 		return "", nil
 	}
 	if rest, ok := strings.CutPrefix(answer, "ok "); ok {
 		return rest, nil
 	}
-	return "", controlError(strings.TrimPrefix(answer, "error: "))
+	if rest, ok := strings.CutPrefix(answer, "error: "); ok {
+		return "", controlError(rest)
+	}
+	return "", fmt.Errorf("data plane: invalid answer %q", answer)
 }
 
 type controlError string
@@ -120,11 +136,199 @@ func (s ControlSocket) Status(ctx context.Context) (string, string, error) {
 	if answer == "none" {
 		return "", "", nil
 	}
-	volume, device, ok := strings.Cut(answer, " ")
-	if !ok {
+	fields := strings.Split(answer, " ")
+	if len(fields) != 2 || !domain.ValidID(fields[0]) {
 		return "", "", fmt.Errorf("data plane: unexpected status %q", answer)
 	}
-	return volume, device, nil
+	if !validUblkPath(fields[1]) {
+		return "", "", deviceError{fields[1], "not a canonical ublk device path"}
+	}
+	return fields[0], fields[1], nil
+}
+
+// NodeVolumes is the configured capacity and the entries currently occupying it.
+type NodeVolumes struct {
+	Limit   int
+	Entries []VolumeState
+}
+
+type VolumeState struct {
+	Volume, State string
+}
+
+// DeviceIdentity is sampled under one daemon entry lock. Empty State means absent.
+// The path is never used to learn an expected identity in the strict profile.
+type DeviceIdentity struct {
+	Volume, State, BootUUID, Device           string
+	Instance, Generation, FirstEpoch, Diskseq uint64
+	Rdev                                      deviceNumber
+}
+
+var errLegacyDeviceInfo = errors.New("data plane: legacy device-info usage")
+
+// Only exact historical dispatcher usage answers identify the older protocol. In
+// particular, clock quarantine, arbitrary errors and malformed identities do not.
+func legacyUsage(err error) bool {
+	var reply controlError
+	if !errors.As(err, &reply) {
+		return false
+	}
+	switch string(reply) {
+	case "usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | delete VOLUME | status | clock-status | attach-challenge",
+		"usage: attach VOLUME TOKEN-BASE64 [MS] | detach VOLUME | delete VOLUME | status",
+		"usage: attach VOLUME TOKEN-BASE64 | detach VOLUME | delete VOLUME | status":
+		return true
+	}
+	return false
+}
+
+func validState(s string) bool { return s == "starting" || s == "running" || s == "stopping" }
+
+func (s ControlSocket) List(ctx context.Context) (NodeVolumes, error) {
+	answer, err := s.command(ctx, "list")
+	if legacyUsage(err) {
+		return NodeVolumes{Limit: 1}, nil
+	}
+	if err != nil {
+		return NodeVolumes{}, err
+	}
+	f := strings.Split(answer, " ")
+	if len(f) < 2 || f[0] != "limit" || (len(f)-2)%2 != 0 {
+		return NodeVolumes{}, fmt.Errorf("data plane: invalid list %q", answer)
+	}
+	limit, err := decimal(f[1], 64)
+	if err != nil || limit < 1 || limit > 16 || (len(f)-2)/2 > int(limit) {
+		return NodeVolumes{}, fmt.Errorf("data plane: invalid list %q", answer)
+	}
+	r := NodeVolumes{Limit: int(limit)}
+	seen := make(map[string]bool)
+	for i := 2; i < len(f); i += 2 {
+		if !domain.ValidID(f[i]) || !validState(f[i+1]) || seen[f[i]] {
+			return NodeVolumes{}, fmt.Errorf("data plane: invalid list %q", answer)
+		}
+		seen[f[i]] = true
+		r.Entries = append(r.Entries, VolumeState{Volume: f[i], State: f[i+1]})
+	}
+	return r, nil
+}
+
+func (s ControlSocket) DeviceInfo(ctx context.Context, volume string) (DeviceIdentity, error) {
+	if !domain.ValidID(volume) {
+		return DeviceIdentity{}, errors.New("data plane: invalid volume id")
+	}
+	answer, err := s.command(ctx, "device-info "+volume)
+	if legacyUsage(err) {
+		return DeviceIdentity{}, errLegacyDeviceInfo
+	}
+	if err != nil {
+		return DeviceIdentity{}, err
+	}
+	return parseDeviceInfo(volume, answer)
+}
+
+func parseDeviceInfo(volume, answer string) (DeviceIdentity, error) {
+	if answer == "none" {
+		return DeviceIdentity{}, nil
+	}
+	f := strings.Split(answer, " ")
+	bad := func() (DeviceIdentity, error) {
+		return DeviceIdentity{}, fmt.Errorf("data plane: invalid device-info %q", answer)
+	}
+	if len(f) != 6 && len(f) != 9 || f[0] != volume || !domain.ValidID(f[0]) || !validState(f[1]) || !canonicalBootUUID(f[2]) {
+		return bad()
+	}
+	if (f[1] == "starting") != (len(f) == 6) {
+		return bad()
+	}
+	r := DeviceIdentity{Volume: f[0], State: f[1], BootUUID: f[2]}
+	for i, p := range []*uint64{&r.Instance, &r.Generation, &r.FirstEpoch} {
+		n, err := decimal(f[i+3], 64)
+		if err != nil || n == 0 {
+			return bad()
+		}
+		*p = n
+	}
+	if len(f) == 9 {
+		r.Device = f[6]
+		if !validUblkPath(r.Device) {
+			return DeviceIdentity{}, deviceError{r.Device, "not a canonical ublk device path"}
+		}
+		var err error
+		r.Rdev, err = parseDeviceNumber(f[7])
+		if err != nil {
+			return bad()
+		}
+		r.Diskseq, err = decimal(f[8], 64)
+		if err != nil || r.Diskseq == 0 {
+			return bad()
+		}
+	}
+	return r, nil
+}
+
+// VolumeStatus parses the additive per-volume status without accepting extra fields.
+// Lifecycle operations use DeviceInfo, whose FirstEpoch and diskseq are authoritative.
+func (s ControlSocket) VolumeStatus(ctx context.Context, volume string) (DeviceIdentity, error) {
+	if !domain.ValidID(volume) {
+		return DeviceIdentity{}, errors.New("data plane: invalid volume id")
+	}
+	answer, err := s.command(ctx, "status "+volume)
+	if err != nil || answer == "none" {
+		return DeviceIdentity{}, err
+	}
+	f := strings.Split(answer, " ")
+	bad := func() (DeviceIdentity, error) {
+		return DeviceIdentity{}, fmt.Errorf("data plane: invalid volume status %q", answer)
+	}
+	if len(f) != 2 && len(f) != 6 || f[0] != volume || !validState(f[1]) || f[1] == "running" && len(f) != 6 || f[1] == "starting" && len(f) != 2 {
+		return bad()
+	}
+	r := DeviceIdentity{Volume: volume, State: f[1]}
+	if len(f) == 6 {
+		r.Device = f[2]
+		var err error
+		if !validUblkPath(r.Device) {
+			return bad()
+		}
+		if r.Rdev, err = parseDeviceNumber(f[3]); err != nil {
+			return bad()
+		}
+		if r.Instance, err = decimal(f[4], 64); err != nil || r.Instance == 0 {
+			return bad()
+		}
+		if r.Generation, err = decimal(f[5], 64); err != nil || r.Generation == 0 {
+			return bad()
+		}
+	}
+	return r, nil
+}
+
+func decimal(s string, bits int) (uint64, error) {
+	if s == "" {
+		return 0, errors.New("empty decimal")
+	}
+	for _, b := range []byte(s) {
+		if b < '0' || b > '9' {
+			return 0, errors.New("invalid decimal")
+		}
+	}
+	return strconv.ParseUint(s, 10, bits)
+}
+
+func canonicalBootUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range []byte(s) {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+		} else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return s != "00000000-0000-0000-0000-000000000000"
 }
 
 // Attach tells the data plane how long this caller still waits, less answerMargin, so that it
@@ -143,6 +347,9 @@ func (s ControlSocket) Attach(ctx context.Context, volume string, token, handoff
 	for {
 		within := max(time.Until(s.deadline(ctx))-answerMargin, 0)
 		dev, err := s.command(ctx, fmt.Sprintf("%s %d", line, within.Milliseconds()))
+		if err == nil && !validUblkPath(dev) {
+			return "", deviceError{dev, "not a canonical ublk device path"}
+		}
 		if err == nil || !retryAttach(err) {
 			return dev, err
 		}
@@ -159,10 +366,15 @@ func (s ControlSocket) Attach(ctx context.Context, volume string, token, handoff
 func retryAttach(err error) bool {
 	var reply controlError
 	if errors.As(err, &reply) {
-		return strings.Contains(string(reply), "has an existing device lifetime; retry this handoff only after that device stops") ||
-			string(reply) == "existing target lifetime is no longer live" ||
-			string(reply) == "already attaching" || strings.HasPrefix(string(reply), "no answer within ") ||
-			string(reply) == "the node dropped the attach without an answer (see its log)"
+		reason := string(reply)
+		// #15 adds the validated volume prefix to these existing ambiguous replies.
+		if volume, rest, ok := strings.Cut(reason, ": "); ok && domain.ValidID(volume) {
+			reason = rest
+		}
+		return strings.Contains(reason, "has an existing device lifetime; retry this handoff only after that device stops") ||
+			reason == "existing target lifetime is no longer live" ||
+			reason == "already attaching" || strings.HasPrefix(reason, "no answer within ") ||
+			reason == "the node dropped the attach without an answer (see its log)"
 	}
 	var network net.Error
 	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
