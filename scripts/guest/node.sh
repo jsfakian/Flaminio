@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # A phase-1 node in a lab VM: flaminio-io node as the systemd service "flaminio-node".
-# Usage: node.sh clock-check | challenge | up | down | status | attach | detach | delete
+# Usage: node.sh clock-check | challenge | up | down | status | attach | device | volume-status | logs | detach | delete
 #   up      NODE, LISTEN, META, TRUST_DOMAIN; CLOCK_CONTRACT selects the operator file;
 #           FORMAT=1 reformats the data disk; DEVICE overrides the disk the agent claimed;
 #           ZERO_COPY=1 serves local reads
 #           without copies (and without checksum verification)
 #   attach  VOLUME, NODE, META: obtain a process-bound handoff as this node's agent;
-#           at /dev/ublkb1, through its control socket (no restart)
+#           through its control socket (no restart); prints the allocated device path
 #   detach  VOLUME; prints one line: "detached" or "not attached" (exit 0), "not running" (exit 3)
 #   delete  VOLUME; prints one line: "deleted <n>" (exit 0), "not running" (exit 3)
 # detach and delete stop with exit 1 on anything else; their log goes to stderr.
 bin="$HOME/flaminio/dataplane/target/release/flaminio-io"
+[[ -z ${FLAMINIO_IO:-} ]] || bin=$(bench_binary "$FLAMINIO_IO")
 id=1
 dev=/dev/ublkb$id
 unit=flaminio-node
+# #74 is not landed. Its second-to-land change must stop first and retain its helper del.
+[[ ${PRIVSEP:-0} == 0 ]] || die "privilege separation is not available in this build"
+records=/run/flaminio/ublk
+[[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || records=${RECORDS_DIR:-$records}
 
 # This run's log only: the journal keeps earlier runs of the unit too.
 journal() {
@@ -23,17 +28,25 @@ journal() {
 
 down() {
     # The kernel does not delete a block device that is mounted: deleting it would wait forever.
-    local mounts
-    mounts=$(findmnt -rn -S "$dev" -o TARGET 2>/dev/null || true)
-    [[ -z $mounts ]] || die "$dev is mounted (${mounts//$'\n'/, }): unmount it first, or delete the pod that uses it (make csi-undeploy)"
-    if [[ -e /dev/ublkc$id ]]; then
-        sudo "$bin" del --id "$id" >/dev/null 2>&1 || true
-    fi
-    for _ in $(seq 1 20); do
-        systemctl is-active --quiet "$unit" || break
-        sleep 0.5
+    local mounts path name names
+    names=$(sudo find "$records" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null) || {
+        ! sudo test -e "$records" || die "cannot list device records in $records"
+        names=""
+    }
+    local paths=("$dev")
+    while IFS= read -r name; do
+        [[ $name =~ ^(0|[1-9][0-9]{0,6})$ ]] || continue
+        ((name <= 1048575)) || continue
+        paths+=("/dev/ublkb$name")
+    done <<<"$names"
+    for path in "${paths[@]}"; do
+        mounts=$(findmnt -rn -S "$path" -o TARGET 2>/dev/null || true)
+        [[ -z $mounts ]] || die "$path is mounted (${mounts//$'\n'/, }): unmount it first, or delete the pod that uses it (make csi-undeploy)"
     done
-    systemctl is-active --quiet "$unit" && sudo systemctl stop "$unit"
+    sudo systemctl stop "$unit"
+    # The runtime takes the records lock and validates ownership, no-follow files and
+    # matching dead kernel devices. Never turn record contents into shell deletion ids.
+    sudo "$bin" cleanup
     sudo systemctl reset-failed "$unit" 2>/dev/null || true
     log "flaminio-node stopped"
 }
@@ -46,7 +59,8 @@ up() {
     sudo modprobe ublk_drv
     systemctl is-active --quiet "$unit" && down
     local args=(node --device "${DEVICE:-$(data_disk)}" --node "$NODE" --listen "$LISTEN" --meta "$META"
-        --pki /etc/flaminio/pki --trust-domain "$TRUST_DOMAIN" --id "$id"
+        --pki /etc/flaminio/pki --trust-domain "$TRUST_DOMAIN"
+        --state-dir "${STATE_DIR:-/var/lib/flaminio}" --max-volumes "${MAX_VOLUMES:-8}"
         --clock-contract "${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}")
     [[ ${FORMAT:-0} == 1 ]] && args+=(--format --force)
     # Zero copy: local reads unverified, for measuring (docs/performance-plan.md).
@@ -87,6 +101,21 @@ attach() {
     done
     [[ -b $path ]] || die "$path did not appear within 10 s"
     log "attached $VOLUME: $path"
+    printf '%s\n' "$path"
+}
+
+# Explicit per-volume status only: the legacy plain status can name another volume.
+device() {
+    volume_id
+    running
+    local answer path ok row_volume state rdev instance generation extra
+    answer=$(control "status $VOLUME") || return
+    read -r ok row_volume state path rdev instance generation extra <<<"$answer"
+    [[ $ok == ok && $row_volume == "$VOLUME" && $state == running && -z $extra &&
+       $rdev =~ ^[0-9]+:[0-9]+$ && $instance =~ ^[1-9][0-9]*$ && $generation =~ ^[1-9][0-9]*$ && $answer != *$'\n'* ]] ||
+        die "$VOLUME has no running device: $answer"
+    ublk_device "$path" || return
+    printf '%s\n' "$path"
 }
 
 # A node that is not running: says so, and exits 3.
@@ -127,7 +156,7 @@ delete() {
 
 status() {
     echo "  flaminio-node: $(systemctl is-active "$unit" 2>/dev/null)"
-    [[ -b $dev ]] && echo "  $dev: $(lsblk -dn -o SIZE "$dev")"
+    if systemctl is-active --quiet "$unit"; then control list; fi
     journal | tail -4 | sed 's/^/  /'
 }
 
@@ -137,8 +166,11 @@ case "${1:-status}" in
     up) up ;;
     down) down ;;
     status) status ;;
+    logs) journal ;;
     attach) attach ;;
+    device) device ;;
+    volume-status) volume_id; running; control "status $VOLUME" ;;
     detach) detach ;;
     delete) delete ;;
-    *) die "usage: node.sh clock-check|challenge|up|down|status|attach|detach|delete" ;;
+    *) die "usage: node.sh clock-check|challenge|up|down|status|attach|device|volume-status|logs|detach|delete" ;;
 esac

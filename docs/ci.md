@@ -20,6 +20,8 @@ What the targets check:
 
 - **`lint`:** clippy with warnings as errors, rustfmt, `go vet`, gofmt, `buf lint`, shellcheck on
   every script, and actionlint on the workflows (runner labels in `.github/actionlint.yaml`).
+  Hermetic script checks cover multi-volume isolation, A/B ordering/adapters and measurement
+  report validation without running lab workloads.
 - **`hygiene`:** cargo-deny (known vulnerabilities, unmaintained crates, licenses, duplicate
   versions, crate sources; policy in [`dataplane/deny.toml`](../dataplane/deny.toml) for the data
   plane, and in [`dataplane/fuzz/deny.toml`](../dataplane/fuzz/deny.toml), a copy with the

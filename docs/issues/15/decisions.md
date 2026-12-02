@@ -91,6 +91,16 @@ The run-mark `seed-extra-newline` regression deliberately ends with a second new
 file-specific whitespace attribute preserves that malformed input; other local source/corpus
 files retain ordinary whitespace checks.
 
+U6's A/B adapter loads each archive's own script definitions, binds its top-level binary
+variable to the validated archive binary, and dispatches that version's functions. Clock
+preflight binds to the same binary with the required arguments. It does not override HOME or
+rewrite versioned function logic. Older A may read legacy plain status only with an exact
+requested-volume match after authorized attach; B uses explicit per-volume status.
+
+Multi-volume duration is measured over repeated complete finite-SIZE write/verify rounds with
+separate logs. A fixed SIZE alone cannot certify ten minutes; short overlap and completion gaps
+must fail the campaign rather than claim conformance. All physical measurements remain pending.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

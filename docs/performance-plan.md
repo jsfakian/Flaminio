@@ -467,6 +467,14 @@ Only with trustworthy numbers from W1–W3, in order of the likely gain:
 
 ## 5. Order, and what is needed
 
+**#15 regression campaign (pending):** `make bench-ab A=REV B=REV` pins each archive/binary,
+preflights the physical clock profile, runs reads before reset-disk writes, alternates build
+order and compares median shares of raw. The accepted bounds are 3% for reads, 5% for writes,
+plus the existing 1M-write floor; spread may require one additional repetition and an
+inconclusive result. This harness has no physical measurements yet. Its kernel/fault and A/B
+gates are tracked in the [#15 report](issues/15/report.md); authorization is required before
+running the campaign or reformatting scratch disks.
+
 1. **R0 and W2's harness** together: the same scripts serve both.
 2. **R1:** a few hours, and it settles R6's question with numbers.
 3. **W0: your decision** on the device layer, then W1.

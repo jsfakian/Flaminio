@@ -176,6 +176,13 @@ publish it anywhere.
 - **Edge (phase 4):** 1 node, 2 nodes + a small witness, or 3 nodes
 - **Cloud (phase 5)**
 
+The current node runtime supports 1–16 attached volumes (`--max-volumes`, default 8), each on
+its own device and attachment generation. Persist `--state-dir` (default `/var/lib/flaminio`)
+across restarts: its per-volume epoch marks become durable before any target Hello. CSI checks
+the daemon's authoritative device lifetime around a pinned device fd before tools or mounts.
+The [#15 report](docs/issues/15/report.md) records local validation; held-device/kernel,
+two-volume fault and performance qualification remain pending on admitted physical hosts.
+
 ## Roadmap
 
 | Phase | Scope |

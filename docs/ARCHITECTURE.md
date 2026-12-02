@@ -244,6 +244,15 @@ before claiming PiB-scale support (§16.3).
 
 ### 5.1 flaminio-io (data plane)
 
+**Phase-1 implementation (#15):** one engine/input worker shares Core and routes with device
+queue threads under the existing engine mutex. A generation-aware registry hosts up to 16
+volumes (default 8); queue threads retain local fast-read execution. Targets wait for durable
+per-volume epoch marks before Hello, and CSI pins authoritative device lifetimes before effects.
+Device stop/delete waits run outside the engine and registry locks. Process restart ends current
+devices; user recovery, sharded reactors and privilege separation remain later work.
+
+The target reactor architecture follows:
+
 A single process per node, written in Rust, with a **thread-per-core** architecture:
 
 - **N reactor threads** (configurable, default 2 cores, scaling with load). Each one is pinned to

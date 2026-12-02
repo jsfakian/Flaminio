@@ -35,7 +35,8 @@ run_on_vm "$FROM" "$SCRIPTS/guest/node.sh" challenge >/dev/null
 metactl "$VM_A" "$VM_A" create "$VOL" 16G 1 1 256M "$FROM" >/dev/null
 metactl "$VM_A" "$VM_A" attach "$VOL" "$FROM" >/dev/null
 ENV_VARS="VOLUME=$VOL NODE=$FROM META=$(vmvar "$VM_A" WG):$META_PORT" run_on_vm "$FROM" "$SCRIPTS/guest/node.sh" attach
-dev=/dev/ublkb1
+dev=$(ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$FROM" "$SCRIPTS/guest/node.sh" device)
+valid_device "$dev" || die "invalid attached device"
 log "$VOL attached on $FROM at $dev; writing 64 MiB at the start of each chunk"
 vssh "$FROM" "set -e; for _ in \$(seq 100); do [[ -b $dev ]] && break; sleep 0.1; done
     head -c 64M /dev/urandom > /tmp/$VOL; md5sum < /tmp/$VOL | cut -d' ' -f1 > /tmp/$VOL.md5

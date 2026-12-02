@@ -15,7 +15,7 @@ One fresh implementer owns each ordered unit; necessary caller/export wiring kee
 | U3 Incremental replica deletion | store batch deletes, replica service durable delete fence and engine deletion turns | S6/S7/S13; max fence before effects, resumable pending delete, shared commit durability | complete; focused tests, lint, sim and native bridge pass; U5 sentinel model pending |
 | U4 CSI identity and limits | Go dataplane commands/identity parser, NodeGetInfo, device pin/check/mount verification and error mapping | S8/S9, lifetime revision 5; preserve #83 authorized challenge/proof flow and no old-token fallback | complete; CSI/command tests, race/vet, full lint/hygiene pass |
 | U5 Executable models and parser coverage | simulator durable per-volume run marks and caught mutation; shared ID/identity/record parser vectors and fuzz coverage as applicable | S2/S11/S13; independent expected history and retained #83 clock/handoff controls | complete; focused/fuzz checks, lint, sim and contracts pass |
-| U6 Operator scripts and measurement harness | guest/host/check/tool scripts, multi-volume and benchmark targets, docs/help | S1/S2/S8/S10/S12; dynamic validated device paths, quoted inputs, no lab execution | pending |
+| U6 Operator scripts and measurement harness | guest/host/check/tool scripts, multi-volume and benchmark targets, docs/help | S1/S2/S8/S10/S12; dynamic validated device paths, quoted inputs, no lab execution | complete; focused shell checks and hermetic campaign, archive and measurement fixtures pass |
 
 Then independent acceptance → full required checks → partitioned code/security review/address
 loop → final conformance → PR. Keep one fix commit per review round and wait for the user's merge

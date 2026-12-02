@@ -136,6 +136,22 @@ Root `make lint sim contracts` passes before commit: 20,000 seeds, 194 release t
 interoperability and native replay of all 72 actions. Logs: `/tmp/15-u5-*.log` and
 `/tmp/flaminio-15-u5-validation.log`. Full independent acceptance and hardware gates remain pending.
 
+### U6 — operator scripts and measurement harness
+
+Dynamic device discovery replaces fixed device paths. Guest startup retains #83's clock
+preflight and own-agent proof exchange, persists state and configures the volume limit.
+Shutdown checks recorded mounts and stops the unit before recorded-device cleanup.
+`multi-vol`, `node-fault-both` and `bench-ab` now have Make entrypoints. Multi-volume jobs use
+distinct finite verified data and require 600 complete concurrent seconds. The A/B harness
+pins archives and binaries, alternates sides and normalizes against the shared raw baseline;
+unsupported archive layouts or clock admission refuse before startup or formatting.
+
+Focused shellcheck, shell syntax and whitespace checks pass. Hermetic multi-volume/fault,
+archive-adapter and report fixtures pass, including negative duration/gap/nonfinite-data cases.
+Existing node, clock-handoff, lab-deletion, reference and failover-policy fixtures pass.
+No lab, real block device or benchmark was run. Physical/kernel, raw-block restart, large-delete
+timing and S12 measurements remain pending. Root lint log: `/tmp/flaminio-15-u6-validation.log`.
+
 ## Review rounds
 
 ### Workflow increment — a26e892a8b7badf67bc200074c0905db1b221341
@@ -155,10 +171,20 @@ Forward checks covered completed versus incomplete reviews, asymmetric code/secu
 new paths, CI corrections, conformance rows and changed-base integration after rebase. The actual
 U3→U4 Rust delta is empty and correctly carries coverage forward without another Rust reviewer.
 
+### Workflow follow-up — 7878b537b4c4a0744db9dd0d7b19a78a646f5a15
+
+A fresh combined reviewer inspected only
+`a26e892a8b7badf67bc200074c0905db1b221341..7878b537b4c4a0744db9dd0d7b19a78a646f5a15`
+in the shared review-loop reference, ship-spec and `docs/issues/README.md`. Prior findings were
+empty; no new Low-or-worse findings or Nits. Evidence transcription can append completed
+results/checkpoints without recursively reopening them, while new operator commands, contracts
+and accepted risks still require delta review. Forward cases confirmed those boundaries.
+The changed skills validate; unchanged W paths carry their prior coverage forward.
+
 | Loop | Part/focus | Paths | Base | Reviewed head | Completion | Open IDs |
 |---|---|---|---|---|---|---|
-| code | W/code | exact W manifest above | `e8a04c5de45910f07897a54755ad0b038916944c` | `a26e892a8b7badf67bc200074c0905db1b221341` | complete, clear | none |
-| code | W/security | exact W manifest above | `e8a04c5de45910f07897a54755ad0b038916944c` | `a26e892a8b7badf67bc200074c0905db1b221341` | complete, clear | none |
+| code | W/code | exact W manifest above | `a26e892a8b7badf67bc200074c0905db1b221341` | `7878b537b4c4a0744db9dd0d7b19a78a646f5a15` | complete, clear | none |
+| code | W/security | exact W manifest above | `a26e892a8b7badf67bc200074c0905db1b221341` | `7878b537b4c4a0744db9dd0d7b19a78a646f5a15` | complete, clear | none |
 
 Application review follows independent acceptance. W's completed coverage is carried forward;
 any later workflow change is reviewed only from its checkpoint.

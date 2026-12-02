@@ -97,6 +97,9 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@if command -v shellcheck >/dev/null; then shellcheck -x $(SHELL_SCRIPTS) && echo "shellcheck: ok"; \
 	 else echo "shellcheck not installed (brew install shellcheck); skipped"; fi
 	@bash scripts/tools/bench-reference-test.sh
+	@bash scripts/tools/bench-ab-harness-test.sh
+	@bash scripts/tools/multi-volume-test.sh
+	@python3 scripts/tools/measurement-reports-test.py
 	@bash scripts/tools/node-scripts-test.sh
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
@@ -253,8 +256,8 @@ net-check: ## End-to-end check: fl-a -> rhythm-backup -> fl-b
 
 ##@ Lab: metadata (phase 1; VM=w is the witness, VM=cluster all three)
 
-.PHONY: node-up node-down node-status vol-create vol-attach vol-show vol-delete node-fault
-node-up: ## Phase-1 nodes on the data VMs, replicas only (FORMAT=1 reformats the disks)
+.PHONY: node-up node-down node-status vol-create vol-attach vol-show vol-delete node-fault node-fault-both multi-vol
+node-up: ## Phase-1 nodes (MAX_VOLUMES=8, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks)
 	FORMAT=$(or $(FORMAT),0) $(LAB) node up $(VM)
 
 node-down: ## Stop the phase-1 nodes
@@ -266,7 +269,7 @@ node-status: ## Phase-1 node state
 vol-create: ## Create the test volume (VOL, VOL_SIZE, VOL_CHUNK in lab.conf)
 	$(LAB) vol create
 
-vol-attach: ## Attach the test volume to a node, which serves it at /dev/ublkb1 (VM=a|b)
+vol-attach: ## Attach the test volume and report its allocated device path (VM=a|b)
 	$(LAB) vol attach $(if $(filter-out all,$(VM)),$(VM),a)
 
 vol-show: ## The test volume: epoch, target, ISR per chunk
@@ -275,8 +278,14 @@ vol-show: ## The test volume: epoch, target, ISR per chunk
 vol-delete: ## Delete the test volume, and its replicas on every data node; waits for its tombstone to go
 	$(LAB) vol delete
 
-node-fault: ## Verified writes while fl-b's node restarts; ISR restored; failover to fl-b verified
+node-fault: ## Verified VOL writes through fl-b restart and failover; optional OTHER load ends before fl-a stops
 	$(LAB) node-fault
+
+node-fault-both: ## Run node-fault for VOL and VOL2 with roles swapped
+	$(LAB) node-fault-both
+
+multi-vol: ## Two distinct verified volumes for at least 10 minutes, then depose one (VOL2=vol2)
+	$(LAB) multi-vol
 
 .PHONY: data-node-up agent-disks drain-test
 data-node-up: ## fl-c, a third data node: VM, overlay, identities, build, disk claimed by the node agent, node
@@ -306,6 +315,10 @@ bench-reads: ## VOL (vol1) against the raw disk where its data is (MODE=zero-cop
 .PHONY: bench-pod
 bench-pod: ## Reads from a pod with a 16 GiB Flaminio volume (NODE=fl-b, RUNTIME=30), against the node's raw disk
 	NODE=$(or $(NODE),fl-b) RUNTIME=$(RUNTIME) KEEP=$(KEEP) $(LAB) bench-pod
+
+.PHONY: bench-ab
+bench-ab: ## Physical-host A/B campaign (A=rev B=rev): reads, then reset-disk writes; hours
+	$(LAB) bench-ab
 
 .PHONY: partition-test
 partition-test: ## fl-a (the target) cut off the overlay, fl-b takes over: no stale reads, no lost writes (HOLD=30 s)

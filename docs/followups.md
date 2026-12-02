@@ -14,7 +14,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 2 | Reconciliation after a replica restart | Done: the first read after both replicas of a 16 GiB volume restarted waits 0.2 s (was 160 s) | Before the chaos run (step 8) | [#11](https://github.com/jsfakian/Flaminio/issues/11) |
 | 3 | Copying unwritten ranges | Done: a resync of 4 GiB written moves 4.3 GiB and stores 4.0 GiB (was 16 GiB) | With item 2: same tools | – |
 | 4 | Failure domains in placement | Done: zone and rack placement, from `metactl` and the StorageClass; the lab cannot show physical independence | Before the edge profile | [#7](https://github.com/jsfakian/Flaminio/issues/7), [#18](https://github.com/jsfakian/Flaminio/issues/18) |
-| 5 | More than one volume per node | A node serves one attached volume at a time | With item 1: same redesign | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
+| 5 | More than one volume per node | Runtime/CSI implemented locally; physical kernel, fault and performance gates pending | Qualification on admitted hosts | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
 | 6 | Fuzzing actually running | `make fuzz` runs every target; the 10-minute run each is open (weekly in CI) | Now: small | [#4](https://github.com/jsfakian/Flaminio/issues/4) |
 | 7 | Short-lived certificates, rotated | Lab certificates last 30 days and are issued by hand | With the operator (phase 1 step 7+) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
 | 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
@@ -169,19 +169,18 @@ new target copies them all.
 
 ## 5. More than one volume per node
 
-Today the engine lives on the attached device's queue thread, for the zero-copy local read
-path.
+The [approved #15 implementation](issues/15/report.md) adds the shared engine worker,
+generation-aware routing, 1–16-volume registry (default 8), durable per-volume run marks,
+trusted device cleanup records, authoritative CSI device pinning and bounded replica deletion.
+Queue threads retain the existing fast-read rules under the shared engine lock. Process-bound
+handoffs and clock quarantine from #83 remain required.
 
-**Blocked on item 1** (left for later): the per-queue admission and several ublk queues of
-item 1.2.
-
-**Steps** (come with item 1.2):
-1. **The engine moves to a thread of its own.**
-2. **Each device's queue threads** do their local reads with the per-queue admission check from
-   item 1.2.
-3. **The control socket** accepts any number of attaches.
-4. *Done when:* two volumes are attached on one node, under fio on both, with the fault test
-   passing for each.
+Local Rust/Go, model, fuzz, sanitizer and interoperability checks are recorded in the report;
+independent acceptance and review follow implementation. Required physical qualification is
+still open: held-device/queue-failure cases, the 6.8 deletion gate, raw-block restart matrix,
+two-volume fio/fault/deposition checks, the 16,384-chunk deletion bound and S12 A/B measurements.
+Current unqualified VMs cannot supply those results. No lab test or performance result is
+claimed by the local implementation.
 
 ## 6. Fuzzing
 
