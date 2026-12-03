@@ -178,7 +178,10 @@
       "docs/issues/15/lab-data/before-fix-linux-6.8.log",
       "docs/issues/15/lab-data/original-query-cqes.log",
       "docs/issues/15/lab-data/teardown-old-drop-control.log",
-      "docs/issues/15/lab-data/vendor-compatibility.log"
+      "docs/issues/15/lab-data/vendor-compatibility.log",
+      "docs/issues/15/lab-data/csi-mount-linux-6.8.log",
+      "docs/issues/15/lab-data/csi-mount-linux-7.0.log",
+      "docs/issues/15/lab-data/csi-mount-linux-6.8-race.log"
     ],
     "W": [
       ".claude/agents/code-reviewer.md",

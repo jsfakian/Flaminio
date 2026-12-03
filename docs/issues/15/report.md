@@ -261,10 +261,10 @@ do not qualify the following complete gates:
 |---|---|
 | Two distinct verified volumes with at least ten minutes of measured concurrent completions; detach/depose one and retain the other | pending |
 | Node-fault campaign with roles swapped; unaffected volume verified before target failover | pending |
-| Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | pending |
+| Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | kernel-control subset passed; full admitted-node qualification pending |
 | Forced queue pre-loop, set-params and start failures, both copy modes, exit-before-delete and synchronous-delete fallback | pending |
-| Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | pending |
-| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | comparison subset passed; raw-block/ublk restart qualification blocked at preflight |
+| Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | production cleanup and del subsets passed; full node restart qualification pending |
+| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | comparison and real HostMounter mount-evidence checks passed; raw-block/node/plugin restart blocked |
 | 16,384-chunk delete timing and concurrent I/O/heartbeat progress | pending |
 | Physical-host pinned A/B reads and writes, raw normalization, repetitions/spread and S12 bounds | pending |
 
@@ -1148,3 +1148,30 @@ Coverage checkpoints: B1 code/security complete CLEAR at 1f13908bd499688dff03fba
 Qualification status: PR #109 was USER-MERGED to main 1dfa9ae687f7a8b52b1a341594d839fb21ee65d9; its tree equals prior reviewed PR head 7dc1bdebe180266ada64a9393a2d5c46e202c191. This report does not retroactively label the merged PR draft. The user requested the remaining lab gates. Actual standalone kernel-control and production cleanup/CLI checks now pass, but full admitted-node held-fd/attach/registry isolation, queue-failure, raw CSI/plugin restart and mount lifecycle, concurrent replicated-volume/fault/deposition, 16,384-chunk/50 s physical deletion and S12 physical A/B gates remain BLOCKED on the still-unanswered qualified physical hosts/operator clock contracts/dedicated scratch-device details. Existing KVM hosts are excluded by ADR 0020. No contract, attestation, waiver or accepted inconclusive job is invented. Pending qualification alone is not FAIL. This PASS clears the requested conformance increment; it does not claim all lab gates passed or close #15.
 
 Reviewer actions: source/evidence/checkpoint reads and read-only hash/byte comparisons only; no tests, live kernel actions, SSH, broad checks, repository edits, commits or subagents. The sole write is this requested /tmp report.
+
+## S9 real HostMounter increment
+
+A further test-only increment completes the independently executable named S9 negative/mount
+evidence check with actual ublk devices, sysfs, stat/ioctl and mount tables. Go parent/controller
+and separately namespaced mount child coordinate with a bounded ignored Rust memory-target
+bridge. No production, vendor, dependency, authority or clock code changes.
+
+All eight cases pass on Linux 6.8 and 7.0: wrong diskseq, changed second generation, foreign
+volume, newer same-volume instance, stopping state, real foreign filesystem and block mounts,
+and an existing own block-bind positive calibration. Foreign mount evidence/sentinels remain;
+each pin closes, and HostMounter performs zero probe/format/mount/bind/unmount/detach actions.
+The exact eight cases also pass under Go race instrumentation on Linux 6.8. Captured logs and
+scope are in the [lab record](lab-gates-2026-12-03.md).
+
+Focused Go CSI package/race/vet and pinned Rust IO package/Clippy/fmt checks pass. The Rust
+package has 7 library, 84 binary and one CLI test passing, with five ignored tests including
+the explicit controller entry. Default/non-root/controller guards refuse accidental execution
+before device setup. Frozen hashes match `/tmp/flaminio-15-csi-real-mount-sha256.txt`.
+All devices, children, workers and remote scratch are gone; host fingerprints are identical
+and both stock drivers are restored to the initial unloaded state after the final race run.
+
+This increment now awaits fresh code/security review of only B1's bridge delta, D's new test
+delta and E's changed rerun instructions. Prior B1/B2/D/E and A/C/W coverage remains at its
+completed checkpoints until those new deltas are reviewed. Existing reviewed source and
+captured completed results are carried without another full audit. Full admitted-node,
+raw-block restart, replicated-I/O and performance gates remain blocked on deployment inputs.

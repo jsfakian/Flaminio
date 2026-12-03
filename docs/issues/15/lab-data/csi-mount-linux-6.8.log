@@ -1,0 +1,64 @@
+HOST_BEFORE={"/dev/ublk-control": [8576, 0, 0, 1051147, 5122], "/run/flaminio/ublk": null, "/run/ublksrvd": {"gid": 0, "inode": 34745536, "mode": "0o40777", "mtime_ns": 1796293673377831087, "names": [], "records": {}, "uid": 0}, "/sys/class/block": {"gid": 0, "inode": 2343, "mode": "0o40755", "mtime_ns": 1790857635907000019, "names": [], "uid": 0}, "/sys/class/ublk-char": {"gid": 0, "inode": 12013950, "mode": "0o40755", "mtime_ns": 1796307873503264435, "names": [], "uid": 0}}
+KERNEL=6.8.0-138-generic OUTER_NAMESPACE=mnt:[4026538133]
+=== RUN   TestHostMounterRootUblkMountEvidence
+    device_linux_test.go:683: nested private mount cases:
+        === RUN   TestHostMounterRootUblkMountEvidence
+            device_linux_test.go:613: real owned device=/dev/ublkb0 sysfs=/sys/class/block/ublkb0/dev rdev=259:4 diskseq=239
+            device_linux_test.go:613: real owned device=/dev/ublkb1 sysfs=/sys/class/block/ublkb1/dev rdev=259:5 diskseq=240
+        === RUN   TestHostMounterRootUblkMountEvidence/wrong-diskseq
+            device_linux_test.go:819: code=Internal zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=1 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-generation
+            device_linux_test.go:819: code=Unavailable zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-foreign-volume
+            device_linux_test.go:819: code=Unavailable zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-newer-same-volume
+            device_linux_test.go:819: code=Unavailable zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-stopping
+            device_linux_test.go:819: code=FailedPrecondition zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/foreign-filesystem-mount
+            device_linux_test.go:816: real preserved tmpfs target=/tmp/TestHostMounterRootUblkMountEvidenceforeign-filesystem-mount372309693/001/stage mountinfo_device=0:444
+            device_linux_test.go:819: code=FailedPrecondition zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/foreign-block-mount
+            device_linux_test.go:811: real preserved raw bind target=/tmp/TestHostMounterRootUblkMountEvidenceforeign-block-mount1269357198/002/target mountinfo_device=0:5 stat_rdev=259:5
+            device_linux_test.go:819: code=FailedPrecondition zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/own-block-mount-control
+            device_linux_test.go:811: real preserved raw bind target=/tmp/TestHostMounterRootUblkMountEvidenceown-block-mount-control3825681368/002/target mountinfo_device=0:5 stat_rdev=259:4
+            device_linux_test.go:819: code=OK zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        --- PASS: TestHostMounterRootUblkMountEvidence (0.02s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/wrong-diskseq (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-generation (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-foreign-volume (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-newer-same-volume (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-stopping (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/foreign-filesystem-mount (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/foreign-block-mount (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/own-block-mount-control (0.00s)
+        PASS
+    device_linux_test.go:655: memory-target bridge:
+
+        running 1 test
+        test devices::kernel_tests::kernel_csi_mount_bridge ... kernel=6.8.0-138-generic async_delete=false
+        libublk_metadata_before=[] directory_mode=Some(16832)
+        owned id=0 info=RecordedInfo { id: 0, queues: 1, depth: 16, bytes: 4096, flags: 66, uid: 0, gid: 0 }
+        owned id=1 info=RecordedInfo { id: 1, queues: 1, depth: 16, bytes: 4096, flags: 66, uid: 0, gid: 0 }
+
+        FLAMINIO_CSI_DEVICE 1357070 0 /dev/ublkb0 259:4 239
+
+        FLAMINIO_CSI_DEVICE 1357070 1 /dev/ublkb1 259:5 240
+        FLAMINIO_CSI_READY
+        device reload json failed
+        device reload json failed
+        device reload json failed
+        device reload json failed
+        cleanup=confirmed owned_ids=[0, 1] inventory=[] libublk_metadata_after=[]
+        device reload json failed
+        device reload json failed
+        ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.11s
+
+    device_linux_test.go:659: cleanup=confirmed kernel/metadata fingerprint=[/run/ublksrvd mode=drwx------ uid=0 gid=0 rdev=0 content=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855]
+--- PASS: TestHostMounterRootUblkMountEvidence (0.12s)
+PASS
+HOST_AFTER={"/dev/ublk-control": [8576, 0, 0, 1051147, 5122], "/run/flaminio/ublk": null, "/run/ublksrvd": {"gid": 0, "inode": 34745536, "mode": "0o40777", "mtime_ns": 1796293673377831087, "names": [], "records": {}, "uid": 0}, "/sys/class/block": {"gid": 0, "inode": 2343, "mode": "0o40755", "mtime_ns": 1790857635907000019, "names": [], "uid": 0}, "/sys/class/ublk-char": {"gid": 0, "inode": 12013950, "mode": "0o40755", "mtime_ns": 1796307873503264435, "names": [], "uid": 0}}
+HOST_PRESERVED=true

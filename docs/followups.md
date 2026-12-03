@@ -14,7 +14,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 2 | Reconciliation after a replica restart | Done: the first read after both replicas of a 16 GiB volume restarted waits 0.2 s (was 160 s) | Before the chaos run (step 8) | [#11](https://github.com/jsfakian/Flaminio/issues/11) |
 | 3 | Copying unwritten ranges | Done: a resync of 4 GiB written moves 4.3 GiB and stores 4.0 GiB (was 16 GiB) | With item 2: same tools | – |
 | 4 | Failure domains in placement | Done: zone and rack placement, from `metactl` and the StorageClass; the lab cannot show physical independence | Before the edge profile | [#7](https://github.com/jsfakian/Flaminio/issues/7), [#18](https://github.com/jsfakian/Flaminio/issues/18) |
-| 5 | More than one volume per node | Runtime/CSI merged (#109); standalone 6.8/7.0 kernel-control and cleanup checks pass; admitted-node, fault and performance gates pending | Qualification on admitted hosts | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
+| 5 | More than one volume per node | Runtime/CSI merged (#109); kernel, cleanup and CSI mount checks pass; full node, fault and performance gates pending | Qualification on admitted hosts | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
 | 6 | Fuzzing actually running | `make fuzz` runs every target; the 10-minute run each is open (weekly in CI) | Now: small | [#4](https://github.com/jsfakian/Flaminio/issues/4) |
 | 7 | Short-lived certificates, rotated | Lab certificates last 30 days and are issued by hand | With the operator (phase 1 step 7+) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
 | 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
@@ -177,8 +177,8 @@ handoffs and clock quarantine from #83 remain required.
 
 Local Rust/Go, model, fuzz, sanitizer and interoperability checks are recorded in the report.
 The original implementation merged in PR #109. The [post-merge lab record](issues/15/lab-gates-2026-12-03.md)
-records actual Linux 6.8/7.0 kernel-control and production cleanup/CLI checks, including the
-missing-device error fallback that those tests exposed and its correction. Required physical
+records actual Linux 6.8/7.0 kernel-control, production cleanup/CLI and real CSI mount-evidence
+checks, including the missing-device error fallback and its correction. Required physical
 qualification is still open: full admitted-node held-device/attach and queue-failure cases,
 raw-block restart matrix, two-volume fio/fault/deposition checks, the 16,384-chunk deletion
 bound and S12 A/B measurements. Current unqualified VMs cannot supply those results; no

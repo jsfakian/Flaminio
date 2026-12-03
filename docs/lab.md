@@ -256,8 +256,9 @@ rounds with separate logs, measures at least ten minutes of overlapping completi
 deposes one target while the other continues. `make node-fault OTHER=vol2` ends and verifies
 the other load before stopping fl-a for failover; `make node-fault-both VOL2=vol2` swaps roles.
 These commands have not been run for #15. Standalone kernel-control and production cleanup/CLI
-checks passed on Linux 6.8 and 7.0; see the [post-merge lab record](issues/15/lab-gates-2026-12-03.md)
-for the missing-device compatibility fix, exact scope and private-namespace rerun procedure.
+checks passed on Linux 6.8 and 7.0, as did eight real HostMounter mount-evidence cases on each
+kernel and an actual race-instrumented S9 run. See the [post-merge lab record](issues/15/lab-gates-2026-12-03.md)
+for the compatibility fix, exact scope and private-namespace rerun procedures.
 The full admitted-node held-fd/attach and raw-block matrices, queue-failure checks and physical
 deletion/performance bounds remain pending.
 

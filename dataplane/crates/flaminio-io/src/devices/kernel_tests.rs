@@ -338,6 +338,52 @@ impl Drop for Target {
     }
 }
 
+// The Go parent owns the control pipe. Its mount cases run in a separate child
+// namespace, which must exit before STOP/EOF releases these memory-only targets.
+#[test]
+#[ignore = "root, explicit opt-in and an otherwise empty ublk host required"]
+fn kernel_csi_mount_bridge() {
+    assert_eq!(
+        std::env::var("FLAMINIO_CSI_UBLK_BRIDGE_CONTROL").as_deref(),
+        Ok("1"),
+        "bridge requires its Go parent controller"
+    );
+    let mut scratch = Scratch::new();
+    let mut targets = [Target::start(scratch.add(0)), Target::start(scratch.add(0))];
+    for target in &targets {
+        let held = target.held();
+        println!(
+            "\nFLAMINIO_CSI_DEVICE {} {} /dev/ublkb{} {} {}",
+            std::process::id(),
+            target.id,
+            target.id,
+            held.rdev,
+            held.diskseq
+        );
+    }
+    println!("FLAMINIO_CSI_READY");
+    io::stdout().flush().expect("bridge identity flush");
+    let (signal, signals) = mpsc::channel();
+    thread::spawn(move || {
+        let mut command = [0; 5];
+        let read = io::stdin().read_exact(&mut command);
+        let accepted = match read {
+            Ok(()) => command == *b"STOP\n",
+            Err(error) => error.kind() == io::ErrorKind::UnexpectedEof,
+        };
+        let _ = signal.send(accepted);
+    });
+    let accepted = signals.recv_timeout(Duration::from_secs(20));
+    for target in &mut targets {
+        target.stop();
+    }
+    scratch.finish();
+    assert!(
+        accepted.is_ok_and(|valid| valid),
+        "bridge control deadline/command"
+    );
+}
+
 #[test]
 fn target_failure_unwinding_reaches_outer_cleanup() {
     const CHILD: &str = "FLAMINIO_UBLK_TARGET_FAILURE_CHILD";
