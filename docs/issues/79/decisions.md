@@ -180,3 +180,24 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   first outcome without endpoint replay. The durable started marker prevents subsequent
   lifecycle retries after uncertainty; other safe/idempotent wrappers retain their retry
   policy. This preserves the accepted one-shot permission and manual-recovery boundary.
+
+## Daemon integration choices (U4; implementation pending)
+
+- Reuse the merged #15 revision-5 lifetime/conditional-detach ABI and #83 process handoff;
+  historical plan commit references do not replace the landed contracts.
+- Both new operation attach commands retain the existing success payload `ok /dev/ublkbN`.
+  The path is not identity authority. After success or a lost reply, the caller queries the
+  exact operation status, checks the verified token epoch/current nonce and complete #15
+  tuple, then uses those exact-status reads around open before binding or device effects.
+- A stopping entry uses the frozen `ok bound OP EPOCH` prefix and complete existing #15
+  fields, including `running|stopping`; no new status variant is introduced. Consumers refuse
+  or wait before effects on a stopping entry. Private initialization recovery/identity uses
+  exact initialization-status, without name-only public attachment adoption.
+- Ordinary start requires positive consistent SealedRaw or ReadyFs authority. Missing/None,
+  Unknown, unsupported or inconsistent metadata refuses. Canonical desired and effective
+  profiles can differ after nonfresh sealing. ReadyFs initialization node/epoch are history
+  and may differ from the current target/epoch on a legitimate cross-node remount.
+- The public protobuf state intentionally omits persisted schema/nonce/revision. Validate its
+  public shape; use the signed FLCI/FLCH and current process proof for private initialization
+  binding, without fabricating missing persisted fields. Status reports the entry's immutable
+  verified start-token epoch, not a later observed metadata epoch.

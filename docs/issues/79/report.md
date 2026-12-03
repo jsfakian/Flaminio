@@ -411,3 +411,83 @@ pkg/geometry/geometry_test.go
 `meta/testdata/initialization-v1.json` is generated and excluded from manual review, with
 its generator, consumers and independent oracles covered. These checkpoints advance only
 the listed paths; other U1/U2/auxiliary checkpoints remain intact. U3b activation remains next.
+
+### U3b — complete live metadata authority: complete
+
+Source `25bfcd4ccb0f7e3a6f1958f650b949cb474843ec`; independent tests
+`e0220870c9183bb2d8a9be582fe7be1a93f55ce2`. Header/Create authority and immutable
+profile, strict bounded persisted decoding, all five authorized conditional RPCs, every
+ordinary issuance gate, actual full-reply bounds and consumed CSI client wrappers landed
+together. FirstEpoch0 remains readable legacy metadata but cannot admit attachment.
+Start dispatches once to the preferred endpoint and cannot replay an uncertain outcome.
+
+The independent pass covered memory/etcd lifecycle, incarnation/revision/tombstone CAS,
+concurrent and lost replies, one-time Start, retained Finish replay, actual nonfresh sealing,
+delayed Prepare, strict decoder/fuzz corruption, exact mTLS role/node matrix, actual applied
+header history versus signed ordinary credential issuance, and single-dispatch client behavior.
+No production bypass hook or observer API was introduced; no production defect was found.
+The real issuance oracle observes returned credentials before any engine gate and is calibrated
+with signed forbidden events. It does not claim to observe discarded internal signer calls.
+
+Checks passed: affected Go normal and race/shuffle suites; final lost-create Ext4 assertion
+delta separately normal/race; authority fuzz 494,554 and drain fuzz 163,654 executions;
+affected Rust/clippy/vet/format/shellcheck; real mTLS interop 4/4; 20,000 simulator seeds,
+207 unit tests and 6 integration tests. Shared fixtures contain 15 creation and 576 planner
+cases, including 108 new ordinary-admission rows, with independent consumers and byte-stable
+regeneration. Root full `make contracts` and `make lint` also passed at the frozen head.
+
+Actual Go-issued maximum FLCT/FLCI/FLCH lengths are 353/362/134 bytes. Real maximum Reserve
+reply sizes for RF 1–5 were 4,110,206 / 4,121,965 / 4,129,637 / 4,134,521 / 4,137,229 bytes;
+each fits its B=3072 bound and the unchanged 4,194,304-byte cap. Complete max Header/identity/
+authority and all relevant full-volume wrappers were checked. List remains IDs-only, with
+no claim that the per-volume bound limits an arbitrary catalog.
+
+Fresh high-effort reviewers `review_79_u3b_code_r1` and `review_79_u3b_sec_r1` completed both
+partitions with zero findings/Nits, recording manual fallback for unavailable built-in Skill
+tools. No prior covered unit was audited again. U4/U6 device and CSI effects remain pending.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| Reviewed model and fixture extensions | code | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | exact partition below | complete; clear; none open |
+| Reviewed model and fixture extensions | security | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | exact partition below | complete; clear; none open |
+| New live metadata activation and regression coverage | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | exact partition below | complete; clear; none open |
+| New live metadata activation and regression coverage | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | exact partition below | complete; clear; none open |
+
+Reviewed model and fixture extensions exact paths:
+
+```text
+dataplane/crates/flaminio-metaclient/tests/interop.rs
+dataplane/crates/flaminio-repl/src/initialization.rs
+dataplane/crates/flaminio-repl/tests/initialization.rs
+dataplane/crates/flaminio-repl/tests/support/initialization_vectors.rs
+docs/issues/79/decisions.md
+meta/domain/use_authority.go
+meta/domain/use_authority_test.go
+meta/service/service_test.go
+meta/testdata/geometry-interop/fixture/fixture.go
+```
+
+New live metadata activation and regression coverage exact paths:
+
+```text
+control/csi/meta.go
+control/csi/meta_test.go
+meta/domain/domain.go
+meta/domain/use_authority_json.go
+meta/domain/use_authority_json_test.go
+meta/service/admission_test.go
+meta/service/auth.go
+meta/service/check_create.go
+meta/service/create.go
+meta/service/initialization.go
+meta/service/initialization_auth_test.go
+meta/service/initialization_create_test.go
+meta/service/initialization_geometry_test.go
+meta/service/initialization_test.go
+meta/service/service.go
+meta/testdata/geometry-interop/main.go
+scripts/dev/meta-interop.sh
+```
+
+Generated exclusion: `meta/testdata/initialization-v1.json`. Its generator, consumers and
+independent expectations are covered. These checkpoints advance only the listed paths.
