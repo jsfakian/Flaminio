@@ -521,18 +521,18 @@ only checkpoint-to-fix paths; no full U4 or earlier-unit audit restarts.
 
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
-| U4 Path checkpoint 0e9b328 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint 0e9b328 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint db5e997 | code | `db5e997e5948999b8e33368bdf3f35029a655652` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint db5e997 | security | `db5e997e5948999b8e33368bdf3f35029a655652` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint 9d2a948 | code | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint 9d2a948 | security | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint f329a7b | code | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint f329a7b | security | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint 5918dd0 | code | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint 5918dd0 | security | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint e022087 | code | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
-| U4 Path checkpoint e022087 | security | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint 0e9b328 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint 0e9b328 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint db5e997 | code | `db5e997e5948999b8e33368bdf3f35029a655652` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint db5e997 | security | `db5e997e5948999b8e33368bdf3f35029a655652` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint 9d2a948 | code | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint 9d2a948 | security | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint f329a7b | code | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint f329a7b | security | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint 5918dd0 | code | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint 5918dd0 | security | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint e022087 | code | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
+| U4 Path checkpoint e022087 | security | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; R1-1 resolved by R2 below |
 
 U4 Path checkpoint 0e9b328 exact paths:
 
@@ -593,3 +593,38 @@ docs/issues/79/decisions.md
 All fixtures in this U4 scope are handwritten/unsigned and manually reviewed; no generated
 exclusion applies. The pending unit decomposition is bookkeeping for later implementation.
 U5 source work waits for the U4 fix, fresh delta reviews and passing gates.
+
+### U4 review round 2 — recovered credentials: clear
+
+Fix `0767fc571d59f57131737bcb8f49575318d88425` resolves 79-U4-R1-1 (C1/S1).
+Runtime and engine match immutable operation authority after full incoming crypto validation,
+retain the original proof/token/authority/start epoch and held device, and get a fresh live
+engine permit. Legacy Normal byte matching and every new-session/consumed-epoch fence remain.
+
+New deterministic valid signed issue-time tests, direct engine tests and the actual Go issuer
+replay failed against the pre-fix code at the intended behavior assertions. They now pass,
+including same held tuple/device/generation, zero new marks/Hello/session and changed-binding
+refusals. The native test recovers after first attachment until signed issue time differs,
+then replays those recovered credentials; it does not merely verify their claims.
+
+Focused tests, native 3/3, race-built-Go native 3/3, full `make lint test`, six fuzz checks and
+root full `make contracts` passed. Fresh reviewers `review_79_u4_code_r2` and
+`review_79_u4_sec_r2` closed the finding with zero new findings/Nits. Round 2 used direct
+manual medium-effort delta review; Sonnet was unavailable, so code used inherited default
+model fallback and security retained the default model. No built-in skill run was claimed.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U4 recovered-credential fix | code | `bf5101aea8ac064c396371640c05f710ae70ea9a` | `0767fc571d59f57131737bcb8f49575318d88425` | exact four paths below | complete; clear; R1-1 closed |
+| U4 recovered-credential fix | security | `bf5101aea8ac064c396371640c05f710ae70ea9a` | `0767fc571d59f57131737bcb8f49575318d88425` | exact four paths below | complete; clear; R1-1 closed |
+
+```text
+dataplane/crates/flaminio-io/src/runtime.rs
+dataplane/crates/flaminio-node/src/engine.rs
+dataplane/crates/flaminio-io/src/ublk/native_handoff_tests.rs
+docs/issues/79/decisions.md
+```
+
+Only these paths advance to the fix head; every other completed U4/earlier-unit checkpoint
+carries forward. U4 is complete with no open finding. Native evidence remains component
+scope, with injected clocks/MemDevice/fake held-device sink; U5–U7 effects remain pending.

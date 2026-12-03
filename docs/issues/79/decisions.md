@@ -210,3 +210,40 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   never replace its proof/authority, start another session or relax consumed-absent,
   Starting/stopping/deposed/quarantined refusals. Add explicit reissued-credential replay
   regressions. This implements the already accepted Reserved replay contract.
+
+## CSI foundation integration choices (U5; implementation pending)
+
+- U5a supplies pinned paths, strict read-only mount/device-use snapshots, held-FD foundations
+  and one consumed Go #15 revision-5 conditional-detach client. U4 added Rust daemon commands;
+  actual Go operation clients/parsers belong to U6. Do not duplicate clients or invent ABI.
+- Private bootstrap acquisition validates/pins trusted roots and state placement, then owns
+  only private 0700 state-directory setup and a 0600 lifetime flock. It grants no volume-path,
+  mount/tool/device/metadata/daemon authority. U7's complete live profile validation issues
+  the opaque qualified session while retaining these same resources. No public bool/proof
+  bypass; failure releases resources before any listener/socket unlink.
+- New lifecycle mutators require that qualified session. U5 remains additive; the complete
+  Node migration is U6 and production startup/deployment activation is U7. Exact UID/PV
+  source binding comes from the pinned v1.35.0 profile, not a broad guessed path grammar.
+- Complete read-only mount/device-use snapshots include topology, namespace, stat/root/flags
+  and block-node rdev/diskseq; devtmpfs mountinfo numbers alone cannot identify block binds.
+  Allow valid kernel escaped characters and omitted parents outside a namespace/chroot view,
+  but reject control characters in CSI requests and incomplete/ambiguous relevant evidence.
+  No arbitrary inaccessible-namespace inspection claim or source-string authorization.
+- The per-incarnation profile cache has exactly schema, volume, first_epoch, profile,
+  operation, authority_epoch, target_nonce, purpose and initialization_progress. It records
+  Raw/Ext4 mode, not permanent per-stage access/readonly/flags; full requests stay path owners.
+  Progress is none -> started -> tool_succeeded, with no skip/back/reset or changed positive
+  binding. None has empty op/nonce/purpose and epoch0. Positive progress requires Ext4 and
+  the exact init binding/purpose. Fsync started before Start and durable tool success before
+  Finish. Retain the init binding across normal attachments/path retirement; no marker grants
+  format authority. Ordinary ReadyFs caches can remain none without fabricating tool success.
+- Keep the frozen flat path fields/five phases. Unbound intent retains known incarnation
+  FirstEpoch and namespace even without a device tuple. Normal publications inherit their
+  owned stage's daemon operation identity; their canonical path ownership is separate.
+- After rename then directory-fsync failure, the complete recoverable record can be old or
+  new. Return failure and stop dependent effects; do not promise the old bytes survived or
+  ignore the error. A later retry requires valid evidence and durability reconciliation.
+- Format success includes durability on the retained verified descriptor, beyond an arbitrary
+  zero process exit. Native cleanup closes all mounted-root references before ordinary
+  parent-relative UMOUNT_NOFOLLOW; only the continuous original underlying-leaf witness may
+  authorize unlink. Interrupted/reopened identical-inode evidence remains insufficient.
