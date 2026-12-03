@@ -1175,3 +1175,22 @@ delta and E's changed rerun instructions. Prior B1/B2/D/E and A/C/W coverage rem
 completed checkpoints until those new deltas are reviewed. Existing reviewed source and
 captured completed results are carried without another full audit. Full admitted-node,
 raw-block restart, replicated-I/O and performance gates remain blocked on deployment inputs.
+
+### S9 real mount increment, review round 1
+
+Fresh independent code and security reviewers completed the new S9 increment at
+`d6d00ad8dc4bc67786c04ae329beedbcf6c23a35`; both are **CLEAR**, with no Low-or-worse findings
+or Nits. Manual high review was used because the built-in skills are unavailable.
+
+| Part | Completed base → head, both focuses | Covered new delta |
+|---|---|---|
+| D | `278de5731a680cbbf2f5ce22c74872041d1474be` → `d6d00ad8dc4bc67786c04ae329beedbcf6c23a35` | `control/csi/device_linux_test.go` |
+| B1 | `1f13908bd499688dff03fba250ce29ad933b161d` → `d6d00ad8dc4bc67786c04ae329beedbcf6c23a35` | `devices/kernel_tests.rs` bridge |
+| E | `83221d47e5cca7b3f78bffd7446eb7488c5f609a` → `d6d00ad8dc4bc67786c04ae329beedbcf6c23a35` | new S9 rerun recipe, exact native filters, lab/followups status and manifest |
+
+These advance the separate D/B1/E code/security checkpoints to the reviewed head. B2 remains
+CLEAR at `83221d47e5cca7b3f78bffd7446eb7488c5f609a`, and A/C/W retain their completed coverage.
+All prior findings remain closed. Completed evidence transcriptions were carried; the new
+root namespace/environment instructions were explicitly reviewed. Reports:
+`/tmp/15-review-csi-mount-code-r1.txt`, `/tmp/15-review-csi-mount-security-r1.txt`.
+No production or test source changes follow the reviewed head.
