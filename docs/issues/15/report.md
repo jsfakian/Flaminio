@@ -963,3 +963,15 @@ comparison cases and the ordinary control. Its own read-only loops/backings and 
 are removed, with the original snap-loop inventory unchanged. Evidence:
 `/tmp/flaminio-15-csi-root-loop-detach-handback.txt`. Production code and comparator expectations
 are unchanged; prior full checks and the three comparison-omission controls carry forward.
+
+### D lab review, round 2
+
+A fresh reviewer completed both code and security focuses on only
+`194f2e7350487d4b08e5bf891aa588a7d7e01c2c..278de5731a680cbbf2f5ce22c74872041d1474be`
+for `control/csi/device_linux_test.go`. Both are CLEAR: D-LAB-01 is closed, with no new findings
+or Nits. D's code/security checkpoints advance to
+`278de5731a680cbbf2f5ce22c74872041d1474be`; other source parts retain their completed checkpoints.
+Report: `/tmp/15-review-lab-D-fix.txt`. Manual medium review was used because the later-round
+Sonnet model and built-in review skills are unavailable here. No aggregate review was repeated.
+E's additions are completed-evidence transcription and its manifest assignment; no new
+production contract, operator procedure or accepted risk is introduced.
