@@ -201,3 +201,12 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   public shape; use the signed FLCI/FLCH and current process proof for private initialization
   binding, without fabricating missing persisted fields. Status reports the entry's immutable
   verified start-token epoch, not a later observed metadata epoch.
+
+- **79-U4-R1-1:** a live exact Reserved operation can receive a new valid FLCT/FLCH pair
+  whose signed issue/expiry fields differ. Incoming signatures, exact incoming FLCH-to-FLCT
+  digest, current process nonce and matching FLCI remain mandatory. Live retry identity is
+  immutable volume/node/FirstEpoch/start epoch/operation/purpose, not original credential
+  bytes. Return only the retained live generation/device after a fresh engine permit;
+  never replace its proof/authority, start another session or relax consumed-absent,
+  Starting/stopping/deposed/quarantined refusals. Add explicit reissued-credential replay
+  regressions. This implements the already accepted Reserved replay contract.

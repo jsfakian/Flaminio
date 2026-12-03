@@ -491,3 +491,105 @@ scripts/dev/meta-interop.sh
 
 Generated exclusion: `meta/testdata/initialization-v1.json`. Its generator, consumers and
 independent expectations are covered. These checkpoints advance only the listed paths.
+
+### U4 — daemon admission and operation recovery, review round 1
+
+Source `3ceeb2962a6f2faf5289415702c906fd686f747f`; independent tests
+`bf5101aea8ac064c396371640c05f710ae70ea9a`. Implemented authoritative public/private
+admission, immutable operation/purpose/start epoch, exact status and private isolation,
+strict new-command framing/credentials, and reuse of #15/#83 lifetime/process fences.
+
+Independent checks passed: affected Rust (IO lib8/bin88/CLI1, node lib78/integration22),
+Go shared vectors and race, six fuzz checks including 13 unsigned operation corpus seeds,
+scoped lint/format/vet/shellcheck, and normal plus race-built-Go native replay 3/3. The new
+native case executes actual metadata/auth/CAS/crypto/control/engine initialization/recovery
+and independently observes ordinary issuance before the separate engine gate. It uses
+injected clocks, MemDevice and a fake held-device/publication/completion sink; it proves no
+kernel block identity, mkfs/mount, CSI image or physical-host qualification.
+
+Root `make contracts` passed at the frozen head. Fresh high-effort reviewers
+`review_79_u4_code_r1` and `review_79_u4_sec_r1` completed all six partitions below, using
+explicit manual fallback for unavailable Skill tools. Both found the same Medium issue,
+merged as **79-U4-R1-1** (aliases 79-U4-C1 / 79-U4-S1); zero other findings or Nits.
+
+| Finding | Severity | Evidence/failure | Required correction |
+|---|---|---|---|
+| 79-U4-R1-1 | Medium | runtime.rs:224 and engine.rs:1133 compare the original FLCT bytes. Same-op Reserved recovery may refresh signed IssuedAt/expiry, so valid credentials fail replay of an existing live device. Native replay checked recovered claims but retried the original command. | Match immutable operation authority after full incoming crypto validation; retain fresh engine liveness and all new-session fences. Add different-IssuedAt live retry plus actual recovered-credential replay regression. |
+
+Coverage is complete at this checkpoint even though clearance remains open. Fix review uses
+only checkpoint-to-fix paths; no full U4 or earlier-unit audit restarts.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U4 Path checkpoint 0e9b328 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint 0e9b328 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint db5e997 | code | `db5e997e5948999b8e33368bdf3f35029a655652` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint db5e997 | security | `db5e997e5948999b8e33368bdf3f35029a655652` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint 9d2a948 | code | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint 9d2a948 | security | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint f329a7b | code | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint f329a7b | security | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint 5918dd0 | code | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint 5918dd0 | security | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint e022087 | code | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+| U4 Path checkpoint e022087 | security | `e0220870c9183bb2d8a9be582fe7be1a93f55ce2` | `bf5101aea8ac064c396371640c05f710ae70ea9a` | exact partition below | complete; 79-U4-R1-1 open |
+
+U4 Path checkpoint 0e9b328 exact paths:
+
+```text
+control/csi/dataplane_test.go
+control/csi/testdata/control-text-vectors.json
+dataplane/crates/flaminio-io/src/control.rs
+dataplane/crates/flaminio-io/src/text.rs
+dataplane/crates/flaminio-io/src/ublk.rs
+dataplane/fuzz/regressions/control_request/seed-initialization-status
+dataplane/fuzz/regressions/control_request/seed-operation-bad-variant
+dataplane/fuzz/regressions/control_request/seed-operation-bad-version
+dataplane/fuzz/regressions/control_request/seed-operation-extra
+dataplane/fuzz/regressions/control_request/seed-operation-init
+dataplane/fuzz/regressions/control_request/seed-operation-normal
+dataplane/fuzz/regressions/control_request/seed-operation-oversized
+dataplane/fuzz/regressions/control_request/seed-operation-padding
+dataplane/fuzz/regressions/control_request/seed-operation-standard-base64
+dataplane/fuzz/regressions/control_request/seed-operation-status
+dataplane/fuzz/regressions/control_request/seed-operation-tab
+dataplane/fuzz/regressions/control_request/seed-operation-unused-bits
+dataplane/fuzz/regressions/control_request/seed-operation-uppercase
+meta/testdata/clock-handoff-interop/main.go
+```
+
+U4 Path checkpoint db5e997 exact paths:
+
+```text
+dataplane/crates/flaminio-io/src/runtime.rs
+dataplane/crates/flaminio-io/src/test_support.rs
+dataplane/crates/flaminio-node/tests/engine.rs
+```
+
+U4 Path checkpoint 9d2a948 exact paths:
+
+```text
+dataplane/crates/flaminio-io/src/ublk/native_handoff_tests.rs
+```
+
+U4 Path checkpoint f329a7b exact paths:
+
+```text
+dataplane/crates/flaminio-node/src/engine.rs
+```
+
+U4 Path checkpoint 5918dd0 exact paths:
+
+```text
+dataplane/fuzz/src/lib.rs
+```
+
+U4 Path checkpoint e022087 exact paths:
+
+```text
+docs/issues/79/decisions.md
+```
+
+All fixtures in this U4 scope are handwritten/unsigned and manually reviewed; no generated
+exclusion applies. The pending unit decomposition is bookkeeping for later implementation.
+U5 source work waits for the U4 fix, fresh delta reviews and passing gates.
