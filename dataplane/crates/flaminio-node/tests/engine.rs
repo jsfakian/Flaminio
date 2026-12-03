@@ -589,7 +589,12 @@ fn replicated_volume_through_a_replica_failure() {
         let both = vec!["fl-a".to_string(), "fl-b".to_string()];
         model.lock().unwrap().volume = Some(pb::Volume {
             use_profile: pb::UseProfile::Unknown as i32,
-            initialization: None,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 2 * CHUNK,
             chunk_bytes: CHUNK,
@@ -835,7 +840,12 @@ fn volume(replicas: &[&str], epoch: u64) -> pb::Volume {
     let replicas: Vec<String> = replicas.iter().map(|s| s.to_string()).collect();
     pb::Volume {
         use_profile: pb::UseProfile::Unknown as i32,
-        initialization: None,
+        initialization: Some(pb::InitializationState {
+            state: pb::InitializationPhase::SealedRaw as i32,
+            effective_profile: pb::UseProfile::Raw as i32,
+            first_epoch: 1,
+            ..Default::default()
+        }),
         id: "v".into(),
         size_bytes: 2 * CHUNK,
         chunk_bytes: CHUNK,
@@ -876,7 +886,12 @@ fn direct_reads_from_the_local_replica() {
     );
     model.lock().unwrap().volume = Some(pb::Volume {
         use_profile: pb::UseProfile::Unknown as i32,
-        initialization: None,
+        initialization: Some(pb::InitializationState {
+            state: pb::InitializationPhase::SealedRaw as i32,
+            effective_profile: pb::UseProfile::Raw as i32,
+            first_epoch: 1,
+            ..Default::default()
+        }),
         id: "v".into(),
         size_bytes: 2 * CHUNK,
         chunk_bytes: CHUNK,
@@ -1733,7 +1748,12 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     engine.set_commit_target_bytes(0);
     model.lock().unwrap().volume = Some(pb::Volume {
         use_profile: pb::UseProfile::Unknown as i32,
-        initialization: None,
+        initialization: Some(pb::InitializationState {
+            state: pb::InitializationPhase::SealedRaw as i32,
+            effective_profile: pb::UseProfile::Raw as i32,
+            first_epoch: 1,
+            ..Default::default()
+        }),
         id: "v".into(),
         size_bytes: 4 * CHUNK,
         chunk_bytes: CHUNK,
@@ -2175,7 +2195,15 @@ fn a_volume_created_again_neither_adopts_nor_is_deposed() {
 
     // Deleted and created again at first epoch 1000; attached at 1001. (A new geometry is
     // dropped as well: the replica service's tests.)
-    model.lock().unwrap().volume = Some(volume_on(2, &["fl-a", "fl-b"], "fl-a", 1001));
+    model.lock().unwrap().volume = Some(pb::Volume {
+        initialization: Some(pb::InitializationState {
+            state: pb::InitializationPhase::SealedRaw as i32,
+            effective_profile: pb::UseProfile::Raw as i32,
+            first_epoch: 1000,
+            ..Default::default()
+        }),
+        ..volume_on(2, &["fl-a", "fl-b"], "fl-a", 1001)
+    });
     let why = attach_result(&a, &signer, old.clone()).unwrap_err();
     assert!(why.starts_with("epoch: "), "{why}");
     for (what, tok) in [
@@ -2311,7 +2339,15 @@ fn a_drop_under_a_target_of_the_earlier_volume_fails_its_io() {
         },
     );
 
-    model.lock().unwrap().volume = Some(volume_on(2, &["fl-a", "fl-b"], "fl-a", 1001));
+    model.lock().unwrap().volume = Some(pb::Volume {
+        initialization: Some(pb::InitializationState {
+            state: pb::InitializationPhase::SealedRaw as i32,
+            effective_profile: pb::UseProfile::Raw as i32,
+            first_epoch: 1000,
+            ..Default::default()
+        }),
+        ..volume_on(2, &["fl-a", "fl-b"], "fl-a", 1001)
+    });
     let new = token_first(&signer, "v", 1001, "fl-a", 1000);
     assert_eq!(attach_result(&a, &signer, new), Ok(1001));
     a.io(
@@ -2424,7 +2460,12 @@ impl Holding {
         engine.set_arrivals(arrivals.clone());
         model.lock().unwrap().volume = Some(pb::Volume {
             use_profile: pb::UseProfile::Unknown as i32,
-            initialization: None,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 4 * CHUNK,
             chunk_bytes: CHUNK,

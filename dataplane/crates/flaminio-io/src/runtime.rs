@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use flaminio_net::handoff::VerifiedHandoff;
+use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_node::clock::{ClockDomain, SuccessPermit};
-use flaminio_node::engine::{DeleteReply, Engine, Input, Output};
+use flaminio_node::engine::{AttachmentAuthority, DeleteReply, Engine, Input, Output};
 use flaminio_store::BlockDevice;
 use flaminio_uring::EventFd;
 
@@ -61,6 +61,7 @@ pub(crate) struct Entry {
     pub volume: String,
     pub generation: u64,
     pub proof: VerifiedHandoff,
+    pub authority: AttachmentAuthority,
     pub live: Arc<AtomicBool>,
     pub data: Mutex<EntryData>,
     pub ended: Condvar,
@@ -97,7 +98,12 @@ pub(crate) struct Registry {
     next_generation: u64,
 }
 pub(crate) trait EngineAccess: Send + Sync {
-    fn retry_permit(&self, volume: &str, proof: &VerifiedHandoff) -> Option<SuccessPermit>;
+    fn retry_permit(
+        &self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<SuccessPermit>;
 }
 /// Non-generic control handle. It never owns a device-control handle.
 pub(crate) struct Runtime {
@@ -197,9 +203,22 @@ impl Runtime {
         volume: &str,
         proof: &VerifiedHandoff,
     ) -> Option<Result<u32, String>> {
+        self.existing_authorized_retry(volume, proof, &AttachmentAuthority::Normal)
+    }
+    pub(crate) fn existing_authorized_retry(
+        &self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<Result<u32, String>> {
         let registry = self.registry.lock().expect("registry");
         let entry = registry.entries.get(volume)?;
         let data = entry.data.lock().expect("entry");
+        if !entry.authority.same_operation(authority) || !authority.matches_proof(proof) {
+            return Some(Err(format!(
+                "{volume}: stale attachment operation or purpose"
+            )));
+        }
         if data.state != State::Running
             || !entry.live.load(Ordering::SeqCst)
             || entry.proof.capability() != proof.capability()
@@ -210,7 +229,7 @@ impl Runtime {
             .access
             .get()
             .and_then(Weak::upgrade)
-            .and_then(|e| e.retry_permit(volume, proof));
+            .and_then(|e| e.retry_permit(volume, proof, authority));
         Some(match permit {
             Some(permit) => {
                 permit.consume();
@@ -226,11 +245,23 @@ impl Runtime {
         volume: &str,
         proof: VerifiedHandoff,
     ) -> Result<Reservation, String> {
+        self.reserve_authorized(volume, proof, AttachmentAuthority::Normal)
+    }
+    pub(crate) fn reserve_authorized(
+        self: &Arc<Self>,
+        volume: &str,
+        proof: VerifiedHandoff,
+        authority: AttachmentAuthority,
+    ) -> Result<Reservation, String> {
         if !crate::epochs::valid_volume(volume) {
             return Err(format!("{volume}: invalid volume name"));
         }
         let claims = proof.claims();
-        if claims.volume != volume || claims.node != self.node_name || claims.first_epoch == 0 {
+        if claims.volume != volume
+            || claims.node != self.node_name
+            || claims.first_epoch == 0
+            || !authority.matches_proof(&proof)
+        {
             return Err(format!(
                 "{volume}: handoff volume, node or FirstEpoch mismatch"
             ));
@@ -278,6 +309,7 @@ impl Runtime {
             volume: volume.into(),
             generation,
             proof,
+            authority,
             live: Arc::new(AtomicBool::new(false)),
             data: Mutex::new(EntryData {
                 state: State::Starting,
@@ -377,6 +409,11 @@ impl Runtime {
             let Some(entry) = registry.entries.get(volume) else {
                 return "ok none".into();
             };
+            if entry.authority.purpose() == Purpose::Initialization {
+                return format!(
+                    "error: {volume}: private initialization requires exact operation status"
+                );
+            }
             let data = entry.data.lock().expect("entry");
             let mut answer = format!("ok {volume} {}", data.state.name());
             if let (Some(id), Some(held)) = (data.id, data.held.as_ref()) {
@@ -389,7 +426,7 @@ impl Runtime {
         } else {
             for entry in registry.entries.values() {
                 let data = entry.data.lock().expect("entry");
-                if data.state == State::Running {
+                if data.state == State::Running && entry.authority.purpose() == Purpose::Normal {
                     return format!(
                         "ok {} /dev/ublkb{}",
                         entry.volume,
@@ -416,22 +453,64 @@ impl Runtime {
         let Some(entry) = r.entries.get(volume) else {
             return "ok none".into();
         };
+        if entry.authority.purpose() == Purpose::Initialization {
+            return format!(
+                "error: {volume}: private initialization requires exact operation status"
+            );
+        }
         let data = entry.data.lock().expect("entry");
-        let mut s = format!(
-            "ok {volume} {} {} {} {} {}",
+        match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    /// Lookup never adopts by name: an occupied different operation/purpose is stale.
+    /// The epoch is the immutable verified start-token epoch, not later metadata history.
+    pub(crate) fn operation_status(
+        &self,
+        volume: &str,
+        operation: &str,
+        purpose: Purpose,
+    ) -> String {
+        if !crate::epochs::valid_volume(volume)
+            || !flaminio_repl::initialization::valid_operation(operation)
+        {
+            return "error: invalid attachment operation".into();
+        }
+        let r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume) else {
+            return "ok none".into();
+        };
+        if entry.authority.operation() != Some(operation) || entry.authority.purpose() != purpose {
+            return format!("error: {volume}: stale attachment operation or purpose");
+        }
+        let data = entry.data.lock().expect("entry");
+        let epoch = entry.proof.claims().epoch;
+        if data.state == State::Starting {
+            return format!("ok starting {operation} {epoch}");
+        }
+        match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok bound {operation} {epoch} {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    fn identity_fields(&self, entry: &Entry, data: &EntryData) -> Result<String, String> {
+        let mut fields = format!(
+            "{} {} {} {} {} {}",
+            entry.volume,
             data.state.name(),
             self.boot,
             self.instance,
             entry.generation,
-            entry.proof.claims().first_epoch
+            entry.proof.claims().first_epoch,
         );
         if data.state != State::Starting {
             let (Some(id), Some(held)) = (data.id, data.held.as_ref()) else {
-                return format!("error: {volume}: device identity unavailable");
+                return Err(format!("{}: device identity unavailable", entry.volume));
             };
-            s.push_str(&format!(" /dev/ublkb{id} {} {}", held.rdev, held.diskseq));
+            fields.push_str(&format!(" /dev/ublkb{id} {} {}", held.rdev, held.diskseq));
         }
-        s
+        Ok(fields)
     }
     /// Capture and compare under registry -> entry; the waiter holds this Arc, never a later V.
     pub(crate) fn detach(&self, volume: &str, identity: Option<&Identity>) -> String {
@@ -714,7 +793,8 @@ impl<D: BlockDevice> Node<D> {
         }
         let mut data = entry.data.lock().expect("entry");
         let mut core = self.core.lock().expect("engine");
-        let permit = core.attachment_permit(&entry.volume, &entry.proof)?;
+        let permit =
+            core.attachment_permit_with_authority(&entry.volume, &entry.proof, &entry.authority)?;
         if data.state != State::Starting {
             return None;
         }
@@ -764,8 +844,16 @@ impl<D: BlockDevice> Node<D> {
     }
 }
 impl<D: BlockDevice + Send> EngineAccess for Node<D> {
-    fn retry_permit(&self, volume: &str, proof: &VerifiedHandoff) -> Option<SuccessPermit> {
-        self.core.lock().ok()?.attachment_permit(volume, proof)
+    fn retry_permit(
+        &self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<SuccessPermit> {
+        self.core
+            .lock()
+            .ok()?
+            .attachment_permit_with_authority(volume, proof, authority)
     }
 }
 impl<D: BlockDevice + Send + 'static> Node<D> {
@@ -1445,7 +1533,12 @@ mod tests {
         use flaminio_node::net::NetEvent;
         let mut fixture = Fixture::unattached(Some(pb::Volume {
             use_profile: pb::UseProfile::Unknown as i32,
-            initialization: None,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 2 << 20,
             chunk_bytes: 1 << 20,
@@ -2080,7 +2173,12 @@ mod tests {
         use flaminio_node::engine::Io;
         let mut f = Fixture::unattached(Some(pb::Volume {
             use_profile: pb::UseProfile::Unknown as i32,
-            initialization: None,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 1 << 30,
             chunk_bytes: 1 << 30,
@@ -2407,7 +2505,12 @@ mod tests {
         use flaminio_node::{engine::Io, net::NetEvent};
         let mut f = Fixture::unattached(Some(pb::Volume {
             use_profile: pb::UseProfile::Unknown as i32,
-            initialization: None,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 1 << 20,
             chunk_bytes: 1 << 20,

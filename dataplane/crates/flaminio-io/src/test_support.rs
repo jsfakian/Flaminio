@@ -218,7 +218,12 @@ impl Fixture {
         let volume = Arc::new(Mutex::new(volume.unwrap_or_else(|| {
             pb::Volume {
                 use_profile: pb::UseProfile::Unknown as i32,
-                initialization: None,
+                initialization: Some(pb::InitializationState {
+                    state: pb::InitializationPhase::SealedRaw as i32,
+                    effective_profile: pb::UseProfile::Raw as i32,
+                    first_epoch: 1,
+                    ..Default::default()
+                }),
                 id: "v".into(),
                 size_bytes: 2 << 20,
                 chunk_bytes: 1 << 20,

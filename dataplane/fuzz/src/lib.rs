@@ -260,6 +260,31 @@ pub fn control_request(data: &[u8]) {
     if let Ok(words) = decode_control(data) {
         let canonical = format!("{}\n", words.join(" "));
         assert_eq!(decode_control(canonical.as_bytes()).unwrap(), words);
+        match words.as_slice() {
+            ["attach-operation", volume, operation, token, handoff] => {
+                assert!(flaminio_io::text::valid_volume(volume));
+                assert!(flaminio_io::text::valid_operation(operation));
+                for operand in [token, handoff] {
+                    assert!(flaminio_io::text::decode_base64url(operand).is_some());
+                }
+            }
+            ["attach-init", volume, operation, ticket, token, handoff] => {
+                assert!(flaminio_io::text::valid_volume(volume));
+                assert!(flaminio_io::text::valid_operation(operation));
+                for operand in [ticket, token, handoff] {
+                    assert!(flaminio_io::text::decode_base64url(operand).is_some());
+                }
+            }
+            [
+                "attachment-status" | "initialization-status",
+                volume,
+                operation,
+            ] => {
+                assert!(flaminio_io::text::valid_volume(volume));
+                assert!(flaminio_io::text::valid_operation(operation));
+            }
+            _ => {}
+        }
         if let ["detach-device", _, identity @ ..] = words.as_slice() {
             let decoded = Identity::parse(identity).expect("validated detach identity");
             assert_ne!(decoded.first_epoch, 0);

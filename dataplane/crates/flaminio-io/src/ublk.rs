@@ -858,11 +858,21 @@ fn prepare_attachment_inner<D: BlockDevice, F: crate::epochs::MarkFs>(
     marks: &mut crate::epochs::RunMarks<F>,
     steps_by: Instant,
 ) -> Result<u64, String> {
-    node.runtime.send(Input::Attach {
-        volume: entry.volume.clone(),
-        generation: entry.generation,
-        proof: entry.proof.clone(),
-    });
+    let input = if entry.authority.operation().is_some() {
+        Input::AttachOperation {
+            volume: entry.volume.clone(),
+            generation: entry.generation,
+            proof: entry.proof.clone(),
+            authority: entry.authority.clone(),
+        }
+    } else {
+        Input::Attach {
+            volume: entry.volume.clone(),
+            generation: entry.generation,
+            proof: entry.proof.clone(),
+        }
+    };
+    node.runtime.send(input);
     let deadline = (Instant::now() + METADATA_LIMIT).min(steps_by);
     loop {
         let output = entry

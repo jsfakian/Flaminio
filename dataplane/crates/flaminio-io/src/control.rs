@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::token::TokenKey;
 use flaminio_node::clock::ClockDomain;
+use flaminio_node::engine::AttachmentAuthority;
 
 use crate::node::base64_decode;
 use crate::runtime::{Identity, Runtime};
@@ -86,9 +87,17 @@ pub(crate) fn serve(
     }
     let words: Vec<&str> = line.split_whitespace().collect();
     let mut observer = clock.domain.observer();
-    let mutation = words
-        .first()
-        .is_some_and(|word| ["attach", "detach", "detach-device", "delete"].contains(word));
+    let mutation = words.first().is_some_and(|word| {
+        [
+            "attach",
+            "attach-operation",
+            "attach-init",
+            "detach",
+            "detach-device",
+            "delete",
+        ]
+        .contains(word)
+    });
     let decoded = flaminio_io::text::decode_control(line.as_bytes());
     let mut answer = if mutation && observer.sample().is_err() {
         "error: clock quarantined; operator restart required".into()
@@ -118,11 +127,17 @@ pub(crate) fn serve(
                                 Err(e) if clock.domain.status().is_healthy() => format!("error: {e}"),
                                 Err(_) => "error: clock quarantined; operator restart required".into(),
                             }
-                        } else { attach(ctl, runtime, volume, proof, limit) }
+                        } else { attach(ctl, runtime, volume, proof, AttachmentAuthority::Normal, limit) }
                     }
                 }
             }
         }
+        ["attach-operation", volume, operation, token, handoff] =>
+            attach_operation(ctl, runtime, clock, volume, operation, None, token, handoff),
+        ["attach-init", volume, operation, ticket, token, handoff] =>
+            attach_operation(ctl, runtime, clock, volume, operation, Some(ticket), token, handoff),
+        ["attachment-status", volume, operation] => runtime.operation_status(volume, operation, Purpose::Normal),
+        ["initialization-status", volume, operation] => runtime.operation_status(volume, operation, Purpose::Initialization),
         ["detach", volume] => runtime.detach(volume, None),
         ["detach-device", volume, identity @ ..] => match Identity::parse(identity) {
             Some(identity) => runtime.detach(volume, Some(&identity)),
@@ -134,7 +149,7 @@ pub(crate) fn serve(
         ["device-info", volume] => runtime.device_info(volume),
         ["list"] => runtime.list(),
         [command, volume, ..] if ["attach", "detach", "detach-device", "delete", "status", "device-info"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
-        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | list | clock-status | attach-challenge".into(),
+        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | list | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP".into(),
     }
     };
     // The local profile's cap includes the newline. Valid replies are much shorter;
@@ -176,14 +191,67 @@ fn decode_handoff(text: &str) -> Option<Vec<u8>> {
     (bytes.len() == flaminio_net::handoff::LEN).then_some(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_operation(
+    ctl: &mpsc::Sender<Control>,
+    runtime: &Arc<Runtime>,
+    clock: &ClockControl,
+    volume: &str,
+    operation: &str,
+    ticket: Option<&str>,
+    token: &str,
+    handoff: &str,
+) -> String {
+    let credentials = || {
+        let token = flaminio_io::text::decode_base64url(token)?;
+        let handoff = flaminio_io::text::decode_base64url(handoff)?;
+        let authority = match ticket {
+            Some(ticket) => AttachmentAuthority::Initialization(
+                clock
+                    .key
+                    .verify_initialization(&flaminio_io::text::decode_base64url(ticket)?)
+                    .ok()?,
+            ),
+            None => AttachmentAuthority::Operation(operation.into()),
+        };
+        let proof = clock
+            .key
+            .verify_handoff(&token, &handoff, &clock.nonce, authority.purpose())
+            .ok()?;
+        if authority.operation() != Some(operation)
+            || !authority.matches_proof(&proof)
+            || !proof.matches_target(volume, &runtime.node_name, proof.claims().epoch)
+        {
+            return None;
+        }
+        Some((proof, authority))
+    };
+    let Some((proof, authority)) = credentials() else {
+        return "error: invalid current-process operation credentials".into();
+    };
+    if let Some(retry) = runtime.existing_authorized_retry(volume, &proof, &authority) {
+        return match retry {
+            Ok(id) => format!("ok /dev/ublkb{id}"),
+            Err(error) if clock.domain.status().is_healthy() => format!("error: {error}"),
+            Err(_) => "error: clock quarantined; operator restart required".into(),
+        };
+    }
+    attach(ctl, runtime, volume, proof, authority, ATTACH_LIMIT)
+}
+
 fn attach(
     ctl: &mpsc::Sender<Control>,
     runtime: &Arc<Runtime>,
     volume: &str,
     proof: VerifiedHandoff,
+    authority: AttachmentAuthority,
     limit: Duration,
 ) -> String {
-    let reservation = match runtime.reserve(volume, proof) {
+    let reservation = match if authority.operation().is_none() {
+        runtime.reserve(volume, proof)
+    } else {
+        runtime.reserve_authorized(volume, proof, authority)
+    } {
         Ok(reservation) => reservation,
         Err(e) => return format!("error: {e}"),
     };
@@ -432,7 +500,14 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let runtime = runtime(domain, tx, wake);
         let sent = Instant::now();
-        let answer = attach(&ctl, &runtime, "v", proof(), Duration::from_millis(100));
+        let answer = attach(
+            &ctl,
+            &runtime,
+            "v",
+            proof(),
+            AttachmentAuthority::Normal,
+            Duration::from_millis(100),
+        );
         assert_eq!(answer, "error: v: no answer within 0.1 s");
         // The request carries the caller's deadline, passed now: the node will skip it.
         let Ok(Control::Attach { deadline, .. }) = requests.try_recv() else {
@@ -465,7 +540,14 @@ mod tests {
         );
         let (tx, _rx) = mpsc::channel();
         let runtime = runtime(domain, tx, wake);
-        let answer = attach(&ctl, &runtime, "v", proof(), Duration::from_secs(5));
+        let answer = attach(
+            &ctl,
+            &runtime,
+            "v",
+            proof(),
+            AttachmentAuthority::Normal,
+            Duration::from_secs(5),
+        );
         node.join().unwrap();
         assert!(answer.contains("dropped the attach"), "{answer}");
     }
