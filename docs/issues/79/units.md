@@ -10,8 +10,8 @@ Completed coverage carries forward through later integration; no aggregate re-re
 
 | Unit | Scope | Rules/contracts | Status |
 |---|---|---|---|
-| U1 | Additive metadata protobuf/generated Go and handwritten Rust mirror; pure Go use-authority model; Rust initialization model/simulator adapter and shared vectors; default-only constructor wiring | Exact states, profiles, fields, event history and bounds; no service authority enabled yet | implementation and independent tests complete; code/security review next |
-| U2 | Go/Rust FLCI signing/verification, purpose-2 FLCH support and bounded parser/fuzz contracts | Exact FLCI/FLCH bytes, claims, signatures and process binding; normal capability semantics retained | pending |
+| U1 | Additive metadata protobuf/generated Go and handwritten Rust mirror; pure Go use-authority model; Rust initialization model/simulator adapter and shared vectors; default-only constructor wiring | Exact states, profiles, fields, event history and bounds; no service authority enabled yet | complete: tests/contracts/lint and code/security R1 clear |
+| U2 | Go/Rust FLCI signing/verification, purpose-2 FLCH support and bounded parser/fuzz contracts | Exact FLCI/FLCH bytes, claims, signatures and process binding; normal capability semantics retained | next: reuse existing purpose-2 FLCH codec support |
 | U3 | Metadata header/create identity/budget, atomic use transitions, RPC/auth/client wiring and every ordinary credential-issuance gate | S2–S3/S8; #76/#80 integration; immutable create profile versus permanent effective history; independent public-init issuance oracle | pending |
 | U4 | Engine/daemon operation-bound attachment/status and initialization admission, metaclient calls, direct socket validation/fuzz vectors | S1/S2/S7; #15 full tuple and conditional detach; #83 nonce/run-mark constraints; no ordinary public init attachment | pending |
 | U5 | CSI pinned path/mount inspection and native primitives, durable owner/profile store and leaf witnesses | S1–S8 ownership/path/kernel foundations; private state, fsync/flock, no-follow paths and normal unmount | pending |

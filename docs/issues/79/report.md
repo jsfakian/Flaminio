@@ -103,7 +103,7 @@ runtime constructors supply Unknown/None defaults. Live header/service authority
 deferred to U3, together with transaction authorization and all ordinary issuance gates.
 
 Independent model, event-history, mutant and cross-language contract tests passed.
-Code/security implementation checkpoints have not yet advanced; no runtime conformance,
+The U1 code/security checkpoints are complete and clear; no runtime conformance,
 CSI image, mount, shared-lab or full-issue clearance is claimed.
 
 ### U1 initial checks
@@ -129,7 +129,7 @@ The test engineer froze these changes after all tools completed:
   `bypass_public_init_admission`. The Started bypass is detected at ordinary credential
   issuance, before the independent engine gate; a stale CAS plan emits no issuance.
 - Fixture regeneration into `/tmp` compared byte-for-byte; formatting and whitespace
-  checks passed. `make contracts` and the complete lint target follow the test commit.
+  checks passed. `make contracts` and the complete lint target also passed after the test commit; regeneration left the tree clean.
 
 The test engineer reported no production defect and changed production code only to declare
 the simulator's test module. These are U1 model/contract results, not U2–U7 or lab evidence.
@@ -138,9 +138,61 @@ the simulator's test module. These are U1 model/contract results, not U2–U7 or
 
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
-| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | none | additive API, planners, simulator and constructor defaults; tests pending | not reviewed |
-| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | none | same U1 scope | not reviewed |
+| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; clear; none open |
+| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; clear; none open |
 
 Generated protobuf files and generated vector data are verified through regeneration and
 cross-language replay, rather than manual review. Their handwritten schema, generator,
 consumers and independent expectations remain in the manual review scope.
+
+### U1 implementation review, round 1
+
+Fresh reviewers `review_79_u1_code_r1` (code) and `review_79_u1_sec_r1` (security)
+completed the exact base/head above at high effort. Both returned zero findings, including
+Nits. Built-in review Skill tools were unavailable; both explicitly performed the manual
+equivalent and did not claim those tools ran. Both verified the independent effect/history
+oracle and all three caught mutants. No earlier design-review coverage was reused.
+
+The code reviewer investigated and withdrew a proposed ReadyFs history/create-profile
+restriction: it did not demonstrate a reachable incorrect planner result, and immutable
+desired profile alone cannot identify nonfresh import/restore provenance. No additional
+restriction, accepted risk or protocol change resulted. U3 still must integrate the existing
+immutable-identity and nonfresh-origin contract in real Header/Create persistence.
+
+The 21 exact manually covered paths for both completed focuses are:
+
+```text
+Makefile
+api/proto/flaminio/meta/v1/meta.proto
+dataplane/crates/flaminio-io/src/runtime.rs
+dataplane/crates/flaminio-io/src/test_support.rs
+dataplane/crates/flaminio-metaclient/src/pb.rs
+dataplane/crates/flaminio-metaclient/tests/initialization_contract.rs
+dataplane/crates/flaminio-node/src/engine.rs
+dataplane/crates/flaminio-node/tests/engine.rs
+dataplane/crates/flaminio-repl/examples/initialization_vectors.rs
+dataplane/crates/flaminio-repl/src/initialization.rs
+dataplane/crates/flaminio-repl/src/lib.rs
+dataplane/crates/flaminio-repl/src/sim/initialization.rs
+dataplane/crates/flaminio-repl/src/sim/initialization_tests.rs
+dataplane/crates/flaminio-repl/src/sim/mod.rs
+dataplane/crates/flaminio-repl/tests/initialization.rs
+dataplane/crates/flaminio-repl/tests/support/initialization_vectors.rs
+docs/issues/79/decisions.md
+docs/issues/79/units.md
+meta/domain/initialization_contract_test.go
+meta/domain/use_authority.go
+meta/domain/use_authority_test.go
+```
+
+Generated exclusions verified by regeneration/replay:
+
+```text
+api/gen/go/flaminio/meta/v1/meta.pb.go
+api/gen/go/flaminio/meta/v1/meta_grpc.pb.go
+meta/testdata/initialization-v1.json
+```
+
+`docs/issues/79/report.md` is review/checkpoint evidence transcription. Later source/test
+changes use these completed per-path checkpoints; unchanged U1 coverage carries forward.
+U2 and later units remain unreviewed and pending; there is no full-issue clearance.
