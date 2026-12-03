@@ -4,7 +4,8 @@
   "note": "Exact heads, completion and finding dispositions are recorded per focus/part in report.md. W already has completed coverage through 7878b537b4c4a0744db9dd0d7b19a78a646f5a15 and is carried forward when unchanged.",
   "manualExclusions": [
     "meta/testdata/lease-clock-handoff.json (generated fixture; validate contracts)",
-    "dataplane/vendor/libublk/** (stock source; verify provenance/checker and review libublk.patch plus its affected contracts)"
+    "dataplane/vendor/libublk/** (stock source; verify provenance/checker and review libublk.patch plus its affected contracts)",
+    "docs/issues/15/lab-data/*.log (captured completed-test evidence; transcription only)"
   ],
   "parts": {
     "A": [
@@ -31,6 +32,7 @@
     "B1": [
       "dataplane/crates/flaminio-io/src/control.rs",
       "dataplane/crates/flaminio-io/src/devices.rs",
+      "dataplane/crates/flaminio-io/src/devices/kernel_tests.rs",
       "dataplane/crates/flaminio-io/src/epochs.rs",
       "dataplane/crates/flaminio-io/src/text.rs",
       "dataplane/fuzz/Cargo.lock",
@@ -145,6 +147,7 @@
       "docs/format/on-disk-format-v1.md",
       "docs/issues/15/decisions.md",
       "docs/issues/15/lab-preflight-2026-12-03.md",
+      "docs/issues/15/lab-gates-2026-12-03.md",
       "docs/issues/15/report.md",
       "docs/issues/15/review-scope.json",
       "docs/issues/15/units.md",
@@ -169,7 +172,16 @@
       "scripts/tools/measurement-reports-test.py",
       "scripts/tools/multi-volume-harness-test.sh",
       "scripts/tools/multi-volume-report.py",
-      "scripts/tools/multi-volume-test.sh"
+      "scripts/tools/multi-volume-test.sh",
+      "docs/issues/15/lab-data/linux-6.8-kernel.log",
+      "docs/issues/15/lab-data/linux-7.0-kernel.log",
+      "docs/issues/15/lab-data/before-fix-linux-6.8.log",
+      "docs/issues/15/lab-data/original-query-cqes.log",
+      "docs/issues/15/lab-data/teardown-old-drop-control.log",
+      "docs/issues/15/lab-data/vendor-compatibility.log",
+      "docs/issues/15/lab-data/csi-mount-linux-6.8.log",
+      "docs/issues/15/lab-data/csi-mount-linux-7.0.log",
+      "docs/issues/15/lab-data/csi-mount-linux-6.8-race.log"
     ],
     "W": [
       ".claude/agents/code-reviewer.md",

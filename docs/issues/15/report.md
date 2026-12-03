@@ -261,10 +261,10 @@ do not qualify the following complete gates:
 |---|---|
 | Two distinct verified volumes with at least ten minutes of measured concurrent completions; detach/depose one and retain the other | pending |
 | Node-fault campaign with roles swapped; unaffected volume verified before target failover | pending |
-| Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | pending |
+| Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | kernel-control subset passed; full admitted-node qualification pending |
 | Forced queue pre-loop, set-params and start failures, both copy modes, exit-before-delete and synchronous-delete fallback | pending |
-| Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | pending |
-| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | comparison subset passed; raw-block/ublk restart qualification blocked at preflight |
+| Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | production cleanup and del subsets passed; full node restart qualification pending |
+| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | comparison and real HostMounter mount-evidence checks passed; raw-block/node/plugin restart blocked |
 | 16,384-chunk delete timing and concurrent I/O/heartbeat progress | pending |
 | Physical-host pinned A/B reads and writes, raw normalization, repetitions/spread and S12 bounds | pending |
 
@@ -1011,3 +1011,232 @@ Validation evidence: final supplied package/race logs pass (0.687 s/2.253 s); ve
 Coverage checkpoints: D code/security advance to 278de5731a680cbbf2f5ce22c74872041d1474be. A/B2 carry complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8; B1/E at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8; C at 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a; W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. All source-part checkpoint-to-candidate deltas are empty; E's exact prior-conformance-to-candidate increment is only completed evidence and manifest assignment. Earlier E coverage and unaffected documentation carry from the prior conformance report.
 
 Qualification status: the user authorized lab runs, but the supplied preflight of reviewed release 7601c4de5d344568ee65dd5b53454a81780a6ef7 refuses the absent default clock contract on rhythm, rhythm-backup, fl-a and fl-b. KVM guests are excluded by accepted ADR 0020; qualified physical hosts/contracts, dedicated scratch devices and the required 6.8 target remain unspecified. No admitted deployment or complete storage qualification gate is established. The comparison subset does not qualify actual ublk held-ID/no-reuse or path reuse, raw-block data-plane/plugin restarts, actual mount lifecycle, physical clocks, replicated multi-volume/fault/deletion campaigns or S12 performance. Pending qualification alone is not FAIL; no accepted waiver or inconclusive-job acceptance exists. PR #109 must remain draft and Part of #15; no ready, merge or issue-close qualification is granted.
+
+## Post-merge lab gates
+
+The user merged PR #109 at `1dfa9ae687f7a8b52b1a341594d839fb21ee65d9` on 2026-12-03 and
+requested the pending lab gates. The merge does not supply the pending qualification evidence.
+The ongoing [lab record](lab-gates-2026-12-03.md) separates actual kernel observations from the
+replicated-storage gates that still lack an admitted physical deployment and scratch devices.
+
+New ignored, root/opt-in/private-namespace tests exercise actual kernel devices using safe
+pinned-library buffer APIs and production held identities, cleanup and `del`. Normal full IO
+package tests and focused Clippy/format checks pass. The Linux 6.8 run confirms failed-add
+preservation and kernel control progress while a synchronous deletion waits on a held fd.
+It then fails the existing absent-device cleanup requirement; no complete attach/isolation
+gate is inferred from that partial kernel observation.
+
+**LAB15-ABSENT-01 — Medium, fixed; review pending:** the original deleted-device query returns
+`UringIOError(-95)` and cleanup keeps absent/failed-add records. A fresh implementer fixed
+the pinned library's device-info error fallback while preserving unsupported-opcode
+compatibility. `EOPNOTSUPP` must not become deletion authority. The additional third logical
+patch implements S10's existing `ENODEV` rule; the rationale is recorded in decisions/design.
+No production clock admission, record grammar or dependency version changes.
+
+Source review coverage remains at the prior completed checkpoints until the new increment's
+tests and fresh code/security reviews complete. B1's new kernel test is assigned in the
+manifest; B2 covers the compatibility patch and provenance. All unchanged source parts retain
+their completed coverage. The historical conformance tables above describe their exact
+earlier candidates; they do not grant clearance for this new open lab finding.
+
+Final pinned Rust 1.99 validation passes the full IO package (7 library, 82 binary and one
+integration test; four ignored), two vendor compatibility regressions, focused Clippy/fmt,
+provenance and pristine-patch reconstruction. Both ignored kernel functions pass on Linux
+6.8.0-138 and 7.0.0-43 (2/2 on each), including the rebuilt production CLI. Final evidence is
+`/tmp/flaminio-15-kernel-absent-fix-handback.txt`; the earlier exact kernel failures provide
+the before-fix control. No unsafe code or dependency version changed. All test-owned resources
+are gone and both initially unloaded stock drivers have been unloaded again.
+
+The required `make lint test race hygiene contracts` run **passes** against frozen source
+`83221d47e5cca7b3f78bffd7446eb7488c5f609a`, logged at
+`/tmp/flaminio-15-lab-final-checks.log`. No unrelated acceptance or sanitizer campaign was
+repeated for the safe control-error change. Native/provenance and prior unchanged buffer
+lifetime checks remain their separate evidence.
+
+### Kernel increment, review round 1
+
+Fresh independent code and security reviewers completed the exact ranges below, at manual
+high effort because the built-in review skills are unavailable. They reviewed only the new
+delta, including the root opt-in fixture and private-namespace reproduction procedure.
+
+| Part | Completed base → head, both focuses | Covered paths | Code | Security |
+|---|---|---|---|---|
+| B1 | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` → `83221d47e5cca7b3f78bffd7446eb7488c5f609a` | `devices.rs`, new `devices/kernel_tests.rs` | complete; LAB15-CODE-01 open | complete, CLEAR |
+| B2 | `842420b506c9abec0a8854d814218a4bb18c19c8` → `83221d47e5cca7b3f78bffd7446eb7488c5f609a` | vendor `ctrl.rs`, patch, provenance, checker, README | complete, CLEAR | complete, CLEAR |
+| E | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` → `83221d47e5cca7b3f78bffd7446eb7488c5f609a` | design, decisions, new lab record, manifest, lab guide, followups | complete, CLEAR | complete, CLEAR |
+
+Both reviews close **LAB15-ABSENT-01**. Security reports no new findings or Nits. Code reports
+one new **Medium LAB15-CODE-01**: target readiness failure can panic, then the fixture's
+destructor expects the worker's error and panics again, aborting before outer scratch cleanup.
+A fresh implementer is fixing only the kernel test's teardown and adding a pure error-worker
+unwind regression. Explicit normal teardown must still report worker errors.
+
+Reports: `/tmp/15-review-kernel-code-r1.txt`, `/tmp/15-review-kernel-security-r1.txt`.
+Completed B1/B2/E code and security checkpoints advance to the exact head above, separately
+from their clearance state. The next round covers only B1's changed test delta from that
+checkpoint; B2/E and A/C/D/W retain their completed coverage without another audit.
+
+The fresh implementer changed only `devices/kernel_tests.rs` for LAB15-CODE-01. Teardown
+returns worker/join errors, explicit stop still asserts failures, and Drop uses non-panicking
+best-effort reporting. Pure regressions exercise the same target owner during startup unwind
+with both error and panicked workers, plus explicit-stop error reporting. The temporary
+old-Drop control fails through a child-only second-panic exit; it is absent from final source.
+Normal pinned IO tests pass (7 library, 84 binary, one integration; four ignored), as do
+focused Clippy, formatting and diff checks. Both native functions pass again on both kernels
+(6.8: 10.34 s; 7.0: 10.50 s), with empty device inventories, preserved host metadata and
+removed remote files. Both stock modules have been unloaded again after all tools completed.
+Evidence: `/tmp/flaminio-15-kernel-teardown-handback.txt` and its hash inventory.
+The five vendor files are unchanged; completed broad checks and B2/E clearance carry.
+
+### Kernel increment, review round 2
+
+Fresh independent code and security reviewers completed only
+`83221d47e5cca7b3f78bffd7446eb7488c5f609a..1f13908bd499688dff03fba250ce29ad933b161d`
+for `dataplane/crates/flaminio-io/src/devices/kernel_tests.rs`. Both are **CLEAR**, close
+LAB15-CODE-01 and report no new Low-or-worse findings or Nits. B1's code/security checkpoints
+advance to `1f13908bd499688dff03fba250ce29ad933b161d`; B2/E remain CLEAR at
+`83221d47e5cca7b3f78bffd7446eb7488c5f609a`, and A/C/D/W retain their earlier completed
+checkpoints. Later-round Sonnet was unavailable, so default-model manual medium review was
+used. Reports: `/tmp/15-review-kernel-code-r2.txt`, `/tmp/15-review-kernel-security-r2.txt`.
+
+All code and security findings in this increment are closed. Captured logs in `lab-data/`
+are completed-evidence transcription assigned to E and explicitly excluded from manual source
+review; only extra EOF blank lines were removed from three captures for whitespace checks,
+with original logs and artifact hashes preserved separately. The added records do not reopen
+their own review. No production or test source changes follow the reviewed head.
+
+## Incremental conformance after kernel gates
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | Prior devices.rs/runtime.rs/ublk.rs lifetime/generation/id coverage carries. devices/kernel_tests.rs:492: actual 6.8/7.0 failed sync/async ADD preserves identity; held synchronous DEL permits another ADD on both; async-deleted/open rdev stays distinct on 7.0 (259:0/259:1). Full admitted-node held-fd/registry qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:833,863,1771,1864,1887,1929,1943,1967 at new head: coherent wait/decision-time/flush/route snapshot under Core, blocking gate outside, post-staging gather capture, eight expiry/in-flight/postcompletion cases, independent 100 ms real-wake and launch bounds; old-capture and omitted-real-wake controls fail. Prior worker/contention/async coverage carries; physical busy-volume qualification lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | Prior device.go:97,127; device_test.go:193,246,338; dataplane_test.go:242,305 coverage carries. device_linux_test.go:146,264,362: corrected 20/20 native kernel comparisons, expected refusal codes, syscall/repeated-info reachability, closed pins and unconditional zero-detach effects; three comparator omissions and omitted-recorder control fail. Fake sysfs/path mapping/mount context; ublk lifetime, actual mounts and raw-restart matrix lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | Prior trusted records/flock/startup coverage carries. devices/kernel_tests.rs:647: actual 6.8/7.0 production cleanup removes matching-dead and absent/failed-add records, preserves live/mismatched/unrecorded/recovery devices, retains held sync record at 5 s then removes it; rebuilt del CLI passes sync 6.8/async 7.0. :316,341,395: actual Target Drop unwind regression covers Err/panicked workers and explicit-stop assertion; old-Drop control fails. Full node/plugin restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | Prior safety/protocol/sanitizer/model evidence carries. vendor/libublk/src/ctrl.rs:1508,1730,3054,3089: ENODEV-only sync/async info fallback preservation, two pure compatibility matrices pass; EOPNOTSUPP/EINVAL/ENOENT fallback and ADD semantics retained. Root make lint test race hygiene contracts passes at 83221d4; final pinned IO 7 lib/84 binary/1 integration (4 ignored), Clippy/fmt pass after fixture-only teardown fix. No authority, clock, unsafe, dependency-version, wire, model or format change. |
+
+Contract drift: none. This exact increment adds cfg(test) wiring and devices/kernel_tests.rs, and the third narrow logical patch to pinned libublk 0.4.8 plus matching patch/provenance/checker documentation. The production change preserves typed ENODEV for GET_DEV_INFO[2] through the shared legacy retry and both sync/async outer info-query fallback paths. Production absent() remains ENODEV-only (devices.rs:263); record grammar and deletion eligibility do not change. Actual held-DEL tracing shows GET_INFO2 ENOENT followed by GET_INFO success, so ENOENT still falls back. EOPNOTSUPP, EINVAL and unrelated ADD_DEV behavior remain unchanged. No API/proto/generated API, socket grammar, frames, on-disk records, CLI flags/output, defaults, epochs, replication, clock or dependency-version contract changes. The test teardown change adds no production rule or unsafe code.
+
+ADR conformance: consistent. Prior ADR assessment carries; no ADR-file or authority change. Accepted ADR 0003's supported pre-6.9 synchronous deletion is exercised on actual 6.8; 7.0 exercises asynchronous deletion. Accepted ADR 0020 remains binding: missing qualified clock contracts refuse admission, KVM guests remain excluded, and standalone kernel-control results supply no clock or hardware attestation. ADR 0007 remains Proposed; #74/#75 second-to-land obligations carry.
+
+Scope drift: none. Exact prior-to-candidate delta contains the devices.rs test declaration, new devices/kernel_tests.rs, the five vendor compatibility/provenance files, and documentation/evidence only. B1/B2/E assignments in review-scope.json cover these paths. A/C/D/W source deltas remain empty. E's later checkpoint-to-candidate changes are completed-result transcription, six captured logs, and their manifest assignment/exclusion; the reviewed reproduction procedure is unchanged. No source follows the final completed B1/B2 checkpoints. Coverage gaps: none in this increment.
+
+Docs: done. design.md/decisions.md and vendor README describe the third logical compatibility fix and preserve ENOENT fallback. lab-gates-2026-12-03.md, report.md, docs/lab.md and docs/followups.md distinguish actual standalone 6.8/7.0 kernel-control/production cleanup/CLI results from pending admitted-node, storage and performance qualification. Six captured logs are assigned to E. Byte comparisons confirm linux-6.8-kernel.log, linux-7.0-kernel.log and teardown-old-drop-control.log match their originals exactly; before-fix-linux-6.8.log, original-query-cqes.log and vendor-compatibility.log each remove only one EOF blank line, as explicitly recorded. Original /tmp logs and frozen hashes remain available. No additional execution is implied by those captures.
+
+Open review findings: none. Both round-1 focuses close LAB15-ABSENT-01 at 83221d47e5cca7b3f78bffd7446eb7488c5f609a. Code round 1's Medium LAB15-CODE-01 is closed by both round-2 focuses at 1f13908bd499688dff03fba250ce29ad933b161d, with no new Low-or-worse findings or Nits. Reports: /tmp/15-review-kernel-code-r1.txt, /tmp/15-review-kernel-security-r1.txt, /tmp/15-review-kernel-code-r2.txt and /tmp/15-review-kernel-security-r2.txt. Earlier closed findings remain closed. Historical report entries remain their dated snapshots; the latest Kernel increment round-2 checkpoint is authoritative.
+
+Immutable endpoints: issue base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; prior completed conformance head e3aced9b46aa0eecfa09cc977a90d525cb16a346; new candidate b2b2d6c176de4615c0144dbb01e952627d03d03b. Base, prior head and both new review checkpoints are ancestors of the candidate. Checkout equals the candidate. This canonical conformance-checker incremental rerun uses inherited-default/manual fallback because Sonnet is unavailable. Only S2, S10 and S13 are updated. The ten unaffected S1/S3-S9/S11-S12 rows above are copied VERBATIM from /tmp/15-conformance-lab-increment.txt; their evidence pointers retain their prior immutable-head meaning. No full issue, source, plan or aggregate code/security audit was restarted.
+
+Affected evidence: committed lab-data/before-fix-linux-6.8.log preserves the pinned original failure, and original-query-cqes.log preserves the temporary native CQE diagnosis (supporting shell-default nightly): final deletion GET_INFO[2] ENODEV was overwritten by legacy EOPNOTSUPP; held synchronous DEL instead reports GET_INFO2 ENOENT then successful older GET_INFO. Final source has no diagnostic tracing. The two pure compatibility tests pass under pinned Rust 1.99, including retry payload retention and unchanged ADD behavior. Supplied provenance/checker and exact pristine-archive patch reconstruction pass. The current five vendor files and devices.rs match their frozen handback digests.
+
+Validation evidence: root's make lint test race hygiene contracts passes at frozen 83221d47e5cca7b3f78bffd7446eb7488c5f609a (/tmp/flaminio-15-lab-final-checks.log). Only the reviewed fixture teardown changes after that baseline; final supplied pinned Rust 1.99 IO checks pass 7 library, 84 binary and 1 integration tests (4 ignored), focused Clippy, formatting and diff checks. Both Err-returning and panicked workers exercise the actual Target destructor during startup unwind and reach the outer cleanup marker; explicit stop still asserts worker failure. The temporary old-Drop control exits its child 86 on the second panic and makes its parent fail 101. Neither the old Drop nor the hook remains; earlier abort/core attempts are recorded honestly and are not suppression proof.
+
+Final native evidence: /tmp/flaminio-15-kernel-teardown-local-native.log and /tmp/flaminio-15-kernel-teardown-rhythm-native.log (committed as lab-data/linux-6.8-kernel.log and linux-7.0-kernel.log) record 2/2 ignored tests passing on Linux 6.8.0-138 in 10.34 s and Linux 7.0.0-43 in 10.50 s. They establish the S2/S10 kernel-control and cleanup/CLI subsets listed above, using only owned memory-backed devices. Both logs show empty final kernel/private-metadata inventories, exact host metadata fingerprints preserved, and all owned resources/files removed. /tmp/flaminio-15-kernel-{local,rhythm}-module-restored-r2.json restores both stock modules to initially UNLOADED, no control node and no devices. The runs used a private mount namespace/private /run, not host mounts. Frozen handback: /tmp/flaminio-15-kernel-teardown-handback.txt plus /tmp/flaminio-15-kernel-teardown-sha256.json; all nine final source/artifact/log hashes independently match. Final test source ac865160a32d435e35aa0334799468c7de03246fc5062b72f6bffcb077a33da8; test binary 644c0c0976b99493b76bbe60d4013e8605e34bc5e556adc117257ed1c4cc0300; production CLI 763afbea9b5ef53decc662d19e9c8046eca5f872782f985b2bdea95015f3aeb9. Earlier vendor frozen handback and pristine-patch evidence remain /tmp/flaminio-15-kernel-absent-fix-handback.txt and /tmp/flaminio-15-kernel-absent-fix-sha256.txt.
+
+Coverage checkpoints: B1 code/security complete CLEAR at 1f13908bd499688dff03fba250ce29ad933b161d after round 2's exact 83221d47e5cca7b3f78bffd7446eb7488c5f609a..1f13908bd499688dff03fba250ce29ad933b161d test-only delta. B2/E remain complete CLEAR at 83221d47e5cca7b3f78bffd7446eb7488c5f609a, reviewed from B2 base 842420b506c9abec0a8854d814218a4bb18c19c8 and E/B1 base 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8 over their selected paths. A carries 842420b506c9abec0a8854d814218a4bb18c19c8; C 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a; D 278de5731a680cbbf2f5ce22c74872041d1474be; W 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. Independent manifest-scoped diffs show every source checkpoint-to-candidate delta empty. Later E completed-evidence/manifest transcription does not reopen its own review.
+
+Qualification status: PR #109 was USER-MERGED to main 1dfa9ae687f7a8b52b1a341594d839fb21ee65d9; its tree equals prior reviewed PR head 7dc1bdebe180266ada64a9393a2d5c46e202c191. This report does not retroactively label the merged PR draft. The user requested the remaining lab gates. Actual standalone kernel-control and production cleanup/CLI checks now pass, but full admitted-node held-fd/attach/registry isolation, queue-failure, raw CSI/plugin restart and mount lifecycle, concurrent replicated-volume/fault/deposition, 16,384-chunk/50 s physical deletion and S12 physical A/B gates remain BLOCKED on the still-unanswered qualified physical hosts/operator clock contracts/dedicated scratch-device details. Existing KVM hosts are excluded by ADR 0020. No contract, attestation, waiver or accepted inconclusive job is invented. Pending qualification alone is not FAIL. This PASS clears the requested conformance increment; it does not claim all lab gates passed or close #15.
+
+Reviewer actions: source/evidence/checkpoint reads and read-only hash/byte comparisons only; no tests, live kernel actions, SSH, broad checks, repository edits, commits or subagents. The sole write is this requested /tmp report.
+
+## S9 real HostMounter increment
+
+A further test-only increment completes the independently executable named S9 negative/mount
+evidence check with actual ublk devices, sysfs, stat/ioctl and mount tables. Go parent/controller
+and separately namespaced mount child coordinate with a bounded ignored Rust memory-target
+bridge. No production, vendor, dependency, authority or clock code changes.
+
+All eight cases pass on Linux 6.8 and 7.0: wrong diskseq, changed second generation, foreign
+volume, newer same-volume instance, stopping state, real foreign filesystem and block mounts,
+and an existing own block-bind positive calibration. Foreign mount evidence/sentinels remain;
+each pin closes, and HostMounter performs zero probe/format/mount/bind/unmount/detach actions.
+The exact eight cases also pass under Go race instrumentation on Linux 6.8. Captured logs and
+scope are in the [lab record](lab-gates-2026-12-03.md).
+
+Focused Go CSI package/race/vet and pinned Rust IO package/Clippy/fmt checks pass. The Rust
+package has 7 library, 84 binary and one CLI test passing, with five ignored tests including
+the explicit controller entry. Default/non-root/controller guards refuse accidental execution
+before device setup. Frozen hashes match `/tmp/flaminio-15-csi-real-mount-sha256.txt`.
+All devices, children, workers and remote scratch are gone; host fingerprints are identical
+and both stock drivers are restored to the initial unloaded state after the final race run.
+
+This increment now awaits fresh code/security review of only B1's bridge delta, D's new test
+delta and E's changed rerun instructions. Prior B1/B2/D/E and A/C/W coverage remains at its
+completed checkpoints until those new deltas are reviewed. Existing reviewed source and
+captured completed results are carried without another full audit. Full admitted-node,
+raw-block restart, replicated-I/O and performance gates remain blocked on deployment inputs.
+
+### S9 real mount increment, review round 1
+
+Fresh independent code and security reviewers completed the new S9 increment at
+`d6d00ad8dc4bc67786c04ae329beedbcf6c23a35`; both are **CLEAR**, with no Low-or-worse findings
+or Nits. Manual high review was used because the built-in skills are unavailable.
+
+| Part | Completed base → head, both focuses | Covered new delta |
+|---|---|---|
+| D | `278de5731a680cbbf2f5ce22c74872041d1474be` → `d6d00ad8dc4bc67786c04ae329beedbcf6c23a35` | `control/csi/device_linux_test.go` |
+| B1 | `1f13908bd499688dff03fba250ce29ad933b161d` → `d6d00ad8dc4bc67786c04ae329beedbcf6c23a35` | `devices/kernel_tests.rs` bridge |
+| E | `83221d47e5cca7b3f78bffd7446eb7488c5f609a` → `d6d00ad8dc4bc67786c04ae329beedbcf6c23a35` | new S9 rerun recipe, exact native filters, lab/followups status and manifest |
+
+These advance the separate D/B1/E code/security checkpoints to the reviewed head. B2 remains
+CLEAR at `83221d47e5cca7b3f78bffd7446eb7488c5f609a`, and A/C/W retain their completed coverage.
+All prior findings remain closed. Completed evidence transcriptions were carried; the new
+root namespace/environment instructions were explicitly reviewed. Reports:
+`/tmp/15-review-csi-mount-code-r1.txt`, `/tmp/15-review-csi-mount-security-r1.txt`.
+No production or test source changes follow the reviewed head.
+
+## Incremental conformance after real CSI mount evidence
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | Prior devices.rs/runtime.rs/ublk.rs lifetime/generation/id coverage carries. devices/kernel_tests.rs:492: actual 6.8/7.0 failed sync/async ADD preserves identity; held synchronous DEL permits another ADD on both; async-deleted/open rdev stays distinct on 7.0 (259:0/259:1). Full admitted-node held-fd/registry qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:833,863,1771,1864,1887,1929,1943,1967 at new head: coherent wait/decision-time/flush/route snapshot under Core, blocking gate outside, post-staging gather capture, eight expiry/in-flight/postcompletion cases, independent 100 ms real-wake and launch bounds; old-capture and omitted-real-wake controls fail. Prior worker/contention/async coverage carries; physical busy-volume qualification lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | Prior identity/limits and native 20-case comparison/omission controls carry. device_linux_test.go:390,597,689 and devices/kernel_tests.rs:345: actual ublk/sysfs/lstat-open-fstat-BLKGETDISKSEQ/mountinfo gate passes 8/8 on Linux 6.8 and 7.0 and in a live 6.8 Go race binary. Exact state/error codes, balanced pins, foreign tmpfs/block preservation, own-block OK calibration and zero lifecycle/detach effects pass. Device-info lifetime changes are fake replies; actual path reuse and raw CSI/plugin restart lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | Prior trusted records/flock/startup coverage carries. devices/kernel_tests.rs:647: actual 6.8/7.0 production cleanup removes matching-dead and absent/failed-add records, preserves live/mismatched/unrecorded/recovery devices, retains held sync record at 5 s then removes it; rebuilt del CLI passes sync 6.8/async 7.0. :316,341,395: actual Target Drop unwind regression covers Err/panicked workers and explicit-stop assertion; old-Drop control fails. Full node/plugin restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | Prior safety/protocol/vendor-compatibility/sanitizer/model evidence carries. New delta is only Go Linux tests and an ignored Rust controller bridge. Supplied Go CSI package/race/vet and pinned Rust IO 7 lib/84 binary/1 CLI (5 ignored), Clippy/fmt/diff pass; actual race-instrumented 8/8 mount gate passes with default bounds. Root mandatory checks at 83221d4 and prior PR #110 CI carry for unaffected source. No production, vendor, dependency, runtime, clock, authority, unsafe, wire, model or format change. |
+
+Contract drift: none. Exact prior-to-candidate source delta is 442 added Go test lines in control/csi/device_linux_test.go and 46 added Rust test lines in devices/kernel_tests.rs. The new named gate checks S9's existing identity/state/error and foreign-mount preservation rules using production HostMounter device and mount collectors. Its device-info replies deliberately supply wrong diskseq, changed generation, foreign/newer volume lifetime or stopping state; those are test inputs, not new runtime contracts or actual path reuse. The bounded PID/id/path/rdev/diskseq and STOP/EOF protocol exists only between opted-in test processes. There is no production, vendor, dependency, API/proto/generated API, control-socket grammar, wire, format, CLI, default, replication, epoch, clock, authority or unsafe change. The earlier narrow ENODEV compatibility fix and its original unsupported/ENOENT fallback behavior carry unchanged.
+
+ADR conformance: consistent. All earlier ADR findings carry; no ADR-file change or proposed decision is introduced. Actual 6.8/7.0 standalone observations do not qualify physical clocks or admit a replicated node. Accepted ADR 0020 continues to exclude the unqualified KVM deployment and require the operator's qualified clock/deployment inputs. ADR 0003's kernel compatibility remains unchanged; ADR 0007 remains Proposed and prior #74/#75 obligations carry.
+
+Scope drift: none. The only source additions are D's Go test and B1's ignored Rust controller bridge. E covers the new lab section, reviewed root/environment/private-namespace recipe, exact named filters for the two original kernel gates, docs/lab.md, docs/followups.md, manifest assignments and three completed capture files. No design or decisions amendment is required for test coverage of the existing S9 contract. Every source checkpoint-to-candidate delta is empty. E's only later delta is the completed review transcription in report.md; it does not recursively reopen its review. Coverage gaps: none for this increment.
+
+Docs: done. lab-gates-2026-12-03.md records the actual eight-case matrix, real rdev/mountinfo distinction, live race run, exact artifacts, preservation/restoration and explicit remaining limitations. The Go reproduction uses a clean environment and private /run; the Rust controller opt-in is set only by its Go parent. Original kernel reproduction now selects the two exact known tests rather than a broad ignored-test filter that would invoke the interactive bridge. Lab/followups status remains aligned with partial standalone qualification. The three committed csi-mount-linux-6.8.log, csi-mount-linux-7.0.log and csi-mount-linux-6.8-race.log captures are completed evidence. Read-only comparison confirms every nonblank diagnostic/result line equals its original; only whitespace padding differs, as explicitly recorded. Exact originals and frozen hashes remain under /tmp.
+
+Open review findings: none. Fresh code and security round 1 are both complete CLEAR at d6d00ad8dc4bc67786c04ae329beedbcf6c23a35, with no Low-or-worse findings or Nits. Reports: /tmp/15-review-csi-mount-code-r1.txt and /tmp/15-review-csi-mount-security-r1.txt. They cover the new source, operator recipe and exact native filters. LAB15-ABSENT-01 and LAB15-CODE-01 remain closed; unchanged vendor/harness and prior comparison controls were not re-audited. The latest S9 real mount increment round-1 checkpoint in report.md supersedes its earlier awaiting-review snapshot.
+
+Immutable endpoints: issue base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; prior completed conformance head b2b2d6c176de4615c0144dbb01e952627d03d03b; new frozen candidate 01a5a70e3eaa3e769f7b46256bb1741e602e9b4d. Issue base, prior head and completed review head d6d00ad8dc4bc67786c04ae329beedbcf6c23a35 are ancestors of the candidate; inspected checkout equals the candidate. Fresh canonical conformance-checker instructions applied with inherited-default/manual fallback because Sonnet is unavailable. Only S9 and S13 are updated. The eleven unaffected S1-S8/S10-S12 rows above are copied VERBATIM from /tmp/15-conformance-kernel-increment.txt; their line pointers retain their prior immutable-head meaning. No full issue, plan, source or aggregate code/security audit was restarted.
+
+Affected evidence: /tmp/flaminio-15-csi-real-mount-handback.txt and /tmp/flaminio-15-csi-real-mount-sha256.txt freeze source, binaries, runner and logs. All 13 listed digests independently match. Go source SHA-256 643577bcf280d4e8aa7755473918215ff4de56ab8e2dace29902e1b2613d8e45; Rust source a3809af1623637d84e5d51be22053fe81268ba15a000b9519bbc184fcf89e259. Go binary de675eae082c7ea44da50394ad3b7c32d579167340db72ac84c5336436c752ed; Go race binary f2f288c40ae80b0b4b4213eda811db516caea9871645060bb30f1162ec8d051d; Rust bridge binary 79cdc6c7df3e2e8670786a368948d40d85ec1efa3181628bc99caf0fe31aea48. Production CLI remains 763afbea9b5ef53decc662d19e9c8046eca5f872782f985b2bdea95015f3aeb9.
+
+Actual native results: /tmp/flaminio-15-csi-real-mount-{local,rhythm,local-race}.log (the three committed S9 captures) show all eight cases pass on Linux 6.8.0-138 and 7.0.0-43, and the same eight pass under the actual Go race binary on local 6.8 without race reports or extended/default-bound changes. Wrong diskseq yields Internal with one device-info call; changed second generation, foreign volume and newer same-volume tuple yield Unavailable; stopping and existing foreign filesystem/block mounts yield FailedPrecondition; own existing block bind yields OK. Every case performs one real pin open/close, fstat and BLKGETDISKSEQ, leaves zero active pins, and reaches two info replies except wrong diskseq. HostMounter performs zero probe/format/mount/bind/unmount/detach effects; the deliberate fake Attach count is one. Real mountinfo bytes, the foreign tmpfs sentinel and the foreign raw bind's exact rdev remain unchanged. The own-bind acceptance calibrates the actual block collector rather than blanket refusal.
+
+Fixture boundaries and cleanup: Rust serves exactly two owned 4 MiB memory devices in an outer private /run namespace; Go mount cases run in a separate exec child with CLONE_NEWNS, private propagation, 12-second test/15-second context bounds and Pdeathsig. The parent reaps that child before STOP/EOF permits Rust deletion, releasing foreign bind references first. Bounded announcements validate the actual helper PID and ordered ids 0/1 with canonical paths and distinct nonzero rdev/diskseq. Rust requires root/opt-in/private metadata plus its controller-only flag and a 20-second control bound. Mount setup/removal belongs to this private fixture; no physical format, replicated I/O or production mount lifecycle is claimed. Final logs show exact owned cleanup, empty inventories/metadata and identical outer host fingerprints. Remote three-file scratch removal is confirmed. /tmp/flaminio-15-csi-mount-{local,rhythm}-module-restored.json and /tmp/flaminio-15-csi-mount-local-race-module-restored.json record initially UNLOADED stock drivers restored, with no devices/control nodes. All children, workers, fds and owned scratch are reported gone.
+
+Validation evidence: supplied focused checks use Go 1.27.4 and repository-pinned Rust 1.99 from dataplane/. Go CSI package/race/vet passes; Rust IO passes 7 library, 84 main and 1 CLI tests with five ignored, including the controller bridge; Clippy/fmt/gofmt/diff and runner checks pass. Default opt-in skip, non-root refusal and direct Rust controller refusal are recorded before device setup. Root's prior make lint test race hygiene contracts at 83221d47e5cca7b3f78bffd7446eb7488c5f609a (/tmp/flaminio-15-lab-final-checks.log), earlier safety validation, and root-supplied PR #110 CI run 47123518344 (all eight jobs successful) carry for unaffected source. Final publication CI is a separate later root check; it is not predeclared here. No tests or broad checks were rerun by this reviewer.
+
+Coverage checkpoints: D/B1/E code and security advance to d6d00ad8dc4bc67786c04ae329beedbcf6c23a35. D's exact reviewed range is 278de5731a680cbbf2f5ce22c74872041d1474be..d6d00ad8dc4bc67786c04ae329beedbcf6c23a35 on control/csi/device_linux_test.go; B1's is 1f13908bd499688dff03fba250ce29ad933b161d..d6d00ad8dc4bc67786c04ae329beedbcf6c23a35 on devices/kernel_tests.rs; E's is 83221d47e5cca7b3f78bffd7446eb7488c5f609a..d6d00ad8dc4bc67786c04ae329beedbcf6c23a35 on the lab record/reproduction, lab guide, followups and manifest. B2 retains complete CLEAR at 83221d47e5cca7b3f78bffd7446eb7488c5f609a; A at 842420b506c9abec0a8854d814218a4bb18c19c8, C at 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a and W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. Independent manifest-scoped diffs show all source deltas empty through candidate; E has only report.md completed-review transcription after its checkpoint.
+
+Qualification status: the user's latest request is to run lab tests so PR #110 is ready for review. The affected standalone kernel-control/production cleanup gates and named S9 negative/mount-evidence gate now pass, with no open conformance finding in this increment. This supports review readiness of the scoped change and does not claim global #15 completion. Full admitted-node/other-volume/held-registry isolation, queue-failure, raw CSI/plugin/pod restart and actual path reuse, replicated-volume/fault/deposition, 16,384-chunk/50-second physical deletion and S12 physical A/B gates remain BLOCKED on the still-unanswered qualified physical deployment/operator clock-contract/dedicated scratch-device details. KVM exclusion under ADR 0020 remains. No clock attestation, waiver or accepted inconclusive job is inferred; no production refactor or independent whole-gate qualification is substituted for those missing inputs. Pending qualification alone is not FAIL. Final publication/CI status remains separate from this conformance PASS, and #15 remains open.
+
+Reviewer actions: source/evidence/checkpoint reads and read-only hash/byte comparisons only; no tests, live operations, SSH, broad checks, repository edits, commits or subagents. The sole write is this requested /tmp report.

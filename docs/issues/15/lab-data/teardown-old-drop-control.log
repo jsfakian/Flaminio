@@ -1,0 +1,26 @@
+temporary child-only panic hook exits 86 on second panic before abort/core handling; RLIMIT_CORE=(0,0)
+   Compiling flaminio-io v0.1.0 (/home/jsfakian/Documents/src/flaminio/dataplane/crates/flaminio-io)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.49s
+     Running unittests src/main.rs (target/debug/deps/flaminio_io-570e45a7801e73a0)
+
+running 1 test
+
+thread 'devices::kernel_tests::target_failure_unwinding_reaches_outer_cleanup' (303) panicked at crates/flaminio-io/src/devices/kernel_tests.rs:352:13:
+error worker unwinding failed: exit status: 86
+negative control panic: panicked at crates/flaminio-io/src/devices/kernel_tests.rs:394:38:
+scratch target ready: Disconnected
+negative control panic: panicked at crates/flaminio-io/src/devices/kernel_tests.rs:328:25:
+scratch target teardown: "scratch target stop: other failure"
+NEGATIVE_CONTROL_SECOND_PANIC_EXIT_86
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test devices::kernel_tests::target_failure_unwinding_reaches_outer_cleanup ... FAILED
+
+failures:
+
+failures:
+    devices::kernel_tests::target_failure_unwinding_reaches_outer_cleanup
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p flaminio-io --bin flaminio-io`

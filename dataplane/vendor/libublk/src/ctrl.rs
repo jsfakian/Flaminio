@@ -1518,7 +1518,17 @@ impl UblkCtrlInner {
         //
         // 2) this is new command which has been issued via ioctl encoding
         // already
-        if res >= 0 || res == -libc::EBUSY || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2) {
+        //
+        // GET_DEV_INFO[2]'s ENODEV is an authoritative absence result. Retrying
+        // an unsupported legacy opcode would replace it with EOPNOTSUPP.
+        let absent_dev_info = res == -libc::ENODEV
+            && (legacy_op == sys::UBLK_CMD_GET_DEV_INFO
+                || legacy_op == sys::UBLK_CMD_GET_DEV_INFO2);
+        if res >= 0
+            || res == -libc::EBUSY
+            || absent_dev_info
+            || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2)
+        {
             false
         } else {
             *new_data = *data;
@@ -1717,16 +1727,30 @@ impl UblkCtrlInner {
         self.ublk_ctrl_cmd(&data)
     }
 
+    fn dev_info_needs_fallback(error: &UblkError) -> bool {
+        // ENOENT still needs the old query: GET_DEV_INFO2 can lose the cdev
+        // path while DEL_DEV waits for the last open fd, although the id lives.
+        !matches!(error, UblkError::UringIOError(res) if *res == -libc::ENODEV)
+    }
+
     fn read_dev_info(&mut self) -> Result<i32, UblkError> {
-        self.__read_dev_info2().or_else(|_| self.__read_dev_info())
+        self.__read_dev_info2().or_else(|error| {
+            if Self::dev_info_needs_fallback(&error) {
+                self.__read_dev_info()
+            } else {
+                Err(error)
+            }
+        })
     }
 
     /// Async version of read_dev_info() - retrieve device info from ublk driver
     ///
     pub(crate) async fn read_dev_info_async(&mut self) -> Result<i32, UblkError> {
         match self.__read_dev_info2_async().await {
-            Ok(result) => Ok(result),
-            Err(_) => self.__read_dev_info_async().await,
+            Err(error) if Self::dev_info_needs_fallback(&error) => {
+                self.__read_dev_info_async().await
+            }
+            result => result,
         }
     }
 
@@ -3025,6 +3049,53 @@ mod tests {
     use std::cell::Cell;
     use std::path::Path;
     use std::rc::Rc;
+
+    #[test]
+    fn test_dev_info_legacy_retry_preserves_absence() {
+        use crate::sys;
+        for cmd_op in [sys::UBLK_U_CMD_GET_DEV_INFO, sys::UBLK_U_CMD_GET_DEV_INFO2] {
+            let data = UblkCtrlCmdData::new_read_buffer_cmd(cmd_op, 123, 64, false);
+            let mut retry = data;
+            assert!(!UblkCtrlInner::ublk_ctrl_need_retry(
+                &mut retry,
+                &data,
+                -libc::ENODEV
+            ));
+            assert_eq!(retry.cmd_op, cmd_op);
+            assert!(matches!(UblkCtrlInner::ublk_err_to_result(-libc::ENODEV),
+                Err(UblkError::UringIOError(res)) if res == -libc::ENODEV));
+            for errno in [libc::EOPNOTSUPP, libc::EINVAL, libc::ENOENT] {
+                assert!(UblkCtrlInner::ublk_ctrl_need_retry(
+                    &mut retry, &data, -errno
+                ));
+                assert_eq!(retry.cmd_op, cmd_op & 0xff);
+                assert_eq!(retry.addr, data.addr);
+                assert_eq!(retry.len, data.len);
+                assert_eq!(retry.flags, data.flags);
+            }
+        }
+        // ADD_DEV retains its existing compatibility behavior.
+        let data = UblkCtrlCmdData::new_simple_cmd(sys::UBLK_U_CMD_ADD_DEV);
+        let mut retry = data;
+        assert!(UblkCtrlInner::ublk_ctrl_need_retry(
+            &mut retry,
+            &data,
+            -libc::ENODEV
+        ));
+        assert_eq!(retry.cmd_op, sys::UBLK_CMD_ADD_DEV);
+    }
+
+    #[test]
+    fn test_dev_info_fallback_preserves_absence() {
+        assert!(!UblkCtrlInner::dev_info_needs_fallback(
+            &UblkError::UringIOError(-libc::ENODEV)
+        ));
+        for errno in [libc::EOPNOTSUPP, libc::EINVAL, libc::ENOENT] {
+            assert!(UblkCtrlInner::dev_info_needs_fallback(
+                &UblkError::UringIOError(-errno)
+            ));
+        }
+    }
 
     #[test]
     fn test_init_queue_thread_io_flusher() {

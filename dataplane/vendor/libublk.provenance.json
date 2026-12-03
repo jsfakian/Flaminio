@@ -88,7 +88,7 @@
     },
     "src/ctrl.rs": {
       "upstream_sha256": "86c6569e17168e0679898476e375f6d987b8b713d24503528c10ccb30f1ca7e7",
-      "vendored_sha256": "04cfa0d8f1e942883592332a989e6619ba8592b0b5da6d5b06d2f0431b697641"
+      "vendored_sha256": "71c2c7b2749149eb84bc7349471de6c51476d021dee31c096a2474ef0c5abbb6"
     },
     "src/ctrl_async.rs": {
       "upstream_sha256": "9bb8f03a40dc794f2ca437564751087e31a0603c6c74a0886676cfb12cd23b8d",
@@ -135,5 +135,5 @@
       "vendored_sha256": "01197040b78b30c6a6950dc8a1a4e3fe1614ff07eba59dded4d37fe25e2d4caa"
     }
   },
-  "patch_sha256": "21c7f6b028f300500a763bd4234ee9d6c03be5276c2a05541be7e4216c7de7bf"
+  "patch_sha256": "1e4245f4529850ff69ba2099ec0c3a7b9869aab2855138aab43182ef91371838"
 }

@@ -1,0 +1,64 @@
+HOST_BEFORE={"/dev/ublk-control": [8576, 0, 0, 1051147, 1856], "/run/flaminio/ublk": null, "/run/ublksrvd": null, "/sys/class/block": {"gid": 0, "inode": 3412, "mode": "0o40755", "mtime_ns": 1795100799932999914, "names": [], "uid": 0}, "/sys/class/ublk-char": {"gid": 0, "inode": 204948, "mode": "0o40755", "mtime_ns": 1796307876462515272, "names": [], "uid": 0}}
+KERNEL=7.0.0-43-generic OUTER_NAMESPACE=mnt:[4026537148]
+=== RUN   TestHostMounterRootUblkMountEvidence
+    device_linux_test.go:683: nested private mount cases:
+        === RUN   TestHostMounterRootUblkMountEvidence
+            device_linux_test.go:613: real owned device=/dev/ublkb0 sysfs=/sys/class/block/ublkb0/dev rdev=259:0 diskseq=72
+            device_linux_test.go:613: real owned device=/dev/ublkb1 sysfs=/sys/class/block/ublkb1/dev rdev=259:1 diskseq=73
+        === RUN   TestHostMounterRootUblkMountEvidence/wrong-diskseq
+            device_linux_test.go:819: code=Internal zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=1 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-generation
+            device_linux_test.go:819: code=Unavailable zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-foreign-volume
+            device_linux_test.go:819: code=Unavailable zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-newer-same-volume
+            device_linux_test.go:819: code=Unavailable zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/second-stopping
+            device_linux_test.go:819: code=FailedPrecondition zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/foreign-filesystem-mount
+            device_linux_test.go:816: real preserved tmpfs target=/tmp/TestHostMounterRootUblkMountEvidenceforeign-filesystem-mount3733346828/001/stage mountinfo_device=0:65
+            device_linux_test.go:819: code=FailedPrecondition zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/foreign-block-mount
+            device_linux_test.go:811: real preserved raw bind target=/tmp/TestHostMounterRootUblkMountEvidenceforeign-block-mount288243924/002/target mountinfo_device=0:7 stat_rdev=259:1
+            device_linux_test.go:819: code=FailedPrecondition zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        === RUN   TestHostMounterRootUblkMountEvidence/own-block-mount-control
+            device_linux_test.go:811: real preserved raw bind target=/tmp/TestHostMounterRootUblkMountEvidenceown-block-mount-control2910152097/002/target mountinfo_device=0:7 stat_rdev=259:0
+            device_linux_test.go:819: code=OK zero probe/format/mount/bind/unmount/detach; pins closed=1 active=0 fstat=1 BLKGETDISKSEQ=1 device-info=2 real_mountinfo_unchanged=true
+        --- PASS: TestHostMounterRootUblkMountEvidence (0.01s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/wrong-diskseq (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-generation (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-foreign-volume (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-newer-same-volume (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/second-stopping (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/foreign-filesystem-mount (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/foreign-block-mount (0.00s)
+            --- PASS: TestHostMounterRootUblkMountEvidence/own-block-mount-control (0.01s)
+        PASS
+    device_linux_test.go:655: memory-target bridge:
+
+        running 1 test
+        test devices::kernel_tests::kernel_csi_mount_bridge ... kernel=7.0.0-43-generic async_delete=true
+        libublk_metadata_before=[] directory_mode=Some(16832)
+        owned id=0 info=RecordedInfo { id: 0, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+        owned id=1 info=RecordedInfo { id: 1, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+
+        FLAMINIO_CSI_DEVICE 228933 0 /dev/ublkb0 259:0 72
+
+        FLAMINIO_CSI_DEVICE 228933 1 /dev/ublkb1 259:1 73
+        FLAMINIO_CSI_READY
+        device reload json failed
+        device reload json failed
+        device reload json failed
+        device reload json failed
+        cleanup=confirmed owned_ids=[0, 1] inventory=[] libublk_metadata_after=[]
+        device reload json failed
+        device reload json failed
+        ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.12s
+
+    device_linux_test.go:659: cleanup=confirmed kernel/metadata fingerprint=[/run/ublksrvd mode=drwx------ uid=0 gid=0 rdev=0 content=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855]
+--- PASS: TestHostMounterRootUblkMountEvidence (0.13s)
+PASS
+HOST_AFTER={"/dev/ublk-control": [8576, 0, 0, 1051147, 1856], "/run/flaminio/ublk": null, "/run/ublksrvd": null, "/sys/class/block": {"gid": 0, "inode": 3412, "mode": "0o40755", "mtime_ns": 1795100799932999914, "names": [], "uid": 0}, "/sys/class/ublk-char": {"gid": 0, "inode": 204948, "mode": "0o40755", "mtime_ns": 1796307876462515272, "names": [], "uid": 0}}
+HOST_PRESERVED=true

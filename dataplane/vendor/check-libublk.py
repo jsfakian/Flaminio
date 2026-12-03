@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the pinned package inventory and the two approved libublk source changes."""
+"""Check the pinned package inventory and the three approved libublk source changes."""
 import hashlib
 import json
 from pathlib import Path
