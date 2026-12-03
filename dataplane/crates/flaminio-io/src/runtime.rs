@@ -20,7 +20,18 @@ use crate::ublk::{Event, Waiter};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
-type WaitObserver = Box<dyn FnMut(Instant) -> Instant + Send>;
+#[derive(Clone, Copy)]
+struct WaitObservation {
+    next: Instant,
+    sampled: Instant,
+    flushes: u64,
+    pending_io: bool,
+}
+#[cfg(test)]
+struct WaitObserver<D: BlockDevice> {
+    sample_flushes: fn(&Core<D>) -> u64,
+    before_wait: Box<dyn FnMut(WaitObservation) -> Instant + Send>,
+}
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum State {
     Starting,
@@ -651,7 +662,7 @@ pub(crate) struct Node<D: BlockDevice> {
     pub runtime: Arc<Runtime>,
     pub eventfd: Arc<EventFd>,
     #[cfg(test)]
-    waiting: Mutex<Option<WaitObserver>>,
+    waiting: Mutex<Option<WaitObserver<D>>>,
 }
 impl<D: BlockDevice> Node<D> {
     pub(crate) fn new(engine: Engine<D>, runtime: Arc<Runtime>, eventfd: Arc<EventFd>) -> Self {
@@ -819,7 +830,22 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                     // deadlines can no longer advance and must not cause a busy loop.
                     turn
                 };
-                (core.outputs(None), next, stop)
+                let outputs = core.outputs(None);
+                #[cfg(test)]
+                let next = WaitObservation {
+                    next,
+                    sampled: Instant::now(),
+                    // Launch, route removal and the wait decision describe one
+                    // engine state; the blocking observer runs outside Core.
+                    flushes: self
+                        .waiting
+                        .lock()
+                        .expect("wait observer")
+                        .as_ref()
+                        .map_or(0, |observer| (observer.sample_flushes)(&core)),
+                    pending_io: !core.no_routes(),
+                };
+                (outputs, next, stop)
             };
             for wake in wakes {
                 wake.signal();
@@ -839,7 +865,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                 .lock()
                 .expect("wait observer")
                 .as_mut()
-                .map_or(next, |observer| observer(next));
+                .map_or(next.next, |observer| (observer.before_wait)(next));
             self.eventfd
                 .wait(next.saturating_duration_since(Instant::now()))?;
         }
@@ -1742,28 +1768,40 @@ mod tests {
             }
         }
 
-        for (arriving, overdue) in [(0, false), (1, false), (0, true), (1, true)] {
+        for (arriving, overdue, expired_gather) in [
+            (0, false, false),
+            (1, false, false),
+            (0, true, false),
+            (1, true, false),
+            (0, false, true),
+            (1, false, true),
+            (0, true, true),
+            (1, true, true),
+        ] {
             let (node, inputs) = live_node();
             let (waiting, waits) = mpsc::channel();
             let (parked, parked_rx) = mpsc::channel();
             let (resume, resumed) = mpsc::channel();
             let eventfd = node.eventfd.clone();
             let mut first_wait = true;
-            *node.waiting.lock().unwrap() = Some(Box::new(move |next| {
-                if std::mem::take(&mut first_wait) {
-                    // This is the real worker, before its real ppoll. Remove earlier
-                    // wakes before allowing the queue to arm its new deadline.
-                    eventfd.drain();
-                    parked.send(()).unwrap();
-                    resumed.recv_timeout(Duration::from_secs(2)).unwrap();
-                    // Make that one stale wait outlast the wake bound. Only pump's
-                    // real eventfd signal can promptly advance the worker; later
-                    // waits use the production deadline unchanged.
-                    return Instant::now() + Duration::from_secs(2);
-                }
-                let _ = waiting.send((next, Instant::now()));
-                next
-            }));
+            *node.waiting.lock().unwrap() = Some(WaitObserver {
+                sample_flushes: |core| core.device().flushes(),
+                before_wait: Box::new(move |planned| {
+                    if std::mem::take(&mut first_wait) {
+                        // This is the real worker, before its real ppoll. Remove earlier
+                        // wakes before allowing the queue to arm its new deadline.
+                        eventfd.drain();
+                        parked.send(()).unwrap();
+                        resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+                        // Make that one stale wait outlast the wake bound. Only pump's
+                        // real eventfd signal can promptly advance the worker; later
+                        // waits use the production deadline unchanged.
+                        return Instant::now() + Duration::from_secs(2);
+                    }
+                    let _ = waiting.send(planned);
+                    planned.next
+                }),
+            });
             let worker_node = node.clone();
             let mut worker = Worker {
                 node: node.clone(),
@@ -1798,10 +1836,13 @@ mod tests {
                 }
                 assert!(matches!(primed.try_recv(), Ok(Event::Done(Ok(None)))));
                 assert!(matches!(primed.try_recv(), Ok(Event::Done(Ok(None)))));
-                // Sample before arrivals can make an already-due gather report
-                // its extended deadline, and before copying the next write.
-                let due = core.next_wakeup();
-                core.add_arrivals(1, Arc::new(AtomicUsize::new(arriving)));
+                if expired_gather {
+                    // Staging after the previous group's gather expires arms a
+                    // fresh window. Force the race that exposed a stale capture.
+                    std::thread::sleep(
+                        core.next_wakeup().saturating_duration_since(Instant::now()),
+                    );
+                }
                 core.submit(
                     1,
                     "v".into(),
@@ -1818,6 +1859,15 @@ mod tests {
                     rx.try_recv().is_err(),
                     "positive control must arm a held group"
                 );
+                // Staging can replace an expired gather. Capture that actual
+                // window before arrivals can extend an already-due one by 8 ms.
+                let due = core.next_wakeup();
+                if expired_gather {
+                    // Also cross the new gather before registering arrivals.
+                    // The captured base must still get exactly one extension.
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
+                core.add_arrivals(1, Arc::new(AtomicUsize::new(arriving)));
                 (
                     due,
                     due + if arriving > 0 {
@@ -1834,10 +1884,22 @@ mod tests {
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
             }
             node.pump(None);
+            if overdue {
+                let core = node.core.lock().unwrap();
+                assert!(core.device().flushes() > flushes);
+                assert!(
+                    !core.no_routes(),
+                    "an overdue commit is launched while its frontend route still exists"
+                );
+            }
             let released = Instant::now();
             worker.resume.take().unwrap().send(()).unwrap();
             let awakened = waits.recv_timeout(Duration::from_millis(100));
             let mut observed = None;
+            let mut planned = Vec::new();
+            if let Ok(first) = awakened {
+                planned.push(first);
+            }
             if awakened.is_ok() {
                 while Instant::now() < due + Duration::from_secs(1) {
                     if node.core.lock().unwrap().device().flushes() > flushes {
@@ -1846,34 +1908,60 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_micros(100));
                 }
+                // Include a real wait planned after the request completed. Its
+                // next window belongs to a later group, not the tested deadline.
+                while observed.is_some()
+                    && !planned
+                        .iter()
+                        .any(|wait| wait.flushes > flushes && !wait.pending_io && wait.next > due)
+                {
+                    let remaining =
+                        (due + Duration::from_secs(1)).saturating_duration_since(Instant::now());
+                    let Ok(wait) = waits.recv_timeout(remaining) else {
+                        break;
+                    };
+                    planned.push(wait);
+                }
             }
             // Stop only after recording the wake result: its own signal must not
             // satisfy the queue-wake oracle. Drop also releases and joins on panic.
             drop(worker);
             let first = awakened.expect("queue signal must wake the worker within 100 ms");
-            assert!(first.1 - released < Duration::from_millis(100));
+            assert!(first.sampled - released < Duration::from_millis(100));
             let at = observed.expect("input worker failed to release the armed group");
             assert!(matches!(rx.try_recv(), Ok(Event::Done(Ok(None)))));
-            let planned: Vec<_> = std::iter::once(first).chain(waits.try_iter()).collect();
-            for &(next, sampled) in &planned {
-                let deadline = if sampled < initial_due {
+            planned.extend(waits.try_iter());
+            assert!(
+                planned
+                    .iter()
+                    .any(|wait| wait.flushes > flushes && !wait.pending_io && wait.next > due),
+                "the trace must include a later wait after the tested request completed"
+            );
+            for wait in &planned {
+                if wait.flushes > flushes {
+                    // Launch ends this deadline even when its frontend route
+                    // still awaits the next completion/maintenance turn.
+                    continue;
+                }
+                let deadline = if wait.sampled < initial_due {
                     initial_due
                 } else {
                     due
                 };
-                if sampled < deadline {
+                if wait.sampled < deadline {
                     assert!(
-                        next <= deadline,
-                        "worker must wait no later than its armed deadline"
+                        wait.next <= deadline,
+                        "worker must wait no later than its armed deadline: arrivals={arriving}, overdue={overdue}, expired_gather={expired_gather}, next={:?}, deadline={deadline:?}",
+                        wait.next,
                     );
                 }
             }
             let late = at.saturating_duration_since(due);
             eprintln!(
-                "acceptance: arrivals={arriving}, overdue={overdue}, worker wake {:?}, deadline lateness {late:?}, exact gather/arrival waits {}/{}",
-                first.1 - released,
-                planned.iter().any(|&(next, _)| next == initial_due),
-                planned.iter().any(|&(next, _)| next == due),
+                "acceptance: arrivals={arriving}, overdue={overdue}, expired_gather={expired_gather}, worker wake {:?}, deadline lateness {late:?}, exact gather/arrival waits {}/{}",
+                first.sampled - released,
+                planned.iter().any(|wait| wait.next == initial_due),
+                planned.iter().any(|wait| wait.next == due),
             );
             assert!(at >= due, "held group launched before its deadline");
             assert!(

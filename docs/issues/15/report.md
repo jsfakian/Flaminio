@@ -5,7 +5,7 @@ Implementation started 2026-12-02 from merged main
 implemented in [ordered units](units.md). The older plan-only remote branch is preserved.
 No lab or destructive host checks are authorized; their required results remain pending.
 Local implementation, independent acceptance and incremental code/security reviews are complete.
-Final local conformance is PASS; the required physical qualification remains pending.
+The recorded local conformance is PASS; CI correction evidence and pending qualification follow.
 
 ## Implementation units
 
@@ -838,3 +838,37 @@ Review coverage: A/B2/C code and security are complete CLEAR at 842420b506c9abec
 Validation evidence: report.md:218-241 records full initial lint/test/race/hygiene/contracts/sim, full quick ASan/LSan+TSan and two aligned-buffer Miri tests. report.md:399-405 records final make lint test contracts and changed-IO ASan/LSan+TSan; round-2 reports and /tmp/15-r1-fix-handback.txt record CSI tests/race/vet/Darwin compile, successful harness, 68 refusal cases, two campaign negatives and old-source/omitted-guard controls. Unchanged checks carry forward because the fix contains no model, dependency, other-Go or unsafe-lifetime change. Earlier acceptance failures are historical before/after evidence, not current findings.
 
 Qualification limits: report.md:243-261 lists the remaining physical clock/admitted-host, held-fd/ID, queue failure, Linux 6.8/newer-kernel, foreign-record restart, root/raw-block, large-delete timing, two-volume/fault/deposition and S12 gates. PASS is local conformance with approved qualification pending; it does not close #15 or permit a ready/merge claim.
+
+## CI correction after submission
+
+Draft PR #109 initially submitted head `d43fe22ac19047d2c7628b567a8869bdfabdec5c`.
+Six CI jobs and GitGuardian pass. Sanitizer run `46998216997`, job `143883326177`, fails
+`gather_and_arrival_deadlines_armed_by_a_queue_wake_the_input_worker` at the private test's
+"worker must wait no later than its armed deadline" assertion. No sanitizer memory diagnostic
+is reported. Log: `/tmp/flaminio-15-pr109-sanitize-failure.log`.
+
+**CI-109-SAN1 — Medium:** the test captures its base before staging a held write; staging may
+legitimately re-arm an expired gather. Arrivals then add eight milliseconds to a stale base.
+It also mixes separately sampled progress with waits that may describe launched/completed work,
+and uses a later callback time to select the deadline phase. A deterministic old-capture
+control reproduces the CI assertion; no production timer defect is identified.
+
+A fresh implementer corrects only the runtime test/private observation. The base is captured
+after staging and before registering arrivals. A snapshot of next wait, decision time, actual
+device flushes and request-route presence is taken under Core; the blocking observer remains
+outside it. Flush advancement, not route presence alone, proves launch. Independent real wake
+and actual launch bounds remain. Eight cases include deliberately expired windows, launch while
+the frontend remains pending, and real completed-request waits beyond the former deadline.
+Both old-capture and omitted-real-wake controls still fail; cleanup joins on failure.
+
+Corrected logic passes 100 focused normal, 100 ASan/LSan and 100 TSan runs. The final function
+pointer representation additionally passes ten normal repetitions and all full IO suites
+(7 library, 82 binary, one CLI; two native fixtures separately exercised by contracts).
+Details: `/tmp/15-round3-handback.txt`, `/tmp/15-round3-*.log`.
+Root `make lint test contracts` passes after the correction, including both native fixtures and
+all 72 replay actions (`/tmp/flaminio-15-r3-checks.log`).
+
+Round-3 review starts from C's completed checkpoint
+`842420b506c9abec0a8854d814218a4bb18c19c8`, inspecting only the correction delta. A/B1/B2/D/E/W
+coverage carries unchanged. Conformance reruns only affected rules/evidence and retains the
+prior unaffected rows.
