@@ -221,7 +221,10 @@ impl Runtime {
         }
         if data.state != State::Running
             || !entry.live.load(Ordering::SeqCst)
-            || entry.proof.capability() != proof.capability()
+            || !proof.matches_target(volume, &entry.proof.claims().node, entry.proof.claims().epoch)
+            || proof.claims().first_epoch != entry.proof.claims().first_epoch
+            // Reserved recovery can reissue credentials for this same operation lifetime.
+            || (authority.operation().is_none() && entry.proof.capability() != proof.capability())
         {
             return Some(Err(format!("{volume} is {} here", data.state.name())));
         }
@@ -1389,6 +1392,118 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn operation_reissued_initialization_credentials_retry_only_the_retained_live_lifetime() {
+        use crate::test_support::{OP, OTHER_OP, initialization_credentials, signer, token_key};
+        let reissued =
+            |volume: &str, node: &str, epoch, first, operation: &str, nonce: &[u8; 32]| {
+                let (ticket, mut token, _) =
+                    initialization_credentials(volume, node, epoch, first, operation, nonce);
+                token.truncate(token.len() - 64);
+                let issued_at = token.len() - 16;
+                token[issued_at..issued_at + 8].copy_from_slice(&60i64.to_be_bytes());
+                token.extend_from_slice(signer().sign(&token).as_ref());
+                let mut handoff = b"FLCH\x01\x02".to_vec();
+                handoff.extend_from_slice(nonce);
+                handoff.extend_from_slice(
+                    ring::digest::digest(&ring::digest::SHA256, &token).as_ref(),
+                );
+                handoff.extend_from_slice(signer().sign(&handoff).as_ref());
+                (
+                    token_key()
+                        .verify_handoff(&token, &handoff, nonce, Purpose::Initialization)
+                        .unwrap(),
+                    AttachmentAuthority::Initialization(
+                        token_key().verify_initialization(&ticket).unwrap(),
+                    ),
+                )
+            };
+        let (node, inputs, original, authority) = operation_node(true);
+        let runtime = &node.runtime;
+        let (fresh, fresh_authority) = reissued("v", "fl-a", 5, 1, OP, &NONCE);
+        assert_eq!(original.claims().issued_at, 0);
+        assert_eq!(fresh.claims().issued_at, 60);
+        assert!(original.capability() != fresh.capability());
+        let mut reservation = runtime
+            .reserve_authorized("v", original.clone(), authority)
+            .unwrap();
+        reservation.begun = true;
+        let entry = reservation.entry.clone();
+        assert!(
+            runtime
+                .existing_authorized_retry("v", &fresh, &fresh_authority)
+                .unwrap()
+                .is_err()
+        );
+        entry.data.lock().unwrap().id = Some(83);
+        node.running(&entry, held(83), true).unwrap().consume();
+        let bound = runtime.operation_status("v", OP, Purpose::Initialization);
+        let marks = runtime.registry.lock().unwrap().marks.clone();
+        assert_eq!(
+            runtime.existing_authorized_retry("v", &fresh, &fresh_authority),
+            Some(Ok(83))
+        );
+        assert_eq!(
+            runtime.operation_status("v", OP, Purpose::Initialization),
+            bound
+        );
+        for (proof, authority) in [
+            reissued("other", "fl-a", 5, 1, OP, &NONCE),
+            reissued("v", "fl-b", 5, 1, OP, &NONCE),
+            reissued("v", "fl-a", 5, 2, OP, &NONCE),
+            reissued("v", "fl-a", 6, 1, OP, &NONCE),
+            reissued("v", "fl-a", 5, 1, OTHER_OP, &NONCE),
+            reissued("v", "fl-a", 5, 1, OP, &[84; 32]),
+            (
+                proof("v", 5, &NONCE),
+                AttachmentAuthority::Operation(OP.into()),
+            ),
+        ] {
+            assert!(
+                node.core
+                    .lock()
+                    .unwrap()
+                    .attachment_permit_with_authority("v", &proof, &authority)
+                    .is_none()
+            );
+            assert!(
+                runtime
+                    .existing_authorized_retry("v", &proof, &authority)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert_eq!(entry.generation, 1);
+        assert!(entry.proof.capability() == original.capability());
+        assert!(Arc::ptr_eq(
+            &entry,
+            &runtime.registry.lock().unwrap().entries["v"]
+        ));
+        assert_eq!(runtime.registry.lock().unwrap().marks, marks);
+        assert_eq!(*runtime.next_id.lock().unwrap(), 0);
+        assert!(inputs.try_recv().is_err());
+        assert!(node.core.lock().unwrap().take_output().is_empty());
+        Entry::stopping(&mut entry.data.lock().unwrap());
+        assert!(
+            runtime
+                .existing_authorized_retry("v", &fresh, &fresh_authority)
+                .unwrap()
+                .is_err()
+        );
+        runtime.registry.lock().unwrap().marks.insert("v".into(), 5);
+        runtime.remove(&entry);
+        assert!(
+            runtime
+                .existing_authorized_retry("v", &fresh, &fresh_authority)
+                .is_none()
+        );
+        assert!(
+            runtime
+                .reserve_authorized("v", fresh, fresh_authority)
+                .is_err()
+        );
     }
 
     #[test]

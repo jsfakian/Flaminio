@@ -1130,7 +1130,9 @@ impl<D: BlockDevice> Engine<D> {
             || !authority.matches_proof(proof)
             || !proof.is_current(&self.nonce, authority.purpose())
             || !proof.matches_target(volume, &self.cfg.node, rt.view.epoch)
-            || rt.token != proof.capability()
+            || proof.claims().first_epoch != rt.first_epoch
+            // An operation retry authorizes only this live lifetime, never a new session.
+            || (authority.operation().is_none() && rt.token != proof.capability())
         {
             return None;
         }
@@ -5261,6 +5263,75 @@ mod metadata_tests {
             generation: 15,
         });
         assert_eq!(f.engine.attachment_generation("v"), Some(15));
+    }
+
+    #[test]
+    fn operation_live_permit_matches_immutable_authority_instead_of_issue_time() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+        let key = flaminio_net::token::TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+        let reissued = |first: u64| {
+            let mut token = proof().capability().to_vec();
+            token.truncate(token.len() - 80);
+            token.extend_from_slice(&60i64.to_be_bytes());
+            token.extend_from_slice(&first.to_be_bytes());
+            token.extend_from_slice(signer.sign(&token).as_ref());
+            let mut handoff = b"FLCH\x01\x01".to_vec();
+            handoff.extend_from_slice(&[83; 32]);
+            handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+            handoff.extend_from_slice(signer.sign(&handoff).as_ref());
+            key.verify_handoff(&token, &handoff, &[83; 32], Purpose::Normal)
+                .unwrap()
+        };
+        let mut f = Fixture::new(1);
+        let authority = AttachmentAuthority::Operation(INITIALIZATION_OP.into());
+        attach_authorized_metadata_without_mark(
+            &mut f,
+            15,
+            false,
+            Some((proof(), authority.clone())),
+        );
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::MarkEpoch { .. }]
+        ));
+        f.engine.handle(Input::Marked {
+            volume: "v".into(),
+            generation: 15,
+        });
+        f.engine.take_output();
+        let keys = f.engine.keys.clone();
+        let marks = f.engine.run_marks.clone();
+        let sessions = |f: &Fixture| {
+            f.engine.targets["v"]
+                .sessions
+                .iter()
+                .map(|(node, sess)| {
+                    let session = match sess {
+                        Sess::Local { session, .. } | Sess::Remote { session, .. } => *session,
+                    };
+                    (*node, session)
+                })
+                .collect::<Vec<_>>()
+        };
+        let original_sessions = sessions(&f);
+        assert_eq!(proof().claims().issued_at, 0);
+        assert_eq!(reissued(1).claims().issued_at, 60);
+        f.engine
+            .attachment_permit_with_authority("v", &reissued(1), &authority)
+            .unwrap()
+            .consume();
+        assert!(
+            f.engine
+                .attachment_permit_with_authority("v", &reissued(2), &authority)
+                .is_none()
+        );
+        assert_eq!(f.engine.attachment_generation("v"), Some(15));
+        assert_eq!(f.engine.keys, keys);
+        assert_eq!(f.engine.run_marks, marks);
+        assert_eq!(sessions(&f), original_sessions);
+        assert!(f.engine.targets["v"].token == proof().capability());
+        assert!(f.engine.take_output().is_empty());
     }
 
     #[test]

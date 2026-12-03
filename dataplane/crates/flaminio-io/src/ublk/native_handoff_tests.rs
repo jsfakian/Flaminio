@@ -901,26 +901,6 @@ fn native_handoff_fixture_initialization_authority_and_operation_recovery() {
     let epoch = rpc_epoch(&reserve["epoch"]);
     request["expected_epoch"] = epoch.into();
     let command = initialization_command(volume, OP, &reserve);
-    let recovered = initialization_rpc(&dir, "own_agent", "reserve", request.clone()).unwrap();
-    assert_eq!(rpc_epoch(&recovered["epoch"]), epoch);
-    assert_eq!(recovered["operation"], OP);
-    // FLCT expiry can refresh on credential recovery. Check its verified claims and exact
-    // FLCH digest, rather than requiring identical secret bytes or printing them on failure.
-    let c = &recovered["credentials"];
-    let token = crate::node::base64_decode(c["replicaToken"].as_str().unwrap()).unwrap();
-    let handoff = crate::node::base64_decode(c["targetHandoff"].as_str().unwrap()).unwrap();
-    let proof = token_key()
-        .verify_handoff(
-            &token,
-            &handoff,
-            &nonce,
-            flaminio_net::handoff::Purpose::Initialization,
-        )
-        .unwrap();
-    assert_eq!(proof.claims().epoch, epoch);
-    assert_eq!(proof.claims().first_epoch, 1);
-    assert_eq!(proof.claims().volume, volume);
-    assert_eq!(proof.claims().node, "fl-a");
     assert!(initialization_rpc(&dir, "other_agent", "reserve", request.clone()).is_err());
     assert!(initialization_rpc(&dir, "io", "reserve", request.clone()).is_err());
     assert!(
@@ -953,7 +933,41 @@ fn native_handoff_fixture_initialization_authority_and_operation_recovery() {
     );
     assert!(bound.starts_with(&format!("ok bound {OP} {epoch} {volume} running ")));
     assert_eq!(bound.split(' ').count(), 13);
-    let generation = node.node.runtime.registry.lock().unwrap().entries[volume].generation;
+    let entry = node.node.runtime.registry.lock().unwrap().entries[volume].clone();
+    let generation = entry.generation;
+    let marks = node.node.runtime.registry.lock().unwrap().marks.clone();
+    let issued_at = entry.proof.claims().issued_at;
+    // Recover through the actual issuer after attach. Bounded RPC polling crosses its Unix
+    // second boundary without a clock hook or delay; each FLCH must bind its own new FLCT.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let recovered = loop {
+        let recovered = initialization_rpc(&dir, "own_agent", "reserve", request.clone()).unwrap();
+        assert_eq!(rpc_epoch(&recovered["epoch"]), epoch);
+        assert_eq!(recovered["operation"], OP);
+        let c = &recovered["credentials"];
+        let token = crate::node::base64_decode(c["replicaToken"].as_str().unwrap()).unwrap();
+        let handoff = crate::node::base64_decode(c["targetHandoff"].as_str().unwrap()).unwrap();
+        let proof = token_key()
+            .verify_handoff(
+                &token,
+                &handoff,
+                &nonce,
+                flaminio_net::handoff::Purpose::Initialization,
+            )
+            .unwrap();
+        assert_eq!(proof.claims().epoch, epoch);
+        assert_eq!(proof.claims().first_epoch, 1);
+        assert_eq!(proof.claims().volume, volume);
+        assert_eq!(proof.claims().node, "fl-a");
+        if proof.claims().issued_at != issued_at {
+            break recovered;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Reserve did not refresh the signed issue time within the bound"
+        );
+    };
+    let command = initialization_command(volume, OP, &recovered);
     assert_eq!(
         socket_command(&command, &node, &peer, nonce),
         "ok /dev/ublkb83"
@@ -962,6 +976,12 @@ fn native_handoff_fixture_initialization_authority_and_operation_recovery() {
         node.node.runtime.registry.lock().unwrap().entries[volume].generation,
         generation
     );
+    assert!(Arc::ptr_eq(
+        &entry,
+        &node.node.runtime.registry.lock().unwrap().entries[volume]
+    ));
+    assert_eq!(node.node.runtime.registry.lock().unwrap().marks, marks);
+    assert_eq!(entry.proof.claims().issued_at, issued_at);
     assert_eq!(
         socket_command(
             &format!("initialization-status {volume} {OP}"),
