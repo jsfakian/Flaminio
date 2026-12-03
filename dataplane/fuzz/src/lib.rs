@@ -421,6 +421,33 @@ mod regressions {
                 .any(|kind| name.strip_prefix(kind).is_some_and(sha1))
     }
 
+    #[test]
+    fn operation_control_seed_semantics() {
+        for (name, accepted) in [
+            ("seed-operation-normal", true),
+            ("seed-operation-init", true),
+            ("seed-operation-status", true),
+            ("seed-initialization-status", true),
+            ("seed-operation-bad-version", false),
+            ("seed-operation-bad-variant", false),
+            ("seed-operation-uppercase", false),
+            ("seed-operation-extra", false),
+            ("seed-operation-oversized", false),
+            ("seed-operation-padding", false),
+            ("seed-operation-unused-bits", false),
+            ("seed-operation-standard-base64", false),
+            ("seed-operation-tab", false),
+        ] {
+            let bytes = std::fs::read(path("regressions/control_request").join(name)).unwrap();
+            assert_eq!(
+                flaminio_io::text::decode_control(&bytes).is_ok(),
+                accepted,
+                "{name}"
+            );
+            super::control_request(&bytes);
+        }
+    }
+
     /// Corpus bodies are unsigned. The same test signer used by the harness makes two
     /// known positive seeds reach the authenticated FLCI parser; the remaining named
     /// seeds exercise semantic rejection, rather than merely bad signatures.

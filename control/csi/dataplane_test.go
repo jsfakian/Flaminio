@@ -370,6 +370,18 @@ func TestSharedControlTextVectors(t *testing.T) {
 			Words []string
 			Valid bool
 		} `json:"lifetimes"`
+		Operations []struct {
+			Value string
+			Valid bool
+		} `json:"operations"`
+		Credentials []struct {
+			Value string
+			Valid bool
+		} `json:"credentials"`
+		OperationBoundFields []struct {
+			Value string
+			Valid bool
+		} `json:"operation_bound_fields"`
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
@@ -390,6 +402,25 @@ func TestSharedControlTextVectors(t *testing.T) {
 		_, err := parseDeviceInfo("v", answer)
 		if (err == nil) != v.Valid {
 			t.Errorf("lifetime %q: %v", w, err)
+		}
+	}
+	for _, v := range vectors.Operations {
+		if got := domain.ValidInitializationOperation(v.Value); got != v.Valid {
+			t.Errorf("operation %q: %v", v.Value, got)
+		}
+	}
+	for _, v := range vectors.Credentials {
+		_, err := base64.RawURLEncoding.Strict().DecodeString(v.Value)
+		got := err == nil && len(v.Value) > 0 && len(v.Value) <= 4096
+		if got != v.Valid {
+			t.Errorf("credential length %d: %v", len(v.Value), got)
+		}
+	}
+	// Operation prefixes are consumed by U6; their bound suffix already uses #15's parser.
+	for _, v := range vectors.OperationBoundFields {
+		_, err := parseDeviceInfo("v", v.Value)
+		if (err == nil) != v.Valid {
+			t.Errorf("bound suffix %q: %v", v.Value, err)
 		}
 	}
 }

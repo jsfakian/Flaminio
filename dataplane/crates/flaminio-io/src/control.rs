@@ -472,6 +472,157 @@ mod tests {
         }
     }
 
+    #[test]
+    fn operation_socket_rejects_malformed_and_mismatched_credentials_without_effects_or_secret_echo()
+     {
+        use crate::test_support::{
+            Clock, NONCE, OP, OTHER_OP, credentials, initialization_credentials, proof, rawurl,
+            token_key,
+        };
+        use flaminio_node::clock::ClockQualification;
+        use std::sync::atomic::AtomicUsize;
+        let (ticket, token, handoff) = initialization_credentials("v", "fl-a", 5, 1, OP, &NONCE);
+        let (_, normal_handoff) = credentials("v", "fl-a", 5, 1, &NONCE);
+        let valid_init = format!(
+            "attach-init v {OP} {} {} {}",
+            rawurl(&ticket),
+            rawurl(&token),
+            rawurl(&handoff)
+        );
+        let valid_normal = format!(
+            "attach-operation v {OP} {} {}",
+            rawurl(&token),
+            rawurl(&normal_handoff)
+        );
+        let mut lines = vec![];
+        for line in [&valid_init, &valid_normal] {
+            let words: Vec<_> = line.split(' ').collect();
+            for cut in 1..words.len() {
+                lines.push(words[..cut].join(" "));
+            }
+            lines.push(format!("{line} 1"));
+            for index in 1..words.len() {
+                for bad in [
+                    "CREDENTIALSENTINEL".to_owned(),
+                    "A".repeat(4097),
+                    "AB".into(),
+                    "AA=".into(),
+                    "AA+".into(),
+                    "AA/".into(),
+                ] {
+                    let mut changed = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+                    changed[index] = bad;
+                    lines.push(changed.join(" "));
+                }
+            }
+        }
+        lines.push(valid_init.replace(OP, OTHER_OP));
+        lines.push(format!(
+            "attach-init v {OP} {} {} {}",
+            rawurl(&ticket),
+            rawurl(&token),
+            rawurl(&normal_handoff)
+        ));
+        lines.push(format!(
+            "attach-operation v {OP} {} {}",
+            rawurl(&token),
+            rawurl(&handoff)
+        ));
+        lines.push(format!(
+            "attach-operation v {OP} {} {}",
+            rawurl(&ticket),
+            rawurl(&normal_handoff)
+        ));
+        for position in 0..3 {
+            let mut raw = [ticket.clone(), token.clone(), handoff.clone()];
+            *raw[position].last_mut().unwrap() ^= 1;
+            lines.push(format!(
+                "attach-init v {OP} {} {} {}",
+                rawurl(&raw[0]),
+                rawurl(&raw[1]),
+                rawurl(&raw[2])
+            ));
+        }
+        for (volume, node, first, operation, nonce) in [
+            ("w", "fl-a", 1, OP, NONCE),
+            ("v", "fl-b", 1, OP, NONCE),
+            ("v", "fl-a", 2, OP, NONCE),
+            ("v", "fl-a", 1, OTHER_OP, NONCE),
+            ("v", "fl-a", 1, OP, [84; 32]),
+        ] {
+            let (t, c, h) = initialization_credentials(volume, node, 5, first, operation, &nonce);
+            // FirstEpoch2 by itself is valid; pair its ticket with the original FirstEpoch1 FLCT.
+            let c = if first == 2 { token.clone() } else { c };
+            lines.push(format!(
+                "attach-init v {OP} {} {} {}",
+                rawurl(&t),
+                rawurl(&c),
+                rawurl(&h)
+            ));
+        }
+        for command in ["attachment-status", "initialization-status"] {
+            lines.extend([
+                format!("{command} v {OP} extra"),
+                format!("{command} v {}", OP.to_uppercase()),
+                format!("{command} /v {OP}"),
+            ]);
+        }
+        for (case, line) in lines.iter().enumerate() {
+            let clock = ClockControl {
+                domain: Arc::new(
+                    ClockDomain::new(
+                        Arc::new(Clock::default()),
+                        ClockQualification::new(1, 1, 1000).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                nonce: NONCE,
+                key: token_key(),
+            };
+            let (ctl, requests) = mpsc::channel();
+            let (engine, inputs) = mpsc::channel();
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let count = wakes.clone();
+            let runtime = runtime(
+                clock.domain.clone(),
+                engine,
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            writeln!(client, "{line}").unwrap();
+            serve(server, &ctl, &runtime, &clock);
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            assert!(answer.starts_with("error:"), "case{case}: {answer}");
+            for secret in [
+                rawurl(&ticket),
+                rawurl(&token),
+                rawurl(&handoff),
+                "CREDENTIALSENTINEL".into(),
+            ] {
+                assert!(!answer.contains(&secret), "case{case}: credential leaked");
+            }
+            assert!(
+                requests.try_recv().is_err() && inputs.try_recv().is_err(),
+                "case{case}: dispatched"
+            );
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+            assert!(runtime.registry.lock().unwrap().entries.is_empty());
+            assert!(runtime.registry.lock().unwrap().marks.is_empty());
+            assert_eq!(*runtime.next_id.lock().unwrap(), 0);
+            let reservation = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+            assert_eq!(
+                reservation.entry.generation, 1,
+                "case{case}: burned generation"
+            );
+        }
+    }
+
     fn proof() -> VerifiedHandoff {
         fn hex(s: &str) -> Vec<u8> {
             s.as_bytes()

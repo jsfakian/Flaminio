@@ -5022,13 +5022,30 @@ mod metadata_tests {
     }
 
     fn attach_metadata_without_mark(f: &mut Fixture, generation: u64, fail_metadata: bool) {
+        attach_authorized_metadata_without_mark(f, generation, fail_metadata, None);
+    }
+
+    fn attach_authorized_metadata_without_mark(
+        f: &mut Fixture,
+        generation: u64,
+        fail_metadata: bool,
+        authorized: Option<(VerifiedHandoff, AttachmentAuthority)>,
+    ) {
         f.engine.targets.clear();
         f.engine.meta_waits.clear();
         f.engine.out.clear();
-        f.engine.handle(Input::Attach {
-            volume: "v".into(),
-            generation,
-            proof: proof(),
+        f.engine.handle(match authorized {
+            Some((proof, authority)) => Input::AttachOperation {
+                volume: "v".into(),
+                generation,
+                proof,
+                authority,
+            },
+            None => Input::Attach {
+                volume: "v".into(),
+                generation,
+                proof: proof(),
+            },
         });
         let waits: Vec<_> = f
             .engine
@@ -5039,6 +5056,9 @@ mod metadata_tests {
                 _ => None,
             })
             .collect();
+        if waits.is_empty() {
+            return; // A malformed proof is refused synchronously before metadata calls.
+        }
         assert_eq!(waits.len(), 2);
         for (id, part) in waits {
             let answer = if fail_metadata && part == 0 {
@@ -5063,6 +5083,263 @@ mod metadata_tests {
                 })
             };
             f.engine.handle(Input::Meta { id, answer });
+        }
+    }
+
+    const INITIALIZATION_OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+
+    fn private_proof(
+        operation: &str,
+        first_epoch: u64,
+        nonce: [u8; 32],
+    ) -> (VerifiedHandoff, AttachmentAuthority) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+        let key = flaminio_net::token::TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+        let token = proof().capability().to_vec();
+        let mut ticket = b"FLCI\x01\x00\x01v".to_vec();
+        ticket.extend_from_slice(&first_epoch.to_be_bytes());
+        ticket.extend_from_slice(&7u64.to_be_bytes());
+        ticket.extend_from_slice(b"\x00\x04fl-a");
+        let hex = operation.replace('-', "");
+        for pair in hex.as_bytes().chunks_exact(2) {
+            ticket.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        ticket.push(2);
+        ticket.extend_from_slice(signer.sign(&ticket).as_ref());
+        let mut handoff = b"FLCH\x01\x02".to_vec();
+        handoff.extend_from_slice(&nonce);
+        handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+        handoff.extend_from_slice(signer.sign(&handoff).as_ref());
+        (
+            key.verify_handoff(&token, &handoff, &nonce, Purpose::Initialization)
+                .unwrap(),
+            AttachmentAuthority::Initialization(key.verify_initialization(&ticket).unwrap()),
+        )
+    }
+
+    #[test]
+    fn operation_public_admission_requires_positive_current_authority_before_any_target_effect() {
+        let base = Fixture::new(1).volume;
+        let mut cases = vec![];
+        let mut push = |name: &str, change: fn(&mut pb::Volume)| {
+            let mut v = base.clone();
+            change(&mut v);
+            cases.push((name.to_owned(), v));
+        };
+        push("missing", |v| v.initialization = None);
+        push("unknown desired enum", |v| v.use_profile = 99);
+        push("unknown effective enum", |v| {
+            v.initialization.as_mut().unwrap().effective_profile = 99
+        });
+        push("unknown phase enum", |v| {
+            v.initialization.as_mut().unwrap().state = 99
+        });
+        push("zero incarnation", |v| {
+            v.initialization.as_mut().unwrap().first_epoch = 0
+        });
+        push("wrong incarnation", |v| {
+            v.initialization.as_mut().unwrap().first_epoch = 2
+        });
+        push("raw with history", |v| {
+            v.initialization.as_mut().unwrap().operation = INITIALIZATION_OP.into()
+        });
+        push("raw wrong mode", |v| {
+            v.initialization.as_mut().unwrap().effective_profile = pb::UseProfile::Ext4 as i32
+        });
+        for phase in [
+            pb::InitializationPhase::Unknown,
+            pb::InitializationPhase::FreshFs,
+            pb::InitializationPhase::Reserved,
+            pb::InitializationPhase::Started,
+        ] {
+            let mut v = base.clone();
+            v.use_profile = pb::UseProfile::Ext4 as i32;
+            let u = v.initialization.as_mut().unwrap();
+            u.state = phase as i32;
+            u.effective_profile = if phase == pb::InitializationPhase::Unknown {
+                0
+            } else {
+                2
+            };
+            if matches!(
+                phase,
+                pb::InitializationPhase::Reserved | pb::InitializationPhase::Started
+            ) {
+                u.operation = INITIALIZATION_OP.into();
+                u.node = "fl-a".into();
+                u.epoch = 7;
+            }
+            cases.push((format!("private or unknown {phase:?}"), v));
+        }
+        for (name, v) in cases {
+            for operation_bound in [false, true] {
+                let mut f = Fixture::new(1);
+                f.volume = v.clone();
+                let authority = operation_bound.then(|| {
+                    (
+                        proof(),
+                        AttachmentAuthority::Operation(INITIALIZATION_OP.into()),
+                    )
+                });
+                attach_authorized_metadata_without_mark(&mut f, 15, false, authority);
+                let out = f.engine.take_output();
+                assert!(
+                    matches!(&out[..], [Output::AttachFailed { generation: 15, .. }]),
+                    "{name}: {out:?}"
+                );
+                assert!(
+                    f.engine.targets.is_empty() && f.engine.prepared.is_empty(),
+                    "{name}"
+                );
+                assert!(
+                    f.engine.keys.is_empty() && f.engine.run_marks.is_empty(),
+                    "{name}"
+                );
+                assert!(
+                    f.engine.service.store().chunks().is_empty(),
+                    "{name}: Hello reached store"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn operation_normal_admission_accepts_nonfresh_profile_seals_and_historical_cross_node_ready() {
+        for desired in [0, 1, 2] {
+            for ready in [false, true] {
+                let mut f = Fixture::new(1);
+                f.volume.use_profile = desired;
+                let u = f.volume.initialization.as_mut().unwrap();
+                u.state = if ready { 5 } else { 1 };
+                u.effective_profile = if ready { 2 } else { 1 };
+                attach_authorized_metadata_without_mark(
+                    &mut f,
+                    15,
+                    false,
+                    Some((
+                        proof(),
+                        AttachmentAuthority::Operation(INITIALIZATION_OP.into()),
+                    )),
+                );
+                assert!(matches!(
+                    &f.engine.take_output()[..],
+                    [Output::MarkEpoch {
+                        generation: 15,
+                        epoch: 7,
+                        ..
+                    }]
+                ));
+                assert!(f.engine.targets.is_empty() && f.engine.keys.is_empty());
+                f.engine.handle(Input::Marked {
+                    volume: "v".into(),
+                    generation: 15,
+                });
+                assert_eq!(f.engine.attachment_generation("v"), Some(15));
+                assert!(!f.engine.keys.is_empty());
+            }
+        }
+        let mut f = Fixture::new(1);
+        f.volume.use_profile = 2;
+        let u = f.volume.initialization.as_mut().unwrap();
+        u.state = 5;
+        u.effective_profile = 2;
+        u.operation = INITIALIZATION_OP.into();
+        u.node = "fl-b".into();
+        u.epoch = 6;
+        attach_metadata_without_mark(&mut f, 15, false);
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::MarkEpoch {
+                generation: 15,
+                epoch: 7,
+                ..
+            }]
+        ));
+        f.engine.handle(Input::Marked {
+            volume: "v".into(),
+            generation: 15,
+        });
+        assert_eq!(f.engine.attachment_generation("v"), Some(15));
+    }
+
+    #[test]
+    fn operation_initializer_requires_exact_proofs_and_current_public_shape_and_consumes_epoch_once()
+     {
+        for phase in [
+            pb::InitializationPhase::Reserved,
+            pb::InitializationPhase::Started,
+        ] {
+            for wrong in 0..7 {
+                let mut f = Fixture::new(1);
+                f.volume.use_profile = 2;
+                let u = f.volume.initialization.as_mut().unwrap();
+                u.state = phase as i32;
+                u.effective_profile = 2;
+                u.operation = INITIALIZATION_OP.into();
+                u.node = "fl-a".into();
+                u.epoch = 7;
+                let (mut p, mut a) = private_proof(INITIALIZATION_OP, 1, [83; 32]);
+                match wrong {
+                    1 => u.operation = "10112233-4455-4677-8899-aabbccddeeff".into(),
+                    2 => u.first_epoch = 2,
+                    3 => u.node = "fl-b".into(),
+                    4 => (p, a) = private_proof(INITIALIZATION_OP, 2, [83; 32]),
+                    5 => (p, a) = private_proof(INITIALIZATION_OP, 1, [84; 32]),
+                    6 => p = proof(),
+                    _ => {}
+                }
+                attach_authorized_metadata_without_mark(
+                    &mut f,
+                    15,
+                    false,
+                    Some((p.clone(), a.clone())),
+                );
+                let out = f.engine.take_output();
+                if wrong != 0 {
+                    assert!(
+                        matches!(&out[..], [Output::AttachFailed { .. }]),
+                        "{phase:?}/{wrong}: {out:?}"
+                    );
+                    assert!(
+                        f.engine.targets.is_empty()
+                            && f.engine.prepared.is_empty()
+                            && f.engine.keys.is_empty()
+                    );
+                    assert!(
+                        f.engine.run_marks.is_empty()
+                            && f.engine.service.store().chunks().is_empty()
+                    );
+                } else {
+                    assert!(matches!(&out[..], [Output::MarkEpoch { .. }]));
+                    f.engine.handle(Input::Marked {
+                        volume: "v".into(),
+                        generation: 15,
+                    });
+                    assert!(
+                        f.engine
+                            .attachment_permit_with_authority("v", &p, &a)
+                            .is_some()
+                    );
+                    assert!(f.engine.attachment_permit("v", &p).is_none());
+                    f.engine.handle(Input::Detach {
+                        volume: "v".into(),
+                        generation: 15,
+                    });
+                    f.engine.take_output();
+                    f.engine.handle(Input::AttachOperation {
+                        volume: "v".into(),
+                        generation: 16,
+                        proof: p,
+                        authority: a,
+                    });
+                    assert!(matches!(
+                        &f.engine.take_output()[..],
+                        [Output::AttachFailed { generation: 16, .. }]
+                    ));
+                    assert!(f.engine.targets.is_empty() && f.engine.prepared.is_empty());
+                }
+            }
         }
     }
 

@@ -311,6 +311,9 @@ mod tests {
         ids: Vec<Case>,
         ublk_ids: Vec<Case>,
         lifetimes: Vec<Lifetime>,
+        operations: Vec<Case>,
+        credentials: Vec<Case>,
+        operation_commands: Vec<Case>,
     }
 
     #[test]
@@ -338,6 +341,71 @@ mod tests {
                 "{:?}",
                 case.words
             );
+        }
+        for case in vectors.operations {
+            assert_eq!(
+                valid_operation(&case.value),
+                case.valid,
+                "operation {:?}",
+                case.value
+            );
+        }
+        for case in vectors.credentials {
+            assert_eq!(
+                decode_base64url(&case.value).is_some(),
+                case.valid,
+                "rawurl length {}",
+                case.value.len()
+            );
+        }
+        for case in vectors.operation_commands {
+            assert_eq!(
+                decode_control(case.value.as_bytes()).is_ok(),
+                case.valid,
+                "{:?}",
+                case.value
+            );
+        }
+    }
+
+    #[test]
+    fn operation_text_framing_and_each_credential_boundary_are_strict() {
+        let op = "00112233-4455-4677-8899-aabbccddeeff";
+        let valid = format!("attach-init v {op} AA AAA AAAA\n");
+        for bytes in [
+            valid.replace(' ', "\t").into_bytes(),
+            valid.replace(' ', "\u{a0}").into_bytes(),
+            valid.replace("AA AAA", "AA\0 AAA").into_bytes(),
+            valid.replace("AA AAA", "AA\r AAA").into_bytes(),
+            valid.replace("AA AAA", "AA\n AAA").into_bytes(),
+            valid.trim_end().as_bytes().to_vec(),
+            vec![255, b'\n'],
+            vec![b'A'; (64 << 10) + 1],
+        ] {
+            assert!(decode_control(&bytes).is_err());
+        }
+        for command in ["attach-operation", "attach-init"] {
+            let count = if command == "attach-init" { 3 } else { 2 };
+            for position in 0..count {
+                for (operand, valid) in [
+                    ("A".repeat(4096), true),
+                    ("A".repeat(4097), false),
+                    ("AB".into(), false),
+                    ("AAB".into(), false),
+                    ("AA=".into(), false),
+                    ("AA+".into(), false),
+                    ("AA/".into(), false),
+                ] {
+                    let mut operands = vec!["AA".to_string(); count];
+                    operands[position] = operand;
+                    let line = format!("{command} v {op} {}\n", operands.join(" "));
+                    assert_eq!(
+                        decode_control(line.as_bytes()).is_ok(),
+                        valid,
+                        "{command} position{position}"
+                    );
+                }
+            }
         }
     }
 }
