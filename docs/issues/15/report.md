@@ -5,7 +5,7 @@ Implementation started 2026-12-02 from merged main
 implemented in [ordered units](units.md). The older plan-only remote branch is preserved.
 No lab or destructive host checks are authorized; their required results remain pending.
 Local implementation, independent acceptance and incremental code/security reviews are complete.
-The recorded local conformance is PASS; CI correction evidence and pending qualification follow.
+Local and incremental conformance are PASS; required physical qualification remains pending.
 
 ## Implementation units
 
@@ -430,7 +430,7 @@ successful harness, all 68 refusals, both campaign failures and all four old-sou
 plus the real remote-cleanup fragment under seven inert kill/query/wait callbacks. The new
 failure fixture has complete delta coverage. Report: `/tmp/15-review-r2-E-combined.txt`.
 
-Final application code/security state: **clear in two rounds**. All four initial findings are
+Application code/security state after round 2: **clear**. All four initial findings are
 closed; no Low-or-worse finding remains. Evidence-only result transcription does not reopen
 its own review. No lab, real SSH/fio/device or destructive action was used by reviewers.
 
@@ -887,3 +887,39 @@ progress instead of route-presence inference, independent bounds, no blocking ga
 real eventfd omission control and failure cleanup. Unchanged A/B1/B2/D/E/W coverage is retained
 without another audit. The original CI failure is historical; the corrected head's live CI
 status is shown on PR #109.
+
+## Incremental conformance after CI correction
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | devices.rs:54; runtime.rs:928,1253,1415,1533; ublk.rs:2000,2043: lifetime tuple, monotone paced IDs/ceiling, captured detach and ordered generation routes; physical held-fd/ID qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:833,863,1771,1864,1887,1929,1943,1967 at new head: coherent wait/decision-time/flush/route snapshot under Core, blocking gate outside, post-staging gather capture, eight expiry/in-flight/postcompletion cases, independent 100 ms real-wake and launch bounds; old-capture and omitted-real-wake controls fail. Prior worker/contention/async coverage carries; physical busy-volume qualification lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | control/csi/device.go:97,127; device_test.go:193,246,338; dataplane_test.go:242,305; device_linux_test.go:12: double identity check, held pin, foreign-mount refusal, state/error mapping and exact legacy discovery; real block/raw-restart matrix lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | devices.rs:628,665,683,742; scripts/tools/bench-node-test.sh; native_handoff_tests.rs: trusted bounded records/flock, foreign-device refusal and aggregate delete wait; legacy startup paths remain refused under recorded ADR 0020 integration; kernel/restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | report.md:850,864,869,876 at new head: CI-109-SAN1 fixture correction, 100 normal/ASan+LSan/TSan logic repeats, final full IO suites and root make lint test contracts/native 72 actions pass; prior full race/hygiene/sim, unchanged-package sanitizers and aligned-buffer Miri carry. No production timer, authority, dependency, model, unsafe, profile or protocol change. |
+
+Contract drift: none. This exact delta changes only cfg(test) deadline observations/oracles; binding core.outputs(None) to a local preserves production ordering and lock scope. Blocking observation remains outside Core. All external/protocol/identity/epoch/clock contracts carry unchanged from the prior conformance report.
+ADR conformance: consistent. Prior assessment carries unchanged; no ADR-file or authority change. ADR 0007 remains Proposed. Accepted ADR 0020/#83 signed current-process nonce/clock contract remains binding; #74/#75 remain second-to-land obligations.
+Scope drift: none. Exact prior-head-to-new-head delta contains runtime.rs and completed-result transcription in report.md/units.md only. C code/security complete CLEAR at 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a covers the entire source delta; the only subsequent candidate delta is 15 lines of completed-review transcription in report.md. A/B1/B2/D/W have empty deltas; E contains only the two evidence documents. Coverage gaps: none.
+Docs: done. Report/units accurately record the fixture failure, causal correction, negative controls and completed local validation/reviews. All unaffected documentation findings carry. Every physical/kernel/raw-block/large-delete/S12 gate remains pending; PR must remain draft and Part of #15, with no ready/merge qualification.
+Open review findings: none. CI-109-SAN1 is closed by both complete CLEAR round-3 C reviews, with no new findings or Nits. All previously closed findings remain closed.
+
+Immutable endpoints: issue base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; prior completed conformance head a6b7e8eda5c140f21dd92a4cd220c98070f603d7; new candidate head 185fb7252bbfd07db379b389198b3247c61c9e46. This is an incremental conformance rerun, not a new whole-spec or code/security audit. S3 and S13 are updated above; every other table row is copied verbatim from /tmp/15-conformance.txt and its pointers refer to that prior immutable head.
+
+Affected evidence: stage_local can rearm an expired gather after the former fixture captured its base. The corrected fixture captures after staging and before arrivals, retaining the independently constructed base plus exactly 8 ms bound. Its immutable decision snapshot includes actual device flushes and route state, so launch is proved separately from frontend completion; route presence alone never exempts an unlaunched group. Eight forced cases cover prior/current gather expiry, arrivals 0/1, ordinary/overdue launch, in-flight work and later postcompletion waits. The real signal and launch-lateness bounds remain 100 ms, and frontend success plus RAII release/Stop/join remain required. Inspected /tmp/15-round3-final-control-old-capture.log reproduces the stale-bound failure; /tmp/15-round3-final-control-omit-queue-wake.log fails at the real-wake timeout in 0.11 s. Repetition is supporting evidence, not a waiver of the original defect.
+
+Validation evidence: /tmp/15-round3-handback.txt records 100 focused normal, 100 ASan/LSan and 100 TSan executions (800 matrix cases each), final function-pointer representation checks and full final IO normal/ASan+LSan/TSan suites: library 7 passed, binary 82 passed/2 existing ignored, clock_cli 1 passed. /tmp/flaminio-15-r3-checks.log records root make lint test contracts passing, including native 72-action replay. No production behavior, dependency/model, other Go, unsafe-lifetime or profile delta requires reopening unchanged validation. No broad checks were repeated by this conformance reviewer.
+
+Coverage checkpoints: C code/security advance from 842420b506c9abec0a8854d814218a4bb18c19c8 to 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a, per /tmp/15-review-r3-C-code.txt and /tmp/15-review-r3-C-security.txt. A/B2 carry complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8; B1/D/E at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8; W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. Their unaffected source contracts are carried, not re-audited. Evidence-only transcription does not reopen its own review.
+
+Qualification limits: this PASS remains local conformance with approved physical qualification pending. No lab, SSH/VM, fio, block/loop, mount, physical clock, kernel or performance result was produced or claimed by this rerun. #15 remains open pending those gates.
