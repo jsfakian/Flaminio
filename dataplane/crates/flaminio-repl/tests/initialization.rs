@@ -34,6 +34,7 @@ fn shared_vectors() {
     let mut families = std::collections::BTreeMap::new();
     for c in &file.cases {
         *families.entry(c.family.as_str()).or_insert(0) += 1;
+        assert_nonfresh_prepare_vector(c);
         if c.name.starts_with("reject_") {
             assert!(!c.ok, "{} unexpectedly accepted", c.name);
             assert!(
@@ -66,6 +67,8 @@ fn shared_vectors() {
     ] {
         assert!(families[family] >= 3, "missing {family} cases");
     }
+    assert_eq!(families["nonfresh"], 204);
+    assert_eq!(families["prepare_retry"], 108);
     for (name, permission, state, epoch, changed) in [
         ("reserve_wins", 2, 3, 12, true),
         ("reserve_recovers", 2, 3, 12, false),
@@ -182,4 +185,264 @@ fn pure_plans_do_not_issue_and_preserve_inputs_and_create_identity() {
         (State::ReadyFs, 0)
     );
     assert!(m::reserve(&p.after, &p.after, &vectors::request(&p.after)).is_err());
+}
+
+fn assert_nonfresh_prepare_vector(c: &vectors::Row) {
+    if c.family != "nonfresh" && c.family != "prepare_retry" {
+        return;
+    }
+    let u = c.before.authority.as_ref().unwrap();
+    let requested = if c.profile == 0 { 1 } else { c.profile };
+    let compatible = (u.state == 0 || u.profile == requested)
+        && (!matches!(u.state, 3 | 4) || c.node == c.before.target);
+    let ok = compatible
+        && matches!(c.op.as_str(), "ordinary" | "prepare")
+        && !(c.op == "prepare" && c.before.epoch == u64::MAX && c.node != c.before.target);
+    assert_eq!(c.ok, ok, "{} independent admission", c.name);
+    if !ok {
+        return;
+    }
+    let advances = c.op == "ordinary" || c.node != c.before.target;
+    assert_eq!(
+        c.after.epoch,
+        c.before.epoch + u64::from(advances),
+        "{} epoch",
+        c.name
+    );
+    assert_eq!(
+        c.permission,
+        u8::from(c.op == "ordinary"),
+        "{} permission",
+        c.name
+    );
+    assert_eq!(c.changed, advances || u.state == 0, "{} changed", c.name);
+    assert_eq!(c.after.target, c.node);
+    assert_eq!(c.after.create_profile, c.before.create_profile);
+    let a = c.after.authority.as_ref().unwrap();
+    if u.state == 0 {
+        assert_eq!(
+            (a.profile, a.state, a.epoch),
+            (requested, if requested == 1 { 1 } else { 5 }, 0)
+        );
+        assert!(a.op.is_empty() && a.node.is_empty() && a.target_nonce.is_empty());
+    } else {
+        assert_eq!(a, u, "{} retained history", c.name);
+    }
+}
+
+fn assert_no_nonfresh_initialization(s: &m::Snapshot) {
+    let mut r = vectors::request(s);
+    r.node.clone_from(&s.target);
+    let before = s.clone();
+    assert!(m::reserve(s, s, &r).is_err());
+    assert!(m::start(s, s, &r).is_err());
+    assert!(m::finish(s, s, &r).is_err());
+    assert_eq!(s, &before);
+}
+
+#[test]
+fn nonfresh_desired_profile_is_preserved_through_effective_seals() {
+    for origin in [
+        Origin::ImportedVolume,
+        Origin::RestoredVolume,
+        Origin::ClonedVolume,
+        Origin::LegacyVolume,
+    ] {
+        for desired in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+            for missing in [false, true] {
+                let mut s = vectors::snapshot(State::Unknown);
+                s.create_profile = desired;
+                s.authority = if missing {
+                    None
+                } else {
+                    Some(Authority::initial(desired, origin))
+                };
+                s.validate().unwrap();
+                assert_eq!(
+                    (s.authority().state, s.authority().profile),
+                    (State::Unknown, Profile::Unknown)
+                );
+                assert_no_nonfresh_initialization(&s);
+                for requested in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+                    let effective = if requested == Profile::Unknown {
+                        Profile::Raw
+                    } else {
+                        requested
+                    };
+                    for prepare in [false, true] {
+                        let before = s.clone();
+                        let p = if prepare {
+                            m::prepare_use(&s, &s, "n1", requested)
+                        } else {
+                            m::ordinary_use(&s, &s, "n1", requested)
+                        }
+                        .unwrap();
+                        assert_eq!(s, before, "planner changed input");
+                        assert_eq!(p.after.create_profile, desired);
+                        assert_eq!(p.after.epoch, s.epoch + u64::from(!prepare));
+                        assert_eq!(p.after.target, "n1");
+                        assert!(p.changed);
+                        assert_eq!(
+                            p.permission,
+                            if prepare {
+                                Permission::None
+                            } else {
+                                Permission::OrdinaryCredentials
+                            }
+                        );
+                        let u = p.after.authority();
+                        assert_eq!(u.profile, effective);
+                        assert_eq!(
+                            u.state,
+                            if effective == Profile::Raw {
+                                State::SealedRaw
+                            } else {
+                                State::ReadyFs
+                            }
+                        );
+                        assert_eq!(u.epoch, 0);
+                        assert!(u.op.is_empty() && u.node.is_empty() && u.target_nonce.is_empty());
+                        p.after.validate().unwrap();
+                        assert_no_nonfresh_initialization(&p.after);
+                        let retry = m::prepare_use(&p.after, &p.after, "n1", requested).unwrap();
+                        assert!(!retry.changed && retry.permission == Permission::None);
+                        assert_eq!(retry.after, p.after);
+                        let conflict = if effective == Profile::Raw {
+                            Profile::Ext4
+                        } else {
+                            Profile::Raw
+                        };
+                        assert!(m::prepare_use(&p.after, &p.after, "n1", conflict).is_err());
+                        assert!(m::ordinary_use(&p.after, &p.after, "n2", conflict).is_err());
+                    }
+                }
+            }
+        }
+    }
+    for desired in [Profile::Unknown, Profile::Raw] {
+        for state in [
+            State::FreshFs,
+            State::Reserved,
+            State::Started,
+            State::ReadyFs,
+        ] {
+            let mut s = vectors::snapshot(state);
+            s.create_profile = desired;
+            assert!(
+                s.validate().is_err(),
+                "{desired:?} {state:?} positive initialization"
+            );
+        }
+    }
+}
+
+#[test]
+fn prepare_same_target_preserves_epoch_and_ordinary_attach_still_advances() {
+    for state in [
+        State::Unknown,
+        State::SealedRaw,
+        State::FreshFs,
+        State::Reserved,
+        State::Started,
+        State::ReadyFs,
+    ] {
+        for maximum in [false, true] {
+            for profile in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+                for node in ["n1", "n2"] {
+                    let mut s = vectors::snapshot(state);
+                    if state == State::Unknown {
+                        s.create_profile = Profile::Ext4;
+                    }
+                    if maximum {
+                        s.epoch = u64::MAX;
+                        if matches!(state, State::Reserved | State::Started) {
+                            s.authority.as_mut().unwrap().epoch = u64::MAX;
+                        }
+                    }
+                    let before = s.clone();
+                    let requested = if profile == Profile::Unknown {
+                        Profile::Raw
+                    } else {
+                        profile
+                    };
+                    let compatible = (state == State::Unknown
+                        || s.authority().profile == requested)
+                        && (!matches!(state, State::Reserved | State::Started) || node == s.target);
+                    let ok = compatible && (!maximum || node == s.target);
+                    let result = m::prepare_use(&s, &s, node, profile);
+                    assert_eq!(
+                        result.is_ok(),
+                        ok,
+                        "{state:?} max{maximum} {profile:?} {node}: {result:?}"
+                    );
+                    assert_eq!(s, before);
+                    if !ok {
+                        continue;
+                    }
+                    let p = result.unwrap();
+                    assert_eq!(p.permission, Permission::None);
+                    assert_eq!(p.after.epoch, s.epoch + u64::from(node != s.target));
+                    assert_eq!(p.after.target, node);
+                    assert_eq!(p.after.create_profile, s.create_profile);
+                    assert_eq!(p.changed, state == State::Unknown || node != s.target);
+                    p.after.validate().unwrap();
+                    if state != State::Unknown {
+                        assert_eq!(p.after.authority, s.authority);
+                    }
+                    if node == s.target && state != State::Unknown {
+                        assert_eq!(p.after, s);
+                    }
+                    if matches!(state, State::Unknown | State::SealedRaw | State::ReadyFs) {
+                        let ordinary = m::ordinary_use(&s, &s, node, profile);
+                        if maximum {
+                            assert!(ordinary.is_err());
+                        } else {
+                            let ordinary = ordinary.unwrap();
+                            assert_eq!(ordinary.after.epoch, s.epoch + 1);
+                            assert_eq!(ordinary.permission, Permission::OrdinaryCredentials);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nonfresh_seal_compares_complete_expected_snapshot() {
+    let mut s = vectors::snapshot(State::Unknown);
+    s.create_profile = Profile::Ext4;
+    type SnapshotChange = (&'static str, fn(&mut m::Snapshot));
+    let changes: [SnapshotChange; 10] = [
+        ("desired", |e| e.create_profile = Profile::Raw),
+        ("revision", |e| e.revision += 1),
+        ("incarnation", |e| e.first_epoch -= 1),
+        ("epoch", |e| e.epoch += 1),
+        ("target", |e| e.target = "n2".into()),
+        ("creating", |e| e.creating = true),
+        ("deleting", |e| e.deleting = true),
+        ("tombstone", |e| e.tombstoned = true),
+        ("effective", |e| {
+            let u = e.authority.as_mut().unwrap();
+            u.profile = Profile::Raw;
+            u.state = State::SealedRaw;
+        }),
+        ("history", |e| {
+            e.authority.as_mut().unwrap().op = vectors::OP.into()
+        }),
+    ];
+    for (name, change) in changes {
+        let mut expected = s.clone();
+        change(&mut expected);
+        assert_eq!(
+            m::ordinary_use(&s, &expected, "n1", Profile::Ext4),
+            Err(m::Error::SnapshotChanged),
+            "{name}"
+        );
+        assert_eq!(
+            m::prepare_use(&s, &expected, "n1", Profile::Ext4),
+            Err(m::Error::SnapshotChanged),
+            "{name}"
+        );
+    }
 }

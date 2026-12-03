@@ -432,3 +432,184 @@ fn recreated_id_has_distinct_history_and_refuses_prior_incarnation_requests() {
     combined.extend_from_slice(new.history());
     assert_eq!(check(&combined).unwrap().starts, 2);
 }
+
+#[test]
+fn nonfresh_constructor_keeps_desired_identity_across_nodes_and_retries() {
+    for origin in [
+        Origin::ImportedVolume,
+        Origin::RestoredVolume,
+        Origin::ClonedVolume,
+        Origin::LegacyVolume,
+    ] {
+        for desired in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+            for requested in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+                let mut m = Model::new("v", desired, origin, 10, Mutation::None).unwrap();
+                assert_eq!(m.snapshot().create_profile, desired);
+                assert_eq!(
+                    (
+                        m.snapshot().authority().profile,
+                        m.snapshot().authority().state
+                    ),
+                    (Profile::Unknown, State::Unknown)
+                );
+                let Event::InitialAuthority {
+                    snapshot,
+                    origin: observed,
+                } = &m.history()[0]
+                else {
+                    panic!("initial event missing");
+                };
+                assert_eq!(*observed, origin);
+                assert_eq!(snapshot.create_profile, desired);
+                assert_eq!(m.prepare("n1", requested).unwrap(), Permission::None);
+                let sealed = m.snapshot().clone();
+                assert_eq!(sealed.create_profile, desired);
+                let u = sealed.authority();
+                assert_eq!(u.epoch, 0);
+                assert!(u.op.is_empty() && u.node.is_empty() && u.target_nonce.is_empty());
+                let expected = if requested == Profile::Ext4 {
+                    State::ReadyFs
+                } else {
+                    State::SealedRaw
+                };
+                assert_eq!(u.state, expected);
+                let nonce = vec![7; 32];
+                m.ordinary_attach("n1", requested, &nonce).unwrap();
+                assert!(m.public_start("n1", &nonce));
+                assert!(m.publish("n1"));
+                let before = m.snapshot().clone();
+                let history = m.history().to_vec();
+                assert_eq!(m.prepare("n1", requested).unwrap(), Permission::None);
+                assert_eq!(m.snapshot(), &before);
+                assert_eq!(m.history(), history);
+                m.prepare("n2", requested).unwrap();
+                m.ordinary_attach("n2", requested, &nonce).unwrap();
+                assert!(m.public_start("n2", &nonce));
+                assert!(m.publish("n2"));
+                let mut r = request(&m);
+                r.node = "n2".into();
+                let before = m.snapshot().clone();
+                let history = m.history().to_vec();
+                assert!(m.reserve(&r).is_err());
+                assert!(m.start(&r).is_err());
+                assert!(m.finish(&r).is_err());
+                let conflict = if requested == Profile::Ext4 {
+                    Profile::Raw
+                } else {
+                    Profile::Ext4
+                };
+                assert!(m.prepare("n2", conflict).is_err());
+                assert!(m.ordinary_attach("n2", conflict, &nonce).is_err());
+                assert_eq!(m.snapshot(), &before);
+                assert_eq!(m.history(), history);
+                assert_eq!(m.snapshot().create_profile, desired);
+                let c = check(m.history()).unwrap();
+                assert_eq!(
+                    (c.reserved, c.starts, c.ordinary, c.targets, c.exposures),
+                    (0, 0, 2, 2, 2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nonfresh_same_desired_ext4_regrant_is_caught_by_history_not_identity() {
+    for origin in [
+        Origin::ImportedVolume,
+        Origin::RestoredVolume,
+        Origin::ClonedVolume,
+        Origin::LegacyVolume,
+    ] {
+        for mutation in [Mutation::None, Mutation::RegrantFreshFs] {
+            let mut m = prepared(Profile::Ext4, origin, mutation);
+            assert_eq!(m.snapshot().create_profile, Profile::Ext4);
+            assert_eq!(m.snapshot().authority().state, State::ReadyFs);
+            let result = m.reserve(&request(&m));
+            if mutation == Mutation::None {
+                assert!(result.is_err());
+                let c = check(m.history()).unwrap();
+                assert_eq!((c.reserved, c.starts), (0, 0));
+            } else {
+                assert!(result.is_ok());
+                // The desired profile never changes, so an identity-only assertion would miss it.
+                for event in m.history() {
+                    if let Event::InitialAuthority { snapshot, .. }
+                    | Event::AuthorityCommitted { snapshot } = event
+                    {
+                        assert_eq!(snapshot.create_profile, Profile::Ext4);
+                    }
+                }
+                assert_eq!(check(m.history()).unwrap_err(), "NoRegrantFreshFs");
+            }
+        }
+    }
+}
+
+#[test]
+fn prepare_after_stale_fresh_read_preserves_live_normal_session() {
+    let mut m = Model::new(
+        "v",
+        Profile::Ext4,
+        Origin::NewEmptyVolume,
+        10,
+        Mutation::None,
+    )
+    .unwrap();
+    let controller_observation = m.snapshot().clone();
+    assert_eq!(controller_observation.authority().state, State::FreshFs);
+    m.prepare("n1", Profile::Ext4).unwrap();
+    m.reserve(&request(&m)).unwrap();
+    m.start(&request(&m)).unwrap();
+    m.finish(&request(&m)).unwrap();
+    let history_authority = m.snapshot().authority();
+    let nonce = vec![9; 32];
+    m.ordinary_attach("n1", Profile::Ext4, &nonce).unwrap();
+    assert!(m.public_start("n1", &nonce));
+    assert!(m.publish("n1"));
+    let before = m.snapshot().clone();
+    let events = m.history().to_vec();
+    let ordinary = m.ordinary.clone();
+    let public = m.public.clone();
+    // Prepare carries no stale expected epoch: it admits the currently authoritative ReadyFs.
+    assert_eq!(m.prepare("n1", Profile::Ext4).unwrap(), Permission::None);
+    assert_eq!(m.snapshot(), &before);
+    assert_eq!(m.history(), events);
+    assert_eq!(m.ordinary, ordinary);
+    assert_eq!(m.public, public);
+    assert_eq!(m.snapshot().authority(), history_authority);
+    assert!(m.publish("n1"), "retry deposed the live normal target");
+    let c = check(m.history()).unwrap();
+    assert_eq!(
+        (c.reserved, c.starts, c.ordinary, c.targets, c.exposures),
+        (1, 1, 1, 1, 2)
+    );
+}
+
+#[test]
+fn nonfresh_stale_seal_or_attach_plan_cannot_emit_effects() {
+    let mut m = Model::new(
+        "v",
+        Profile::Ext4,
+        Origin::ImportedVolume,
+        10,
+        Mutation::None,
+    )
+    .unwrap();
+    let plan = model::prepare_use(m.snapshot(), m.snapshot(), "n1", Profile::Ext4).unwrap();
+    assert_eq!(check(m.history()).unwrap().ordinary, 0);
+    m.commit(plan.clone()).unwrap();
+    let before = m.history().to_vec();
+    assert_eq!(m.commit(plan), Err(Error::SnapshotChanged));
+    assert_eq!(m.history(), before);
+    let stale = model::ordinary_use(m.snapshot(), m.snapshot(), "n1", Profile::Ext4).unwrap();
+    m.prepare("n2", Profile::Ext4).unwrap();
+    let before = m.history().to_vec();
+    assert_eq!(m.commit(stale), Err(Error::SnapshotChanged));
+    assert_eq!(m.history(), before);
+    let c = check(m.history()).unwrap();
+    assert_eq!(
+        (c.reserved, c.starts, c.ordinary, c.targets, c.exposures),
+        (0, 0, 0, 0, 0)
+    );
+}

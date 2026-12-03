@@ -517,9 +517,168 @@ pub fn generate() -> File {
             request(&s),
         );
     }
+    nonfresh_and_prepare_cases(&mut cases);
     File {
         version: 1,
         initial,
         cases,
+    }
+}
+
+fn nonfresh_and_prepare_cases(cases: &mut Vec<Row>) {
+    for (i, origin) in [
+        Origin::ImportedVolume,
+        Origin::RestoredVolume,
+        Origin::ClonedVolume,
+        Origin::LegacyVolume,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for desired in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+            let mut s = snapshot(State::Unknown);
+            s.create_profile = desired;
+            s.authority = Some(Authority::initial(desired, origin));
+            for requested in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+                for op in ["ordinary", "prepare"] {
+                    cases.push(row(
+                        &format!(
+                            "{op}_nonfresh_o{}_d{}_p{}",
+                            i + 1,
+                            desired as u8,
+                            requested as u8
+                        ),
+                        "nonfresh",
+                        op,
+                        s.clone(),
+                        s.clone(),
+                        "n1",
+                        requested,
+                        request(&s),
+                    ));
+                }
+            }
+            for op in ["reserve", "start", "finish"] {
+                cases.push(row(
+                    &format!("reject_nonfresh_{op}_o{}_d{}", i + 1, desired as u8),
+                    "nonfresh",
+                    op,
+                    s.clone(),
+                    s.clone(),
+                    "n1",
+                    Profile::Ext4,
+                    request(&s),
+                ));
+            }
+            for mode in [Profile::Raw, Profile::Ext4] {
+                let mut sealed = s.clone();
+                let u = sealed.authority.as_mut().unwrap();
+                u.profile = mode;
+                u.state = if mode == Profile::Raw {
+                    State::SealedRaw
+                } else {
+                    State::ReadyFs
+                };
+                for op in ["reserve", "start"] {
+                    cases.push(row(
+                        &format!(
+                            "reject_nonfresh_sealed_{op}_o{}_d{}_p{}",
+                            i + 1,
+                            desired as u8,
+                            mode as u8
+                        ),
+                        "nonfresh",
+                        op,
+                        sealed.clone(),
+                        sealed.clone(),
+                        "n1",
+                        mode,
+                        request(&sealed),
+                    ));
+                }
+                cases.push(row(
+                    &format!(
+                        "prepare_nonfresh_repeat_o{}_d{}_p{}",
+                        i + 1,
+                        desired as u8,
+                        mode as u8
+                    ),
+                    "nonfresh",
+                    "prepare",
+                    sealed.clone(),
+                    sealed.clone(),
+                    "n1",
+                    mode,
+                    request(&sealed),
+                ));
+                let conflict = if mode == Profile::Raw {
+                    Profile::Ext4
+                } else {
+                    Profile::Raw
+                };
+                cases.push(row(
+                    &format!(
+                        "reject_nonfresh_conflict_o{}_d{}_p{}",
+                        i + 1,
+                        desired as u8,
+                        mode as u8
+                    ),
+                    "nonfresh",
+                    "prepare",
+                    sealed.clone(),
+                    sealed.clone(),
+                    "n1",
+                    conflict,
+                    request(&sealed),
+                ));
+            }
+        }
+    }
+    let mut shapes = vec![];
+    for state in [
+        State::Unknown,
+        State::SealedRaw,
+        State::FreshFs,
+        State::Reserved,
+        State::Started,
+        State::ReadyFs,
+    ] {
+        shapes.push((format!("state{}", state as u8), snapshot(state)));
+    }
+    for desired in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+        let mut s = snapshot(State::Unknown);
+        s.create_profile = desired;
+        let u = s.authority.as_mut().unwrap();
+        u.profile = Profile::Ext4;
+        u.state = State::ReadyFs;
+        shapes.push((format!("sealedfs_d{}", desired as u8), s));
+    }
+    for (name, base) in shapes {
+        for maximum in [false, true] {
+            let mut s = base.clone();
+            if maximum {
+                s.epoch = u64::MAX;
+                if matches!(s.authority().state, State::Reserved | State::Started) {
+                    s.authority.as_mut().unwrap().epoch = u64::MAX;
+                }
+            }
+            for profile in [Profile::Unknown, Profile::Raw, Profile::Ext4] {
+                for node in ["n1", "n2"] {
+                    cases.push(row(
+                        &format!(
+                            "prepare_retry_{name}_max{maximum}_p{}_{node}",
+                            profile as u8
+                        ),
+                        "prepare_retry",
+                        "prepare",
+                        s.clone(),
+                        s.clone(),
+                        node,
+                        profile,
+                        request(&s),
+                    ));
+                }
+            }
+        }
     }
 }

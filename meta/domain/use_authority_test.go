@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"reflect"
@@ -111,6 +112,7 @@ func TestInitializationSharedVectors(t *testing.T) {
 	for _, c := range file.Cases {
 		t.Run(c.Name, func(t *testing.T) {
 			families[c.Family]++
+			assertNonfreshAndPrepareVector(t, c)
 			if c.Family == "mode" {
 				state := c.Before.Authority.State
 				requested := c.Profile
@@ -189,7 +191,10 @@ func TestInitializationSharedVectors(t *testing.T) {
 			t.Fatalf("missing family %s: %d", family, families[family])
 		}
 	}
-	if len(file.Cases) < 150 {
+	if families["nonfresh"] != 204 || families["prepare_retry"] != 108 {
+		t.Fatalf("U3a fixture coverage: nonfresh%d prepare_retry%d", families["nonfresh"], families["prepare_retry"])
+	}
+	if len(file.Cases) < 468 {
 		t.Fatalf("too few planner cases: %d", len(file.Cases))
 	}
 }
@@ -401,5 +406,257 @@ func TestInitializationPermanentHistoryAndSettledReplays(t *testing.T) {
 	}
 	if _, err = PlanReserveInitialization(p.After, p.After, initializationInput(p.After)); err == nil {
 		t.Fatal("recognized existing filesystem acquired format authority")
+	}
+}
+
+func TestNonfreshDesiredIdentitySurvivesEffectiveSeal(t *testing.T) {
+	for _, origin := range []UseOrigin{UseImportedVolume, UseRestoredVolume, UseClonedVolume, UseLegacyVolume} {
+		for _, desired := range []UseProfile{UseProfileUnknown, UseProfileRaw, UseProfileExt4} {
+			for _, missing := range []bool{false, true} {
+				t.Run(fmt.Sprintf("origin%d/desired%d/missing%t", origin, desired, missing), func(t *testing.T) {
+					u, err := InitialUse(desired, origin)
+					if err != nil {
+						t.Fatal(err)
+					}
+					s := initializationSnapshot(UseUnknown)
+					s.CreateProfile, s.Use = desired, &u
+					if missing {
+						s.Use = nil
+					}
+					if err := s.validate(); err != nil {
+						t.Fatalf("nonfresh desired identity rejected: %v", err)
+					}
+					if a := s.authority(); a.Profile != UseProfileUnknown || a.State != UseUnknown || a.Operation != "" || a.Node != "" || a.Epoch != 0 || len(a.TargetNonce) != 0 {
+						t.Fatalf("nonfresh history: %+v", a)
+					}
+					assertNoInitializationPlan(t, s)
+					for _, requested := range []UseProfile{UseProfileUnknown, UseProfileRaw, UseProfileExt4} {
+						wantProfile, wantState := UseProfileRaw, UseSealedRaw
+						if requested == UseProfileExt4 {
+							wantProfile, wantState = UseProfileExt4, UseReadyFs
+						}
+						for _, prepare := range []bool{false, true} {
+							before := cloneUseSnapshot(s)
+							var p UsePlan
+							if prepare {
+								p, err = PlanPrepareUse(s, s, "n1", requested)
+							} else {
+								p, err = PlanOrdinaryUse(s, s, "n1", requested)
+							}
+							if err != nil {
+								t.Fatalf("request%d prepare%t: %v", requested, prepare, err)
+							}
+							wantEpoch, wantPermission := s.Epoch+1, UseOrdinaryCredentials
+							if prepare {
+								wantEpoch, wantPermission = s.Epoch, UseNoPermission
+							}
+							a := p.After.Use
+							if !p.Changed || p.Permission != wantPermission || p.After.Epoch != wantEpoch || p.After.Target != "n1" || p.After.CreateProfile != desired || a.Profile != wantProfile || a.State != wantState || a.Epoch != 0 || a.Operation != "" || a.Node != "" || len(a.TargetNonce) != 0 {
+								t.Fatalf("seal request%d prepare%t: %+v authority %+v", requested, prepare, p, a)
+							}
+							if err := p.After.validate(); err != nil {
+								t.Fatalf("seal not a valid subsequent snapshot: %v", err)
+							}
+							if !equalUseSnapshot(s, before) {
+								t.Fatal("seal mutated input")
+							}
+							assertNoInitializationPlan(t, p.After)
+							retry, err := PlanPrepareUse(p.After, p.After, "n1", requested)
+							if err != nil || retry.Changed || retry.Permission != UseNoPermission || !equalUseSnapshot(retry.After, p.After) {
+								t.Fatalf("Prepare retry %+v %v", retry, err)
+							}
+							conflict := UseProfileExt4
+							if wantProfile == UseProfileExt4 {
+								conflict = UseProfileRaw
+							}
+							if q, err := PlanPrepareUse(p.After, p.After, "n1", conflict); err == nil || q.Changed || q.Permission != UseNoPermission {
+								t.Fatal("Prepare changed permanent seal")
+							}
+							if q, err := PlanOrdinaryUse(p.After, p.After, "n2", conflict); err == nil || q.Changed || q.Permission != UseNoPermission {
+								t.Fatal("new node changed permanent seal")
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+	for _, desired := range []UseProfile{UseProfileUnknown, UseProfileRaw} {
+		for _, state := range []UseState{UseFreshFs, UseReserved, UseStarted, UseReadyFs} {
+			s := initializationSnapshot(state)
+			s.CreateProfile = desired
+			if s.validate() == nil {
+				t.Fatalf("desired%d accepted positive initialization state%d", desired, state)
+			}
+		}
+	}
+}
+
+func assertNoInitializationPlan(t *testing.T, s UseSnapshot) {
+	t.Helper()
+	r := initializationInput(s)
+	r.Node = s.Target
+	before := cloneUseSnapshot(s)
+	for name, fn := range map[string]func(UseSnapshot, UseSnapshot, InitializationInput) (UsePlan, error){"reserve": PlanReserveInitialization, "start": PlanStartInitialization, "finish": PlanFinishInitialization} {
+		p, err := fn(s, s, r)
+		if err == nil || p.Permission != UseNoPermission || p.Changed {
+			t.Fatalf("nonfresh %s granted %+v %v", name, p, err)
+		}
+		if !equalUseSnapshot(s, before) {
+			t.Fatalf("%s mutated input", name)
+		}
+	}
+}
+
+func TestPrepareSameTargetAdmissionAndEpochBoundaries(t *testing.T) {
+	for _, state := range []UseState{UseUnknown, UseSealedRaw, UseFreshFs, UseReserved, UseStarted, UseReadyFs} {
+		for _, maximum := range []bool{false, true} {
+			for _, profile := range []UseProfile{UseProfileUnknown, UseProfileRaw, UseProfileExt4} {
+				for _, node := range []string{"n1", "n2"} {
+					t.Run(fmt.Sprintf("state%d/max%t/profile%d/%s", state, maximum, profile, node), func(t *testing.T) {
+						s := initializationSnapshot(state)
+						if state == UseUnknown {
+							s.CreateProfile = UseProfileExt4
+						}
+						if maximum {
+							s.Epoch = ^uint64(0)
+							if state == UseReserved || state == UseStarted {
+								s.Use.Epoch = s.Epoch
+							}
+						}
+						saved := cloneUseSnapshot(s)
+						wantProfile := profile
+						if wantProfile == UseProfileUnknown {
+							wantProfile = UseProfileRaw
+						}
+						compatible := state == UseUnknown || s.Use.Profile == wantProfile
+						if state == UseReserved || state == UseStarted {
+							compatible = compatible && node == s.Target
+						}
+						wantOK := compatible && (!maximum || node == s.Target)
+						p, err := PlanPrepareUse(s, s, node, profile)
+						if (err == nil) != wantOK {
+							t.Fatalf("accepted%t want%t: %+v %v", err == nil, wantOK, p, err)
+						}
+						if !equalUseSnapshot(s, saved) {
+							t.Fatal("Prepare mutated input")
+						}
+						if !wantOK {
+							if p.Changed || p.Permission != UseNoPermission {
+								t.Fatal("refusal has effects")
+							}
+							return
+						}
+						wantEpoch := s.Epoch
+						if node != s.Target {
+							wantEpoch++
+						}
+						if p.Permission != UseNoPermission || p.After.Epoch != wantEpoch || p.After.Target != node || p.After.CreateProfile != s.CreateProfile || p.Changed != (state == UseUnknown || node != s.Target) {
+							t.Fatalf("Prepare result %+v", p)
+						}
+						if state != UseUnknown && !reflect.DeepEqual(p.After.Use, s.Use) {
+							t.Fatal("Prepare rewrote retained authority/history")
+						}
+						if err := p.After.validate(); err != nil {
+							t.Fatalf("invalid prepared snapshot: %v", err)
+						}
+						if node == s.Target && state != UseUnknown && !equalUseSnapshot(s, p.After) {
+							t.Fatal("same-target Prepare was not a complete no-op")
+						}
+						if state == UseUnknown || state == UseSealedRaw || state == UseReadyFs {
+							q, err := PlanOrdinaryUse(s, s, node, profile)
+							if maximum {
+								if err == nil || q.Changed || q.Permission != UseNoPermission {
+									t.Fatal("ordinary Attach reused exhausted epoch")
+								}
+							} else if err != nil || q.After.Epoch != s.Epoch+1 || q.Permission != UseOrdinaryCredentials {
+								t.Fatalf("ordinary Attach no longer advances: %+v %v", q, err)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestNonfreshSealUsesCompleteExpectedSnapshot(t *testing.T) {
+	s := initializationSnapshot(UseUnknown)
+	s.CreateProfile = UseProfileExt4
+	for name, mutate := range map[string]func(*UseSnapshot){
+		"desired":     func(e *UseSnapshot) { e.CreateProfile = UseProfileRaw },
+		"revision":    func(e *UseSnapshot) { e.Revision++ },
+		"incarnation": func(e *UseSnapshot) { e.FirstEpoch-- },
+		"epoch":       func(e *UseSnapshot) { e.Epoch++ },
+		"target":      func(e *UseSnapshot) { e.Target = "n2" },
+		"creating":    func(e *UseSnapshot) { e.Creating = true },
+		"deleting":    func(e *UseSnapshot) { e.Deleting = true },
+		"tombstone":   func(e *UseSnapshot) { e.Tombstoned = true },
+		"effective":   func(e *UseSnapshot) { e.Use.Profile = UseProfileRaw; e.Use.State = UseSealedRaw },
+		"history":     func(e *UseSnapshot) { e.Use.Operation = initOperation },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := cloneUseSnapshot(s)
+			mutate(&e)
+			before := cloneUseSnapshot(s)
+			for _, fn := range []func(UseSnapshot, UseSnapshot, string, UseProfile) (UsePlan, error){PlanOrdinaryUse, PlanPrepareUse} {
+				p, err := fn(s, e, "n1", UseProfileExt4)
+				if err == nil || p.Changed || p.Permission != UseNoPermission || !equalUseSnapshot(s, before) {
+					t.Fatalf("stale full snapshot changed/granted: %+v %v", p, err)
+				}
+			}
+		})
+	}
+}
+
+func assertNonfreshAndPrepareVector(t *testing.T, c initVector) {
+	t.Helper()
+	if c.Family != "nonfresh" && c.Family != "prepare_retry" {
+		return
+	}
+	u := c.Before.Authority
+	requested := c.Profile
+	if requested == UseProfileUnknown {
+		requested = UseProfileRaw
+	}
+	compatible := u.State == UseUnknown || u.Profile == requested
+	if (u.State == UseReserved || u.State == UseStarted) && c.Node != c.Before.Target {
+		compatible = false
+	}
+	wantOK := compatible
+	if c.Op != "ordinary" && c.Op != "prepare" {
+		wantOK = false
+	}
+	if c.Op == "prepare" && c.Before.Epoch == ^uint64(0) && c.Node != c.Before.Target {
+		wantOK = false
+	}
+	if c.OK != wantOK {
+		t.Fatalf("independent U3a admission expectation: %+v", c)
+	}
+	if !wantOK {
+		return
+	}
+	wantEpoch, wantPermission := c.Before.Epoch, UseNoPermission
+	if c.Op == "ordinary" {
+		wantEpoch++
+		wantPermission = UseOrdinaryCredentials
+	} else if c.Node != c.Before.Target {
+		wantEpoch++
+	}
+	wantChanged := c.Op == "ordinary" || c.Node != c.Before.Target || u.State == UseUnknown
+	if c.Permission != wantPermission || c.Changed != wantChanged || c.After.Epoch != wantEpoch || c.After.Target != c.Node || c.After.CreateProfile != c.Before.CreateProfile {
+		t.Fatalf("independent U3a effect expectation: %+v", c)
+	}
+	if u.State == UseUnknown {
+		wantState := UseSealedRaw
+		if requested == UseProfileExt4 {
+			wantState = UseReadyFs
+		}
+		a := c.After.Authority
+		if a.Profile != requested || a.State != wantState || a.Epoch != 0 || a.Operation != "" || a.Node != "" || len(a.TargetNonce) != 0 {
+			t.Fatal("independent seal/history expectation")
+		}
+	} else if !reflect.DeepEqual(c.After.Authority, u) {
+		t.Fatal("Prepare rewrote permanent history")
 	}
 }

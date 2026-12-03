@@ -2795,11 +2795,15 @@ func TestGeometryUnsupportedStoredVolumesStayUnchanged(t *testing.T) {
 		for _, x := range []struct {
 			name string
 			v, c uint64
+			r    uint32
 		}{
-			{"zero-chunk", mib, 0}, {"zero-volume", 0, mib}, {"partial", mib + 4096, mib}, {"old-huge-chunk", 2 << 30, 2 << 30}, {"old-budget", 65536 * mib, mib}, {"max-u64", ^uint64(0), mib},
+			{"zero-chunk", mib, 0, 1}, {"zero-volume", 0, mib, 1}, {"partial", mib + 4096, mib, 1}, {"old-huge-chunk", 2 << 30, 2 << 30, 1}, {"old-budget", 65536 * mib, mib, 1}, {"max-u64", ^uint64(0), mib, 1},
+			{"prior-cap-rf1", 5137 * mib, mib, 1}, {"prior-cap-rf2", 3881 * mib, mib, 2},
+			{"prior-cap-rf3", 3119 * mib, mib, 3}, {"prior-cap-rf4", 2607 * mib, mib, 4},
+			{"prior-cap-rf5", 2239 * mib, mib, 5},
 		} {
 			t.Run(x.name, func(t *testing.T) {
-				h := domain.Header{ID: "v", SizeBytes: x.v, ChunkBytes: x.c, Replicas: 1, MinISR: 1, Epoch: 7, FirstEpoch: 1, Target: "a"}
+				h := domain.Header{ID: "v", SizeBytes: x.v, ChunkBytes: x.c, Replicas: x.r, MinISR: 1, Epoch: 7, FirstEpoch: 1, Target: "a"}
 				writeTestHeader(t, backend, h)
 				before, _, _ := backend.Get(ctx, volumeKey("v"))
 				store.reset()

@@ -146,3 +146,38 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod initialization_budget_tests {
+    use super::*;
+
+    #[test]
+    fn initialization_budget_caps_and_prior_maxima_at_every_chunk_size() {
+        for (rf, n, one, bound, next) in [
+            (1, 5136, 3888, 4194048, 4194864),
+            (2, 3880, 4152, 4193472, 4194552),
+            (3, 3118, 4416, 4193664, 4195008),
+            (4, 2606, 4680, 4193520, 4195128),
+            (5, 2238, 4944, 4192608, 4194480),
+        ] {
+            for (chunks, expected) in [(1, one), (n, bound), (n + 1, next)] {
+                assert_eq!(metadata_bound(chunks, rf).unwrap(), expected);
+            }
+            assert!(bound <= 4194304 && next > 4194304);
+            for power in 20..=30 {
+                let chunk = 1u64 << power;
+                for min_isr in [1, rf] {
+                    let g = validate(n * chunk, chunk, rf, min_isr).unwrap();
+                    assert_eq!(u64::from(g.chunks), n);
+                    assert_eq!(u64::from(g.blocks_per_chunk), chunk / 4096);
+                    assert!(validate((n + 1) * chunk, chunk, rf, min_isr).is_err());
+                }
+                assert_eq!(
+                    u64::from(validate_scalar((n + 1) * chunk, chunk).unwrap().chunks),
+                    n + 1
+                );
+                assert_eq!(validate_scalar(65536 * chunk, chunk).unwrap().chunks, 65536);
+            }
+        }
+    }
+}
