@@ -253,8 +253,9 @@ and three omission controls on rhythm. Its fake sysfs/path mapping and zero-tool
 qualify actual ublk lifetime, mounts, raw restart or the blocked storage campaigns; full details
 and confirmed scratch cleanup are in the same preflight record.
 
-No shared-lab storage or real-device campaign has run for this implementation. Local fake-backend,
-temporary-file, injected-fact and model tests do not qualify the following gates:
+No replicated-storage, ublk lifecycle or performance campaign has run for this implementation.
+The comparison subset and local fake-backend, temporary-file, injected-fact and model tests
+do not qualify the following complete gates:
 
 | Gate | State |
 |---|---|
@@ -934,3 +935,31 @@ Validation evidence: /tmp/15-round3-handback.txt records 100 focused normal, 100
 Coverage checkpoints: C code/security advance from 842420b506c9abec0a8854d814218a4bb18c19c8 to 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a, per /tmp/15-review-r3-C-code.txt and /tmp/15-review-r3-C-security.txt. A/B2 carry complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8; B1/D/E at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8; W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. Their unaffected source contracts are carried, not re-audited. Evidence-only transcription does not reopen its own review.
 
 Qualification limits: this PASS remains local conformance with approved physical qualification pending. No lab, SSH/VM, fio, block/loop, mount, physical clock, kernel or performance result was produced or claimed by this rerun. #15 remains open pending those gates.
+
+## Lab increment — CSI kernel comparisons
+
+The requested lab preflight and independent kernel comparison evidence are recorded in
+`lab-preflight-2026-12-03.md`. Storage campaigns are blocked before deployment by the absence
+of an admitted physical deployment and identified scratch devices. No clock qualification,
+ublk lifetime/restart or performance gate is claimed.
+
+### D lab review, round 1
+
+One fresh reviewer completed both code and security focuses on
+`7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8..194f2e7350487d4b08e5bf891aa588a7d7e01c2c`,
+restricted to the changed D path `control/csi/device_linux_test.go`. Code and security coverage
+advance to `194f2e7350487d4b08e5bf891aa588a7d7e01c2c`; all other part checkpoints carry.
+Security is CLEAR. Code reports one Low, **D-LAB-01**: the inherited fake's detach counter
+increments only for its configured volume, which is empty in this fixture, so the new
+zero-detach assertion misses calls. The fix is confined to the test's unconditional call
+recorder and its control; production code is unchanged. Review: `/tmp/15-review-lab-D.txt`.
+The next review covers only this completed checkpoint to the committed fix head.
+
+A fresh implementer changed only the Linux test: an unconditional detach-call recorder wraps
+the fixture's dataplane, with an ordinary control proving both `v` and foreign `w` calls are
+observed even when the inherited counter stays zero. Omitting the recorder fails that control.
+CSI package/race/vet and formatting/diff checks pass; the corrected binary passes the 20 native
+comparison cases and the ordinary control. Its own read-only loops/backings and remote scratch
+are removed, with the original snap-loop inventory unchanged. Evidence:
+`/tmp/flaminio-15-csi-root-loop-detach-handback.txt`. Production code and comparator expectations
+are unchanged; prior full checks and the three comparison-omission controls carry forward.

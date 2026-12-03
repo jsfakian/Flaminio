@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,36 @@ type rootLoopDevice struct {
 	path, backing, alias string
 	rdev                 deviceNumber
 	diskseq              uint64
+}
+
+// Record every requested volume, even when the embedded fake has no attachment.
+type rootLoopDetachRecorder struct {
+	Dataplane
+	detachedVolumes []string
+}
+
+func (d *rootLoopDetachRecorder) Detach(ctx context.Context, volume string) error {
+	d.detachedVolumes = append(d.detachedVolumes, volume)
+	return d.Dataplane.Detach(ctx, volume)
+}
+
+func TestRootLoopDetachRecorderRecordsUnattachedVolumes(t *testing.T) {
+	base := &identityDataplane{}
+	dp := &rootLoopDetachRecorder{Dataplane: base}
+	n := seededProofNode(dp, nil, "v")
+	want := []string{"v", "w"}
+	for _, volume := range want {
+		if err := n.Dataplane.Detach(context.Background(), volume); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(dp.detachedVolumes, want) {
+		t.Fatalf("detach calls=%v want=%v", dp.detachedVolumes, want)
+	}
+	// This fixture reproduces the old counter's blind spot for both volumes.
+	if base.detaches != 0 {
+		t.Fatalf("unattached fake counted %d detaches", base.detaches)
+	}
 }
 
 func rootLoopDevices(t *testing.T) []rootLoopDevice {
@@ -319,7 +350,8 @@ func TestHostMounterRootLoopIdentityComparisons(t *testing.T) {
 				mnt.mounts[target] = pathB
 			}
 			dp := &identityDataplane{identities: []DeviceIdentity{first, next}}
-			n := seededProofNode(dp, mnt, "v")
+			detaches := &rootLoopDetachRecorder{Dataplane: dp}
+			n := seededProofNode(detaches, mnt, "v")
 			var err error
 			if name == "foreign-block-mount" {
 				_, err = n.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v", StagingTargetPath: stage, TargetPath: target, VolumeCapability: blockCap()})
@@ -336,8 +368,8 @@ func TestHostMounterRootLoopIdentityComparisons(t *testing.T) {
 			if fs.fstats != wantOpens || fs.diskseqs != wantSeqs {
 				t.Errorf("syscall reachability: fstat=%d want=%d BLKGETDISKSEQ=%d want=%d", fs.fstats, wantOpens, fs.diskseqs, wantSeqs)
 			}
-			if mnt.probes+mnt.formats+mnt.mountCalls+mnt.unmountCalls != 0 || len(mnt.fs) != 0 || dp.detaches != 0 {
-				t.Errorf("unexpected effects: probe=%d format=%d mount/bind=%d unmount=%d detach=%d", mnt.probes, mnt.formats, mnt.mountCalls, mnt.unmountCalls, dp.detaches)
+			if mnt.probes+mnt.formats+mnt.mountCalls+mnt.unmountCalls != 0 || len(mnt.fs) != 0 || len(detaches.detachedVolumes) != 0 {
+				t.Errorf("unexpected effects: probe=%d format=%d mount/bind=%d unmount=%d detach volumes=%v", mnt.probes, mnt.formats, mnt.mountCalls, mnt.unmountCalls, detaches.detachedVolumes)
 			}
 			if name == "foreign-filesystem-mount" && (len(mnt.mounts) != 1 || mnt.mounts[stage] != pathB) || name == "foreign-block-mount" && (len(mnt.mounts) != 1 || mnt.mounts[target] != pathB) || !strings.HasPrefix(name, "foreign-") && len(mnt.mounts) != 0 {
 				t.Errorf("mount context changed: %v", mnt.mounts)

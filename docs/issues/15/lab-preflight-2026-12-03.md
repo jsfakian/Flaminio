@@ -61,12 +61,16 @@ No complete storage qualification gate is satisfied. PR #109 remains draft.
 
 The clock-independent CSI identity comparisons ran on rhythm's actual Linux 7.0.0-43 kernel
 at 07:04 UTC. All **20 cases passed**; three isolated omission controls failed as intended
-(sysfs/rdev, diskseq and repeated-generation comparison). The opt-in addition is confined to
+(sysfs/rdev, diskseq and repeated-generation comparison). Review D-LAB-01 found that the
+fixture's inherited detach counter could miss calls; an unconditional recorder fixes that
+test assertion. The corrected fixture passed all **20 cases again at 07:16 UTC**, plus an
+ordinary control recording both `v` and `w` detach requests. Omitting the
+recorder fails that control as intended. The opt-in addition is confined to
 `control/csi/device_linux_test.go`; the normal package, race and vet checks pass.
 
 The fixture allocated two new 1 MiB read-only loop backings, verified BLKROGET=1 and actual
-rdev/diskseq, and used real lstat/open/fstat/BLKGETDISKSEQ. The normal run used its own loops
-4/5, rdev 7:4/7:5, diskseq 34/35. Expected refusal codes, required syscall/repeated-info
+rdev/diskseq, and used real lstat/open/fstat/BLKGETDISKSEQ. The corrected run used its own loops
+4/5, rdev 7:4/7:5, diskseq 50/51. Expected refusal codes, required syscall/repeated-info
 reachability, closed pins and zero probe/format/mount/bind/unmount/detach effects were checked.
 Foreign mount contexts were simulated and preserved.
 
@@ -81,9 +85,14 @@ All own loop associations and remote scratch were removed. Original snap loops 0
 unchanged. The initial lazy-detach observation and retained backing were resolved before
 cleanup; no existing block device or mount was changed.
 
-Test source SHA-256: `1fca24a65751396afa250ef29d36ca56d3246e1f73755f94a3872c18b9778e57`.
-Native test binary SHA-256: `6ac21007685b198087c3b02159f67175d6300617cc2bdf251766144fb2cffac1`.
-Full case/control/cleanup evidence: `/tmp/flaminio-15-csi-root-loop-handback.txt` and
+Corrected test source SHA-256: `b850faa168f67fe7231ecee6689044aeb0473151785b3279e9d3760479e283d7`.
+Corrected native binary SHA-256: `c489516c4fe1b74529f63f166acc4bc1041d8b4c49eb59bfc64959a0f6014df7`.
+Final case/control/cleanup evidence: `/tmp/flaminio-15-csi-root-loop-detach-handback.txt`,
+`/tmp/flaminio-15-csi-root-loop-detach-native.log` and
+`/tmp/flaminio-15-csi-root-loop-detach-control.log`. The final runner compared the original
+loop inventory byte-for-byte, confirmed empty own scratch, and removed its entire remote
+directory. Earlier comparator/control evidence remains in
+`/tmp/flaminio-15-csi-root-loop-handback.txt` and
 `/tmp/flaminio-15-csi-root-loop-{nodev-adjusted,controls,final-cleanup}.log`.
 
 Local diagnostic logs: `/tmp/flaminio-15-lab-release.log`,
