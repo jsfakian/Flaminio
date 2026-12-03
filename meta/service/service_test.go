@@ -66,6 +66,7 @@ type headerHistory struct {
 	client    *clientv3.Client
 	mu        sync.Mutex
 	revisions map[int64]bool
+	values    map[int64][]byte
 }
 
 func headerHistoryBackends(t *testing.T, key string, f func(*testing.T, *headerHistory)) {
@@ -91,6 +92,10 @@ func (h *headerHistory) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) 
 			if op.Key == h.key && !op.Delete {
 				h.mu.Lock()
 				h.revisions[rev] = true
+				if h.values == nil {
+					h.values = make(map[int64][]byte)
+				}
+				h.values[rev] = bytes.Clone(op.Value)
 				h.mu.Unlock()
 			}
 		}

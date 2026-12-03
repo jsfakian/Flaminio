@@ -35,6 +35,22 @@ fn shared_vectors() {
     for c in &file.cases {
         *families.entry(c.family.as_str()).or_insert(0) += 1;
         assert_nonfresh_prepare_vector(c);
+        if c.family == "ordinary_admission" {
+            let state = c.before.authority.as_ref().unwrap().state;
+            let mode = if c.profile == 0 { 1 } else { c.profile };
+            let want = c.node == c.before.target
+                && (state == 0 || state == 1 && mode == 1 || state == 5 && mode == 2);
+            assert_eq!(
+                c.ok, want,
+                "{} independent ordinary admission table",
+                c.name
+            );
+            assert_eq!(c.permission, 0);
+            assert_eq!(c.changed, want && state == 0);
+            assert_eq!(c.after.epoch, c.before.epoch);
+            assert_eq!(c.after.target, c.before.target);
+            assert_eq!(c.after.create_profile, c.before.create_profile);
+        }
         if c.name.starts_with("reject_") {
             assert!(!c.ok, "{} unexpectedly accepted", c.name);
             assert!(
@@ -69,6 +85,7 @@ fn shared_vectors() {
     }
     assert_eq!(families["nonfresh"], 204);
     assert_eq!(families["prepare_retry"], 108);
+    assert_eq!(families["ordinary_admission"], 108);
     for (name, permission, state, epoch, changed) in [
         ("reserve_wins", 2, 3, 12, true),
         ("reserve_recovers", 2, 3, 12, false),

@@ -131,6 +131,8 @@ func TestInitializationSharedVectors(t *testing.T) {
 			switch c.Op {
 			case "ordinary":
 				p, err = PlanOrdinaryUse(s, e, c.Node, c.Profile)
+			case "ordinary_admission":
+				p, err = PlanOrdinaryAdmission(s, e, c.Node, c.Profile)
 			case "prepare":
 				p, err = PlanPrepareUse(s, e, c.Node, c.Profile)
 			case "reserve":
@@ -149,6 +151,17 @@ func TestInitializationSharedVectors(t *testing.T) {
 			}
 			if (err == nil) != c.OK {
 				t.Fatalf("ok=%v want%v: %v", err == nil, c.OK, err)
+			}
+			if c.Family == "ordinary_admission" {
+				state := s.Use.State
+				mode := c.Profile
+				if mode == UseProfileUnknown {
+					mode = UseProfileRaw
+				}
+				want := c.Node == s.Target && (state == UseUnknown || state == UseSealedRaw && mode == UseProfileRaw || state == UseReadyFs && mode == UseProfileExt4)
+				if c.OK != want || c.Permission != UseNoPermission || c.After.Epoch != c.Before.Epoch || c.After.Target != c.Before.Target || c.After.CreateProfile != c.Before.CreateProfile || c.Changed != (want && state == UseUnknown) {
+					t.Fatalf("independent ordinary admission table: %+v", c)
+				}
 			}
 			if err != nil {
 				if p.Changed || p.Permission != UseNoPermission {
@@ -193,6 +206,9 @@ func TestInitializationSharedVectors(t *testing.T) {
 	}
 	if families["nonfresh"] != 204 || families["prepare_retry"] != 108 {
 		t.Fatalf("U3a fixture coverage: nonfresh%d prepare_retry%d", families["nonfresh"], families["prepare_retry"])
+	}
+	if families["ordinary_admission"] != 108 {
+		t.Fatalf("ordinary admission vectors: %d", families["ordinary_admission"])
 	}
 	if len(file.Cases) < 468 {
 		t.Fatalf("too few planner cases: %d", len(file.Cases))

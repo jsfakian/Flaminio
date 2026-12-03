@@ -150,6 +150,7 @@ fn row(
 ) -> Row {
     let result = match op {
         "ordinary" => m::ordinary_use(&s, &e, node, profile),
+        "ordinary_admission" => m::ordinary_admission(&s, &e, node, profile),
         "prepare" => m::prepare_use(&s, &e, node, profile),
         "reserve" => m::reserve(&s, &e, &r),
         "get" => m::get(&s, &e, &r),
@@ -671,6 +672,19 @@ fn nonfresh_and_prepare_cases(cases: &mut Vec<Row>) {
                         ),
                         "prepare_retry",
                         "prepare",
+                        s.clone(),
+                        s.clone(),
+                        node,
+                        profile,
+                        request(&s),
+                    ));
+                    cases.push(row(
+                        &format!(
+                            "ordinary_admission_{name}_max{maximum}_p{}_{node}",
+                            profile as u8
+                        ),
+                        "ordinary_admission",
+                        "ordinary_admission",
                         s.clone(),
                         s.clone(),
                         node,

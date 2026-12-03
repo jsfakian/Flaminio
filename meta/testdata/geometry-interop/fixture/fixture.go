@@ -17,6 +17,27 @@ func VolumeID(r int) string {
 }
 func NodeID(i int) string { s := fmt.Sprintf("n%d-", i); return s + strings.Repeat("x", 128-len(s)) }
 
+const InitializationOperation = "12345678-1234-4234-8234-123456789abc"
+
+func InitializationVolumeID(r int) string {
+	s := fmt.Sprintf("initialization-r%d-", r)
+	return s + strings.Repeat("x", 128-len(s))
+}
+
+// InitializationVolume retains every maximum-width identity field. Its real RPC flow can
+// reserve at MAX-1 and attach normally at MAX, while all epochs occupy ten wire bytes.
+func InitializationVolume(r int) *domain.Volume {
+	v := Volume(r)
+	v.ID = InitializationVolumeID(r)
+	v.FirstEpoch, v.Epoch = ^uint64(0)-3, ^uint64(0)-2
+	v.AdmissionGeneration = 1<<63 - 1
+	v.CreateSpec.UseProfile = domain.UseProfileExt4
+	v.CreateSpec.PreferNode = NodeID(0)
+	v.CreateSpec.Domain, v.CreateSpec.Policy = domain.DomainZone, domain.PolicyBestEffort
+	v.Use = &domain.UseAuthority{Schema: 1, Profile: domain.UseProfileExt4, State: domain.UseFreshFs}
+	return v
+}
+
 // Volume is the largest legal chunk/member shape, including temporary move growth.
 // Epoch is one below max so the real Attach RPC can reach max without overflow.
 func Volume(r int) *domain.Volume {
