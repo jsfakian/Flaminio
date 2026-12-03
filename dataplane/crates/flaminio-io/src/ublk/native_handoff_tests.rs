@@ -989,13 +989,17 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
                 }),
             );
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while attempts.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
+        // The callback owns the only sender. Disconnection proves the worker completed
+        // the faulting guard and cannot publish a late answer.
+        assert!(
+            matches!(
+                answers.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "guarded metadata worker did not stop without a callback"
+        );
         assert!(attempts.load(Ordering::SeqCst) >= 3);
         assert!(!domain.status().is_healthy());
-        assert!(answers.try_recv().is_err());
         assert!(
             spare.accept().is_err(),
             "quarantined endpoint fallback contacted another server"
