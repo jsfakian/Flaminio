@@ -872,3 +872,18 @@ Round-3 review starts from C's completed checkpoint
 `842420b506c9abec0a8854d814218a4bb18c19c8`, inspecting only the correction delta. A/B1/B2/D/E/W
 coverage carries unchanged. Conformance reruns only affected rules/evidence and retains the
 prior unaffected rows.
+
+### Application round 3 — CI correction review
+
+Fresh code and security reviewers inspect only C's exact completed-checkpoint delta:
+`842420b506c9abec0a8854d814218a4bb18c19c8..75ca40d9a05cdfddec69c0e52c8486abcebb3d4a`.
+The sole changed C path is `runtime.rs`; the intervening committed C delta was empty.
+Both reviews close CI-109-SAN1, report no new Low-or-worse findings or Nits, and advance their
+C checkpoints to `75ca40d9a05cdfddec69c0e52c8486abcebb3d4a`. Reports:
+`/tmp/15-review-r3-C-code.txt`, `/tmp/15-review-r3-C-security.txt`.
+
+The correction is test-only. Review confirms coherent post-staging capture, actual flush
+progress instead of route-presence inference, independent bounds, no blocking gate under Core,
+real eventfd omission control and failure cleanup. Unchanged A/B1/B2/D/E/W coverage is retained
+without another audit. The original CI failure is historical; the corrected head's live CI
+status is shown on PR #109.
