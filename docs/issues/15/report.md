@@ -1047,6 +1047,43 @@ provenance and pristine-patch reconstruction. Both ignored kernel functions pass
 the before-fix control. No unsafe code or dependency version changed. All test-owned resources
 are gone and both initially unloaded stock drivers have been unloaded again.
 
-The required `make lint test race hygiene contracts` run is in progress against this frozen
-source, logged at `/tmp/flaminio-15-lab-final-checks.log`. Fresh code/security review will cover
-only B1/B2/E's new increment; D and all other unchanged source coverage carry forward.
+The required `make lint test race hygiene contracts` run **passes** against frozen source
+`83221d47e5cca7b3f78bffd7446eb7488c5f609a`, logged at
+`/tmp/flaminio-15-lab-final-checks.log`. No unrelated acceptance or sanitizer campaign was
+repeated for the safe control-error change. Native/provenance and prior unchanged buffer
+lifetime checks remain their separate evidence.
+
+### Kernel increment, review round 1
+
+Fresh independent code and security reviewers completed the exact ranges below, at manual
+high effort because the built-in review skills are unavailable. They reviewed only the new
+delta, including the root opt-in fixture and private-namespace reproduction procedure.
+
+| Part | Completed base → head, both focuses | Covered paths | Code | Security |
+|---|---|---|---|---|
+| B1 | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` → `83221d47e5cca7b3f78bffd7446eb7488c5f609a` | `devices.rs`, new `devices/kernel_tests.rs` | complete; LAB15-CODE-01 open | complete, CLEAR |
+| B2 | `842420b506c9abec0a8854d814218a4bb18c19c8` → `83221d47e5cca7b3f78bffd7446eb7488c5f609a` | vendor `ctrl.rs`, patch, provenance, checker, README | complete, CLEAR | complete, CLEAR |
+| E | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` → `83221d47e5cca7b3f78bffd7446eb7488c5f609a` | design, decisions, new lab record, manifest, lab guide, followups | complete, CLEAR | complete, CLEAR |
+
+Both reviews close **LAB15-ABSENT-01**. Security reports no new findings or Nits. Code reports
+one new **Medium LAB15-CODE-01**: target readiness failure can panic, then the fixture's
+destructor expects the worker's error and panics again, aborting before outer scratch cleanup.
+A fresh implementer is fixing only the kernel test's teardown and adding a pure error-worker
+unwind regression. Explicit normal teardown must still report worker errors.
+
+Reports: `/tmp/15-review-kernel-code-r1.txt`, `/tmp/15-review-kernel-security-r1.txt`.
+Completed B1/B2/E code and security checkpoints advance to the exact head above, separately
+from their clearance state. The next round covers only B1's changed test delta from that
+checkpoint; B2/E and A/C/D/W retain their completed coverage without another audit.
+
+The fresh implementer changed only `devices/kernel_tests.rs` for LAB15-CODE-01. Teardown
+returns worker/join errors, explicit stop still asserts failures, and Drop uses non-panicking
+best-effort reporting. Pure regressions exercise the same target owner during startup unwind
+with both error and panicked workers, plus explicit-stop error reporting. The temporary
+old-Drop control fails through a child-only second-panic exit; it is absent from final source.
+Normal pinned IO tests pass (7 library, 84 binary, one integration; four ignored), as do
+focused Clippy, formatting and diff checks. Both native functions pass again on both kernels
+(6.8: 10.34 s; 7.0: 10.50 s), with empty device inventories, preserved host metadata and
+removed remote files. Both stock modules have been unloaded again after all tools completed.
+Evidence: `/tmp/flaminio-15-kernel-teardown-handback.txt` and its hash inventory.
+The five vendor files are unchanged; completed broad checks and B2/E clearance carry.

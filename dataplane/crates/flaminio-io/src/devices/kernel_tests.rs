@@ -313,21 +313,96 @@ impl Target {
         .expect("production held-device identity")
     }
 
-    fn stop(&mut self) {
+    fn teardown(&mut self) -> Result<(), String> {
         let _ = self.stop.send(());
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
-                .expect("scratch target worker")
-                .expect("scratch target stop");
+                .map_err(|_| "scratch target worker panicked".to_owned())?
+                .map_err(|error| format!("scratch target stop: {error}"))?;
         }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.teardown().expect("scratch target teardown");
     }
 }
 
 impl Drop for Target {
     fn drop(&mut self) {
-        self.stop();
+        if let Err(error) = self.teardown() {
+            // Startup may already be unwinding; Scratch must still get its cleanup turn.
+            let _ = writeln!(io::stderr(), "{error}");
+        }
     }
+}
+
+#[test]
+fn target_failure_unwinding_reaches_outer_cleanup() {
+    const CHILD: &str = "FLAMINIO_UBLK_TARGET_FAILURE_CHILD";
+    let Ok(failure) = std::env::var(CHILD) else {
+        for failure in ["error", "panic"] {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "devices::kernel_tests::target_failure_unwinding_reaches_outer_cleanup",
+                    "--nocapture",
+                ])
+                .env(CHILD, failure)
+                .output()
+                .expect("run isolated teardown regression");
+            assert!(
+                output.status.success(),
+                "{failure} worker unwinding failed: {}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    struct Cleanup<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let cleaned = std::cell::Cell::new(false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _cleanup = Cleanup(&cleaned);
+        let (stop, _stops) = mpsc::channel();
+        let (ready, readiness) = mpsc::channel::<()>();
+        let _target = Target {
+            id: 0,
+            stop,
+            worker: Some(thread::spawn(move || {
+                drop(ready);
+                if failure == "panic" {
+                    panic!("injected target worker panic");
+                }
+                Err(UblkError::OtherError(-libc::EIO))
+            })),
+        };
+        readiness.recv_timeout(WAIT).expect("scratch target ready");
+    }));
+    assert!(result.is_err(), "startup failure must still be reported");
+    assert!(cleaned.get());
+}
+
+#[test]
+fn explicit_target_stop_reports_worker_error() {
+    let (stop, _stops) = mpsc::channel();
+    let mut target = Target {
+        id: 0,
+        stop,
+        worker: Some(thread::spawn(|| Err(UblkError::OtherError(-libc::EIO)))),
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| target.stop())).is_err(),
+        "explicit stop must report the worker failure"
+    );
 }
 
 struct PendingControls {
