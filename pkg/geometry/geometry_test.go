@@ -68,7 +68,7 @@ func TestMetadataBoundInputs(t *testing.T) {
 		n     uint64
 		r     uint32
 		bound uint64
-	}{{5137, 1, 4193840}, {3881, 2, 4193528}, {3119, 3, 4193984}, {2607, 4, 4194104}, {2239, 5, 4193456}} {
+	}{{5136, 1, 4194048}, {3880, 2, 4193472}, {3118, 3, 4193664}, {2606, 4, 4193520}, {2238, 5, 4192608}} {
 		b, e := MetadataBound(x.n, x.r)
 		if e != nil || b != x.bound {
 			t.Errorf("bound N=%d R=%d: %d,%v want %d", x.n, x.r, b, e, x.bound)

@@ -87,7 +87,7 @@ impl Model {
         let authority = Authority::initial(profile, origin);
         let snapshot = Snapshot {
             volume: volume.into(),
-            create_profile: authority.profile,
+            create_profile: profile,
             first_epoch,
             epoch: first_epoch,
             target: String::new(),

@@ -9,7 +9,7 @@ import (
 )
 
 // Caps are approved literals, deliberately independent of the admission implementation.
-var Caps = [...]int{5137, 3881, 3119, 2607, 2239}
+var Caps = [...]int{5136, 3880, 3118, 2606, 2238}
 
 func VolumeID(r int) string {
 	s := fmt.Sprintf("geometry-r%d-", r)

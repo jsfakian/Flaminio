@@ -398,7 +398,7 @@ func TestCheckedGeometry(t *testing.T) {
 			}
 		})
 	}
-	for r, n := range []uint64{5137, 3881, 3119, 2607, 2239} {
+	for r, n := range []uint64{5136, 3880, 3118, 2606, 2238} {
 		s := Spec{ID: "v", SizeBytes: n << 20, ChunkBytes: 1 << 20, Replicas: uint32(r + 1), MinISR: 1}
 		if e := s.Validate(); e != nil {
 			t.Fatal(e)

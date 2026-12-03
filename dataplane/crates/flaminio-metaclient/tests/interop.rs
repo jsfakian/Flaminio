@@ -97,7 +97,7 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
         let prefix = format!("n{i}-");
         format!("{prefix}{}", "x".repeat(128 - prefix.len()))
     };
-    for (rf, count) in (1..=5).zip([5137, 3881, 3119, 2607, 2239]) {
+    for (rf, count) in (1..=5).zip([5136, 3880, 3118, 2606, 2238]) {
         let prefix = format!("geometry-r{rf}-");
         let id = format!("{prefix}{}", "x".repeat(128 - prefix.len()));
         let budget = flaminio_repl::geometry::metadata_bound(count, rf).unwrap() as usize;

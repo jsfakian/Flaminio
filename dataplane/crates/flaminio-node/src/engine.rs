@@ -4375,7 +4375,7 @@ mod metadata_tests {
 
     #[test]
     fn valid_concentrated_and_moving_views_at_every_rf_cap() {
-        for (rf, count) in (1..=5).zip([5137, 3881, 3119, 2607, 2239]) {
+        for (rf, count) in (1..=5).zip([5136, 3880, 3118, 2606, 2238]) {
             let mut v = Fixture::new(7).volume;
             v.size_bytes = count * (1 << 30);
             v.chunk_bytes = 1 << 30;

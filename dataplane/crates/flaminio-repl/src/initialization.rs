@@ -189,10 +189,11 @@ impl Snapshot {
         }
         let u = self.authority();
         u.validate(self.first_epoch, self.epoch)?;
-        if (self.create_profile == Profile::Raw && u.state != State::SealedRaw)
-            || (self.create_profile == Profile::Ext4 && u.profile != Profile::Ext4)
-            || (matches!(u.state, State::FreshFs | State::Reserved | State::Started)
-                && self.create_profile != Profile::Ext4)
+        // Nonfresh origins retain their desired create profile while effective use starts
+        // Unknown. Only positive initialization state/history requires an explicit Ext4 create.
+        let initialization = matches!(u.state, State::FreshFs | State::Reserved | State::Started)
+            || (u.state == State::ReadyFs && !u.op.is_empty());
+        if (initialization && self.create_profile != Profile::Ext4)
             || (matches!(u.state, State::Reserved | State::Started) && self.target != u.node)
         {
             return Err(Error::Conflict("inconsistent create/use/target identity"));
@@ -241,6 +242,34 @@ impl Plan {
         self.changed = true;
         Ok(())
     }
+
+    fn admit_ordinary(&mut self, profile: Profile) -> Result<(), Error> {
+        let profile = if profile == Profile::Unknown {
+            Profile::Raw
+        } else {
+            profile
+        };
+        let mut u = self.after.authority();
+        match u.state {
+            State::Unknown => {
+                u.profile = profile;
+                u.state = if profile == Profile::Raw {
+                    State::SealedRaw
+                } else {
+                    State::ReadyFs
+                };
+                self.changed = true;
+            }
+            State::SealedRaw | State::ReadyFs if profile == u.profile => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "incompatible or private initialization use",
+                ));
+            }
+        }
+        self.after.authority = Some(u);
+        Ok(())
+    }
 }
 
 /// Unknown's first ordinary use seals its effective profile before token issuance.
@@ -255,35 +284,14 @@ pub fn ordinary_use(
         return Err(Error::Invalid("requested node"));
     }
     let mut plan = Plan::new(current, expected)?;
-    let profile = if profile == Profile::Unknown {
-        Profile::Raw
-    } else {
-        profile
-    };
-    let mut u = current.authority();
-    match u.state {
-        State::Unknown => {
-            u.profile = profile;
-            u.state = if profile == Profile::Raw {
-                State::SealedRaw
-            } else {
-                State::ReadyFs
-            };
-        }
-        State::SealedRaw | State::ReadyFs if profile == u.profile => {}
-        _ => {
-            return Err(Error::Conflict(
-                "incompatible or private initialization use",
-            ));
-        }
-    }
-    plan.after.authority = Some(u);
+    plan.admit_ordinary(profile)?;
     plan.advance(node)?;
     plan.permission = Permission::OrdinaryCredentials;
     Ok(plan)
 }
 
 /// Fresh filesystem Prepare places a target under a new epoch without credentials.
+/// Same-target admission preserves the epoch; Unknown may still need a sealing CAS.
 /// Every Prepare result is credential-free, including ordinary mode preparation.
 pub fn prepare_use(
     current: &Snapshot,
@@ -311,8 +319,10 @@ pub fn prepare_use(
             Ok(plan)
         }
         _ => {
-            let mut plan = ordinary_use(current, expected, node, profile)?;
-            plan.permission = Permission::None;
+            plan.admit_ordinary(profile)?;
+            if plan.after.target != node {
+                plan.advance(node)?;
+            }
             Ok(plan)
         }
     }

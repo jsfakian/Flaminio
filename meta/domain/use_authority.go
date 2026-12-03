@@ -170,9 +170,11 @@ func (s UseSnapshot) validate() error {
 	if err := u.Validate(s.FirstEpoch, s.Epoch); err != nil {
 		return err
 	}
-	if (s.CreateProfile == UseProfileRaw && u.State != UseSealedRaw) ||
-		(s.CreateProfile == UseProfileExt4 && u.Profile != UseProfileExt4) ||
-		((u.State == UseFreshFs || u.State == UseReserved || u.State == UseStarted) && s.CreateProfile != UseProfileExt4) ||
+	// Nonfresh origins retain their desired create profile while effective use starts
+	// Unknown. Only positive initialization state/history requires an explicit Ext4 create.
+	initialization := u.State == UseFreshFs || u.State == UseReserved || u.State == UseStarted ||
+		(u.State == UseReadyFs && u.Operation != "")
+	if (initialization && s.CreateProfile != UseProfileExt4) ||
 		((u.State == UseReserved || u.State == UseStarted) && s.Target != u.Node) {
 		return fmt.Errorf("%w: inconsistent use/create/target identity", ErrUseConflict)
 	}
@@ -227,17 +229,7 @@ func (p *UsePlan) advance(node string) error {
 	return nil
 }
 
-// PlanOrdinaryUse permanently seals Unknown before ordinary credentials may be issued.
-// Unknown/omitted requested mode means Raw. Ext4 means recognized existing filesystem,
-// never blank bytes or formatting permission. Fresh/Reserved/Started are always refused.
-func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
-	if !ValidID(node) || profile > UseProfileExt4 {
-		return UsePlan{}, fmt.Errorf("%w: requested use", ErrInvalid)
-	}
-	p, err := usePlan(current, expected)
-	if err != nil {
-		return UsePlan{}, err
-	}
+func (p *UsePlan) admitOrdinary(profile UseProfile) error {
 	if profile == UseProfileUnknown {
 		profile = UseProfileRaw
 	}
@@ -249,12 +241,30 @@ func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProf
 		if profile == UseProfileExt4 {
 			u.State = UseReadyFs
 		}
+		p.Changed = true
 	case UseSealedRaw, UseReadyFs:
 		if u.Profile != profile {
-			return UsePlan{}, fmt.Errorf("%w: incompatible permanent use", ErrUseConflict)
+			return fmt.Errorf("%w: incompatible permanent use", ErrUseConflict)
 		}
 	default:
-		return UsePlan{}, fmt.Errorf("%w: initialization is private", ErrUseConflict)
+		return fmt.Errorf("%w: initialization is private", ErrUseConflict)
+	}
+	return nil
+}
+
+// PlanOrdinaryUse permanently seals Unknown before ordinary credentials may be issued.
+// Unknown/omitted requested mode means Raw. Ext4 means recognized existing filesystem,
+// never blank bytes or formatting permission. Fresh/Reserved/Started are always refused.
+func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
+	if !ValidID(node) || profile > UseProfileExt4 {
+		return UsePlan{}, fmt.Errorf("%w: requested use", ErrInvalid)
+	}
+	p, err := usePlan(current, expected)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if err := p.admitOrdinary(profile); err != nil {
+		return UsePlan{}, err
 	}
 	if err := p.advance(node); err != nil {
 		return UsePlan{}, err
@@ -264,8 +274,8 @@ func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProf
 }
 
 // PlanPrepareUse reserves a FreshFs target under a new epoch without a public token.
-// Same-target retries preserve initialization; another target cannot transfer it. For
-// normal use the service composes this plan with its existing Attach flags/admission.
+// Every admitted same-target retry preserves its epoch, including ordinary modes; Unknown
+// may still need a sealing CAS. Another target cannot transfer Reserved or Started work.
 func PlanPrepareUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
 	if !ValidID(node) || profile > UseProfileExt4 {
 		return UsePlan{}, fmt.Errorf("%w: requested use", ErrInvalid)
@@ -290,9 +300,15 @@ func PlanPrepareUse(current, expected UseSnapshot, node string, profile UseProfi
 		}
 		return p, nil
 	default:
-		p, err = PlanOrdinaryUse(current, expected, node, profile)
-		p.Permission = UseNoPermission // Prepare has no nonce or credential-bearing response.
-		return p, err
+		if err := p.admitOrdinary(profile); err != nil {
+			return UsePlan{}, err
+		}
+		if p.After.Target != node {
+			if err := p.advance(node); err != nil {
+				return UsePlan{}, err
+			}
+		}
+		return p, nil // Prepare has no nonce or credential-bearing response.
 	}
 }
 

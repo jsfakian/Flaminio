@@ -46,14 +46,14 @@ pub fn validate_scalar(size: u64, chunk_size: u64) -> Result<Geometry, GeometryE
     })
 }
 
-/// Worst encoded metadata size, including temporary membership growth during a move.
+/// Worst metadata size, including permanent use authority and temporary move membership.
 pub fn metadata_bound(chunks: u64, replicas: u32) -> Result<u64, GeometryError> {
     if !(1..=5).contains(&replicas) {
         return Err(GeometryError("replication factor must be from 1 through 5"));
     }
     chunks
         .checked_mul(288 + 264 * (u64::from(replicas) + 1))
-        .and_then(|bytes| bytes.checked_add(2048))
+        .and_then(|bytes| bytes.checked_add(3072))
         .ok_or(GeometryError("metadata size overflow"))
 }
 

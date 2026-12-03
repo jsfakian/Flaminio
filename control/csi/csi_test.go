@@ -449,7 +449,7 @@ func TestGeometryCapacityRanges(t *testing.T) {
 		{"both-negative", -1, -1, "1Mi", "1", 0, codes.InvalidArgument}, {"contradiction", 2 * m, m, "1Mi", "1", 0, codes.InvalidArgument},
 		{"round-exceeds-limit", m + 1, m + 4096, "1Mi", "1", 0, codes.OutOfRange}, {"limit-less-chunk", 0, m - 1, "1Mi", "1", 0, codes.OutOfRange},
 		{"max-i64", 1<<63 - 1, 0, "1Mi", "1", 0, codes.OutOfRange}, {"minimum-i64", -1 << 63, 0, "1Mi", "1", 0, codes.InvalidArgument},
-		{"budget", 5138 * m, 0, "1Mi", "1", 0, codes.OutOfRange}, {"budget-max", 5137 * m, 0, "1Mi", "1", 5137 * m, codes.OK},
+		{"budget", 5137 * m, 0, "1Mi", "1", 0, codes.OutOfRange}, {"budget-max", 5136 * m, 0, "1Mi", "1", 5136 * m, codes.OK},
 		{"invalid-chunk", m, 0, "4Ki", "1", 0, codes.InvalidArgument}, {"huge-chunk", m, 0, "2Gi", "1", 0, codes.InvalidArgument},
 		{"quantity-wrap", m, 0, "17592186044417Mi", "1", 0, codes.InvalidArgument}, {"rf-zero", m, 0, "1Mi", "0", 0, codes.InvalidArgument},
 	} {
