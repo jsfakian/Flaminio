@@ -76,6 +76,20 @@ type devicePin struct {
 
 func (p *devicePin) Close() error { return p.fd.Close() }
 
+// duplicateFile inherits the already checked object for native/tool operations.
+// It must never reopen the caller's device pathname. Private fake devices may
+// implement this optional interface when testing consumers of held descriptors.
+func (p *devicePin) duplicateFile() (*os.File, error) {
+	if p == nil || p.fd == nil {
+		return nil, errors.New("missing verified device pin")
+	}
+	fd, ok := p.fd.(interface{ duplicateFile() (*os.File, error) })
+	if !ok {
+		return nil, errors.New("verified device does not support held-file duplication")
+	}
+	return fd.duplicateFile()
+}
+
 func (h HostMounter) deviceFS() deviceFS {
 	if h.devices != nil {
 		return h.devices

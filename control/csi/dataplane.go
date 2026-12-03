@@ -164,6 +164,33 @@ type DeviceIdentity struct {
 	Rdev                                      deviceNumber
 }
 
+func (d DeviceIdentity) validLifetime() bool {
+	return domain.ValidID(d.Volume) && canonicalBootUUID(d.BootUUID) && d.Instance != 0 && d.Generation != 0 && d.FirstEpoch != 0 && d.Diskseq != 0
+}
+
+// ConditionalDetacher is the strict cleanup seam. The complete node lifecycle
+// consumes it instead of the legacy name-only Detach method.
+type ConditionalDetacher interface {
+	DetachDevice(context.Context, DeviceIdentity) error
+}
+
+// DetachDevice implements #15 revision 5, with no legacy fallback. The daemon
+// atomically compares this complete lifetime before routing a captured generation.
+func (s ControlSocket) DetachDevice(ctx context.Context, expected DeviceIdentity) error {
+	if !expected.validLifetime() {
+		return errors.New("data plane: complete valid device lifetime required for conditional detach")
+	}
+	line := fmt.Sprintf("detach-device %s %s %d %d %d %s %d", expected.Volume, expected.BootUUID, expected.Instance, expected.Generation, expected.FirstEpoch, expected.Rdev, expected.Diskseq)
+	answer, err := s.command(ctx, line)
+	if err != nil {
+		return err
+	}
+	if answer != "detached" && answer != "absent" {
+		return errors.New("data plane: invalid conditional-detach reply")
+	}
+	return nil
+}
+
 var errLegacyDeviceInfo = errors.New("data plane: legacy device-info usage")
 
 // Only exact historical dispatcher usage answers identify the older protocol. In

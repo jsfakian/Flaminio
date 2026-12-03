@@ -53,6 +53,8 @@ func (hostDeviceFS) open(path string) (openDevice, error) {
 
 type hostOpenDevice struct{ *os.File }
 
+func (f hostOpenDevice) duplicateFile() (*os.File, error) { return duplicateFile(f.File) }
+
 func (f hostOpenDevice) stat() (deviceStat, error) {
 	var st unix.Stat_t
 	err := unix.Fstat(int(f.Fd()), &st)
