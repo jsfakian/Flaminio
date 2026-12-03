@@ -43,12 +43,25 @@ U2's private cleanup record uses one bounded line:
 `VOLUME INSTANCE GEN [ID QUEUES DEPTH BYTES FLAGS UID GID]` plus newline, with checked decimal
 fields. The short form is the pre-add reservation; the full form records returned kernel
 `dev_info`. This fixes the implementation grammar without changing an external protocol.
-The two vendored libublk fixes apply to the pinned source in both lock graphs; its provenance
+The vendored libublk fixes apply to the pinned source in both lock graphs; its provenance
 and integrity check are maintained alongside the copy and run in hygiene.
 Upstream contains trailing whitespace, and the exact unified patch has blank context lines.
 Keep those pinned bytes: root attributes disable whitespace checking only for the upstream
 tree and its patch, while the integrity checker verifies them. Local source retains the
 ordinary whitespace check.
+
+Post-merge lab finding **LAB15-ABSENT-01** adds a third narrow compatibility fix to the two
+original patches. Real Linux 6.8 tests found that a deleted device's query became
+`UringIOError(-95)`, leaving absent/failed-add records behind. Device-info retries must retain
+the typed `ENODEV` result from a supported query, through both legacy-opcode and older-info
+fallbacks, synchronously and asynchronously. Other unsupported-query errors still use the
+compatibility fallback; they are not classified as absence. This fixes S10's existing rule,
+with no widened deletion authority or changed record grammar. The pinned version, patch,
+provenance and integrity check remain in agreement.
+Native tracing confirms why this is limited to `ENODEV`: an already deleted device returns
+`-19` from supported device-info commands before legacy retries replace it with `-95`.
+While deletion waits on a held fd, the newer info query can instead return `ENOENT`, followed
+by a successful older info query. That fallback must remain; `ENOENT` is not absence here.
 
 Synchronous-delete workers initialize their own libublk control ring: that dependency is
 thread-local, while the store's rings have no fixed issuer constraint. Wake suppression uses

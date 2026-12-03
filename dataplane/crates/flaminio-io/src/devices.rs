@@ -15,6 +15,9 @@ pub(crate) use flaminio_io::text::{MAX_ID, Rdev, Record, RecordedInfo, canonical
 pub(crate) const RECORDS: &str = "/run/flaminio/ublk";
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+mod kernel_tests;
+
 pub(crate) fn boot_uuid() -> Result<String, String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|e| format!("host boot UUID: {e}"))?;

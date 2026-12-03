@@ -972,9 +972,13 @@ lands in either order with it:
   restart is the gap left.
 - **`DEL_DEV_ASYNC`** needs Linux 6.9 or later.
 - **#10 is still moving:** this design follows its branch as of `692de13`.
-- **The vendored libublk** (R1-C1, R1-C5): two hunks, #74's failed-add hunk and the
-  registration wait under `UBLK_F_AUTO_BUF_REG`, maintained here until upstream takes them
-  (#74's settled Q2). `make hygiene` checks the copy.
+- **The vendored libublk** (R1-C1, R1-C5, LAB15-ABSENT-01): three logical fixes: #74's
+  failed-add ownership fix, the registration wait under `UBLK_F_AUTO_BUF_REG`, and preservation
+  of `ENODEV` from device-info queries across legacy-opcode fallbacks. The third addresses
+  the existing S10 absent-device cleanup contract after the actual Linux 6.8 lab failure;
+  unsupported-opcode compatibility and other commands retain their existing behavior.
+  They are maintained here until upstream takes them (#74's settled Q2).
+  `make hygiene` checks the copy and its provenance.
 - **Under #74's `--privsep`,** the node takes one volume until #74's per-volume step, and holds
   no device fd, so a deposed raw block volume's minor is free once its device goes (Accepted
   risks, the raw block gap).

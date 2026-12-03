@@ -1011,3 +1011,42 @@ Validation evidence: final supplied package/race logs pass (0.687 s/2.253 s); ve
 Coverage checkpoints: D code/security advance to 278de5731a680cbbf2f5ce22c74872041d1474be. A/B2 carry complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8; B1/E at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8; C at 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a; W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. All source-part checkpoint-to-candidate deltas are empty; E's exact prior-conformance-to-candidate increment is only completed evidence and manifest assignment. Earlier E coverage and unaffected documentation carry from the prior conformance report.
 
 Qualification status: the user authorized lab runs, but the supplied preflight of reviewed release 7601c4de5d344568ee65dd5b53454a81780a6ef7 refuses the absent default clock contract on rhythm, rhythm-backup, fl-a and fl-b. KVM guests are excluded by accepted ADR 0020; qualified physical hosts/contracts, dedicated scratch devices and the required 6.8 target remain unspecified. No admitted deployment or complete storage qualification gate is established. The comparison subset does not qualify actual ublk held-ID/no-reuse or path reuse, raw-block data-plane/plugin restarts, actual mount lifecycle, physical clocks, replicated multi-volume/fault/deletion campaigns or S12 performance. Pending qualification alone is not FAIL; no accepted waiver or inconclusive-job acceptance exists. PR #109 must remain draft and Part of #15; no ready, merge or issue-close qualification is granted.
+
+## Post-merge lab gates
+
+The user merged PR #109 at `1dfa9ae687f7a8b52b1a341594d839fb21ee65d9` on 2026-12-03 and
+requested the pending lab gates. The merge does not supply the pending qualification evidence.
+The ongoing [lab record](lab-gates-2026-12-03.md) separates actual kernel observations from the
+replicated-storage gates that still lack an admitted physical deployment and scratch devices.
+
+New ignored, root/opt-in/private-namespace tests exercise actual kernel devices using safe
+pinned-library buffer APIs and production held identities, cleanup and `del`. Normal full IO
+package tests and focused Clippy/format checks pass. The Linux 6.8 run confirms failed-add
+preservation and kernel control progress while a synchronous deletion waits on a held fd.
+It then fails the existing absent-device cleanup requirement; no complete attach/isolation
+gate is inferred from that partial kernel observation.
+
+**LAB15-ABSENT-01 — Medium, fixed; review pending:** the original deleted-device query returns
+`UringIOError(-95)` and cleanup keeps absent/failed-add records. A fresh implementer fixed
+the pinned library's device-info error fallback while preserving unsupported-opcode
+compatibility. `EOPNOTSUPP` must not become deletion authority. The additional third logical
+patch implements S10's existing `ENODEV` rule; the rationale is recorded in decisions/design.
+No production clock admission, record grammar or dependency version changes.
+
+Source review coverage remains at the prior completed checkpoints until the new increment's
+tests and fresh code/security reviews complete. B1's new kernel test is assigned in the
+manifest; B2 covers the compatibility patch and provenance. All unchanged source parts retain
+their completed coverage. The historical conformance tables above describe their exact
+earlier candidates; they do not grant clearance for this new open lab finding.
+
+Final pinned Rust 1.99 validation passes the full IO package (7 library, 82 binary and one
+integration test; four ignored), two vendor compatibility regressions, focused Clippy/fmt,
+provenance and pristine-patch reconstruction. Both ignored kernel functions pass on Linux
+6.8.0-138 and 7.0.0-43 (2/2 on each), including the rebuilt production CLI. Final evidence is
+`/tmp/flaminio-15-kernel-absent-fix-handback.txt`; the earlier exact kernel failures provide
+the before-fix control. No unsafe code or dependency version changed. All test-owned resources
+are gone and both initially unloaded stock drivers have been unloaded again.
+
+The required `make lint test race hygiene contracts` run is in progress against this frozen
+source, logged at `/tmp/flaminio-15-lab-final-checks.log`. Fresh code/security review will cover
+only B1/B2/E's new increment; D and all other unchanged source coverage carry forward.

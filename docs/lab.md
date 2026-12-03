@@ -255,8 +255,11 @@ On an admitted physical deployment, `make multi-vol VOL2=vol2` runs distinct fin
 rounds with separate logs, measures at least ten minutes of overlapping completions, and
 deposes one target while the other continues. `make node-fault OTHER=vol2` ends and verifies
 the other load before stopping fl-a for failover; `make node-fault-both VOL2=vol2` swaps roles.
-These commands have not been run for #15. Its held-fd/raw-block matrix, queue-failure checks,
-6.8 synchronous-delete gate and physical deletion/performance bounds remain pending.
+These commands have not been run for #15. Standalone kernel-control and production cleanup/CLI
+checks passed on Linux 6.8 and 7.0; see the [post-merge lab record](issues/15/lab-gates-2026-12-03.md)
+for the missing-device compatibility fix, exact scope and private-namespace rerun procedure.
+The full admitted-node held-fd/attach and raw-block matrices, queue-failure checks and physical
+deletion/performance bounds remain pending.
 
 `make bench-ab A=REV B=REV` resolves both commits, builds pinned archives and uses each
 revision's script/binary. Both builds must pass clock admission. Reads precede reset-disk

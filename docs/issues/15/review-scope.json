@@ -31,6 +31,7 @@
     "B1": [
       "dataplane/crates/flaminio-io/src/control.rs",
       "dataplane/crates/flaminio-io/src/devices.rs",
+      "dataplane/crates/flaminio-io/src/devices/kernel_tests.rs",
       "dataplane/crates/flaminio-io/src/epochs.rs",
       "dataplane/crates/flaminio-io/src/text.rs",
       "dataplane/fuzz/Cargo.lock",
@@ -145,6 +146,7 @@
       "docs/format/on-disk-format-v1.md",
       "docs/issues/15/decisions.md",
       "docs/issues/15/lab-preflight-2026-12-03.md",
+      "docs/issues/15/lab-gates-2026-12-03.md",
       "docs/issues/15/report.md",
       "docs/issues/15/review-scope.json",
       "docs/issues/15/units.md",
