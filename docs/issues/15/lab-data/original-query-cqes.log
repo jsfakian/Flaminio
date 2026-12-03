@@ -1,0 +1,61 @@
+
+running 1 test
+test devices::kernel_tests::kernel_lifetime_failed_add_and_delete_progress ... kernel=6.8.0-138-generic async_delete=false
+libublk_metadata_before=[] directory_mode=Some(16832)
+owned id=0 info=RecordedInfo { id: 0, queues: 1, depth: 16, bytes: 4096, flags: 66, uid: 0, gid: 0 }
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+failed_add_sync=survived elapsed_ms=0
+
+running 1 test
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+test devices::kernel_tests::kernel_lifetime_failed_add_and_delete_progress ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 85 filtered out; finished in 0.01s
+
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+failed_add_async=survived elapsed_ms=21
+held id=0 rdev=259:4 diskseq=220
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+owned id=1 info=RecordedInfo { id: 1, queues: 1, depth: 16, bytes: 4096, flags: 66, uid: 0, gid: 0 }
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-2
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-95
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=0
+sync_delete_pending_while_held=true add_next_while_held=true id=1 next=2
+owned id=2 info=RecordedInfo { id: 2, queues: 1, depth: 16, bytes: 4096, flags: 66, uid: 0, gid: 0 }
+sync_control_outcome=add-progressed scope=kernel-control-only
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-19
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-95
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=-19
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=-95
+
+thread 'devices::kernel_tests::kernel_lifetime_failed_add_and_delete_progress' (522863) panicked at crates/flaminio-io/src/devices/kernel_tests.rs:160:27:
+query owned device: UringIOError(-95)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-19
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-95
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=-19
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=-95
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-19
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=-95
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=-19
+LAB15-ABSENT-01 query_opcode=0x80207502 legacy_opcode=0x2 raw_cqe=-95
+device reload json failed
+LAB15-ABSENT-01 query_opcode=0x80207512 legacy_opcode=0x12 raw_cqe=0
+FAILED
+
+failures:
+
+failures:
+    devices::kernel_tests::kernel_lifetime_failed_add_and_delete_progress
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 85 filtered out; finished in 0.21s

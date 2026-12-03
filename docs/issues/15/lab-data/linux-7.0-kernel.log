@@ -1,0 +1,141 @@
+test_sha256=644c0c0976b99493b76bbe60d4013e8605e34bc5e556adc117257ed1c4cc0300
+release_cli_sha256=763afbea9b5ef53decc662d19e9c8046eca5f872782f985b2bdea95015f3aeb9
+remote_own_directory=/tmp/flaminio-15-kernel-teardown.1OGox9DG
+/tmp/flaminio-15-kernel-teardown.1OGox9DG/flaminio-io-tests: OK
+/tmp/flaminio-15-kernel-teardown.1OGox9DG/flaminio-io: OK
+host_before={"inventory": [], "metadata": {"/run/flaminio/ublk": null, "/run/ublksrvd": null}}
+
+running 2 tests
+test devices::kernel_tests::kernel_lifetime_failed_add_and_delete_progress ... kernel=7.0.0-43-generic async_delete=true
+libublk_metadata_before=[] directory_mode=Some(16832)
+owned id=0 info=RecordedInfo { id: 0, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+failed_add_sync=survived elapsed_ms=1
+
+running 1 test
+test devices::kernel_tests::kernel_lifetime_failed_add_and_delete_progress ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 87 filtered out; finished in 0.01s
+
+failed_add_async=survived elapsed_ms=21
+held id=0 rdev=259:0 diskseq=66
+device reload json failed
+device reload json failed
+owned id=1 info=RecordedInfo { id: 1, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+async_deleted_open=held next_id=1 next_rdev=259:1 old_rdev=259:0
+device reload json failed
+device reload json failed
+owned id=2 info=RecordedInfo { id: 2, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+device reload json failed
+device reload json failed
+sync_delete_pending_while_held=true add_next_while_held=true id=2 next=3
+owned id=3 info=RecordedInfo { id: 3, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+sync_control_outcome=add-progressed scope=kernel-control-only
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+cleanup=confirmed owned_ids=[0, 1, 2, 3] inventory=[] libublk_metadata_after=[]
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+ok
+test devices::kernel_tests::kernel_record_cleanup_and_cli ... kernel=7.0.0-43-generic async_delete=true
+libublk_metadata_before=[] directory_mode=Some(16832)
+owned id=0 info=RecordedInfo { id: 0, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+owned id=1 info=RecordedInfo { id: 1, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+owned id=2 info=RecordedInfo { id: 2, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+owned id=3 info=RecordedInfo { id: 3, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+owned id=4 info=RecordedInfo { id: 4, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+owned id=5 info=RecordedInfo { id: 5, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+owned id=6 info=RecordedInfo { id: 6, queues: 1, depth: 16, bytes: 4096, flags: 155722, uid: 0, gid: 0 }
+owned id=8 info=RecordedInfo { id: 8, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+flaminio-io: unknown or mismatched ublk 6 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 4 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 3 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 2 left alone
+device reload json failed
+flaminio-io: recorded ublk 1 still not dead after 5 s; keeping record
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+cleanup_matrix=pass matching_dead_removed=0 live_kept=1 mismatches_kept=[2, 3, 4] unrecorded_kept=5 recovery_kept=6 absent_records_removed=7,8
+owned id=9 info=RecordedInfo { id: 9, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+device reload json failed
+device reload json failed
+flaminio-io: unknown or mismatched ublk 6 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 4 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 3 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 2 left alone
+device reload json failed
+sync_cleanup_while_held_ms=5000 record_retained=true
+flaminio-io: ublk 9 still held open; keeping record
+device reload json failed
+flaminio-io: unknown or mismatched ublk 6 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 4 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 3 left alone
+device reload json failed
+flaminio-io: unknown or mismatched ublk 2 left alone
+device reload json failed
+owned id=10 info=RecordedInfo { id: 10, queues: 1, depth: 16, bytes: 4096, flags: 155714, uid: 0, gid: 0 }
+deleted ublk device 10
+production_del_cli=pass id=10 asynchronous=true
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+cleanup=confirmed owned_ids=[0, 1, 2, 3, 4, 5, 6, 8, 9, 10] inventory=[] libublk_metadata_after=[]
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+device reload json failed
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 10.50s
+
+host_after={"inventory": [], "metadata": {"/run/flaminio/ublk": null, "/run/ublksrvd": null}}
+host_metadata_preserved=true inventory_after=[]
+remote_own_files_cleanup=confirmed

@@ -1087,3 +1087,20 @@ focused Clippy, formatting and diff checks. Both native functions pass again on 
 removed remote files. Both stock modules have been unloaded again after all tools completed.
 Evidence: `/tmp/flaminio-15-kernel-teardown-handback.txt` and its hash inventory.
 The five vendor files are unchanged; completed broad checks and B2/E clearance carry.
+
+### Kernel increment, review round 2
+
+Fresh independent code and security reviewers completed only
+`83221d47e5cca7b3f78bffd7446eb7488c5f609a..1f13908bd499688dff03fba250ce29ad933b161d`
+for `dataplane/crates/flaminio-io/src/devices/kernel_tests.rs`. Both are **CLEAR**, close
+LAB15-CODE-01 and report no new Low-or-worse findings or Nits. B1's code/security checkpoints
+advance to `1f13908bd499688dff03fba250ce29ad933b161d`; B2/E remain CLEAR at
+`83221d47e5cca7b3f78bffd7446eb7488c5f609a`, and A/C/D/W retain their earlier completed
+checkpoints. Later-round Sonnet was unavailable, so default-model manual medium review was
+used. Reports: `/tmp/15-review-kernel-code-r2.txt`, `/tmp/15-review-kernel-security-r2.txt`.
+
+All code and security findings in this increment are closed. Captured logs in `lab-data/`
+are completed-evidence transcription assigned to E and explicitly excluded from manual source
+review; only extra EOF blank lines were removed from three captures for whitespace checks,
+with original logs and artifact hashes preserved separately. The added records do not reopen
+their own review. No production or test source changes follow the reviewed head.
