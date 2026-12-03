@@ -84,6 +84,14 @@ bench = false
 required-features = ["fuzzing"]
 
 [[bin]]
+name = "initialization_ticket"
+path = "fuzz_targets/initialization_ticket.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
 name = "clock_contract"
 path = "fuzz_targets/clock_contract.rs"
 test = false

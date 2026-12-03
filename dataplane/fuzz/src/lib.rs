@@ -228,6 +228,31 @@ pub fn target_handoff(data: &[u8]) {
     }
 }
 
+/// Verify raw tickets, then sign bounded arbitrary bodies so mutations reach every
+/// authenticated FLCI claim. A valid ticket must never become an I/O capability.
+pub fn initialization_ticket(data: &[u8]) {
+    use flaminio_net::initialization::MAX_LEN;
+
+    let _ = TOKEN_KEY.verify_initialization(data);
+    if data.len() > MAX_LEN - SIGNATURE_LEN {
+        return;
+    }
+    let mut ticket = data.to_vec();
+    ticket.extend_from_slice(TOKEN_SIGNER.sign(data).as_ref());
+    if let Ok(proof) = TOKEN_KEY.verify_initialization(&ticket) {
+        let claims = proof.claims();
+        assert!(proof.matches_operation(
+            &claims.volume,
+            claims.first_epoch,
+            claims.epoch,
+            &claims.node,
+            &claims.operation,
+            claims.profile,
+        ));
+        assert!(TOKEN_KEY.verify(&ticket).is_err());
+    }
+}
+
 /// The exact socket text decoder, including conditional-detach lifetime fields. It performs
 /// no registry access or proof verification and cannot qualify the fuzzing host.
 pub fn control_request(data: &[u8]) {
@@ -294,6 +319,7 @@ mod regressions {
         repl_frame,
         capability_token,
         target_handoff,
+        initialization_ticket,
         clock_contract,
         control_request,
         device_record,
