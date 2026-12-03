@@ -217,6 +217,8 @@ impl Fixture {
         let (tx, rx) = mpsc::channel();
         let volume = Arc::new(Mutex::new(volume.unwrap_or_else(|| {
             pb::Volume {
+                use_profile: pb::UseProfile::Unknown as i32,
+                initialization: None,
                 id: "v".into(),
                 size_bytes: 2 << 20,
                 chunk_bytes: 1 << 20,

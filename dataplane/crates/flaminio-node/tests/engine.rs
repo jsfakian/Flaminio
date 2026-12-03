@@ -588,6 +588,8 @@ fn replicated_volume_through_a_replica_failure() {
     {
         let both = vec!["fl-a".to_string(), "fl-b".to_string()];
         model.lock().unwrap().volume = Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: None,
             id: "v".into(),
             size_bytes: 2 * CHUNK,
             chunk_bytes: CHUNK,
@@ -832,6 +834,8 @@ fn drive(
 fn volume(replicas: &[&str], epoch: u64) -> pb::Volume {
     let replicas: Vec<String> = replicas.iter().map(|s| s.to_string()).collect();
     pb::Volume {
+        use_profile: pb::UseProfile::Unknown as i32,
+        initialization: None,
         id: "v".into(),
         size_bytes: 2 * CHUNK,
         chunk_bytes: CHUNK,
@@ -871,6 +875,8 @@ fn direct_reads_from_the_local_replica() {
         None,
     );
     model.lock().unwrap().volume = Some(pb::Volume {
+        use_profile: pb::UseProfile::Unknown as i32,
+        initialization: None,
         id: "v".into(),
         size_bytes: 2 * CHUNK,
         chunk_bytes: CHUNK,
@@ -1726,6 +1732,8 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     // Count/time gather for the paths below; the byte-floor section turns this back on.
     engine.set_commit_target_bytes(0);
     model.lock().unwrap().volume = Some(pb::Volume {
+        use_profile: pb::UseProfile::Unknown as i32,
+        initialization: None,
         id: "v".into(),
         size_bytes: 4 * CHUNK,
         chunk_bytes: CHUNK,
@@ -2415,6 +2423,8 @@ impl Holding {
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         engine.set_arrivals(arrivals.clone());
         model.lock().unwrap().volume = Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: None,
             id: "v".into(),
             size_bytes: 4 * CHUNK,
             chunk_bytes: CHUNK,

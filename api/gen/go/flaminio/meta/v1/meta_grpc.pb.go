@@ -28,21 +28,26 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MetadataService_RegisterNode_FullMethodName      = "/flaminio.meta.v1.MetadataService/RegisterNode"
-	MetadataService_NodeHeartbeat_FullMethodName     = "/flaminio.meta.v1.MetadataService/NodeHeartbeat"
-	MetadataService_ListNodes_FullMethodName         = "/flaminio.meta.v1.MetadataService/ListNodes"
-	MetadataService_DrainNode_FullMethodName         = "/flaminio.meta.v1.MetadataService/DrainNode"
-	MetadataService_CheckDrain_FullMethodName        = "/flaminio.meta.v1.MetadataService/CheckDrain"
-	MetadataService_CreateVolume_FullMethodName      = "/flaminio.meta.v1.MetadataService/CreateVolume"
-	MetadataService_CheckCreateVolume_FullMethodName = "/flaminio.meta.v1.MetadataService/CheckCreateVolume"
-	MetadataService_GetVolume_FullMethodName         = "/flaminio.meta.v1.MetadataService/GetVolume"
-	MetadataService_ListVolumes_FullMethodName       = "/flaminio.meta.v1.MetadataService/ListVolumes"
-	MetadataService_DeleteVolume_FullMethodName      = "/flaminio.meta.v1.MetadataService/DeleteVolume"
-	MetadataService_ListTombstones_FullMethodName    = "/flaminio.meta.v1.MetadataService/ListTombstones"
-	MetadataService_ConfirmDeletion_FullMethodName   = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
-	MetadataService_Attach_FullMethodName            = "/flaminio.meta.v1.MetadataService/Attach"
-	MetadataService_ChangeIsr_FullMethodName         = "/flaminio.meta.v1.MetadataService/ChangeIsr"
-	MetadataService_MoveReplica_FullMethodName       = "/flaminio.meta.v1.MetadataService/MoveReplica"
+	MetadataService_RegisterNode_FullMethodName          = "/flaminio.meta.v1.MetadataService/RegisterNode"
+	MetadataService_NodeHeartbeat_FullMethodName         = "/flaminio.meta.v1.MetadataService/NodeHeartbeat"
+	MetadataService_ListNodes_FullMethodName             = "/flaminio.meta.v1.MetadataService/ListNodes"
+	MetadataService_DrainNode_FullMethodName             = "/flaminio.meta.v1.MetadataService/DrainNode"
+	MetadataService_CheckDrain_FullMethodName            = "/flaminio.meta.v1.MetadataService/CheckDrain"
+	MetadataService_CreateVolume_FullMethodName          = "/flaminio.meta.v1.MetadataService/CreateVolume"
+	MetadataService_CheckCreateVolume_FullMethodName     = "/flaminio.meta.v1.MetadataService/CheckCreateVolume"
+	MetadataService_GetVolume_FullMethodName             = "/flaminio.meta.v1.MetadataService/GetVolume"
+	MetadataService_ListVolumes_FullMethodName           = "/flaminio.meta.v1.MetadataService/ListVolumes"
+	MetadataService_DeleteVolume_FullMethodName          = "/flaminio.meta.v1.MetadataService/DeleteVolume"
+	MetadataService_ListTombstones_FullMethodName        = "/flaminio.meta.v1.MetadataService/ListTombstones"
+	MetadataService_ConfirmDeletion_FullMethodName       = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
+	MetadataService_Attach_FullMethodName                = "/flaminio.meta.v1.MetadataService/Attach"
+	MetadataService_PrepareVolumeUse_FullMethodName      = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
+	MetadataService_ReserveInitialization_FullMethodName = "/flaminio.meta.v1.MetadataService/ReserveInitialization"
+	MetadataService_GetInitialization_FullMethodName     = "/flaminio.meta.v1.MetadataService/GetInitialization"
+	MetadataService_StartInitialization_FullMethodName   = "/flaminio.meta.v1.MetadataService/StartInitialization"
+	MetadataService_FinishInitialization_FullMethodName  = "/flaminio.meta.v1.MetadataService/FinishInitialization"
+	MetadataService_ChangeIsr_FullMethodName             = "/flaminio.meta.v1.MetadataService/ChangeIsr"
+	MetadataService_MoveReplica_FullMethodName           = "/flaminio.meta.v1.MetadataService/MoveReplica"
 )
 
 // MetadataServiceClient is the client API for MetadataService service.
@@ -93,6 +98,34 @@ type MetadataServiceClient interface {
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
 	Attach(ctx context.Context, in *AttachRequest, opts ...grpc.CallOption) (*AttachResponse, error)
+	// Prepares the requested permanent use. Fresh filesystem targets are reserved without a
+	// public target token. Caller: an administrator (the CSI controller).
+	// The shared response names below are the frozen initialization contract (#79).
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	PrepareVolumeUse(ctx context.Context, in *PrepareVolumeUseRequest, opts ...grpc.CallOption) (*VolumeResponse, error)
+	// Reserves one initialization operation for the current target process. Caller: that
+	// node's agent. Exact Reserved retries may recover credentials with the same nonce.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	ReserveInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*InitializationResponse, error)
+	// Reads an exact operation, without credentials. Caller: that node's agent or an admin.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	GetInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*InitializationResponse, error)
+	// One-shot Reserved -> Started permission. Replays never permit another format.
+	// Caller: that node's agent.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	StartInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*InitializationResponse, error)
+	// Records durable successful initialization. Caller: that node's agent.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	FinishInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*VolumeResponse, error)
 	// Changes ISRs atomically, only under the current epoch and the expected ISR versions. It
 	// also carries out requested moves (change_replicas). Caller: the data plane of the volume's
 	// current target node.
@@ -241,6 +274,56 @@ func (c *metadataServiceClient) Attach(ctx context.Context, in *AttachRequest, o
 	return out, nil
 }
 
+func (c *metadataServiceClient) PrepareVolumeUse(ctx context.Context, in *PrepareVolumeUseRequest, opts ...grpc.CallOption) (*VolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VolumeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_PrepareVolumeUse_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ReserveInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*InitializationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InitializationResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ReserveInitialization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) GetInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*InitializationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InitializationResponse)
+	err := c.cc.Invoke(ctx, MetadataService_GetInitialization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) StartInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*InitializationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InitializationResponse)
+	err := c.cc.Invoke(ctx, MetadataService_StartInitialization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) FinishInitialization(ctx context.Context, in *InitializationRequest, opts ...grpc.CallOption) (*VolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VolumeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_FinishInitialization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *metadataServiceClient) ChangeIsr(ctx context.Context, in *ChangeIsrRequest, opts ...grpc.CallOption) (*ChangeIsrResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ChangeIsrResponse)
@@ -309,6 +392,34 @@ type MetadataServiceServer interface {
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
 	Attach(context.Context, *AttachRequest) (*AttachResponse, error)
+	// Prepares the requested permanent use. Fresh filesystem targets are reserved without a
+	// public target token. Caller: an administrator (the CSI controller).
+	// The shared response names below are the frozen initialization contract (#79).
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	PrepareVolumeUse(context.Context, *PrepareVolumeUseRequest) (*VolumeResponse, error)
+	// Reserves one initialization operation for the current target process. Caller: that
+	// node's agent. Exact Reserved retries may recover credentials with the same nonce.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	ReserveInitialization(context.Context, *InitializationRequest) (*InitializationResponse, error)
+	// Reads an exact operation, without credentials. Caller: that node's agent or an admin.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	GetInitialization(context.Context, *InitializationRequest) (*InitializationResponse, error)
+	// One-shot Reserved -> Started permission. Replays never permit another format.
+	// Caller: that node's agent.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	StartInitialization(context.Context, *InitializationRequest) (*InitializationResponse, error)
+	// Records durable successful initialization. Caller: that node's agent.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+	FinishInitialization(context.Context, *InitializationRequest) (*VolumeResponse, error)
 	// Changes ISRs atomically, only under the current epoch and the expected ISR versions. It
 	// also carries out requested moves (change_replicas). Caller: the data plane of the volume's
 	// current target node.
@@ -365,6 +476,21 @@ func (UnimplementedMetadataServiceServer) ConfirmDeletion(context.Context, *Conf
 }
 func (UnimplementedMetadataServiceServer) Attach(context.Context, *AttachRequest) (*AttachResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Attach not implemented")
+}
+func (UnimplementedMetadataServiceServer) PrepareVolumeUse(context.Context, *PrepareVolumeUseRequest) (*VolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PrepareVolumeUse not implemented")
+}
+func (UnimplementedMetadataServiceServer) ReserveInitialization(context.Context, *InitializationRequest) (*InitializationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReserveInitialization not implemented")
+}
+func (UnimplementedMetadataServiceServer) GetInitialization(context.Context, *InitializationRequest) (*InitializationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetInitialization not implemented")
+}
+func (UnimplementedMetadataServiceServer) StartInitialization(context.Context, *InitializationRequest) (*InitializationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartInitialization not implemented")
+}
+func (UnimplementedMetadataServiceServer) FinishInitialization(context.Context, *InitializationRequest) (*VolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishInitialization not implemented")
 }
 func (UnimplementedMetadataServiceServer) ChangeIsr(context.Context, *ChangeIsrRequest) (*ChangeIsrResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ChangeIsr not implemented")
@@ -627,6 +753,96 @@ func _MetadataService_Attach_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MetadataService_PrepareVolumeUse_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PrepareVolumeUseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).PrepareVolumeUse(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_PrepareVolumeUse_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).PrepareVolumeUse(ctx, req.(*PrepareVolumeUseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ReserveInitialization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InitializationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ReserveInitialization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ReserveInitialization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ReserveInitialization(ctx, req.(*InitializationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_GetInitialization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InitializationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).GetInitialization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_GetInitialization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).GetInitialization(ctx, req.(*InitializationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_StartInitialization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InitializationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).StartInitialization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_StartInitialization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).StartInitialization(ctx, req.(*InitializationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_FinishInitialization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InitializationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).FinishInitialization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_FinishInitialization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).FinishInitialization(ctx, req.(*InitializationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MetadataService_ChangeIsr_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ChangeIsrRequest)
 	if err := dec(in); err != nil {
@@ -721,6 +937,26 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Attach",
 			Handler:    _MetadataService_Attach_Handler,
+		},
+		{
+			MethodName: "PrepareVolumeUse",
+			Handler:    _MetadataService_PrepareVolumeUse_Handler,
+		},
+		{
+			MethodName: "ReserveInitialization",
+			Handler:    _MetadataService_ReserveInitialization_Handler,
+		},
+		{
+			MethodName: "GetInitialization",
+			Handler:    _MetadataService_GetInitialization_Handler,
+		},
+		{
+			MethodName: "StartInitialization",
+			Handler:    _MetadataService_StartInitialization_Handler,
+		},
+		{
+			MethodName: "FinishInitialization",
+			Handler:    _MetadataService_FinishInitialization_Handler,
 		},
 		{
 			MethodName: "ChangeIsr",

@@ -59,6 +59,34 @@ service MetadataService {
   // Caller: an administrator (the CSI controller, the failover controller); or, with
   // only_if_target, the node's agent for itself.
   rpc Attach(AttachRequest) returns (AttachResponse);
+  // Prepares the requested permanent use. Fresh filesystem targets are reserved without a
+  // public target token. Caller: an administrator (the CSI controller).
+  // The shared response names below are the frozen initialization contract (#79).
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc PrepareVolumeUse(PrepareVolumeUseRequest) returns (VolumeResponse);
+  // Reserves one initialization operation for the current target process. Caller: that
+  // node's agent. Exact Reserved retries may recover credentials with the same nonce.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc ReserveInitialization(InitializationRequest) returns (InitializationResponse);
+  // Reads an exact operation, without credentials. Caller: that node's agent or an admin.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc GetInitialization(InitializationRequest) returns (InitializationResponse);
+  // One-shot Reserved -> Started permission. Replays never permit another format.
+  // Caller: that node's agent.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc StartInitialization(InitializationRequest) returns (InitializationResponse);
+  // Records durable successful initialization. Caller: that node's agent.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc FinishInitialization(InitializationRequest) returns (VolumeResponse);
   // Changes ISRs atomically, only under the current epoch and the expected ISR versions. It
   // also carries out requested moves (change_replicas). Caller: the data plane of the volume's
   // current target node.
@@ -140,6 +168,34 @@ message ChunkMeta {
   string moving_to = 5;
 }
 
+enum UseProfile {
+  // Unknown is an operational legacy state in the frozen contract, not an omitted enum.
+  // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+  USE_PROFILE_UNKNOWN = 0;
+  USE_PROFILE_RAW = 1;
+  USE_PROFILE_EXT4 = 2;
+}
+
+enum InitializationPhase {
+  // Unknown must remain the zero legacy state, never fresh initialization evidence.
+  // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+  INITIALIZATION_PHASE_UNKNOWN = 0;
+  INITIALIZATION_PHASE_SEALED_RAW = 1;
+  INITIALIZATION_PHASE_FRESH_FS = 2;
+  INITIALIZATION_PHASE_RESERVED = 3;
+  INITIALIZATION_PHASE_STARTED = 4;
+  INITIALIZATION_PHASE_READY_FS = 5;
+}
+
+message InitializationState {
+  InitializationPhase state = 1;
+  string operation = 2;
+  string node = 3;
+  uint64 epoch = 4;
+  uint64 first_epoch = 5;
+  UseProfile effective_profile = 6;
+}
+
 message Volume {
   string id = 1;
   uint64 size_bytes = 2;
@@ -150,6 +206,9 @@ message Volume {
   // Node of the current target; empty if never attached.
   string target = 7;
   repeated ChunkMeta chunks = 8;
+  // Immutable canonical creation identity, distinct from subsequently sealed effective use.
+  UseProfile use_profile = 9;
+  InitializationState initialization = 10;
 }
 
 message CreateVolumeRequest {
@@ -166,6 +225,8 @@ message CreateVolumeRequest {
   string failure_domain = 7;
   // "strict" (default) refuses if the topology is short; "bestEffort" falls back a level.
   string failure_domain_policy = 8;
+  // Only genuinely new explicit filesystem creation grants first initialization.
+  UseProfile use_profile = 9;
 }
 
 message CreateVolumeResponse {
@@ -240,7 +301,8 @@ message AttachRequest {
   // a volume from another node. A target never restarts under the epoch it had: replicas order
   // a target's sessions by epoch and session number, and a new process numbers from 1 again.
   bool only_if_target = 4;
-  // Field 5 is left for the initialization use profile (#79).
+  // Unknown/omitted means raw admission, never initialization authority.
+  UseProfile use_profile = 5;
   // Bind this new-epoch Attach to the target daemon's current process challenge. Empty keeps
   // legacy semantics; otherwise exactly 32 bytes, not all zero. Incompatible with unless_target.
   bytes target_nonce = 6;
@@ -253,6 +315,43 @@ message AttachResponse {
   bytes token = 2;
   // Signed FLCH envelope binding the exact token to target_nonce. Issued only after a new
   // epoch commits, and only when target_nonce is nonempty. Replica tokens are unchanged.
+  bytes target_handoff = 3;
+}
+
+message PrepareVolumeUseRequest {
+  string volume = 1;
+  string node = 2;
+  uint64 first_epoch = 3;
+  UseProfile profile = 4;
+}
+
+message VolumeResponse {
+  Volume volume = 1;
+}
+
+message InitializationRequest {
+  string volume = 1;
+  uint64 first_epoch = 2;
+  // Canonical lowercase UUIDv4; bounded and validated before metadata reads.
+  string operation = 3;
+  string node = 4;
+  // Get alone accepts zero to recover the exact operation after a lost Reserve response.
+  uint64 expected_epoch = 5;
+  // Exactly 32 nonzero-as-a-whole bytes for mutations. Get may omit it.
+  bytes target_nonce = 6;
+}
+
+message InitializationResponse {
+  Volume volume = 1;
+  string operation = 2;
+  uint64 epoch = 3;
+  // Only Reserve or exact same-process Reserved recovery returns credentials; never Get.
+  InitializationCredentials credentials = 4;
+}
+
+message InitializationCredentials {
+  bytes replica_token = 1;
+  bytes initializer_ticket = 2;
   bytes target_handoff = 3;
 }
 

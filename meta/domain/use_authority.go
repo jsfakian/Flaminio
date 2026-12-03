@@ -1,0 +1,407 @@
+package domain
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"regexp"
+)
+
+// UseProfile is both a canonical create identity and, separately, a permanent effective
+// use. It never asserts that existing bytes are blank.
+type UseProfile uint8
+
+const (
+	UseProfileUnknown UseProfile = iota
+	UseProfileRaw
+	UseProfileExt4
+)
+
+// UseState values match the additive initialization API's ordered states.
+type UseState uint8
+
+const (
+	UseUnknown UseState = iota
+	UseSealedRaw
+	UseFreshFs
+	UseReserved
+	UseStarted
+	UseReadyFs
+)
+
+const MaxUseAuthorityBytes = 1024
+
+var (
+	ErrUseConflict = errors.New("use authority precondition failed")
+	ErrUseChanged  = errors.New("use authority snapshot changed")
+	operationUUID  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+)
+
+// ValidInitializationOperation accepts only the contract's canonical lowercase UUIDv4.
+func ValidInitializationOperation(operation string) bool { return operationUUID.MatchString(operation) }
+
+// UseAuthority is a bounded per-incarnation record, retained after cleanup and Finish.
+// It is not wired into live headers until all metadata admission paths enforce it.
+type UseAuthority struct {
+	Schema      uint8      `json:"schema"`
+	Profile     UseProfile `json:"profile"`
+	State       UseState   `json:"state"`
+	Operation   string     `json:"op"`
+	Node        string     `json:"node"`
+	Epoch       uint64     `json:"epoch"`
+	TargetNonce []byte     `json:"target_nonce"`
+}
+
+// UseOrigin identifies positive new-volume evidence. Import, restore, clone and legacy
+// recovery must explicitly use an origin other than UseNewEmptyVolume.
+type UseOrigin uint8
+
+const (
+	UseNewEmptyVolume UseOrigin = iota
+	UseImportedVolume
+	UseRestoredVolume
+	UseClonedVolume
+	UseLegacyVolume
+)
+
+// InitialUse is only for the initial hidden creating transaction. There is deliberately no
+// transition that resets an existing authority to FreshFs. Nonfresh origins force Unknown.
+func InitialUse(profile UseProfile, origin UseOrigin) (UseAuthority, error) {
+	if profile > UseProfileExt4 || origin > UseLegacyVolume {
+		return UseAuthority{}, fmt.Errorf("%w: use profile or origin", ErrInvalid)
+	}
+	u := UseAuthority{Schema: 1}
+	if origin == UseNewEmptyVolume {
+		u.Profile = profile
+		switch profile {
+		case UseProfileRaw:
+			u.State = UseSealedRaw
+		case UseProfileExt4:
+			u.State = UseFreshFs
+		}
+	}
+	return u, nil
+}
+
+// UseSnapshot contains all authority relevant to a conditional transaction. Revision is
+// storage-internal and must be compared along with incarnation, epoch and lifecycle gates.
+// A missing Use is legacy Unknown; it never becomes FreshFs.
+type UseSnapshot struct {
+	Volume        string
+	CreateProfile UseProfile
+	FirstEpoch    uint64
+	Epoch         uint64
+	Target        string
+	Revision      int64
+	Creating      bool
+	Deleting      bool
+	Tombstoned    bool
+	Use           *UseAuthority
+}
+
+func validUseNonce(nonce []byte) bool {
+	return len(nonce) == 32 && !bytes.Equal(nonce, make([]byte, 32))
+}
+
+// Validate checks persisted state as well as bounds. Unknown and recognized legacy
+// filesystems have no operation history; a formatted ReadyFs retains its exact history.
+func (u UseAuthority) Validate(firstEpoch, currentEpoch uint64) error {
+	if u.Schema != 1 || u.Profile > UseProfileExt4 || u.State > UseReadyFs {
+		return fmt.Errorf("%w: unsupported use authority schema/profile/state", ErrInvalid)
+	}
+	history := u.Operation != "" || u.Node != "" || u.Epoch != 0 || len(u.TargetNonce) != 0
+	switch u.State {
+	case UseUnknown:
+		if u.Profile != UseProfileUnknown || history {
+			return fmt.Errorf("%w: unknown use history", ErrInvalid)
+		}
+	case UseSealedRaw:
+		if u.Profile != UseProfileRaw || history {
+			return fmt.Errorf("%w: raw use history", ErrInvalid)
+		}
+	case UseFreshFs:
+		if u.Profile != UseProfileExt4 || history {
+			return fmt.Errorf("%w: fresh filesystem history", ErrInvalid)
+		}
+	case UseReserved, UseStarted, UseReadyFs:
+		if u.Profile != UseProfileExt4 {
+			return fmt.Errorf("%w: filesystem profile", ErrInvalid)
+		}
+		if u.State == UseReadyFs && !history {
+			break // Unknown sealed after recognized filesystem admission, never formatting.
+		}
+		if !ValidInitializationOperation(u.Operation) || !ValidID(u.Node) ||
+			!validUseNonce(u.TargetNonce) || firstEpoch == 0 || u.Epoch <= firstEpoch || u.Epoch > currentEpoch {
+			return fmt.Errorf("%w: incomplete initialization history", ErrInvalid)
+		}
+		if u.State != UseReadyFs && u.Epoch != currentEpoch {
+			return fmt.Errorf("%w: initialization epoch changed", ErrUseConflict)
+		}
+	}
+	encoded, err := json.Marshal(u)
+	if err != nil {
+		return fmt.Errorf("encode use authority: %w", err)
+	}
+	if len(encoded) > MaxUseAuthorityBytes {
+		return fmt.Errorf("%w: use authority exceeds byte bound", ErrInvalid)
+	}
+	return nil
+}
+
+func (s UseSnapshot) authority() UseAuthority {
+	if s.Use == nil {
+		return UseAuthority{Schema: 1}
+	}
+	u := *s.Use
+	u.TargetNonce = bytes.Clone(u.TargetNonce)
+	return u
+}
+
+func (s UseSnapshot) validate() error {
+	if !ValidID(s.Volume) || (s.Target != "" && !ValidID(s.Target)) || s.CreateProfile > UseProfileExt4 {
+		return fmt.Errorf("%w: use snapshot identity", ErrInvalid)
+	}
+	if s.FirstEpoch == 0 || s.Epoch < s.FirstEpoch || s.Revision <= 0 || s.Creating || s.Deleting || s.Tombstoned {
+		return fmt.Errorf("%w: unavailable use incarnation", ErrUseConflict)
+	}
+	u := s.authority()
+	if err := u.Validate(s.FirstEpoch, s.Epoch); err != nil {
+		return err
+	}
+	if (s.CreateProfile == UseProfileRaw && u.State != UseSealedRaw) ||
+		(s.CreateProfile == UseProfileExt4 && u.Profile != UseProfileExt4) ||
+		((u.State == UseFreshFs || u.State == UseReserved || u.State == UseStarted) && s.CreateProfile != UseProfileExt4) ||
+		((u.State == UseReserved || u.State == UseStarted) && s.Target != u.Node) {
+		return fmt.Errorf("%w: inconsistent use/create/target identity", ErrUseConflict)
+	}
+	return nil
+}
+
+// UsePermission is a planned result, usable only after the caller's full snapshot CAS
+// succeeds. It is not a token, signature, device grant or substitute for authorization.
+type UsePermission uint8
+
+const (
+	UseNoPermission UsePermission = iota
+	UseOrdinaryCredentials
+	UseReservedCredentials
+	UseStartPermission
+)
+
+// UsePlan is immutable input/output for a future conditional service transaction. Before
+// must still equal the actual current snapshot at commit; After.Revision is assigned by storage.
+type UsePlan struct {
+	Before     UseSnapshot
+	After      UseSnapshot
+	Permission UsePermission
+	Changed    bool
+}
+
+func usePlan(current, expected UseSnapshot) (UsePlan, error) {
+	if !reflect.DeepEqual(current, expected) {
+		return UsePlan{}, ErrUseChanged
+	}
+	if err := current.validate(); err != nil {
+		return UsePlan{}, err
+	}
+	before, after := current, current
+	u := current.authority()
+	before.Use = nil
+	if current.Use != nil {
+		copyUse := current.authority()
+		before.Use = &copyUse
+	}
+	after.Use = &u
+	return UsePlan{Before: before, After: after}, nil
+}
+
+func (p *UsePlan) advance(node string) error {
+	if p.After.Epoch == ^uint64(0) {
+		return fmt.Errorf("%w: use epoch exhausted", ErrUseConflict)
+	}
+	p.After.Epoch++
+	p.After.Target = node
+	p.Changed = true
+	return nil
+}
+
+// PlanOrdinaryUse permanently seals Unknown before ordinary credentials may be issued.
+// Unknown/omitted requested mode means Raw. Ext4 means recognized existing filesystem,
+// never blank bytes or formatting permission. Fresh/Reserved/Started are always refused.
+func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
+	if !ValidID(node) || profile > UseProfileExt4 {
+		return UsePlan{}, fmt.Errorf("%w: requested use", ErrInvalid)
+	}
+	p, err := usePlan(current, expected)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if profile == UseProfileUnknown {
+		profile = UseProfileRaw
+	}
+	u := p.After.Use
+	switch u.State {
+	case UseUnknown:
+		u.Profile = profile
+		u.State = UseSealedRaw
+		if profile == UseProfileExt4 {
+			u.State = UseReadyFs
+		}
+	case UseSealedRaw, UseReadyFs:
+		if u.Profile != profile {
+			return UsePlan{}, fmt.Errorf("%w: incompatible permanent use", ErrUseConflict)
+		}
+	default:
+		return UsePlan{}, fmt.Errorf("%w: initialization is private", ErrUseConflict)
+	}
+	if err := p.advance(node); err != nil {
+		return UsePlan{}, err
+	}
+	p.Permission = UseOrdinaryCredentials
+	return p, nil
+}
+
+// PlanPrepareUse reserves a FreshFs target under a new epoch without a public token.
+// Same-target retries preserve initialization; another target cannot transfer it. For
+// normal use the service composes this plan with its existing Attach flags/admission.
+func PlanPrepareUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
+	if !ValidID(node) || profile > UseProfileExt4 {
+		return UsePlan{}, fmt.Errorf("%w: requested use", ErrInvalid)
+	}
+	p, err := usePlan(current, expected)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	switch p.After.Use.State {
+	case UseFreshFs, UseReserved, UseStarted:
+		if profile != UseProfileExt4 {
+			return UsePlan{}, fmt.Errorf("%w: initialization profile", ErrUseConflict)
+		}
+		if p.After.Target == node {
+			return p, nil
+		}
+		if p.After.Use.State != UseFreshFs {
+			return UsePlan{}, fmt.Errorf("%w: initialization target is fixed", ErrUseConflict)
+		}
+		if err := p.advance(node); err != nil {
+			return UsePlan{}, err
+		}
+		return p, nil
+	default:
+		p, err = PlanOrdinaryUse(current, expected, node, profile)
+		p.Permission = UseNoPermission // Prepare has no nonce or credential-bearing response.
+		return p, err
+	}
+}
+
+// InitializationInput is validated before reads by RPC wrappers. Only Get allows epoch0
+// and an omitted nonce; all mutations require an observed nonzero epoch and process nonce.
+type InitializationInput struct {
+	Volume        string
+	FirstEpoch    uint64
+	Operation     string
+	Node          string
+	ExpectedEpoch uint64
+	TargetNonce   []byte
+}
+
+func (r InitializationInput) Validate(readOnly bool) error {
+	if !ValidID(r.Volume) || !ValidID(r.Node) || !ValidInitializationOperation(r.Operation) || r.FirstEpoch == 0 {
+		return fmt.Errorf("%w: initialization identity", ErrInvalid)
+	}
+	if (!readOnly && r.ExpectedEpoch == 0) ||
+		(!readOnly && !validUseNonce(r.TargetNonce)) ||
+		(readOnly && len(r.TargetNonce) != 0 && !validUseNonce(r.TargetNonce)) {
+		return fmt.Errorf("%w: initialization epoch or nonce", ErrInvalid)
+	}
+	return nil
+}
+
+func initializationPlan(current, expected UseSnapshot, r InitializationInput, readOnly bool) (UsePlan, error) {
+	if err := r.Validate(readOnly); err != nil {
+		return UsePlan{}, err
+	}
+	p, err := usePlan(current, expected)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if current.Volume != r.Volume || current.FirstEpoch != r.FirstEpoch || current.Target != r.Node ||
+		(r.ExpectedEpoch != 0 && current.Epoch != r.ExpectedEpoch) {
+		return UsePlan{}, fmt.Errorf("%w: initialization incarnation/target/epoch", ErrUseConflict)
+	}
+	return p, nil
+}
+
+func matchingInitialization(u *UseAuthority, r InitializationInput) bool {
+	return u.Operation == r.Operation && u.Node == r.Node &&
+		(len(r.TargetNonce) == 0 || bytes.Equal(u.TargetNonce, r.TargetNonce))
+}
+
+// PlanReserveInitialization grants credentials only while Reserved in this same daemon.
+func PlanReserveInitialization(current, expected UseSnapshot, r InitializationInput) (UsePlan, error) {
+	p, err := initializationPlan(current, expected, r, false)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	u := p.After.Use
+	if u.State == UseReserved && matchingInitialization(u, r) {
+		p.Permission = UseReservedCredentials
+		return p, nil
+	}
+	if u.State != UseFreshFs {
+		return UsePlan{}, fmt.Errorf("%w: initialization already reserved or unavailable", ErrUseConflict)
+	}
+	if err := p.advance(r.Node); err != nil {
+		return UsePlan{}, err
+	}
+	u.State, u.Operation, u.Node, u.Epoch = UseReserved, r.Operation, r.Node, p.After.Epoch
+	u.TargetNonce = bytes.Clone(r.TargetNonce)
+	p.Permission = UseReservedCredentials
+	return p, nil
+}
+
+// PlanGetInitialization is read-only and never returns credentials, including Reserved.
+func PlanGetInitialization(current, expected UseSnapshot, r InitializationInput) (UsePlan, error) {
+	p, err := initializationPlan(current, expected, r, true)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if !matchingInitialization(p.After.Use, r) {
+		return UsePlan{}, fmt.Errorf("%w: initialization operation", ErrUseConflict)
+	}
+	return p, nil
+}
+
+// PlanStartInitialization permits exactly the winning Reserved -> Started transition.
+func PlanStartInitialization(current, expected UseSnapshot, r InitializationInput) (UsePlan, error) {
+	p, err := initializationPlan(current, expected, r, false)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if p.After.Use.State != UseReserved || !matchingInitialization(p.After.Use, r) {
+		return UsePlan{}, fmt.Errorf("%w: initialization unavailable or already started", ErrUseConflict)
+	}
+	p.After.Use.State = UseStarted
+	p.Changed, p.Permission = true, UseStartPermission
+	return p, nil
+}
+
+// PlanFinishInitialization requires the caller's durable successful tool result. It keeps
+// operation history forever; an exact ReadyFs retry succeeds without another permission.
+func PlanFinishInitialization(current, expected UseSnapshot, r InitializationInput) (UsePlan, error) {
+	p, err := initializationPlan(current, expected, r, false)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if !matchingInitialization(p.After.Use, r) ||
+		(p.After.Use.State != UseStarted && p.After.Use.State != UseReadyFs) {
+		return UsePlan{}, fmt.Errorf("%w: initialization finish operation/state", ErrUseConflict)
+	}
+	if p.After.Use.State == UseStarted {
+		p.After.Use.State = UseReadyFs
+		p.Changed = true
+	}
+	return p, nil
+}

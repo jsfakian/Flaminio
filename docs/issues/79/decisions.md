@@ -98,3 +98,39 @@ Settled 2026-11-13 (user's instruction): neither is chosen in this plan (see bel
   ReadyFs/Raw recovery obtains fresh Attach epoch/purpose1 FLCH. No FLCT/FLCI wire change.
 
 These remain draft review corrections, not acceptance or proof that planned tests have run.
+
+## Implementation integration (U1)
+
+- Base is merged main `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935`, after PR #110. The #15,
+  #76, #80 and #83 dependencies are implemented; their historical unimplemented references in
+  approved planning text do not justify recreating or weakening the landed contracts.
+- All approved additive protobuf tags are free in this base. Preserve the exact fields,
+  shared request/response messages and Unknown-zero semantics. Scoped `buf:lint:ignore`
+  comments cover only the frozen RPC shared-name/uniqueness and enum-zero naming conflicts;
+  global lint rules remain enabled.
+- Rust's metadata protobufs in `flaminio-metaclient/src/pb.rs` are hand-written prost types.
+  U1 aligns them explicitly with the additive schema and supplies Unknown/None defaults to
+  existing constructors; merely ignoring unknown fields during decode is not wire parity.
+- Snapshot revision is server-internal CAS context, not a local authority revision or RPC
+  field. Prepare returns no credential permission in any state; its response has no credentials
+  and it has no daemon nonce. Actual ordinary handoffs still require the later fresh Attach.
+- **Reserve replay:** if Reserve observing epoch 11 commits Reserved at epoch 12 and loses its
+  reply, repeating stale expected epoch 11 refuses without mutation or credentials. Exact-op
+  Get with expected epoch 0 recovers the stored epoch without credentials; the same operation,
+  node and process nonce may then recover credentials using observed epoch 12 while that is
+  still the current header epoch. No second reservation or epoch advance occurs. CSI request
+  recovery performs this readback rather than treating stale RPC success as authority.
+- **Completed Finish replay:** the original ReadyFs operation history retains its initialization
+  epoch, node and nonce. A replay must observe the current header epoch and still match the
+  current target and retained operation/node/nonce. After a normal same-node move from epoch
+  12 to 13, stale expected 12 refuses; refreshed expected 13 may acknowledge the completed
+  operation without mutation, credentials or another Start permission, retaining history epoch
+  12. A target change to another node refuses the old node's Finish even at observed epoch 13.
+  This composes repeated-Finish acknowledgement with the appendix's current-target/observed-
+  epoch checks; lost Finish can also be reconciled by reading ReadyFs directly.
+- Shared model test vectors use a neutral numeric DTO and explicit nonce bytes, independent
+  of Go/Rust model serde representation. It is a test fixture format, not a storage/wire schema.
+
+U1 does not enable header/service initialization authority. Persistence, transaction/auth and
+all ordinary credential-issuance gates are implemented together in U3. The user's separate
+raw-block readonly decision remains deferred with the approved interim refusal.

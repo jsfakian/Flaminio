@@ -3754,6 +3754,8 @@ mod metadata_tests {
                 },
             );
             let volume = pb::Volume {
+                use_profile: pb::UseProfile::Unknown as i32,
+                initialization: None,
                 id: "v".into(),
                 size_bytes: 2 << 20,
                 chunk_bytes: 1 << 20,

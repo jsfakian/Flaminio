@@ -1444,6 +1444,8 @@ mod tests {
         use flaminio_node::engine::Io;
         use flaminio_node::net::NetEvent;
         let mut fixture = Fixture::unattached(Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: None,
             id: "v".into(),
             size_bytes: 2 << 20,
             chunk_bytes: 1 << 20,
@@ -2077,6 +2079,8 @@ mod tests {
         use flaminio_metaclient::pb;
         use flaminio_node::engine::Io;
         let mut f = Fixture::unattached(Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: None,
             id: "v".into(),
             size_bytes: 1 << 30,
             chunk_bytes: 1 << 30,
@@ -2402,6 +2406,8 @@ mod tests {
         use flaminio_metaclient::pb;
         use flaminio_node::{engine::Io, net::NetEvent};
         let mut f = Fixture::unattached(Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: None,
             id: "v".into(),
             size_bytes: 1 << 20,
             chunk_bytes: 1 << 20,
