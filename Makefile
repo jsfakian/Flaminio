@@ -56,7 +56,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -87,6 +87,12 @@ meta-interop: ## The data plane's Rust metadata client against the Go service, o
 
 clock-interop: ## Signed process handoffs: real Go mTLS issuer against Rust control/engine
 	CARGO=$(CARGO) bash scripts/dev/clock-handoff-interop.sh
+
+initialization-interop: ## Signed initialization tickets: real Go issuer against Rust verifier
+	@initialization_vectors_file=$$(mktemp /tmp/flaminio-initialization.XXXXXX); \
+	trap 'rm -f -- "$$initialization_vectors_file"' EXIT; \
+	FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(GO) test ./pkg/captoken -run '^TestInitializationInteropVectors$$' -count=1; \
+	cd $(DATAPLANE) && FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(CARGO) test -p flaminio-net --test initialization go_issued_initialization_credentials -- --exact --ignored
 
 lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellcheck, actionlint
 	cd $(DATAPLANE) && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) fmt --check
@@ -139,11 +145,11 @@ hygiene: ## Advisories/licenses, vendored source integrity, unused crates, rustd
 race: ## Go tests under the race detector, in random order, with goroutine-leak checks (COUNT=1)
 	$(GO) test -race -shuffle=on -count=$(COUNT) -timeout=$(RACE_TIMEOUT) ./...
 
-contracts: ## Generated code, metadata/geometry vectors, fuzz lockfile and Rust/Go interop
+contracts: ## Generated code, shared vectors, fuzz lockfile and Rust/Go interop
 	$(MAKE) --no-print-directory proto meta-vectors geometry-vectors
 	git diff --exit-code -- api/gen meta/testdata
 	cd $(DATAPLANE)/fuzz && $(CARGO) metadata --locked --format-version 1 >/dev/null
-	$(MAKE) --no-print-directory meta-interop clock-interop
+	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop
 
 miri: ## Miri (nightly) on the data plane's unsafe code that runs without system calls
 	cd $(DATAPLANE) && MIRIFLAGS=-Zmiri-strict-provenance $(CARGO) +$(NIGHTLY) miri test -p flaminio-uring --lib aligned::tests::

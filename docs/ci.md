@@ -32,12 +32,14 @@ What the targets check:
 - **`race`:** every Go test under the race detector, in random order. Every Go test package checks
   at its end that no goroutine its tests started is still running (`goleak`, in its
   `main_test.go`).
-- **`contracts`:** the generated protobuf code and metadata transition vectors match their
-  sources; Go and Rust check the same geometry admission vectors; the fuzz crate's lockfile
+- **`contracts`:** the generated protobuf code and metadata transition/initialization vectors
+  match their sources; Go and Rust check the same geometry admission vectors; the fuzz crate's lockfile
   is current; the Rust metadata client works against the Go service over mutual TLS, including
   admitted maximum future-move views under the normal 4 MiB receive limit. `clock-interop`
   replays signed process-handoff fixtures through real mTLS metadata CAS/crypto and the Rust
   control/engine path with injected clocks and completion sinks; it does not qualify hardware.
+  `initialization-interop` checks actual Go-signed initialization tickets and purpose-2
+  process handoffs against the Rust verifier using a temporary manifest removed on exit.
 - **`sim`:** the replication-protocol simulator, 20 000 random runs, then every injected bug
   must be caught.
 - **`sanitize`** (nightly toolchain): the tests of the crates with threads, io_uring or unsafe code

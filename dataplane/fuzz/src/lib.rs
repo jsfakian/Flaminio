@@ -396,6 +396,61 @@ mod regressions {
                 .any(|kind| name.strip_prefix(kind).is_some_and(sha1))
     }
 
+    /// Corpus bodies are unsigned. The same test signer used by the harness makes two
+    /// known positive seeds reach the authenticated FLCI parser; the remaining named
+    /// seeds exercise semantic rejection, rather than merely bad signatures.
+    #[test]
+    fn initialization_ticket_seed_semantics() {
+        let expected: BTreeSet<_> = [
+            "empty",
+            "seed-valid",
+            "seed-max-ids",
+            "seed-bad-id",
+            "seed-bad-profile",
+            "seed-bad-uuid-variant",
+            "seed-bad-uuid-version",
+            "seed-bad-version",
+            "seed-equal-epochs",
+            "seed-trailing",
+            "seed-truncated",
+            "seed-zero-first",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let inputs = entries(&path("regressions/initialization_ticket"));
+        let actual: BTreeSet<_> = inputs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "every committed initialization seed needs a semantic expectation"
+        );
+        for input in inputs {
+            let name = input.file_name().unwrap().to_str().unwrap();
+            let body = std::fs::read(&input).unwrap();
+            assert!(body.len() <= 298, "corpus stores bounded unsigned bodies");
+            let mut ticket = body.clone();
+            ticket.extend_from_slice(super::TOKEN_SIGNER.sign(&body).as_ref());
+            let result = super::TOKEN_KEY.verify_initialization(&ticket);
+            let accepted = matches!(name, "seed-valid" | "seed-max-ids");
+            assert_eq!(result.is_ok(), accepted, "seed {name}");
+            if let Ok(proof) = result {
+                let c = proof.claims();
+                let epoch = if name == "seed-valid" { 3 } else { u64::MAX };
+                assert_eq!((c.first_epoch, c.epoch), (1, epoch));
+                assert_eq!(c.operation, "00000000-0000-4000-8000-000000000000");
+                assert_eq!(c.profile as u8, 2);
+                let length = if name == "seed-valid" { 1 } else { 128 };
+                assert_eq!((c.volume.len(), c.node.len()), (length, length));
+                assert_eq!(ticket.len(), 106 + 2 * length);
+                assert!(super::TOKEN_KEY.verify(&ticket).is_err());
+            }
+            super::initialization_ticket(&body);
+        }
+    }
+
     /// The token harness's signed inputs get past the signature check: a well-formed body,
     /// signed as the harness signs, verifies, so mutations of it reach the claims parser.
     #[test]
