@@ -134,3 +134,35 @@ These remain draft review corrections, not acceptance or proof that planned test
 U1 does not enable header/service initialization authority. Persistence, transaction/auth and
 all ordinary credential-issuance gates are implemented together in U3. The user's separate
 raw-block readonly decision remains deferred with the approved interim refusal.
+
+## Metadata integration choices (U3; implementation pending)
+
+- **79-U3-I1:** preserve immutable desired CreateProfile independently from effective use.
+  Nonnew desired Raw/Ext4 with effective Unknown is valid and may seal once to Raw or
+  recognized ReadyFs without formatting. The U1 validator/constructor correction and
+  regressions belong to U3a; no origin is inferred solely from desired identity. FreshFs,
+  Reserved/Started and retained successful initialization history still require explicit
+  Ext4 create identity. This corrects implementation of the accepted nonfresh-origin rule.
+- **79-U3-I2:** Prepare preserves the epoch and target for every admitted same-target retry,
+  including normal Raw/ReadyFs states. Unknown may require a sealing CAS, but that same-target
+  admission still does not advance the epoch or return credentials. Different-target normal
+  placement retains the checked epoch advance. This composes existing UnlessTarget placement
+  idempotence: a controller's earlier FreshFs observation can race completed initialization
+  and normal attachment before Prepare executes, so the RPC itself must avoid deposing that
+  live target. Ordinary Attach and actual fresh-process handoff semantics are unchanged.
+- Existing #76 CreateSpec has no schema marker. An absent additive `use_profile` decodes
+  as immutable Unknown for old headers/creation roots. New encoding always writes the field,
+  including zero. Present null, malformed or unknown-enum profiles refuse. Existing #80
+  incomplete identity-pair rejection remains; old Unknown cannot match an explicit new
+  Raw/Ext4 retry or use the legacy scalar exception for that request. No new schema marker
+  or absence-to-FreshFs inference is introduced.
+- History-free persisted authority encodes `target_nonce` as the empty JSON string `""`,
+  rather than JSON null. This composes with the strict drain inventory decoder; do not
+  weaken its null, duplicate or case checks. Missing legacy authority remains Unknown;
+  malformed present authority is rejected rather than normalized.
+- The approved B=3072 profile composes ADR 0018's fixed 4 MiB envelope. Its effective chunk
+  caps for replication factors 1–5 are 5136/3880/3118/2606/2238. Keep the accepted baseline
+  ADR unchanged; update current architecture limits and #79's implementation/ADR evidence.
+- U3a contains offline models/shared bounds. U3b enables Header/Create authority, all five
+  RPC/auth paths and every ordinary credential-issuance gate together. Needed clients are
+  wired for actual consumers; no unused Rust mutation API is added merely for symmetry.

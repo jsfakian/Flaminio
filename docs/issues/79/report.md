@@ -103,7 +103,8 @@ runtime constructors supply Unknown/None defaults. Live header/service authority
 deferred to U3, together with transaction authorization and all ordinary issuance gates.
 
 Independent model, event-history, mutant and cross-language contract tests passed.
-The U1 code/security checkpoints are complete and clear; no runtime conformance,
+The U1 reviews at the frozen checkpoint completed; later integration findings are tracked
+below. No runtime conformance,
 CSI image, mount, shared-lab or full-issue clearance is claimed.
 
 ### U1 initial checks
@@ -138,8 +139,8 @@ the simulator's test module. These are U1 model/contract results, not U2–U7 or
 
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
-| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; clear; none open |
-| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; clear; none open |
+| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; R1 clear; later 79-U3-I1/I2 open |
+| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; R1 clear; later 79-U3-I1/I2 open |
 
 Generated protobuf files and generated vector data are verified through regeneration and
 cross-language replay, rather than manual review. Their handwritten schema, generator,
@@ -196,3 +197,144 @@ meta/testdata/initialization-v1.json
 `docs/issues/79/report.md` is review/checkpoint evidence transcription. Later source/test
 changes use these completed per-path checkpoints; unchanged U1 coverage carries forward.
 U2 and later units remain unreviewed and pending; there is no full-issue clearance.
+
+### Integration finding from U3 preparation — 79-U3-I1 (Medium)
+
+After the completed U1 review, the U3 implementer's read-only integration preparation
+identified a concrete valid case missing from the pure model: `InitialUse(Ext4, Imported)`
+correctly returns effective Unknown, but snapshot validation rejects immutable desired
+CreateProfile=Ext4 with that effective state. Desired Raw/nonnew Unknown is also rejected.
+The simulator currently normalizes create identity to the effective profile, masking the
+distinction. This differs from the withdrawn ReadyFs-history restriction above: it prevents
+the required nonfresh state from validating before any sealing or initialization permission.
+
+The existing approved contract requires preserving desired identity while effective Unknown
+can seal once to Raw or recognized ReadyFs, without formatting. U3a will correct the Go/Rust
+validators and simulator constructor and add independent regression/vector coverage. Fresh
+initialization still requires explicit Ext4 identity and FreshFs authority. U1's exact completed
+coverage remains recorded, but this integration finding is open; affected paths will get only
+their checkpoint-to-fix review delta. No full model/integration clearance is claimed meanwhile.
+
+U3 is split into offline model/shared-budget work (U3a) and complete live metadata activation
+(U3b). A fresh implementer owns each subunit. Header/Create authority, all new transaction/auth
+paths and every ordinary issuance gate must activate together in U3b; splitting reviews into
+path partitions does not permit partial live activation.
+
+### Integration finding from U3 preparation — 79-U3-I2 (Medium)
+
+The normal-state Prepare planner currently advances the epoch even for the current target.
+That would depose an existing target on a repeated ControllerPublish. Branching only on a
+prior FreshFs read is insufficient: initialization and normal attachment can complete between
+that read and Prepare. U3a will preserve the epoch for all admitted same-target Prepare calls,
+including an Unknown sealing CAS, while retaining zero credentials, mode checks, existing
+initialization transfer restrictions and different-target checked epoch advancement.
+Ordinary Attach's fresh-start semantics remain unchanged. This finding is open pending
+regressions and incremental review of the affected U1 model paths.
+
+### U2 — signed initialization tickets and authenticated parsing
+
+Source `7c22a29877d88a52b72207d0329e806908ef8a09`; independent tests/interop wiring
+`5918dd0d8c9a4aa3bba06d09a5075474917b15f5`. Exact Go/Rust FLCI codecs and opaque
+Rust claim proof enforce the frozen format and bounds. Existing purpose-2 FLCH support is
+reused unchanged. No live metadata, daemon or CSI authority is enabled by U2.
+
+Go normal/race tests, Rust 15 unit + 4 new integration + 8 session tests, all-target clippy
+and formatting passed. Actual Go issuance replay passed all 127 independently named Rust
+cases: 109 tickets (7 accepted, 102 refused) and 18 handoffs (1 accepted, 17 refused).
+Authenticated negatives include 39 re-signed malformed bodies and 54 re-signed body prefixes.
+Fuzz regression checks passed 5/5, including exact semantic checks for all 12 unsigned
+initialization seeds (2 valid, 10 refused). No credentials or new dependencies are committed.
+The root's complete lint target passed after the test commit.
+
+Fresh high-effort reviewers `review_79_u2_code_r1` and `review_79_u2_sec_r1` both completed
+with zero findings, including Nits. Built-in Skill tools were unavailable; both recorded the
+manual equivalent. Completed U1 coverage was carried forward. The U2 Makefile extension was
+reviewed only from its existing U1 checkpoint; the pending U3 working documents were excluded.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U2 new handwritten scope | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | exact partition below | complete; clear; none open |
+| U2 new handwritten scope | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | exact partition below | complete; clear; none open |
+| U1 Makefile extension only | code | `db5e997e5948999b8e33368bdf3f35029a655652` | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | exact partition below | complete; clear; none open |
+| U1 Makefile extension only | security | `db5e997e5948999b8e33368bdf3f35029a655652` | `5918dd0d8c9a4aa3bba06d09a5075474917b15f5` | exact partition below | complete; clear; none open |
+
+U2 new handwritten scope exact paths:
+
+```text
+dataplane/crates/flaminio-net/src/initialization.rs
+dataplane/crates/flaminio-net/src/lib.rs
+dataplane/crates/flaminio-net/tests/initialization.rs
+dataplane/fuzz/Cargo.toml
+dataplane/fuzz/fuzz_targets/initialization_ticket.rs
+dataplane/fuzz/regressions/initialization_ticket/empty
+dataplane/fuzz/regressions/initialization_ticket/seed-bad-id
+dataplane/fuzz/regressions/initialization_ticket/seed-bad-profile
+dataplane/fuzz/regressions/initialization_ticket/seed-bad-uuid-variant
+dataplane/fuzz/regressions/initialization_ticket/seed-bad-uuid-version
+dataplane/fuzz/regressions/initialization_ticket/seed-bad-version
+dataplane/fuzz/regressions/initialization_ticket/seed-equal-epochs
+dataplane/fuzz/regressions/initialization_ticket/seed-max-ids
+dataplane/fuzz/regressions/initialization_ticket/seed-trailing
+dataplane/fuzz/regressions/initialization_ticket/seed-truncated
+dataplane/fuzz/regressions/initialization_ticket/seed-valid
+dataplane/fuzz/regressions/initialization_ticket/seed-zero-first
+dataplane/fuzz/src/lib.rs
+docs/ci.md
+pkg/captoken/handoff_test.go
+pkg/captoken/initialization.go
+pkg/captoken/initialization_test.go
+```
+
+U1 Makefile extension only exact paths:
+
+```text
+Makefile
+```
+
+There are no generated exclusions in U2; unsigned corpus bytes are in the manual scope.
+These per-path checkpoints supersede U1's Makefile checkpoint only for that changed path.
+U1's unchanged model coverage and the later open U3 integration findings remain separate.
+
+### Contract gate finding — 79-U2-G1 (Medium; resolved)
+
+The full `make contracts` run failed in the unchanged
+`native_handoff_fixture_cancels_idle_sessions_writers_and_metadata` quarantine assertion.
+Read-only investigation proved a fixture ordering gap: it publishes a guard-entry counter
+before the guard samples/quarantines, while the main test waits only for that entry count.
+Sequentially consistent atomics do not order the guard's subsequent work before the main
+health check. The nonblocking callback check also accepts Empty and could miss a late callback.
+
+All 11 narrow reruns passed, but they do not repair the proven race. A fresh implementer is
+correcting only `dataplane/crates/flaminio-io/src/ublk/native_handoff_tests.rs`, using actual
+worker/callback completion before the existing quarantine and no-late-callback assertions.
+No production clock/admission change is indicated. The auxiliary fix received its own fresh,
+exact-path code/security review; U2 codec coverage is retained. The completed correction
+and gate results follow.
+
+### Auxiliary fixture correction and review
+
+Correction commit: `9d2a94871d7034bb793521163bd1a7ebf1602480`, 9 added/5 removed lines
+in `dataplane/crates/flaminio-io/src/ublk/native_handoff_tests.rs`. The fixture now requires
+callback-channel disconnection before observing guard completion/quarantine; a callback or
+bounded timeout fails. It preserves both fallback branches and all semantic assertions.
+No production code, clock behavior, credential/model semantics or timeout duration changed.
+
+Focused `make clock-interop` passed 2/2; required `make lint test` passed, including full
+Rust/Go suites and five fuzz checks. The complete root `make contracts` rerun passed at this
+commit, including regenerated code/vectors, maximum metadata views, native handoff replay,
+strengthened cancellation checks and the new 127-case initialization interop.
+
+Fresh reviewers `review_79_aux_code_r1` and `review_79_aux_sec_r1` both returned clear with
+zero findings/Nits and closed 79-U2-G1. Both explicitly recorded the manual fallback for
+unavailable built-in Skill tools. Their exact first-coverage range is the issue base to the
+fix head for the single path below; that file was unchanged from the issue base through
+`5918dd0d8c9a4aa3bba06d09a5075474917b15f5`, so this does not repeat a prior-issue audit.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| Auxiliary fixture | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `9d2a94871d7034bb793521163bd1a7ebf1602480` | `dataplane/crates/flaminio-io/src/ublk/native_handoff_tests.rs` | complete; clear; G1 resolved |
+| Auxiliary fixture | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `9d2a94871d7034bb793521163bd1a7ebf1602480` | same exact single path | complete; clear; G1 resolved |
+
+U2 and its auxiliary gate correction are complete. U3a next addresses the separate open
+79-U3-I1/I2 model integrations and shared bounds. U3's pending decision/units documentation
+and current architecture profile update remain explicit new U3 review scope.
