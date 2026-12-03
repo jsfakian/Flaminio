@@ -314,3 +314,7 @@ impl Model {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "initialization_tests.rs"]
+mod tests;

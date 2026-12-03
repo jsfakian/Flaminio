@@ -1,4 +1,4 @@
-# Issue #79: plan review report
+# Issue #79: plan and implementation report
 
 ## Review rounds
 
@@ -87,3 +87,60 @@ No comments from the requested review scopes, including Nits.
 Changes/resolution: Both fresh reviewers confirmed all three R3 findings resolved: independent public-init issuance/exposure oracle/caught gate-bypass mutant, removed unsourced local authority_revision retaining server CAS, and mandatory #83 signed process handoff/same-daemon nonce binding with changed-daemon old-epoch refusal. Checked affected schemas/retries/credentials and dependencies; zero comments including Nits. No implementation/runtime/lab tests or approval inferred.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation progress
+
+The approved plan is being implemented in the ordered units in [units.md](units.md).
+The implementation base is merged main `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935`
+(PR #110). The completed design reviews above cover planning documents only; they do
+not establish implementation review coverage.
+
+### U1 — additive API and permanent-use model
+
+Source commit: `fc967ac7659ebd35f0dda433562c8b0499a3769b`. Adds the metadata API,
+handwritten Rust protobuf mirror, pure Go/Rust planners and simulator adapter. Existing
+runtime constructors supply Unknown/None defaults. Live header/service authority is
+deferred to U3, together with transaction authorization and all ordinary issuance gates.
+
+Independent model, event-history, mutant and cross-language contract tests passed.
+Code/security implementation checkpoints have not yet advanced; no runtime conformance,
+CSI image, mount, shared-lab or full-issue clearance is claimed.
+
+### U1 initial checks
+
+The implementer reports PASS for `make proto fmt build lint`, workspace/all-target Rust
+checking, Go domain/service/CSI tests and the affected Rust packages. The initial Rust
+replication run passed 164 tests with 30 opt-in tests ignored. Affected socket tests passed
+under approved escalation after the sandbox denied socket creation. Kernel/mount opt-in
+tests were not run for this unit.
+
+### U1 independent test pass
+
+The test engineer froze these changes after all tools completed:
+
+- Go domain tests and race checks passed, including five new top-level tests and 156 shared
+  planner cases. The fixture has 15 creation cases and 156 planner rows (28 accepted,
+  128 refused), covering modes, targets, missing history, transitions, replays, snapshots,
+  CAS, bindings and bounds.
+- Affected Rust package tests and all-target clippy with warnings denied passed. Three
+  existing service-dependent interop tests remained opt-in/ignored.
+- `make sim` passed all 20,000 seeds, 202 unit tests and 3 integration tests. Independent
+  event-history oracles caught `regrant_fresh_fs`, `reuse_start` and
+  `bypass_public_init_admission`. The Started bypass is detected at ordinary credential
+  issuance, before the independent engine gate; a stale CAS plan emits no issuance.
+- Fixture regeneration into `/tmp` compared byte-for-byte; formatting and whitespace
+  checks passed. `make contracts` and the complete lint target follow the test commit.
+
+The test engineer reported no production defect and changed production code only to declare
+the simulator's test module. These are U1 model/contract results, not U2–U7 or lab evidence.
+
+### Implementation review checkpoints
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | none | additive API, planners, simulator and constructor defaults; tests pending | not reviewed |
+| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | none | same U1 scope | not reviewed |
+
+Generated protobuf files and generated vector data are verified through regeneration and
+cross-language replay, rather than manual review. Their handwritten schema, generator,
+consumers and independent expectations remain in the manual review scope.
