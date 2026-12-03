@@ -242,7 +242,18 @@ ASan/LSan and TSan at source commit `842420b506c9abec0a8854d814218a4bb18c19c8`
 
 ## Lab
 
-No shared-lab or real-device campaign has run for this implementation. Local fake-backend,
+The user authorized lab runs on 2026-12-03. The [actual environment preflight](lab-preflight-2026-12-03.md)
+is **blocked at admission**: the reviewed release binary refuses on both physical servers and
+both data VMs because the default clock-contract file is absent. The VMs also report KVM
+provenance, which the accepted profile excludes. Qualified host/contract and dedicated scratch
+device details have been requested. Existing services/data were left intact; no storage
+campaign has started. No qualification result is claimed from those prerequisite refusals.
+The independent CSI comparison subset subsequently passed 20 actual Linux loop-device cases
+and three omission controls on rhythm. Its fake sysfs/path mapping and zero-tool scope do not
+qualify actual ublk lifetime, mounts, raw restart or the blocked storage campaigns; full details
+and confirmed scratch cleanup are in the same preflight record.
+
+No shared-lab storage or real-device campaign has run for this implementation. Local fake-backend,
 temporary-file, injected-fact and model tests do not qualify the following gates:
 
 | Gate | State |
@@ -252,7 +263,7 @@ temporary-file, injected-fact and model tests do not qualify the following gates
 | Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | pending |
 | Forced queue pre-loop, set-params and start failures, both copy modes, exit-before-delete and synchronous-delete fallback | pending |
 | Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | pending |
-| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | pending |
+| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | comparison subset passed; raw-block/ublk restart qualification blocked at preflight |
 | 16,384-chunk delete timing and concurrent I/O/heartbeat progress | pending |
 | Physical-host pinned A/B reads and writes, raw normalization, repetitions/spread and S12 bounds | pending |
 
