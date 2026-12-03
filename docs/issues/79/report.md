@@ -139,8 +139,8 @@ the simulator's test module. These are U1 model/contract results, not U2–U7 or
 
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
-| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; R1 clear; later 79-U3-I1/I2 open |
-| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; R1 clear; later 79-U3-I1/I2 open |
+| U1 | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; I1/I2 resolved in U3a below |
+| U1 | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `db5e997e5948999b8e33368bdf3f35029a655652` | exact U1 partition below | complete; I1/I2 resolved in U3a below |
 
 Generated protobuf files and generated vector data are verified through regeneration and
 cross-language replay, rather than manual review. Their handwritten schema, generator,
@@ -198,7 +198,7 @@ meta/testdata/initialization-v1.json
 changes use these completed per-path checkpoints; unchanged U1 coverage carries forward.
 U2 and later units remain unreviewed and pending; there is no full-issue clearance.
 
-### Integration finding from U3 preparation — 79-U3-I1 (Medium)
+### Integration finding from U3 preparation — 79-U3-I1 (Medium; resolved in U3a)
 
 After the completed U1 review, the U3 implementer's read-only integration preparation
 identified a concrete valid case missing from the pure model: `InitialUse(Ext4, Imported)`
@@ -220,7 +220,7 @@ U3 is split into offline model/shared-budget work (U3a) and complete live metada
 paths and every ordinary issuance gate must activate together in U3b; splitting reviews into
 path partitions does not permit partial live activation.
 
-### Integration finding from U3 preparation — 79-U3-I2 (Medium)
+### Integration finding from U3 preparation — 79-U3-I2 (Medium; resolved in U3a)
 
 The normal-state Prepare planner currently advances the epoch even for the current target.
 That would depose an existing target on a repeated ControllerPublish. Branching only on a
@@ -338,3 +338,76 @@ fix head for the single path below; that file was unchanged from the issue base 
 U2 and its auxiliary gate correction are complete. U3a next addresses the separate open
 79-U3-I1/I2 model integrations and shared bounds. U3's pending decision/units documentation
 and current architecture profile update remain explicit new U3 review scope.
+
+### U3a — offline model integration and shared bounds: complete
+
+Source `ef6042245265e85a9a05fb2ab9ab572e08ca6208`; independent tests
+`f329a7b2a66f8e82783db4ae3624b4a80160f011`. Both integration findings are resolved:
+nonfresh desired identity survives effective Unknown/sealing; same-target Prepare validates
+mode and preserves epoch, including Unknown-only sealing and epoch MAX. Ordinary Attach
+still advances, and private initialization transfers still refuse.
+
+The shared profile uses B=3072 under the unchanged 4 MiB limit, with RF 1–5 caps
+5136/3880/3118/2606/2238. Current architecture, handwritten geometry expectations and actual
+maximum-view fixture counts agree. Existing unsupported volumes refuse before mutation.
+No live Header/Create authority or new RPC/auth activation occurs in this unit.
+
+Independent checks passed: Go model/geometry normal and race; memory+etcd old-cap normal and
+race; Rust 177 unit +6 model integration +2 wire in the ordinary run; formatting/clippy,
+geometry replay, generation and byte comparison. The final simulator passed 20,000/20,000
+seeds, 207 unit tests and 6 integration tests. Generated initialization fixtures contain
+15 creation cases and 468 planner cases (158 accepted, 310 refused), including 204 nonfresh
+and 108 Prepare-retry cases. Independent consumers assert named outcomes and family counts.
+
+The same-desired-Ext4 regrant mutant is caught by NoRegrantFreshFs for every nonfresh origin,
+with desired identity fixed throughout. A stale-Fresh observation followed by ReadyFs and a
+live public session cannot make Prepare depose that session. All five prior legal maxima
+now fail Get/Attach with identical stored bytes/revision and zero writes.
+
+Fresh reviewers `review_79_u3a_code_r1` and `review_79_u3a_sec_r1` both closed I1/I2 and
+reported no new findings or Nits at high effort, recording manual fallback for unavailable
+Skill tools. Root `make contracts` and the complete `make lint` target passed at the frozen
+head; regeneration left the tree clean. Existing U2 and auxiliary fixture coverage carried
+forward without re-audit.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U1 model and integration-document delta | code | `db5e997e5948999b8e33368bdf3f35029a655652` | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | exact partition below | complete; clear; I1/I2 resolved |
+| U1 model and integration-document delta | security | `db5e997e5948999b8e33368bdf3f35029a655652` | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | exact partition below | complete; clear; I1/I2 resolved |
+| New geometry profile and boundary coverage | code | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | exact partition below | complete; clear; I1/I2 resolved |
+| New geometry profile and boundary coverage | security | `0e9b3288dd2e0f3c8cc5a3c5b2ef8f5410ade935` | `f329a7b2a66f8e82783db4ae3624b4a80160f011` | exact partition below | complete; clear; I1/I2 resolved |
+
+U1 model and integration-document delta exact paths:
+
+```text
+dataplane/crates/flaminio-node/src/engine.rs
+dataplane/crates/flaminio-repl/src/initialization.rs
+dataplane/crates/flaminio-repl/src/sim/initialization.rs
+dataplane/crates/flaminio-repl/src/sim/initialization_tests.rs
+dataplane/crates/flaminio-repl/tests/initialization.rs
+dataplane/crates/flaminio-repl/tests/support/initialization_vectors.rs
+docs/issues/79/decisions.md
+docs/issues/79/units.md
+meta/domain/use_authority.go
+meta/domain/use_authority_test.go
+```
+
+New geometry profile and boundary coverage exact paths:
+
+```text
+control/csi/csi_test.go
+dataplane/crates/flaminio-metaclient/tests/interop.rs
+dataplane/crates/flaminio-repl/src/geometry.rs
+docs/ARCHITECTURE.md
+meta/domain/domain_test.go
+meta/service/service_test.go
+meta/testdata/geometry-interop/fixture/fixture.go
+meta/testdata/geometry-v1.json
+pkg/geometry/geometry.go
+pkg/geometry/geometry_test.go
+```
+
+`meta/testdata/geometry-v1.json` is handwritten and manually covered.
+`meta/testdata/initialization-v1.json` is generated and excluded from manual review, with
+its generator, consumers and independent oracles covered. These checkpoints advance only
+the listed paths; other U1/U2/auxiliary checkpoints remain intact. U3b activation remains next.

@@ -166,3 +166,12 @@ raw-block readonly decision remains deferred with the approved interim refusal.
 - U3a contains offline models/shared bounds. U3b enables Header/Create authority, all five
   RPC/auth paths and every ordinary credential-issuance gate together. Needed clients are
   wired for actual consumers; no unused Rust mutation API is added merely for symmetry.
+
+- U3b's consumed `PlanOrdinaryAdmission` helper plans ordinary same-target admission without
+  advancing the epoch or granting credentials. It validates the complete snapshot/current
+  target and reuses the ordinary mode guard, so FreshFs/Reserved/Started still refuse before
+  the existing UnlessTarget shortcut. Unknown may seal in a CAS; known normal retries and
+  epoch MAX remain valid. Keep this policy in the pure Go/Rust models rather than duplicating
+  a service enum guard or using Prepare, which also admits private initialization placement.
+  Actual credential issuance continues through ordinary new-epoch Attach. This adds no wire
+  field or unused Rust mutation RPC.
