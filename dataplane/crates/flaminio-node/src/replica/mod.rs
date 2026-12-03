@@ -69,6 +69,9 @@ struct Vol {
 /// Replication sessions on one replica store.
 pub struct ReplicaService<D: BlockDevice> {
     store: Store<D>,
+    /// One-shot fault at the real deletion/store boundary; absent from production builds.
+    #[cfg(test)]
+    pub(crate) delete_fault: Option<flaminio_store::StoreError>,
     core: ReplicaCore,
     vols: BTreeMap<Uuid, Vol>,
     /// Unsupported held inventories retain their durable chunks/fences, but open no session.
@@ -82,6 +85,12 @@ pub struct ReplicaService<D: BlockDevice> {
     /// When true, [`Self::poll`] does not move the staged group into flight: the engine grows
     /// it and starts it with [`Self::launch`] (see [`Store::set_hold_staged`]).
     hold_staged: bool,
+}
+
+/// A durably fenced volume's remaining deletion work. Only a successful batch advances it.
+pub struct Deletion {
+    keys: Vec<ChunkKey>,
+    deleted: usize,
 }
 
 /// What [`ReplicaService::start`] did with a batch of requests.
@@ -133,6 +142,8 @@ impl<D: BlockDevice> ReplicaService<D> {
     pub(crate) fn with_budget(store: Store<D>, budget: u32) -> Self {
         let mut s = Self {
             store,
+            #[cfg(test)]
+            delete_fault: None,
             core: ReplicaCore::with_budget(budget),
             vols: BTreeMap::new(),
             unsupported: BTreeMap::new(),
@@ -248,6 +259,11 @@ impl<D: BlockDevice> ReplicaService<D> {
             return Err("placed chunks must be unique and within the volume".into());
         }
         let uuid = volume_uuid(&a.claims.volume);
+        // MAX is the permanent-delete sentinel, including for a Hello at MAX itself.
+        // Test this before older-incarnation cleanup can forget any retained evidence.
+        if flaminio_repl::replica::permanently_fenced(self.volume_fence(&a.claims.volume)) {
+            return Err("epoch: volume is permanently fenced for deletion".into());
+        }
         if let Some(reason) = self.unsupported.get(&uuid) {
             return Err(format!("volume unsupported on this node: {reason}"));
         }
@@ -921,28 +937,74 @@ impl<D: BlockDevice> ReplicaService<D> {
         self.fenced_epoch(s) == s.epoch
     }
 
-    /// Deletes every chunk replica of the volume named `volume` from the store, and forgets the
-    /// volume: for a volume deleted from the metadata service. Its sessions are not valid any
-    /// more (their requests get "unknown volume"). Scans the store so chunks still survive a
-    /// process restart that forgot `vols`. Returns how many replicas were deleted. The caller
-    /// settles a held group first (docs/issues/10, S5), as for `hello`.
-    pub fn delete_volume(&mut self, volume: &str) -> Result<usize, String> {
+    /// Durably fences all remaining chunks before listing them or forgetting any volatile
+    /// sessions/evidence. The caller settles its held groups before this and each delete step.
+    pub fn begin_delete(&mut self, volume: &str) -> Result<Deletion, String> {
         let uuid = volume_uuid(volume);
+        self.store
+            .fence(uuid, u64::MAX)
+            .map_err(|e| format!("fence deleted volume: {e}"))?;
+        let keys = self
+            .store
+            .chunks()
+            .into_iter()
+            .filter(|chunk| chunk.key.volume == uuid)
+            .map(|chunk| chunk.key)
+            .collect();
         if let Some(v) = self.vols.remove(&uuid) {
             self.core.remove_volume(v.id);
         }
-        // Every chunk, whatever its fence.
-        let deleted = self
-            .store
-            .delete_volume(uuid, None)
-            .map_err(|e| format!("delete chunks: {e}"))?;
         self.unsupported.remove(&uuid);
-        Ok(deleted)
+        Ok(Deletion { keys, deleted: 0 })
+    }
+
+    /// Deletes at most `k` chunks through one store batch. Returns the total only when done.
+    /// A failed batch leaves the work unchanged, so a later begin_delete can resume from disk.
+    pub fn delete_step(&mut self, work: &mut Deletion, k: usize) -> Result<Option<usize>, String> {
+        if k == 0 {
+            return Err("delete step must contain at least one chunk".into());
+        }
+        let n = k.min(self.store.delete_batch_limit()).min(work.keys.len());
+        if !work.keys.is_empty() {
+            #[cfg(test)]
+            if let Some(error) = self.delete_fault.take() {
+                return Err(format!("delete chunks: {error}"));
+            }
+            self.store
+                .delete_chunks(&work.keys[work.keys.len() - n..])
+                .map_err(|e| format!("delete chunks: {e}"))?;
+            work.keys.truncate(work.keys.len() - n);
+            work.deleted += n;
+        }
+        Ok(work.keys.is_empty().then_some(work.deleted))
+    }
+
+    /// Synchronous convenience for callers without an engine turn loop.
+    pub fn delete_volume(&mut self, volume: &str) -> Result<usize, String> {
+        let mut work = self.begin_delete(volume)?;
+        loop {
+            if let Some(deleted) = self.delete_step(&mut work, 256)? {
+                return Ok(deleted);
+            }
+        }
     }
 
     /// The epoch the volume of session `s` is fenced at now.
     pub fn fenced_epoch(&self, s: SessionRef) -> u64 {
         self.core.fenced(s.vol)
+    }
+
+    /// Highest durable fence of the named volume, including chunks recovered before a Hello.
+    /// A target must not start at or below it, even when no session currently names it.
+    pub fn volume_fence(&self, volume: &str) -> u64 {
+        let uuid = volume_uuid(volume);
+        self.store
+            .chunks()
+            .into_iter()
+            .filter(|chunk| chunk.key.volume == uuid)
+            .map(|chunk| chunk.fenced_epoch)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The chunk size of a volume known here.
@@ -971,7 +1033,12 @@ fn fill(reply: &mut Option<Reply>, req: u64, r: Result<(), StoreError>) {
                 *reply = Some(Reply::Send(Frame::Ok { req }));
             }
         }
-        Err(e) => *reply = Some(Reply::Close(e.to_string())),
+        Err(e) => {
+            if matches!(e, StoreError::OutOfSpace(_)) {
+                eprintln!("flaminio-node: local replica write failed: {e}");
+            }
+            *reply = Some(Reply::Close(e.to_string()));
+        }
     }
 }
 

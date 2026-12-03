@@ -3,6 +3,134 @@
 Settled in plan reviews 1–4. Reviewers take these as given. Each line gives the choice, the
 reason, and where it came from: rounds 1–4, prefixed F, M, Q and U; "author" for the first draft.
 
+## Implementation integration — 2026-12-02
+
+Implementation starts from merged main `2ffc555be9dae2f99ce758d32af22cf50b5c9546` after
+#83 / PR #107, on `issue/15-multi-volume-runtime`. Preserve the older plan-only remote branch.
+The [implementation units](units.md) retain the approved rules and record the changed baseline.
+
+Accepted ADR 0020 and #83's current-process handoff now bind target startup. The older plan's
+standalone-token `attach` syntax and `--attach`/`--token` startup retry references are historical:
+retain `attach VOLUME TOKEN HANDOFF [MS]` and the existing refusal of legacy startup/serve paths.
+No alternate proof, startup flag or unverified-token route is introduced. Verified signatures,
+nonce/purpose/capability binding, current metadata epoch and FirstEpoch checks remain required.
+
+Attachment generations are independent of the process clock generation, random process nonce
+and metadata-attempt counters. Clock quarantine remains process-wide, including the existing
+exact global mutation refusal; #15's volume-specific error prefixes apply after that gate.
+Device-specific failures are isolated by attachment generation without reopening clock admission.
+The durable per-volume run mark adds its barrier before any new target Hello while preserving
+all existing fencing, reconciliation, completion-permit and buffer-lifetime rules.
+
+No lab or destructive host check is authorized. Required kernel, raw-block, fio/fault and
+performance evidence remains pending; local fixtures cannot settle the conditional 6.8 gate
+or hardware qualification. #74/#75 remain second-to-land compositions, without invented APIs.
+
+U1 retains a prepared target's initial outputs until `Marked`, after both metadata replies and
+the verified claims have passed validation. Persistence occurs outside the engine mutex; failed
+metadata or mark work detaches only the requested attachment generation. Existing test drivers
+explicitly acknowledge marks and reconcile before Attached. Known stale epochs are refused
+before metadata access, as S11 requires. The unused unverified API/feature is removed; fuzzing
+retains its existing signed-body parser path rather than relying on unauthenticated decoding.
+
+U2 preserves #83's exact-live-proof retry before refusing an epoch already in the run mark:
+only an existing running entry with the matching capability and a fresh engine attachment
+permit may return its current device. It creates no entry or target and writes no new mark.
+Other duplicate states or claims retain their refusal. This composes the older S1 duplicate
+rule with the landed lost-reply contract without authorizing any old-epoch new start.
+
+U2's private cleanup record uses one bounded line:
+`VOLUME INSTANCE GEN [ID QUEUES DEPTH BYTES FLAGS UID GID]` plus newline, with checked decimal
+fields. The short form is the pre-add reservation; the full form records returned kernel
+`dev_info`. This fixes the implementation grammar without changing an external protocol.
+The two vendored libublk fixes apply to the pinned source in both lock graphs; its provenance
+and integrity check are maintained alongside the copy and run in hygiene.
+Upstream contains trailing whitespace, and the exact unified patch has blank context lines.
+Keep those pinned bytes: root attributes disable whitespace checking only for the upstream
+tree and its patch, while the integrity checker verifies them. Local source retains the
+ordinary whitespace check.
+
+Synchronous-delete workers initialize their own libublk control ring: that dependency is
+thread-local, while the store's rings have no fixed issuer constraint. Wake suppression uses
+the actual live eventfd identity, not a per-device queue index. A backlog batch of 64 schedules
+the next batch immediately after releasing Core; quarantine ignores stale maintenance deadlines
+while retaining drain turns. These preserve isolation and deadline behavior across devices.
+
+U3 distinguishes permanent MAX fencing from ordinary equal-fence sessions through the pure
+`flaminio_repl::replica::permanently_fenced` predicate. The service checks it before any Hello
+preflight or old-incarnation cleanup, closing the MAX-equality sentinel edge without an on-disk
+change. U5 supplies its independent deletion history and omitted-guard mutation check.
+
+Deletion admission uses attempt-specific atomic completion tokens. Engine reply/drop can finish
+the token under Core without acquiring Registry; socket timeout leaves the actual job/token
+owned by the engine, and an old attempt cannot clear a newer one. Batch preflight precedes
+`Store::guard`, so malformed input cannot settle unrelated writes. Each turn is capped at 256
+chunks and the journal's actual record budget; physical timing remains a required measurement.
+
+U4 replaces #83's single retained-proof slot with a map keyed by volume. Each retry still
+checks the daemon's fresh challenge/current nonce and preserves own-agent only-if-target
+issuance and exact handoff reuse; unstage clears that volume's retained proof. Legacy discovery
+matches only the actual historical usage responses (including merged #83 syntax), while every
+lifecycle path retains #83's challenge/proof requirement. Malformed identities and other errors
+never select legacy behavior.
+
+U5 composes the new durable mark with #83's stricter nonce barrier. A single volatile-mark
+fault can lose acknowledged persistent state while the nonce still refuses an old Start;
+its independent append-only Persist/Start/Recover oracle therefore reports RunMarkDurability,
+without claiming a two-target or stale-data witness. The old-Start refusal remains tested.
+The old-process handoff control instead retains an issued but never-started old proof, whose
+epoch is above the durable mark, so its single nonce fault is not masked by the new mark.
+No second guard is disabled for either witness.
+
+Target epoch admission is shared through pure `repl::admission::target_epoch_allowed`.
+The permanent-delete adapter uses the real ReplicaCore and `permanently_fenced` before service
+preflight, with separate ideal deletion/disk history; its omitted-guard control checks the MAX
+sentinel across partial-delete recovery. Parser extraction exposes inert bounded decoded values
+only, with production using the same functions and no authority-granting constructor.
+The run-mark `seed-extra-newline` regression deliberately ends with a second newline. Its
+file-specific whitespace attribute preserves that malformed input; other local source/corpus
+files retain ordinary whitespace checks.
+
+U6's A/B adapter loads each archive's own script definitions, binds its top-level binary
+variable to the validated archive binary, and dispatches that version's functions. Clock
+preflight binds to the same binary with the required arguments. It does not override HOME or
+rewrite versioned function logic. Older A may read legacy plain status only with an exact
+requested-volume match after authorized attach; B uses explicit per-volume status.
+
+Multi-volume duration is measured over repeated complete finite-SIZE write/verify rounds with
+separate logs. A fixed SIZE alone cannot certify ten minutes; short overlap and completion gaps
+must fail the campaign rather than claim conformance. All physical measurements remain pending.
+
+### Acceptance findings — 2026-12-03
+
+- **A15-S5-OOS:** local replica space exhaustion must log the actual exhausted pool, as
+  S5/design require. An actual two-target, small-store fixture found no diagnostic. The store
+  remains healthy and reads still work; logging this error does not change ordinary replica
+  outage waiting or make a recoverable full pool a poisoned store.
+- **A15-S6-STORE-ERROR:** a terminal local store failure must fail both targets' writes, as
+  S6 and the author's settled decision require. A real device-write fault poisoned the store,
+  but both frontend operations stayed pending after request timeouts with a healthy clock and
+  fresh metadata. Handle terminal store failure through the existing generation-safe target
+  failure/teardown path. Ordinary disconnected-replica waiting and recoverable `OutOfSpace`
+  keep their existing replication semantics; a generic session `Close` is not a terminal-store
+  oracle. Regression tests must distinguish these cases.
+
+### Code review round 1 — 2026-12-03
+
+- **B1-S1 (Medium):** startup must complete the state-directory and epochs-directory parent
+  barriers even when those directories exist: they may remain visible after an interrupted or
+  failed sync. Retrying on the same filesystem must not acknowledge marks before both required
+  barriers succeed. This implements the existing S11 durability contract; #83 nonce protection
+  is retained, and no stale-target exploit is inferred from a missing mark alone.
+- **B1-C1 and D-C1 (Low):** daemon and CSI nofollow guards need direct non-hardware opener
+  regressions, distinct from injected identity comparisons. Use owned temporary symlinks/files
+  and precise refusal boundaries; keep real block/sysfs/diskseq qualification pending.
+- **E15-R1-1 (High):** A/B reset/preflight/stop/switch/fio/checksum/collection failures must
+  propagate through metric capture and nested helpers. Global errexit is insufficient in
+  command substitutions. No later destructive operation or accepted metric follows a failed
+  required step; SSH 255 retains its meaning. Negative hermetic fixtures enforce this existing
+  fail-closed operator contract.
+
 ## Approvals
 
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-13.

@@ -1,11 +1,11 @@
 ---
 name: spec-to-design
 description: >-
-  Turn an approved docs/issues/<n>/spec.md into design.md (how each rule
+  Turn an approved docs/issues/NUMBER/spec.md into design.md (how each rule
   is built, files touched, contracts, tests, lab checks, risks, ADRs) via
   the designer agent, review the whole plan in a loop until clear, then
   stop for human approval. Second stage of the
-  issue -> spec -> design -> ship pipeline. Use after a human has approved
+  issue, spec, design and ship pipeline. Use after a human has approved
   a spec produced by issue-to-spec.
 ---
 
@@ -38,6 +38,8 @@ stop.
    consistency with the approved spec. Fixes go through the same
    `designer` (SendMessage), and reach the spec only where a finding
    does.
+   Record exact reviewed SHAs and scope in `report.md`. Review each new design delta once;
+   follow-ups/resumptions use the completed checkpoint, not a new whole-plan audit.
 6. Show the design's full content, including the rule → test mapping,
    the lab checks and `## ADRs`, with the rounds of the spec loop and
    the design loop and anything left open. If the design drafted an ADR,

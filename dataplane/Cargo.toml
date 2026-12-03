@@ -12,7 +12,7 @@ members = [
     "crates/flaminio-node",
     "crates/flaminio-metaclient",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor/libublk"]
 
 [workspace.package]
 edition = "2024"
@@ -43,3 +43,9 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 # Block and word helpers take slices; as_chunks would hand them arrays.
 chunks_exact_to_as_chunks = "allow"
+
+[patch.crates-io]
+libublk = { path = "vendor/libublk" }
+
+[profile.release]
+panic = "abort"

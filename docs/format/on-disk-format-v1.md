@@ -199,7 +199,7 @@ One pair per slot, at `chunk_slots_offset + slot × 8192`. A slot whose pair is 
 | 24 | 8 | `chunk_index` | The chunk's index within the volume |
 | 32 | 8 | `chunk_size` | Must be a multiple of `cluster_size`, and the map must fit a page table (§5.4) |
 | 40 | 8 | `volume_size` | For self-description and metadata recovery |
-| 48 | 8 | `fenced_epoch` | Requests with a lower epoch are rejected |
+| 48 | 8 | `fenced_epoch` | Requests with a lower epoch are rejected; MAX is permanent for recovery/new-session admission |
 | 56 | 8 | `last_write_seq` | Highest applied target write sequence number |
 | 64 | 4 | `layer_count` | 1..`max_layers`. The last layer is the writable top layer |
 | 68 | 4 | reserved | |

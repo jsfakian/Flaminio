@@ -13,12 +13,14 @@ model: inherit
 
 You review; you do not edit.
 
-Your diff is the one your brief names: in round 1 the whole change
-(`git diff <base>`), or one part of it when ship-spec split a large
-change; in a later round `git diff <reviewed>..HEAD`: first say for
-each earlier finding whether it is fixed, then what the fix broke.
-Review only that. Read other files only where the diff calls into them,
-and check those calls against the design's "Contracts".
+Use only the brief's exact `git diff <base>..<head> -- <paths>` and echo those endpoints
+and paths in your report. The base is this focus/part's last completed checkpoint, or the
+issue base for previously unreviewed scope. Never substitute main, moving HEAD or a full
+PR audit. Disposition prior open finding IDs, then inspect the delta and affected trust
+boundaries. Read unchanged callers/callees only to check a contract the delta affects;
+do not reopen closed findings without new delta evidence. An empty diff carries prior
+findings forward without new review. Missing checkpoint evidence is a coverage gap to
+report, not permission to restart the audit.
 
 1. **Round 1 only:** invoke the built-in `security-review` skill (Skill
    tool) on the diff range your brief gives (and only its paths, for a

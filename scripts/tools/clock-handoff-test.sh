@@ -17,7 +17,9 @@ import base64,hashlib,json,os,sys
 with open(os.environ['STATE']+'/meta.log','a') as f: f.write(json.dumps(sys.argv[1:])+'\n')
 a=sys.argv[1:];nonce=bytes.fromhex(a[a.index('--target-nonce')+1]);token=b'\xfb\xff\x01'
 handoff=b'FLCH\x01\x01'+nonce+hashlib.sha256(token).digest()+bytes(64)
-print(json.dumps({'token':base64.b64encode(token).decode(),'targetHandoff':base64.b64encode(handoff).decode()}))
+t=base64.b64encode(token).decode()
+if os.environ.get('NONCANONICAL') == '1': t += '='
+print(json.dumps({'token':t,'targetHandoff':base64.b64encode(handoff).decode()}))
 STUB
 chmod +x "$IO_BIN" "$META_BIN"
 # Source exactly the production function definitions, omitting only their command dispatcher.
@@ -55,6 +57,10 @@ fresh
 run up
 [[ $(head -1 "$t/events") == 'clock clock-check --clock-contract /operator/clock-contract.json --json' ]]
 rg -q '^start .*--format --force' "$t/events"
+rg -q '^start .*--state-dir /var/lib/flaminio --max-volumes 8' "$t/events"
+fresh
+STATE_DIR='/operator/persistent state' MAX_VOLUMES=2 run up
+rg -q '^start .*--state-dir /operator/persistent state --max-volumes 2' "$t/events"
 fresh
 if ATTACH=v TOKEN=old run up; then echo "legacy startup admitted" >&2; exit 1; fi
 [[ ! -s $t/events ]]
@@ -76,6 +82,9 @@ for challenge in 'ok none' "ok $(printf '%064d' 0)" 'ok ABCDEF'; do
     if run attach_target; then echo "invalid challenge admitted" >&2; exit 1; fi
     [[ ! -s $t/meta.log ]]
 done
+fresh
+if NONCANONICAL=1 run attach_target; then echo "noncanonical credential admitted" >&2; exit 1; fi
+[[ $(wc -l <"$t/socket.log") == 1 ]] # challenge only; no attach issued
 for script in replica ublk; do
     fresh
     cat "$root/scripts/guest/common.sh" "$root/scripts/guest/$script.sh" >"$t/mvp"

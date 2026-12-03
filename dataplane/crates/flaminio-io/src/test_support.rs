@@ -96,19 +96,30 @@ pub fn token_key() -> TokenKey {
 struct Meta {
     volume: Arc<Mutex<pb::Volume>>,
     sender: mpsc::Sender<Input>,
+    calls: Arc<Mutex<Vec<Call>>>,
+    history: Mutex<std::collections::BTreeMap<String, pb::Volume>>,
 }
 impl MetaPort for Meta {
     fn call(&self, id: u64, call: Call) {
+        self.calls.lock().unwrap().push(call.clone());
         let answer = match call {
-            Call::GetVolume(_) => Answer::GetVolume(pb::GetVolumeResponse {
-                volume: Some(self.volume.lock().unwrap().clone()),
-            }),
+            Call::GetVolume(request) => {
+                let volume = self.volume.lock().unwrap().clone();
+                let mut history = self.history.lock().unwrap();
+                history.insert(volume.id.clone(), volume);
+                Answer::GetVolume(pb::GetVolumeResponse {
+                    volume: history.get(&request.id).cloned(),
+                })
+            }
             Call::ListNodes(_) => Answer::ListNodes(pb::ListNodesResponse {
-                nodes: vec![pb::Node {
-                    id: "fl-a".into(),
-                    address: "127.0.0.1:1".into(),
-                    ..Default::default()
-                }],
+                nodes: ["fl-a", "fl-b"]
+                    .into_iter()
+                    .map(|id| pb::Node {
+                        id: id.into(),
+                        address: "127.0.0.1:1".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
             }),
             Call::RegisterNode(_) => Answer::RegisterNode(pb::RegisterNodeResponse {}),
             Call::NodeHeartbeat(_) => {
@@ -125,9 +136,54 @@ pub struct Fixture {
     pub tx: mpsc::Sender<Input>,
     pub clock: Arc<Clock>,
     pub proof: VerifiedHandoff,
+    pub metadata: Arc<Mutex<pb::Volume>>,
+    pub meta_calls: Arc<Mutex<Vec<Call>>>,
 }
 impl Fixture {
     pub fn new() -> Self {
+        let mut f = Self::unattached(None);
+        f.engine.handle(Input::Attach {
+            generation: 1,
+            volume: "v".into(),
+            proof: f.proof.clone(),
+        });
+        let out = f.drain();
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Attached { .. })),
+            "{out:?}"
+        );
+        f.engine.handle(Input::Io {
+            generation: 1,
+            volume: "v".into(),
+            op: 100,
+            io: Io::Write {
+                offset: 0,
+                data: vec![0x55; 4096].into(),
+            },
+        });
+        let out = f.drain();
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                Output::Done {
+                    op: 100,
+                    result: Ok(_),
+                    permit: Some(_),
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+        f
+    }
+    pub fn unattached(volume: Option<pb::Volume>) -> Self {
+        Self::configured(volume, 256 << 20, None)
+    }
+    pub fn configured(
+        volume: Option<pb::Volume>,
+        device_size: u64,
+        heartbeat: Option<std::time::Duration>,
+    ) -> Self {
         let clock = Arc::new(Clock::default());
         let domain = Arc::new(
             ClockDomain::new(clock.clone(), ClockQualification::new(1, 1, 1000).unwrap()).unwrap(),
@@ -142,7 +198,7 @@ impl Fixture {
             Arc::new(|_| {}),
         )
         .unwrap();
-        let device = MemDevice::new(256 << 20);
+        let device = MemDevice::new(device_size);
         Store::format(
             &device,
             &FormatOptions {
@@ -159,77 +215,54 @@ impl Fixture {
         )
         .unwrap();
         let (tx, rx) = mpsc::channel();
-        let volume = Arc::new(Mutex::new(pb::Volume {
-            id: "v".into(),
-            size_bytes: 2 << 20,
-            chunk_bytes: 1 << 20,
-            replicas: 1,
-            min_isr: 1,
-            epoch: 5,
-            target: "fl-a".into(),
-            chunks: (0..2)
-                .map(|_| pb::ChunkMeta {
-                    replicas: vec!["fl-a".into()],
-                    isr: vec!["fl-a".into()],
-                    ..Default::default()
-                })
-                .collect(),
-        }));
+        let volume = Arc::new(Mutex::new(volume.unwrap_or_else(|| {
+            pb::Volume {
+                id: "v".into(),
+                size_bytes: 2 << 20,
+                chunk_bytes: 1 << 20,
+                replicas: 1,
+                min_isr: 1,
+                epoch: 5,
+                target: "fl-a".into(),
+                chunks: (0..2)
+                    .map(|_| pb::ChunkMeta {
+                        replicas: vec!["fl-a".into()],
+                        isr: vec!["fl-a".into()],
+                        ..Default::default()
+                    })
+                    .collect(),
+            }
+        })));
+        let meta_calls = Arc::new(Mutex::new(Vec::new()));
         let engine = Engine::new(
             EngineConfig {
                 node: "fl-a".into(),
                 address: "127.0.0.1:1".into(),
                 timing: Timing::default(),
                 max_io: 64,
-                heartbeat: None,
+                heartbeat,
             },
             ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
             net,
             Box::new(Meta {
-                volume,
+                volume: volume.clone(),
                 sender: tx.clone(),
+                calls: meta_calls.clone(),
+                history: Mutex::new(Default::default()),
             }),
             domain,
             NONCE,
         );
         let proof = proof("v", 5, &NONCE);
-        let mut f = Self {
+        Self {
             engine,
             rx,
             tx,
             clock,
             proof,
-        };
-        f.engine.handle(Input::Attach {
-            volume: "v".into(),
-            proof: f.proof.clone(),
-        });
-        let out = f.drain();
-        assert!(
-            out.iter().any(|o| matches!(o, Output::Attached { .. })),
-            "{out:?}"
-        );
-        f.engine.handle(Input::Io {
-            volume: "v".into(),
-            op: 100,
-            io: Io::Write {
-                offset: 0,
-                data: vec![0x55; 4096].into(),
-            },
-        });
-        let out = f.drain();
-        assert!(
-            out.iter().any(|o| matches!(
-                o,
-                Output::Done {
-                    op: 100,
-                    result: Ok(_),
-                    permit: Some(_)
-                }
-            )),
-            "{out:?}"
-        );
-        f
+            metadata: volume,
+            meta_calls,
+        }
     }
     pub fn drain(&mut self) -> Vec<Output> {
         let mut out = Vec::new();
@@ -238,6 +271,19 @@ impl Fixture {
                 self.engine.handle(i);
             }
             self.engine.turn();
+            let batch = self.engine.take_output();
+            for o in &batch {
+                if let Output::MarkEpoch {
+                    volume, generation, ..
+                } = o
+                {
+                    self.engine.handle(Input::Marked {
+                        volume: volume.clone(),
+                        generation: *generation,
+                    });
+                }
+            }
+            out.extend(batch);
             out.extend(self.engine.take_output());
         }
         out

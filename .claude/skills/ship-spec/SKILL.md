@@ -1,12 +1,12 @@
 ---
 name: ship-spec
 description: >-
-  Implement an approved docs/issues/<n>/design.md end to end and
+  Implement an approved docs/issues/NUMBER/design.md end to end and
   unattended (implementation and its tests, a code-review +
   security-review loop that fixes findings and reviews again until clear,
   a conformance check against the spec), then open a draft PR.
   With "lab", run the design's lab checks, record them and mark the PR
-  ready. Third and final stage of the issue -> spec -> design -> ship
+  ready. Third and final stage of the issue, spec, design and ship
   pipeline. Use only after a human has approved both spec and design.
 ---
 
@@ -39,6 +39,8 @@ Files and commits survive a reset; what you had read doesn't. Take
 progress from `git log origin/main..HEAD` (the commits name the rounds),
 `git status`, `units.md` (if used), `decisions.md` and `report.md`;
 continue from the next unfinished step and re-read only what it needs.
+Resume each focus/part from its last completed review checkpoint in `report.md`; a cleared
+round is not permission to re-review its unchanged scope after more work arrives.
 
 ## Agents
 
@@ -81,11 +83,13 @@ continue from the next unfinished step and re-read only what it needs.
    the test files it reports: `Test <what> (#n)`. Tests come before the review loop, so
    the reviewers check them too.
 4. **Code review loop** (`review-loop.md`), on the change and its tests.
-   - Round 1: the whole change. Only when it is too large to review well
-     in one pass (about 3 000 changed lines without generated files, or
-     units were used), split it: one set of reviewers per part (a unit,
-     or the data plane and the control plane), each checking its calls
-     into the other parts against the design's "Contracts".
+   - Review only unreviewed deltas, using exact base/head and per-focus/part checkpoints
+     in `report.md`. A first pass covers that part's issue delta once. If it is too large
+     (about 3 000 non-generated changed lines, or units were used), split it by unit or
+     component. Check affected cross-part calls against the design's "Contracts".
+   - Carry completed unit/part reviews forward. Later tests, units, fixes and resumed work
+     get only their checkpoint-to-head diff; skip unchanged parts. Do not repeat an aggregate
+     full-change review after incremental parts are covered. Record newly covered paths.
    - **Fixes:** one fresh `implementer` per round (one per side, in
      parallel, when the Rust and Go fixes don't touch each other's
      files), scoped to the files the findings point at, with the exact
@@ -98,6 +102,9 @@ continue from the next unfinished step and re-read only what it needs.
    missing test or doc goes back once to `test-engineer` or
    `implementer`, then one incremental review round and a conformance
    re-run; a second FAIL is reported (step 8).
+   A conformance or CI correction uses the existing code/security checkpoints for its fix
+   diff; neither gate restarts the implementation review from the issue base. Conformance
+   reruns update affected rules/evidence and retain the prior unaffected table rows.
 6. Write `docs/issues/<n>/report.md`:
    - `## Review rounds`: every loop's rounds (kept up to date during the
      loops), and the final state
@@ -108,6 +115,8 @@ continue from the next unfinished step and re-read only what it needs.
    - `## ADRs`: those relied on, and any proposed by the design
    Commit it with the docs the design lists (`docs/followups.md`,
    `docs/lab.md`, …) if not already in.
+   Transcribing completed results/checkpoints does not reopen their own review. A new
+   contract, accepted risk or operator instruction in those docs still needs delta review.
 7. **Only if the loop ended clear and conformance is PASS:**
    a. If the design proposed an ADR, set it to **Accepted** and add its
       row to `docs/adr/README.md`'s index; the design approval covered it.

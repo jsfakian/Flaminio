@@ -33,10 +33,39 @@ print(s.makefile().readline().strip())' "$1" "$sock" "${2:-60}"
 # startup; this read-only check does not certify hardware rate or permit virtual lab hosts.
 clock_preflight() {
     local io_bin="$HOME/flaminio/dataplane/target/release/flaminio-io"
+    if [[ -n ${FLAMINIO_IO:-} ]]; then
+        io_bin=$(bench_binary "$FLAMINIO_IO") || return
+    fi
     [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || io_bin=${IO_BIN:-$io_bin}
     [[ -x $io_bin ]] || die "flaminio-io not built; run make deploy"
     sudo "$io_bin" clock-check --clock-contract "${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}" --json ||
         die "clock profile refused; qualified physical host and operator clock contract required"
+}
+
+# Only archived benchmark builds may select the executable run with sudo. Resolve links
+# before comparing: a path beneath the directory can still point outside it.
+bench_binary() {
+    local root path
+    root=$(realpath -e "$(bench_root)") || die "benchmark root is missing"
+    path=$(realpath -e "$1") || die "benchmark binary is missing"
+    [[ $path == "$root/"* && -x $path ]] || die "FLAMINIO_IO must resolve under $root"
+    printf '%s\n' "$path"
+}
+
+bench_root() {
+    if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then printf '%s\n' "${BENCH_ROOT:-$HOME/.flaminio-bench}";
+    else printf '%s\n' "$HOME/.flaminio-bench"; fi
+}
+
+ublk_device() {
+    if ! [[ $1 =~ ^/dev/ublkb(0|[1-9][0-9]{0,6})$ ]] || ((BASH_REMATCH[1] > 1048575)); then
+        die "invalid ublk device: $1"
+    fi
+}
+
+checked_ublk_device() {
+    ublk_device "$1"
+    [[ -b $1 ]] || die "$1 is not a block device"
 }
 
 attach_challenge() {
@@ -67,10 +96,10 @@ attach_target() {
 try:
     r = json.load(sys.stdin)
     t, h = r["token"], r["targetHandoff"]
-    if not isinstance(t, str) or not isinstance(h, str) or not 0 < len(t) <= 4096:
+    if not isinstance(t, str) or not isinstance(h, str) or not 0 < len(t) <= 4096 or len(h) != 180:
         raise ValueError()
     token, handoff = base64.b64decode(t, validate=True), base64.b64decode(h, validate=True)
-    if not token or len(handoff) != 134 or handoff[:6] != b"FLCH\x01\x01" or handoff[6:38] != bytes.fromhex(sys.argv[1]) or handoff[38:70] != hashlib.sha256(token).digest():
+    if not token or base64.b64encode(token).decode() != t or base64.b64encode(handoff).decode() != h or len(handoff) != 134 or handoff[:6] != b"FLCH\x01\x01" or handoff[6:38] != bytes.fromhex(sys.argv[1]) or handoff[38:70] != hashlib.sha256(token).digest():
         raise ValueError()
     print(t, base64.urlsafe_b64encode(handoff).rstrip(b"=").decode())
 except (ValueError, KeyError, TypeError):
@@ -83,6 +112,7 @@ except (ValueError, KeyError, TypeError):
         answer=$(control "attach $VOLUME $token $handoff $(((remaining - 1) * 1000))" "$remaining") || answer="error: socket attempt failed"
         if [[ $answer =~ ^ok\ (/dev/ublkb[0-9]+)$ ]]; then
             path=${BASH_REMATCH[1]}
+            ublk_device "$path" || return
             echo "$path"
             return
         fi

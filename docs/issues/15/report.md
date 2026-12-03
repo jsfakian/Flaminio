@@ -1,6 +1,455 @@
 # Issue #15 — report
 
+Implementation started 2026-12-02 from merged main
+`2ffc555be9dae2f99ce758d32af22cf50b5c9546` after PR #107 / #83. The approved clear plan is
+implemented in [ordered units](units.md). The older plan-only remote branch is preserved.
+No lab or destructive host checks are authorized; their required results remain pending.
+Local implementation, independent acceptance and incremental code/security reviews are complete.
+Local and incremental conformance are PASS; required physical qualification remains pending.
+
+## Implementation units
+
+### U1 — generations and durable epoch barrier
+
+Attachment generations now accompany engine operations, outputs and fast/local read checks;
+stale generations cannot submit or detach a replacement. Prepared targets wait for the explicit
+`MarkEpoch` → durable file/rename/directory synchronization → `Marked` barrier before Hello.
+Private `MarkFs`/`RunMarks`, `--state-dir`, per-volume mark loading/refusal and local-fence checks
+provide the persistent bound even without a local chunk. Filesystem work runs outside the
+engine mutex. Device arrivals are summed and gather/arrivals deadlines are exposed for U2's
+input thread.
+
+The unused unverified-token API/feature and its redundant fuzz invocation are removed; the
+existing signed-body mutations retain parser coverage. #83's opaque verified proof, nonce,
+clock generation and quarantine/permit rules remain binding.
+
+Focused changed-package tests, all 21 engine integration tests, ordinary and locked-fuzz Clippy,
+formatting and whitespace pass. Existing test drivers explicitly acknowledge the durable mark
+and run the same reconciliation turn as the real driver before exposing Attached; stale epochs
+are now refused before metadata access. Repository lint and the real native handoff bridge pass
+before the unit commit (two native tests / 73 actions). Logs: `/tmp/15-u1-{final-tests,clippy,fuzz-clippy,epochs-tests}.log`
+and `/tmp/flaminio-15-u1-validation.log`.
+
+These are implementation checks. The independent design-matrix tests, simulator durability
+oracle/mutation, shared registry/router/device lifetime and full project checks remain later units.
+
+### U2 — shared runtime and device ownership
+
+The shared Core owns the engine and routes, with node-wide operation IDs and generation-aware
+registry entries. I/O outputs are routed under Core's lock; queue wakes and lifecycle delivery
+follow after unlock. The sole input worker handles bounded batches of 64, immediately continues
+when a backlog remains, observes engine deadlines and continues drain turns during quarantine.
+Device-specific stop/delete/wait work runs on device or deletion threads. The existing store
+rings have no fixed-thread issuer constraint; per-queue experimental issuer rings remain private.
+
+Device ownership includes monotone IDs, held block-device identity/diskseq, strict lifetime
+commands, bounded trusted cleanup records and a records-directory flock. Kernel-dependent
+deletion uses asynchronous deletion on 6.9+ and disowned synchronous deletion workers otherwise;
+each worker initializes libublk's thread-local control ring. The pre-6.9 limit fallback remains
+unselected pending the required gate. Panics abort through the first-main hook/release profile.
+
+Pinned libublk 0.4.8 is vendored with the two approved logical fixes: failed adds disarm automatic
+deletion (sync and async paths), and automatic-buffer registration still waits for queue setup.
+Both Cargo graphs use the local patch. Provenance, patch and integrity manifest are recorded
+under `dataplane/vendor`; `make hygiene` checks the copy. No production dependency version upgrade.
+
+Affected tests pass (77, plus two separately run native tests), including guarded reservation,
+captured stale/replacement detach, a no-device worker/join, cross-device same-index routing/wakes,
+limits/codecs and child-process abort. Scoped/fuzz Clippy and formatting pass. Root's
+`make lint hygiene clock-interop` passes on the final source, with all 73 authenticated replay
+actions. Logs: `/tmp/15-u2-{tests,clippy,fuzz-clippy,fmt-check,clock-interop}.log` and
+`/tmp/flaminio-15-u2-validation.log`.
+
+These establish local implementation behavior, not physical held-fd/queue-failure/6.8 kernel
+qualification. Independent full acceptance and all required hardware/performance gates remain pending.
+
+### U3 — incremental replica deletion
+
+Store deletion now preflights the entire batch before even settling unrelated pending writes,
+then writes one deletion plan/commit. `begin_delete` makes MAX durable before listing chunks or
+forgetting replica/core evidence. Engine turns delete at most 256 chunks within the actual
+journal-record budget, with separate pending and active states. Failed work remains pending
+for retry; socket timeout does not cancel it. Registry admission and attempt-specific atomic
+reply guards exclude concurrent attachment without taking Registry while Core is held.
+Successful delete replies use a fresh single-use clock success permit.
+
+The pure `flaminio_repl::replica::permanently_fenced(epoch)` predicate is shared with the service's
+early Hello guard. It rejects a recovered MAX fence before preflight or older-incarnation
+cleanup; normal equal-fence behavior remains unchanged. U5 must model this sentinel and catch
+an omitted permanent-admission guard.
+
+Focused validation passes: 48 Store tests, 72 node unit tests, 42 IO binary tests (two native
+tests intentionally ignored here), the held-staged-groups integration test, touched-crate
+all-target Clippy and formatting/whitespace. Coverage includes 40 crash/cache combinations,
+fence-before-forget/partial-delete recovery, a 257-chunk two-turn delete, inter-turn Hello/Attach
+refusal and timeout admission ownership. Root `make lint sim clock-interop` passes before
+commit, including 20,000 seeds, all release tests and the two native tests / 73 actions;
+log: `/tmp/flaminio-15-u3-validation.log`.
+
+Independent acceptance still owes the explicit nonpoisoning OutOfSpace/retry case and the rest
+of the full matrix. At the default cap, 16,384 chunks require 64 deletion commits plus the
+initial fence; the physical 50-second result remains pending.
+
+Quick AddressSanitizer and ThreadSanitizer also pass on frozen Rust source `c02beed` while
+Go-only U4 proceeds. Log: `/tmp/flaminio-15-rust-units-sanitize.log`. This covers local runtime,
+store and frontend tests, without qualifying the pending physical/kernel cases.
+
+### U4 — CSI identity and limits
+
+CSI now reads the daemon's limit and strictly parses bounded ASCII control replies and lifetime
+fields. Only actual historical usage responses select legacy discovery; #83's current challenge,
+own-agent issuance, signed handoff and retained retry remain required. Retained proofs are keyed
+by volume, with exact prefixed timeout/drop/starting retries and per-volume unstage clearing.
+
+Stage/publish pin the authoritative expected device through tools and mount/bind verification:
+ublk path/Lstat/sysfs validation, no-follow open, fstat/rdev/diskseq comparison and repeated full
+device-info tuple. Existing foreign targets are refused without unmount. The Linux backend has
+private device-fact/ioctl test seams; non-Linux device effects fail closed. No #79 ownership or
+conditional-detach client is introduced.
+
+CSI/command tests, CSI race tests, scoped vet, gofmt and `go mod tidy -diff` pass. The only module
+change promotes already-locked `x/sys v0.49.0` to direct; `go.sum` is unchanged. Root
+`make lint hygiene` passes; log `/tmp/flaminio-15-u4-validation.log`. No live devices or mounts
+were tested. The raw-block restart matrix and its conditional fallback remain pending kernel gates.
+
+### U5 — executable models and production parser coverage
+
+Pure target-epoch admission is shared by the simulator, Engine, Registry and durable marks.
+Per-node/per-volume simulator marks survive supported crashes; independent append-only
+Persist/Start/Recover observations catch the `volatile_run_mark` control as RunMarkDurability.
+The nonce still refuses old starts, so this is not reported as a stale-data/two-target witness.
+The old-process nonce control uses an issued but never-started old proof above the durable mark.
+The existing shared fixture remains 15 schedules with 72 actions after removing that initial Start.
+
+The permanent-delete adapter uses real ReplicaCore and the shared MAX predicate before service
+preflight, with independent ideal deletion/disk history across partial-delete recovery. A single
+omitted-guard mutation is caught; normal equal-fence behavior remains valid.
+
+Production uses inert bounded decoders extracted into IO's text library. Shared Go/Rust
+ID/lifetime vectors, direct-socket rejection and each conditional-detach tuple field are covered.
+Three new registered Rust fuzz targets cover control requests, device records and run marks;
+each completed 5,000 ASan/libFuzzer runs on explicit nightly. Go native fuzz tests cover the
+production reply/scalar parsers. No authority constructor, dependency/lockfile update or vendor
+change was introduced.
+
+Affected Rust tests and all 194 replication release tests/controls, CSI tests/race/vet,
+touched-crate/locked-fuzz Clippy, all ten fuzz regression targets and formatting pass.
+Root `make lint sim contracts` passes before commit: 20,000 seeds, 194 release tests, metadata
+interoperability and native replay of all 72 actions. Logs: `/tmp/15-u5-*.log` and
+`/tmp/flaminio-15-u5-validation.log`. Full independent acceptance and hardware gates remain pending.
+
+### U6 — operator scripts and measurement harness
+
+Dynamic device discovery replaces fixed device paths. Guest startup retains #83's clock
+preflight and own-agent proof exchange, persists state and configures the volume limit.
+Shutdown checks recorded mounts and stops the unit before recorded-device cleanup.
+`multi-vol`, `node-fault-both` and `bench-ab` now have Make entrypoints. Multi-volume jobs use
+distinct finite verified data and require 600 complete concurrent seconds. The A/B harness
+pins archives and binaries, alternates sides and normalizes against the shared raw baseline;
+unsupported archive layouts or clock admission refuse before startup or formatting.
+
+Focused shellcheck, shell syntax and whitespace checks pass. Hermetic multi-volume/fault,
+archive-adapter and report fixtures pass, including negative duration/gap/nonfinite-data cases.
+Existing node, clock-handoff, lab-deletion, reference and failover-policy fixtures pass.
+No lab, real block device or benchmark was run. Physical/kernel, raw-block restart, large-delete
+timing and S12 measurements remain pending. Root lint log: `/tmp/flaminio-15-u6-validation.log`.
+
+## Tests
+
+### Independent acceptance
+
+The independent test engineer exercised S1–S13 through production-shared private seams and
+reported two initial failures: **A15-S5-OOS** (missing local pool diagnostic) and
+**A15-S6-STORE-ERROR** (terminal poisoned store left both writes pending). The preserved
+pre-fix patch is `/tmp/flaminio-15-acceptance-before-fix.patch`, SHA-256
+`c0f3fffcb8b70e91fc42a6a82292c65cc41cc29745bfd377882f008c9eb6151b`.
+The fresh fix implementer reproduced both failures and fixed them without weakening the
+original acceptance tests.
+
+Added coverage includes concurrent admission, monotone paced IDs and ceilings, stale generations,
+cross-volume routes, a real split read paused under the router lock, MarkFs durability and
+failure teardown, tuple pins, trusted records/cleanup and both detach/stop interleavings.
+The deadline test observes the real worker wake and actual commit launch; MemDevice completion
+latency is not an io_uring completion-wake measurement. The 10,000-input/two-contender test
+checks the approved 100 ms bounds locally.
+
+Actual 1,025-chunk deletion runs five turns with another target's I/O and metadata heartbeats
+between turns. One target stays idle beyond its original five-second lease, and verified fast
+reads require peer-heartbeat renewal; the final two turns write both targets. A separate
+16,384-chunk Store test recovers empty after exactly 64 bounded commits. The delete-error retry
+uses an explicitly injected nonpoisoning OutOfSpace at the real delete boundary, since deleting
+does not allocate new pages. It retains pending fencing and retries on the same live Store.
+
+Temporary omissions/reorderings of file/directory sync, routing before unlock, delete-pending
+retention, timer wake, node heartbeat and target tick are caught. The initial continuous-write
+deletion fixture did not catch omitted target tick because writes renewed the lease; retaining
+an idle target strengthened that oracle. All mutations were restored. Ordinary disconnected
+last-ISR waiting remains a separate passing control.
+
+Affected Rust packages/Clippy, CSI tests, the 2,000-case crash campaign and the large-delete test
+pass apart from the two preserved failures before fixes. Hardware-only cases remain in Lab.
+Detailed evidence: `/tmp/flaminio-15-acceptance-handback.txt` and `/tmp/15-acceptance-*.log`.
+
+### Acceptance fixes
+
+**A15-S5-OOS resolved:** the replica service logs actual typed `OutOfSpace` with the exhausted
+pool. Its recoverable session behavior and healthy reads are retained.
+**A15-S6-STORE-ERROR resolved:** a read-only Store poison observation triggers the existing
+generation-safe target cleanup. A distinct local `TargetFailed` lifecycle event requests device
+shutdown outside Core. Pending writes fail once; prepared attachments and late marks cannot
+revive the failed target. This changes neither generic `Close` nor ISR outage waiting.
+
+Additional regressions cover prepared/unpublished targets, stale lifecycle generations, already
+completed durable success and held/pipelined commit ownership through actual completion.
+Delete fences, #83 clock rules and submitted buffers retain their existing lifetimes.
+Both original regression failures reproduce before the fixes and pass afterward, alongside the
+ordinary disconnected-last-ISR control. Final affected packages pass **230 tests**, with two
+existing native tests ignored and no failure exclusions. All-target Clippy and formatting pass.
+Logs: `/tmp/15-fix-before-{oos,store-error}.log`, `/tmp/15-fix-packages.log`,
+`/tmp/15-fix-clippy.log`; details `/tmp/15-fix-handback.txt`.
+
+### Main integration
+
+Merged `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` (PR #108, the fuzz toml lockfile update)
+without rewriting issue history. The integration commit is
+`7bdb3cf34cd4529c2186754c585c36c7fb2f934d`. No runtime base contract changed; the new review
+base is `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57`. W's reviewed head remains an ancestor.
+
+### Integrated validation
+
+`make lint test race hygiene contracts sim` passes, including 20,000 simulator seeds, all 194
+release model tests and both native handoff fixtures replaying all 72 actions. `make miri`
+passes both aligned-buffer strict-provenance tests; this does not cover syscall-driven code.
+Logs: `/tmp/flaminio-15-full-checks.log`, `/tmp/flaminio-15-final-miri.log`.
+
+The first ASan run exposed a scheduling assumption in the new deadline test: a correctly
+expired two-millisecond gather timer can launch immediately without recording a future wait.
+A fresh test engineer changed only the private test hook/oracle. A parked real wait independently
+observes the real queue signal, then the actual commit launch is checked against its deadline
+and the approved 100 ms bound. Future waits may be earlier maintenance turns; an expired
+deadline need not appear as a future wait. Cleanup releases and joins the worker on failure.
+The omitted-real-signal control still fails within 100 ms, and reinstating the old assertion
+fails on deliberately overdue but correctly handled timers. Normal, ASan/LSan and TSan focused
+runs pass without disabling sanitizer options. No production behavior changed.
+Evidence: `/tmp/15-deadline-handback.txt` and `/tmp/15-deadline-*.log`.
+The full rerun replaced the original sanitizer log; its failure excerpt is retained at
+`/tmp/flaminio-15-initial-sanitize-failure.txt`, and the complete deterministic old-oracle
+failure remains at `/tmp/15-deadline-control-old-exact-oracle.log`.
+After the private hook correction, `make lint test` passes again
+(`/tmp/flaminio-15-final-lint-test.log`). The full `make sanitize QUICK=1` rerun passes both
+ASan/LSan and TSan at source commit `842420b506c9abec0a8854d814218a4bb18c19c8`
+(`/tmp/flaminio-15-final-sanitize.log`).
+
+## Lab
+
+The user authorized lab runs on 2026-12-03. The [actual environment preflight](lab-preflight-2026-12-03.md)
+is **blocked at admission**: the reviewed release binary refuses on both physical servers and
+both data VMs because the default clock-contract file is absent. The VMs also report KVM
+provenance, which the accepted profile excludes. Qualified host/contract and dedicated scratch
+device details have been requested. Existing services/data were left intact; no storage
+campaign has started. No qualification result is claimed from those prerequisite refusals.
+The independent CSI comparison subset subsequently passed 20 actual Linux loop-device cases
+and three omission controls on rhythm. Its fake sysfs/path mapping and zero-tool scope do not
+qualify actual ublk lifetime, mounts, raw restart or the blocked storage campaigns; full details
+and confirmed scratch cleanup are in the same preflight record.
+
+No replicated-storage, ublk lifecycle or performance campaign has run for this implementation.
+The comparison subset and local fake-backend, temporary-file, injected-fact and model tests
+do not qualify the following complete gates:
+
+| Gate | State |
+|---|---|
+| Two distinct verified volumes with at least ten minutes of measured concurrent completions; detach/depose one and retain the other | pending |
+| Node-fault campaign with roles swapped; unaffected volume verified before target failover | pending |
+| Held block-fd identity/ID behavior, failed-add ownership and the required Linux 6.8 gate | pending |
+| Forced queue pre-loop, set-params and start failures, both copy modes, exit-before-delete and synchronous-delete fallback | pending |
+| Recorded-device restart/foreign-device matrix and kernel delete behavior on 6.8 and the newer lab kernel | pending |
+| Root/loop-device CSI checks and raw-block data-plane/plugin restart matrix | comparison subset passed; raw-block/ublk restart qualification blocked at preflight |
+| 16,384-chunk delete timing and concurrent I/O/heartbeat progress | pending |
+| Physical-host pinned A/B reads and writes, raw normalization, repetitions/spread and S12 bounds | pending |
+
+The conditional pre-6.9 volume-limit fallback has not been selected: it requires the specified
+6.8 gate result. #74 privilege separation and #75 QoS are not landed; their second-to-land
+obligations remain in the approved design. The PR must stay draft while these gates are pending.
+
+## ADRs
+
+Existing accepted decisions remain in force: 0003 (kernel baseline), 0005 (replica-confirmed
+leases, constrained by the current implemented protocol), 0017 (uncertainty covers), 0018
+(representable geometry) and 0020 (qualified clocks/quarantine). No ADR is proposed, accepted
+or amended by this implementation. ADR 0007 remains proposed; its status is not changed here.
+
 ## Review rounds
+
+### Workflow increment — a26e892a8b7badf67bc200074c0905db1b221341
+
+At the user's request, shared skills now retain per-focus/part review checkpoints across
+fixes, resumed work, CI/lab corrections and conformance reruns. One fresh combined code/security
+reviewer inspected only `e8a04c5de45910f07897a54755ad0b038916944c..a26e892a8b7badf67bc200074c0905db1b221341`
+for the non-runtime workflow increment. Built-in review was unavailable; manual fallback was used.
+No Low-or-worse findings or Nits. All four canonical skills pass the skill validator.
+
+Scope W is the exact 15-file manifest of `a26e892`: five `.claude/agents` reviewer/implementer
+instructions; the four pipeline `.claude/skills/*/SKILL.md` files and shared review-loop reference;
+their four thin `.cursor/skills` metadata mirrors; and `docs/issues/README.md`.
+Those paths are unchanged from issue base `2ffc555` through `e8a04c5`, so the scoped review
+covers their complete issue delta.
+Forward checks covered completed versus incomplete reviews, asymmetric code/security boundaries,
+new paths, CI corrections, conformance rows and changed-base integration after rebase. The actual
+U3→U4 Rust delta is empty and correctly carries coverage forward without another Rust reviewer.
+
+### Workflow follow-up — 7878b537b4c4a0744db9dd0d7b19a78a646f5a15
+
+A fresh combined reviewer inspected only
+`a26e892a8b7badf67bc200074c0905db1b221341..7878b537b4c4a0744db9dd0d7b19a78a646f5a15`
+in the shared review-loop reference, ship-spec and `docs/issues/README.md`. Prior findings were
+empty; no new Low-or-worse findings or Nits. Evidence transcription can append completed
+results/checkpoints without recursively reopening them, while new operator commands, contracts
+and accepted risks still require delta review. Forward cases confirmed those boundaries.
+The changed skills validate; unchanged W paths carry their prior coverage forward.
+
+| Loop | Part/focus | Paths | Base | Reviewed head | Completion | Open IDs |
+|---|---|---|---|---|---|---|
+| code | W/code | exact W manifest above | `a26e892a8b7badf67bc200074c0905db1b221341` | `7878b537b4c4a0744db9dd0d7b19a78a646f5a15` | complete, clear | none |
+| code | W/security | exact W manifest above | `a26e892a8b7badf67bc200074c0905db1b221341` | `7878b537b4c4a0744db9dd0d7b19a78a646f5a15` | complete, clear | none |
+
+Application review follows independent acceptance. W's completed coverage is carried forward;
+any later workflow change is reviewed only from its checkpoint.
+
+### Application round 1 — 842420b506c9abec0a8854d814218a4bb18c19c8
+
+The first unreviewed application increments use exact base
+`f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` and exact head
+`842420b506c9abec0a8854d814218a4bb18c19c8`, partitioned by the exact path arrays in
+[review-scope.json](review-scope.json). A, B1, B2 and C each receive independent code and
+security reviewers; D and E each receive a combined reviewer. Built-in review tools are
+unavailable, so canonical-role manual review is used. Completed results/checkpoints are
+recorded as each focus returns; pending reviews claim no completed coverage.
+
+W is unchanged since its completed checkpoint and carries forward without another audit.
+Generated metadata fixtures are validated through contracts; pinned stock libublk is verified
+against provenance, while its two logical patches and integration contracts are reviewed.
+
+Completed checkpoints use the exact manifest arrays **at each reviewed head**, with generated
+exclusions above. At round 1's head D has 11 paths and E has 32. The fix round assigns the new
+Linux opener test to D and the new refusal fixture to E; those new files have no round-1 coverage.
+
+| Part/focus | Base | Reviewed head | Completion | Open IDs |
+|---|---|---|---|---|
+| A/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| A/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| B1/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | B1-C1 |
+| B1/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | B1-S1 |
+| B2/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| B2/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| C/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| C/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, clear | none |
+| D/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | D-C1 |
+| D/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | D-C1 |
+| E/code | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | E15-R1-1 |
+| E/security | `f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57` | `842420b506c9abec0a8854d814218a4bb18c19c8` | complete, finding open | E15-R1-1 |
+
+**B1-C1 — Low:** `HeldDevice::open` has no direct regression for its nofollow/type guards;
+existing held identities are synthetic fixtures. Add safe temporary-file/symlink tests of the
+real opener and precise rejection boundary so omitting those guards fails the tests. Real
+block identity/mismatch remains a pending kernel gate. No functional defect or additional
+finding/Nit was reported in these three completed focuses. Evidence:
+`/tmp/15-review-r1-{A-code,A-security,B1-code}.txt`.
+
+**B1-S1 — Medium (confidence 0.97):** startup only syncs a state/epochs directory's parent when
+it creates that directory. A failed/interrupted parent sync leaves it present, so the next
+startup can persist and acknowledge marks without completing the parent barrier. Both
+boundaries reproduce with injected MarkFs over the unchanged production initializer. Complete
+both parent barriers on startup, including existing directories, and add same-filesystem retry
+regressions. Lost mark durability is the finding; no stale-target exploit bypassing #83 nonce
+is claimed. Evidence: `/tmp/15-review-r1-B1-security.txt`,
+`/tmp/15-b1-startup-sync-repro.{rs,log}`.
+
+B2 code and security report no findings or Nits. Both independently verified the cached
+published libublk 0.4.8 archive SHA/VCS commit, complete upstream inventory/file hashes and
+exact patch reconstruction of every vendored byte. Reports:
+`/tmp/15-review-r1-B2-{code,security}.txt`.
+
+C code and security report no findings or Nits. Reports:
+`/tmp/15-review-r1-C-{code,security}.txt`.
+
+**D-C1 — Low:** Go's real Linux `hostDeviceFS.open` nofollow flag has no direct regression;
+existing pin tests inject the opener, and the nominal temporary symlink test fails path grammar
+before opening. An isolated overlay removing only `O_NOFOLLOW` leaves those tests passing.
+Add a direct safe temporary-symlink opener test requiring ELOOP and no handle; no root/block
+device is needed. This is coverage of a present guard, not a confirmed current path exploit.
+Report: `/tmp/15-review-r1-D-combined.txt`.
+
+**E15-R1-1 — High (confidence 0.99):** A/B measurement helpers called in command substitutions
+rely on errexit, which Bash clears there. A failed reset-time clock/preflight or checksum
+verification can be followed by raw/whole-disk work or accepted metrics. The safe callback
+reproducer demonstrates both failures returning success. Explicitly propagate all required
+and transitively invoked operation failures, retaining SSH 255, and add negative fixtures
+asserting no later destructive step or accepted result. Report/reproducer:
+`/tmp/15-review-r1-E-combined.txt`, `/tmp/15-E-errexit-repro.sh`.
+
+Initial round complete: one High, one Medium and two Low findings; no Nits. A fresh implementer
+is assigned only these four fixes. Follow-up reviewers use `842420b506c9abec0a8854d814218a4bb18c19c8`
+to the fix commit for changed B1/D/E paths; unchanged A/B2/C/W coverage carries forward.
+
+Round-1 fix preparation:
+
+- B1-S1: both parent barriers now run on every validated initialization. Four real-directory
+  RecordingFs regressions fail on the old initializer for both boundary retries and crash
+  leftovers, then pass with ordered barriers before persistence.
+- B1-C1: direct daemon symlink/regular-file refusal tests and a private extraction of the same
+  open/type code let a read-only `/dev/null` case prove the type boundary. Canonical filename
+  admission is unchanged. Omitting either nofollow or the type guard fails the new tests.
+- D-C1: direct Linux opener, regular-file/fstat positive control and real lstat classification
+  pass; the nofollow-omission overlay fails the new symlink test. CSI race/vet and Darwin
+  compile also pass.
+- E15-R1-1: required A/B and transitive shared helper operations propagate failures explicitly,
+  without relying on shell options. SSH 255 and documented integrity status 2 are retained.
+  All 68 nested refusal cases and two full campaign failures pass. Old wrappers, and fixed
+  wrappers with old nested reset/stop helpers, fail the new controls. No subsequent destructive
+  step, accepted row or summary follows the injected refusal.
+
+Fresh implementer evidence: `/tmp/15-r1-fix-handback.txt` and `/tmp/15-r1-*.log`.
+Root's changed-IO ASan/LSan + TSan check passes
+(`/tmp/flaminio-15-r1-io-sanitize.log`). Unchanged crates retain their complete sanitizer
+coverage at `842420b506c9abec0a8854d814218a4bb18c19c8`; no unsafe/lifetime code changed in this fix.
+Root `make lint test contracts` also passes, including both native fixtures and all 72 replay
+actions (`/tmp/flaminio-15-r1-checks.log`).
+
+### Application round 2 — 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8
+
+One fix commit addresses all four round-1 findings. Fresh reviewers inspect only
+`842420b506c9abec0a8854d814218a4bb18c19c8..7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8`
+in changed B1/D/E paths. Later-round Sonnet is unavailable, so default-model medium-effort
+manual review is used; the safety security focus retains the default model.
+
+| Part/focus | Base | Reviewed head | Completion | Open IDs |
+|---|---|---|---|---|
+| B1/code | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| B1/security | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| D/code | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| D/security | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| E/code | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+| E/security | `842420b506c9abec0a8854d814218a4bb18c19c8` | `7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8` | complete, clear | none |
+
+B1-C1, B1-S1 and D-C1 are closed with no new findings or Nits. B1's delta consists only of
+`devices.rs`/`epochs.rs`; D adds only `device_linux_test.go`, including the guard-omission
+control. Reports: `/tmp/15-review-r2-B1-{code,security}.txt`,
+`/tmp/15-review-r2-D-combined.txt`.
+
+E15-R1-1 is also closed with no new findings or Nits. E's combined reviewer re-ran the
+successful harness, all 68 refusals, both campaign failures and all four old-source controls,
+plus the real remote-cleanup fragment under seven inert kill/query/wait callbacks. The new
+failure fixture has complete delta coverage. Report: `/tmp/15-review-r2-E-combined.txt`.
+
+Application code/security state after round 2: **clear**. All four initial findings are
+closed; no Low-or-worse finding remains. Evidence-only result transcription does not reopen
+its own review. No lab, real SSH/fio/device or destructive action was used by reviewers.
+
+Exact diff checks confirm A/B2/C/W have no changes. Their completed checkpoints remain
+`842420b506c9abec0a8854d814218a4bb18c19c8` (A/B2/C) and
+`7878b537b4c4a0744db9dd0d7b19a78a646f5a15` (W), carried through the new head without another
+review. No aggregate rescan follows the completed parts.
 
 ### Plan review round 1 — 976e7d5
 
@@ -367,3 +816,198 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Conformance
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | devices.rs:54; runtime.rs:928,1253,1415,1533; ublk.rs:2000,2043: lifetime tuple, monotone paced IDs/ceiling, captured detach and ordered generation routes; physical held-fd/ID qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:786,1028,1363,1702,1722: sole worker, bounded batches, real wake/deadline and 100 ms local contention checks, async commit transitions; busy physical volumes lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | control/csi/device.go:97,127; device_test.go:193,246,338; dataplane_test.go:242,305; device_linux_test.go:12: double identity check, held pin, foreign-mount refusal, state/error mapping and exact legacy discovery; real block/raw-restart matrix lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | devices.rs:628,665,683,742; scripts/tools/bench-node-test.sh; native_handoff_tests.rs: trusted bounded records/flock, foreign-device refusal and aggregate delete wait; legacy startup paths remain refused under recorded ADR 0020 integration; kernel/restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | report.md:218; full lint/test/race/hygiene/contracts/sim, native 72-action handoff replay, ASan/LSan/TSan and aligned-buffer Miri evidence; no API/proto, generated API, format codec, metadata-service or ADR-file delta. |
+
+Contract drift: none. Revision-5 device-info/detach-device grammar, tuple comparisons and server/client error behavior agree. Legacy attach success/plain-status replies remain compatible; attach VOLUME TOKEN HANDOFF [MS], current-process proof/nonce/clock quarantine and refusal of old startup paths follow the explicitly recorded ADR 0020/#83 integration decisions. Cleanup records and run-mark files match their documented private grammars. No frame, protobuf or binary on-disk encoding change requires regeneration. CLI limit/state-directory/cleanup and operator commands match docs/help. #79 ownership/conditional-detach client and unlanded #74/#75 compositions remain their documented later obligations.
+ADR conformance: consistent. Accepted 0003, 0005 (subject to stricter implemented takeover protocol), 0017, 0018 and 0020 remain binding. ADR 0007 exists in docs/adr and its index as Proposed; no acceptance or amendment is claimed. The conditional pre-6.9 limit fallback awaits the required 6.8 gate and is not prematurely selected.
+Scope drift: none. Every base-to-head changed path is assigned exactly to the recorded review manifests; no manifest path is absent from the diff. New runtime/devices/epochs/text/test-support and CSI device files are implementation decomposition of the approved scope; the shared script fixtures implement the planned script checks. Existing cli.rs needs no change because its serve rule is retained. The vendored source/generated-fixture exclusions have explicit provenance/contracts coverage. Workflow W was separately authorized and reviewed. No unreviewed application path remains.
+Docs: done. The design has no standalone Docs section; the required README, architecture, lab, performance, followups, format semantics, CI, report and Makefile help updates are present. Historical approved plan text is interpreted with the recorded integration decisions. Physical qualification is explicitly pending, with no physical clock/kernel/performance claim; PR must remain draft and Part of #15.
+Open review findings: none. A15-S5-OOS and A15-S6-STORE-ERROR were reproduced and fixed; B1-C1, B1-S1, D-C1 and E15-R1-1 are closed by complete round-2 code/security reviews. No accepted waiver substitutes for a missing local requirement.
+
+Immutable endpoints: base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; final candidate head a6b7e8eda5c140f21dd92a4cd220c98070f603d7. First conformance pass; read-only source verification, no lab or repeated broad checks.
+
+Review coverage: A/B2/C code and security are complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8 and have empty path deltas through the candidate. B1/D/E code and security are complete CLEAR at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8 following only their 842420b506c9abec0a8854d814218a4bb18c19c8..7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8 fix delta. The versioned manifests have D=11/E=32 at round 1 and D=12/E=33 at round 2, covering both added test files. W is complete CLEAR at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15 and unchanged. The only post-round-2 changes are completed-result transcription in docs/issues/15/report.md and followups status; no behavioral/operator-contract delta. Coverage gaps: none.
+
+Validation evidence: report.md:218-241 records full initial lint/test/race/hygiene/contracts/sim, full quick ASan/LSan+TSan and two aligned-buffer Miri tests. report.md:399-405 records final make lint test contracts and changed-IO ASan/LSan+TSan; round-2 reports and /tmp/15-r1-fix-handback.txt record CSI tests/race/vet/Darwin compile, successful harness, 68 refusal cases, two campaign negatives and old-source/omitted-guard controls. Unchanged checks carry forward because the fix contains no model, dependency, other-Go or unsafe-lifetime change. Earlier acceptance failures are historical before/after evidence, not current findings.
+
+Qualification limits: report.md:243-261 lists the remaining physical clock/admitted-host, held-fd/ID, queue failure, Linux 6.8/newer-kernel, foreign-record restart, root/raw-block, large-delete timing, two-volume/fault/deposition and S12 gates. PASS is local conformance with approved qualification pending; it does not close #15 or permit a ready/merge claim.
+
+## CI correction after submission
+
+Draft PR #109 initially submitted head `d43fe22ac19047d2c7628b567a8869bdfabdec5c`.
+Six CI jobs and GitGuardian pass. Sanitizer run `46998216997`, job `143883326177`, fails
+`gather_and_arrival_deadlines_armed_by_a_queue_wake_the_input_worker` at the private test's
+"worker must wait no later than its armed deadline" assertion. No sanitizer memory diagnostic
+is reported. Log: `/tmp/flaminio-15-pr109-sanitize-failure.log`.
+
+**CI-109-SAN1 — Medium:** the test captures its base before staging a held write; staging may
+legitimately re-arm an expired gather. Arrivals then add eight milliseconds to a stale base.
+It also mixes separately sampled progress with waits that may describe launched/completed work,
+and uses a later callback time to select the deadline phase. A deterministic old-capture
+control reproduces the CI assertion; no production timer defect is identified.
+
+A fresh implementer corrects only the runtime test/private observation. The base is captured
+after staging and before registering arrivals. A snapshot of next wait, decision time, actual
+device flushes and request-route presence is taken under Core; the blocking observer remains
+outside it. Flush advancement, not route presence alone, proves launch. Independent real wake
+and actual launch bounds remain. Eight cases include deliberately expired windows, launch while
+the frontend remains pending, and real completed-request waits beyond the former deadline.
+Both old-capture and omitted-real-wake controls still fail; cleanup joins on failure.
+
+Corrected logic passes 100 focused normal, 100 ASan/LSan and 100 TSan runs. The final function
+pointer representation additionally passes ten normal repetitions and all full IO suites
+(7 library, 82 binary, one CLI; two native fixtures separately exercised by contracts).
+Details: `/tmp/15-round3-handback.txt`, `/tmp/15-round3-*.log`.
+Root `make lint test contracts` passes after the correction, including both native fixtures and
+all 72 replay actions (`/tmp/flaminio-15-r3-checks.log`).
+
+Round-3 review starts from C's completed checkpoint
+`842420b506c9abec0a8854d814218a4bb18c19c8`, inspecting only the correction delta. A/B1/B2/D/E/W
+coverage carries unchanged. Conformance reruns only affected rules/evidence and retains the
+prior unaffected rows.
+
+### Application round 3 — CI correction review
+
+Fresh code and security reviewers inspect only C's exact completed-checkpoint delta:
+`842420b506c9abec0a8854d814218a4bb18c19c8..75ca40d9a05cdfddec69c0e52c8486abcebb3d4a`.
+The sole changed C path is `runtime.rs`; the intervening committed C delta was empty.
+Both reviews close CI-109-SAN1, report no new Low-or-worse findings or Nits, and advance their
+C checkpoints to `75ca40d9a05cdfddec69c0e52c8486abcebb3d4a`. Reports:
+`/tmp/15-review-r3-C-code.txt`, `/tmp/15-review-r3-C-security.txt`.
+
+The correction is test-only. Review confirms coherent post-staging capture, actual flush
+progress instead of route-presence inference, independent bounds, no blocking gate under Core,
+real eventfd omission control and failure cleanup. Unchanged A/B1/B2/D/E/W coverage is retained
+without another audit. The original CI failure is historical; the corrected head's live CI
+status is shown on PR #109.
+
+## Incremental conformance after CI correction
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | devices.rs:54; runtime.rs:928,1253,1415,1533; ublk.rs:2000,2043: lifetime tuple, monotone paced IDs/ceiling, captured detach and ordered generation routes; physical held-fd/ID qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:833,863,1771,1864,1887,1929,1943,1967 at new head: coherent wait/decision-time/flush/route snapshot under Core, blocking gate outside, post-staging gather capture, eight expiry/in-flight/postcompletion cases, independent 100 ms real-wake and launch bounds; old-capture and omitted-real-wake controls fail. Prior worker/contention/async coverage carries; physical busy-volume qualification lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | control/csi/device.go:97,127; device_test.go:193,246,338; dataplane_test.go:242,305; device_linux_test.go:12: double identity check, held pin, foreign-mount refusal, state/error mapping and exact legacy discovery; real block/raw-restart matrix lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | devices.rs:628,665,683,742; scripts/tools/bench-node-test.sh; native_handoff_tests.rs: trusted bounded records/flock, foreign-device refusal and aggregate delete wait; legacy startup paths remain refused under recorded ADR 0020 integration; kernel/restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | report.md:850,864,869,876 at new head: CI-109-SAN1 fixture correction, 100 normal/ASan+LSan/TSan logic repeats, final full IO suites and root make lint test contracts/native 72 actions pass; prior full race/hygiene/sim, unchanged-package sanitizers and aligned-buffer Miri carry. No production timer, authority, dependency, model, unsafe, profile or protocol change. |
+
+Contract drift: none. This exact delta changes only cfg(test) deadline observations/oracles; binding core.outputs(None) to a local preserves production ordering and lock scope. Blocking observation remains outside Core. All external/protocol/identity/epoch/clock contracts carry unchanged from the prior conformance report.
+ADR conformance: consistent. Prior assessment carries unchanged; no ADR-file or authority change. ADR 0007 remains Proposed. Accepted ADR 0020/#83 signed current-process nonce/clock contract remains binding; #74/#75 remain second-to-land obligations.
+Scope drift: none. Exact prior-head-to-new-head delta contains runtime.rs and completed-result transcription in report.md/units.md only. C code/security complete CLEAR at 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a covers the entire source delta; the only subsequent candidate delta is 15 lines of completed-review transcription in report.md. A/B1/B2/D/W have empty deltas; E contains only the two evidence documents. Coverage gaps: none.
+Docs: done. Report/units accurately record the fixture failure, causal correction, negative controls and completed local validation/reviews. All unaffected documentation findings carry. Every physical/kernel/raw-block/large-delete/S12 gate remains pending; PR must remain draft and Part of #15, with no ready/merge qualification.
+Open review findings: none. CI-109-SAN1 is closed by both complete CLEAR round-3 C reviews, with no new findings or Nits. All previously closed findings remain closed.
+
+Immutable endpoints: issue base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; prior completed conformance head a6b7e8eda5c140f21dd92a4cd220c98070f603d7; new candidate head 185fb7252bbfd07db379b389198b3247c61c9e46. This is an incremental conformance rerun, not a new whole-spec or code/security audit. S3 and S13 are updated above; every other table row is copied verbatim from /tmp/15-conformance.txt and its pointers refer to that prior immutable head.
+
+Affected evidence: stage_local can rearm an expired gather after the former fixture captured its base. The corrected fixture captures after staging and before arrivals, retaining the independently constructed base plus exactly 8 ms bound. Its immutable decision snapshot includes actual device flushes and route state, so launch is proved separately from frontend completion; route presence alone never exempts an unlaunched group. Eight forced cases cover prior/current gather expiry, arrivals 0/1, ordinary/overdue launch, in-flight work and later postcompletion waits. The real signal and launch-lateness bounds remain 100 ms, and frontend success plus RAII release/Stop/join remain required. Inspected /tmp/15-round3-final-control-old-capture.log reproduces the stale-bound failure; /tmp/15-round3-final-control-omit-queue-wake.log fails at the real-wake timeout in 0.11 s. Repetition is supporting evidence, not a waiver of the original defect.
+
+Validation evidence: /tmp/15-round3-handback.txt records 100 focused normal, 100 ASan/LSan and 100 TSan executions (800 matrix cases each), final function-pointer representation checks and full final IO normal/ASan+LSan/TSan suites: library 7 passed, binary 82 passed/2 existing ignored, clock_cli 1 passed. /tmp/flaminio-15-r3-checks.log records root make lint test contracts passing, including native 72-action replay. No production behavior, dependency/model, other Go, unsafe-lifetime or profile delta requires reopening unchanged validation. No broad checks were repeated by this conformance reviewer.
+
+Coverage checkpoints: C code/security advance from 842420b506c9abec0a8854d814218a4bb18c19c8 to 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a, per /tmp/15-review-r3-C-code.txt and /tmp/15-review-r3-C-security.txt. A/B2 carry complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8; B1/D/E at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8; W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. Their unaffected source contracts are carried, not re-audited. Evidence-only transcription does not reopen its own review.
+
+Qualification limits: this PASS remains local conformance with approved physical qualification pending. No lab, SSH/VM, fio, block/loop, mount, physical clock, kernel or performance result was produced or claimed by this rerun. #15 remains open pending those gates.
+
+## Lab increment — CSI kernel comparisons
+
+The requested lab preflight and independent kernel comparison evidence are recorded in
+`lab-preflight-2026-12-03.md`. Storage campaigns are blocked before deployment by the absence
+of an admitted physical deployment and identified scratch devices. No clock qualification,
+ublk lifetime/restart or performance gate is claimed.
+
+### D lab review, round 1
+
+One fresh reviewer completed both code and security focuses on
+`7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8..194f2e7350487d4b08e5bf891aa588a7d7e01c2c`,
+restricted to the changed D path `control/csi/device_linux_test.go`. Code and security coverage
+advance to `194f2e7350487d4b08e5bf891aa588a7d7e01c2c`; all other part checkpoints carry.
+Security is CLEAR. Code reports one Low, **D-LAB-01**: the inherited fake's detach counter
+increments only for its configured volume, which is empty in this fixture, so the new
+zero-detach assertion misses calls. The fix is confined to the test's unconditional call
+recorder and its control; production code is unchanged. Review: `/tmp/15-review-lab-D.txt`.
+The next review covers only this completed checkpoint to the committed fix head.
+
+A fresh implementer changed only the Linux test: an unconditional detach-call recorder wraps
+the fixture's dataplane, with an ordinary control proving both `v` and foreign `w` calls are
+observed even when the inherited counter stays zero. Omitting the recorder fails that control.
+CSI package/race/vet and formatting/diff checks pass; the corrected binary passes the 20 native
+comparison cases and the ordinary control. Its own read-only loops/backings and remote scratch
+are removed, with the original snap-loop inventory unchanged. Evidence:
+`/tmp/flaminio-15-csi-root-loop-detach-handback.txt`. Production code and comparator expectations
+are unchanged; prior full checks and the three comparison-omission controls carry forward.
+
+### D lab review, round 2
+
+A fresh reviewer completed both code and security focuses on only
+`194f2e7350487d4b08e5bf891aa588a7d7e01c2c..278de5731a680cbbf2f5ce22c74872041d1474be`
+for `control/csi/device_linux_test.go`. Both are CLEAR: D-LAB-01 is closed, with no new findings
+or Nits. D's code/security checkpoints advance to
+`278de5731a680cbbf2f5ce22c74872041d1474be`; other source parts retain their completed checkpoints.
+Report: `/tmp/15-review-lab-D-fix.txt`. Manual medium review was used because the later-round
+Sonnet model and built-in review skills are unavailable here. No aggregate review was repeated.
+E's additions are completed-evidence transcription and its manifest assignment; no new
+production contract, operator procedure or accepted risk is introduced.
+
+## Incremental conformance after lab comparison checks
+
+PASS
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| S1 Several attaches and limits | yes | yes | node.rs:232; runtime.rs:1107,1150; ublk.rs:2140: atomic reservations, claims/name admission, late entries and expired queued requests; conditional 6.8 outcome remains lab, pending. |
+| S2 Device and generation identity | yes | yes | devices.rs:54; runtime.rs:928,1253,1415,1533; ublk.rs:2000,2043: lifetime tuple, monotone paced IDs/ceiling, captured detach and ordered generation routes; physical held-fd/ID qualification lab, pending. |
+| S3 Engine thread and deadlines | yes | yes | runtime.rs:833,863,1771,1864,1887,1929,1943,1967 at new head: coherent wait/decision-time/flush/route snapshot under Core, blocking gate outside, post-staging gather capture, eight expiry/in-flight/postcompletion cases, independent 100 ms real-wake and launch bounds; old-capture and omitted-real-wake controls fail. Prior worker/contention/async coverage carries; physical busy-volume qualification lab, pending. |
+| S4 Queue submission and fast reads | yes | yes | ublk.rs:627,2476,2508,2605,2721; runtime.rs:1415,1533: queue submissions, unchanged admission/completion permits and routed remote/local read order; S12 cost lab, pending. |
+| S5 Volume isolation | yes | yes | runtime.rs:1253,1339,1971,2191,2313; ublk.rs:2320: isolated detach/stopping/failure generations, pool diagnostics, ordinary disconnected ISR control and exit-before-delete; real queue/fault/deposition qualification lab, pending. |
+| S6 Shared durable store | yes | yes | runtime.rs:1533,2087,2128; store/tests/async_commit.rs: shared groups and held/pipelined ownership; actual terminal store fault fails both targets while completed success stays complete. |
+| S7 Incremental permanent deletion | yes | yes | runtime.rs:2368; store/tests/store_behavior.rs:311; repl/src/sim/permanent_delete.rs:93: inter-turn I/O/lease progress, 16,384 chunks/64 commits, MAX recovery fencing and caught omitted guard; 4 TiB/50 s physical timing lab, pending. |
+| S8 Control socket | yes | yes | control.rs:102; runtime.rs:1185,1887; control/csi/dataplane_test.go:269,355: legacy response shapes, list/status, strict revision-5 identity and conditional detach; landed signed HANDOFF grammar preserved. |
+| S9 CSI identity and limits | yes | yes | Prior device.go:97,127; device_test.go:193,246,338; dataplane_test.go:242,305 coverage carries. device_linux_test.go:146,264,362: corrected 20/20 native kernel comparisons, expected refusal codes, syscall/repeated-info reachability, closed pins and unconditional zero-detach effects; three comparator omissions and omitted-recorder control fail. Fake sysfs/path mapping/mount context; ublk lifetime, actual mounts and raw-restart matrix lab, pending. |
+| S10 Crash/restart and owned cleanup | yes | yes | devices.rs:628,665,683,742; scripts/tools/bench-node-test.sh; native_handoff_tests.rs: trusted bounded records/flock, foreign-device refusal and aggregate delete wait; legacy startup paths remain refused under recorded ADR 0020 integration; kernel/restart qualification lab, pending. |
+| S11 Signed claims and durable per-volume epochs | yes | yes | control.rs:102; epochs.rs:143,330,392,397,426,431,504,618; repl/src/sim/tests.rs:1919,1930: both startup parent barriers, Marked-before-Hello, failed-mark teardown, per-volume recovery and caught volatile-mark mutation without weakening nonce. |
+| S12 Physical A/B performance bounds | yes | lab, pending | scripts/lab-bench-ab.sh; scripts/tools/measurement-reports-test.py and bench-ab-failures-test.sh: pinned A/B/raw harness, spread/bounds and fail-closed controls implemented/tested; no physical performance result or accepted inconclusive job. |
+| S13 Existing safety and protocol contracts | yes | yes | Prior CI-109-SAN1 normal/ASan+LSan/TSan repetitions, full IO suites, root lint/test/contracts/native 72 actions, race/hygiene/sim and aligned-buffer Miri carry from /tmp/15-conformance-rerun.txt. New Linux test-only delta: CSI package/race/vet and gofmt/diff checks pass; ordinary v/w recorder control passes and its omission fails. No production timer, authority, dependency, model, unsafe, profile or protocol change. |
+
+Contract drift: none. The sole source delta is control/csi/device_linux_test.go. Revision-5 identity/error behavior, signed HANDOFF grammar and all production, API/proto, generated API, frame, format, CLI, epoch and clock contracts carry unchanged. The deliberate per-operation alias/loop mapping establishes comparator decisions over actual kernel facts; it does not establish same-path ublk identity.
+ADR conformance: consistent. Prior ADR assessment carries; no ADR-file or authority change. Accepted ADR 0020 remains binding: missing clock contracts refuse admission, KVM guests are excluded, and no clock or hardware qualification is inferred. ADR 0007 remains Proposed; #74/#75 remain second-to-land obligations.
+Scope drift: none. Exact prior-to-candidate delta contains one Linux test and four evidence/manifest documents: docs/issues/15/lab-preflight-2026-12-03.md, report.md, review-scope.json and units.md. The new preflight is assigned to E. D source is fully covered through 278de5731a680cbbf2f5ce22c74872041d1474be; its remaining candidate delta is empty. The later candidate commit changes only completed-review transcription in report.md. Evidence transcription does not reopen its own review. Coverage gaps: none.
+Docs: done. The preflight/report record the initial nodev failure, bounded path-mapping adjustment, original and corrected comparison results, closed D-LAB-01, supplied cleanup and remaining admission/storage gates. All unaffected documentation findings carry. No complete storage gate is reported passed.
+Open review findings: none. /tmp/15-review-lab-D.txt completes code/security coverage of 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8..194f2e7350487d4b08e5bf891aa588a7d7e01c2c and records D-LAB-01. /tmp/15-review-lab-D-fix.txt completes both focuses CLEAR for 194f2e7350487d4b08e5bf891aa588a7d7e01c2c..278de5731a680cbbf2f5ce22c74872041d1474be and closes D-LAB-01, with no new findings or Nits. All previously closed findings remain closed.
+
+Immutable endpoints: issue base f9081aa9f1c7a84717b3ee1db5e4b838f11aaf57; prior completed conformance head 185fb7252bbfd07db379b389198b3247c61c9e46; new candidate head e3aced9b46aa0eecfa09cc977a90d525cb16a346. This is the canonical conformance-checker incremental rerun, using inherited-default/manual fallback because Sonnet is unavailable. Only S9 evidence, S13 changed-test validation, scope/checkpoints and qualification status are updated. The eleven unaffected S1–S8/S10–S12 rows above are copied VERBATIM from /tmp/15-conformance-rerun.txt; their evidence pointers retain their prior immutable-head meaning. No whole-issue code/security audit was restarted.
+
+Affected evidence: /tmp/flaminio-15-csi-root-loop-handback.txt records the first successful 20 comparisons and three native omission controls: removed sysfs equality wrongly succeeds, omitted diskseq equality gives Unavailable instead of Internal, and volume-only repeated identity wrongly accepts a changed generation. /tmp/flaminio-15-csi-root-loop-detach-handback.txt and inspected native/control logs record the corrected 20/20 result plus the ordinary v/w recorder positive control. Omitting only the recorder append fails with `detach calls=[] want=[v w]`. The unconditional recorder observes requested detach volumes before delegating, independently of the old fake's empty attachment. The final source SHA-256 b850faa168f67fe7231ecee6689044aeb0473151785b3279e9d3760479e283d7 matches both the reviewed 278de573 head and candidate; the supplied native binary SHA-256 is c489516c4fe1b74529f63f166acc4bc1041d8b4c49eb59bfc64959a0f6014df7.
+
+Validation evidence: final supplied package/race logs pass (0.687 s/2.253 s); vet, gofmt and diff checks pass per the frozen handback. The opt-in kernel test skips in ordinary package checks. The final native log independently records actual lstat/open/fstat/BLKGETDISKSEQ facts over own read-only loops 4/5 (rdev 7:4/7:5, diskseq 50/51), exact reachability/effect/pin assertions, exit 0, detached own loops, byte-for-byte unchanged snap-loop 0–3 inventory, empty own scratch and removed remote directory. Fake sysfs and tool/mount context remain explicit. Initial failed nodev execution and retained backing are recorded and resolved in the supplied cleanup logs. No tests, live SSH/root/loop/device operations or broad validation were run by this reviewer; only evidence/source reads and this /tmp report were performed.
+
+Coverage checkpoints: D code/security advance to 278de5731a680cbbf2f5ce22c74872041d1474be. A/B2 carry complete CLEAR at 842420b506c9abec0a8854d814218a4bb18c19c8; B1/E at 7bfbbb95bcb2c55992e048b61b2b652a54bc3dd8; C at 75ca40d9a05cdfddec69c0e52c8486abcebb3d4a; W at 7878b537b4c4a0744db9dd0d7b19a78a646f5a15. All source-part checkpoint-to-candidate deltas are empty; E's exact prior-conformance-to-candidate increment is only completed evidence and manifest assignment. Earlier E coverage and unaffected documentation carry from the prior conformance report.
+
+Qualification status: the user authorized lab runs, but the supplied preflight of reviewed release 7601c4de5d344568ee65dd5b53454a81780a6ef7 refuses the absent default clock contract on rhythm, rhythm-backup, fl-a and fl-b. KVM guests are excluded by accepted ADR 0020; qualified physical hosts/contracts, dedicated scratch devices and the required 6.8 target remain unspecified. No admitted deployment or complete storage qualification gate is established. The comparison subset does not qualify actual ublk held-ID/no-reuse or path reuse, raw-block data-plane/plugin restarts, actual mount lifecycle, physical clocks, replicated multi-volume/fault/deletion campaigns or S12 performance. Pending qualification alone is not FAIL; no accepted waiver or inconclusive-job acceptance exists. PR #109 must remain draft and Part of #15; no ready, merge or issue-close qualification is granted.

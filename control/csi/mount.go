@@ -21,10 +21,16 @@ type Mounter interface {
 	Mount(ctx context.Context, source, target, fsType string, options []string) error
 	Unmount(ctx context.Context, target string) error
 	IsMountPoint(target string) (bool, error)
+	pinDevice(path string, expected *DeviceIdentity) (*devicePin, error)
+	mountDevice(target string) (deviceNumber, bool, error)
+	blockDevice(path string) (deviceNumber, error)
 }
 
 // HostMounter runs the util-linux and filesystem tools.
-type HostMounter struct{}
+type HostMounter struct {
+	devices                  deviceFS
+	sysfsRoot, mountinfoPath string
+}
 
 func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
@@ -85,22 +91,37 @@ func (HostMounter) Unmount(ctx context.Context, target string) error {
 
 // IsMountPoint reports whether target is a mount point, from /proc/self/mountinfo: bind
 // mounts of a file (raw block volumes) are mount points that stat does not reveal.
-func (HostMounter) IsMountPoint(target string) (bool, error) {
-	f, err := os.Open("/proc/self/mountinfo")
+func (h HostMounter) IsMountPoint(target string) (bool, error) {
+	_, mounted, err := h.mountDevice(target)
+	return mounted, err
+}
+
+func (h HostMounter) mountDevice(target string) (deviceNumber, bool, error) {
+	path := h.mountinfoPath
+	if path == "" {
+		path = "/proc/self/mountinfo"
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		return false, err
+		return deviceNumber{}, false, err
 	}
 	defer f.Close()
 	target = filepath.Clean(target)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	var rdev deviceNumber
+	mounted := false
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) > 4 && unescapeMountinfo(fields[4]) == target {
-			return true, nil
+			rdev, err = parseDeviceNumber(fields[2])
+			if err != nil {
+				return deviceNumber{}, false, fmt.Errorf("invalid mountinfo device number: %w", err)
+			}
+			mounted = true
 		}
 	}
-	return false, sc.Err()
+	return rdev, mounted, sc.Err()
 }
 
 // unescapeMountinfo decodes the octal escapes (\040 for a space) of mountinfo paths.

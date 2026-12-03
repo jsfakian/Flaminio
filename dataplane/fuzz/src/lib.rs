@@ -14,7 +14,7 @@ use flaminio_format::meta::{
 use flaminio_format::page::{PAGE_PAYLOAD_LEN, PageType, new_page, payload_mut, seal};
 use flaminio_format::superblock::Superblock;
 use flaminio_net::frame::Frame;
-use flaminio_net::token::{MAX_LEN as TOKEN_MAX_LEN, TokenKey, decode_unverified};
+use flaminio_net::token::{MAX_LEN as TOKEN_MAX_LEN, TokenKey};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::sync::LazyLock;
 
@@ -178,11 +178,9 @@ pub fn repl_frame(data: &[u8]) {
 /// as it is (the length and signature checks), then signed as a token body, so mutations also
 /// reach the claims parser behind the signature check, as the CRC repairs do for the on-disk
 /// targets. The body is also signed as version 2 (the version byte set, docs/issues/30), so the
-/// first epoch's rules are reached from every input, and the input is decoded without its
-/// signature, as the target's own replica decodes its attach token.
+/// first epoch's rules are reached from every input without an unverified production API.
 pub fn capability_token(data: &[u8]) {
     let _ = TOKEN_KEY.verify(data);
-    let _ = decode_unverified(data);
     // A body too long for any token is refused before its signature: not worth signing.
     if data.len() + SIGNATURE_LEN <= TOKEN_MAX_LEN {
         let mut token = data.to_vec();
@@ -230,6 +228,49 @@ pub fn target_handoff(data: &[u8]) {
     }
 }
 
+/// The exact socket text decoder, including conditional-detach lifetime fields. It performs
+/// no registry access or proof verification and cannot qualify the fuzzing host.
+pub fn control_request(data: &[u8]) {
+    use flaminio_io::text::{Identity, decode_control};
+    if let Ok(words) = decode_control(data) {
+        let canonical = format!("{}\n", words.join(" "));
+        assert_eq!(decode_control(canonical.as_bytes()).unwrap(), words);
+        if let ["detach-device", _, identity @ ..] = words.as_slice() {
+            let decoded = Identity::parse(identity).expect("validated detach identity");
+            assert_ne!(decoded.first_epoch, 0);
+            assert_ne!(decoded.generation, 0);
+            assert_ne!(decoded.diskseq, 0);
+        }
+    }
+}
+
+/// Trusted cleanup files are still bounded untrusted bytes on recovery. Exercise both the
+/// filename-ID match and structural decoder, and round-trip every accepted field.
+pub fn device_record(data: &[u8]) {
+    use flaminio_io::text::{Record, parse_id};
+    let mut ids = vec![1];
+    if data.len() <= 4096
+        && let Ok(text) = std::str::from_utf8(data)
+        && let Some(id) = text.split(' ').nth(3).and_then(parse_id)
+    {
+        ids.push(id);
+    }
+    for id in ids {
+        if let Some(record) = Record::decode(data, id) {
+            assert_eq!(Record::decode(record.encode().as_bytes(), id), Some(record));
+        }
+    }
+}
+
+/// The persistent epoch codec is independent of files and grants no admission authority.
+pub fn run_mark(data: &[u8]) {
+    use flaminio_io::text::decode_epoch;
+    if let Some(epoch) = decode_epoch(data) {
+        assert_ne!(epoch, 0);
+        assert_eq!(decode_epoch(format!("{epoch}\n").as_bytes()), Some(epoch));
+    }
+}
+
 /// Replays every committed regression input (docs/issues/4/spec.md, S4 and S6).
 #[cfg(test)]
 mod regressions {
@@ -254,6 +295,9 @@ mod regressions {
         capability_token,
         target_handoff,
         clock_contract,
+        control_request,
+        device_record,
+        run_mark,
     ];
     /// Time and stack for one input: stricter than the fuzzer's (10 s, `-timeout=10` in
     /// scripts/dev/fuzz.sh, and an 8 MiB main thread) on purpose. This build runs faster and with

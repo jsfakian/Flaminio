@@ -3,6 +3,10 @@
 # Usually driven through the Makefile (`make help`). Usage: scripts/lab.sh COMMAND [ARGS...]
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=lab-multi.sh
+source "$SCRIPTS/lab-multi.sh"
+# shellcheck source=lab-bench-ab.sh
+source "$SCRIPTS/lab-bench-ab.sh"
 
 # Variables the host scripts need, as `env` arguments.
 host_env() {
@@ -675,19 +679,57 @@ meta_endpoints() {
 }
 
 node_env() {
-    local vm=$1
-    echo "NODE=$vm LISTEN=$(vmvar "$vm" WG):$NODE_PORT META=$(meta_endpoints) TRUST_DOMAIN=$TRUST_DOMAIN FORMAT=${FORMAT:-0} ZERO_COPY=${ZERO_COPY:-0} NO_VERIFY=${NO_VERIFY:-0} QUEUES=${QUEUES:-1} POLL_US=${POLL_US:-0} GATHER_US=${GATHER_US:-} COMMIT_TARGET_MIB=${COMMIT_TARGET_MIB:-} FLUSH_COALESCE=${FLUSH_COALESCE:-} SYNC_COMMITS=${SYNC_COMMITS:-0} PIPELINED_COMMITS=${PIPELINED_COMMITS:-0} FIRST_FIT=${FIRST_FIT:-0} DEFER_TASKRUN=${DEFER_TASKRUN:-0} CLOCK_CONTRACT=$(printf %q "${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}")"
+    local vm=$1 io=${FLAMINIO_IO:-}
+    if [[ -n ${BENCH_HASH:-} ]]; then io=${BENCH_BIN[$vm,$BENCH_HASH]:?benchmark binary not built}; fi
+    printf '%q ' "NODE=$vm" "LISTEN=$(vmvar "$vm" WG):$NODE_PORT" "META=$(meta_endpoints)" "TRUST_DOMAIN=$TRUST_DOMAIN" \
+        "FORMAT=${FORMAT:-0}" "ZERO_COPY=${ZERO_COPY:-0}" "NO_VERIFY=${NO_VERIFY:-0}" "QUEUES=${QUEUES:-1}" \
+        "POLL_US=${POLL_US:-0}" "GATHER_US=${GATHER_US:-}" "COMMIT_TARGET_MIB=${COMMIT_TARGET_MIB:-}" \
+        "FLUSH_COALESCE=${FLUSH_COALESCE:-}" "SYNC_COMMITS=${SYNC_COMMITS:-0}" "PIPELINED_COMMITS=${PIPELINED_COMMITS:-0}" \
+        "FIRST_FIT=${FIRST_FIT:-0}" "DEFER_TASKRUN=${DEFER_TASKRUN:-0}" \
+        "CLOCK_CONTRACT=${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}" "STATE_DIR=${STATE_DIR:-/var/lib/flaminio}" \
+        "MAX_VOLUMES=${MAX_VOLUMES:-8}" "FLAMINIO_IO=$io"
+}
+
+node_device() {
+    local vm=$1 volume=$2 path
+    valid_id "$volume" || die "invalid volume id"
+    path=$(ENV_VARS=$(guest_env "VOLUME=$volume") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" device) || return
+    valid_device "$path" || die "invalid device from $vm: $path"
+    printf '%s\n' "$path"
+}
+
+write_load() {
+    local vm=$1 path=$2 seed=$3 size=$4 prefix=$5 verify=${6:-0}
+    valid_device "$path" || die "invalid device: $path"
+    ENV_VARS=$(guest_env "DEV=$path" "SEED=$seed" "SIZE=$size" "LOG=$prefix" "VERIFY_ONLY=$verify") \
+        run_detached "$vm" "$SCRIPTS/guest/write-load.sh"
+}
+
+# Verify the completed fio invocation actually covered the fault, rather than relying on
+# SSH/systemd polling (which can outlive fio by several seconds).
+load_covers() {
+    local times
+    times=$(vssh "$1" "cat $(printf %q "$2.times")") || return
+    python3 -c 'import sys
+try:
+    start,end=map(int,sys.argv[1].split()); cut,restart=map(int,sys.argv[2:])
+    assert 0 < start <= cut <= restart <= end
+except (ValueError,AssertionError): sys.exit("load did not cover the replica stop/restart; increase SIZE")' "$times" "$3" "$4"
 }
 
 # node up|down|status [VM selector, default all]: the data VMs' nodes, replicas only.
 cmd_node() {
-    local action=${1:-status} vm
-    for vm in $(vms_of "${2:-all}"); do
+    local action=${1:-status} vm env selected
+    selected=$(vms_of "${2:-all}") || return
+    for vm in $selected; do
         case "$action" in
-            up) ENV_VARS=$(node_env "$vm") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" up ;;
+            up)
+                env=$(node_env "$vm") || return
+                ENV_VARS=$env run_on_vm "$vm" "$SCRIPTS/guest/node.sh" up || return
+                ;;
             down | status)
                 [[ $action == status ]] && log "$vm"
-                run_on_vm "$vm" "$SCRIPTS/guest/node.sh" "$action"
+                run_on_vm "$vm" "$SCRIPTS/guest/node.sh" "$action" || return
                 ;;
             *) die "usage: node up|down|status [VM]" ;;
         esac
@@ -697,7 +739,8 @@ cmd_node() {
 # vol create|attach VM|detach VM|show|delete: the test volume, as the lab administrator. delete
 # deletes its replicas too, and waits for its tombstone to go (delete_volume).
 cmd_vol() {
-    local out vm rc
+    valid_id "$VOL" || die "invalid volume id"
+    local out vm rc env
     case "${1:-show}" in
         create)
             out=$(metactl "$VM_A" "$VM_A" create "$VOL" "$VOL_SIZE" 2 1 "$VOL_CHUNK")
@@ -707,22 +750,23 @@ cmd_vol() {
             valid_id "$VOL" || die "invalid volume id"
             vm=$(vms_of "${2:-a}")
             valid_id "$vm" || die "select one target node"
-            run_on_vm "$vm" "$SCRIPTS/guest/node.sh" challenge >/dev/null
+            run_on_vm "$vm" "$SCRIPTS/guest/node.sh" challenge >/dev/null || return
             # The volume moves: the other nodes let go of it first (best effort: a node that
             # is down lets go anyway, and a newer epoch deposes it).
             local other
             for other in $(vms_of all); do
                 [[ $other == "$vm" ]] && continue
-                ENV_VARS="VOLUME=$VOL" run_on_vm "$other" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || true
+                ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$other" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || true
             done
-            out=$(metactl "$VM_A" "$VM_A" attach "$VOL" "$vm")
+            out=$(metactl "$VM_A" "$VM_A" attach "$VOL" "$vm") || return
             log "attached $VOL to $vm at epoch $(jq -r .volume.epoch <<<"$out")"
-            ENV_VARS="VOLUME=$VOL $(node_env "$vm")" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" attach
+            env=$(node_env "$vm") || return
+            ENV_VARS="$(guest_env "VOLUME=$VOL") $env" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" attach
             ;;
         detach)
             vm=$(vms_of "${2:-a}")
             rc=0
-            out=$(ENV_VARS="VOLUME=$VOL" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
+            out=$(ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
             ((rc != 255)) || lost "$vm"
             [[ $rc == 0 && ($out == detached || $out == "not attached") ]] || die "$vm: ${out:-exit $rc}"
             ;;
@@ -746,36 +790,58 @@ vol_degraded() {
 # Verified writes on the target while fl-b's node is stopped and restarted; then fl-b must
 # rejoin every ISR, and a failover to fl-b must read back everything (from fl-b's replica).
 cmd_node_fault() {
-    local load_pid rc=0 start
+    local load_pid other_pid="" rc=0 start dev other_dev seed=${SEED:-7410} size=${SIZE:-4G} other_seed cut restart
+    local other=${OTHER:-} prefix
+    prefix="/tmp/node-fault-$VOL-$(date +%s)-$$"
+    valid_id "$VOL" || die "invalid volume id"
+    [[ -z $other ]] || { valid_id "$other" && [[ $other != "$VOL" ]]; } || die "invalid OTHER volume"
+    if ! [[ $seed =~ ^[1-9][0-9]{0,8}$ ]] || ((seed >= 999999999)); then die "invalid SEED"; fi
+    other_seed=$((seed + 1))
     ensure_nodes
     cmd_vol attach a
-    log "waiting for full ISRs before the load"
+    dev=$(node_device "$VM_A" "$VOL")
     wait_isr_full
-    log "write load with verification on $VM_A; $VM_B's node stops after 10 s, restarts 20 s later"
-    ENV_VARS="DEV=/dev/ublkb1" run_detached "$VM_A" "$SCRIPTS/guest/write-load.sh" &
+    if [[ -n $other ]]; then
+        VOL=$other cmd_vol attach a
+        other_dev=$(node_device "$VM_A" "$other")
+        VOL=$other wait_isr_full
+        write_load "$VM_A" "$other_dev" "$other_seed" "$size" "$prefix-other" &
+        other_pid=$!
+    fi
+    log "verified load on $VM_A; $VM_B stops after 10 s and restarts 20 s later"
+    write_load "$VM_A" "$dev" "$seed" "$size" "$prefix" &
     load_pid=$!
     sleep 10
+    cut=$(vssh "$VM_A" date +%s%3N)
     cmd_node down b
-    sleep 5
-    log "$VM_B down: $(vol_degraded) chunks degraded"; cmd_vol show
-    sleep 15
+    sleep 20
     cmd_node up b
+    restart=$(vssh "$VM_A" date +%s%3N)
     wait "$load_pid" || rc=$?
-    ((rc == 0)) || die "write load failed (exit $rc): writes must not fail while a replica is down"
+    if [[ -n $other_pid ]]; then
+        wait "$other_pid" || rc=$?
+        load_covers "$VM_A" "$prefix-other" "$cut" "$restart"
+        # OTHER's full readback ends before stopping fl-a, which also ends its device.
+        write_load "$VM_A" "$other_dev" "$other_seed" "$size" "$prefix-other-check" 1 || rc=$?
+        VOL=$other wait_isr_full
+    fi
+    ((rc == 0)) || die "verified write load failed (exit $rc)"
+    load_covers "$VM_A" "$prefix" "$cut" "$restart"
     start=$SECONDS
-    while [[ $(vol_degraded) != 0 ]]; do
-        ((SECONDS - start < 900)) || die "ISR not full after 15 min"
-        sleep 5
-    done
-    log "every ISR full again $((SECONDS - start)) s after the load ended"; cmd_vol show
-
-    log "failover: stop $VM_A's node, attach $VOL to $VM_B, verify everything there"
+    wait_isr_full
+    log "ISRs full $((SECONDS - start)) s after the load"
     cmd_node down a
     cmd_vol attach b
-    ENV_VARS="DEV=/dev/ublkb1 VERIFY_ONLY=1" run_detached "$VM_B" "$SCRIPTS/guest/write-load.sh" ||
-        die "verification on $VM_B failed"
-    cmd_vol show
-    log "OK: no failed writes, ISR restored, and $VM_B serves every byte after the failover"
+    dev=$(node_device "$VM_B" "$VOL")
+    write_load "$VM_B" "$dev" "$seed" "$size" "$prefix-failover" 1 || die "failover verification failed"
+    log "OK: replica restart and failover verified for $VOL"
+}
+
+cmd_node_fault_both() {
+    local first=$VOL second=${VOL2:-vol2}
+    if ! valid_id "$first" || ! valid_id "$second" || [[ $first == "$second" ]]; then die "invalid VOL/VOL2"; fi
+    OTHER=$second cmd_node_fault
+    VOL=$second OTHER=$first cmd_node_fault
 }
 
 # Starts the nodes of the data VMs that are not running (a running node is left alone: a
@@ -788,10 +854,12 @@ ensure_nodes() {
 }
 
 wait_isr_full() {
-    local start=$SECONDS
-    while [[ $(vol_degraded) != 0 ]]; do
+    local start=$SECONDS degraded
+    while true; do
+        degraded=$(vol_degraded) || return
+        [[ $degraded != 0 ]] || return 0
         ((SECONDS - start < ${1:-900})) || die "ISR not full after ${1:-900} s"
-        sleep 5
+        sleep 5 || return
     done
 }
 
@@ -803,7 +871,7 @@ probe() { run_on_vm "$1" "$SCRIPTS/guest/probe.sh" "${@:2}"; }
 # the cut; fl-b must see every write fl-a acknowledged. Then the overlay heals: fl-a learns it
 # was deposed, and rejoins every ISR as a replica. Checks use one clock at a time.
 cmd_partition() {
-    local dev=/dev/ublkb1 x=$((1 << 30)) y=$((2 << 30)) lease=5 hold=${HOLD:-30}
+    local dev x=$((1 << 30)) y=$((2 << 30)) lease=5 hold=${HOLD:-30}
     local t_cut t_heal out line v first acked
     valid_id "$VOL" || die "invalid volume id"
 
@@ -812,6 +880,7 @@ cmd_partition() {
     cmd_vol attach a
     log "waiting for full ISRs before the cut"
     wait_isr_full
+    dev=$(node_device "$VM_A" "$VOL")
     out=$(probe "$VM_A" write "$dev" "$x" gen-1)
     [[ $out == *" ok gen-1" ]] || die "write on $VM_A failed: $out"
     probe "$VM_A" start reader reader "$dev" "$x"
@@ -827,8 +896,9 @@ cmd_partition() {
     run_on_vm "$VM_B" "$SCRIPTS/guest/node.sh" challenge >/dev/null
     out=$(metactl "$VM_W" "$VM_W" attach "$VOL" "$VM_B")
     log "$VOL attached to $VM_B at epoch $(jq -r .volume.epoch <<<"$out")"
-    ENV_VARS="VOLUME=$VOL $(node_env "$VM_B")" run_on_vm "$VM_B" "$SCRIPTS/guest/node.sh" attach
+    ENV_VARS="$(guest_env "VOLUME=$VOL") $(node_env "$VM_B")" run_on_vm "$VM_B" "$SCRIPTS/guest/node.sh" attach
 
+    dev=$(node_device "$VM_B" "$VOL")
     first=$(probe "$VM_B" read "$dev" "$x")
     log "$VM_B first read: $first"
     [[ $first == *" ok gen-1" ]] || die "$VM_B read $first at offset $x, expected gen-1"
@@ -856,7 +926,7 @@ cmd_partition() {
     probe "$VM_A" stop writer
     probe "$VM_A" log reader >"$LOCAL_STATE_DIR/partition-reader.log"
     probe "$VM_A" log writer >"$LOCAL_STATE_DIR/partition-writer.log"
-    ENV_VARS="VOLUME=$VOL" run_on_vm "$VM_A" "$SCRIPTS/guest/node.sh" detach >/dev/null || true
+    ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$VM_A" "$SCRIPTS/guest/node.sh" detach >/dev/null || true
 
     # Reads on fl-a: none started after the lease ran out (fl-a's clock) may succeed.
     awk -v t="$t_cut" -v l="$lease" '
@@ -1084,9 +1154,10 @@ render_csi_placeholder() {
 
 # The data VMs' nodes hold one attached volume at a time: the lab's test volume lets go.
 release_lab_volume() {
+    valid_id "$VOL" || die "invalid volume id"
     local vm
     for vm in $(vms_of all); do
-        ENV_VARS="VOLUME=$VOL" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || true
+        ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || true
     done
 }
 
@@ -1208,7 +1279,8 @@ chunks_on() {
 # over to fl-c, and fio verifies there. Finally the replicas move back (fl-c drained to fl-b),
 # which restores the usual layout and drains a second time.
 cmd_drain_test() {
-    local load_pid rc=0 start
+    valid_id "$VOL" || die "invalid volume id"
+    local load_pid rc=0 start dev
     ensure_nodes
     ensure_node_c
     cmd_vol attach a
@@ -1217,7 +1289,8 @@ cmd_drain_test() {
     log "$VOL: $(chunks_on "$VM_B") chunks on $VM_B, $(chunks_on "$VM_C") on $VM_C"
 
     log "verified write load on $VM_A; draining $VM_B into $VM_C meanwhile"
-    ENV_VARS="DEV=/dev/ublkb1" run_detached "$VM_A" "$SCRIPTS/guest/write-load.sh" &
+    dev=$(node_device "$VM_A" "$VOL")
+    write_load "$VM_A" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/drain-$VOL" &
     load_pid=$!
     sleep 5
     start=$SECONDS
@@ -1233,12 +1306,13 @@ cmd_drain_test() {
     cmd_node down b
     cmd_node down a
     cmd_vol attach c
-    ENV_VARS="DEV=/dev/ublkb1 VERIFY_ONLY=1" run_detached "$VM_C" "$SCRIPTS/guest/write-load.sh" ||
+    dev=$(node_device "$VM_C" "$VOL")
+    write_load "$VM_C" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/drain-$VOL-verify" 1 ||
         die "verification on $VM_C failed"
     log "$VM_C served every byte from its own replicas"
 
     log "restoring: nodes back, target on $VM_A, replicas moved from $VM_C back to $VM_B"
-    ENV_VARS="VOLUME=$VOL" run_on_vm "$VM_C" "$SCRIPTS/guest/node.sh" detach >/dev/null || true
+    ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$VM_C" "$SCRIPTS/guest/node.sh" detach >/dev/null || true
     cmd_node up a
     cmd_node up b
     metactl "$VM_A" "$VM_A" undrain "$VM_B" >/dev/null
@@ -1366,7 +1440,8 @@ chaos_fault() {
 # fails over to the other replica, and fio verifies every byte there. The new target starts
 # the next round.
 cmd_chaos() {
-    local rounds=${ROUNDS:-4} target=$VM_A other=$VM_B r load_pid rc start faults t0 summary=()
+    valid_id "$VOL" || die "invalid volume id"
+    local rounds=${ROUNDS:-4} target=$VM_A other=$VM_B r load_pid rc start faults t0 summary=() dev
     ensure_nodes
     trap 'warn "chaos run interrupted: healing"; for v in $(vms_of all); do
             run_on_vm "$v" "$SCRIPTS/guest/partition.sh" off >/dev/null 2>&1
@@ -1377,7 +1452,8 @@ cmd_chaos() {
     for r in $(seq 1 "$rounds"); do
         log "round $r/$rounds: target $target, replica $other"
         wait_isr_full
-        ENV_VARS="DEV=/dev/ublkb1" run_detached "$target" "$SCRIPTS/guest/write-load.sh" >"$LOCAL_STATE_DIR/chaos-load.log" 2>&1 &
+        dev=$(node_device "$target" "$VOL")
+        write_load "$target" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/chaos-$VOL-$r" >"$LOCAL_STATE_DIR/chaos-load.log" 2>&1 &
         load_pid=$!
         faults=0
         sleep 5
@@ -1400,7 +1476,8 @@ cmd_chaos() {
         run_on_vm "$target" "$SCRIPTS/guest/chaos.sh" kill-node
         cmd_vol attach "${other#fl-}" >/dev/null
         start=$((SECONDS - t0))
-        ENV_VARS="DEV=/dev/ublkb1 VERIFY_ONLY=1" run_detached "$other" "$SCRIPTS/guest/write-load.sh" \
+        dev=$(node_device "$other" "$VOL")
+        write_load "$other" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/chaos-$VOL-$r-verify" 1 \
             >"$LOCAL_STATE_DIR/chaos-verify.log" 2>&1 ||
             { cat "$LOCAL_STATE_DIR/chaos-verify.log"; die "round $r: verification on $other failed"; }
         log "  attached on $other ${start} s after the kill; $(grep -o 'verified .*' "$LOCAL_STATE_DIR/chaos-verify.log")"
@@ -1434,8 +1511,9 @@ drive_temp() {
 # again first. The node runs with QUEUES ublk queues (1) and POLL_US of polling (0); fio runs
 # NUMJOBS jobs (1) on both sides.
 cmd_bench_reads() {
+    valid_id "$VOL" || die "invalid volume id"
     local node mode=${MODE:-zero-copy} reps=${REPS:-3} runtime=${RUNTIME:-30} span size
-    local dir raw zc=0 r spec name rw bs qd side dev off jspan row t0 t1 since
+    local dir raw zc=0 r spec name rw bs qd side dev volume_dev off jspan row t0 t1 since
     local meta range first end total disk_bytes reference roff rlen where ncpu hwq cpus
     node=$(vms_of "${NODE:-b}")
     local nv=0 flags want queues=${QUEUES:-1} poll=${POLL_US:-0} jobs=${NUMJOBS:-1} defer=${DEFER_TASKRUN:-0}
@@ -1462,6 +1540,7 @@ cmd_bench_reads() {
     fi
     ensure_nodes
     cmd_vol attach "${node#fl-}" >/dev/null
+    volume_dev=$(node_device "$node" "$VOL")
     # Local reads only: every chunk must have a replica on the target node. After a write
     # campaign the restore can leave the ISR elsewhere; measuring then reads over the wire.
     local n_chunks local_n
@@ -1479,14 +1558,14 @@ cmd_bench_reads() {
     raw=$(run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" disk)
     if [[ ${FILL:-0} == 1 ]] || ! vssh "$node" "test -f ~/.flaminio-bench-filled-$VOL"; then
         log "filling $VOL ($span, fio checksums in every block): once"
-        run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" fill /dev/ublkb1 "$span"
+        run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" fill "$volume_dev" "$span"
         vssh "$node" "touch ~/.flaminio-bench-filled-$VOL"
     fi
     log "warm-up read of $VOL (waits for reconciliation after a restart)"
-    run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" warm /dev/ublkb1 "$span"
+    run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" warm "$volume_dev" "$span"
     # Raw reads where the volume's data is: a traced read of all of it finds the range.
     log "where $VOL's data is on $raw: a read of all of it, traced"
-    range=$(run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" range /dev/ublkb1 "$span" "$raw")
+    range=$(run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" range "$volume_dev" "$span" "$raw")
     vssh "$node" "cat /tmp/bench-range-regions.txt" >"$dir/regions.txt"
     read -r first end total disk_bytes <<<"$range"
     reference=$(bench_reference "$span" "$first" "$end" "$total" "$disk_bytes")
@@ -1509,7 +1588,7 @@ cmd_bench_reads() {
                 if [[ $side == raw ]]; then
                     dev=$raw off=${roff}G jspan=${rlen}G
                 else
-                    dev=/dev/ublkb1 off=0 jspan=$span
+                    dev=$volume_dev off=0 jspan=$span
                 fi
                 host_drop_caches "$node"
                 t0=$(drive_temp "$node")
@@ -1526,7 +1605,7 @@ cmd_bench_reads() {
     printf '  %s\n' "$where" "$cpus" | tee -a "$dir/summary.txt"
 
     log "integrity: fio reads all of $VOL and checks every block's checksum ($mode path)"
-    run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" verify /dev/ublkb1 "$span" | tee -a "$dir/summary.txt"
+    run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" verify "$volume_dev" "$span" | tee -a "$dir/summary.txt"
     if [[ $mode == verify ]]; then
         local bad
         bad=$(vssh "$node" "sudo journalctl -u flaminio-node --since '$since' -o cat | grep -c -i -E 'local read failed|checksum' || true")
@@ -1633,7 +1712,7 @@ detach_all() {
     local vol=$1 vm out rc
     for vm in $(data_vms); do
         rc=0
-        out=$(ENV_VARS="VOLUME=$vol" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
+        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
         case "$rc $out" in
             "0 detached" | "0 not attached") ;;
             "3 not running") echo "$vm" ;;
@@ -1649,7 +1728,7 @@ detached_everywhere() {
     local vol=$1 vm out rc
     for vm in $(data_vms); do
         rc=0
-        out=$(ENV_VARS="VOLUME=$vol" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
+        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
         case "$rc $out" in
             "0 not attached") ;;
             "3 not running")
@@ -1679,7 +1758,7 @@ delete_volume() {
     local vol=$1 format=${2:-} stopped vm out rc start pending="" node
     valid_id "$vol" || die "'$vol' is not a volume id"
     # Detached everywhere, before the metadata service forgets where it is attached.
-    stopped=$(detach_all "$vol")
+    stopped=$(detach_all "$vol") || return
     rc=0
     meta_retry delete "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
@@ -1705,7 +1784,7 @@ delete_volume() {
     [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "get $vol" "$META_ERR"
     for vm in $(data_vms); do
         rc=0
-        out=$(ENV_VARS="VOLUME=$vol" run_on_vm "$vm" "$SCRIPTS/guest/node.sh" delete) || rc=$?
+        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" delete) || rc=$?
         ((rc != 255)) || lost "$vm"
         [[ $rc == 0 && $out =~ ^deleted\ [0-9]+$ ]] || die "deleting $vol's replicas on $vm: ${out:-exit $rc}"
         log "$vm: ${out#deleted } replicas of $vol deleted"
@@ -1800,18 +1879,23 @@ cmd_vol_confirm() {
 # Every reset formats NODE's store and starts it again (write_volume), even after a raw run: so
 # wbench is deleted first, while NODE still holds its replicas, and nothing else may be there.
 write_reset() {
-    local node=$1 side=$2 rf=$3 host
-    host=$(vmvar "$node" HOST)
-    ENV_VARS=$(node_env "$node") run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
+    local node=$1 side=$2 rf=$3 host env
+    host=$(vmvar "$node" HOST) || return
+    env=$(node_env "$node") || return
+    ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
     # A connection lost mid-run can leave fio running in the VM.
-    vssh "$node" "sudo pkill -x fio; while pgrep -x fio >/dev/null; do sleep 1; done" || true
-    delete_wbench "$node"
-    cmd_node down "$(vms_of "$node")" >/dev/null
-    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" discard 2>/dev/null
-    ENV_VARS="IMAGE=$LIBVIRT_POOL_PATH/$node-data.img" run_on_host "$host" "$SCRIPTS/host/reset-disk.sh" reset
-    sleep "${IDLE:-300}"
-    host_drop_caches "$node"
-    [[ $side == flaminio ]] && write_volume "$node" "$rf"
+    vssh "$node" 'set -e; sudo pkill -x fio || test "$?" -eq 1
+        while true; do
+            rc=0; pgrep -x fio >/dev/null || rc=$?
+            case $rc in 0) sleep 1 ;; 1) break ;; *) exit "$rc" ;; esac
+        done' || return
+    delete_wbench "$node" || return
+    cmd_node down "$(vms_of "$node")" >/dev/null || return
+    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" discard 2>/dev/null || return
+    ENV_VARS="IMAGE=$LIBVIRT_POOL_PATH/$node-data.img" run_on_host "$host" "$SCRIPTS/host/reset-disk.sh" reset || return
+    sleep "${IDLE:-300}" || return
+    host_drop_caches "$node" || return
+    if [[ $side == flaminio ]]; then write_volume "$node" "$rf" || return; fi
     return 0
 }
 
@@ -1826,7 +1910,7 @@ delete_wbench() { delete_volume wbench "$1"; }
 # NODE's heartbeat is in, and every chunk must have a replica there.
 write_volume() {
     local node=$1 rf=$2 out rc start=$SECONDS
-    FORMAT=1 cmd_node up "$(vms_of "$node")" >/dev/null
+    FORMAT=1 cmd_node up "$(vms_of "$node")" >/dev/null || return
     while true; do
         rc=0
         meta_try nodes || rc=$?
@@ -1842,17 +1926,18 @@ write_volume() {
         ((SECONDS - start < 60)) || die "$node is not alive in the metadata service 60 s after its node started"
         sleep 2
     done
-    out=$(metactl "$VM_A" "$VM_A" create wbench 16G "$rf" 1 256M "$node")
+    out=$(metactl "$VM_A" "$VM_A" create wbench 16G "$rf" 1 256M "$node") || return
     jq -e --arg n "$node" 'all(.volume.chunks[]; .replicas | index($n))' <<<"$out" >/dev/null ||
         die "wbench has chunks without a replica on $node: $(jq -c '[.volume.chunks[].replicas | join("+")] | unique' <<<"$out")"
     attach_wbench "$node"
 }
 
 attach_wbench() {
-    local node=$1
+    local node=$1 env
     run_on_vm "$node" "$SCRIPTS/guest/node.sh" challenge >/dev/null || return
     metactl "$VM_A" "$VM_A" attach wbench "$node" >/dev/null || return
-    ENV_VARS="VOLUME=wbench $(node_env "$node")" run_on_vm "$node" "$SCRIPTS/guest/node.sh" attach >/dev/null
+    env=$(node_env "$node") || return
+    ENV_VARS="VOLUME=wbench $env" run_on_vm "$node" "$SCRIPTS/guest/node.sh" attach >/dev/null
 }
 
 # The integrity check after each Flaminio run (the plan's second run, for writes): fio writes
@@ -1865,9 +1950,10 @@ attach_wbench() {
 # did not complete (a lost connection, a node that did not come back). It runs where `set -e` is
 # ignored (its caller tests it), so every step checks its own status.
 write_integrity() {
-    local node=$1 since bad status
+    local node=$1 since bad status dev
     since=$(vssh "$node" "date '+%Y-%m-%d %H:%M:%S'") || return 2
-    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" integrity-write /dev/ublkb1 16G || {
+    dev=$(node_device "$node" wbench) || return 2
+    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" integrity-write "$dev" 16G || {
         status=$?
         ((status == 1)) && return 1 # fio's check failed (bench-writes.sh exits 1 only then)
         return 2
@@ -1876,7 +1962,8 @@ write_integrity() {
     cmd_node down "$(vms_of "$node")" >/dev/null || return 2
     ZERO_COPY=0 cmd_node up "$(vms_of "$node")" >/dev/null || return 2
     attach_wbench "$node" || return 2
-    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" integrity-read /dev/ublkb1 16G || {
+    dev=$(node_device "$node" wbench) || return 2
+    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" integrity-read "$dev" 16G || {
         status=$?
         ((status == 1)) && return 1
         return 2
@@ -1911,14 +1998,15 @@ cmd_bench_writes_retrying() {
 # 460 MB/s for 1M writes at QD1). The raw side rewrites one span, while the store allocates
 # over the whole disk, so without this its steady state would keep paying for first writes.
 write_whole() {
-    local node=$1 side=$2 rf=$3
+    local node=$1 side=$2 rf=$3 env
     if [[ $side == flaminio ]]; then
-        ENV_VARS=$(node_env "$node") run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
-        delete_wbench "$node"
-        cmd_node down "$(vms_of "$node")" >/dev/null
+        env=$(node_env "$node") || return
+        ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/node.sh" clock-check >/dev/null || return
+        delete_wbench "$node" || return
+        cmd_node down "$(vms_of "$node")" >/dev/null || return
     fi
-    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" whole
-    [[ $side == flaminio ]] && write_volume "$node" "$rf"
+    run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" whole || return
+    if [[ $side == flaminio ]]; then write_volume "$node" "$rf" || return; fi
     return 0
 }
 
@@ -1966,6 +2054,7 @@ steady_mean() {
 # formatted at every reset: a volume other than wbench and $VOL with a replica there stops the
 # campaign at its start, and $VOL is deleted (write_start).
 cmd_bench_writes() {
+    valid_id "$VOL" || die "invalid volume id"
     local node rf=${RF:-1} reps=${REPS:-3} round=${ROUND:-60} max=${MAX_ROUNDS:-12} filter=${JOBS:-.}
     local queues=${QUEUES:-1} jobs=${NUMJOBS:-1}
     local dir raw spec name rw bs qd mix r side dev k row mean fresh w0 w1 c0 c1 bytes
@@ -2004,11 +2093,12 @@ cmd_bench_writes() {
                 fi
                 rm -f "$dir/.disk"
                 write_reset "$node" "$side" "$rf"
-                if [[ $side == raw ]]; then dev=$raw; else dev=/dev/ublkb1; fi
+                if [[ $side == raw ]]; then dev=$raw; else dev=$(node_device "$node" wbench); fi
                 row=$(run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" job "$dev" 16G "$name" "$rw" "$bs" "$qd" "$round" /tmp/bench-w.json "$mix" "$jobs")
                 fresh=$(write_metric "$bs" "$row")
                 printf '%s\t%s\t%s\tfresh\t0\t%s\n' "$r" "$side" "$name" "$row" | cut -f1-4,5,7- >>"$dir/rounds.tsv"
                 write_whole "$node" "$side" "$rf"
+                [[ $side == raw ]] || dev=$(node_device "$node" wbench)
                 run_on_vm "$node" "$SCRIPTS/guest/bench-writes.sh" precondition "$dev" 16G
                 # The drive works off the whole-disk write and the preconditioning in the
                 # background, and does so only when idle: under load, it stays slow for more than
@@ -2076,8 +2166,9 @@ write_start() {
     meta_retry volumes || rc=$?
     ((rc != 255)) || lost "$VM_A"
     ((rc == 0)) || meta_failed volumes "$META_ERR"
-    ids=$(jq -r '.ids // [] | .[]' <<<"$META_OUT")
+    ids=$(jq -r '.ids // [] | .[]' <<<"$META_OUT") || return
     for id in $ids; do
+        valid_id "$id" || die "invalid volume id in metadata listing"
         rc=0
         meta_retry get "$id" || rc=$?
         ((rc != 255)) || lost "$VM_A"
@@ -2102,7 +2193,7 @@ write_start() {
         die "$node holds replicas of ${on[*]}, and the campaign formats its disk: move them away (metactl drain) or delete them first"
     if ((found)); then
         log "removing $VOL before the write campaign ($node's disk will be reset)"
-        delete_volume "$VOL" "$node"
+        delete_volume "$VOL" "$node" || return
     fi
 }
 
@@ -2110,8 +2201,8 @@ write_start() {
 write_restore() {
     local node=$1
     log "restoring $node: a clean store"
-    delete_wbench "$node"
-    cmd_node down "$(vms_of "$node")" >/dev/null
+    delete_wbench "$node" || return
+    cmd_node down "$(vms_of "$node")" >/dev/null || return
     FORMAT=1 cmd_node up "$(vms_of "$node")" >/dev/null
 }
 
@@ -2180,6 +2271,10 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
                checking on NODE that nothing sweeps there and that its replicas are deleted: the
                only supported way to confirm by hand
   node-fault   verified writes while $VM_B's node restarts; ISR restored; failover to $VM_B verified
+               VOL, OTHER (optional second volume); SIZE and SEED retained through verification
+  node-fault-both  node-fault twice, swapping VOL and VOL2 (vol2)
+  multi-vol    VOL + VOL2 (vol2), distinct verified data for >=600 measured seconds; SIZE (4G)
+  bench-ab     A=revision B=revision: pinned archive builds, reads then guarded writes on $VM_B
   k8s ACTION   k3s: up (server on $VM_W, agents on a and b) | down | status | smoke | kubeconfig | tunnel | uninstall
   kubectl ARGS kubectl on $VM_W
   csi ACTION   CSI driver: deploy (build, import, apply) | status | logs | test | undeploy
@@ -2234,6 +2329,9 @@ case "$cmd" in
     vol) cmd_vol "$@" ;;
     vol-confirm) cmd_vol_confirm "$@" ;;
     node-fault) cmd_node_fault ;;
+    node-fault-both) cmd_node_fault_both ;;
+    multi-vol) cmd_multi_vol ;;
+    bench-ab) cmd_bench_ab ;;
     partition) cmd_partition ;;
     bench-pod) cmd_bench_pod ;;
     bench-reads) cmd_bench_reads ;;

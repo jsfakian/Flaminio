@@ -7,17 +7,15 @@
 //! A root-only control socket accepts targets only with an authorized agent/admin Attach
 //! handoff bound to the healthy daemon's current unpredictable challenge.
 //!
-//! One thread, the engine, owns the store and every state machine:
-//! - **Network and metadata threads** hand it their events through a channel, and wake it.
-//! - **With a ublk device,** the engine lives on the device's queue thread. That thread waits on
-//!   its io_uring, so the wake-up is an eventfd read queued on the same ring, and a 10 ms timeout
-//!   drives the engine's ticks.
+//! One shared engine owns the store and every state machine. Its dedicated input thread runs
+//! with or without devices; queue threads submit and flush I/O under the same engine mutex.
+//! Network, metadata and commit events wake the input thread through its node-wide eventfd.
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flaminio_metaclient::MetaClient;
 use flaminio_net::tls::Files;
@@ -34,6 +32,7 @@ const USAGE: &str = "\
 usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:PORT[,IP:PORT...]
                         --pki DIR --trust-domain TD [options]
       --clock-contract PATH root-owned physical-boottime-v1 deployment attestation (required)
+      --state-dir DIR      durable per-volume run marks (default /var/lib/flaminio)
       --advertise IP:PORT  replication address registered for this node (default: --listen)
       --format             format the device first (refuses an existing Flaminio disk
                            unless --force)
@@ -77,7 +76,9 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
                            for events). Not with --poll-us
       --first-fit          new data goes to the lowest free clusters, reusing freed space,
                            instead of continuing from the last allocation: for comparing
-      --id N               ublk device id (default: first free)
+      --id N               floor for monotone ublk ids (default: above all present/recorded ids)
+      --max-volumes N      attached/starting/stopping devices, 1 to 16 (default 8). Each costs
+                          depth × --io-buf per queue (64 MiB by default), virtual until touched
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
 
 PKI directory: io.crt and io.key (this node's data-plane identity), ca.crt (the CA bundle) and
@@ -86,6 +87,7 @@ token.pub (the metadata service's token key). Runs in the foreground.";
 #[derive(Clone)]
 pub(crate) struct NodeConfig {
     pub clock_contract: PathBuf,
+    pub state_dir: PathBuf,
     pub device: String,
     pub format: bool,
     pub force: bool,
@@ -101,6 +103,7 @@ pub(crate) struct NodeConfig {
     pub depth: u16,
     pub io_buf: u32,
     pub id: i32,
+    pub max_volumes: usize,
     pub control: PathBuf,
     pub zero_copy: bool,
     pub no_verify: bool,
@@ -120,6 +123,7 @@ pub(crate) struct NodeConfig {
 fn parse(args: &[String]) -> Result<NodeConfig, String> {
     let mut c = NodeConfig {
         clock_contract: PathBuf::new(),
+        state_dir: PathBuf::from("/var/lib/flaminio"),
         device: String::new(),
         format: false,
         force: false,
@@ -135,6 +139,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         depth: 128,
         io_buf: 512 << 10,
         id: -1,
+        max_volumes: 8,
         control: PathBuf::from("/run/flaminio/node.sock"),
         zero_copy: false,
         no_verify: false,
@@ -158,6 +163,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         let addr = |s: String| s.parse::<SocketAddr>().map_err(|e| format!("{s}: {e}"));
         match flag.as_str() {
             "--clock-contract" => c.clock_contract = value()?.into(),
+            "--state-dir" => c.state_dir = value()?.into(),
             "--device" => c.device = value()?,
             "--format" => c.format = true,
             "--force" => c.force = true,
@@ -175,6 +181,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
                     u32::try_from(parse_size(&value()?)?).map_err(|_| "--io-buf too large")?
             }
             "--id" => c.id = value()?.parse().map_err(|_| "invalid --id")?,
+            "--max-volumes" => c.max_volumes = value()?.parse().map_err(|_| "invalid --max-volumes")?,
             "--control" => c.control = value()?.into(),
             "--zero-copy" => c.zero_copy = true,
             "--no-verify" => c.no_verify = true,
@@ -222,6 +229,12 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
     if c.clock_contract.as_os_str().is_empty() {
         return Err("node requires --clock-contract PATH".into());
     }
+    if !(1..=16).contains(&c.max_volumes) {
+        return Err("--max-volumes must be 1 to 16".into());
+    }
+    if c.id < -1 || c.id > 1048575 {
+        return Err("--id must be -1 or 0 to 1048575".into());
+    }
     // A write or read travels as one frame of at most 1 MiB of data.
     if c.io_buf == 0 || c.io_buf > (1 << 20) || !c.io_buf.is_multiple_of(4096) {
         return Err("--io-buf must be a multiple of 4K, at most 1M".into());
@@ -247,6 +260,7 @@ pub(crate) struct Parts<D: BlockDevice> {
     pub engine: Engine<D>,
     pub inputs: mpsc::Receiver<Input>,
     pub sender: mpsc::Sender<Input>,
+    pub marks: crate::epochs::RunMarks,
 }
 
 /// Starts everything but the engine's own thread: store, replica service, network thread,
@@ -257,6 +271,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     wake: Wake,
     admission: &crate::clock::Admission,
 ) -> Result<Parts<D>, String> {
+    let marks = crate::epochs::RunMarks::open(&c.state_dir)?;
     format_if_asked(&dev, &c.device, c.format, c.force)?;
     let config = StoreConfig {
         allocation: if c.first_fit {
@@ -343,7 +358,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         max_io: 256,
         heartbeat: Some(Duration::from_secs(3)),
     };
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         cfg,
         service,
         net,
@@ -351,47 +366,13 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         admission.domain.clone(),
         admission.nonce,
     );
+    engine.load_run_marks(marks.snapshot())?;
     Ok(Parts {
         engine,
         inputs: rx,
         sender: tx,
+        marks,
     })
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// Drives the engine on this thread until `stop` says so, or until `limit` passes. Returns
-/// the output that stopped it.
-pub(crate) fn drive_until<D: BlockDevice>(
-    p: &mut Parts<D>,
-    limit: Duration,
-    mut stop: impl FnMut(&Output) -> bool,
-) -> Option<Output> {
-    let end = Instant::now() + limit;
-    loop {
-        let now = Instant::now();
-        p.engine.turn();
-        for o in p.engine.take_output() {
-            log_output(&o);
-            if stop(&o) {
-                return Some(o);
-            }
-        }
-        if now >= end {
-            return None;
-        }
-        let wait = p
-            .engine
-            .next_wakeup()
-            .min(end)
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_micros(100));
-        if let Ok(i) = p.inputs.recv_timeout(wait) {
-            p.engine.handle(i);
-            while let Ok(i) = p.inputs.try_recv() {
-                p.engine.handle(i);
-            }
-        }
-    }
 }
 
 pub(crate) fn log_output(o: &Output) {
@@ -400,18 +381,27 @@ pub(crate) fn log_output(o: &Output) {
             volume,
             epoch,
             size,
+            ..
         } => {
             eprintln!(
                 "flaminio-io: target of {volume} at epoch {epoch} ({} MiB)",
                 size >> 20
             )
         }
-        Output::AttachFailed { volume, why } => eprintln!("flaminio-io: attach {volume}: {why}"),
-        Output::Deposed { volume } => {
+        Output::AttachFailed { volume, why, .. } => {
+            eprintln!("flaminio-io: attach {volume}: {why}")
+        }
+        Output::Deposed { volume, .. } => {
             eprintln!("flaminio-io: deposed as the target of {volume}: it moved to another node")
         }
-        Output::Detached { volume } => eprintln!("flaminio-io: detached {volume}"),
-        Output::Done { .. } | Output::LocalRead(_) | Output::Piece { .. } => {}
+        Output::Detached { volume, .. } => eprintln!("flaminio-io: detached {volume}"),
+        Output::TargetFailed { volume, .. } => {
+            eprintln!("flaminio-io: stopping {volume}: local store failed")
+        }
+        Output::Done { .. }
+        | Output::LocalRead(_)
+        | Output::Piece { .. }
+        | Output::MarkEpoch { .. } => {}
     }
 }
 
@@ -450,6 +440,7 @@ fn serve_replicas<D: BlockDevice>(p: Parts<D>) -> Result<(), String> {
         engine,
         inputs,
         sender,
+        marks: _,
     } = p;
     let _keep = sender;
     engine.run(inputs, |o| log_output(&o));
@@ -533,6 +524,17 @@ mod tests {
         .expect("ok");
         assert_eq!((c.flush_coalesce, c.commit_target_mib), (2, Some(0)));
         assert!(parse(&args(&["--flush-coalesce", "1"])).is_ok());
+    }
+
+    #[test]
+    fn volume_limit_is_bounded_before_startup_effects() {
+        assert_eq!(parse(&args(&[])).unwrap().max_volumes, 8);
+        for limit in ["1", "16"] {
+            assert!(parse(&args(&["--max-volumes", limit])).is_ok());
+        }
+        for limit in ["0", "17", "18446744073709551616"] {
+            assert!(parse(&args(&["--max-volumes", limit])).is_err());
+        }
     }
 
     #[test]

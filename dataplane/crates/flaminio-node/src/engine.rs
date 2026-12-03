@@ -205,7 +205,9 @@ pub enum Io {
 /// local replica, and the frontend reads them from the store itself.
 #[derive(Debug)]
 pub struct FastLocal {
-    generation: ClockGeneration,
+    clock_generation: ClockGeneration,
+    volume: String,
+    generation: u64,
     pieces: Vec<FastPiece>,
 }
 
@@ -239,7 +241,8 @@ pub struct LocalRead {
     pub at: usize,
     pub len: usize,
     token: u64,
-    generation: ClockGeneration,
+    pub generation: u64,
+    clock_generation: ClockGeneration,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -254,6 +257,48 @@ pub enum IoError {
     Deposed,
     #[error("no replica could serve the read")]
     Unreadable,
+    #[error("the local store failed; operator restart required")]
+    StoreFailed,
+}
+
+/// A delete's reply and optional node admission token. Completion belongs to the engine,
+/// even if the socket stops waiting. Dropping queued work also releases its own token.
+pub struct DeleteReply {
+    reply: mpsc::Sender<Result<usize, String>>,
+    completed: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl From<mpsc::Sender<Result<usize, String>>> for DeleteReply {
+    fn from(reply: mpsc::Sender<Result<usize, String>>) -> Self {
+        Self {
+            reply,
+            completed: None,
+        }
+    }
+}
+
+impl DeleteReply {
+    pub fn tracked(
+        reply: mpsc::Sender<Result<usize, String>>,
+        completed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            reply,
+            completed: Some(completed),
+        }
+    }
+
+    fn send(self, result: Result<usize, String>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+impl Drop for DeleteReply {
+    fn drop(&mut self) {
+        if let Some(completed) = &self.completed {
+            completed.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub enum Input {
@@ -266,9 +311,16 @@ pub enum Input {
     Attach {
         volume: String,
         proof: VerifiedHandoff,
+        generation: u64,
+    },
+    /// The driver has made this attach's run mark durable. No Hello is sent before this.
+    Marked {
+        volume: String,
+        generation: u64,
     },
     Io {
         volume: String,
+        generation: u64,
         op: u64,
         io: Io,
     },
@@ -288,12 +340,13 @@ pub enum Input {
     /// fails, and the next target reconciles what was in flight.
     Detach {
         volume: String,
+        generation: u64,
     },
     /// Delete the local replicas of a volume deleted from the metadata service (see
-    /// `ReplicaService::delete_volume`). Refused while this node is its target.
+    /// `ReplicaService::begin_delete`). Refused while this node is its target.
     DeleteReplicas {
         volume: String,
-        reply: mpsc::Sender<Result<usize, String>>,
+        reply: DeleteReply,
     },
     /// Nothing: wakes the engine's driver.
     Nop,
@@ -303,33 +356,41 @@ pub enum Input {
 #[derive(Debug)]
 pub enum Output {
     Done {
+        generation: u64,
         op: u64,
         result: Result<Option<Vec<u8>>, IoError>,
         permit: Option<SuccessPermit>,
     },
     Attached {
         volume: String,
+        generation: u64,
         epoch: u64,
         size: u64,
     },
     AttachFailed {
         volume: String,
+        generation: u64,
         why: String,
     },
     /// A newer target took the volume over. Its pending I/O failed.
-    Deposed {
-        volume: String,
-    },
+    Deposed { volume: String, generation: u64 },
     /// The volume was detached. Its pending I/O failed.
-    Detached {
+    Detached { volume: String, generation: u64 },
+    /// The local store is unusable. Its pending I/O failed and its device must stop.
+    TargetFailed { volume: String, generation: u64 },
+    /// Persist the volume's run mark outside the engine lock, then send `Input::Marked`.
+    MarkEpoch {
         volume: String,
+        generation: u64,
+        epoch: u64,
     },
     /// A piece of a direct read to read from the local store (see [`LocalRead`]).
     LocalRead(LocalRead),
     /// A piece of a direct read that came from another replica: copy it to the operation's
     /// buffer at `at`.
     Piece {
-        generation: ClockGeneration,
+        generation: u64,
+        clock_generation: ClockGeneration,
         op: u64,
         at: usize,
         data: Bytes,
@@ -343,45 +404,103 @@ impl PartialEq for Output {
         match (self, other) {
             (
                 Self::Done {
-                    op: a, result: ar, ..
+                    generation: ag,
+                    op: a,
+                    result: ar,
+                    ..
                 },
                 Self::Done {
-                    op: b, result: br, ..
+                    generation: bg,
+                    op: b,
+                    result: br,
+                    ..
                 },
-            ) => a == b && ar == br,
+            ) => ag == bg && a == b && ar == br,
             (
                 Self::Attached {
                     volume: a,
+                    generation: ag,
                     epoch: ae,
                     size: az,
                 },
                 Self::Attached {
                     volume: b,
+                    generation: bg,
                     epoch: be,
                     size: bz,
                 },
-            ) => a == b && ae == be && az == bz,
+            ) => ag == bg && a == b && ae == be && az == bz,
             (
-                Self::AttachFailed { volume: a, why: ar },
-                Self::AttachFailed { volume: b, why: br },
-            ) => a == b && ar == br,
-            (Self::Deposed { volume: a }, Self::Deposed { volume: b })
-            | (Self::Detached { volume: a }, Self::Detached { volume: b }) => a == b,
+                Self::AttachFailed {
+                    volume: a,
+                    generation: ag,
+                    why: ar,
+                },
+                Self::AttachFailed {
+                    volume: b,
+                    generation: bg,
+                    why: br,
+                },
+            ) => ag == bg && a == b && ar == br,
+            (
+                Self::Deposed {
+                    volume: a,
+                    generation: ag,
+                },
+                Self::Deposed {
+                    volume: b,
+                    generation: bg,
+                },
+            )
+            | (
+                Self::TargetFailed {
+                    volume: a,
+                    generation: ag,
+                },
+                Self::TargetFailed {
+                    volume: b,
+                    generation: bg,
+                },
+            )
+            | (
+                Self::Detached {
+                    volume: a,
+                    generation: ag,
+                },
+                Self::Detached {
+                    volume: b,
+                    generation: bg,
+                },
+            ) => ag == bg && a == b,
+            (
+                Self::MarkEpoch {
+                    volume: a,
+                    generation: ag,
+                    epoch: ae,
+                },
+                Self::MarkEpoch {
+                    volume: b,
+                    generation: bg,
+                    epoch: be,
+                },
+            ) => ag == bg && a == b && ae == be,
             (Self::LocalRead(a), Self::LocalRead(b)) => a == b,
             (
                 Self::Piece {
+                    generation: ag,
                     op: a,
                     at: aa,
                     data: ad,
                     ..
                 },
                 Self::Piece {
+                    generation: bg,
                     op: b,
                     at: ba,
                     data: bd,
                     ..
                 },
-            ) => a == b && aa == ba && ad == bd,
+            ) => ag == bg && a == b && aa == ba && ad == bd,
             _ => false,
         }
     }
@@ -390,7 +509,8 @@ impl Eq for Output {}
 
 /// An admitted local read, waiting for the frontend.
 struct PendingLocal {
-    generation: ClockGeneration,
+    clock_generation: ClockGeneration,
+    generation: u64,
     volume: String,
     /// The local replica's session the read was admitted on.
     sref: SessionRef,
@@ -592,6 +712,7 @@ struct Attaching {
     /// Which attach of the volume this is: answers to an earlier one, dropped since, carry
     /// another (docs/issues/6).
     attempt: u64,
+    generation: u64,
     proof: VerifiedHandoff,
     volume: Option<pb::Volume>,
     nodes: Option<Vec<pb::Node>>,
@@ -632,12 +753,16 @@ enum MetaWait {
         sm_req: u64,
     },
     /// Addresses of nodes the target learned of after it started (a move's destination).
-    Nodes { volume: String },
+    Nodes { volume: String, generation: u64 },
 }
 
 /// Where a reply from the local replica goes.
 enum LocalFrom {
-    Target { volume: String, session: u64 },
+    Target {
+        volume: String,
+        generation: u64,
+        session: u64,
+    },
     Conn(ConnId),
 }
 
@@ -649,11 +774,16 @@ pub struct Engine<D: BlockDevice> {
     clock: Arc<ClockDomain>,
     observers: HashMap<std::thread::ThreadId, ClockObserver>,
     nonce: [u8; 32],
-    ran_epochs: BTreeMap<String, u64>,
+    run_marks: BTreeMap<String, u64>,
     quarantined: bool,
     conns: BTreeMap<ConnId, (SessionRef, channel::Sender<Reply>)>,
     targets: BTreeMap<String, TargetRt>,
     attaching: BTreeMap<String, Attaching>,
+    /// Validated targets whose first output is held until the driver's durable mark.
+    prepared: BTreeMap<String, TargetRt>,
+    /// Retained after a failed delete; only finishing deletion clears this admission bar.
+    pending_delete: BTreeSet<String>,
+    deleting: Option<Deleting>,
     next_attempt: u64,
     keys: BTreeMap<Key, (String, NodeId, u64)>,
     next_key: Key,
@@ -682,7 +812,7 @@ pub struct Engine<D: BlockDevice> {
     commit_target_bytes: u64,
     /// Large writes the frontend is copying in (zero copy) and has not handed over yet
     /// (docs/issues/10, S4).
-    arrivals: Arc<AtomicUsize>,
+    arrivals: BTreeMap<u64, Arc<AtomicUsize>>,
     /// The local store's data cluster size, for telling large writes.
     cluster_size: u64,
     /// Inside `settle_local`: every wait for writes is over.
@@ -710,6 +840,17 @@ pub struct Engine<D: BlockDevice> {
     deaf_until: Option<Instant>,
 }
 
+struct Deleting {
+    volume: String,
+    work: crate::replica::Deletion,
+    reply: DeleteReply,
+}
+
+// 16,384 chunks (4 TiB at 256 MiB/chunk) take 64 deletion commits at the default
+// journal budget. Each turn releases the engine between commits; disk timing is qualified
+// by S7's lab measurement, not inferred from this count.
+const DELETE_CHUNKS_PER_TURN: usize = 256;
+
 impl<D: BlockDevice> Engine<D> {
     pub fn new(
         cfg: EngineConfig,
@@ -733,11 +874,14 @@ impl<D: BlockDevice> Engine<D> {
             clock,
             observers: HashMap::new(),
             nonce,
-            ran_epochs: BTreeMap::new(),
+            run_marks: BTreeMap::new(),
             quarantined: false,
             conns: BTreeMap::new(),
             targets: BTreeMap::new(),
             attaching: BTreeMap::new(),
+            prepared: BTreeMap::new(),
+            pending_delete: BTreeSet::new(),
+            deleting: None,
             next_attempt: 1,
             keys: BTreeMap::new(),
             next_key: 1,
@@ -752,7 +896,7 @@ impl<D: BlockDevice> Engine<D> {
             gather_timer: None,
             // Through the setter, below, so that the replica service and the store hold too.
             commit_target_bytes: 0,
-            arrivals: Arc::default(),
+            arrivals: BTreeMap::new(),
             cluster_size: 0,
             settling: false,
             progress: 0,
@@ -802,6 +946,28 @@ impl<D: BlockDevice> Engine<D> {
         &self.clock
     }
 
+    /// Load the driver's durable, per-volume marks before any attach is admitted. A malformed
+    /// mark is represented by `u64::MAX`, which refuses that volume without affecting others.
+    pub fn load_run_marks(&mut self, marks: BTreeMap<String, u64>) -> Result<(), String> {
+        if !self.targets.is_empty() || !self.attaching.is_empty() || !self.prepared.is_empty() {
+            return Err("run marks must be loaded before attaching".into());
+        }
+        for (volume, epoch) in marks {
+            let mark = self.run_marks.entry(volume).or_default();
+            *mark = (*mark).max(epoch);
+        }
+        Ok(())
+    }
+
+    /// The attachment that currently owns the volume, including a target held for its mark.
+    pub fn attachment_generation(&self, volume: &str) -> Option<u64> {
+        self.targets
+            .get(volume)
+            .or_else(|| self.prepared.get(volume))
+            .map(|rt| rt.generation)
+            .or_else(|| self.attaching.get(volume).map(|a| a.generation))
+    }
+
     pub fn attach_challenge(&mut self) -> Result<[u8; 32], String> {
         let sample = self
             .sample()
@@ -818,6 +984,7 @@ impl<D: BlockDevice> Engine<D> {
         proof: &VerifiedHandoff,
     ) -> Option<SuccessPermit> {
         let sample = self.sample()?;
+        self.fail_store_targets();
         let rt = self.targets.get(volume)?;
         if rt.sm.is_deposed()
             || !proof.is_current(&self.nonce, Purpose::Normal)
@@ -865,6 +1032,11 @@ impl<D: BlockDevice> Engine<D> {
         );
         self.net.send(NetCommand::Quarantine);
         self.service.invalidate_clock();
+        if let Some(deleting) = self.deleting.take() {
+            deleting
+                .reply
+                .send(Err("clock quarantined; operator restart required".into()));
+        }
         self.conns.clear();
         self.keys.clear();
         self.local.clear();
@@ -884,17 +1056,20 @@ impl<D: BlockDevice> Engine<D> {
                 _ => None,
             })
             .collect();
-        let unpublished: Vec<String> = self
+        let unpublished: Vec<(String, u64)> = self
             .out
             .iter()
             .filter_map(|o| match o {
-                Output::Attached { volume, .. } => Some(volume.clone()),
+                Output::Attached {
+                    volume, generation, ..
+                } => Some((volume.clone(), *generation)),
                 _ => None,
             })
             .collect();
-        for volume in unpublished {
+        for (volume, generation) in unpublished {
             self.out.push(Output::AttachFailed {
                 volume,
+                generation,
                 why: "clock quarantined; operator restart required".into(),
             });
         }
@@ -909,9 +1084,17 @@ impl<D: BlockDevice> Engine<D> {
                     }
             ) || matches!(o, Output::Piece { op, .. } if permitted.contains(op))
         });
-        for (volume, _) in std::mem::take(&mut self.attaching) {
+        for (volume, attach) in std::mem::take(&mut self.attaching) {
             self.out.push(Output::AttachFailed {
                 volume,
+                generation: attach.generation,
+                why: "clock quarantined; operator restart required".into(),
+            });
+        }
+        for (volume, rt) in std::mem::take(&mut self.prepared) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation: rt.generation,
                 why: "clock quarantined; operator restart required".into(),
             });
         }
@@ -919,6 +1102,7 @@ impl<D: BlockDevice> Engine<D> {
             rt.sm.invalidate_clock();
             for op in rt.ops.keys() {
                 self.out.push(Output::Done {
+                    generation: rt.generation,
                     op: *op,
                     result: Err(IoError::ClockQuarantined),
                     permit: None,
@@ -955,18 +1139,22 @@ impl<D: BlockDevice> Engine<D> {
                 self.settle_local(Instant::now());
                 return false;
             }
-            Input::Detach { volume } => self.detach(&volume),
-            Input::Io { op, .. } => self.out.push(Output::Done {
+            Input::Detach { volume, generation } => self.detach(&volume, generation),
+            Input::Io { op, generation, .. } => self.out.push(Output::Done {
+                generation,
                 op,
                 result: Err(IoError::ClockQuarantined),
                 permit: None,
             }),
-            Input::Attach { volume, .. } => self.out.push(Output::AttachFailed {
+            Input::Attach {
+                volume, generation, ..
+            } => self.out.push(Output::AttachFailed {
                 volume,
+                generation,
                 why: "clock quarantined; operator restart required".into(),
             }),
             Input::DeleteReplicas { reply, .. } => {
-                let _ = reply.send(Err("clock quarantined; operator restart required".into()));
+                reply.send(Err("clock quarantined; operator restart required".into()));
             }
             Input::InspectLocal { reply, .. } => {
                 let _ = reply.send(None);
@@ -989,6 +1177,7 @@ impl<D: BlockDevice> Engine<D> {
     /// Takes the outputs produced so far.
     pub fn take_output(&mut self) -> Vec<Output> {
         let _ = self.sample();
+        self.fail_store_targets();
         std::mem::take(&mut self.out)
     }
 
@@ -999,8 +1188,17 @@ impl<D: BlockDevice> Engine<D> {
             t = t.min(self.next_register);
         }
         // Relative timers only wake the driver; every awakened transition resamples BOOTTIME.
-        if !self.targets.is_empty() {
+        if !self.targets.is_empty() || self.deleting.is_some() {
             t = t.min(Instant::now() + Duration::from_millis(10));
+        }
+        if let Some(gather) = self.gather {
+            let now = Instant::now();
+            let due = if now >= gather.until && gather.wait == Wait::Large && self.arrivals() > 0 {
+                gather.until + ARRIVALS_LIMIT
+            } else {
+                gather.until
+            };
+            t = t.min(due);
         }
         t
     }
@@ -1011,15 +1209,38 @@ impl<D: BlockDevice> Engine<D> {
         if !self.admit() {
             return self.reject_quarantined(input);
         }
+        self.fail_store_targets();
         match input {
             Input::Net(e) => self.on_net(now, e),
             Input::Meta { id, answer } => self.on_meta(now, id, answer),
-            Input::Attach { volume, proof } => {
-                if !proof.is_current(&self.nonce, Purpose::Normal)
+            Input::Attach {
+                volume,
+                proof,
+                generation,
+            } => {
+                if self.service.store().is_poisoned() {
+                    self.out.push(Output::AttachFailed {
+                        volume,
+                        generation,
+                        why: IoError::StoreFailed.to_string(),
+                    });
+                    return true;
+                }
+                if self.pending_delete.contains(&volume) {
+                    self.out.push(Output::AttachFailed {
+                        volume,
+                        generation,
+                        why: "volume is pending deletion".into(),
+                    });
+                    return true;
+                }
+                if generation == 0
+                    || !proof.is_current(&self.nonce, Purpose::Normal)
                     || !proof.matches_target(&volume, &self.cfg.node, proof.claims().epoch)
                 {
                     self.out.push(Output::AttachFailed {
                         volume,
+                        generation,
                         why: "a current-process agent/admin Attach handoff is required".into(),
                     });
                     return true;
@@ -1027,15 +1248,29 @@ impl<D: BlockDevice> Engine<D> {
                 if self.targets.contains_key(&volume) {
                     self.out.push(Output::AttachFailed {
                         volume,
+                        generation,
                         why: "already attached".into(),
                     });
                     return true;
                 }
                 // Each attach gets an answer: a second one would silently replace the first.
-                if self.attaching.contains_key(&volume) {
+                if self.attaching.contains_key(&volume) || self.prepared.contains_key(&volume) {
                     self.out.push(Output::AttachFailed {
                         volume,
+                        generation,
                         why: "already attaching".into(),
+                    });
+                    return true;
+                }
+                if !flaminio_repl::admission::target_epoch_allowed(
+                    proof.claims().epoch,
+                    self.run_marks.get(&volume).copied().unwrap_or(0),
+                    self.service.volume_fence(&volume),
+                ) {
+                    self.out.push(Output::AttachFailed {
+                        volume,
+                        generation,
+                        why: "epoch: at or below the volume's run mark or local fence".into(),
                     });
                     return true;
                 }
@@ -1045,6 +1280,7 @@ impl<D: BlockDevice> Engine<D> {
                     volume.clone(),
                     Attaching {
                         attempt,
+                        generation,
                         proof,
                         volume: None,
                         nodes: None,
@@ -1067,7 +1303,32 @@ impl<D: BlockDevice> Engine<D> {
                     },
                 );
             }
-            Input::Io { volume, op, io } => self.submit(now, &volume, op, io),
+            Input::Marked { volume, generation } => {
+                if self
+                    .prepared
+                    .get(&volume)
+                    .is_some_and(|rt| rt.generation == generation)
+                {
+                    let rt = self.prepared.remove(&volume).expect("prepared");
+                    let epoch = rt.view.epoch;
+                    self.run_marks.insert(volume.clone(), epoch);
+                    let size = rt.size;
+                    self.targets.insert(volume.clone(), rt);
+                    self.out.push(Output::Attached {
+                        volume: volume.clone(),
+                        generation,
+                        epoch,
+                        size,
+                    });
+                    self.drain(now, &volume);
+                }
+            }
+            Input::Io {
+                volume,
+                generation,
+                op,
+                io,
+            } => self.submit(now, &volume, generation, op, io),
             Input::InspectLocal {
                 volume,
                 offset,
@@ -1078,20 +1339,33 @@ impl<D: BlockDevice> Engine<D> {
                 let _ = reply.send(self.inspect(&volume, offset, len));
             }
             Input::Deafen { until } => self.deaf_until = Some(until),
-            Input::Detach { volume } => self.detach(&volume),
+            Input::Detach { volume, generation } => self.detach(&volume, generation),
             Input::DeleteReplicas { volume, reply } => {
-                let r =
-                    if self.targets.contains_key(&volume) || self.attaching.contains_key(&volume) {
-                        Err(format!("{volume} is attached here"))
-                    } else {
-                        self.settle_local(now);
-                        if self.admit() {
-                            self.service.delete_volume(&volume)
-                        } else {
-                            Err("clock quarantined; operator restart required".into())
+                if self.targets.contains_key(&volume)
+                    || self.attaching.contains_key(&volume)
+                    || self.prepared.contains_key(&volume)
+                {
+                    reply.send(Err(format!("{volume} is attached here")));
+                } else if self.deleting.is_some() {
+                    reply.send(Err("a delete is under way".into()));
+                } else {
+                    self.pending_delete.insert(volume.clone());
+                    self.settle_local(now);
+                    if self.admit() {
+                        match self.service.begin_delete(&volume) {
+                            Ok(work) => {
+                                self.deleting = Some(Deleting {
+                                    volume,
+                                    work,
+                                    reply,
+                                })
+                            }
+                            Err(why) => reply.send(Err(why)),
                         }
-                    };
-                let _ = reply.send(r);
+                    } else {
+                        reply.send(Err("clock quarantined; operator restart required".into()));
+                    }
+                }
             }
             Input::Nop => {}
             Input::Stop => {
@@ -1099,6 +1373,7 @@ impl<D: BlockDevice> Engine<D> {
                 return false;
             }
         }
+        self.fail_store_targets();
         true
     }
 
@@ -1109,6 +1384,7 @@ impl<D: BlockDevice> Engine<D> {
             self.finish_quarantined_io(now);
             return;
         }
+        self.fail_store_targets();
         // A registration that failed, or that the service lost, goes again, with or without
         // heartbeats. Without this, a metadata service that was down or contended when the node
         // started would leave it unregistered, and never live, until a restart.
@@ -1141,6 +1417,50 @@ impl<D: BlockDevice> Engine<D> {
             self.drain(now, &v);
         }
         self.flush_local(now);
+        self.delete_turn(now);
+        self.fail_store_targets();
+    }
+
+    fn delete_turn(&mut self, now: Instant) {
+        let Some(mut deleting) = self.deleting.take() else {
+            return;
+        };
+        self.settle_local(now);
+        if !self.admit() {
+            deleting
+                .reply
+                .send(Err("clock quarantined; operator restart required".into()));
+            return;
+        }
+        let result = self
+            .service
+            .delete_step(&mut deleting.work, DELETE_CHUNKS_PER_TURN);
+        // A commit may have blocked across a clock fault. Never publish new success after it.
+        if !self.admit() {
+            deleting
+                .reply
+                .send(Err("clock quarantined; operator restart required".into()));
+            return;
+        }
+        match result {
+            Ok(Some(n)) => {
+                let permit = self
+                    .sample()
+                    .and_then(|sample| self.clock.success_permit(sample).ok());
+                let Some(permit) = permit else {
+                    self.invalidate_clock();
+                    deleting
+                        .reply
+                        .send(Err("clock quarantined; operator restart required".into()));
+                    return;
+                };
+                self.pending_delete.remove(&deleting.volume);
+                permit.consume();
+                deleting.reply.send(Ok(n));
+            }
+            Ok(None) => self.deleting = Some(deleting),
+            Err(why) => deleting.reply.send(Err(why)),
+        }
     }
 
     /// Sends what queued for the local replica and routes the targets' outputs, without
@@ -1153,6 +1473,7 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         self.flush_local(now);
+        self.fail_store_targets();
     }
 
     /// Runs the engine on this thread until [`Input::Stop`] or until every sender is gone.
@@ -1201,6 +1522,10 @@ impl<D: BlockDevice> Engine<D> {
                 replies,
             } => {
                 if deaf {
+                    return;
+                }
+                if self.pending_delete.contains(&accepted.claims.volume) {
+                    let _ = replies.try_send(Reply::Close("volume is pending deletion".into()));
                     return;
                 }
                 // A Hello fences the store, which settles it: a held group starts first.
@@ -1314,10 +1639,25 @@ impl<D: BlockDevice> Engine<D> {
         self.cluster_size
     }
 
-    /// The counter of large writes the frontend is copying in (zero copy) and has not handed
-    /// over yet: one per device, so that a new device never inherits a count (docs/issues/10, S4).
+    /// Compatibility for the single-device driver: replace its one arrivals counter.
     pub fn set_arrivals(&mut self, arrivals: Arc<AtomicUsize>) {
-        self.arrivals = arrivals;
+        self.arrivals.clear();
+        self.add_arrivals(1, arrivals);
+    }
+
+    /// Register one attachment's large-write arrivals without replacing another's counter.
+    pub fn add_arrivals(&mut self, generation: u64, arrivals: Arc<AtomicUsize>) {
+        self.arrivals.insert(generation, arrivals);
+    }
+
+    pub fn remove_arrivals(&mut self, generation: u64) {
+        self.arrivals.remove(&generation);
+    }
+
+    pub fn arrivals(&self) -> usize {
+        self.arrivals
+            .values()
+            .fold(0usize, |n, a| n.saturating_add(a.load(Ordering::Relaxed)))
     }
 
     /// The instant to pump the engine at, once, when a commit starts waiting for writes to
@@ -1417,7 +1757,7 @@ impl<D: BlockDevice> Engine<D> {
         if self.commit_target_bytes > 0 && self.pending_write_bytes() >= self.commit_target_bytes {
             return (true, false);
         }
-        let arriving = g.wait == Wait::Large && self.arrivals.load(Ordering::Relaxed) > 0;
+        let arriving = g.wait == Wait::Large && self.arrivals() > 0;
         if now < g.until {
             return (count >= g.target && !arriving, false);
         }
@@ -1809,6 +2149,7 @@ impl<D: BlockDevice> Engine<D> {
         if self.sample().is_none() {
             return;
         }
+        self.fail_store_targets();
         let mut touched = Vec::new();
         for (from, reply) in from.into_iter().zip(replies) {
             match from {
@@ -1817,9 +2158,17 @@ impl<D: BlockDevice> Engine<D> {
                         let _ = tx.try_send(reply);
                     }
                 }
-                LocalFrom::Target { volume, session } => {
+                LocalFrom::Target {
+                    volume,
+                    generation,
+                    session,
+                } => {
                     if let Reply::Send(frame) = reply {
-                        let local = self.targets.get(&volume).map(|rt| rt.local);
+                        let local = self
+                            .targets
+                            .get(&volume)
+                            .filter(|rt| rt.generation == generation)
+                            .map(|rt| rt.local);
                         if let Some(local) = local {
                             self.reply_to_target(now, &volume, local, session, frame);
                             touched.push(volume);
@@ -1923,9 +2272,14 @@ impl<D: BlockDevice> Engine<D> {
                         Some(v) => a.volume = Some(v),
                         // An empty answer would leave the attach waiting for good.
                         None => {
-                            self.attaching.remove(&volume);
+                            let generation = self
+                                .attaching
+                                .remove(&volume)
+                                .expect("attaching")
+                                .generation;
                             self.out.push(Output::AttachFailed {
                                 volume,
+                                generation,
                                 why: "the metadata service has no such volume".into(),
                             });
                             return;
@@ -1933,9 +2287,14 @@ impl<D: BlockDevice> Engine<D> {
                     },
                     (1, Answer::ListNodes(r)) => a.nodes = Some(r.nodes),
                     (_, Answer::Failed { message, .. }) => {
-                        self.attaching.remove(&volume);
+                        let generation = self
+                            .attaching
+                            .remove(&volume)
+                            .expect("attaching")
+                            .generation;
                         self.out.push(Output::AttachFailed {
                             volume,
+                            generation,
                             why: message,
                         });
                         return;
@@ -1944,21 +2303,23 @@ impl<D: BlockDevice> Engine<D> {
                 }
                 if a.volume.is_some() && a.nodes.is_some() {
                     let a = self.attaching.remove(&volume).expect("attaching");
-                    match self.start_target(now, &volume, a) {
-                        Ok(epoch) => {
-                            let size = self.targets[&volume].size;
-                            self.out.push(Output::Attached {
+                    let generation = a.generation;
+                    match self.prepare_target(now, &volume, a) {
+                        Ok(rt) => {
+                            let epoch = rt.view.epoch;
+                            self.prepared.insert(volume.clone(), rt);
+                            self.out.push(Output::MarkEpoch {
                                 volume: volume.clone(),
+                                generation,
                                 epoch,
-                                size,
                             })
                         }
                         Err(why) => self.out.push(Output::AttachFailed {
                             volume: volume.clone(),
+                            generation,
                             why,
                         }),
                     }
-                    self.drain(now, &volume);
                 }
             }
             MetaWait::Isr {
@@ -2007,6 +2368,7 @@ impl<D: BlockDevice> Engine<D> {
                         Call::ListNodes(pb::ListNodesRequest {}),
                         MetaWait::Nodes {
                             volume: volume.clone(),
+                            generation,
                         },
                     );
                 }
@@ -2065,6 +2427,7 @@ impl<D: BlockDevice> Engine<D> {
                         Call::ListNodes(pb::ListNodesRequest {}),
                         MetaWait::Nodes {
                             volume: volume.clone(),
+                            generation,
                         },
                     );
                 }
@@ -2075,8 +2438,12 @@ impl<D: BlockDevice> Engine<D> {
                     .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
                 self.drain(now, &volume);
             }
-            MetaWait::Nodes { volume } => {
-                let Some(rt) = self.targets.get_mut(&volume) else {
+            MetaWait::Nodes { volume, generation } => {
+                let Some(rt) = self
+                    .targets
+                    .get_mut(&volume)
+                    .filter(|rt| rt.generation == generation)
+                else {
                     return;
                 };
                 let Answer::ListNodes(r) = answer else { return };
@@ -2091,7 +2458,12 @@ impl<D: BlockDevice> Engine<D> {
         }
     }
 
-    fn start_target(&mut self, _now: Instant, volume: &str, a: Attaching) -> Result<u64, String> {
+    fn prepare_target(
+        &mut self,
+        _now: Instant,
+        volume: &str,
+        a: Attaching,
+    ) -> Result<TargetRt, String> {
         let v = a.volume.ok_or("no such volume")?;
         let geometry = validate_volume(volume, &v)?;
         if v.target != self.cfg.node {
@@ -2107,21 +2479,28 @@ impl<D: BlockDevice> Engine<D> {
             || !a.proof.matches_target(volume, &self.cfg.node, v.epoch)
         {
             return Err(format!(
-                "handoff is for epoch {} on {}; current metadata epoch {} requires a matching current-process agent/admin Attach",
+                "epoch: handoff is for epoch {} on {}; current metadata epoch {} requires a matching current-process agent/admin Attach",
                 a.proof.claims().epoch,
                 a.proof.claims().node,
                 v.epoch
             ));
         }
         let claims = a.proof.claims();
-        if self
-            .ran_epochs
-            .get(volume)
-            .is_some_and(|&old| v.epoch <= old)
-        {
+        if !flaminio_repl::admission::target_epoch_allowed(
+            v.epoch,
+            self.run_marks.get(volume).copied().unwrap_or(0),
+            0,
+        ) {
             return Err(
-                "this process already ran that epoch; obtain a new-epoch Attach handoff".into(),
+                "epoch: at or below the volume's durable run mark; obtain a new-epoch Attach handoff".into(),
             );
+        }
+        if !flaminio_repl::admission::target_epoch_allowed(
+            v.epoch,
+            0,
+            self.service.volume_fence(volume),
+        ) {
+            return Err("epoch: at or below the local replica's durable fence".into());
         }
         // Validated record/member caps bound this map to 1 + N*(R+1), below u32::MAX.
         let mut nodes: Vec<String> = Vec::new();
@@ -2167,36 +2546,32 @@ impl<D: BlockDevice> Engine<D> {
             .ok_or("clock quarantined; operator restart required")?;
         let us = sample.elapsed_us();
         self.clock.admit(sample).map_err(|e| e.to_string())?;
-        self.ran_epochs.insert(volume.to_string(), v.epoch);
         let sm = Target::new(local, 0, &view, self.cfg.timing, self.cfg.max_io, us);
-        self.targets.insert(
-            volume.to_string(),
-            TargetRt {
-                sm,
-                view,
-                generation: a.attempt,
-                token: a.proof.capability().to_vec(),
-                first_epoch: claims.first_epoch,
-                size: v.size_bytes,
-                chunk_size: v.chunk_bytes,
-                replica_count: v.replicas as usize,
-                nodes,
-                addrs,
-                local,
-                sessions: BTreeMap::new(),
-                ops: BTreeMap::new(),
-                subs: BTreeMap::new(),
-                reads: BTreeMap::new(),
-                deposed_reported: false,
-            },
-        );
-        Ok(v.epoch)
+        Ok(TargetRt {
+            sm,
+            view,
+            generation: a.generation,
+            token: a.proof.capability().to_vec(),
+            first_epoch: claims.first_epoch,
+            size: v.size_bytes,
+            chunk_size: v.chunk_bytes,
+            replica_count: v.replicas as usize,
+            nodes,
+            addrs,
+            local,
+            sessions: BTreeMap::new(),
+            ops: BTreeMap::new(),
+            subs: BTreeMap::new(),
+            reads: BTreeMap::new(),
+            deposed_reported: false,
+        })
     }
 
-    fn submit(&mut self, now: Instant, volume: &str, op: u64, io: Io) {
+    fn submit(&mut self, now: Instant, volume: &str, generation: u64, op: u64, io: Io) {
         let Some(sample) = self.sample() else {
             // This operation is not in rt.ops yet, so invalidation cannot complete it.
             self.out.push(Output::Done {
+                generation,
                 op,
                 result: Err(IoError::ClockQuarantined),
                 permit: None,
@@ -2204,8 +2579,13 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         let us = sample.elapsed_us();
-        let Some(rt) = self.targets.get_mut(volume) else {
+        let Some(rt) = self
+            .targets
+            .get_mut(volume)
+            .filter(|rt| rt.generation == generation)
+        else {
             self.out.push(Output::Done {
+                generation,
                 op,
                 result: Err(IoError::NotAttached),
                 permit: None,
@@ -2223,6 +2603,7 @@ impl<D: BlockDevice> Engine<D> {
             || offset.checked_add(len).is_none_or(|e| e > rt.size)
         {
             self.out.push(Output::Done {
+                generation,
                 op,
                 result: Err(IoError::Invalid),
                 permit: None,
@@ -2289,6 +2670,7 @@ impl<D: BlockDevice> Engine<D> {
         if self.sample().is_none() {
             return;
         }
+        self.fail_store_targets();
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
@@ -2301,6 +2683,14 @@ impl<D: BlockDevice> Engine<D> {
         let outs = rt.sm.take_output();
         for o in outs {
             if self.sample().is_none() {
+                return;
+            }
+            self.fail_store_targets();
+            if !self
+                .targets
+                .get(volume)
+                .is_some_and(|rt| rt.generation == generation)
+            {
                 return;
             }
             match o {
@@ -2377,6 +2767,7 @@ impl<D: BlockDevice> Engine<D> {
                 TOut::Done { op: sub, result } => self.sub_done(volume, sub, result),
             }
         }
+        self.fail_store_targets();
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
@@ -2390,34 +2781,96 @@ impl<D: BlockDevice> Engine<D> {
             }
             self.out.push(Output::Deposed {
                 volume: volume.to_string(),
+                generation: rt.generation,
             });
             self.targets.remove(volume);
         }
     }
 
-    fn detach(&mut self, volume: &str) {
-        // An attach still waiting for the metadata service ends too: its answers are ignored.
-        self.attaching.remove(volume);
-        let Some(rt) = self.targets.remove(volume) else {
+    /// Observe the store's actual terminal state, never a session refusal or timeout. Keep
+    /// commits/staged data owned by the service: submitted buffers still await their CQEs.
+    /// The driver handles the lifecycle outputs and stops devices outside the engine lock.
+    fn fail_store_targets(&mut self) {
+        if !self.service.store().is_poisoned() {
             return;
-        };
-        for s in rt.sessions.values() {
-            if let Sess::Remote { key, .. } = s {
-                self.net.send(NetCommand::Close { key: *key });
-            }
         }
-        for op in rt.ops.keys() {
-            self.out.push(Output::Done {
-                op: *op,
-                result: Err(IoError::NotAttached),
-                permit: None,
+        // Do not publish an attach/mark produced earlier in this batch after the store failed.
+        // A running target below receives the same stopping lifecycle as a failed device.
+        self.out
+            .retain(|output| !matches!(output, Output::Attached { .. } | Output::MarkEpoch { .. }));
+        for (volume, attach) in std::mem::take(&mut self.attaching) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation: attach.generation,
+                why: IoError::StoreFailed.to_string(),
             });
         }
-        self.keys.retain(|_, (v, _, _)| v != volume);
-        self.local_reads.retain(|_, p| p.volume != volume);
+        for (volume, rt) in std::mem::take(&mut self.prepared) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation: rt.generation,
+                why: IoError::StoreFailed.to_string(),
+            });
+        }
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .map(|(volume, rt)| (volume.clone(), rt.generation))
+            .collect();
+        for (volume, generation) in targets {
+            eprintln!("flaminio-node: {volume}: {}", IoError::StoreFailed);
+            self.remove_target(&volume, generation, IoError::StoreFailed);
+            self.out.push(Output::TargetFailed { volume, generation });
+        }
+    }
+
+    fn detach(&mut self, volume: &str, generation: u64) {
+        // An attach still waiting for the metadata service ends too: its answers are ignored.
+        self.remove_target(volume, generation, IoError::NotAttached);
         self.out.push(Output::Detached {
             volume: volume.to_string(),
+            generation,
         });
+    }
+
+    fn remove_target(&mut self, volume: &str, generation: u64, error: IoError) {
+        if self
+            .attaching
+            .get(volume)
+            .is_some_and(|a| a.generation == generation)
+        {
+            self.attaching.remove(volume);
+        }
+        if self
+            .prepared
+            .get(volume)
+            .is_some_and(|rt| rt.generation == generation)
+        {
+            self.prepared.remove(volume);
+        }
+        if self
+            .targets
+            .get(volume)
+            .is_some_and(|rt| rt.generation == generation)
+        {
+            let rt = self.targets.remove(volume).expect("target");
+            for s in rt.sessions.values() {
+                if let Sess::Remote { key, .. } = s {
+                    self.net.send(NetCommand::Close { key: *key });
+                }
+            }
+            for op in rt.ops.keys() {
+                self.out.push(Output::Done {
+                    generation,
+                    op: *op,
+                    result: Err(error.clone()),
+                    permit: None,
+                });
+            }
+            self.keys.retain(|_, (v, _, _)| v != volume);
+            self.local_reads
+                .retain(|_, p| p.volume != volume || p.generation != generation);
+        }
     }
 
     fn sub_done(&mut self, volume: &str, sub: u64, result: OpResult<Payload>) {
@@ -2437,7 +2890,8 @@ impl<D: BlockDevice> Engine<D> {
             // Already in the client's buffer.
             OpResult::Read(Payload::Placed(_)) if c.direct => {}
             OpResult::Read(Payload::Bytes(b)) if c.direct => self.out.push(Output::Piece {
-                generation: sample.generation(),
+                generation: rt.generation,
+                clock_generation: sample.generation(),
                 op,
                 at,
                 data: b,
@@ -2474,7 +2928,12 @@ impl<D: BlockDevice> Engine<D> {
                     IoError::ClockQuarantined
                 });
             }
-            self.out.push(Output::Done { op, result, permit });
+            self.out.push(Output::Done {
+                generation: rt.generation,
+                op,
+                result,
+                permit,
+            });
         }
     }
 
@@ -2606,7 +3065,8 @@ impl<D: BlockDevice> Engine<D> {
                     self.local_reads.insert(
                         token,
                         PendingLocal {
-                            generation,
+                            clock_generation: generation,
+                            generation: rt.generation,
                             volume: volume.to_string(),
                             sref,
                             session: msg.session,
@@ -2621,7 +3081,8 @@ impl<D: BlockDevice> Engine<D> {
                         at,
                         len: n,
                         token,
-                        generation,
+                        generation: rt.generation,
+                        clock_generation: generation,
                     }));
                 }
                 crate::replica::Admit::Reply(Reply::Send(frame)) => {
@@ -2642,6 +3103,7 @@ impl<D: BlockDevice> Engine<D> {
                 self.local.push((
                     LocalFrom::Target {
                         volume: volume.to_string(),
+                        generation: rt.generation,
                         session: msg.session,
                     },
                     sref,
@@ -2701,11 +3163,20 @@ impl<D: BlockDevice> Engine<D> {
     /// on the target's session, the frontend reads the pieces from the store itself
     /// ([`Self::plan_fast_read`]) and ends with [`Self::finish_fast_read`]. `None`: use
     /// [`Input::Io`], which applies the same rules through the queue.
-    pub fn try_fast_read(&mut self, volume: &str, offset: u64, len: u64) -> Option<FastLocal> {
+    pub fn try_fast_read(
+        &mut self,
+        volume: &str,
+        generation: u64,
+        offset: u64,
+        len: u64,
+    ) -> Option<FastLocal> {
         let now = Instant::now();
         let sample = self.sample()?;
         let us = sample.elapsed_us();
-        let rt = self.targets.get_mut(volume)?;
+        let rt = self
+            .targets
+            .get_mut(volume)
+            .filter(|rt| rt.generation == generation)?;
         let b = BLOCK as u64;
         if len == 0
             || !offset.is_multiple_of(b)
@@ -2772,7 +3243,9 @@ impl<D: BlockDevice> Engine<D> {
         }
         Some(FastLocal {
             pieces,
-            generation: sample.generation(),
+            clock_generation: sample.generation(),
+            volume: volume.to_string(),
+            generation,
         })
     }
 
@@ -2788,8 +3261,15 @@ impl<D: BlockDevice> Engine<D> {
             return Err(IoError::ClockQuarantined);
         }
         self.clock
-            .check_generation(fast.generation)
+            .check_generation(fast.clock_generation)
             .map_err(|_| IoError::ClockQuarantined)?;
+        if !self
+            .targets
+            .get(&fast.volume)
+            .is_some_and(|rt| rt.generation == fast.generation)
+        {
+            return Err(IoError::NotAttached);
+        }
         let p = fast.pieces.get(i).ok_or(IoError::Invalid)?;
         if buf.len() != p.len {
             return Err(IoError::Invalid);
@@ -2809,19 +3289,26 @@ impl<D: BlockDevice> Engine<D> {
     pub fn finish_fast_read(
         &mut self,
         volume: &str,
+        generation: u64,
         fast: FastLocal,
         ok: bool,
     ) -> Option<SuccessPermit> {
         let now = Instant::now();
         let sample = self.sample()?;
-        self.clock.check_generation(fast.generation).ok()?;
+        self.clock.check_generation(fast.clock_generation).ok()?;
+        if fast.volume != volume || fast.generation != generation {
+            return None;
+        }
         let us = sample.elapsed_us();
         let ok = ok
             && fast
                 .pieces
                 .iter()
                 .all(|p| self.service.still_fenced_at(p.sref));
-        let rt = self.targets.get_mut(volume)?;
+        let rt = self
+            .targets
+            .get_mut(volume)
+            .filter(|rt| rt.generation == generation)?;
         let mut all = ok;
         for p in fast.pieces {
             all &= rt.sm.finish_fast_read(us, p.fr, ok);
@@ -2844,9 +3331,17 @@ impl<D: BlockDevice> Engine<D> {
             return Err(IoError::ClockQuarantined);
         }
         self.clock
-            .check_generation(lr.generation)
+            .check_generation(lr.clock_generation)
             .map_err(|_| IoError::ClockQuarantined)?;
         let p = self.local_reads.get(&lr.token).ok_or(IoError::Invalid)?;
+        if lr.generation != p.generation
+            || !self
+                .targets
+                .get(&p.volume)
+                .is_some_and(|rt| rt.generation == p.generation)
+        {
+            return Err(IoError::NotAttached);
+        }
         if buf.len() != lr.len {
             return Err(IoError::Invalid);
         }
@@ -2880,7 +3375,7 @@ impl<D: BlockDevice> Engine<D> {
         let Some(p) = self.local_reads.remove(&lr.token) else {
             return;
         };
-        if self.clock.check_generation(p.generation).is_err() {
+        if self.clock.check_generation(p.clock_generation).is_err() {
             let _ = self.sample();
             return;
         }
@@ -2897,7 +3392,7 @@ impl<D: BlockDevice> Engine<D> {
         // Pending reads outlive a deposed target until the detach, and a new target numbers its
         // sessions and requests from 1 again: a stale read must not touch the new one's. The
         // read's session is the target's local session, opened at the target's epoch.
-        if p.sref.epoch != rt.sm.epoch() {
+        if p.generation != rt.generation || p.sref.epoch != rt.sm.epoch() {
             return;
         }
         let local = rt.local;
@@ -3483,12 +3978,9 @@ mod metadata_tests {
                     f.refresh(v);
                 }
                 assert!(!f.engine.targets.contains_key("v"));
-                assert!(
-                    f.engine
-                        .take_output()
-                        .iter()
-                        .any(|o| matches!(o, Output::Deposed { volume } if volume == "v"))
-                );
+                assert!(f.engine.take_output().iter().any(
+                    |o| matches!(o, Output::Deposed { generation: _, volume } if volume == "v")
+                ));
             }
         }
     }
@@ -3664,17 +4156,19 @@ mod metadata_tests {
             let before = f.engine.service.store().device().mutations();
             let error = f
                 .engine
-                .start_target(
+                .prepare_target(
                     Instant::now(),
                     "v",
                     Attaching {
+                        generation: 1,
                         attempt: 1,
                         proof: proof(),
                         volume: Some(initial.clone()),
                         nodes: Some(vec![]),
                     },
                 )
-                .unwrap_err();
+                .err()
+                .expect("invalid target accepted");
             assert!(error.contains("membership"), "initial {case}: {error}");
             assert!(f.engine.targets.is_empty());
             assert_eq!(f.engine.service.store().device().mutations(), before);
@@ -3732,17 +4226,18 @@ mod metadata_tests {
                 _ => v.target = "bad/node".into(),
             }
             let before = f.engine.service.store().chunks();
-            let result = f.engine.start_target(
+            let result = f.engine.prepare_target(
                 Instant::now(),
                 "v",
                 Attaching {
+                    generation: 1,
                     attempt: 1,
                     proof: proof(),
                     volume: Some(v),
                     nodes: Some(vec![]),
                 },
             );
-            let error = result.unwrap_err();
+            let error = result.err().expect("invalid target accepted");
             assert!(
                 !error.contains("token"),
                 "case {case}: geometry must fail first: {error}"
@@ -4069,18 +4564,21 @@ mod metadata_tests {
         let generation = sample.generation();
         let permit = domain.success_permit(sample).unwrap();
         f.engine.out.push(Output::Piece {
-            generation,
+            generation: 1,
+            clock_generation: generation,
             op: 9001,
             at: 0,
             data: vec![1; 4096].into(),
         });
         f.engine.out.push(Output::Done {
+            generation: 1,
             op: 9001,
             result: Ok(None),
             permit: Some(permit),
         });
         f.engine.out.push(Output::Piece {
-            generation,
+            generation: 1,
+            clock_generation: generation,
             op: 9002,
             at: 0,
             data: vec![2; 4096].into(),
@@ -4092,6 +4590,7 @@ mod metadata_tests {
         assert!(matches!(
             &outputs[1],
             Output::Done {
+                generation: _,
                 op: 9001,
                 result: Ok(_),
                 permit: Some(_)
@@ -4110,5 +4609,355 @@ mod metadata_tests {
         assert!(f.engine.targets.is_empty());
         assert!(f.engine.take_output().is_empty());
         assert_eq!(domain.status().generation.number(), 1);
+    }
+    #[test]
+    fn replica_deletion_advances_one_bounded_batch_and_keeps_admission_closed() {
+        let mut f = Fixture::new(1);
+        let dev = MemDevice::new(16 << 30);
+        Store::format(
+            &dev,
+            &FormatOptions {
+                disk_uuid: Uuid([15; 16]),
+                cluster_uuid: Uuid::NIL,
+                format_nonce: 15,
+                created_unix_secs: 0,
+                layout: LayoutParams {
+                    journal_size: Some(16 << 20),
+                    ..Default::default()
+                },
+                label: String::new(),
+            },
+        )
+        .unwrap();
+        f.engine.service = ReplicaService::new(Store::open(dev, StoreConfig::default()).unwrap());
+        let accepted = Accepted {
+            peer_node: "fl-b".into(),
+            req: 1,
+            epoch: 7,
+            session: 1,
+            claims: Claims {
+                volume: "w".into(),
+                epoch: 7,
+                node: "fl-b".into(),
+                issued_at: 0,
+                first_epoch: 1,
+            },
+            size: (DELETE_CHUNKS_PER_TURN as u64 + 1) << 20,
+            chunk_size: 1 << 20,
+            chunks: (0..=DELETE_CHUNKS_PER_TURN as u32).collect(),
+        };
+        f.engine.service.hello(&accepted).unwrap();
+        let (reply, answer) = mpsc::channel();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: DeleteReply::tracked(reply, completed.clone()),
+        });
+        assert_eq!(
+            f.engine.service.store().chunks().len(),
+            DELETE_CHUNKS_PER_TURN + 1
+        );
+        assert!(answer.try_recv().is_err());
+        f.engine.turn();
+        assert_eq!(f.engine.service.store().chunks().len(), 1);
+        assert!(!completed.load(Ordering::Acquire));
+        assert!(f.engine.targets.contains_key("v"));
+        let (reply, second) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: reply.into(),
+        });
+        assert!(
+            second
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("under way")
+        );
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            proof: proof(),
+            generation: 2,
+        });
+        assert!(f.engine.take_output().iter().any(|o| matches!(o, Output::AttachFailed { volume, why, .. } if volume == "w" && why.contains("pending deletion"))));
+        let (replies, peer) = channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 900,
+            accepted: Box::new(accepted),
+            replies,
+        }));
+        assert!(
+            matches!(peer.try_recv().unwrap(), Reply::Close(why) if why.contains("pending deletion"))
+        );
+        // A timed-out caller no longer waits, but the next turn still finishes the deletion.
+        drop(answer);
+        f.engine.turn();
+        assert!(completed.load(Ordering::Acquire));
+        assert!(f.engine.deleting.is_none());
+        assert!(!f.engine.pending_delete.contains("w"));
+        assert!(f.engine.service.store().chunks().is_empty());
+    }
+
+    #[test]
+    fn clock_fault_ends_delete_reply_but_preserves_pending_fence() {
+        let mut f = Fixture::new(1);
+        let (reply, answer) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: reply.into(),
+        });
+        assert!(f.engine.deleting.is_some());
+        f.clock.fail_after(0);
+        f.engine.turn();
+        assert!(
+            answer
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("clock quarantined")
+        );
+        assert!(f.engine.deleting.is_none());
+        assert!(f.engine.pending_delete.contains("w"));
+    }
+
+    #[test]
+    fn out_of_space_during_delete_keeps_fenced_admission_and_retries_the_live_store() {
+        // Deletions themselves allocate no pages. Inject exactly the nonpoisoning Store
+        // error at the delete-step boundary, rather than mislabeling ENOSPC I/O (poisoning).
+        let mut f = Fixture::new(1);
+        let accepted = Accepted {
+            peer_node: "fl-b".into(),
+            req: 1,
+            epoch: 7,
+            session: 1,
+            claims: Claims {
+                volume: "w".into(),
+                epoch: 7,
+                node: "fl-b".into(),
+                issued_at: 0,
+                first_epoch: 1,
+            },
+            size: 2 << 20,
+            chunk_size: 1 << 20,
+            chunks: vec![0, 1],
+        };
+        f.engine.service.hello(&accepted).unwrap();
+        let (reply, answer) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: reply.into(),
+        });
+        f.engine.service.delete_fault =
+            Some(flaminio_store::StoreError::OutOfSpace("metadata page pool"));
+        f.engine.turn();
+        let why = answer.try_recv().unwrap().unwrap_err();
+        assert!(why.contains("metadata page pool"), "{why}");
+        assert!(f.engine.deleting.is_none());
+        assert!(f.engine.pending_delete.contains("w"));
+        assert_eq!(f.engine.service.store().chunks().len(), 2);
+        assert_eq!(f.engine.service.volume_fence("w"), u64::MAX);
+        assert_eq!(f.engine.attachment_generation("v"), Some(1));
+        f.engine.handle(Input::Attach {
+            volume: "w".into(),
+            generation: 2,
+            proof: proof(),
+        });
+        assert!(f.engine.take_output().iter().any(|o| matches!(o,
+            Output::AttachFailed { volume, why, .. } if volume == "w" && why.contains("pending deletion")
+        )));
+        let (replies, peer) = channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 901,
+            accepted: Box::new(accepted),
+            replies,
+        }));
+        assert!(
+            matches!(peer.try_recv().unwrap(), Reply::Close(why) if why.contains("pending deletion"))
+        );
+        // No reopen, replacement store, or clearing of pending state: begin_delete runs
+        // again on the same live store and its durable MAX fence, then the turn completes.
+        let (reply, answer) = mpsc::channel();
+        f.engine.handle(Input::DeleteReplicas {
+            volume: "w".into(),
+            reply: reply.into(),
+        });
+        assert!(f.engine.deleting.is_some());
+        f.engine.turn();
+        assert_eq!(answer.try_recv().unwrap().unwrap(), 2);
+        assert!(!f.engine.pending_delete.contains("w"));
+        assert!(f.engine.service.store().chunks().is_empty());
+        assert_eq!(f.engine.attachment_generation("v"), Some(1));
+    }
+
+    #[test]
+    fn stale_attachment_generation_cannot_submit_or_detach_a_current_target() {
+        let mut f = Fixture::new(1);
+        f.engine.out.clear();
+        f.engine.handle(Input::Io {
+            volume: "v".into(),
+            generation: 2,
+            op: 9007,
+            io: Io::Read {
+                offset: 0,
+                len: 4096,
+            },
+        });
+        let out = f.engine.take_output();
+        assert!(matches!(
+            &out[..],
+            [Output::Done {
+                generation: 2,
+                op: 9007,
+                result: Err(IoError::NotAttached),
+                permit: None,
+            }]
+        ));
+        f.engine.handle(Input::Detach {
+            volume: "v".into(),
+            generation: 2,
+        });
+        assert_eq!(f.engine.attachment_generation("v"), Some(1));
+        assert_eq!(
+            f.engine.take_output(),
+            vec![Output::Detached {
+                volume: "v".into(),
+                generation: 2
+            }]
+        );
+        f.engine.handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        assert_eq!(f.engine.attachment_generation("v"), None);
+        assert_eq!(
+            f.engine.take_output(),
+            vec![Output::Detached {
+                volume: "v".into(),
+                generation: 1
+            }]
+        );
+    }
+
+    fn attach_metadata_without_mark(f: &mut Fixture, generation: u64, fail_metadata: bool) {
+        f.engine.targets.clear();
+        f.engine.meta_waits.clear();
+        f.engine.out.clear();
+        f.engine.handle(Input::Attach {
+            volume: "v".into(),
+            generation,
+            proof: proof(),
+        });
+        let waits: Vec<_> = f
+            .engine
+            .meta_waits
+            .iter()
+            .filter_map(|(&id, wait)| match wait {
+                MetaWait::Attach { part, .. } => Some((id, *part)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits.len(), 2);
+        for (id, part) in waits {
+            let answer = if fail_metadata && part == 0 {
+                Answer::Failed {
+                    code: flaminio_metaclient::Code::Unavailable,
+                    message: "metadata down".into(),
+                }
+            } else if part == 0 {
+                Answer::GetVolume(pb::GetVolumeResponse {
+                    volume: Some(f.volume.clone()),
+                })
+            } else {
+                Answer::ListNodes(pb::ListNodesResponse {
+                    nodes: ["fl-a", "fl-b"]
+                        .into_iter()
+                        .map(|id| pb::Node {
+                            id: id.into(),
+                            address: "127.0.0.1:1".into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                })
+            };
+            f.engine.handle(Input::Meta { id, answer });
+        }
+    }
+
+    #[test]
+    fn no_chunk_target_emits_no_local_or_remote_hello_until_its_exact_generation_is_marked() {
+        for detach_first in [false, true] {
+            let mut f = Fixture::new(1);
+            attach_metadata_without_mark(&mut f, 15, false);
+            assert!(
+                matches!(&f.engine.take_output()[..], [Output::MarkEpoch { volume, generation: 15, epoch: 7 }] if volume == "v")
+            );
+            assert!(f.engine.targets.is_empty());
+            assert!(f.engine.prepared.contains_key("v"));
+            assert!(
+                f.engine.keys.is_empty(),
+                "no remote Hello connection before Marked"
+            );
+            assert!(
+                f.engine.service.store().chunks().is_empty(),
+                "no local Hello effects before Marked"
+            );
+            f.engine.handle(Input::Marked {
+                volume: "v".into(),
+                generation: 14,
+            });
+            assert!(f.engine.targets.is_empty());
+            if detach_first {
+                f.engine.handle(Input::Detach {
+                    volume: "v".into(),
+                    generation: 15,
+                });
+                assert!(f.engine.prepared.is_empty());
+            }
+            f.engine.handle(Input::Marked {
+                volume: "v".into(),
+                generation: 15,
+            });
+            if detach_first {
+                assert!(f.engine.targets.is_empty());
+                assert!(f.engine.keys.is_empty());
+                assert!(f.engine.service.store().chunks().is_empty());
+            } else {
+                assert_eq!(f.engine.attachment_generation("v"), Some(15));
+                assert_eq!(f.engine.run_marks.get("v"), Some(&7));
+                assert!(
+                    !f.engine.keys.is_empty(),
+                    "positive control must send remote Hello"
+                );
+                assert_eq!(
+                    f.engine.service.store().chunks().len(),
+                    2,
+                    "positive control must send local Hello"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_failure_before_mark_does_not_consume_the_epoch_or_start_any_hello() {
+        let mut f = Fixture::new(1);
+        attach_metadata_without_mark(&mut f, 15, true);
+        let out = f.engine.take_output();
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::AttachFailed { generation: 15, .. }))
+        );
+        assert!(!out.iter().any(|o| matches!(o, Output::MarkEpoch { .. })));
+        assert!(f.engine.run_marks.is_empty());
+        assert!(f.engine.service.store().chunks().is_empty());
+        assert!(f.engine.keys.is_empty());
+        attach_metadata_without_mark(&mut f, 16, false);
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::MarkEpoch {
+                generation: 16,
+                epoch: 7,
+                ..
+            }]
+        ));
     }
 }

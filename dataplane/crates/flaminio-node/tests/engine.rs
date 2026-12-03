@@ -465,8 +465,21 @@ fn start_node_with_store(
     });
     let engine = Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE);
     let (otx, orx) = mpsc::channel();
+    let mark_tx = tx.clone();
     let worker = thread::spawn(move || {
         engine.run(rx, move |o| {
+            if let Output::MarkEpoch {
+                volume, generation, ..
+            } = &o
+            {
+                // This in-memory fixture plays the durable driver's acknowledgement.
+                mark_tx
+                    .send(Input::Marked {
+                        volume: volume.clone(),
+                        generation: *generation,
+                    })
+                    .unwrap();
+            }
             let _ = otx.send(o);
         });
     });
@@ -505,6 +518,7 @@ impl Node {
     fn io(&self, op: u64, io: Io) -> Option<Vec<u8>> {
         self.inputs
             .send(Input::Io {
+                generation: 1,
                 volume: "v".into(),
                 op,
                 io,
@@ -593,6 +607,7 @@ fn replicated_volume_through_a_replica_failure() {
     }
     a.inputs
         .send(Input::Attach {
+            generation: 1,
             volume: "v".into(),
             proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
         })
@@ -752,6 +767,31 @@ fn serve_local_read(
 type Frontend<'a> =
     dyn FnMut(&mut Engine<MemDevice>, &mut [u8], flaminio_node::engine::LocalRead) + 'a;
 
+/// A fake driver for these pre-existing engine tests. The durable filesystem sequence is
+/// exercised by the daemon tests; this acknowledges only the prepared target's generation.
+fn test_outputs<D: flaminio_store::BlockDevice>(engine: &mut Engine<D>) -> Vec<Output> {
+    let mut out = engine.take_output();
+    let mut marked = false;
+    for o in &out {
+        if let Output::MarkEpoch {
+            volume, generation, ..
+        } = o
+        {
+            engine.handle(Input::Marked {
+                volume: volume.clone(),
+                generation: *generation,
+            });
+            marked = true;
+        }
+    }
+    if marked {
+        // As the real driver does, flush initial reconciliation before publishing Attached.
+        engine.turn();
+        out.extend(engine.take_output());
+    }
+    out
+}
+
 /// One turn of `engine`, after the inputs that arrived: its outputs.
 fn pump(engine: &mut Engine<MemDevice>, rx: &mpsc::Receiver<Input>) -> Vec<Output> {
     let _now = Instant::now();
@@ -759,7 +799,7 @@ fn pump(engine: &mut Engine<MemDevice>, rx: &mpsc::Receiver<Input>) -> Vec<Outpu
         engine.handle(i);
     }
     engine.turn();
-    engine.take_output()
+    test_outputs(engine)
 }
 
 /// Drives `engine` until `want` takes an output, for at most 20 s. Local reads go to
@@ -863,7 +903,7 @@ fn direct_reads_from_the_local_replica() {
                 engine.handle(i);
             }
             engine.turn();
-            for o in engine.take_output() {
+            for o in test_outputs(engine) {
                 if let Output::LocalRead(lr) = &o {
                     serve_local_read(engine, buf, lr, false);
                     continue;
@@ -877,6 +917,7 @@ fn direct_reads_from_the_local_replica() {
     };
 
     engine.handle(Input::Attach {
+        generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
     });
@@ -885,6 +926,7 @@ fn direct_reads_from_the_local_replica() {
     });
     let off = CHUNK - MIB; // across the chunk boundary
     engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op: 1,
         io: Io::Write {
@@ -898,12 +940,14 @@ fn direct_reads_from_the_local_replica() {
     assert_eq!(
         w,
         Output::Done {
+            generation: 1,
             op: 1,
             result: Ok(None),
             permit: None
         }
     );
     engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op: 2,
         io: Io::ReadDirect {
@@ -917,6 +961,7 @@ fn direct_reads_from_the_local_replica() {
     assert_eq!(
         r,
         Output::Done {
+            generation: 1,
             op: 2,
             result: Ok(None),
             permit: None
@@ -927,7 +972,7 @@ fn direct_reads_from_the_local_replica() {
 
     // The fast path: the same read, admitted at once and served without the queue.
     let fast_read = |engine: &mut Engine<MemDevice>, buf: &mut Vec<u8>| -> Option<bool> {
-        let fast = engine.try_fast_read("v", off, 2 * MIB)?;
+        let fast = engine.try_fast_read("v", 1, off, 2 * MIB)?;
         let pieces: Vec<(usize, usize)> = fast.pieces().collect();
         assert_eq!(pieces.len(), 2, "one piece per chunk");
         let mut ok = true;
@@ -950,7 +995,7 @@ fn direct_reads_from_the_local_replica() {
         }
         Some(
             engine
-                .finish_fast_read("v", fast, ok)
+                .finish_fast_read("v", 1, fast, ok)
                 .map(|p| p.consume())
                 .is_some(),
         )
@@ -965,6 +1010,7 @@ fn direct_reads_from_the_local_replica() {
     // A write in flight holds its blocks: an overlapping fast read is refused, and admitted
     // again once the write is done.
     engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op: 3,
         io: Io::Write {
@@ -997,6 +1043,7 @@ fn request_timeout() -> Duration {
 /// Writes `data` at 0 through `engine` as operation `op`, serving its local reads.
 fn write_at_0(engine: &mut Engine<MemDevice>, rx: &mpsc::Receiver<Input>, op: u64, data: Vec<u8>) {
     engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op,
         io: Io::Write {
@@ -1028,6 +1075,7 @@ fn write_at_0(engine: &mut Engine<MemDevice>, rx: &mpsc::Receiver<Input>, op: u6
 /// Submits a direct read of `len` bytes at 0 as operation `op`.
 fn read_direct_at_0(engine: &mut Engine<MemDevice>, op: u64, len: u64) {
     engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op,
         io: Io::ReadDirect { offset: 0, len },
@@ -1042,6 +1090,7 @@ fn attach(
     epoch: u64,
 ) {
     engine.handle(Input::Attach {
+        generation: 1,
         volume: "v".into(),
         proof: proof(signer, token(signer, "v", epoch, "fl-a")).unwrap(),
     });
@@ -1339,6 +1388,7 @@ fn a_local_read_failed_by_a_fence_deposes_the_target() {
     }
     b.inputs
         .send(Input::Attach {
+            generation: 1,
             volume: "v".into(),
             proof: proof(&signer, token(&signer, "v", 3, "fl-b")).unwrap(),
         })
@@ -1358,6 +1408,7 @@ fn a_local_read_failed_by_a_fence_deposes_the_target() {
                 attached = true;
                 b.inputs
                     .send(Input::Io {
+                        generation: 1,
                         volume: "v".into(),
                         op: 50,
                         io: Io::Read {
@@ -1438,6 +1489,7 @@ fn dropped_attach(late: Late) {
     );
     model.lock().unwrap().volume = Some(volume(&["fl-a"], 2));
     let attach_input = |epoch| Input::Attach {
+        generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", epoch, "fl-a")).unwrap(),
     };
@@ -1450,7 +1502,7 @@ fn dropped_attach(late: Late) {
             engine.handle(i);
         }
         engine.turn();
-        engine.take_output()
+        test_outputs(engine)
     };
     let attached = |outs: &[Output]| -> Vec<u64> {
         outs.iter()
@@ -1467,12 +1519,16 @@ fn dropped_attach(late: Late) {
 
     // The attach's metadata calls are answered into the channel at once, at epoch 2.
     engine.handle(attach_input(2));
-    engine.handle(Input::Detach { volume: "v".into() });
+    engine.handle(Input::Detach {
+        generation: 1,
+        volume: "v".into(),
+    });
     match late {
         Late::Ignored => {
             let outs = deliver(&mut engine, &|_| {});
             assert!(attached(&outs).is_empty() && !failed(&outs), "{outs:?}");
             engine.handle(Input::Io {
+                generation: 1,
                 volume: "v".into(),
                 op: 1,
                 io: Io::Read {
@@ -1480,11 +1536,12 @@ fn dropped_attach(late: Late) {
                     len: 4096,
                 },
             });
-            let outs = engine.take_output();
+            let outs = test_outputs(&mut engine);
             assert!(
                 outs.iter().any(|o| matches!(
                     o,
                     Output::Done {
+                        generation: _,
                         op: 1,
                         result: Err(IoError::NotAttached),
                         permit: None
@@ -1544,6 +1601,7 @@ fn an_attach_of_an_unknown_volume_fails_at_once() {
     let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
     let (mut engine, rx) = hand_driven("fl-a", &ids["fl-a"], key, model, Timing::default(), None);
     engine.handle(Input::Attach {
+        generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
     });
@@ -1700,7 +1758,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
                 engine.handle(i);
             }
             engine.turn();
-            for o in engine.take_output() {
+            for o in test_outputs(engine) {
                 if let Output::LocalRead(lr) = &o {
                     let lr: LocalRead = lr.clone();
                     let piece = &mut buf[lr.at..lr.at + lr.len];
@@ -1730,6 +1788,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     let until = 20_000; // turns: a ceiling, the loop stops at the first match
     let io = |engine: &mut Engine<DeferredDevice>, op: u64, io: Io| {
         engine.handle(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op,
             io,
@@ -1738,6 +1797,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     let done = |op: u64| move |o: &Output| matches!(o, Output::Done { op: d, .. } if *d == op);
 
     engine.handle(Input::Attach {
+        generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
     });
@@ -1779,6 +1839,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     assert_eq!(
         r,
         vec![Output::Done {
+            generation: 1,
             op: 3,
             result: Ok(None),
             permit: None
@@ -1792,6 +1853,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     assert_eq!(
         w,
         vec![Output::Done {
+            generation: 1,
             op: 1,
             result: Ok(None),
             permit: None
@@ -1822,6 +1884,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     let at = |i: u64| 2 * MIB + i * cluster;
     let write = |engine: &mut Engine<DeferredDevice>, op: u64, i: u64| {
         engine.handle(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op,
             io: Io::Write {
@@ -1925,6 +1988,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     engine.set_commit_gather(Duration::from_secs(10));
     let write_mib = |engine: &mut Engine<DeferredDevice>, op: u64, i: u64| {
         engine.handle(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op,
             io: Io::Write {
@@ -1987,6 +2051,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
 
     // 4K path: byte floor does not hold the commit for 8 MiB; the gather window ends it.
     engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op: 40,
         io: Io::Write {
@@ -2039,6 +2104,7 @@ fn volume_on(chunks: u64, replicas: &[&str], target: &str, epoch: u64) -> pb::Vo
 fn attach_result(node: &Node, signer: &Ed25519KeyPair, token: Vec<u8>) -> Result<u64, String> {
     node.inputs
         .send(Input::Attach {
+            generation: 1,
             volume: "v".into(),
             proof: proof(signer, token)?,
         })
@@ -2091,14 +2157,19 @@ fn a_volume_created_again_neither_adopts_nor_is_deposed() {
         );
     }
     assert!(b.inspect(0, 64 << 10) == pattern(1, 64 << 10));
-    a.inputs.send(Input::Detach { volume: "v".into() }).unwrap();
+    a.inputs
+        .send(Input::Detach {
+            generation: 1,
+            volume: "v".into(),
+        })
+        .unwrap();
     a.wait("detach", |o| matches!(o, Output::Detached { .. }));
 
     // Deleted and created again at first epoch 1000; attached at 1001. (A new geometry is
     // dropped as well: the replica service's tests.)
     model.lock().unwrap().volume = Some(volume_on(2, &["fl-a", "fl-b"], "fl-a", 1001));
     let why = attach_result(&a, &signer, old.clone()).unwrap_err();
-    assert!(why.contains("epoch 2 ") && why.contains("1001"), "{why}");
+    assert!(why.starts_with("epoch: "), "{why}");
     for (what, tok) in [
         (
             "another volume's",
@@ -2179,6 +2250,7 @@ fn a_volume_created_again_neither_adopts_nor_is_deposed() {
     );
     attach(&mut zombie, &rx, &signer, 2);
     zombie.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op: 1,
         io: Io::Write {
@@ -2244,6 +2316,7 @@ fn a_drop_under_a_target_of_the_earlier_volume_fails_its_io() {
 
     b.inputs
         .send(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op: 3,
             io: Io::Write {
@@ -2367,6 +2440,7 @@ impl Holding {
             model,
         };
         h.engine.handle(Input::Attach {
+            generation: 1,
             volume: "v".into(),
             proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
         });
@@ -2385,7 +2459,7 @@ impl Holding {
                 self.engine.handle(i);
             }
             self.engine.turn();
-            for o in self.engine.take_output() {
+            for o in test_outputs(&mut self.engine) {
                 if let Output::LocalRead(lr) = &o {
                     let piece = &mut self.buf[lr.at..lr.at + lr.len];
                     let plan = self.engine.plan_local_read(lr, piece).unwrap();
@@ -2414,6 +2488,7 @@ impl Holding {
 
     fn write(&mut self, op: u64, offset: u64, len: u64) {
         self.engine.handle(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op,
             io: Io::Write {
@@ -2456,6 +2531,7 @@ impl Holding {
 
     fn reads_back(&mut self, op: u64, offset: u64, len: u64) {
         self.engine.handle(Input::Io {
+            generation: 1,
             volume: "v".into(),
             op: 1000 + op,
             io: Io::ReadDirect { offset, len },
@@ -2564,6 +2640,7 @@ fn holding_staged_groups() {
         .expect("the landing arms a wait");
     h.arrivals.store(1, Ordering::Relaxed);
     h.engine.handle(Input::Io {
+        generation: 1,
         volume: "v".into(),
         op: 44,
         io: Io::Write {
@@ -2696,8 +2773,9 @@ fn holding_staged_groups() {
     let (tx, rx) = mpsc::channel();
     h.engine.handle(Input::DeleteReplicas {
         volume: "w".into(),
-        reply: tx,
+        reply: tx.into(),
     });
+    h.engine.turn();
     rx.recv_timeout(Duration::from_secs(5))
         .unwrap()
         .expect("deleted");
@@ -2790,6 +2868,7 @@ fn an_attach_settles_a_held_group() {
     }
     let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
     h.engine.handle(Input::Attach {
+        generation: 1,
         volume: "w".into(),
         proof: proof(&signer, token(&signer, "w", 2, "fl-a")).unwrap(),
     });
@@ -2896,6 +2975,7 @@ fn large_volume_recovers_with_production_batch_limit() {
         assert_eq!(m.volume.as_ref().unwrap().chunks[128].isr.len(), 2);
         a.inputs
             .send(Input::Io {
+                generation: 1,
                 volume: "v".into(),
                 op: 81,
                 io: Io::Write {
@@ -3287,6 +3367,58 @@ fn fake_meta_atomically_refuses_unsupported_batches() {
 }
 
 #[test]
+fn terminal_store_failure_preserves_held_and_submitted_device_work() {
+    use flaminio_node::engine::IoError;
+    for pipeline in [false, true] {
+        let mut h = Holding::new_with_pipelined(
+            if pipeline {
+                "failed-store-pipeline"
+            } else {
+                "failed-store-held"
+            },
+            pipeline,
+        );
+        h.engine.set_commit_target_bytes(0);
+        h.engine.set_commit_gather(Duration::ZERO);
+        h.write(721, 0, 4096);
+        h.engine.flush();
+        h.write(722, 64 << 10, 64 << 10);
+        h.engine.flush();
+        let submitted = h.engine.device().commits_in_flight();
+        assert_eq!(submitted, if pipeline { 2 } else { 1 });
+        assert_eq!(h.engine.service().store().holds_group(), !pipeline);
+        h.engine.device().fail_commit();
+        h.engine.turn();
+        assert!(h.engine.service().store().is_poisoned());
+        let mut out = test_outputs(&mut h.engine);
+        for _ in 0..4 {
+            h.engine.turn();
+            out.extend(test_outputs(&mut h.engine));
+        }
+        for op in [721, 722] {
+            assert_eq!(out.iter().filter(|o| matches!(o,
+                Output::Done { op: done, result: Err(IoError::StoreFailed), permit: None, .. }
+                    if *done == op
+            )).count(), 1, "{out:?}");
+        }
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Done { result: Ok(_), .. }))
+        );
+        // Only the failed commit's actual completion has retired. Other submitted I/O and
+        // any held Store group keep their ownership through target removal and later turns.
+        assert_eq!(h.engine.device().commits_in_flight(), submitted - 1);
+        assert_eq!(h.engine.service().store().holds_group(), !pipeline);
+        assert_eq!(h.engine.attachment_generation("v"), None);
+        if pipeline {
+            h.engine.device().complete();
+            h.engine.turn();
+            assert!(test_outputs(&mut h.engine).is_empty());
+        }
+    }
+}
+
+#[test]
 fn clock_quarantine_keeps_submitted_and_held_writes_until_their_real_completions() {
     use flaminio_node::clock::ClockFault;
     for pipeline in [false, true] {
@@ -3315,12 +3447,12 @@ fn clock_quarantine_keeps_submitted_and_held_writes_until_their_real_completions
         assert!(submitted > 0);
         h.engine.clock_domain().quarantine(ClockFault::SampleFailed);
         h.engine.turn();
-        let outputs = h.engine.take_output();
+        let outputs = test_outputs(&mut h.engine);
         for op in [711, 712] {
             assert!(
                 outputs
                     .iter()
-                    .any(|o| matches!(o,Output::Done{op:n,result:Err(_),permit:None}if *n==op)),
+                    .any(|o| matches!(o,Output::Done{ generation: _,op:n,result:Err(_),permit:None}if *n==op)),
                 "pending operation lacked explicit error: {outputs:?}"
             );
         }

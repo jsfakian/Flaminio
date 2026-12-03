@@ -1,4 +1,4 @@
-//! The ublk frontend: one queue, served by one thread that owns the replica store.
+//! The ublk frontend: each volume has its own queues over the node's shared engine and store.
 //!
 //! Each ublk tag has an async task that waits for the kernel to deliver a request.
 //!
@@ -45,6 +45,7 @@ usage:
       --replica ADDR      mirror writes to a remote replica (flaminio-io replica) at ADDR
       --replica-timeout S give up on an unresponsive replica after S seconds (default 5)
   flaminio-io del --id N      stop and remove ublk device N
+  flaminio-io cleanup         remove only recorded, dead and matching leftover devices
 
 Runs in the foreground; stop it with `flaminio-io del --id N` from another shell.";
 
@@ -124,9 +125,17 @@ pub fn main(args: Vec<String>) -> Result<(), String> {
     }
     match cmd.as_str() {
         "serve" => serve(c),
+        "cleanup" if rest.is_empty() => {
+            let records = Arc::new(Records::open(std::path::Path::new(devices::RECORDS))?);
+            devices::cleanup(records, devices::deletion_policy(), true)
+        }
         "del" => {
-            let ctrl =
-                UblkCtrl::new_simple(c.id).map_err(|e| format!("ublk device {}: {e}", c.id))?;
+            let id = u32::try_from(c.id)
+                .ok()
+                .filter(|id| *id <= devices::MAX_ID)
+                .ok_or("del needs --id 0 to 1048575")?;
+            let ctrl = devices::existing(id, devices::deletion_policy())
+                .map_err(|e| format!("ublk device {}: {e}", c.id))?;
             let _ = ctrl.kill_dev();
             ctrl.del_dev()
                 .map_err(|e| format!("delete ublk device {}: {e}", c.id))?;
@@ -481,22 +490,22 @@ async fn drive(
 
 // --- Phase 1: a volume served by the node engine after the authorized control handshake -----
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use flaminio_net::handoff::VerifiedHandoff;
 use flaminio_node::clock::{ClockObserver, SuccessPermit};
 use flaminio_node::engine::{Input, Io, IoError, LocalRead, Output};
 use flaminio_uring::{AlignedBuf, EventFd, Staging};
 
-use crate::node::{NodeConfig, Parts, drive_until, log_output};
+use crate::devices::{self, Record, Records};
+use crate::node::{NodeConfig, Parts};
+use crate::runtime::{Core, Entry, Node, Reservation, Runtime};
 
 /// What a tag task waits for while the engine serves its request.
-enum Event {
+pub(crate) enum Event {
     /// A piece to read from the local store, into the tag's buffer.
     Local(LocalRead),
     /// A piece that came from another replica.
@@ -507,43 +516,39 @@ enum Event {
     Done(Result<Option<Vec<u8>>, IoError>),
 }
 
-type Waiter = smol::channel::Sender<Event>;
+pub(crate) type Waiter = smol::channel::Sender<Event>;
 
 /// What every queue thread of a device shares: the engine, and the completions its tag tasks
 /// wait for. Locks are held only between awaits: admission, planning, completion.
 struct Shared<D: BlockDevice = UringDevice> {
-    engine: Mutex<flaminio_node::engine::Engine<D>>,
-    inputs: Mutex<mpsc::Receiver<Input>>,
-    sender: mpsc::Sender<Input>,
-    /// The store's device, for the local reads the tag tasks perform, and its path, for logs.
+    node: Arc<Node<D>>,
     fd: RawFd,
     device: String,
-    /// A zero-copy read was copied through the staging area, and logged (docs/issues/5): once per
-    /// device, as a line per read would flood the log under a workload misaligned on purpose.
     staged: AtomicBool,
     live: Arc<AtomicBool>,
-    /// Op id → the waiting tag task's queue and channel.
-    waiters: Mutex<HashMap<u64, (u16, Waiter)>>,
-    next_op: AtomicU64,
     volume: String,
-    /// The ublk device's id: a deposed target stops its device.
-    dev_id: i32,
-    /// Local reads are checked against their checksums (off only for experiments).
+    generation: u64,
     verify: bool,
-    /// How long a queue thread checks its ring without sleeping after a completion.
     poll: Duration,
-    /// Queue rings with SINGLE_ISSUER and DEFER_TASKRUN (an experiment).
     defer_taskrun: bool,
-    /// Per queue: what wakes its thread when another thread completes one of its operations.
-    /// Queue 0's is the node's eventfd, which the network and metadata threads signal too.
     wakes: Vec<Arc<EventFd>>,
-    /// The engine holds staged groups (docs/issues/10): large writes are handed over as soon as
-    /// each is copied in, and counted in `arrivals` meanwhile.
     holding: bool,
-    /// The store's cluster size, for telling large writes.
     cluster_size: u64,
-    /// The large writes being copied in, shared with the engine.
     arrivals: Arc<AtomicUsize>,
+    stop: AtomicBool,
+    exit_count: Mutex<usize>,
+    exit_changed: std::sync::Condvar,
+    queue_stop: mpsc::Sender<()>,
+    staging: Vec<Mutex<Option<Staging>>>,
+}
+struct QueueExit<D: BlockDevice>(Arc<Shared<D>>);
+impl<D: BlockDevice> Drop for QueueExit<D> {
+    fn drop(&mut self) {
+        let _ = self.0.queue_stop.send(());
+        let mut count = self.0.exit_count.lock().expect("queue exits");
+        *count += 1;
+        self.0.exit_changed.notify_all();
+    }
 }
 
 /// A large write being copied in (docs/issues/10, S4): counted in the device's arrivals while it
@@ -578,8 +583,6 @@ struct EngineCtx<D: BlockDevice = UringDevice> {
     /// Large writes, while the engine holds groups, are not counted here but in arrivals: they
     /// go to the engine one by one (docs/issues/10, S3).
     staging: Cell<u32>,
-    /// Arms this queue's timer for the end of a commit's wait for writes to gather.
-    gather: std::cell::OnceCell<smol::channel::Sender<Instant>>,
 }
 
 impl<D: BlockDevice> EngineCtx<D> {
@@ -598,85 +601,17 @@ impl<D: BlockDevice> EngineCtx<D> {
         observer.success_permit(sample).ok()
     }
 
-    fn engine(&self) -> std::sync::MutexGuard<'_, flaminio_node::engine::Engine<D>> {
-        self.shared.engine.lock().expect("engine")
+    fn engine(&self) -> std::sync::MutexGuard<'_, Core<D>> {
+        self.shared.node.core.lock().expect("engine")
     }
 
-    /// Feeds the engine what other threads sent, flushes it (a full turn with ticks when
-    /// `tick`), and delivers completions, waking the queue threads they belong to.
-    fn pump_with(&self, tick: bool) {
-        let outputs = {
-            let mut e = self.engine();
-            if let Ok(inputs) = self.shared.inputs.try_lock() {
-                while let Ok(i) = inputs.try_recv() {
-                    e.handle(i);
-                }
-            }
-            if tick {
-                e.turn();
-            } else {
-                e.flush();
-            }
-            if let (Some(at), Some(tx)) = (e.take_gather_timer(), self.gather.get()) {
-                let _ = tx.try_send(at);
-            }
-            e.take_output()
-        };
-        let mut wake = vec![false; self.shared.wakes.len()];
-        for o in outputs {
-            let mut waiters = self.shared.waiters.lock().expect("waiters");
-            let mut deliver = |op: u64, ev: Event, last: bool| {
-                let w = if last {
-                    waiters.remove(&op)
-                } else {
-                    waiters.get(&op).cloned()
-                };
-                if let Some((q, tx)) = w {
-                    let _ = tx.try_send(ev);
-                    wake[q as usize] |= q != self.qid;
-                }
-            };
-            let _ = self.observe();
-            match o {
-                Output::Done { op, result, permit } => {
-                    if let Some(permit) = permit {
-                        permit.consume();
-                    }
-                    deliver(op, Event::Done(result), true)
-                }
-                Output::LocalRead(lr) => deliver(lr.op, Event::Local(lr), false),
-                Output::Piece { op, at, data, .. } => deliver(op, Event::Piece { at, data }, false),
-                Output::Deposed { ref volume } if *volume == self.shared.volume => {
-                    self.shared.live.store(false, Ordering::SeqCst);
-                    log_output(&o);
-                    // Every I/O would fail from now on. Stopping the device frees the node
-                    // for its next attach; a queue thread cannot wait for its own end, so
-                    // another thread asks.
-                    let id = self.shared.dev_id;
-                    thread::spawn(move || {
-                        if let Err(e) = UblkCtrl::new_simple(id).and_then(|c| c.kill_dev()) {
-                            eprintln!("flaminio-io: stop ublk device {id} after deposition: {e}");
-                        }
-                    });
-                }
-                Output::Detached { ref volume } if *volume == self.shared.volume => {
-                    self.shared.live.store(false, Ordering::SeqCst);
-                    log_output(&o);
-                }
-                other => log_output(&other),
-            }
-        }
-        for (q, w) in wake.into_iter().enumerate() {
-            if w {
-                self.shared.wakes[q].signal();
-            }
-        }
-    }
-
-    /// After an I/O event: no tick.
+    /// Queue threads flush their own submissions. Only the engine thread receives inputs.
     fn pump(&self) {
         self.due.set(false);
-        self.pump_with(false);
+        let _ = self.observe();
+        self.shared
+            .node
+            .pump(Some(self.shared.wakes[self.qid as usize].as_raw_fd()));
     }
 
     /// Pumps if requests were submitted since the last pump and no write is still being
@@ -690,53 +625,15 @@ impl<D: BlockDevice> EngineCtx<D> {
     }
 
     fn submit(&self, io: Io, waiter: Waiter) {
-        let op = self.shared.next_op.fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .waiters
-            .lock()
-            .expect("waiters")
-            .insert(op, (self.qid, waiter));
-        self.engine().handle(Input::Io {
-            volume: self.shared.volume.clone(),
-            op,
+        self.engine().submit(
+            self.shared.generation,
+            self.shared.volume.clone(),
             io,
-        });
+            waiter,
+            self.shared.wakes[self.qid as usize].clone(),
+        );
         // Pumped at the end of the event loop's round: see `due`.
         self.due.set(true);
-    }
-}
-
-/// The engine's slot: whoever drives the engine holds it, the main thread while no volume is
-/// attached and the device's queue thread while one is.
-pub type Slot = Arc<Mutex<Option<Parts<UringDevice>>>>;
-
-/// An existing device's exact same-process lifetime. Its proof can answer a lost reply,
-/// but a newly issued epoch must never reuse this device while it serves the old one.
-#[derive(Clone)]
-pub struct LiveDevice {
-    pub volume: String,
-    pub id: i32,
-    pub proof: VerifiedHandoff,
-    pub live: Arc<AtomicBool>,
-    engine: std::sync::Weak<dyn EngineAccess>,
-}
-impl LiveDevice {
-    pub fn retry_permit(&self, proof: &VerifiedHandoff) -> Option<SuccessPermit> {
-        if !self.live.load(Ordering::SeqCst) || self.proof.capability() != proof.capability() {
-            return None;
-        }
-        let shared = self.engine.upgrade()?;
-        shared.attachment_permit(&self.volume, proof)
-    }
-}
-pub type Attached = Arc<Mutex<Option<LiveDevice>>>;
-
-trait EngineAccess: Send + Sync {
-    fn attachment_permit(&self, volume: &str, proof: &VerifiedHandoff) -> Option<SuccessPermit>;
-}
-impl<D: BlockDevice + Send> EngineAccess for Shared<D> {
-    fn attachment_permit(&self, volume: &str, proof: &VerifiedHandoff) -> Option<SuccessPermit> {
-        self.engine.lock().ok()?.attachment_permit(volume, proof)
     }
 }
 
@@ -774,262 +671,452 @@ impl QueueIo for UblkQueue<'_> {
     }
 }
 
-/// A command from the control socket to the main thread.
-pub enum Control {
+/// Attach metadata phases are serialized on the main worker; device lifetimes are independent.
+pub(crate) enum Control {
     Attach {
-        volume: String,
-        proof: VerifiedHandoff,
+        reservation: Reservation,
         reply: mpsc::Sender<String>,
-        /// When the caller stops waiting. The node skips a request that it would begin after
-        /// it, and bounds the attach's steps by it (docs/issues/6, S2).
         deadline: Instant,
     },
 }
-
-/// How long an attach waits for the metadata service to answer the target's start (docs/issues/6).
 pub(crate) const METADATA_LIMIT: Duration = Duration::from_secs(30);
-/// How long adding the ublk device is retried while a previous device with its id goes away.
 pub(crate) const ADD_DEVICE_LIMIT: Duration = Duration::from_secs(10);
-/// An allowance for starting the device, not enforced: libublk waits up to 3 s for its
-/// character device, and a kernel that scans partitions inside the start waits for the first
-/// reads, up to a takeover (5.5 s).
 pub(crate) const START_LIMIT: Duration = Duration::from_secs(10);
 
-/// Runs a node: the main thread drives the engine (replicas only) until an attach command
-/// arrives, then serves that volume as a ublk device until it is detached, and so on. The
-/// engine and its state survive attaches and detaches; one volume at a time.
-pub fn serve_node(
+pub(crate) fn serve_node(
     c: &NodeConfig,
     parts: Parts<UringDevice>,
     efd: Arc<EventFd>,
     nonce: [u8; 32],
 ) -> Result<(), String> {
-    parts
-        .engine
+    let records = Arc::new(Records::open(std::path::Path::new(devices::RECORDS))?);
+    // Compute the floor before cleanup, including malformed but canonically named records.
+    let first_id = records.first_id(std::path::Path::new("/sys/class/ublk-char"), c.id)?;
+    let asynchronous = devices::deletion_policy();
+    devices::cleanup(records.clone(), asynchronous, false)?;
+    let Parts {
+        mut engine,
+        inputs,
+        sender,
+        mut marks,
+    } = parts;
+    engine
         .device()
         .notify_commits(efd.as_raw_fd())
         .map_err(|e| format!("commit notifications: {e}"))?;
-    let engine_tx = parts.sender.clone();
-    let slot: Slot = Arc::new(Mutex::new(Some(parts)));
-    let attached: Attached = Arc::new(Mutex::new(None));
-    let (ctl_tx, ctl_rx) = mpsc::channel::<Control>();
+    if let Some(us) = c.gather_us {
+        engine.set_commit_gather(Duration::from_micros(us));
+    }
+    if let Some(mib) = c.commit_target_mib {
+        engine.set_commit_target_bytes(mib << 20);
+    }
+    let mut random = [0u8; 8];
+    use ring::rand::SecureRandom;
+    let rng = ring::rand::SystemRandom::new();
+    let instance = loop {
+        rng.fill(&mut random).map_err(|_| "random node instance")?;
+        let n = u64::from_ne_bytes(random);
+        if n != 0 {
+            break n;
+        }
+    };
     let wake: Arc<dyn Fn() + Send + Sync> = {
-        let (efd, tx) = (efd.clone(), Mutex::new(engine_tx.clone()));
-        Arc::new(move || {
-            let _ = tx.lock().expect("sender").send(Input::Nop);
-            efd.signal();
-        })
+        let efd = efd.clone();
+        Arc::new(move || efd.signal())
     };
-    let clock = {
-        let guard = slot.lock().expect("slot");
-        let engine = &guard.as_ref().expect("engine").engine;
-        crate::control::ClockControl {
-            domain: engine.clock_domain().clone(),
-            nonce,
-            key: flaminio_net::token::TokenKey::from_pem(
-                &std::fs::read_to_string(c.pki.join("token.pub")).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?,
-        }
-    };
-    crate::control::spawn(
-        &c.control,
-        ctl_tx.clone(),
-        engine_tx,
+    let runtime = Runtime::new(
+        engine.clock_domain().clone(),
+        sender,
         wake,
-        attached.clone(),
-        clock,
-    )?;
-    eprintln!(
-        "flaminio-io: serving replicas; control socket {}",
-        c.control.display()
+        devices::boot_uuid()?,
+        instance,
+        c.node.clone(),
+        c.max_volumes,
+        marks.snapshot(),
+        first_id,
     );
-    loop {
-        {
-            let mut guard = slot.lock().expect("slot");
-            let parts = guard.as_mut().expect("the main thread holds the engine");
-            drive_until(parts, Duration::from_millis(50), |_| false);
-        }
-        match ctl_rx.try_recv() {
-            Ok(Control::Attach {
-                volume,
-                proof,
-                reply,
-                deadline,
-            }) => {
-                let request = AttachRequest {
-                    volume,
-                    proof,
-                    // The target's start and adding the device end by then: the rest is left
-                    // for starting the device (docs/issues/6).
-                    steps_by: deadline.checked_sub(START_LIMIT).unwrap_or(deadline),
-                };
-                let result = if Instant::now() >= request.steps_by {
-                    // No step would have any time left.
-                    Err(format!(
-                        "attach {}: its caller's time ran out before it could begin",
-                        request.volume
-                    ))
-                } else {
-                    attach_and_serve(c, &slot, &attached, efd.clone(), &reply, request)
-                };
-                if let Err(e) = result {
-                    // The caller may have given up waiting: the log keeps the reason.
-                    eprintln!("flaminio-io: {e}");
-                    let _ = reply.send(format!("error: {e}"));
+    let node = Arc::new(Node::new(engine, runtime.clone(), efd));
+    let access = node.clone() as Arc<dyn crate::runtime::EngineAccess>;
+    let _ = runtime.access.set(Arc::downgrade(&access));
+    let clock = crate::control::ClockControl {
+        domain: runtime.clock.clone(),
+        nonce,
+        key: flaminio_net::token::TokenKey::from_pem(
+            &std::fs::read_to_string(c.pki.join("token.pub")).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?,
+    };
+    let (ctl_tx, ctl_rx) = mpsc::channel();
+    node.clone()
+        .engine_thread(inputs)
+        .map_err(|e| format!("engine thread: {e}"))?;
+    crate::control::spawn(&c.control, ctl_tx, runtime.clone(), clock)?;
+    eprintln!(
+        "flaminio-io: serving replicas; control socket {}; volume limit {}",
+        c.control.display(),
+        c.max_volumes
+    );
+    while let Ok(Control::Attach {
+        mut reservation,
+        reply,
+        deadline,
+    }) = ctl_rx.recv()
+    {
+        let entry = reservation.entry.clone();
+        let Some(steps_by) = begin_attachment(&mut reservation, &reply, deadline) else {
+            continue; // the unbegun guard releases its starting slot
+        };
+        let result = prepare_attachment(&node, &entry, &mut marks, steps_by);
+        match result {
+            Ok(size) => {
+                let (node, c, records, entry) =
+                    (node.clone(), c.clone(), records.clone(), entry.clone());
+                let failed_entry = entry.clone();
+                let failed_node = node.clone();
+                let failed_reply = reply.clone();
+                if let Err(e) = thread::Builder::new()
+                    .name(format!("flaminio-device-{}", entry.generation))
+                    .spawn(move || {
+                        if let Err(e) = run_device(
+                            &c,
+                            &node,
+                            &entry,
+                            size,
+                            records,
+                            asynchronous,
+                            &reply,
+                            steps_by,
+                        ) {
+                            eprintln!("flaminio-io: {}: {e}", entry.volume);
+                            let _ = reply.send(format!("error: {}: {e}", entry.volume));
+                            node.runtime.send(Input::Detach {
+                                volume: entry.volume.clone(),
+                                generation: entry.generation,
+                            });
+                            node.runtime.remove(&entry);
+                        }
+                    })
+                {
+                    failed_node.runtime.send(Input::Detach {
+                        volume: failed_entry.volume.clone(),
+                        generation: failed_entry.generation,
+                    });
+                    failed_node.runtime.remove(&failed_entry);
+                    let _ = failed_reply.send(format!(
+                        "error: {}: device thread: {e}",
+                        failed_entry.volume
+                    ));
                 }
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Err(why) => {
+                let _ = reply.send(format!("error: {}: {why}", entry.volume));
+            }
         }
+    }
+    runtime.report();
+    // Do not wait on a device worker blocked in STOP_DEV or an old kernel's DEL_DEV.
+    std::process::exit(0);
+}
+
+fn begin_attachment(
+    reservation: &mut crate::runtime::Reservation,
+    reply: &mpsc::Sender<String>,
+    deadline: Instant,
+) -> Option<Instant> {
+    let steps_by = deadline.checked_sub(START_LIMIT).unwrap_or(deadline);
+    if Instant::now() >= steps_by {
+        let _ = reply.send(format!(
+            "error: {}: its caller's time ran out before it could begin",
+            reservation.entry.volume
+        ));
+        None
+    } else {
+        reservation.begun = true;
+        Some(steps_by)
     }
 }
 
-/// An attach taken from the control socket.
-struct AttachRequest {
-    volume: String,
-    proof: VerifiedHandoff,
-    /// When the target's start and adding the device must have ended: the caller's deadline
-    /// less `START_LIMIT`, which is left for starting the device.
+pub(crate) fn prepare_attachment<D: BlockDevice, F: crate::epochs::MarkFs>(
+    node: &Node<D>,
+    entry: &Arc<Entry>,
+    marks: &mut crate::epochs::RunMarks<F>,
     steps_by: Instant,
-}
-
-/// Attaches the request's volume, then serves it as a ublk device until the device stops (on
-/// detach). Replies "ok /dev/ublkbN" once the device is up. Its steps end by `steps_by`, so
-/// that the answer, or the reason there is none, reaches the caller before it stops waiting.
-fn attach_and_serve(
-    c: &NodeConfig,
-    slot: &Slot,
-    attached: &Attached,
-    efd: Arc<EventFd>,
-    reply: &mpsc::Sender<String>,
-    request: AttachRequest,
-) -> Result<(), String> {
-    let AttachRequest {
-        volume,
-        proof,
-        steps_by,
-    } = request;
-    let size = {
-        let mut guard = slot.lock().expect("slot");
-        let parts = guard.as_mut().expect("the main thread holds the engine");
-        parts.engine.handle(Input::Attach {
-            volume: volume.clone(),
-            proof: proof.clone(),
+) -> Result<u64, String> {
+    let result = prepare_attachment_inner(node, entry, marks, steps_by);
+    if result.is_err() {
+        node.runtime.send(Input::Detach {
+            volume: entry.volume.clone(),
+            generation: entry.generation,
         });
-        let wait = METADATA_LIMIT.min(steps_by.saturating_duration_since(Instant::now()));
-        match drive_until(parts, wait, |o| {
-            matches!(o, Output::Attached { .. } | Output::AttachFailed { .. })
-        }) {
-            Some(Output::Attached { size, .. }) => size,
-            Some(Output::AttachFailed { why, .. }) => {
-                return Err(format!("attach {volume}: {why}"));
-            }
-            _ => {
-                // Drop the attach in the engine: an answer that comes later must not start a
-                // target that no device serves (docs/issues/6, S3).
-                parts.engine.handle(Input::Detach {
-                    volume: volume.clone(),
-                });
-                // Say so when the wait was cut short: then the caller's time ran out too.
-                let cut = if wait < METADATA_LIMIT {
-                    ", all the time its caller had left"
-                } else {
-                    ""
-                };
-                return Err(format!(
-                    "attach {volume}: no answer from the metadata service within {}{cut}",
-                    crate::control::seconds(wait)
-                ));
-            }
-        }
-    };
-    let result = run_device(
-        c,
-        slot,
-        attached,
-        (&volume, size, proof),
-        efd,
-        reply,
-        steps_by,
-    );
-    *attached.lock().expect("attached") = None;
-    // Whatever stopped the device, the target ends with it.
-    if let Some(parts) = slot.lock().expect("slot").as_mut() {
-        parts.engine.handle(Input::Detach { volume });
+        node.runtime.remove(entry);
     }
     result
 }
+fn prepare_attachment_inner<D: BlockDevice, F: crate::epochs::MarkFs>(
+    node: &Node<D>,
+    entry: &Entry,
+    marks: &mut crate::epochs::RunMarks<F>,
+    steps_by: Instant,
+) -> Result<u64, String> {
+    node.runtime.send(Input::Attach {
+        volume: entry.volume.clone(),
+        generation: entry.generation,
+        proof: entry.proof.clone(),
+    });
+    let deadline = (Instant::now() + METADATA_LIMIT).min(steps_by);
+    loop {
+        let output = entry
+            .answers
+            .lock()
+            .expect("attach answers")
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| "no answer from the metadata service before the attach deadline")?;
+        match output {
+            Output::MarkEpoch { epoch, .. } => {
+                // No registry/engine lock is held during the durability boundary.
+                marks.persist(&entry.volume, epoch)?;
+                node.runtime
+                    .registry
+                    .lock()
+                    .expect("registry")
+                    .marks
+                    .insert(entry.volume.clone(), epoch);
+                node.runtime.send(Input::Marked {
+                    volume: entry.volume.clone(),
+                    generation: entry.generation,
+                });
+            }
+            Output::Attached { size, .. } => return Ok(size),
+            Output::AttachFailed { why, .. } => return Err(why),
+            Output::TargetFailed { .. } => {
+                return Err(flaminio_node::engine::IoError::StoreFailed.to_string());
+            }
+            _ => {}
+        }
+    }
+}
 
-/// Adds the node's ublk device. The previous device with the same id may still be going away
-/// (a deposed target's device is stopped by another thread): the kernel refuses the id until
-/// it is gone, so adding is tried again for a few seconds, and not past `by`.
 fn add_device(
     c: &NodeConfig,
+    runtime: &Runtime,
+    records: &Arc<Records>,
+    entry: &Entry,
     by: Instant,
-    clock: &Arc<flaminio_node::clock::ClockDomain>,
+    asynchronous: bool,
 ) -> Result<UblkCtrl, String> {
-    let mut observer = clock.observer();
+    let mut observer = runtime.clock.observer();
     let deadline = (Instant::now() + ADD_DEVICE_LIMIT).min(by);
-    // Zero copy: the kernel registers each request's pages as fixed buffer `tag` of the
-    // queue's ring before handing the request over (see `engine_io_task_zc`).
     let ctrl_flags = if c.zero_copy {
         (sys::UBLK_F_AUTO_BUF_REG | sys::UBLK_F_SUPPORT_ZERO_COPY) as u64
     } else {
         0
     };
+    paced_add(
+        || runtime.take_id(),
+        |id| {
+            let mut record = Record {
+                volume: entry.volume.clone(),
+                instance: runtime.instance,
+                generation: entry.generation,
+                info: None,
+            };
+            match records.create(id, &record) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return AddAttempt::Recorded;
+                }
+                Err(e) => return AddAttempt::Fatal(format!("create ublk record {id}: {e}")),
+            }
+            let admitted = observer
+                .sample()
+                .and_then(|sample| runtime.clock.admit(sample));
+            if let Err(e) = admitted {
+                let _ = records.remove(id);
+                return AddAttempt::Fatal(e.to_string());
+            }
+            let flags = UblkFlags::UBLK_DEV_F_ADD_DEV
+                | if asynchronous {
+                    UblkFlags::UBLK_DEV_F_DEL_DEV_ASYNC
+                } else {
+                    UblkFlags::empty()
+                };
+            match UblkCtrlBuilder::default()
+                .name("flaminio")
+                .id(id as i32)
+                .depth(c.depth)
+                .nr_queues(c.queues)
+                .io_buf_bytes(c.io_buf)
+                .ctrl_flags(ctrl_flags)
+                .dev_flags(flags)
+                .build()
+            {
+                Ok(ctrl) => {
+                    ctrl.disown();
+                    record.info = Some(crate::devices::recorded_info(ctrl.dev_info()));
+                    if let Err(e) = records.update(id, &record) {
+                        devices::delete(ctrl, records.clone(), asynchronous);
+                        return AddAttempt::Fatal(format!("record returned ublk identity: {e}"));
+                    }
+                    entry.data.lock().expect("entry").id = Some(ctrl.dev_info().dev_id);
+                    AddAttempt::Added(ctrl)
+                }
+                Err(error) => {
+                    let _ = records.remove(id);
+                    AddAttempt::Failed(format!(
+                        "create ublk device (is ublk_drv loaded, and are we root?): {error}"
+                    ))
+                }
+            }
+        },
+        |id| devices::existing(id, false).is_ok(),
+        Instant::now,
+        thread::sleep,
+        deadline,
+    )
+}
+
+/// The production allocation walk, with only its kernel/record/clock operations injected.
+/// Errno never decides ownership. Choosing the next id precedes ceiling, deadline and wait.
+enum AddAttempt<T> {
+    Added(T),
+    Recorded,
+    Failed(String),
+    Fatal(String),
+}
+fn paced_add<T>(
+    mut next: impl FnMut() -> Result<u32, String>,
+    mut add: impl FnMut(u32) -> AddAttempt<T>,
+    mut held: impl FnMut(u32) -> bool,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Duration),
+    deadline: Instant,
+) -> Result<T, String> {
+    let mut id = next()?;
+    let mut attempts = 0;
     loop {
-        let sample = observer.sample().map_err(|e| e.to_string())?;
-        clock.admit(sample).map_err(|e| e.to_string())?;
-        match UblkCtrlBuilder::default()
-            .name("flaminio")
-            .id(c.id)
-            .depth(c.depth)
-            .nr_queues(c.queues)
-            .io_buf_bytes(c.io_buf)
-            .ctrl_flags(ctrl_flags)
-            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
-            .build()
-        {
-            Ok(ctrl) => return Ok(ctrl),
-            Err(e) if Instant::now() < deadline => {
-                eprintln!("flaminio-io: add ublk device {}: {e}; trying again", c.id);
-                thread::sleep(Duration::from_millis(250));
+        let error = match add(id) {
+            AddAttempt::Added(ctrl) => return Ok(ctrl),
+            AddAttempt::Recorded => {
+                id = next()?;
+                continue;
             }
-            Err(e) => {
-                return Err(format!(
-                    "create ublk device (is ublk_drv loaded, and are we root?): {e}"
-                ));
-            }
+            AddAttempt::Fatal(error) => return Err(error),
+            AddAttempt::Failed(error) => error,
+        };
+        attempts += 1;
+        if held(id) {
+            id = next()?;
+        }
+        if id > devices::MAX_ID {
+            return Err("limit: no ublk id left in this run; restart the node".into());
+        }
+        if now() >= deadline || attempts >= 41 {
+            return Err(error);
+        }
+        wait(Duration::from_millis(250));
+    }
+}
+
+fn target_detach(node: &Node<UringDevice>, entry: &Entry) {
+    node.runtime.send(Input::Detach {
+        volume: entry.volume.clone(),
+        generation: entry.generation,
+    });
+    // Acknowledge the captured generation before stopping FETCHes: pending ops fail first.
+    while let Ok(output) = entry.answers.lock().expect("detach answers").recv() {
+        if matches!(output, Output::Detached { .. }) {
+            break;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_device(
     c: &NodeConfig,
-    slot: &Slot,
-    attached: &Attached,
-    (volume, size, proof): (&str, u64, VerifiedHandoff),
-    efd: Arc<EventFd>,
+    node: &Arc<Node<UringDevice>>,
+    entry: &Arc<Entry>,
+    size: u64,
+    records: Arc<Records>,
+    asynchronous: bool,
     reply: &mpsc::Sender<String>,
     add_by: Instant,
 ) -> Result<(), String> {
-    let clock = slot
-        .lock()
-        .expect("slot")
-        .as_ref()
-        .ok_or("engine unavailable")?
-        .engine
-        .clock_domain()
-        .clone();
-    let ctrl = add_device(c, add_by, &clock)?;
+    let ctrl = add_device(c, &node.runtime, &records, entry, add_by, asynchronous)?;
+    let result = run_device_target(c, node, entry, size, &ctrl, reply);
+    target_detach(node, entry);
+    node.purge(entry.generation);
+    // This is the owning device thread. Older kernels delete on a separate outside-lock worker.
+    devices::delete(ctrl, records, asynchronous);
+    let was_running = entry.data.lock().expect("entry").held.is_some();
+    node.device_ended(entry, was_running);
+    node.runtime.report();
+    result
+}
+
+fn run_device_target(
+    c: &NodeConfig,
+    node: &Arc<Node<UringDevice>>,
+    entry: &Arc<Entry>,
+    size: u64,
+    ctrl: &UblkCtrl,
+    reply: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let info = ctrl.dev_info();
+    let mut wakes = Vec::new();
+    let mut staging = Vec::new();
+    // Fallible allocation belongs before run_target, including AUTO_BUF_REG staging.
+    for _ in 0..info.nr_hw_queues {
+        wakes.push(Arc::new(
+            EventFd::new().map_err(|e| format!("queue eventfd: {e}"))?,
+        ));
+        staging.push(Mutex::new(if c.zero_copy {
+            Some(
+                Staging::new(info.queue_depth as usize, info.max_io_buf_bytes as usize)
+                    .map_err(|e| format!("staging: {e}"))?,
+            )
+        } else {
+            None
+        }));
+    }
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let (fd, holding, cluster_size) = {
+        let mut core = node.core.lock().expect("engine");
+        core.add_arrivals(entry.generation, arrivals.clone());
+        (
+            core.device().as_raw_fd(),
+            !c.sync_commits && core.service().holding(),
+            core.cluster_size(),
+        )
+    };
+    let shared = Arc::new(Shared {
+        node: node.clone(),
+        fd,
+        device: c.device.clone(),
+        staged: AtomicBool::new(false),
+        live: entry.live.clone(),
+        volume: entry.volume.clone(),
+        generation: entry.generation,
+        verify: !c.no_verify,
+        poll: Duration::from_micros(c.poll_us),
+        defer_taskrun: c.defer_taskrun,
+        wakes,
+        holding,
+        cluster_size,
+        arrivals,
+        stop: AtomicBool::new(false),
+        exit_count: Mutex::new(0),
+        exit_changed: std::sync::Condvar::new(),
+        queue_stop: entry.stop.clone(),
+        staging,
+    });
+    let initialized = Arc::new(AtomicBool::new(false));
+    let init = initialized.clone();
     let tgt_init = move |dev: &mut UblkDev| {
         let max = dev.dev_info.max_io_buf_bytes;
         dev.tgt.dev_size = size;
         dev.tgt.params = sys::ublk_params {
             types: sys::UBLK_PARAM_TYPE_BASIC,
             basic: sys::ublk_param_basic {
-                // No volatile cache: a completed write is durable on the whole ISR.
                 attrs: 0,
                 logical_bs_shift: 12,
                 physical_bs_shift: 12,
@@ -1041,146 +1128,125 @@ fn run_device(
             },
             ..Default::default()
         };
+        init.store(true, Ordering::SeqCst);
         Ok(())
     };
-    // The queue threads share the engine while the device runs; the main thread gets it back
-    // after.
-    let Some(Parts {
-        mut engine,
-        inputs,
-        sender,
-    }) = slot.lock().expect("slot").take()
-    else {
-        return Err("the engine is not with the main thread".into());
-    };
-    // The queue threads pump the engine when the store's device signals a commit done (the
-    // node's eventfd, queue 0's wake-up), so commits need not block them.
-    engine.set_async_commits(!c.sync_commits);
-    if let Some(us) = c.gather_us {
-        engine.set_commit_gather(Duration::from_micros(us));
-    }
-    if let Some(mib) = c.commit_target_mib {
-        engine.set_commit_target_bytes(mib << 20);
-    }
-    // Read after every engine setting above (docs/issues/10, S3). A new counter per device: a count
-    // left by a device that stopped mid-copy cannot hold the next one's commits.
-    let (holding, cluster_size) = (engine.holding(), engine.cluster_size());
-    let arrivals = Arc::new(AtomicUsize::new(0));
-    engine.set_arrivals(arrivals.clone());
-    let mut wakes = vec![efd];
-    for _ in 1..c.queues {
-        wakes.push(Arc::new(
-            EventFd::new().map_err(|e| format!("eventfd: {e}"))?,
-        ));
-    }
-    let verify = !c.no_verify;
-    if !verify {
-        eprintln!("flaminio-io: EXPERIMENT: local reads are not checked against their checksums");
-    }
-    let shared = Arc::new(Shared {
-        fd: engine.device().as_raw_fd(),
-        device: c.device.clone(),
-        staged: AtomicBool::new(false),
-        live: Arc::new(AtomicBool::new(false)),
-        engine: Mutex::new(engine),
-        inputs: Mutex::new(inputs),
-        sender,
-        waiters: Mutex::new(HashMap::new()),
-        next_op: AtomicU64::new(1),
-        volume: volume.to_string(),
-        dev_id: ctrl.dev_info().dev_id as i32,
-        verify,
-        poll: Duration::from_micros(c.poll_us),
-        defer_taskrun: c.defer_taskrun,
-        wakes,
-        holding,
-        cluster_size,
-        arrivals,
-    });
     let (qshared, zero_copy) = (shared.clone(), c.zero_copy);
     let queue = move |qid: u16, dev: &UblkDev| {
-        let observer = qshared
-            .engine
-            .lock()
-            .expect("engine")
-            .clock_domain()
-            .observer();
+        let _exit = QueueExit(qshared.clone());
+        let observer = qshared.node.runtime.clock.observer();
         let ctx = EngineCtx {
             observer: RefCell::new(observer),
             shared: qshared.clone(),
             qid,
             due: Cell::new(false),
             staging: Cell::new(0),
-            gather: std::cell::OnceCell::new(),
         };
         if let Err(e) = serve_with(qid, dev, &ctx, zero_copy) {
-            eprintln!("flaminio-io: queue {qid} stopped: {e}");
+            // start_dev must learn about task-ring/UblkQueue setup failures in both modes.
+            dev.notify_buffer_registration_complete(true);
+            eprintln!("flaminio-io: {} queue {qid} stopped: {e}", qshared.volume);
         }
     };
-    let (ready_reply, ready_attached, ready_vol) = (
+    let (ready_shared, ready_node, ready_entry, ready_reply, sync_commits) = (
+        shared.clone(),
+        node.clone(),
+        entry.clone(),
         Mutex::new(reply.clone()),
-        attached.clone(),
-        volume.to_string(),
+        c.sync_commits,
     );
-    let ready_shared = shared.clone();
     let ready = move |ctrl: &UblkCtrl| {
-        let permit = ready_shared
-            .engine
-            .lock()
-            .expect("engine")
-            .attachment_permit(&ready_vol, &proof);
-        let Some(permit) = permit else {
-            let id = ctrl.dev_info().dev_id as i32;
-            thread::spawn(move || {
-                let _ = UblkCtrl::new_simple(id).and_then(|c| c.kill_dev());
-            });
-            let _ = ready_reply
-                .lock()
-                .expect("reply")
-                .send("error: target lost authority while starting device".into());
-            return;
-        };
         let path = ctrl.get_bdev_path();
-        let id = ctrl.dev_info().dev_id as i32;
-        println!(
-            "flaminio-io: serving {} MiB at {path} (ublk id {id})",
-            size >> 20
-        );
-        ready_shared.live.store(true, Ordering::SeqCst);
-        *ready_attached.lock().expect("attached") = Some(LiveDevice {
-            volume: ready_vol.clone(),
-            id,
-            proof: proof.clone(),
-            live: ready_shared.live.clone(),
-            engine: Arc::downgrade(&(ready_shared.clone() as Arc<dyn EngineAccess>)),
+        let id = ctrl.dev_info().dev_id;
+        let deadline = Instant::now() + START_LIMIT;
+        let held = loop {
+            match devices::HeldDevice::open(
+                std::path::Path::new(&path),
+                std::path::Path::new("/sys/class/block"),
+                id,
+            ) {
+                Ok(held) => break Ok(held),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => break Err(format!("open held ublk identity: {e}")),
+            }
+        };
+        let ready = held.and_then(|held| {
+            ready_node
+                .running(&ready_entry, held, sync_commits)
+                .ok_or_else(|| "target lost authority while starting device".to_string())
         });
-        permit.consume();
-        let _ = ready_reply
-            .lock()
-            .expect("reply")
-            .send(format!("ok {path}"));
+        match ready {
+            Ok(permit) => {
+                permit.consume();
+                let _ = ready_reply
+                    .lock()
+                    .expect("reply")
+                    .send(format!("ok {path}"));
+                eprintln!(
+                    "flaminio-io: serving {} MiB at {path}, generation {}",
+                    size >> 20,
+                    ready_entry.generation
+                );
+                let _ = ready_entry.stops.lock().expect("device stop").recv();
+                {
+                    let mut data = ready_entry.data.lock().expect("entry");
+                    Entry::stopping(&mut data);
+                    ready_entry.live.store(false, Ordering::SeqCst);
+                }
+            }
+            Err(e) => {
+                let _ = ready_reply
+                    .lock()
+                    .expect("reply")
+                    .send(format!("error: {}: {e}", ready_entry.volume));
+            }
+        }
+        target_detach(&ready_node, &ready_entry);
+        if let Err(e) = ctrl.kill_dev() {
+            eprintln!("flaminio-io: stop ublk {id}: {e}");
+        }
+        // Normal shutdown lets tag futures drain actual CQEs and release plans as before.
+        for wake in &ready_shared.wakes {
+            wake.signal();
+        }
     };
     let result = ctrl
         .run_target(tgt_init, queue, ready)
         .map_err(|e| format!("ublk: {e}"));
-    // Every queue thread has ended: hand the engine back, whatever happened to the device.
-    let Ok(shared) = Arc::try_unwrap(shared) else {
-        return Err("a queue thread still holds the engine".into());
-    };
-    let mut engine = shared.engine.into_inner().expect("engine");
-    engine.set_async_commits(false);
-    *slot.lock().expect("slot") = Some(Parts {
-        engine,
-        inputs: shared.inputs.into_inner().expect("inputs"),
-        sender: shared.sender,
-    });
-    result?;
-    eprintln!("flaminio-io: {volume} detached; serving replicas");
-    Ok(())
+    if result.is_err() {
+        target_detach(node, entry);
+        // run_target loses its JoinHandles on start_dev failure. Every actual queue closure
+        // reports its exit after dropping its executor/ring work, before deletion is allowed.
+        let expected = if initialized.load(Ordering::SeqCst) {
+            usize::from(info.nr_hw_queues) * usize::from(ctrl.io_threads_per_queue())
+        } else {
+            0
+        };
+        stop_failed_queues(&shared, expected, || {
+            let _ = ctrl.kill_dev();
+        });
+    }
+    result.map(|_| ())
 }
 
-/// Serves one ublk queue on this thread: its tag tasks, its wake-ups, and on queue 0 the
-/// engine's ticks.
+fn stop_failed_queues<D: BlockDevice>(shared: &Shared<D>, expected: usize, kill: impl FnOnce()) {
+    shared.stop.store(true, Ordering::SeqCst);
+    for wake in &shared.wakes {
+        wake.signal();
+    }
+    kill();
+    let count = shared.exit_count.lock().expect("queue exits");
+    drop(
+        shared
+            .exit_changed
+            .wait_while(count, |count| *count < expected)
+            .expect("queue exit wait"),
+    );
+}
+
+/// Serves one ublk queue on this thread: its tag tasks and its own completion wake-ups.
 fn serve_with(qid: u16, dev: &UblkDev, ctx: &EngineCtx, zero_copy: bool) -> Result<(), String> {
     if ctx.shared.defer_taskrun {
         // The queue's ring, as libublk would build it (its sizes), plus SINGLE_ISSUER and
@@ -1212,8 +1278,13 @@ fn serve_with(qid: u16, dev: &UblkDev, ctx: &EngineCtx, zero_copy: bool) -> Resu
         eprintln!(
             "flaminio-io: zero copy: local reads go straight into the requests, not verified"
         );
-        let staging =
-            Rc::new(Staging::new(depth as usize, buf_bytes).map_err(|e| format!("staging: {e}"))?);
+        let staging = Rc::new(
+            ctx.shared.staging[qid as usize]
+                .lock()
+                .expect("staging")
+                .take()
+                .ok_or("queue staging already taken")?,
+        );
         for tag in 0..depth {
             let (q, staging) = (q.clone(), staging.clone());
             tasks.push(exe.spawn(async move {
@@ -1239,7 +1310,11 @@ fn serve_with(qid: u16, dev: &UblkDev, ctx: &EngineCtx, zero_copy: bool) -> Resu
             }));
         }
     }
-    // Other threads' inputs, and completions of this queue's operations that another thread
+    if zero_copy {
+        // The vendored libublk waits in AUTO_BUF_REG mode too. All fallible setup is done.
+        dev.notify_buffer_registration_complete(false);
+    }
+    // Completions of this queue's operations that another thread
     // delivered: wait for the queue's eventfd to become readable on this ring.
     let efd = ctx.shared.wakes[qid as usize].clone();
     let _waker = {
@@ -1254,51 +1329,6 @@ fn serve_with(qid: u16, dev: &UblkDev, ctx: &EngineCtx, zero_copy: bool) -> Resu
             }
         })
     };
-    // A commit waiting for writes to gather: pump when its wait ends. A timeout per wait, each
-    // in its own task, so that a short wait never queues behind a long one (docs/issues/10).
-    let (gather_tx, gather_rx) = smol::channel::unbounded::<Instant>();
-    let _ = ctx.gather.set(gather_tx);
-    let _gather = {
-        // A weak handle: a task of the executor holding it strongly would keep the executor,
-        // and every task's queue handle, alive past the device (`UblkQueue::drop` unmaps the
-        // device's command buffer, which deleting the device waits for).
-        let (q, timers) = (q.clone(), Rc::downgrade(&exe));
-        exe.spawn(async move {
-            while let Ok(at) = gather_rx.recv().await {
-                let Some(d) = at
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                else {
-                    ctx.pump();
-                    continue;
-                };
-                let Some(timers) = timers.upgrade() else {
-                    break;
-                };
-                let q = q.clone();
-                timers
-                    .spawn(async move {
-                        let ts = types::Timespec::new()
-                            .sec(d.as_secs())
-                            .nsec(d.subsec_nanos());
-                        let _ = q.ublk_submit_sqe(opcode::Timeout::new(&ts).build()).await;
-                        ctx.pump();
-                    })
-                    .detach();
-            }
-        })
-    };
-    // Timeouts, heartbeats and leases: a turn every 10 ms, on queue 0.
-    let _ticker = (qid == 0).then(|| {
-        let q = q.clone();
-        exe.spawn(async move {
-            let ts = types::Timespec::new().nsec(10_000_000);
-            loop {
-                let _ = q.ublk_submit_sqe(opcode::Timeout::new(&ts).build()).await;
-                ctx.pump_with(true);
-            }
-        })
-    });
     let runner = exe.clone();
     let result = smol::block_on(exe.run(async move {
         // Run the tasks until they wait, then pump what they submitted, which can wake them.
@@ -1309,7 +1339,10 @@ fn serve_with(qid: u16, dev: &UblkDev, ctx: &EngineCtx, zero_copy: bool) -> Resu
             }
         };
         let is_done = || tasks.iter().all(|t| t.is_finished());
-        event_loop(&q, ctx.shared.poll, run_ops, is_done).await
+        event_loop(&q, ctx.shared.poll, run_ops, is_done, || {
+            ctx.shared.stop.load(Ordering::SeqCst)
+        })
+        .await
     }));
     result.map_err(|e| format!("event loop: {e}"))
 }
@@ -1772,7 +1805,10 @@ async fn fast_read_zc<Q: QueueIo, D: BlockDevice>(
     offset: u64,
     len: u64,
 ) -> bool {
-    let Some(fast) = ctx.engine().try_fast_read(&ctx.shared.volume, offset, len) else {
+    let Some(fast) =
+        ctx.engine()
+            .try_fast_read(&ctx.shared.volume, ctx.shared.generation, offset, len)
+    else {
         return false;
     };
     let mut ok = true;
@@ -1791,7 +1827,9 @@ async fn fast_read_zc<Q: QueueIo, D: BlockDevice>(
             break;
         }
     }
-    let served = ctx.engine().finish_fast_read(&ctx.shared.volume, fast, ok);
+    let served = ctx
+        .engine()
+        .finish_fast_read(&ctx.shared.volume, ctx.shared.generation, fast, ok);
     ctx.pump();
     if let Some(permit) = served {
         permit.consume();
@@ -1810,7 +1848,10 @@ async fn fast_read_copy<Q: QueueIo, D: BlockDevice>(
     offset: u64,
     len: u64,
 ) -> bool {
-    let Some(fast) = ctx.engine().try_fast_read(&ctx.shared.volume, offset, len) else {
+    let Some(fast) =
+        ctx.engine()
+            .try_fast_read(&ctx.shared.volume, ctx.shared.generation, offset, len)
+    else {
         return false;
     };
     let mut ok = true;
@@ -1868,7 +1909,9 @@ async fn fast_read_copy<Q: QueueIo, D: BlockDevice>(
     for (plan, _, _) in plans {
         ctx.engine().finish_plan(plan);
     }
-    let served = ctx.engine().finish_fast_read(&ctx.shared.volume, fast, ok);
+    let served = ctx
+        .engine()
+        .finish_fast_read(&ctx.shared.volume, ctx.shared.generation, fast, ok);
     ctx.pump();
     if let Some(permit) = served {
         permit.consume();
@@ -1887,13 +1930,20 @@ async fn event_loop(
     poll: Duration,
     run_ops: impl Fn(),
     is_done: impl Fn() -> bool,
+    stopped: impl Fn() -> bool,
 ) -> Result<(), UblkError> {
     use libublk::uring_async::{
         ublk_reap_io_events_with_update_queue, ublk_wake_task, uring_poll_io_fn,
     };
+    if stopped() {
+        return Ok(());
+    }
     run_ops();
     let mut last = Instant::now();
     loop {
+        if stopped() {
+            break;
+        }
         let spinning = !poll.is_zero() && last.elapsed() < poll;
         // Submit what the tasks queued; wait for a completion only when not spinning.
         let polled = if spinning {
@@ -1916,7 +1966,7 @@ async fn event_loop(
         } else if spinning {
             std::hint::spin_loop();
         }
-        if (aborted || failed) && is_done() {
+        if stopped() || ((aborted || failed) && is_done()) {
             break;
         }
     }
@@ -1925,7 +1975,7 @@ async fn event_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::Arrival;
+    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -1944,6 +1994,219 @@ mod tests {
         let none = false.then(|| Arrival::new(&n));
         assert!(none.is_none());
         assert_eq!(n.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn allocation_uses_kernel_ownership_paces_all_failures_and_burns_only_tried_ids() {
+        for held in [false, true] {
+            let fixture = crate::test_support::Fixture::new();
+            let runtime = Runtime::new(
+                fixture.engine.clock_domain().clone(),
+                fixture.tx,
+                Arc::new(|| {}),
+                "01234567-89ab-cdef-0123-456789abcdef".into(),
+                1,
+                "fl-a".into(),
+                8,
+                Default::default(),
+                10,
+            );
+            let base = Instant::now();
+            let elapsed = Cell::new(Duration::ZERO);
+            let attempts = RefCell::new(Vec::new());
+            let result: Result<(), _> = paced_add(
+                || runtime.take_id(),
+                |id| {
+                    attempts.borrow_mut().push((id, elapsed.get()));
+                    AddAttempt::Failed(if held { "EOPNOTSUPP" } else { "EEXIST" }.into())
+                },
+                |_| held,
+                || base + elapsed.get(),
+                |d| elapsed.set(elapsed.get() + d),
+                base + Duration::from_secs(10),
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                if held { "EOPNOTSUPP" } else { "EEXIST" }
+            );
+            let attempts = attempts.borrow();
+            assert_eq!(attempts.len(), 41);
+            for (i, &(id, at)) in attempts.iter().enumerate() {
+                assert_eq!(id, 10 + if held { i as u32 } else { 0 });
+                assert_eq!(at, Duration::from_millis(250 * i as u64));
+            }
+            assert_eq!(runtime.take_id().unwrap(), if held { 52 } else { 11 });
+        }
+    }
+
+    #[test]
+    fn allocation_ceiling_precedes_deadline_and_wait_even_on_the_forty_first_add() {
+        for (start, succeeds) in [
+            (devices::MAX_ID, false),
+            (devices::MAX_ID - 40, false),
+            (devices::MAX_ID, true),
+            (devices::MAX_ID + 1, false),
+        ] {
+            let fixture = crate::test_support::Fixture::new();
+            let runtime = Runtime::new(
+                fixture.engine.clock_domain().clone(),
+                fixture.tx,
+                Arc::new(|| {}),
+                "01234567-89ab-cdef-0123-456789abcdef".into(),
+                1,
+                "fl-a".into(),
+                8,
+                Default::default(),
+                start,
+            );
+            let base = Instant::now();
+            let elapsed = Cell::new(Duration::ZERO);
+            let attempts = RefCell::new(Vec::new());
+            let result = paced_add(
+                || runtime.take_id(),
+                |id| {
+                    attempts.borrow_mut().push(id);
+                    if succeeds {
+                        AddAttempt::Added(id)
+                    } else {
+                        AddAttempt::Failed("last add error".into())
+                    }
+                },
+                |_| true,
+                || base + elapsed.get(),
+                |d| elapsed.set(elapsed.get() + d),
+                base + Duration::from_secs(10),
+            );
+            if succeeds {
+                assert_eq!(result.unwrap(), devices::MAX_ID);
+            } else {
+                assert!(result.unwrap_err().starts_with("limit: no ublk id left"));
+            }
+            assert!(attempts.borrow().iter().all(|id| *id <= devices::MAX_ID));
+            assert_eq!(
+                elapsed.get(),
+                if start == devices::MAX_ID - 40 {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::ZERO
+                }
+            );
+            for _ in 0..3 {
+                assert!(
+                    runtime
+                        .take_id()
+                        .unwrap_err()
+                        .starts_with("limit: no ublk id left")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allocation_skips_existing_records_and_never_asks_kernel_about_unattempted_adds() {
+        let next = Cell::new(0u32);
+        let adds = RefCell::new(Vec::new());
+        let gets = RefCell::new(Vec::new());
+        let base = Instant::now();
+        let id = paced_add(
+            || {
+                let id = next.get();
+                next.set(id + 1);
+                Ok(id)
+            },
+            |id| {
+                if id < 3 {
+                    AddAttempt::Recorded
+                } else {
+                    adds.borrow_mut().push(id);
+                    AddAttempt::Added(id)
+                }
+            },
+            |id| {
+                gets.borrow_mut().push(id);
+                false
+            },
+            || base,
+            |_| panic!("a record collision or successful add must not sleep"),
+            base,
+        )
+        .unwrap();
+        assert_eq!(id, 3);
+        assert_eq!(*adds.borrow(), [3]);
+        assert!(gets.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_never_begun_queued_attach_answers_and_releases_its_own_reservation() {
+        let fixture = crate::test_support::Fixture::new();
+        let runtime = Runtime::new(
+            fixture.engine.clock_domain().clone(),
+            fixture.tx,
+            Arc::new(|| {}),
+            "01234567-89ab-cdef-0123-456789abcdef".into(),
+            1,
+            "fl-a".into(),
+            2,
+            Default::default(),
+            0,
+        );
+        let stalled = runtime.reserve("v", fixture.proof).unwrap();
+        let mut queued = runtime
+            .reserve(
+                "w",
+                crate::test_support::proof("w", 5, &crate::test_support::NONCE),
+            )
+            .unwrap();
+        let (reply, answer) = mpsc::channel();
+        assert!(begin_attachment(&mut queued, &reply, Instant::now()).is_none());
+        assert_eq!(
+            answer.try_recv().unwrap(),
+            "error: w: its caller's time ran out before it could begin"
+        );
+        assert!(!queued.begun);
+        drop(queued);
+        assert_eq!(runtime.list(), "ok limit 2 v starting");
+        assert!(
+            fixture.rx.try_recv().is_err(),
+            "expired request must never reach metadata/engine"
+        );
+        drop(stalled);
+        assert_eq!(runtime.list(), "ok limit 2");
+    }
+
+    #[test]
+    fn an_unheld_final_id_retries_until_deadline_then_all_later_attaches_refuse() {
+        let next = Cell::new(devices::MAX_ID);
+        let base = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let attempts = Cell::new(0);
+        let take = || {
+            let id = next.get();
+            if id > devices::MAX_ID {
+                Err("limit: no ublk id left in this run; restart the node".into())
+            } else {
+                next.set(id + 1);
+                Ok(id)
+            }
+        };
+        let result: Result<(), String> = paced_add(
+            take,
+            |id| {
+                assert_eq!(id, devices::MAX_ID);
+                attempts.set(attempts.get() + 1);
+                AddAttempt::Failed("unheld failure".into())
+            },
+            |_| false,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+            base + Duration::from_secs(10),
+        );
+        assert_eq!(result.unwrap_err(), "unheld failure");
+        assert_eq!(attempts.get(), 41);
+        assert_eq!(elapsed.get(), Duration::from_secs(10));
+        for _ in 0..3 {
+            assert!(take().unwrap_err().starts_with("limit:"));
+        }
     }
 }
 
@@ -2006,18 +2269,28 @@ mod clock_acceptance {
         let domain = f.engine.clock_domain().clone();
         let observer = domain.observer();
         let arrivals = Arc::new(AtomicUsize::new(0));
+        let eventfd = Arc::new(EventFd::new().unwrap());
+        let runtime = Runtime::new(
+            domain,
+            f.tx,
+            Arc::new(|| {}),
+            "01234567-89ab-cdef-0123-456789abcdef".into(),
+            1,
+            "fl-a".into(),
+            8,
+            Default::default(),
+            0,
+        );
+        let node = Arc::new(Node::new(f.engine, runtime, eventfd));
+        let (queue_stop, _stops) = mpsc::channel();
         let shared = Arc::new(Shared {
-            engine: Mutex::new(f.engine),
-            inputs: Mutex::new(f.rx),
-            sender: f.tx,
+            generation: 1,
+            node,
             fd: -1,
             device: "memory".into(),
             staged: AtomicBool::new(false),
             live: Arc::new(AtomicBool::new(true)),
-            waiters: Mutex::new(HashMap::new()),
-            next_op: AtomicU64::new(1000),
             volume: "v".into(),
-            dev_id: -1,
             verify: true,
             poll: Duration::ZERO,
             defer_taskrun: false,
@@ -2025,6 +2298,11 @@ mod clock_acceptance {
             holding: false,
             cluster_size: 65536,
             arrivals,
+            stop: AtomicBool::new(false),
+            exit_count: Mutex::new(0),
+            exit_changed: std::sync::Condvar::new(),
+            queue_stop,
+            staging: Vec::new(),
         });
         (
             EngineCtx {
@@ -2033,10 +2311,64 @@ mod clock_acceptance {
                 qid: 0,
                 due: Cell::new(false),
                 staging: Cell::new(0),
-                gather: std::cell::OnceCell::new(),
             },
             f.clock,
         )
+    }
+
+    #[test]
+    fn failed_queue_cleanup_stops_wakes_kills_then_waits_for_every_actual_exit_before_delete() {
+        // This exercises the shared failure cleanup with real queue exit guards/threads.
+        // Injecting libublk's pre-loop/set_params/start failures remains a kernel gate.
+        for expected in [0, 2] {
+            let (ctx, _clock) = context();
+            let shared = ctx.shared.clone();
+            let mut releases = Vec::new();
+            let mut queues = Vec::new();
+            let (ready, ready_rx) = mpsc::channel();
+            for _ in 0..expected {
+                let (release, rx) = mpsc::channel();
+                releases.push(release);
+                let shared = shared.clone();
+                let ready = ready.clone();
+                queues.push(thread::spawn(move || {
+                    let _exit = QueueExit(shared);
+                    ready.send(()).unwrap();
+                    rx.recv().unwrap();
+                }));
+            }
+            for _ in 0..expected {
+                ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let worker_shared = shared.clone();
+            let (killed, kill_rx) = mpsc::channel();
+            let (deleted, delete_rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                stop_failed_queues(&worker_shared, expected, || {
+                    assert!(worker_shared.stop.load(Ordering::SeqCst));
+                    assert!(worker_shared.wakes[0].drain());
+                    assert!(worker_shared.node.core.try_lock().is_ok());
+                    assert!(worker_shared.node.runtime.registry.try_lock().is_ok());
+                    killed.send(()).unwrap();
+                });
+                assert_eq!(*worker_shared.exit_count.lock().unwrap(), expected);
+                deleted.send(()).unwrap();
+            });
+            kill_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if expected > 0 {
+                assert!(delete_rx.try_recv().is_err());
+                releases.remove(0).send(()).unwrap();
+                queues.remove(0).join().unwrap();
+                assert!(
+                    delete_rx.try_recv().is_err(),
+                    "one queue still owns its ring/buffers"
+                );
+                releases.remove(0).send(()).unwrap();
+                queues.remove(0).join().unwrap();
+            }
+            delete_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.join().unwrap();
+        }
     }
     fn drive<F: Future<Output = Result<(), UblkError>> + ?Sized>(
         mut f: Pin<&mut F>,
@@ -2067,7 +2399,8 @@ mod clock_acceptance {
         );
         assert!(
             !ctx.shared
-                .engine
+                .node
+                .core
                 .lock()
                 .unwrap()
                 .clock_domain()
@@ -2080,7 +2413,7 @@ mod clock_acceptance {
             Ok(Event::Done(Err(IoError::ClockQuarantined)))
         ));
         assert!(rx.try_recv().is_err(), "exactly one completion");
-        assert!(ctx.shared.waiters.lock().unwrap().is_empty());
+        assert!(ctx.shared.node.core.lock().unwrap().no_routes());
     }
 
     #[test]
@@ -2125,7 +2458,8 @@ mod clock_acceptance {
             assert!(poll(work.as_mut()).is_pending());
             assert!(
                 !ctx.shared
-                    .engine
+                    .node
+                    .core
                     .lock()
                     .unwrap()
                     .clock_domain()
@@ -2134,7 +2468,7 @@ mod clock_acceptance {
             );
             drive(work.as_mut(), &ctx);
             assert_eq!(*q.delivered.borrow(), [-libc::EIO]);
-            assert!(ctx.shared.waiters.lock().unwrap().is_empty());
+            assert!(ctx.shared.node.core.lock().unwrap().no_routes());
         }
     }
 
@@ -2349,6 +2683,7 @@ mod clock_acceptance {
         {
             let mut e = ctx.engine();
             e.handle(Input::Io {
+                generation: 1,
                 volume: "v".into(),
                 op: 101,
                 io: Io::Write {
@@ -2386,9 +2721,9 @@ mod clock_acceptance {
     fn fast_completion_revalidates_exact_lease_boundary_without_a_ticker() {
         for us in [4_999_999, 5_000_000, 5_000_001] {
             let mut f = Fixture::new();
-            let fast = f.engine.try_fast_read("v", 0, 4096).unwrap();
+            let fast = f.engine.try_fast_read("v", 1, 0, 4096).unwrap();
             f.clock.ns.store(us * 1000, Ordering::SeqCst);
-            let permit = f.engine.finish_fast_read("v", fast, true);
+            let permit = f.engine.finish_fast_read("v", 1, fast, true);
             assert_eq!(
                 permit.is_some(),
                 us < 5_000_000,
@@ -2399,7 +2734,7 @@ mod clock_acceptance {
     #[test]
     fn quarantine_preserves_real_store_pins_until_the_planned_read_finishes() {
         let mut f = Fixture::new();
-        let fast = f.engine.try_fast_read("v", 0, 4096).unwrap();
+        let fast = f.engine.try_fast_read("v", 1, 0, 4096).unwrap();
         let mut bytes = vec![0; 4096];
         let plan = f.engine.plan_fast_read(&fast, 0, &mut bytes).unwrap();
         assert!(!plan.reads().is_empty());
@@ -2450,7 +2785,10 @@ mod clock_acceptance {
             ("v", "fl-a", NONCE),
         ] {
             let mut f = Fixture::new();
-            f.engine.handle(Input::Detach { volume: "v".into() });
+            f.engine.handle(Input::Detach {
+                generation: 1,
+                volume: "v".into(),
+            });
             f.drain();
             let before = f.engine.service().store().chunks();
             // Every envelope and nested capability has a valid signature/digest. Epoch6
@@ -2460,6 +2798,7 @@ mod clock_acceptance {
                 .verify_handoff(&token, &handoff, &nonce, Purpose::Normal)
                 .unwrap();
             f.engine.handle(Input::Attach {
+                generation: 1,
                 volume: "v".into(),
                 proof,
             });

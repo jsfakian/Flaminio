@@ -18,6 +18,11 @@ pub struct Staging {
     borrowed: Vec<Cell<bool>>,
 }
 
+// SAFETY: the mapping and its owned fd remain valid when moved to another thread. Cell's
+// exclusive-owner discipline is preserved: Staging is Send, never Sync, and moving it cannot
+// coexist with a borrowed slot or a future that borrows it for an in-flight submission.
+unsafe impl Send for Staging {}
+
 impl Staging {
     pub fn new(slots: usize, slot: usize) -> io::Result<Self> {
         let len = slots

@@ -207,7 +207,7 @@ make meta-smoke      # register nodes, create and attach a volume, lose one then
 make deploy                       # build flaminio-io on fl-a and fl-b
 FORMAT=1 make node-up             # both nodes serve replicas (FORMAT=1 reformats the data disks)
 make vol-create                   # vol1: 16 GiB, RF 2, placed by the metadata service
-make vol-attach VM=a              # fl-a becomes vol1's target: /dev/ublkb1
+make vol-attach VM=a              # fl-a becomes vol1's target; prints its allocated device path
 make vol-show                     # epoch, target, ISR per chunk
 make node-fault                   # verified writes through a replica restart, then failover
 ```
@@ -215,7 +215,7 @@ make node-fault                   # verified writes through a replica restart, t
 A node is `flaminio-io node` as the systemd unit `flaminio-node`:
 - it replicates on port 7411 of the overlay, over mutual TLS with the identities in
   `/etc/flaminio/pki`;
-- a volume target serves ublk id 1 (`/dev/ublkb1`); legacy MVP id-0 startup paths now refuse;
+- each volume target gets a distinct allocated `/dev/ublkbN`; legacy MVP startup paths refuse;
 - `vol attach` preflights the target's healthy challenge before detach/metadata effects, then
   performs the explicit administrator metadata placement. The guest helper fetches its current
   challenge and uses its own agent certificate for a fresh only-if-target Attach with that nonce.
@@ -229,6 +229,40 @@ A node is `flaminio-io node` as the systemd unit `flaminio-node`:
   produce an explicit timeout/error; status cannot authorize adoption or unconditional detach.
   Metadata placement and agent credentials stay separate; no credentials are passed in host
   ENV_VARS. Replicas keep their durable state.
+
+### Multiple volumes and persistent node state (#15)
+
+The current runtime takes `--max-volumes 1..16` (default 8), passed by `node.sh` as
+`MAX_VOLUMES`, and `--state-dir` (default `/var/lib/flaminio`, `STATE_DIR` in the script).
+Persist this directory across process and host restarts; its `epochs/VOLUME` marks must not be
+removed when a volume is detached or recreated. The directory is mode 0700 and owned by the
+node user. Mark persistence runs outside the engine lock and precedes every new target Hello.
+
+The shared engine worker runs with or without devices. Every device has its own generation,
+queues and wake; a stopping entry retains its slot and held device fd until final detach.
+Root-only `list`, `status VOLUME` and `device-info VOLUME` inspect the entries. Device-info
+includes verified FirstEpoch, host boot UUID, process instance, attachment generation,
+device rdev and diskseq. `detach-device` compares the complete expected lifetime atomically;
+its conditional CSI cleanup client is #79's later work.
+
+Direct-mode records live under root-owned mode-0700 `/run/flaminio/ublk`, protected by an
+exclusive flock. `node.sh down` refuses mounted recorded devices, stops the unit, then runs
+`flaminio-io cleanup`. Cleanup acts only on recorded, dead devices with matching returned
+kernel fields, and leaves unknown or mismatched devices alone. Records are separate from
+persistent epoch marks. A clock-quarantined process still requires operator restart.
+
+On an admitted physical deployment, `make multi-vol VOL2=vol2` runs distinct finite write/verify
+rounds with separate logs, measures at least ten minutes of overlapping completions, and
+deposes one target while the other continues. `make node-fault OTHER=vol2` ends and verifies
+the other load before stopping fl-a for failover; `make node-fault-both VOL2=vol2` swaps roles.
+These commands have not been run for #15. Its held-fd/raw-block matrix, queue-failure checks,
+6.8 synchronous-delete gate and physical deletion/performance bounds remain pending.
+
+`make bench-ab A=REV B=REV` resolves both commits, builds pinned archives and uses each
+revision's script/binary. Both builds must pass clock admission. Reads precede reset-disk
+writes; repetitions alternate A/B and compare each median share of raw. The archive adapter
+binds the selected binary without changing HOME or versioned function logic. The campaign can
+take hours and reformat disks; run it only after explicit authorization and scratch-volume checks.
 
 ### A third data node, and drains (step 6)
 
@@ -360,7 +394,7 @@ It needs the nodes and vol1 from the section above, and the administrator identi
 is part of the test; running nodes are left alone. The test:
 
 1. Makes fl-a the target, waits for full ISRs, and writes `gen-1` at 1 GiB.
-2. Starts two probes on fl-a's `/dev/ublkb1`, one O_DIRECT 4 KiB operation at a time, each
+2. Starts two probes on fl-a's allocated volume device, one O_DIRECT 4 KiB operation at a time, each
    logged with its start and end time:
    - a reader at 1 GiB;
    - a writer of `writer-1`, `writer-2`, … at 2 GiB.
@@ -446,14 +480,15 @@ The driver is one binary, `flaminio-csi` ([`control/csi`](../control/csi),
     target changes nothing.
   - Unpublishing does nothing: the next attach fences the old target.
 - **Node plugin** (a DaemonSet on fl-a and fl-b). For NodeStage it:
-  1. asks the metadata service for a new epoch for its own node, as the node's agent
-     identity, which may do only that;
-  2. hands the token to `flaminio-io node` through its control socket;
-  3. formats the device with ext4 only if it carries no signature at all;
-  4. mounts it.
+  1. obtains or reuses the current daemon-bound handoff through its own agent identity;
+  2. obtains authoritative device-info, opens no-follow and checks rdev/sysfs/diskseq,
+     then repeats the complete lifetime query;
+  3. retains the checked fd through probing and ext4 formatting (only with no signature);
+  4. mounts and verifies the mounted device, leaving foreign existing mounts untouched.
 
-  A node serves one volume at a time (`MaxVolumesPerNode: 1`), so `csi-test` first detaches
-  the lab volume vol1.
+  `MaxVolumesPerNode` is the daemon's reported limit (default 8); genuine legacy discovery
+  reports 1. Restart the plugin after changing the daemon's limit. An unavailable or malformed
+  daemon response fails discovery rather than inventing a limit.
 - **Failover controller** (a Deployment on fl-w). Default is **observe-only**: NotReady plus
   missing metadata heartbeat may select candidates, but without
   `--failover-authority-config` no out-of-service taint is written (`evidence-unavailable`).
@@ -522,6 +557,9 @@ driver.
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
 | `make node-fault` | lab | 5–10 min | verified writes through a replica restart; ISR restored; failover |
+| `make node-fault-both` | admitted physical deployment | two fault runs | both volume roles through replica restart and failover |
+| `make multi-vol` | admitted physical deployment | at least 10 min plus setup | distinct verified volumes, continuous overlapping completions, isolation on deposition |
+| `make bench-ab A=REV B=REV` | admitted physical deployment | hours | pinned-build read/write shares of raw; reset-disk writes require explicit authorization |
 | `make partition-test` | lab | 3–5 min | the old target, cut off, serves no stale reads and loses no acknowledged write |
 | `make bench-pod` | lab | 10 min | reads from a pod with a Flaminio volume against the raw disk |
 | `make bench-reads` | lab | 15 min per run | `VOL` (vol1) against raw by the [performance plan](performance-plan.md)'s rules: raw reads where the volume's data is on the disk, found by tracing a read of it (bpftrace); ends with fio's check of every block. `MODE=zero-copy\|verify`, `QUEUES`, `POLL_US`, `NUMJOBS` |

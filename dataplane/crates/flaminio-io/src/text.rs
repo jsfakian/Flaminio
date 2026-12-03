@@ -1,0 +1,277 @@
+//! Bounded, inert control/identity/persistence decoders shared with fuzzing. Decoded values
+//! carry no verified handoff, device ownership, clock qualification or admission authority.
+
+pub fn valid_volume(volume: &str) -> bool {
+    let b = volume.as_bytes();
+    (1..=128).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
+}
+
+pub const MAX_ID: u32 = 1_048_575;
+
+pub fn parse_id(s: &str) -> Option<u32> {
+    if s.is_empty()
+        || s.len() > 7
+        || (s.len() > 1 && s.starts_with('0'))
+        || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok().filter(|id| *id <= MAX_ID)
+}
+
+pub fn nonzero(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().filter(|v| *v != 0)
+}
+
+pub fn canonical_boot(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+        && s.bytes().any(|b| b != b'0' && b != b'-')
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rdev {
+    pub major: u32,
+    pub minor: u32,
+}
+impl std::fmt::Display for Rdev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.major, self.minor)
+    }
+}
+impl Rdev {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (major, minor) = s.split_once(':')?;
+        let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !decimal(major) || !decimal(minor) {
+            return None;
+        }
+        Some(Self {
+            major: major.parse().ok()?,
+            minor: minor.parse().ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedInfo {
+    pub id: u32,
+    pub queues: u16,
+    pub depth: u16,
+    pub bytes: u32,
+    pub flags: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Record {
+    pub volume: String,
+    pub instance: u64,
+    pub generation: u64,
+    pub info: Option<RecordedInfo>,
+}
+impl Record {
+    // Fixed line grammar: VOLUME INSTANCE GEN [ID QUEUES DEPTH BYTES FLAGS UID GID]\n.
+    pub fn encode(&self) -> String {
+        let mut s = format!("{} {} {}", self.volume, self.instance, self.generation);
+        if let Some(i) = &self.info {
+            s.push_str(&format!(
+                " {} {} {} {} {} {} {}",
+                i.id, i.queues, i.depth, i.bytes, i.flags, i.uid, i.gid
+            ));
+        }
+        s.push('\n');
+        s
+    }
+    pub fn decode(bytes: &[u8], id: u32) -> Option<Self> {
+        if bytes.len() > 4096 || !bytes.ends_with(b"\n") {
+            return None;
+        }
+        let s = std::str::from_utf8(&bytes[..bytes.len() - 1]).ok()?;
+        let v: Vec<&str> = s.split(' ').collect();
+        if ![3, 10].contains(&v.len()) || !valid_volume(v[0]) {
+            return None;
+        }
+        let mut r = Self {
+            volume: v[0].into(),
+            instance: nonzero(v[1])?,
+            generation: nonzero(v[2])?,
+            info: None,
+        };
+        if v.len() == 10 {
+            let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if !v[3..].iter().all(|s| decimal(s)) || parse_id(v[3])? != id {
+                return None;
+            }
+            r.info = Some(RecordedInfo {
+                id,
+                queues: v[4].parse().ok()?,
+                depth: v[5].parse().ok()?,
+                bytes: v[6].parse().ok()?,
+                flags: v[7].parse().ok()?,
+                uid: v[8].parse().ok()?,
+                gid: v[9].parse().ok()?,
+            });
+            let i = r.info.as_ref()?;
+            if i.queues == 0 || i.depth == 0 || i.bytes == 0 {
+                return None;
+            }
+        }
+        Some(r)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub boot: String,
+    pub instance: u64,
+    pub generation: u64,
+    pub first_epoch: u64,
+    pub rdev: Rdev,
+    pub diskseq: u64,
+}
+impl Identity {
+    pub fn parse(words: &[&str]) -> Option<Self> {
+        if words.len() != 6 || !canonical_boot(words[0]) {
+            return None;
+        }
+        Some(Self {
+            boot: words[0].into(),
+            instance: nonzero(words[1])?,
+            generation: nonzero(words[2])?,
+            first_epoch: nonzero(words[3])?,
+            rdev: Rdev::parse(words[4])?,
+            diskseq: nonzero(words[5])?,
+        })
+    }
+}
+
+pub fn decode_epoch(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() as u64 > 21 {
+        return None;
+    }
+    let digits = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if digits.is_empty() || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Decode one bounded socket command. This validates text and arity only; attach proof
+/// verification, fresh clock observations and registry admission remain with the caller.
+pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
+    if bytes.len() > 64 << 10 {
+        return Err("oversized command".into());
+    }
+    let line = std::str::from_utf8(bytes).map_err(|_| "non-UTF8 command")?;
+    let words: Vec<_> = line.split_whitespace().collect();
+    let command = words.first().copied().unwrap_or_default();
+    let names_volume = ["attach", "detach", "detach-device", "delete", "device-info"]
+        .contains(&command)
+        || (command == "status" && words.len() > 1);
+    let error = |message: &str| match words.get(1) {
+        Some(volume) if names_volume => format!("{volume}: {message}"),
+        _ => message.to_string(),
+    };
+    if !bytes.ends_with(b"\n") {
+        return Err(error("unterminated or oversized command"));
+    }
+    if line[..line.len() - 1].contains(['\n', '\r', '\0']) {
+        return Err(error("invalid command bytes"));
+    }
+    if command.is_empty() {
+        return Err("empty command".into());
+    }
+    if names_volume && words.get(1).is_some_and(|v| !valid_volume(v)) {
+        return Err(error("invalid volume name"));
+    }
+    let valid = match words.as_slice() {
+        ["clock-status" | "attach-challenge" | "list" | "status"] => true,
+        ["detach" | "delete" | "device-info" | "status", _] => true,
+        ["detach-device", _, identity @ ..] => Identity::parse(identity).is_some(),
+        ["attach", _, token, handoff, within @ ..] if within.len() <= 1 => {
+            token.len() <= 4096
+                && handoff.len() == 179
+                && within.first().is_none_or(|s| {
+                    !s.is_empty()
+                        && s.bytes().all(|b| b.is_ascii_digit())
+                        && s.parse::<u64>().is_ok()
+                })
+        }
+        _ => false,
+    };
+    if !valid {
+        if command == "detach-device"
+            && let Some(volume) = words.get(1)
+        {
+            return Err(format!("{volume}: identity: invalid attachment identity"));
+        }
+        return Err(match words.get(1) {
+            Some(volume) if names_volume => format!("{volume}: invalid {command} arguments"),
+            _ => format!("usage: invalid {command} arguments"),
+        });
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Case {
+        value: String,
+        valid: bool,
+    }
+    #[derive(Deserialize)]
+    struct Lifetime {
+        words: Vec<String>,
+        valid: bool,
+    }
+    #[derive(Deserialize)]
+    struct Vectors {
+        ids: Vec<Case>,
+        ublk_ids: Vec<Case>,
+        lifetimes: Vec<Lifetime>,
+    }
+
+    #[test]
+    fn shared_metadata_ids_device_ids_and_lifetime_vectors() {
+        let vectors: Vectors = serde_json::from_str(include_str!(
+            "../../../../control/csi/testdata/control-text-vectors.json"
+        ))
+        .unwrap();
+        for case in vectors.ids {
+            assert_eq!(valid_volume(&case.value), case.valid, "{:?}", case.value);
+        }
+        for case in vectors.ublk_ids {
+            assert_eq!(
+                parse_id(&case.value).is_some(),
+                case.valid,
+                "{:?}",
+                case.value
+            );
+        }
+        for case in vectors.lifetimes {
+            let words: Vec<_> = case.words.iter().map(String::as_str).collect();
+            assert_eq!(
+                Identity::parse(&words).is_some(),
+                case.valid,
+                "{:?}",
+                case.words
+            );
+        }
+    }
+}

@@ -23,6 +23,12 @@ die() {
     exit 1
 }
 
+# These words are parsed by the remote shell, not by env locally.
+guest_env() { printf '%q ' "$@"; }
+valid_device() {
+    [[ $1 =~ ^/dev/ublkb(0|[1-9][0-9]{0,6})$ ]] && ((BASH_REMATCH[1] <= 1048575))
+}
+
 # Long campaigns run over the internet through a jump host: tolerate short drops (2 minutes
 # without an answer, 3 attempts to connect).
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ConnectionAttempts=3 -o ServerAliveInterval=15
@@ -152,6 +158,12 @@ vssh() {
 run_on_vm() {
     local vm=$1 script=$2
     shift 2
+    local ENV_VARS=${ENV_VARS:-}
+    if [[ $script == "$SCRIPTS/guest/node.sh" && -n ${BENCH_HASH:-} ]]; then
+        [[ $BENCH_HASH =~ ^[0-9a-f]{40}$ ]] || die "invalid benchmark commit"
+        script="$SCRIPTS/guest/bench-node.sh"
+        ENV_VARS+=" $(guest_env "BENCH_HASH=$BENCH_HASH")"
+    fi
     local args=""
     (($#)) && args=$(printf ' %q' "$@")
     cat "$SCRIPTS/guest/common.sh" "$script" | vssh "$vm" "env ${ENV_VARS:-} bash -c $(printf %q "$REMOTE_RUNNER") _$args"
@@ -164,13 +176,14 @@ run_detached() {
     local vm=$1 script=$2
     shift 2
     local unit args rc="" shown=0 out
-    unit="flaminio-$(basename "$script" .sh)-$(date +%s)"
+    unit="flaminio-$(basename "$script" .sh)-$(date +%s)-$BASHPID-$RANDOM"
     args=""
     (($#)) && args=$(printf ' %q' "$@")
     cat "$SCRIPTS/guest/common.sh" "$script" | vssh "$vm" "mkdir -p ~/.flaminio-lab && cat > ~/.flaminio-lab/$unit.sh"
-    vssh "$vm" "sudo systemd-run --quiet --unit=$unit --uid=$VM_USER --setenv=HOME=/home/$VM_USER \
-        bash -c 'cd ~; env ${ENV_VARS:-} bash ~/.flaminio-lab/$unit.sh$args > ~/.flaminio-lab/$unit.log 2>&1;
-                 echo \$? > ~/.flaminio-lab/$unit.rc'"
+    local command="cd ~; env ${ENV_VARS:-} bash ~/.flaminio-lab/$unit.sh$args > ~/.flaminio-lab/$unit.log 2>&1;
+                 echo \$? > ~/.flaminio-lab/$unit.rc"
+    vssh "$vm" "sudo systemd-run --quiet --unit=$unit --uid=$(printf %q "$VM_USER") --setenv=$(printf %q "HOME=/home/$VM_USER") \
+        bash -c $(printf %q "$command")"
     log "$vm: running $(basename "$script") as unit $unit (survives SSH drops)"
     # shellcheck disable=SC2088 # expanded by the remote shell
     local logf="~/.flaminio-lab/$unit.log" state

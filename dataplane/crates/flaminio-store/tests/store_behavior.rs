@@ -269,6 +269,102 @@ fn delete_volume_deletes_the_chunks_fenced_below_an_epoch() {
 }
 
 #[test]
+fn delete_chunks_preflights_the_whole_batch_and_commits_once() {
+    let dev = MemDevice::new(DEVICE);
+    Store::format(&dev, &options(16)).unwrap();
+    let mut s = Store::open(
+        dev,
+        StoreConfig {
+            max_batch_bytes: 4096,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    for i in 0..3 {
+        s.create_chunk(key(i), CHUNK, 3 * CHUNK, 1).unwrap();
+        s.write(key(i), 0, &block(1, i), 1, 1).unwrap();
+    }
+    let mutations = s.device().mutations();
+    for keys in [
+        vec![],
+        vec![key(0), key(0)],
+        vec![key(0), key(99)],
+        vec![key(0); s.delete_batch_limit() + 1],
+    ] {
+        assert!(s.delete_chunks(&keys).is_err());
+        assert_eq!(s.device().mutations(), mutations);
+        assert_eq!(s.chunks().len(), 3);
+    }
+    let flushes = s.device().flushes();
+    s.delete_chunks(&[key(0), key(2)]).unwrap();
+    assert_eq!(s.device().flushes() - flushes, 1);
+    assert_eq!(
+        s.chunks().iter().map(|c| c.key).collect::<Vec<_>>(),
+        vec![key(1)]
+    );
+    let s = reopen(s);
+    s.fsck(true).unwrap();
+    assert_eq!(read(&s, 1, 0, BLOCK as u64), block(1, 1));
+}
+
+#[test]
+fn sixteen_thousand_chunks_delete_in_exactly_sixty_four_bounded_commits() {
+    // Sparse memory backing qualifies the actual 16,384-key store path, not physical timing.
+    let dev = MemDevice::new(1 << 40);
+    Store::format(&dev, &options(16)).unwrap();
+    let mut store = Store::open(dev, StoreConfig::default()).unwrap();
+    let keys: Vec<_> = (0..16_384).map(key).collect();
+    for &key in &keys {
+        store.create_chunk(key, MIB, 16_384 * MIB, 7).unwrap();
+    }
+    store.fence(key(0).volume, u64::MAX).unwrap();
+    store.checkpoint().unwrap();
+    let before = store.device().flushes();
+    for batch in keys.chunks(256) {
+        store.delete_chunks(batch).unwrap();
+    }
+    assert_eq!(store.device().flushes() - before, 64);
+    assert!(store.chunks().is_empty());
+    store.fsck(false).unwrap();
+    let recovered = reopen(store);
+    assert!(recovered.chunks().is_empty());
+    recovered.fsck(false).unwrap();
+}
+
+#[test]
+fn multi_block_chunk_deletion_is_atomic_across_crashes() {
+    let dev = MemDevice::new(8 << 30);
+    Store::format(&dev, &options(16)).unwrap();
+    let mut s = Store::open(dev, StoreConfig::default()).unwrap();
+    let keys: Vec<_> = (0..256).map(key).collect();
+    for &key in &keys {
+        s.create_chunk(key, CHUNK, 256 * CHUNK, 7).unwrap();
+    }
+    s.fence(key(0).volume, u64::MAX).unwrap();
+    let baseline = s.into_device();
+    for fail in 0..5 {
+        for seed in 0..8 {
+            let mut s =
+                Store::open(baseline.crash_keeping(|_| false), StoreConfig::default()).unwrap();
+            s.device().fail_after(Some(fail));
+            let result = s.delete_chunks(&keys);
+            let image = s.into_device().crash(seed);
+            let recovered = Store::open(image, StoreConfig::default()).unwrap();
+            let chunks = recovered.chunks();
+            assert!(
+                chunks.is_empty() || chunks.len() == keys.len(),
+                "fail {fail}, seed {seed}: partial deletion"
+            );
+            if result.is_ok() {
+                assert!(chunks.is_empty());
+            }
+            assert!(chunks.iter().all(|c| c.fenced_epoch == u64::MAX));
+            recovered.fsck(true).unwrap();
+        }
+    }
+}
+
+#[test]
 fn deleted_space_is_reused_only_after_a_checkpoint() {
     let mut s = new_store(16);
     s.create_chunk(key(0), CHUNK, CHUNK, 1).unwrap();

@@ -2,8 +2,8 @@
 name: ship-issue
 description: >-
   Run the full pipeline for one GitHub issue end to end: issue-to-spec
-  (spec review loop, human approval) -> spec-to-design (design review
-  loop, human approval) -> ship-spec (implementation and tests, code and
+  (spec review loop, human approval), then spec-to-design (design review
+  loop, human approval), then ship-spec (implementation and tests, code and
   security review loop until clear, conformance, draft PR). Use when asked to fully resolve, ship, or "just
   fix" an issue, not merely draft its spec or design.
 ---
@@ -23,6 +23,8 @@ intent + spec ─▶ spec review loop ─▶ [human approves spec]
 Loop rules: `review-loop.md`, next to this file. Branches, commits and
 resuming: `docs/issues/README.md`. Agents, models and resuming within a
 stage: each stage's skill.
+All review loops resume from the report's per-focus/part checkpoints, including after a
+previously clear round; only new deltas are reviewed again.
 
 ## Steps
 

@@ -79,17 +79,6 @@ impl TokenKey {
     }
 }
 
-/// Decodes a token as [`TokenKey::verify`] does, without checking its signature. Only for the
-/// target's own replica, which has no session to verify it in and takes the volume's first epoch
-/// from the attach's token (docs/issues/30, S6). #15 replaces it with a verified check.
-#[cfg(feature = "unverified")]
-pub fn decode_unverified(tok: &[u8]) -> Result<Claims, TokenError> {
-    if tok.len() > MAX_LEN || tok.len() < SIG {
-        return Err(TokenError::Invalid);
-    }
-    parse(&tok[..tok.len() - SIG])
-}
-
 /// Parses a token's body, everything before the signature, with Go's rules.
 fn parse(body: &[u8]) -> Result<Claims, TokenError> {
     let mut r = body;
@@ -255,31 +244,6 @@ mod tests {
             body(3, "pvc-0b1c", epoch, "fl-b", 1791500000, Some(first)),
         );
         assert_eq!(key.verify(&tok), Err(TokenError::Invalid));
-    }
-
-    /// The target's own replica decodes its attach token without the signature, with the same
-    /// rules otherwise (docs/issues/30, S6).
-    #[cfg(feature = "unverified")]
-    #[test]
-    fn decode_unverified() {
-        let kp = Ed25519KeyPair::from_seed_unchecked(&SEED).unwrap();
-        let key = TokenKey::from_raw(kp.public_key().as_ref()).unwrap();
-        let mut tok = signed(&kp, body(2, "v", 21, "fl-a", 0, Some(20)));
-        let n = tok.len();
-        tok[n - 1] ^= 1;
-        assert_eq!(key.verify(&tok), Err(TokenError::Invalid));
-        let c = super::decode_unverified(&tok).unwrap();
-        assert_eq!(
-            (c.volume.as_str(), c.epoch, c.node.as_str(), c.first_epoch),
-            ("v", 21, "fl-a", 20)
-        );
-        let bad = signed(&kp, body(2, "v", 21, "fl-a", 0, Some(21)));
-        assert_eq!(super::decode_unverified(&bad), Err(TokenError::Invalid));
-        assert_eq!(super::decode_unverified(&[]), Err(TokenError::Invalid));
-        assert_eq!(
-            super::decode_unverified(&tok[..n - 1]),
-            Err(TokenError::Invalid)
-        );
     }
 
     #[test]

@@ -15,7 +15,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,13 +22,10 @@ use std::time::{Duration, Instant};
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::token::TokenKey;
 use flaminio_node::clock::ClockDomain;
-use flaminio_node::engine::Input;
-use libublk::ctrl::UblkCtrl;
 
 use crate::node::base64_decode;
-use crate::ublk::{ADD_DEVICE_LIMIT, Attached, Control, METADATA_LIMIT, START_LIMIT};
-
-type Wake = Arc<dyn Fn() + Send + Sync>;
+use crate::runtime::{Identity, Runtime};
+use crate::ublk::{ADD_DEVICE_LIMIT, Control, METADATA_LIMIT, START_LIMIT};
 
 /// How long an attach may take before the socket answers without it: the sum of its steps
 /// (docs/issues/6). The CSI node plugin waits longer (`DefaultControlTimeout` in
@@ -49,9 +45,7 @@ pub struct ClockControl {
 pub fn spawn(
     path: &Path,
     ctl: mpsc::Sender<Control>,
-    engine: mpsc::Sender<Input>,
-    wake: Wake,
-    attached: Attached,
+    runtime: Arc<Runtime>,
     clock: ClockControl,
 ) -> Result<(), String> {
     if let Some(dir) = path.parent() {
@@ -66,11 +60,10 @@ pub fn spawn(
         .name("flaminio-control".into())
         .spawn(move || {
             for conn in listener.incoming().flatten() {
-                let (ctl, engine, wake, attached) =
-                    (ctl.clone(), engine.clone(), wake.clone(), attached.clone());
+                let (ctl, runtime) = (ctl.clone(), runtime.clone());
                 // Attaches take a while; one thread per command keeps a detach possible.
                 let clock = clock.clone();
-                thread::spawn(move || serve(conn, &ctl, &engine, &wake, &attached, &clock));
+                thread::spawn(move || serve(conn, &ctl, &runtime, &clock));
             }
         })
         .map_err(|e| format!("control thread: {e}"))?;
@@ -80,9 +73,7 @@ pub fn spawn(
 pub(crate) fn serve(
     conn: UnixStream,
     ctl: &mpsc::Sender<Control>,
-    engine: &mpsc::Sender<Input>,
-    wake: &Wake,
-    attached: &Attached,
+    runtime: &Arc<Runtime>,
     clock: &ClockControl,
 ) {
     let mut line = String::new();
@@ -95,50 +86,66 @@ pub(crate) fn serve(
     }
     let words: Vec<&str> = line.split_whitespace().collect();
     let mut observer = clock.domain.observer();
-    let answer = match words.as_slice() {
+    let mutation = words
+        .first()
+        .is_some_and(|word| ["attach", "detach", "detach-device", "delete"].contains(word));
+    let decoded = flaminio_io::text::decode_control(line.as_bytes());
+    let mut answer = if mutation && observer.sample().is_err() {
+        "error: clock quarantined; operator restart required".into()
+    } else if let Err(error) = &decoded {
+        format!("error: {error}")
+    } else {
+        let words = decoded.unwrap_or_default();
+        match words.as_slice() {
         ["clock-status"] => crate::clock::status(&clock.domain),
         ["attach-challenge"] => match observer.sample().and_then(|sample| observer.success_permit(sample)) {
             Ok(permit) => { permit.consume(); format!("ok {}", clock.nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
             Err(_) => "error: clock quarantined; operator restart required".into(),
         },
         ["attach", volume, token, handoff, within @ ..] if within.len() <= 1 => {
-            if observer.sample().is_err() { "error: clock quarantined; operator restart required".into() }
-            else if token.len() > 4096 || handoff.len() != 179 { "error: invalid bounded token or handoff".into() }
+            if token.len() > 4096 || handoff.len() != 179 { format!("error: {volume}: invalid bounded token or handoff") }
             else {
                 let proof = base64_decode(token).and_then(|token| decode_handoff(handoff).and_then(|handoff| clock.key.verify_handoff(&token, &handoff, &clock.nonce, Purpose::Normal).ok()));
-                let current = attached.lock().expect("attached").clone();
-                match (proof, attach_limit(within.first().copied()), current) {
-                    (None, _, _) => "error: invalid current-process target handoff".into(),
-                    (_, Err(e), _) => format!("error: {e}"),
-                    (Some(proof), Ok(_), Some(device)) => {
-                        if device.volume == *volume && device.proof.capability() == proof.capability() {
-                            match device.retry_permit(&proof) {
-                                Some(permit) => { permit.consume(); format!("ok /dev/ublkb{}", device.id) }
-                                None => if clock.domain.status().is_healthy() { "error: existing target lifetime is no longer live".into() } else { "error: clock quarantined; operator restart required".into() },
+                match (proof, attach_limit(within.first().copied())) {
+                    (None, _) => format!("error: {volume}: invalid current-process target handoff"),
+                    (_, Err(e)) => format!("error: {volume}: {e}"),
+                    (Some(proof), Ok(limit)) => {
+                        if proof.claims().volume != *volume || proof.claims().node != runtime.node_name || proof.claims().first_epoch == 0 {
+                            format!("error: {volume}: handoff volume, node or FirstEpoch mismatch")
+                        } else if let Some(retry) = runtime.existing_retry(volume, &proof) {
+                            match retry {
+                                Ok(id) => format!("ok /dev/ublkb{id}"),
+                                Err(e) if clock.domain.status().is_healthy() => format!("error: {e}"),
+                                Err(_) => "error: clock quarantined; operator restart required".into(),
                             }
-                        } else { format!("error: {} has an existing device lifetime; retry this handoff only after that device stops", device.volume) }
-                    },
-                    (Some(proof), Ok(limit), None) => {
-                        if proof.claims().volume != *volume { "error: handoff volume mismatch".into() }
-                        else { attach(ctl, wake, volume, proof, limit) }
+                        } else { attach(ctl, runtime, volume, proof, limit) }
                     }
                 }
             }
         }
-        ["attach", ..] => "error: attach requires VOLUME TOKEN HANDOFF [MS]; obtain an authorized agent/admin Attach bound to attach-challenge".into(),
-        ["detach", volume] => detach(engine, wake, attached, volume),
-        ["delete", volume] => {
-            if observer.sample().is_err() { "error: clock quarantined; operator restart required".into() } else { delete(engine, wake, volume) }
+        ["detach", volume] => runtime.detach(volume, None),
+        ["detach-device", volume, identity @ ..] => match Identity::parse(identity) {
+            Some(identity) => runtime.detach(volume, Some(&identity)),
+            None => format!("error: {volume}: identity: invalid attachment identity"),
         },
-        ["status"] => match attached.lock().expect("attached").clone() {
-            Some(device) => format!("ok {} /dev/ublkb{}", device.volume, device.id),
-            None => "ok none".into(),
-        },
-        _ => {
-            "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | delete VOLUME | status | clock-status | attach-challenge"
-                .into()
-        }
+        ["delete", volume] => delete(runtime, volume),
+        ["status"] => runtime.status(None),
+        ["status", volume] => runtime.status(Some(volume)),
+        ["device-info", volume] => runtime.device_info(volume),
+        ["list"] => runtime.list(),
+        [command, volume, ..] if ["attach", "detach", "detach-device", "delete", "status", "device-info"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
+        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | list | clock-status | attach-challenge".into(),
+    }
     };
+    // The local profile's cap includes the newline. Valid replies are much shorter;
+    // only a malformed argument or an arbitrarily long backend error can reach this bound.
+    if answer.len() > 4095 {
+        let mut end = 4095;
+        while !answer.is_char_boundary(end) {
+            end -= 1;
+        }
+        answer.truncate(end);
+    }
     let mut conn = conn;
     let _ = writeln!(conn, "{answer}");
 }
@@ -171,34 +178,37 @@ fn decode_handoff(text: &str) -> Option<Vec<u8>> {
 
 fn attach(
     ctl: &mpsc::Sender<Control>,
-    wake: &Wake,
+    runtime: &Arc<Runtime>,
     volume: &str,
     proof: VerifiedHandoff,
     limit: Duration,
 ) -> String {
+    let reservation = match runtime.reserve(volume, proof) {
+        Ok(reservation) => reservation,
+        Err(e) => return format!("error: {e}"),
+    };
     let (reply, answer) = mpsc::channel();
     if ctl
         .send(Control::Attach {
-            volume: volume.to_string(),
-            proof,
+            reservation,
             reply,
             deadline: Instant::now() + limit,
         })
         .is_err()
     {
-        return "error: the node is shutting down".into();
+        return format!("error: {volume}: the node is shutting down");
     }
-    wake();
+    (runtime.wake)();
     match answer.recv_timeout(limit) {
         Ok(a) => a,
         // The request carries this deadline. Not begun yet, it never will be; begun, its steps
         // have ended by now, but starting the device, which is not bounded, may still bring
         // the device up (docs/issues/6, S2).
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            format!("error: no answer within {}", seconds(limit))
+            format!("error: {volume}: no answer within {}", seconds(limit))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            "error: the node dropped the attach without an answer (see its log)".into()
+            format!("error: {volume}: the node dropped the attach without an answer (see its log)")
         }
     }
 }
@@ -225,54 +235,41 @@ pub(crate) fn seconds(d: Duration) -> String {
 }
 
 /// Deletes this node's replicas of a volume deleted from the metadata service.
-fn delete(engine: &mpsc::Sender<Input>, wake: &Wake, volume: &str) -> String {
+fn delete(runtime: &Runtime, volume: &str) -> String {
     let (reply, answer) = mpsc::channel();
-    if engine
-        .send(Input::DeleteReplicas {
-            volume: volume.to_string(),
-            reply,
-        })
-        .is_err()
-    {
-        return "error: the node is shutting down".into();
+    if let Err(why) = runtime.delete(volume, reply) {
+        return format!("error: {volume}: {why}");
     }
-    wake();
     match answer.recv_timeout(DELETE_LIMIT) {
         Ok(Ok(n)) => format!("ok {n} replicas deleted"),
-        Ok(Err(e)) => format!("error: {e}"),
-        Err(_) => format!("error: no answer within {}", seconds(DELETE_LIMIT)),
+        Ok(Err(e)) => format!("error: {volume}: {e}"),
+        Err(_) => format!(
+            "error: {volume}: no answer within {}",
+            seconds(DELETE_LIMIT)
+        ),
     }
-}
-
-fn detach(engine: &mpsc::Sender<Input>, wake: &Wake, attached: &Attached, volume: &str) -> String {
-    let id = match attached.lock().expect("attached").clone() {
-        Some(device) if device.volume == volume => {
-            device.live.store(false, Ordering::SeqCst);
-            device.id
-        }
-        _ => return format!("error: {volume} is not attached here"),
-    };
-    // End the target first, so pending I/O fails cleanly; then stop the device.
-    let _ = engine.send(Input::Detach {
-        volume: volume.to_string(),
-    });
-    wake();
-    if let Err(e) = UblkCtrl::new_simple(id).and_then(|c| c.kill_dev()) {
-        return format!("error: stop ublk device {id}: {e}");
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while attached.lock().expect("attached").is_some() {
-        if Instant::now() > deadline {
-            return "error: the device did not stop within 30 s".into();
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    "ok".into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flaminio_node::engine::Input;
+    use std::sync::atomic::Ordering;
+    type Wake = Arc<dyn Fn() + Send + Sync>;
+
+    fn runtime(domain: Arc<ClockDomain>, sender: mpsc::Sender<Input>, wake: Wake) -> Arc<Runtime> {
+        Runtime::new(
+            domain,
+            sender,
+            wake,
+            "01234567-89ab-cdef-0123-456789abcdef".into(),
+            1,
+            "fl-a".into(),
+            8,
+            Default::default(),
+            0,
+        )
+    }
 
     #[test]
     fn malformed_handoff_socket_commands_refuse_before_dispatch() {
@@ -298,7 +295,7 @@ mod tests {
         let mut unknown = handoff[..70].to_vec();
         unknown[4] = 2;
         unknown.extend_from_slice(signer().sign(&unknown).as_ref());
-        let lines = [
+        let mut lines = vec![
             "attach".into(),
             "attach v".into(),
             format!("attach v {encoded_token}"),
@@ -310,6 +307,59 @@ mod tests {
             format!("attach v {encoded_token} {}", rawurl(&unknown)),
             format!("attach v {encoded_token} {encoded_handoff} 1 extra"),
         ];
+        let mut bad_token = token.clone();
+        *bad_token.last_mut().unwrap() ^= 1;
+        let mut bad_handoff = handoff.clone();
+        *bad_handoff.last_mut().unwrap() ^= 1;
+        lines.push(format!("attach v {} {encoded_handoff}", b64(&bad_token)));
+        lines.push(format!("attach v {encoded_token} {}", rawurl(&bad_handoff)));
+        for (volume, node, first, nonce) in [
+            ("w", "fl-a", 1, NONCE),
+            ("v", "fl-b", 1, NONCE),
+            ("v", "fl-a", 0, NONCE),
+            ("v", "fl-a", 1, [84; 32]),
+        ] {
+            let (token, handoff) = credentials(volume, node, 5, first, &nonce);
+            lines.push(format!("attach v {} {}", b64(&token), rawurl(&handoff)));
+        }
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../control/csi/testdata/control-text-vectors.json"
+        ))
+        .unwrap();
+        for case in vectors["ids"].as_array().unwrap() {
+            let volume = case["value"].as_str().unwrap();
+            // A newline terminates the first protocol command rather than belonging to a name.
+            if case["valid"] == false && !volume.contains('\n') && !volume.is_empty() {
+                for command in ["detach", "delete", "status", "device-info"] {
+                    lines.push(format!("{command} {volume}"));
+                }
+                lines.push(format!("attach {volume} {encoded_token} {encoded_handoff}"));
+                lines.push(format!(
+                    "detach-device {volume} 12345678-1234-1234-1234-123456789abc 1 2 3 259:1 4"
+                ));
+            }
+        }
+        for case in vectors["lifetimes"].as_array().unwrap() {
+            if case["valid"] == false {
+                let words: Vec<_> = case["words"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap())
+                    .collect();
+                lines.push(format!("detach-device v {}", words.join(" ")));
+            }
+        }
+        for command in [
+            "detach v extra",
+            "delete v extra",
+            "status v extra",
+            "device-info v extra",
+            "detach-device v",
+            "list extra",
+        ] {
+            lines.push(command.into());
+        }
         let domain = Arc::new(
             ClockDomain::new(
                 Arc::new(Clock::default()),
@@ -330,13 +380,13 @@ mod tests {
             let wake: Wake = Arc::new(move || {
                 count.fetch_add(1, Ordering::SeqCst);
             });
-            let attached = Arc::new(std::sync::Mutex::new(None));
+            let runtime = runtime(clock.domain.clone(), engine, wake);
             let (mut client, server) = UnixStream::pair().unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             writeln!(client, "{line}").unwrap();
-            serve(server, &ctl, &engine, &wake, &attached, &clock);
+            serve(server, &ctl, &runtime, &clock);
             let mut answer = String::new();
             BufReader::new(client).read_line(&mut answer).unwrap();
             assert!(answer.starts_with("error:"), "case {case}: {answer}");
@@ -350,7 +400,7 @@ mod tests {
                 0,
                 "case {case}: engine awakened"
             );
-            assert!(attached.lock().unwrap().is_none());
+            assert!(runtime.registry.lock().unwrap().entries.is_empty());
         }
     }
 
@@ -372,9 +422,18 @@ mod tests {
     fn an_attach_without_an_answer_times_out_at_its_deadline() {
         let (ctl, requests) = mpsc::channel();
         let wake: Wake = Arc::new(|| {});
+        let domain = Arc::new(
+            ClockDomain::new(
+                Arc::new(crate::test_support::Clock::default()),
+                flaminio_node::clock::ClockQualification::new(1, 1, 1000).unwrap(),
+            )
+            .unwrap(),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let runtime = runtime(domain, tx, wake);
         let sent = Instant::now();
-        let answer = attach(&ctl, &wake, "v", proof(), Duration::from_millis(100));
-        assert_eq!(answer, "error: no answer within 0.1 s");
+        let answer = attach(&ctl, &runtime, "v", proof(), Duration::from_millis(100));
+        assert_eq!(answer, "error: v: no answer within 0.1 s");
         // The request carries the caller's deadline, passed now: the node will skip it.
         let Ok(Control::Attach { deadline, .. }) = requests.try_recv() else {
             panic!("no request sent");
@@ -397,7 +456,16 @@ mod tests {
         let wake: Wake = Arc::new(|| {});
         // The node takes the request and drops its reply channel, as a panicking attach does.
         let node = thread::spawn(move || drop(requests.recv()));
-        let answer = attach(&ctl, &wake, "v", proof(), Duration::from_secs(5));
+        let domain = Arc::new(
+            ClockDomain::new(
+                Arc::new(crate::test_support::Clock::default()),
+                flaminio_node::clock::ClockQualification::new(1, 1, 1000).unwrap(),
+            )
+            .unwrap(),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let runtime = runtime(domain, tx, wake);
+        let answer = attach(&ctl, &runtime, "v", proof(), Duration::from_secs(5));
         node.join().unwrap();
         assert!(answer.contains("dropped the attach"), "{answer}");
     }

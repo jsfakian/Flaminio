@@ -28,6 +28,15 @@ checks, which need the shared lab and can take hours, run later on request
 Approvals are recorded in `decisions.md`, under `## Approvals`, with the date. Nothing is
 implemented before both the spec and the design are approved.
 
+Reviews are incremental. `report.md` records each focus/part's exact reviewed base/head,
+paths, completion and open finding IDs. The first pass covers unreviewed issue changes once;
+later fixes, tests, units, CI/lab corrections and resumed work use only that checkpoint's
+new diff. Unchanged parts carry their result forward, and completed unit reviews are not
+repeated as an aggregate final audit. The final gate requires coverage of implementation,
+test and contract changes and no open Low-or-worse findings. Transcribed check results and
+checkpoint bookkeeping do not recursively reopen their own review; new behavior, accepted
+risks and operator instructions still need delta review. See the loop rules for recovery.
+
 ## Conventions
 
 - **Branch:** `issue/<n>-<short-slug>`, from an up-to-date `origin/main`, checked out in the
