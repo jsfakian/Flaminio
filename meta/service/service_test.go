@@ -308,7 +308,8 @@ func TestAttachEpochExhaustion(t *testing.T) {
 			t.Fatal(err)
 		}
 		original := header(t, store, "v")
-		for _, first := range []uint64{original.FirstEpoch, 0} {
+		original.Use = &domain.UseAuthority{Schema: 1, Profile: domain.UseProfileRaw, State: domain.UseSealedRaw}
+		for _, first := range []uint64{original.FirstEpoch} {
 			for _, withNonce := range []bool{false, true} {
 				t.Run(fmt.Sprintf("first%d/nonce%t", first, withNonce), func(t *testing.T) {
 					h := original
@@ -1731,12 +1732,12 @@ func TestCreateAfterADamagedHeaderStartsAboveIt(t *testing.T) {
 	})
 }
 
-// A volume created before the first epoch was recorded has none: it keeps its epoch and gets
-// version 1 tokens. Deleted and created again, the next one starts above it (docs/issues/30, S3).
+// FirstEpoch0 remains readable but cannot admit a strict attachment. Deletion/recreation
+// establishes a new verifiable incarnation instead of inventing an old lifetime.
 func TestALegacyVolume(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		pub, key, _ := ed25519.GenerateKey(nil)
+		_, key, _ := ed25519.GenerateKey(nil)
 		s := New(store, Options{TokenKey: key})
 		addNodes(t, s, "a", "b")
 		if _, err := create(s, "v", 2, 2, 1); err != nil {
@@ -1752,21 +1753,25 @@ func TestALegacyVolume(t *testing.T) {
 		if _, err := store.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil {
 			t.Fatal(err)
 		}
+		before, _, err := store.Get(ctx, volumeKey("v"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		a, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "v", Node: "a"})
-		if err != nil || a.Volume.Epoch != 8 {
-			t.Fatalf("attach: %v %v, want epoch 8", a, err)
+		if code(err) != codes.FailedPrecondition || a != nil {
+			t.Fatalf("legacy attach: %v %v, want strict refusal", a, err)
 		}
-		if h := header(t, store, "v"); h.FirstEpoch != 0 {
-			t.Fatalf("the attach gave a first epoch: %+v", h)
+		after, _, err := store.Get(ctx, volumeKey("v"))
+		if err != nil || before.Rev != after.Rev || !bytes.Equal(before.Value, after.Value) {
+			t.Fatalf("legacy refusal changed bytes/revision: %v", err)
 		}
-		c, err := captoken.Verify(pub, a.Token)
-		if err != nil || c.FirstEpoch != 0 || c.Epoch != 8 || a.Token[4] != 1 {
-			t.Fatalf("token %+v %v (version %d), want version 1", c, err, a.Token[4])
+		if _, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"}); err != nil {
+			t.Fatalf("legacy metadata is not readable: %v", err)
 		}
 		deleteAndConfirm(t, s, "v", "a", "b")
 		v, err := create(s, "v", 2, 2, 1)
-		if err != nil || v.Epoch <= 8 {
-			t.Fatalf("created again at epoch %d (%v), want above 8", v.GetEpoch(), err)
+		if err != nil || v.Epoch <= 7 {
+			t.Fatalf("created again at epoch %d (%v), want above 7", v.GetEpoch(), err)
 		}
 	})
 }
@@ -2036,6 +2041,8 @@ func TestAttachResponsePinnedToCommitRevision(t *testing.T) {
 						want := proto.Clone(old).(*metav1.Volume)
 						want.Epoch++
 						want.Target = "a"
+						want.Initialization.State = metav1.InitializationPhase_INITIALIZATION_PHASE_SEALED_RAW
+						want.Initialization.EffectiveProfile = metav1.UseProfile_USE_PROFILE_RAW
 						claims, verifyErr := captoken.Verify(pub, r.Token)
 						if !proto.Equal(r.Volume, want) || verifyErr != nil || claims.Epoch != want.Epoch || claims.FirstEpoch != oldFirst || claims.Node != want.Target || claims.Volume != "v" {
 							t.Fatalf("unpinned token/view: %v claims=%+v err=%v", r, claims, verifyErr)

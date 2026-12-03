@@ -175,3 +175,8 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   a service enum guard or using Prepare, which also admits private initialization placement.
   Actual credential issuance continues through ordinary new-epoch Attach. This adds no wire
   field or unused Rust mutation RPC.
+- StartInitialization dispatches once to the current preferred endpoint with the existing
+  attempt timeout. After dispatch, transport failure, deadline or cancellation returns its
+  first outcome without endpoint replay. The durable started marker prevents subsequent
+  lifecycle retries after uncertainty; other safe/idempotent wrappers retain their retry
+  policy. This preserves the accepted one-shot permission and manual-recovery boundary.

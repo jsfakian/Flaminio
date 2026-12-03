@@ -1,6 +1,6 @@
 //! Permanent per-incarnation use authority, without I/O, credentials or authorization.
 //! Plans become permissions only after a caller commits the complete snapshot CAS.
-//! Nothing in this module enables live metadata or target admission.
+//! The Go metadata service commits the corresponding plans before credential issuance.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -270,6 +270,25 @@ impl Plan {
         self.after.authority = Some(u);
         Ok(())
     }
+}
+
+/// Admit the existing ordinary target without an epoch advance or any credentials.
+/// Private initialization always refuses; Unknown may need a sealing CAS at any epoch.
+pub fn ordinary_admission(
+    current: &Snapshot,
+    expected: &Snapshot,
+    node: &str,
+    profile: Profile,
+) -> Result<Plan, Error> {
+    if !valid_id(node) {
+        return Err(Error::Invalid("requested node"));
+    }
+    let mut plan = Plan::new(current, expected)?;
+    if plan.after.target != node {
+        return Err(Error::Conflict("ordinary target changed"));
+    }
+    plan.admit_ordinary(profile)?;
+    Ok(plan)
 }
 
 /// Unknown's first ordinary use seals its effective profile before token issuance.

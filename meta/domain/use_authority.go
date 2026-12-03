@@ -43,7 +43,7 @@ var (
 func ValidInitializationOperation(operation string) bool { return operationUUID.MatchString(operation) }
 
 // UseAuthority is a bounded per-incarnation record, retained after cleanup and Finish.
-// It is not wired into live headers until all metadata admission paths enforce it.
+// Every metadata admission path enforces it before issuing ordinary credentials.
 type UseAuthority struct {
 	Schema      uint8      `json:"schema"`
 	Profile     UseProfile `json:"profile"`
@@ -170,15 +170,41 @@ func (s UseSnapshot) validate() error {
 	if err := u.Validate(s.FirstEpoch, s.Epoch); err != nil {
 		return err
 	}
+	return u.ValidateIdentity(s.CreateProfile, s.Target)
+}
+
+// ValidateIdentity checks effective history against immutable desired identity and target.
+// It also applies to the hidden initial header, before FirstEpoch is assigned.
+func (u UseAuthority) ValidateIdentity(createProfile UseProfile, target string) error {
 	// Nonfresh origins retain their desired create profile while effective use starts
 	// Unknown. Only positive initialization state/history requires an explicit Ext4 create.
 	initialization := u.State == UseFreshFs || u.State == UseReserved || u.State == UseStarted ||
 		(u.State == UseReadyFs && u.Operation != "")
-	if (initialization && s.CreateProfile != UseProfileExt4) ||
-		((u.State == UseReserved || u.State == UseStarted) && s.Target != u.Node) {
+	if createProfile > UseProfileExt4 || (initialization && createProfile != UseProfileExt4) ||
+		((u.State == UseReserved || u.State == UseStarted) && target != u.Node) {
 		return fmt.Errorf("%w: inconsistent use/create/target identity", ErrUseConflict)
 	}
 	return nil
+}
+
+// PlanOrdinaryAdmission admits an existing ordinary target without advancing its epoch
+// or granting credentials. Unlike Prepare, private initialization states always refuse.
+// Unknown may still require a sealing CAS, including at the maximum epoch.
+func PlanOrdinaryAdmission(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
+	if !ValidID(node) || profile > UseProfileExt4 {
+		return UsePlan{}, fmt.Errorf("%w: requested use", ErrInvalid)
+	}
+	p, err := usePlan(current, expected)
+	if err != nil {
+		return UsePlan{}, err
+	}
+	if p.After.Target != node {
+		return UsePlan{}, fmt.Errorf("%w: ordinary target changed", ErrUseConflict)
+	}
+	if err := p.admitOrdinary(profile); err != nil {
+		return UsePlan{}, err
+	}
+	return p, nil
 }
 
 // UsePermission is a planned result, usable only after the caller's full snapshot CAS
