@@ -777,3 +777,16 @@ defects (R1-2, R1-4); (3) and (4) are not (Nits N1, N2).
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5b | code+security | `50eba10` | `993bea257fdb5a76e3f4abeaaaafd82ae162a069` | `control/csi/owners*.go`, `paths.go` delta | complete; open R1-1…R1-5 |
+
+### U5b review round 2 — both focuses, incremental: clear
+
+Range `993bea2..6da68674a0f07e5a1d790337a05024e317b49b5c` (round-1 fix), `control/csi/` plus
+decisions.md and followups.md. Sonnet, medium. Closed R1-1…R1-5 and Nits N1–N4 (N5 kept, as
+recorded); each regression test fails against the pre-fix source (checked in a throwaway
+worktree). No flow the design needs is blocked by forward-only phases or the publication/stage
+checks. No new finding of Low or worse; two Nits: item 15 links an implementation issue, as item 5 already does; the
+round-1 Nits are listed by name above. Root-gated tests have not run.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5b | code+security | `50eba10` | `6da68674a0f07e5a1d790337a05024e317b49b5c` | `control/csi/owners*.go`, `paths.go` delta, followups item 15 | complete; clear |
