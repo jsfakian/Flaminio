@@ -415,3 +415,67 @@ Where the design and the bullets above are silent, U5b takes the narrowest fail-
   production store states uid 0; removeWitnessedLeaf documents that the fresh pin's root is
   consumed once its checks pass. An entropy failure before any file exists still poisons:
   79-U5b-4 makes every failed mutation poison, and that rule is kept.
+
+## Native mount, tool and unmount primitives (U5c)
+
+Where the design and the bullets above are silent, U5c takes the narrowest fail-closed option.
+The primitives (`control/csi/mount_native.go`, `mount_linux.go`, stub `mount_other.go`) need a
+qualified session, a verified device pin and pinned paths; U6 wires them into the lifecycle.
+
+- **79-U5c-1 (probe contract):** `blkid -p -o export` reads the inherited held descriptor.
+  Exit 0 with no diagnostics: `TYPE=ext4` without `PTTYPE` is ext4. Any other type, a partition
+  table or an untyped signature is foreign. Exit 8 is ambiguous. libblkid also exits 2 when it
+  cannot open or read the device, so exit 2 with no output only makes a blank candidate. It is
+  blank only if the first and last MiB of the held descriptor read back in full as zeros.
+  Nonzero bytes there are unrecognized content. Any other exit, a signal, cancellation,
+  oversized output, malformed lines, a short or failed read, size 0 or a changed held lifetime
+  is undetermined (an error, never a class). Only blank may precede a format. A volume that is
+  not zero in those windows can't be formatted; it fails closed with no repair path.
+- **79-U5c-2 (tools):** the tools are fixed absolute paths in the shipped image's merged
+  `/usr` (`/usr/sbin/blkid`, `/usr/sbin/mkfs.ext4`, `/usr/bin/mount`). Each runs with only `PATH`
+  and `LC_ALL=C` in its environment, cwd `/`, stdin `/dev/null` and 64 KiB output bounds.
+  Operands are inherited descriptors `/proc/self/fd/3` (device) and `/proc/self/fd/4` (leaf),
+  passed after `--`. mkfs keeps the legacy `lazy_itable_init/lazy_journal_init/nodiscard`
+  options but drops `-F`, so mke2fs keeps its mounted/in-use refusals. mount runs with
+  `--no-canonicalize --internal-only --no-mtab -t ext4`. U7b's image test must prove these paths
+  and operands on the shipped tools.
+- **79-U5c-3 (format):** the primitive probes again just before it spawns the tool, and only
+  blank proceeds. Success needs exit 0, an fsync of the held descriptor, a re-probe that finds
+  ext4 and the same held lifetime. `errFormatRefused` means the tool never ran.
+  `errFormatUnverified` means it may have, so it is never retried. Start and the started
+  marker stay with the caller.
+- **79-U5c-4 (publication attributes):** every attribute is set on the detached clone before
+  `move_mount`. `ro` is set iff readonly. `nosuid`, `noexec` and `nodiratime` are set iff
+  requested. `nodev` is always set for filesystems and always cleared for block. The atime mode
+  is set exactly (`relatime` when none is requested), and `nosymfollow` is cleared. Propagation
+  is unchanged, so the clone shares the stage's peer group and the attachment propagates to
+  kubelet. Afterwards mountinfo's VFS option set must equal the request exactly. An inherited
+  `idmapped` or any other extra option is a mismatch, and so is a readonly superblock under a
+  writable request.
+- **79-U5c-5 (readonly block):** `bindBlockPublication` refuses readonly with
+  `errReadonlyBlockUnsupported` before any effect: this is the interim gate.
+- **79-U5c-6 (stage mount and verified sources):** the stage mount follows the design
+  (util-linux, held device and pinned leaf inherited). Before any effect, the target leaf must
+  be its pinned inode on the kubelet root mount, with nothing mounted at or below it. A
+  filesystem publication clones the pinned stage root only if its unique, childless mount
+  matches the recorded stage evidence on the held device. A block publication clones the held
+  device node descriptor itself, never a path. Afterwards each effect is inspected: it must be
+  the only mount at the path, attached to the pinned leaf's mount, with no children, on the
+  expected device/root/inode, and the held lifetime must be unchanged. A bound block node also
+  needs its diskseq checked.
+- **79-U5c-7 (no rollback in primitives):** after an effect, any mismatch, or a failed tool that
+  still left a mount at the path, returns `errUnverifiedMount` with the observed evidence. A
+  `move_mount` failure attached nothing. U6 rolls back only when evidence still matches the new
+  mount (S5).
+- **79-U5c-8 (unmount):** unmount needs a fresh pin that created nothing and the recorded
+  evidence (mount entry identity and mounted-root stat). It must be the unique mount at the path,
+  with no children; its parent mount must be the pinned parent's and the kubelet root's. The
+  pin's leaf must be that mounted root. The primitive closes that leaf, then calls
+  `umount2(/proc/self/fd/PARENT/BASE, UMOUNT_NOFOLLOW)`. `EBUSY` returns `errMountBusy`.
+  Afterwards it checks that the mount ID is gone and nothing is mounted at or below the path.
+  Callers close every other mount-root reference first (e.g. a stage pin used as a publication
+  source). Unmount is never lazy, forced or recursive.
+- **79-U5c-9 (serialization):** mount-namespace effects hold the bootstrap mutex on a locked
+  thread across their pre-checks and the effect. They release it for the post-effect Inspect,
+  which takes it itself. Probe and format take no path lock; callers hold the per-volume
+  exclusion (79-U5a-R2-5).

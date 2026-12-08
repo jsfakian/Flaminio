@@ -30,6 +30,7 @@ type Mounter interface {
 type HostMounter struct {
 	devices                  deviceFS
 	sysfsRoot, mountinfoPath string
+	native                   *nativeOps // nil: host native mount/tool operations
 }
 
 func run(ctx context.Context, name string, args ...string) ([]byte, error) {
