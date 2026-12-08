@@ -235,6 +235,46 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   emits namespace labels. Preserve those values without guessing a pseudo-path grammar.
   Mountpoint Path and CSI requests remain strict canonical absolute paths; only pinned
   descriptors/stat/topology and complete device lifetimes authorize effects, never Root text.
+- **79-U5a-R1-1:** mountinfo decoding accepts every valid kernel row: any `\ooo` octal escape
+  (1-0377; the kernel escapes ` \t\n\\`, and `,` `=` in `seq_show_option` values), decoded
+  after splitting options so `\054` never splits one; an empty field only at the source
+  position (`mount -t tmpfs "" X`); `ParentID == ID` as a namespace root that ends a parent
+  chain. Raw spaces/control bytes, decoded NUL and other empty fields stay refused.
+- **79-U5a-R1-2:** the second mountinfo read compares only relevant evidence, never the whole
+  table. Pin/Inspect: the namespace and the entries at the path, at its ancestors and below it.
+  Snapshot: the entries that may be uses (R1-3). Any change there fails; no retry is added —
+  churn of node-capable mounts fails the snapshot and the CSI call is retried by kubelet.
+- **79-U5a-R1-3:** a device-use snapshot classifies each entry from mountinfo first. An entry
+  may be a use iff its Device equals the expected rdev, or it may bind a block node: its fstype
+  is not in the exact list `autofs binfmt_misc bpf cgroup cgroup2 configfs debugfs devpts
+  efivarfs fusectl mqueue nsfs proc pstore securityfs selinuxfs sysfs tracefs` (kernel-created
+  inodes only, no mknod) and its VFS options lack `nodev` (the kernel refuses opening a device
+  node through such a mount, `may_open_dev`). Every other type (FUSE, network, unknown) may.
+  Entries that cannot be uses are never opened, so hidden ones (binfmt_misc over autofs) are
+  harmless; an entry that may be a use must be visible at its path (its own STATX_MNT_ID) or
+  the snapshot fails. The same-path stack refusal is replaced by that visibility rule.
+- **79-U5a-R1-4:** possible uses are first classified from cached attributes only (`statx`
+  `AT_STATX_DONT_SYNC` on an `O_PATH` root: type, rdev, inode, mount ID); full `fstat`/
+  `fstatfs` and the mountinfo flag comparison run only for a candidate filesystem use and a
+  bound block node of the expected rdev (and Inspect's target). `b.mu` is held only for the
+  two table reads, not across root inspection. Residual bound: a mountpoint's path walk can
+  still wait on a parent network filesystem's dentry revalidation; it then blocks only that
+  call. Unprivileged FUSE mounts are `nodev` and never opened.
+- **79-U5a-R1-5:** a mount is identified by STATX_MNT_ID plus inode type, rdev and inode
+  (block binds also by diskseq), never by `st_dev` against mountinfo Device (btrfs reports a
+  per-subvolume anonymous `st_dev`). Filesystem uses are classified by mountinfo Device. The
+  separate `st_dev` check was cut: a matching mount ID already fixes the superblock.
+- **79-U5a-R1-6:** a pin that fails after its exclusive creation removes the leaf it created
+  through the pinned parent, only if a no-follow `statx` of the name still shows the witness's
+  mount ID, device, inode and type (a mount on it or a substituted name is preserved; the
+  kernel also refuses unlinking a mountpoint). No witness is handed back with an error. The
+  file leaf's witness is the exclusive-create descriptor itself (`O_RDONLY`), not a reopen.
+- **79-U5a-R1-7:** `beneath(p, "/")` holds for every absolute path. Private state is refused at
+  `/`, at or above the kubelet root, and at, above or below `pods` or
+  `plugins/kubernetes.io/csi`.
+- **79-U5a-R1-8 / N1:** the snapshot's diskseq and bound-identity comparisons live in the
+  portable classifier behind a `mountRoots` seam (tested in `make test`); the real Linux roots
+  are covered by a root/loop-gated test. A complete device lifetime also requires a nonzero rdev.
 - The per-incarnation profile cache has exactly schema, volume, first_epoch, profile,
   operation, authority_epoch, target_nonce, purpose and initialization_progress. It records
   Raw/Ext4 mode, not permanent per-stage access/readonly/flags; full requests stay path owners.

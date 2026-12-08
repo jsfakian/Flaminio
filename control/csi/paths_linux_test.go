@@ -246,7 +246,7 @@ func TestRootPathsCreatePinAndOriginalWitness(t *testing.T) {
 }
 
 func TestRootPathsBootstrapRejectsUnsafeStateAndLockObjects(t *testing.T) {
-	for _, name := range []string{"private-mode", "state-link", "lock-link", "lock-hardlink", "lock-mode", "untrusted-root"} {
+	for _, name := range []string{"private-mode", "state-link", "lock-link", "lock-hardlink", "lock-mode", "untrusted-root", "state-slash", "state-plugins"} {
 		t.Run(name, func(t *testing.T) {
 			dir, root, state := rootPathFixture(t)
 			if err := os.Mkdir(state, 0700); err != nil {
@@ -291,7 +291,12 @@ func TestRootPathsBootstrapRejectsUnsafeStateAndLockObjects(t *testing.T) {
 				if err := os.Chmod(root, 0770); err != nil {
 					t.Fatal(err)
 				}
+			case "state-slash": // 79-U5a-R1-7: would skip the 0700 check and lock /lock.
+				state = "/"
+			case "state-plugins": // An ancestor of the CSI volume subtree.
+				state = filepath.Join(root, "plugins")
 			}
+			_, slashLockErr := os.Lstat("/lock")
 			before := countOwnedInodeFDs(t, root)
 			if b, err := acquirePathBootstrap(root, state); err == nil {
 				_ = b.Close()
@@ -303,7 +308,88 @@ func TestRootPathsBootstrapRejectsUnsafeStateAndLockObjects(t *testing.T) {
 			if data, err := os.ReadFile(foreign); err != nil || string(data) != "foreign" {
 				t.Fatalf("foreign object changed %q %v", data, err)
 			}
+			if _, err := os.Lstat("/lock"); os.IsNotExist(slashLockErr) && !os.IsNotExist(err) {
+				t.Fatalf("refused bootstrap created /lock: %v", err)
+			}
 		})
+	}
+}
+
+// 79-U5a-R1-2/R1-6: unrelated churn between the two reads keeps the pin; a
+// failure after exclusive creation removes only the still-witnessed leaf.
+func TestRootPathsPinChurnAndCreatedLeafCleanup(t *testing.T) {
+	for _, name := range []string{"unrelated", "relevant", "read-error", "replaced"} {
+		for _, raw := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-raw=%v", name, raw), func(t *testing.T) {
+				_, root, state := rootPathFixture(t)
+				s := rootPathSession(t, root, state)
+				path := filepath.Join(root, "pods/pod/volumes/kubernetes.io~csi/pv/mount")
+				m := volumePathMapping{volume: "v", pv: "pv", pod: "pod", kind: volumePublishPath}
+				if raw {
+					path, m.block = filepath.Join(root, "plugins/kubernetes.io/csi/volumeDevices/publish/pv/pod"), true
+				}
+				s.profile.mappings[path] = m
+				calls := 0
+				read := func(b *pathBootstrap) (MountTable, error) {
+					calls++
+					table, err := readMountTable(b)
+					if calls == 1 || err != nil {
+						return table, err
+					}
+					row := "999999999 1 0:999 / /flaminio-unrelated-churn rw - tmpfs none rw\n"
+					switch name {
+					case "relevant":
+						row = "999999999 1 0:999 / " + path + "/child rw - tmpfs none rw\n"
+					case "read-error":
+						return MountTable{}, errors.New("injected second read failure")
+					case "replaced":
+						if err := os.Rename(path, path+"-moved"); err != nil {
+							return MountTable{}, err
+						}
+						if err := os.Mkdir(path, 0700); err != nil {
+							return MountTable{}, err
+						}
+						return MountTable{}, errors.New("injected failure after substitution")
+					}
+					data, err := os.ReadFile("/proc/thread-self/mountinfo")
+					if err != nil {
+						return MountTable{}, err
+					}
+					changed, err := parseMountTable(strings.NewReader(string(data) + row))
+					changed.Namespace = b.namespace
+					return changed, err
+				}
+				p, err := s.pinVolumePathWith(path, "v", volumePublishPath, true, read)
+				if name == "unrelated" {
+					if err != nil || p.takeCreatedWitness() == nil {
+						t.Fatalf("unrelated churn voided pin: %v", err)
+					}
+					_ = p.Close()
+					return
+				}
+				if err == nil {
+					_ = p.Close()
+					t.Fatal("failed pin succeeded")
+				}
+				if name == "replaced" {
+					if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+						t.Fatalf("substituted name removed: %v", err)
+					}
+					return
+				}
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("created leaf left behind: %v", err)
+				}
+				retry, err := s.pinVolumePath(path, "v", volumePublishPath, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer retry.Close()
+				if retry.takeCreatedWitness() == nil {
+					t.Fatal("retry saw its own earlier leaf as foreign")
+				}
+			})
+		}
 	}
 }
 

@@ -142,7 +142,7 @@ func TestConditionalDetachExactTupleAndStrictReplies(t *testing.T) {
 }
 
 func TestConditionalDetachValidatesBeforeSocketAndDoesNotReplayUncertainty(t *testing.T) {
-	for _, name := range []string{"volume", "volume-line", "boot-case", "boot-zero", "instance", "generation", "first-epoch", "diskseq"} {
+	for _, name := range []string{"volume", "volume-line", "boot-case", "boot-zero", "instance", "generation", "first-epoch", "diskseq", "rdev"} {
 		t.Run(name, func(t *testing.T) {
 			id := fixtureIdentity("v")
 			switch name {
@@ -162,6 +162,8 @@ func TestConditionalDetachValidatesBeforeSocketAndDoesNotReplayUncertainty(t *te
 				id.FirstEpoch = 0
 			case "diskseq":
 				id.Diskseq = 0
+			case "rdev":
+				id.Rdev = deviceNumber{}
 			}
 			err := (ControlSocket{Path: "/missing/not-contacted"}).DetachDevice(context.Background(), id)
 			if err == nil || !strings.Contains(err.Error(), "complete valid device lifetime") {

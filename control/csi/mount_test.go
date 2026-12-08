@@ -27,6 +27,12 @@ func TestMountTableStrictRowsAndTopology(t *testing.T) {
 		"propagation":          strings.Replace(mountRow, " - ", " shared:1 master:2 propagate_from:3 unbindable future:value - ", 1),
 		"escaped-kernel-paths": "12 91 0:1 /root\\040one /space\\040tab\\011newline\\012slash\\134 rw - tmpfs diagnostic\\040name rw\n",
 		"stack-preserved":      mountRow + "13 91 240:2 / /stage ro - ext4 other ro\n",
+		// 79-U5a-R1-1: valid kernel rows (mount -t tmpfs "" X; seq_show_option
+		// escapes of ',' and '='; a namespace root printed as its own parent).
+		"empty-source":   "14046 213 0:108 / /mnt rw,relatime - tmpfs  rw,uid=1001,gid=1001,inode64\n",
+		"escaped-super":  "12 91 0:50 / /merged rw - overlay overlay rw,lowerdir=/a\\054b\\075c,upperdir=/u\n",
+		"namespace-root": "1 1 0:2 / / rw - rootfs rootfs rw\n13 1 0:7 / /stage rw - tmpfs none rw\n",
+		"generic-octal":  strings.Replace(mountRow, "/stage", `/stage\041`, 1),
 	}
 	for name, data := range valid {
 		t.Run(name, func(t *testing.T) {
@@ -49,6 +55,15 @@ func TestMountTableStrictRowsAndTopology(t *testing.T) {
 			if name == "opaque-root" && table.Entries[0].Root != "not/a/canonical/../path" {
 				t.Fatal("opaque root was cleaned or rewritten")
 			}
+			if name == "empty-source" && (table.Entries[0].Source != "" || table.Entries[0].FSType != "tmpfs") {
+				t.Fatalf("empty source: %+v", table.Entries[0])
+			}
+			if name == "escaped-super" && !reflect.DeepEqual(table.Entries[0].SuperOptions, []string{"rw", "lowerdir=/a,b=c", "upperdir=/u"}) {
+				t.Fatalf("escaped ',' split or '=' lost: %q", table.Entries[0].SuperOptions)
+			}
+			if name == "generic-octal" && table.Entries[0].Path != "/stage!" {
+				t.Fatalf("octal escape: %q", table.Entries[0].Path)
+			}
 		})
 	}
 	bad := map[string]string{
@@ -59,15 +74,17 @@ func TestMountTableStrictRowsAndTopology(t *testing.T) {
 		"missing-separator": strings.Replace(mountRow, " - ", " ", 1), "extra-field": strings.TrimSuffix(mountRow, "\n") + " extra\n",
 		"early-separator": "12 91 240:1 / /stage - ext4 source rw\n", "extra-separator": strings.Replace(mountRow, " - ", " - - ", 1),
 		"zero-id": strings.Replace(mountRow, "12 ", "0 ", 1), "signed-id": "+" + mountRow,
-		"overflow-id": strings.Replace(mountRow, "12 ", "18446744073709551616 ", 1),
-		"zero-parent": strings.Replace(mountRow, "91 ", "0 ", 1), "self-parent": strings.Replace(mountRow, "91 ", "12 ", 1),
+		"overflow-id":  strings.Replace(mountRow, "12 ", "18446744073709551616 ", 1),
+		"zero-parent":  strings.Replace(mountRow, "91 ", "0 ", 1),
+		"empty-fstype": "12 91 0:1 / /stage rw -  source rw\n", "empty-root": "12 91 0:1  /stage rw - tmpfs source rw\n",
 		"duplicate-id": mountRow + mountRow, "cycle": "12 13 0:1 / /a rw - tmpfs none rw\n13 12 0:1 / /b rw - tmpfs none rw\n",
 		"major-overflow": strings.Replace(mountRow, "240:1", "4294967296:1", 1), "minor-sign": strings.Replace(mountRow, "240:1", "240:-1", 1),
 		"missing-minor": strings.Replace(mountRow, "240:1", "240:", 1), "relative-target": strings.Replace(mountRow, " / /stage", " / relative", 1),
 		"dotdot-path":      strings.Replace(mountRow, "/stage", "/stage/../other", 1),
 		"truncated-escape": strings.Replace(mountRow, "/stage", `/stage\04`, 1), "bad-octal": strings.Replace(mountRow, "/stage", `/stage\089`, 1),
-		"unsupported-escape": strings.Replace(mountRow, "/stage", `/stage\041`, 1), "raw-tab": strings.Replace(mountRow, "/stage", "/sta\tge", 1),
-		"nul": strings.Replace(mountRow, "diagnostic", "diag\x00nostic", 1), "cr": strings.Replace(mountRow, "diagnostic", "diag\rnostic", 1),
+		"octal-overflow": strings.Replace(mountRow, "/stage", `/stage\400`, 1), "nul-escape": strings.Replace(mountRow, "diagnostic", `diag\000nostic`, 1),
+		"raw-tab": strings.Replace(mountRow, "/stage", "/sta\tge", 1),
+		"nul":     strings.Replace(mountRow, "diagnostic", "diag\x00nostic", 1), "cr": strings.Replace(mountRow, "diagnostic", "diag\rnostic", 1),
 		"empty-option": strings.Replace(mountRow, "rw,nosuid", "rw,,nosuid", 1), "conflicting-option": strings.Replace(mountRow, "rw,nosuid", "rw,ro,nosuid", 1),
 		"duplicate-rw": strings.Replace(mountRow, "rw,nosuid", "rw,rw,nosuid", 1), "missing-rw": strings.Replace(mountRow, "rw,nosuid", "nosuid", 1),
 		"super-missing-rw": strings.Replace(mountRow, "diagnostic rw", "diagnostic noexec", 1),
@@ -137,68 +154,207 @@ func TestMountTableExactPathsAndUnsafeTopology(t *testing.T) {
 	}
 }
 
-func TestDeviceUsesInspectAllRootsIncludingDevtmpfsBlockBinds(t *testing.T) {
-	expected := fixtureIdentity("v")
-	table, err := parseMountTable(strings.NewReader("10 99 0:5 / /dev rw - devtmpfs udev rw\n11 99 240:1 / /unrecorded/ext4 rw - ext4 different-name rw\n12 99 0:5 /ublkb1 /unrecorded/block rw - devtmpfs not-a-device-name rw\n13 99 0:5 /other /foreign rw - devtmpfs /dev/ublkb1 rw\n"))
+// fakeMountRoots answers per mount ID; bounds/fulls override the cached stat and
+// visible maps an entry to the mount actually reached at its path.
+type fakeMountRoots struct {
+	stats, bounds, fulls map[uint64]MountStat
+	visible              map[uint64]uint64
+	seq                  uint64
+	errs                 map[uint64]error
+	opened               []uint64
+}
+
+func (f *fakeMountRoots) cached(e MountEntry) (MountStat, error) {
+	f.opened = append(f.opened, e.ID)
+	if err := f.errs[e.ID]; err != nil {
+		return MountStat{}, err
+	}
+	if top, ok := f.visible[e.ID]; ok {
+		return f.stats[top], nil
+	}
+	return f.stats[e.ID], nil
+}
+
+func (f *fakeMountRoots) full(e MountEntry) (MountStat, error) {
+	if st, ok := f.fulls[e.ID]; ok {
+		return st, nil
+	}
+	return f.stats[e.ID], nil
+}
+
+func (f *fakeMountRoots) bound(e MountEntry) (MountStat, uint64, error) {
+	if st, ok := f.bounds[e.ID]; ok {
+		return st, f.seq, nil
+	}
+	return f.stats[e.ID], f.seq, nil
+}
+
+const deviceUseRows = "10 99 0:5 / /dev rw - devtmpfs udev rw\n" +
+	"11 99 240:1 / /unrecorded/ext4 rw - ext4 different-name rw\n" +
+	"12 99 0:5 /ublkb1 /unrecorded/block rw - devtmpfs not-a-device-name rw\n" +
+	"13 99 0:5 /other /foreign rw - devtmpfs /dev/ublkb1 rw\n" +
+	// systemd's binfmt_misc over its autofs trigger: the autofs is hidden.
+	"14 99 0:22 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw\n" +
+	"15 14 0:23 / /proc/sys/fs/binfmt_misc rw - binfmt_misc binfmt_misc rw\n" +
+	// An unprivileged FUSE mount (fusermount forces nodev) need not be accessible.
+	"16 99 0:47 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw\n"
+
+func deviceUseFixture(t *testing.T, expected DeviceIdentity) (MountTable, *fakeMountRoots) {
+	t.Helper()
+	table, err := parseMountTable(strings.NewReader(deviceUseRows))
 	if err != nil {
 		t.Fatal(err)
 	}
 	table.Namespace = mountNamespace{1, 2}
-	stats := map[uint64]MountStat{}
+	roots := &fakeMountRoots{stats: map[uint64]MountStat{}, bounds: map[uint64]MountStat{}, fulls: map[uint64]MountStat{}, visible: map[uint64]uint64{14: 15}, seq: expected.Diskseq, errs: map[uint64]error{}}
 	for _, e := range table.Entries {
-		stats[e.ID] = MountStat{MountID: e.ID, Device: e.Device, Inode: 100 + e.ID, Mode: os.ModeDir}
+		roots.stats[e.ID] = MountStat{MountID: e.ID, Device: e.Device, Inode: 100 + e.ID, Mode: os.ModeDir}
 	}
-	block := stats[12]
-	block.Mode, block.Rdev, block.Diskseq = os.ModeDevice, expected.Rdev, expected.Diskseq
-	stats[12] = block
-	foreign := stats[13]
+	block := roots.stats[12]
+	block.Mode, block.Rdev = os.ModeDevice, expected.Rdev
+	roots.stats[12] = block
+	foreign := roots.stats[13]
 	foreign.Mode, foreign.Rdev = os.ModeDevice, deviceNumber{240, 2}
-	stats[13] = foreign
-	var visited []uint64
-	got, err := collectDeviceUses(table, expected, func(e MountEntry) (MountStat, error) { visited = append(visited, e.ID); return stats[e.ID], nil })
-	if err != nil || !reflect.DeepEqual(visited, []uint64{10, 11, 12, 13}) || len(got.Uses) != 2 {
-		t.Fatalf("visited=%v uses=%+v err=%v", visited, got.Uses, err)
+	roots.stats[13] = foreign
+	// 79-U5a-R1-5: btrfs-like anonymous st_dev differs from mountinfo Device.
+	fsUse := roots.stats[11]
+	fsUse.Device = deviceNumber{0, 99}
+	roots.stats[11] = fsUse
+	return table, roots
+}
+
+func TestDeviceUsesInspectAllRootsIncludingDevtmpfsBlockBinds(t *testing.T) {
+	expected := fixtureIdentity("v")
+	table, roots := deviceUseFixture(t, expected)
+	got, err := collectDeviceUses(table, expected, roots)
+	// 79-U5a-R1-3/R1-4: the hidden autofs, binfmt_misc and nodev FUSE mounts cannot
+	// be uses and are never opened.
+	if err != nil || !reflect.DeepEqual(roots.opened, []uint64{10, 11, 12, 13}) || len(got.Uses) != 2 {
+		t.Fatalf("opened=%v uses=%+v err=%v", roots.opened, got.Uses, err)
 	}
-	if got.Table.Namespace != table.Namespace || len(got.Table.Entries) != 4 || got.Uses[0].Mount.ID != 11 || got.Uses[0].Block || got.Uses[1].Mount.ID != 12 || !got.Uses[1].Block {
+	if got.Table.Namespace != table.Namespace || len(got.Table.Entries) != 7 || got.Uses[0].Mount.ID != 11 || got.Uses[0].Block || got.Uses[1].Mount.ID != 12 || !got.Uses[1].Block || got.Uses[1].Stat.Diskseq != expected.Diskseq {
 		t.Fatalf("wrong scope/classification %+v", got)
 	}
 	for _, tc := range []struct {
 		name  string
-		alter func(*MountStat)
+		alter func(*fakeMountRoots)
 	}{
-		{"diskseq-reuse", func(st *MountStat) { st.Diskseq++ }}, {"missing-diskseq", func(st *MountStat) { st.Diskseq = 0 }},
-		{"mount-id-substitution", func(st *MountStat) { st.MountID++ }}, {"stat-device-substitution", func(st *MountStat) { st.Device.Minor++ }},
+		{"diskseq-reuse", func(f *fakeMountRoots) { f.seq++ }},
+		{"missing-diskseq", func(f *fakeMountRoots) { f.seq = 0 }},
+		{"mount-id-substitution", func(f *fakeMountRoots) { st := f.stats[12]; st.MountID++; f.stats[12] = st }},
+		{"bound-inode-substitution", func(f *fakeMountRoots) { st := f.stats[12]; st.Inode++; f.bounds[12] = st }},
+		{"bound-rdev-substitution", func(f *fakeMountRoots) { st := f.stats[12]; st.Rdev.Minor++; f.bounds[12] = st }},
+		{"bound-mount-substitution", func(f *fakeMountRoots) { st := f.stats[12]; st.MountID = 13; f.bounds[12] = st }},
+		{"filesystem-use-substitution", func(f *fakeMountRoots) { st := f.stats[11]; st.Inode++; f.fulls[11] = st }},
+		{"hidden-block-capable", func(f *fakeMountRoots) { f.visible[13] = 10 }},
+		{"hidden-filesystem-use", func(f *fakeMountRoots) { f.visible[11] = 10 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bad := stats[12]
-			tc.alter(&bad)
-			snapshot, err := collectDeviceUses(table, expected, func(e MountEntry) (MountStat, error) {
-				if e.ID == 12 {
-					return bad, nil
-				}
-				return stats[e.ID], nil
-			})
+			table, roots := deviceUseFixture(t, expected)
+			tc.alter(roots)
+			snapshot, err := collectDeviceUses(table, expected, roots)
 			if err == nil || len(snapshot.Table.Entries) != 0 || len(snapshot.Uses) != 0 {
 				t.Fatalf("ambiguous evidence returned complete: %+v %v", snapshot, err)
 			}
 		})
 	}
 	for _, failedID := range []uint64{10, 11, 12, 13} {
+		table, roots := deviceUseFixture(t, expected)
 		sentinel := errors.New("uninspectable root")
-		got, err := collectDeviceUses(table, expected, func(e MountEntry) (MountStat, error) {
-			if e.ID == failedID {
-				return MountStat{}, sentinel
-			}
-			return stats[e.ID], nil
-		})
+		roots.errs[failedID] = sentinel
+		got, err := collectDeviceUses(table, expected, roots)
 		if !errors.Is(err, sentinel) || len(got.Table.Entries) != 0 {
 			t.Fatalf("root %d silently skipped: %+v %v", failedID, got, err)
 		}
 	}
-	stack := table
-	stack.Entries = append(append([]MountEntry(nil), table.Entries...), MountEntry{ID: 14, Path: "/foreign"})
-	if got, err := collectDeviceUses(stack, expected, func(e MountEntry) (MountStat, error) { return stats[e.ID], nil }); err == nil || len(got.Uses) != 0 {
-		t.Fatal("stack reported complete")
+	stacked, err := parseMountTable(strings.NewReader(deviceUseRows + "17 13 0:30 / /foreign rw - tmpfs none rw\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, roots = deviceUseFixture(t, expected)
+	roots.stats[17] = MountStat{MountID: 17, Inode: 1, Mode: os.ModeDir}
+	roots.visible[13] = 17
+	if got, err := collectDeviceUses(stacked, expected, roots); err == nil || len(got.Uses) != 0 {
+		t.Fatal("hidden block-capable mount under a same-path stack reported complete")
+	}
+}
+
+func TestSnapshotRechecksOnlyPossibleUses(t *testing.T) {
+	expected := fixtureIdentity("v")
+	for name, tc := range map[string]struct {
+		after string
+		ok    bool
+	}{
+		// 79-U5a-R1-2: churn of mounts that cannot be uses does not void the snapshot.
+		"unrelated-added":   {deviceUseRows + "20 99 0:60 / /proc/unrelated rw - proc proc rw\n", true},
+		"unrelated-removed": {strings.Replace(deviceUseRows, "16 99 0:47 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw\n", "", 1), true},
+		"possible-added":    {deviceUseRows + "21 99 0:61 / /new rw - tmpfs none rw\n", false},
+		"use-remounted":     {strings.Replace(deviceUseRows, "/unrecorded/ext4 rw", "/unrecorded/ext4 ro", 1), false},
+		"became-possible":   {strings.Replace(deviceUseRows, "rw,nosuid,nodev - fuse", "rw,nosuid - fuse", 1), false},
+		"use-removed":       {strings.Replace(deviceUseRows, "11 99 240:1 / /unrecorded/ext4 rw - ext4 different-name rw\n", "", 1), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before, roots := deviceUseFixture(t, expected)
+			after, err := parseMountTable(strings.NewReader(tc.after))
+			if err != nil {
+				t.Fatal(err)
+			}
+			after.Namespace = before.Namespace
+			reads := []MountTable{before, after}
+			got, err := snapshotDeviceUses(func() (MountTable, error) { t := reads[0]; reads = reads[1:]; return t, nil }, expected, roots)
+			if tc.ok != (err == nil) || (err == nil && len(got.Uses) != 2) || (err != nil && len(got.Uses) != 0) {
+				t.Fatalf("uses=%+v err=%v", got.Uses, err)
+			}
+		})
+	}
+	before, roots := deviceUseFixture(t, expected)
+	sentinel := errors.New("second read")
+	calls := 0
+	read := func() (MountTable, error) {
+		calls++
+		if calls == 2 {
+			return MountTable{}, sentinel
+		}
+		return before, nil
+	}
+	if got, err := snapshotDeviceUses(read, expected, roots); !errors.Is(err, sentinel) || len(got.Uses) != 0 {
+		t.Fatalf("failed recheck returned evidence: %+v %v", got, err)
+	}
+}
+
+func TestRelevantEvidenceIgnoresUnrelatedMounts(t *testing.T) {
+	base := "1 1 0:2 / / rw - rootfs rootfs rw\n10 1 0:20 / /var rw - ext4 disk rw\n11 10 0:21 / /var/lib/kubelet/a rw - tmpfs none rw\n12 1 0:22 / /srv rw - tmpfs none rw\n"
+	before, err := parseMountTable(strings.NewReader(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		after string
+		ok    bool
+	}{
+		"unrelated-added":  {base + "13 12 0:23 / /srv/x rw - tmpfs none rw\n", true},
+		"unrelated-gone":   {strings.Replace(base, "12 1 0:22 / /srv rw - tmpfs none rw\n", "", 1), true},
+		"sibling-prefix":   {base + "13 10 0:23 / /var/lib/kubelet/ab rw - tmpfs none rw\n", true},
+		"ancestor-changed": {strings.Replace(base, "/var rw - ext4 disk rw", "/var ro - ext4 disk rw", 1), false},
+		"root-changed":     {strings.Replace(base, "/ rw - rootfs", "/ ro - rootfs", 1), false},
+		"target-mounted":   {base + "13 11 0:23 / /var/lib/kubelet/a/target rw - tmpfs none rw\n", false},
+		"child-mounted":    {base + "13 11 0:23 / /var/lib/kubelet/a/target/child rw - tmpfs none rw\n", false},
+		"ancestor-stacked": {base + "13 10 0:23 / /var/lib rw - tmpfs none rw\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			after, err := parseMountTable(strings.NewReader(tc.after))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := unchangedFor(before, after, "/var/lib/kubelet/a/target"); tc.ok != (err == nil) {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+	other := before
+	other.Namespace.Inode++
+	if unchangedFor(before, other, "/var/lib/kubelet/a/target") == nil {
+		t.Fatal("namespace change ignored")
 	}
 }
 
@@ -245,7 +401,7 @@ func FuzzMountTable(f *testing.F) {
 		for len(parents) > 0 {
 			removed := 0
 			for id, parent := range parents {
-				if _, exists := parents[parent]; !exists {
+				if _, exists := parents[parent]; !exists || parent == id {
 					delete(parents, id)
 					removed++
 				}

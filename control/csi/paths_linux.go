@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -125,7 +124,7 @@ func acquirePathBootstrap(root, state string) (_ *pathBootstrap, err error) {
 	if err = canonicalCSIPath(state); err != nil {
 		return nil, err
 	}
-	if root == "/" || beneath(root, state) || beneath(state, filepath.Join(root, "pods")) || beneath(state, filepath.Join(root, "plugins/kubernetes.io/csi")) {
+	if stateOverlapsVolumes(root, state) {
 		return nil, errors.New("private state overlaps kubelet root or a volume path subtree")
 	}
 	runtime.LockOSThread()
@@ -184,7 +183,37 @@ func acquirePathBootstrap(root, state string) (_ *pathBootstrap, err error) {
 	return b, nil
 }
 
-func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKind, create bool) (_ *pinnedPath, err error) {
+func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKind, create bool) (*pinnedPath, error) {
+	return s.pinVolumePathWith(path, volume, kind, create, readMountTable)
+}
+
+// removeCreatedLeaf undoes this call's exclusive creation while its continuous
+// witness is held: the name must still be that inode on the parent's mount, so a
+// mount on the leaf or a substituted name is never removed (79-U5a-R1-6).
+func (p *pinnedPath) removeCreatedLeaf() error {
+	const need = unix.STATX_TYPE | unix.STATX_INO | unix.STATX_MNT_ID
+	var witness, named unix.Statx_t
+	if err := unix.Statx(int(p.created.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW, need, &witness); err != nil {
+		return fmt.Errorf("stat created leaf witness: %w", err)
+	}
+	if err := unix.Statx(int(p.parent.Fd()), p.base, unix.AT_SYMLINK_NOFOLLOW, need, &named); err != nil {
+		return fmt.Errorf("stat created leaf: %w", err)
+	}
+	if witness.Mask&need != need || named.Mask&need != need || witness.Mnt_id != named.Mnt_id || witness.Ino != named.Ino ||
+		witness.Dev_major != named.Dev_major || witness.Dev_minor != named.Dev_minor || witness.Mode&unix.S_IFMT != named.Mode&unix.S_IFMT {
+		return errors.New("created leaf no longer matches its witness; preserved")
+	}
+	flags := 0
+	if named.Mode&unix.S_IFMT == unix.S_IFDIR {
+		flags = unix.AT_REMOVEDIR
+	}
+	if err := unix.Unlinkat(int(p.parent.Fd()), p.base, flags); err != nil {
+		return fmt.Errorf("remove created leaf: %w", err)
+	}
+	return nil
+}
+
+func (s *qualifiedSession) pinVolumePathWith(path, volume string, kind volumePathKind, create bool, read func(*pathBootstrap) (MountTable, error)) (_ *pinnedPath, err error) {
 	if !domain.ValidID(volume) {
 		return nil, errors.New("invalid volume ID")
 	}
@@ -200,7 +229,7 @@ func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKin
 	if err = b.checkNamespaceLocked(); err != nil {
 		return nil, err
 	}
-	table, err := readMountTable(b)
+	table, err := read(b)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +245,9 @@ func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKin
 	p := &pinnedPath{path: path, base: parts[len(parts)-1], parent: parent}
 	defer func() {
 		if err != nil {
+			if p.created != nil {
+				err = errors.Join(err, p.removeCreatedLeaf())
+			}
 			_ = p.Close()
 		}
 	}()
@@ -246,12 +278,7 @@ func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKin
 	fileLeaf := kind == volumePublishPath && m.block
 	if create && errors.Is(err, unix.ENOENT) {
 		if fileLeaf {
-			var f *os.File
-			f, err = openBeneath(p.parent, p.base, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR, 0600)
-			if err == nil {
-				p.created, err = openBeneath(p.parent, p.base, unix.O_PATH, 0)
-				_ = f.Close()
-			}
+			p.created, err = openBeneath(p.parent, p.base, unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
 		} else {
 			err = unix.Mkdirat(int(p.parent.Fd()), p.base, 0750)
 			if err == nil {
@@ -282,12 +309,12 @@ func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKin
 	if err = b.checkNamespaceLocked(); err != nil {
 		return nil, err
 	}
-	after, err := readMountTable(b)
+	after, err := read(b)
 	if err != nil {
 		return nil, err
 	}
-	if after.digest != table.digest {
-		return nil, errors.New("mount topology changed while pinning volume path")
+	if err = unchangedFor(table, after, path); err != nil {
+		return nil, err
 	}
 	return p, nil
 }

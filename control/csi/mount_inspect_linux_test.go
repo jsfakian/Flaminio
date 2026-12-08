@@ -1,8 +1,10 @@
 package csi
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -51,10 +53,13 @@ func TestMountStatChecksEffectiveFlagsAndIdentity(t *testing.T) {
 	if err := checkMountStat(e, MountStat{MountID: 12, Device: e.Device}); err != nil {
 		t.Fatal(err)
 	}
-	for _, st := range []MountStat{{MountID: 13, Device: e.Device}, {MountID: 12, Device: deviceNumber{240, 2}}} {
-		if checkMountStat(e, st) == nil {
-			t.Fatal("stat/mountinfo substitution accepted")
-		}
+	if checkMountStat(e, MountStat{MountID: 13, Device: e.Device}) == nil {
+		t.Fatal("stat/mountinfo substitution accepted")
+	}
+	// 79-U5a-R1-5: btrfs reports a per-subvolume anonymous st_dev; the mount is
+	// identified by STATX_MNT_ID, not by st_dev against mountinfo Device.
+	if err := checkMountStat(e, MountStat{MountID: 12, Device: deviceNumber{0, 99}}); err != nil {
+		t.Fatalf("anonymous subvolume st_dev refused: %v", err)
 	}
 }
 
@@ -174,5 +179,126 @@ func TestSnapshotRejectsUnqualifiedOrChangedHeldDeviceBeforeInspection(t *testin
 				t.Fatal("bad held evidence accepted")
 			}
 		})
+	}
+}
+
+// churnRead returns the real table, then on its second call the real mountinfo
+// plus row, parsed again: a mount change between Inspect's two reads.
+func churnRead(t *testing.T, row string, failSecond error) func(*pathBootstrap) (MountTable, error) {
+	t.Helper()
+	calls := 0
+	return func(b *pathBootstrap) (MountTable, error) {
+		calls++
+		if calls == 1 {
+			return readMountTable(b)
+		}
+		if failSecond != nil {
+			return MountTable{}, failSecond
+		}
+		data, err := os.ReadFile("/proc/thread-self/mountinfo")
+		if err != nil {
+			return MountTable{}, err
+		}
+		changed, err := parseMountTable(strings.NewReader(string(data) + row))
+		changed.Namespace = b.namespace
+		return changed, err
+	}
+}
+
+func TestInspectIgnoresUnrelatedMountChurn(t *testing.T) {
+	root := t.TempDir()
+	leaf := filepath.Join(root, "leaf")
+	if err := os.Mkdir(leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	b := syntheticReadOnlyBootstrap(t, root)
+	// 79-U5a-R1-2: an unrelated mount appearing elsewhere keeps the evidence.
+	got, err := inspectMounts(b, leaf, churnRead(t, "999999999 1 0:999 / /flaminio-unrelated-churn rw - tmpfs none rw\n", nil))
+	if err != nil || got.Stat == nil || !got.Stat.Mode.IsDir() {
+		t.Fatalf("unrelated churn voided inspection: %+v %v", got, err)
+	}
+	for _, path := range []string{leaf, leaf + "/child"} {
+		if _, err := inspectMounts(b, leaf, churnRead(t, "999999999 1 0:999 / "+path+" rw - tmpfs none rw\n", nil)); err == nil {
+			t.Fatalf("relevant mount %s ignored", path)
+		}
+	}
+	sentinel := errors.New("second read")
+	if _, err := inspectMounts(b, leaf, churnRead(t, "", sentinel)); !errors.Is(err, sentinel) {
+		t.Fatalf("failed recheck: %v", err)
+	}
+}
+
+// The real Linux snapshot over an owned loop node bound onto an owned tmpfs file:
+// statx/open/BLKGETDISKSEQ/identity checks with real descriptors (79-U5a-R1-8).
+func TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch(t *testing.T) {
+	loops := rootLoopDevices(t)
+	loop := loops[0]
+	dir := t.TempDir()
+	mnt := filepath.Join(dir, "tmpfs")
+	if err := os.Mkdir(mnt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("flaminio-test", mnt, "tmpfs", unix.MS_NOSUID, "mode=0700"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(mnt, unix.UMOUNT_NOFOLLOW); err != nil {
+			t.Errorf("unmount own tmpfs %s: %v", mnt, err)
+		}
+	})
+	target, cover := filepath.Join(mnt, "bound"), filepath.Join(mnt, "cover")
+	for _, f := range []string{target, cover} {
+		if err := os.WriteFile(f, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Mount(loop.path, target, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(target, unix.UMOUNT_NOFOLLOW); err != nil {
+			t.Errorf("unmount own bind %s: %v", target, err)
+		}
+	})
+	b := syntheticReadOnlyBootstrap(t, dir)
+	s := &qualifiedSession{bootstrap: b, profile: &validatedKubeletProfile{name: kubeletProfile135, root: dir, namespace: b.namespace}}
+	held, err := (hostDeviceFS{}).open(loop.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	pin := &devicePin{path: loop.path, rdev: loop.rdev, fd: held}
+	expected := fixtureIdentity("v")
+	expected.Rdev, expected.Diskseq = loop.rdev, loop.diskseq
+	before := countOwnedInodeFDs(t, loop.path)
+	got, err := (HostMounter{}).SnapshotDeviceUses(s, pin, expected)
+	if err != nil || len(got.Uses) != 1 || got.Uses[0].Mount.Path != target || !got.Uses[0].Block || got.Uses[0].Stat.Diskseq != loop.diskseq || got.Uses[0].Stat.Rdev != loop.rdev {
+		t.Fatalf("block bind not found: %+v %v", got.Uses, err)
+	}
+	fd, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := os.NewFile(uintptr(fd), "/")
+	defer root.Close()
+	read := func() (MountTable, error) { b.mu.Lock(); defer b.mu.Unlock(); return readMountTable(b) }
+	wrong := expected
+	wrong.Diskseq++
+	if got, err := snapshotDeviceUses(read, wrong, hostMountRoots{root}); err == nil || len(got.Uses) != 0 {
+		t.Fatalf("bound diskseq mismatch accepted: %+v", got.Uses)
+	}
+	// Hidden under a stacked bind, the block use cannot be verified: refuse.
+	if err := unix.Mount(cover, target, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err = snapshotDeviceUses(read, expected, hostMountRoots{root})
+	if unmountErr := unix.Unmount(target, unix.UMOUNT_NOFOLLOW); unmountErr != nil {
+		t.Fatal(unmountErr)
+	}
+	if err == nil {
+		t.Fatal("hidden block bind reported complete")
+	}
+	if after := countOwnedInodeFDs(t, loop.path); after != before {
+		t.Fatalf("snapshot leaked device descriptors: %d -> %d", before, after)
 	}
 }

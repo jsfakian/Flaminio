@@ -78,7 +78,24 @@ func canonicalCSIPath(path string) error {
 	return nil
 }
 
-func beneath(path, root string) bool { return path == root || strings.HasPrefix(path, root+"/") }
+// beneath reports whether path is root or lies below it; every path is beneath "/".
+func beneath(path, root string) bool {
+	return path == root || strings.HasPrefix(path, strings.TrimSuffix(root, "/")+"/")
+}
+
+// stateOverlapsVolumes refuses private state at or above the kubelet root, and at,
+// above or below either volume path subtree (79-U5a-R1-7).
+func stateOverlapsVolumes(root, state string) bool {
+	if root == "/" || beneath(root, state) {
+		return true
+	}
+	for _, volumes := range []string{filepath.Join(root, "pods"), filepath.Join(root, "plugins/kubernetes.io/csi")} {
+		if beneath(state, volumes) || beneath(volumes, state) {
+			return true
+		}
+	}
+	return false
+}
 
 func safePathComponent(s string) bool {
 	return s != "" && s != "." && s != ".." && len(s) <= 255 && !strings.ContainsAny(s, "/\\") && strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) < 0

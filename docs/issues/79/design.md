@@ -80,7 +80,9 @@ Approved 2026-11-13; not implemented. [Proposal](adr-proposal.md), [initializati
 - Replace `IsMountPoint` as the decision API with `Inspect(target)` returning all matching
   mountinfo entries and their topology, mount ID, root, filesystem, source, VFS/super options
   and stat identity. Strictly parse the mountinfo separator/escapes and reject malformed or
-  stacked entries. Source strings are diagnostic; compare device lifetime and mounted root.
+  stacked entries (a device-use snapshot refuses only hidden mounts that may be uses,
+  decisions 79-U5a-R1-3). Source strings are diagnostic; compare device lifetime and
+  mounted root.
   For block bind mounts, mountinfo's device may be devtmpfs: stat the bound node and compare
   its `rdev` and device diskseq. For filesystem binds compare stage filesystem, root and inode.
 - Before device/probe/format, scan all path records for this volume/device, including preparing

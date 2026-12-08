@@ -97,3 +97,32 @@ func TestPathGrammarAndProfileGates(t *testing.T) {
 		})
 	}
 }
+
+func TestBeneathAndStatePlacement(t *testing.T) {
+	for _, tc := range []struct {
+		path, root string
+		want       bool
+	}{
+		{"/", "/", true}, {"/a", "/", true}, {"/a/b", "/a", true}, {"/a", "/a", true},
+		{"/ab", "/a", false}, {"/", "/a", false}, {"/a", "/a/b", false},
+	} {
+		if got := beneath(tc.path, tc.root); got != tc.want {
+			t.Errorf("beneath(%q, %q) = %v", tc.path, tc.root, got)
+		}
+	}
+	// 79-U5a-R1-7: "/" and ancestors of either volume subtree are refused.
+	root := "/var/lib/kubelet"
+	for _, state := range []string{"/", "/var", root, root + "/pods", root + "/pods/x", root + "/plugins", root + "/plugins/kubernetes.io", root + "/plugins/kubernetes.io/csi/x"} {
+		if !stateOverlapsVolumes(root, state) {
+			t.Errorf("state %q accepted", state)
+		}
+	}
+	for _, state := range []string{root + "/plugins/csi.flaminio.io/node-state", "/var/lib/flaminio", root + "/podsx"} {
+		if stateOverlapsVolumes(root, state) {
+			t.Errorf("state %q refused", state)
+		}
+	}
+	if !stateOverlapsVolumes("/", "/x") {
+		t.Error("kubelet root / accepted")
+	}
+}

@@ -165,7 +165,7 @@ type DeviceIdentity struct {
 }
 
 func (d DeviceIdentity) validLifetime() bool {
-	return domain.ValidID(d.Volume) && canonicalBootUUID(d.BootUUID) && d.Instance != 0 && d.Generation != 0 && d.FirstEpoch != 0 && d.Diskseq != 0
+	return domain.ValidID(d.Volume) && canonicalBootUUID(d.BootUUID) && d.Instance != 0 && d.Generation != 0 && d.FirstEpoch != 0 && d.Diskseq != 0 && d.Rdev != (deviceNumber{})
 }
 
 // ConditionalDetacher is the strict cleanup seam. The complete node lifecycle

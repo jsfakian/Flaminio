@@ -654,3 +654,31 @@ without the fix and pass with it; opaque mountpoints and bad Root escapes are st
 A throwaway probe parsed the workstation's real `/proc/self/mountinfo` (220 entries,
 67 nsfs) and was then deleted. CSI normal and race tests, Darwin `go vet` and full
 `make lint test` pass. I1 is fixed; U5a review has not yet run.
+
+### U5a review round 1 — both focuses (one reviewer; control/csi is not a safety path)
+
+Range `92f2737..e8b0f127c03fee9ff58a5b072e21decc38850ee2`, `control/csi/` (source 89956d8 plus
+tests and the I1 fix in e8b0f12). Built-in code-review at medium plus repo rules; default model.
+79-U5a-I1 closed, verified. New: 5 Medium, 3 Low, 2 Nits. Not clear.
+
+- **R1-1 (Medium):** valid kernel mountinfo rejected: empty source field (reproduced with
+  `unshare -rm`), generic `\ooo` escapes such as `\054`/`\075` in superblock options, and a
+  namespace root printed with ParentID == ID. One unrelated mount fails every inspection.
+- **R1-2 (Medium):** before/after comparison hashes the whole mountinfo, so unrelated pod
+  mount churn fails pin, Inspect and snapshot.
+- **R1-3 (Medium):** any same-path stack or hidden mount anywhere (systemd binfmt_misc over
+  autofs, reproduced) fails every device-use snapshot.
+- **R1-4 (Medium):** the snapshot stats/statfs every mount root under `b.mu` on a locked
+  thread; a dead hard NFS mount hangs the node's path operations, a private FUSE mount fails them.
+- **R1-5 (Medium, from kernel source):** `st_dev` must equal the mountinfo device; btrfs
+  subvolumes report anonymous `st_dev`, so snapshots and Inspect fail on btrfs hosts.
+- **R1-6 (Low):** `pinVolumePath` loses the created-leaf witness on a failure after creation.
+- **R1-7 (Low):** private state `/` bypasses the 0700 check; state that is an ancestor of
+  kubelet volume roots is accepted.
+- **R1-8 (Low):** no test of the Linux snapshot's per-mount checks, bound-node rdev/diskseq
+  comparison or digest recheck.
+- **Nits:** N1 `validLifetime` accepts Rdev 0:0; N2 the block-leaf witness is reopened by name.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5a | code+security | `92f2737` | `e8b0f127c03fee9ff58a5b072e21decc38850ee2` | `control/csi/` U5a files and tests | complete; open R1-1…R1-8 |
