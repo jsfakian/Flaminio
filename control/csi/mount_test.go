@@ -162,6 +162,19 @@ type fakeMountRoots struct {
 	seq                  uint64
 	errs                 map[uint64]error
 	opened               []uint64
+	// holder reports another exclusive claim on the device; device answers an
+	// exclusive reopen otherwise.
+	holder bool
+	device *fixtureDeviceFS
+	probes int
+}
+
+func (f *fakeMountRoots) exclusive() (openDevice, error) {
+	f.probes++
+	if f.holder {
+		return nil, errUnattributedHolder
+	}
+	return f.device.open("")
 }
 
 func (f *fakeMountRoots) cached(e MountEntry) (MountStat, error) {
@@ -197,7 +210,14 @@ const deviceUseRows = "10 99 0:5 / /dev rw - devtmpfs udev rw\n" +
 	"14 99 0:22 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw\n" +
 	"15 14 0:23 / /proc/sys/fs/binfmt_misc rw - binfmt_misc binfmt_misc rw\n" +
 	// An unprivileged FUSE mount (fusermount forces nodev) need not be accessible.
-	"16 99 0:47 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw\n"
+	"16 99 0:47 / /run/user/1000/gvfs rw,nosuid,nodev - fuse.gvfsd-fuse gvfsd-fuse rw\n" +
+	// 79-U5a-R2-2: Device alone makes a nodev or pseudo-typed entry a use; a
+	// nodev bind of our node cannot open it and is never inspected.
+	"30 99 240:1 / /unrecorded/nodev-ext4 rw,nodev - ext4 different-name rw\n" +
+	"31 99 240:1 / /unrecorded/proc rw - proc proc rw\n" +
+	"32 99 0:5 /ublkb1 /unrecorded/nodev-block rw,nosuid,nodev - devtmpfs udev rw\n" +
+	// 79-U5a-R2-1: an unrelated btrfs reports an anonymous Device and is no use.
+	"33 99 0:60 / /var/lib/kubelet rw,relatime - btrfs /dev/sda2 rw,subvolid=5,subvol=/\n"
 
 func deviceUseFixture(t *testing.T, expected DeviceIdentity) (MountTable, *fakeMountRoots) {
 	t.Helper()
@@ -206,13 +226,16 @@ func deviceUseFixture(t *testing.T, expected DeviceIdentity) (MountTable, *fakeM
 		t.Fatal(err)
 	}
 	table.Namespace = mountNamespace{1, 2}
-	roots := &fakeMountRoots{stats: map[uint64]MountStat{}, bounds: map[uint64]MountStat{}, fulls: map[uint64]MountStat{}, visible: map[uint64]uint64{14: 15}, seq: expected.Diskseq, errs: map[uint64]error{}}
+	// The mounted ext4 (11) holds the device exclusively.
+	roots := &fakeMountRoots{stats: map[uint64]MountStat{}, bounds: map[uint64]MountStat{}, fulls: map[uint64]MountStat{}, visible: map[uint64]uint64{14: 15}, seq: expected.Diskseq, errs: map[uint64]error{}, holder: true, device: newFixtureDeviceFS()}
 	for _, e := range table.Entries {
 		roots.stats[e.ID] = MountStat{MountID: e.ID, Device: e.Device, Inode: 100 + e.ID, Mode: os.ModeDir}
 	}
-	block := roots.stats[12]
-	block.Mode, block.Rdev = os.ModeDevice, expected.Rdev
-	roots.stats[12] = block
+	for _, id := range []uint64{12, 32} {
+		block := roots.stats[id]
+		block.Mode, block.Rdev = os.ModeDevice, expected.Rdev
+		roots.stats[id] = block
+	}
 	foreign := roots.stats[13]
 	foreign.Mode, foreign.Rdev = os.ModeDevice, deviceNumber{240, 2}
 	roots.stats[13] = foreign
@@ -229,10 +252,14 @@ func TestDeviceUsesInspectAllRootsIncludingDevtmpfsBlockBinds(t *testing.T) {
 	got, err := collectDeviceUses(table, expected, roots)
 	// 79-U5a-R1-3/R1-4: the hidden autofs, binfmt_misc and nodev FUSE mounts cannot
 	// be uses and are never opened.
-	if err != nil || !reflect.DeepEqual(roots.opened, []uint64{10, 11, 12, 13}) || len(got.Uses) != 2 {
-		t.Fatalf("opened=%v uses=%+v err=%v", roots.opened, got.Uses, err)
+	// 79-U5a-R2-2: the nodev ext4 (30) and the proc-typed entry (31) are uses by
+	// Device; the nodev devtmpfs bind of our node (32) is never opened.
+	// 79-U5a-R2-1: a filesystem use holds the device, so no exclusive probe runs.
+	if err != nil || !reflect.DeepEqual(roots.opened, []uint64{10, 11, 12, 13, 30, 31, 33}) || len(got.Uses) != 4 || roots.probes != 0 {
+		t.Fatalf("opened=%v uses=%+v probes=%d err=%v", roots.opened, got.Uses, roots.probes, err)
 	}
-	if got.Table.Namespace != table.Namespace || len(got.Table.Entries) != 7 || got.Uses[0].Mount.ID != 11 || got.Uses[0].Block || got.Uses[1].Mount.ID != 12 || !got.Uses[1].Block || got.Uses[1].Stat.Diskseq != expected.Diskseq {
+	if got.Table.Namespace != table.Namespace || len(got.Table.Entries) != 11 || got.Uses[0].Mount.ID != 11 || got.Uses[0].Block || got.Uses[1].Mount.ID != 12 || !got.Uses[1].Block || got.Uses[1].Stat.Diskseq != expected.Diskseq ||
+		got.Uses[2].Mount.ID != 30 || got.Uses[2].Block || got.Uses[3].Mount.ID != 31 || got.Uses[3].Block {
 		t.Fatalf("wrong scope/classification %+v", got)
 	}
 	for _, tc := range []struct {
@@ -258,7 +285,7 @@ func TestDeviceUsesInspectAllRootsIncludingDevtmpfsBlockBinds(t *testing.T) {
 			}
 		})
 	}
-	for _, failedID := range []uint64{10, 11, 12, 13} {
+	for _, failedID := range []uint64{10, 11, 12, 13, 30, 31, 33} {
 		table, roots := deviceUseFixture(t, expected)
 		sentinel := errors.New("uninspectable root")
 		roots.errs[failedID] = sentinel
@@ -276,6 +303,52 @@ func TestDeviceUsesInspectAllRootsIncludingDevtmpfsBlockBinds(t *testing.T) {
 	roots.visible[13] = 17
 	if got, err := collectDeviceUses(stacked, expected, roots); err == nil || len(got.Uses) != 0 {
 		t.Fatal("hidden block-capable mount under a same-path stack reported complete")
+	}
+}
+
+// 79-U5a-R2-1: with no filesystem use attributed, a brief exclusive claim of the
+// held device decides; an unattributed holder fails the snapshot closed.
+func TestDeviceUsesProbeUnattributedExclusiveHolder(t *testing.T) {
+	expected := fixtureIdentity("v")
+	var rows []string
+	for _, row := range strings.SplitAfter(deviceUseRows, "\n") {
+		if !strings.Contains(row, " 240:1 ") {
+			rows = append(rows, row)
+		}
+	}
+	unattributed, err := parseMountTable(strings.NewReader(strings.Join(rows, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		alter func(*fakeMountRoots)
+		want  error
+	}{
+		"unheld":           {func(f *fakeMountRoots) { f.holder = false }, nil},
+		"anonymous-btrfs":  {func(*fakeMountRoots) {}, errUnattributedHolder},
+		"probe-rdev":       {func(f *fakeMountRoots) { f.holder = false; f.device.opened.rdev.Minor++ }, nil},
+		"probe-diskseq":    {func(f *fakeMountRoots) { f.holder = false; f.device.seq++ }, nil},
+		"probe-not-block":  {func(f *fakeMountRoots) { f.holder = false; f.device.opened.mode = os.ModeDir }, nil},
+		"probe-stat-error": {func(f *fakeMountRoots) { f.holder = false; f.device.statErr = errors.New("fstat") }, nil},
+		"probe-open-error": {func(f *fakeMountRoots) { f.holder = false; f.device.openErr = errors.New("open") }, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, roots := deviceUseFixture(t, expected)
+			tc.alter(roots)
+			got, err := collectDeviceUses(unattributed, expected, roots)
+			if roots.probes != 1 || roots.device.active != 0 {
+				t.Fatalf("probes=%d open=%d", roots.probes, roots.device.active)
+			}
+			if name == "unheld" {
+				if err != nil || len(got.Uses) != 1 || got.Uses[0].Mount.ID != 12 || !got.Uses[0].Block {
+					t.Fatalf("uses=%+v err=%v", got.Uses, err)
+				}
+				return
+			}
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) || len(got.Uses) != 0 || len(got.Table.Entries) != 0 {
+				t.Fatalf("unproven device returned complete: %+v %v", got, err)
+			}
+		})
 	}
 }
 
@@ -302,7 +375,7 @@ func TestSnapshotRechecksOnlyPossibleUses(t *testing.T) {
 			after.Namespace = before.Namespace
 			reads := []MountTable{before, after}
 			got, err := snapshotDeviceUses(func() (MountTable, error) { t := reads[0]; reads = reads[1:]; return t, nil }, expected, roots)
-			if tc.ok != (err == nil) || (err == nil && len(got.Uses) != 2) || (err != nil && len(got.Uses) != 0) {
+			if tc.ok != (err == nil) || (err == nil && len(got.Uses) != 4) || (err != nil && len(got.Uses) != 0) {
 				t.Fatalf("uses=%+v err=%v", got.Uses, err)
 			}
 		})

@@ -213,6 +213,24 @@ func (p *pinnedPath) removeCreatedLeaf() error {
 	return nil
 }
 
+// createLeafDir creates name beneath parent and opens its witness. No syscall
+// creates and opens a directory at once, so if the open fails the just-created
+// directory is removed best effort; the kernel refuses a non-empty directory or a
+// mountpoint (79-U5a-R2-3).
+func createLeafDir(parent *os.File, name string, open func(*os.File, string, int, uint32) (*os.File, error)) (*os.File, error) {
+	if err := unix.Mkdirat(int(parent.Fd()), name, 0750); err != nil {
+		return nil, fmt.Errorf("create pinned leaf: %w", err)
+	}
+	f, err := open(parent, name, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		if rmErr := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); rmErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove unwitnessed leaf: %w", rmErr))
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
 func (s *qualifiedSession) pinVolumePathWith(path, volume string, kind volumePathKind, create bool, read func(*pathBootstrap) (MountTable, error)) (_ *pinnedPath, err error) {
 	if !domain.ValidID(volume) {
 		return nil, errors.New("invalid volume ID")
@@ -280,10 +298,7 @@ func (s *qualifiedSession) pinVolumePathWith(path, volume string, kind volumePat
 		if fileLeaf {
 			p.created, err = openBeneath(p.parent, p.base, unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
 		} else {
-			err = unix.Mkdirat(int(p.parent.Fd()), p.base, 0750)
-			if err == nil {
-				p.created, err = openBeneath(p.parent, p.base, unix.O_PATH|unix.O_DIRECTORY, 0)
-			}
+			p.created, err = createLeafDir(p.parent, p.base, openBeneath)
 		}
 		if err == nil {
 			p.leaf, err = duplicateFile(p.created)

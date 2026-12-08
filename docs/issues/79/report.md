@@ -682,3 +682,23 @@ tests and the I1 fix in e8b0f12). Built-in code-review at medium plus repo rules
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5a | code+security | `92f2737` | `e8b0f127c03fee9ff58a5b072e21decc38850ee2` | `control/csi/` U5a files and tests | complete; open R1-1…R1-8 |
+
+### U5a review round 2 — both focuses, incremental
+
+Range `e8b0f12..e76de3f9c67f5371f278c710d94ee00d9b15a812` (round-1 fix), `control/csi/` plus
+the design.md/decisions.md edits. Sonnet, medium. Closed: R1-1, R1-2, R1-3, R1-4 (documented
+residual), R1-7, R1-8, N1, N2. Partly open: R1-5 (now R2-1), R1-6 (now R2-3/R2-4).
+New: 2 Medium, 1 Low, 2 Nits. Not clear.
+
+- **R2-1 (Medium):** a filesystem on our device whose mountinfo Device is anonymous (btrfs,
+  bcachefs) is opened, found to be a directory and skipped: the snapshot reports no uses
+  while one is live (fail-open since R1-5 removed the st_dev comparison).
+- **R2-2 (Medium):** the `Device == rdev` disjunct of the may-use rule has no test (a nodev or
+  listed-fstype entry on our device); also untested: a nodev devtmpfs bind is never opened.
+- **R2-3 (Low):** a directory leaf made by Mkdirat is orphaned when the witness reopen fails.
+- **Nits:** R2-4 statx/unlinkat same-type substitution residual and untested mounted-leaf
+  preservation; R2-5 callers must serialize per volume across snapshot and action.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5a | code+security | `92f2737` | `e76de3f9c67f5371f278c710d94ee00d9b15a812` | `control/csi/` U5a files and tests | complete; open R2-1, R2-2, R2-3 |

@@ -14,6 +14,45 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// 79-U5a-R2-3: a created leaf directory whose witness cannot be opened is
+// removed, not orphaned as foreign for the retry; a filled one is preserved.
+func TestCreateLeafDirRemovesUnwitnessedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	injected := errors.New("injected witness open failure")
+	fail := func(*os.File, string, int, uint32) (*os.File, error) { return nil, injected }
+	if f, err := createLeafDir(parent, "leaf", fail); f != nil || !errors.Is(err, injected) {
+		t.Fatalf("witness failure: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "leaf")); !os.IsNotExist(err) {
+		t.Fatalf("unwitnessed leaf orphaned: %v", err)
+	}
+	fill := func(_ *os.File, name string, _ int, _ uint32) (*os.File, error) {
+		if err := os.WriteFile(filepath.Join(dir, name, "foreign"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return nil, injected
+	}
+	if _, err := createLeafDir(parent, "filled", fill); !errors.Is(err, injected) || !errors.Is(err, unix.ENOTEMPTY) {
+		t.Fatalf("filled leaf: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "filled", "foreign")); err != nil {
+		t.Fatalf("filled leaf removed: %v", err)
+	}
+	f, err := createLeafDir(parent, "ok", openBeneath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := statMountFile(f); err != nil || !st.Mode.IsDir() {
+		t.Fatalf("witness %+v %v", st, err)
+	}
+}
+
 func TestPinnedOpenRejectsLinksEscapesAndParentSubstitution(t *testing.T) {
 	dir := t.TempDir()
 	original := filepath.Join(dir, "parent")

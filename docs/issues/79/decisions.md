@@ -259,7 +259,9 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   bound block node of the expected rdev (and Inspect's target). `b.mu` is held only for the
   two table reads, not across root inspection. Residual bound: a mountpoint's path walk can
   still wait on a parent network filesystem's dentry revalidation; it then blocks only that
-  call. Unprivileged FUSE mounts are `nodev` and never opened.
+  call. Unprivileged FUSE mounts are `nodev` and never opened. A snapshot is point in time and
+  does not exclude this process's own concurrent pin/Inspect: U6/U7 callers hold a per-volume
+  exclusion across a snapshot and the action it authorizes (79-U5a-R2-5).
 - **79-U5a-R1-5:** a mount is identified by STATX_MNT_ID plus inode type, rdev and inode
   (block binds also by diskseq), never by `st_dev` against mountinfo Device (btrfs reports a
   per-subvolume anonymous `st_dev`). Filesystem uses are classified by mountinfo Device. The
@@ -269,12 +271,28 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   mount ID, device, inode and type (a mount on it or a substituted name is preserved; the
   kernel also refuses unlinking a mountpoint). No witness is handed back with an error. The
   file leaf's witness is the exclusive-create descriptor itself (`O_RDONLY`), not a reopen.
+  Residual (79-U5a-R2-4): the kernel has no remove-if-same-inode, so a same-type substitution
+  between that `statx` and `unlinkat` can be removed; it needs write access to the pinned
+  trusted parent, which is root-owned and not group/world-writable, so only root can race it.
 - **79-U5a-R1-7:** `beneath(p, "/")` holds for every absolute path. Private state is refused at
   `/`, at or above the kubelet root, and at, above or below `pods` or
   `plugins/kubernetes.io/csi`.
 - **79-U5a-R1-8 / N1:** the snapshot's diskseq and bound-identity comparisons live in the
   portable classifier behind a `mountRoots` seam (tested in `make test`); the real Linux roots
   are covered by a root/loop-gated test. A complete device lifetime also requires a nonzero rdev.
+- **79-U5a-R2-1:** when a snapshot attributes no filesystem use to the device (block binds
+  only, or none), it reopens the held pin's own descriptor through `/proc/self/fd` (never a
+  path) `O_RDONLY|O_EXCL`, re-verifies its rdev and diskseq, and closes it at once. Every mounted
+  block filesystem claims its device exclusively and two cannot claim one device, so `EBUSY`
+  (a filesystem with an anonymous mountinfo Device such as btrfs or bcachefs, dm/md, another
+  `O_EXCL` opener) fails the snapshot closed with a distinct error. With a filesystem use
+  attributed the probe is skipped, since that filesystem holds the claim. An unrelated btrfs
+  mount stays harmless (R1-5 is kept). The brief claim can make a concurrent exclusive open of
+  the device elsewhere (mount, mkfs) fail transiently; callers serialize per volume (R2-5).
+  `O_NONBLOCK` is not used: it only skips removable-media checks, which ublk lacks.
+- **79-U5a-R2-3:** no syscall creates and opens a directory at once. If opening the witness
+  of a just-created leaf directory fails, the pin removes it best effort (`AT_REMOVEDIR`; the
+  kernel refuses a non-empty directory or a mountpoint), so a retry does not see it as foreign.
 - The per-incarnation profile cache has exactly schema, volume, first_epoch, profile,
   operation, authority_epoch, target_nonce, purpose and initialization_progress. It records
   Raw/Ext4 mode, not permanent per-stage access/readonly/flags; full requests stay path owners.

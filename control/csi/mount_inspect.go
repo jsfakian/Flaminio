@@ -91,14 +91,22 @@ func sameMountedObject(a, b MountStat) bool {
 
 func (s MountStat) block() bool { return s.Mode&os.ModeDevice != 0 && s.Mode&os.ModeCharDevice == 0 }
 
+// errUnattributedHolder: something holds the device exclusively (a filesystem
+// whose mountinfo Device is anonymous, dm/md, another O_EXCL opener) while no
+// filesystem use was attributed to it (79-U5a-R2-1).
+var errUnattributedHolder = errors.New("device has an exclusive holder no filesystem use accounts for")
+
 // mountRoots is the OS seam of a device-use snapshot. cached reads type, rdev,
 // inode and mount ID from cached attributes only. full and bound, used only for
 // possible uses, also verify effective mount flags; bound reopens a block-node
-// root for BLKGETDISKSEQ.
+// root for BLKGETDISKSEQ. exclusive reopens the held device object itself, never
+// a path, with an exclusive claim; it fails with errUnattributedHolder if another
+// holder has one.
 type mountRoots interface {
 	cached(MountEntry) (MountStat, error)
 	full(MountEntry) (MountStat, error)
 	bound(MountEntry) (MountStat, uint64, error)
+	exclusive() (openDevice, error)
 }
 
 // collectDeviceUses keeps complete classification independent of OS inspection.
@@ -141,7 +149,36 @@ func collectDeviceUses(t MountTable, expected DeviceIdentity, roots mountRoots) 
 		}
 		snapshot.Uses = append(snapshot.Uses, use)
 	}
+	for _, use := range snapshot.Uses {
+		if !use.Block {
+			return snapshot, nil // its filesystem holds the device: a claim would fail
+		}
+	}
+	if err := claimUnheld(roots, expected); err != nil {
+		return DeviceUseSnapshot{}, err
+	}
 	return snapshot, nil
+}
+
+// claimUnheld backs the mountinfo classification: every mounted block filesystem
+// claims its device exclusively, and two cannot claim one device. With no
+// filesystem use attributed (a btrfs or bcachefs mount reports an anonymous
+// Device), a brief exclusive claim of the held object proves none is mounted
+// from it (79-U5a-R2-1). The claim is released before returning.
+func claimUnheld(roots mountRoots, expected DeviceIdentity) error {
+	probe, err := roots.exclusive()
+	if err != nil {
+		return fmt.Errorf("exclusive device probe: %w", err)
+	}
+	st, statErr := probe.stat()
+	seq, seqErr := probe.diskseq()
+	if err := errors.Join(statErr, seqErr, probe.Close()); err != nil {
+		return fmt.Errorf("exclusive device probe: %w", err)
+	}
+	if !st.block() || st.rdev != expected.Rdev || seq != expected.Diskseq {
+		return errors.New("exclusively claimed device differs from snapshot lifetime")
+	}
+	return nil
 }
 
 // snapshotDeviceUses rereads the table and compares only the entries that may

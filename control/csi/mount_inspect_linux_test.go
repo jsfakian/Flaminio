@@ -275,6 +275,19 @@ func TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch(t *testing.T) {
 	if err != nil || len(got.Uses) != 1 || got.Uses[0].Mount.Path != target || !got.Uses[0].Block || got.Uses[0].Stat.Diskseq != loop.diskseq || got.Uses[0].Stat.Rdev != loop.rdev {
 		t.Fatalf("block bind not found: %+v %v", got.Uses, err)
 	}
+	// 79-U5a-R2-1: with no filesystem use attributed the snapshot claimed the
+	// device; another exclusive holder the table does not explain fails it closed.
+	other, err := unix.Open(loop.path, unix.O_RDONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("snapshot kept its exclusive claim: %v", err)
+	}
+	got, err = (HostMounter{}).SnapshotDeviceUses(s, pin, expected)
+	if closeErr := unix.Close(other); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !errors.Is(err, errUnattributedHolder) || len(got.Uses) != 0 {
+		t.Fatalf("unattributed exclusive holder accepted: %+v %v", got.Uses, err)
+	}
 	fd, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -284,14 +297,14 @@ func TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch(t *testing.T) {
 	read := func() (MountTable, error) { b.mu.Lock(); defer b.mu.Unlock(); return readMountTable(b) }
 	wrong := expected
 	wrong.Diskseq++
-	if got, err := snapshotDeviceUses(read, wrong, hostMountRoots{root}); err == nil || len(got.Uses) != 0 {
+	if got, err := snapshotDeviceUses(read, wrong, hostMountRoots{root: root, device: held}); err == nil || len(got.Uses) != 0 {
 		t.Fatalf("bound diskseq mismatch accepted: %+v", got.Uses)
 	}
 	// Hidden under a stacked bind, the block use cannot be verified: refuse.
 	if err := unix.Mount(cover, target, "", unix.MS_BIND, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, err = snapshotDeviceUses(read, expected, hostMountRoots{root})
+	_, err = snapshotDeviceUses(read, expected, hostMountRoots{root: root, device: held})
 	if unmountErr := unix.Unmount(target, unix.UMOUNT_NOFOLLOW); unmountErr != nil {
 		t.Fatal(unmountErr)
 	}

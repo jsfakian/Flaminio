@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -208,8 +209,12 @@ func openKernelMountRoot(root *os.File, path string, flags int) (*os.File, error
 	return openBeneath(root, rel, flags, 0)
 }
 
-// hostMountRoots opens kernel mountpoints beneath the process root, no-follow.
-type hostMountRoots struct{ root *os.File }
+// hostMountRoots opens kernel mountpoints beneath the process root, no-follow,
+// and claims the held device for the snapshot's holder probe.
+type hostMountRoots struct {
+	root   *os.File
+	device openDevice
+}
 
 func (h hostMountRoots) stat(e MountEntry, flags int, stat func(*os.File) (MountStat, error)) (MountStat, error) {
 	f, err := openKernelMountRoot(h.root, e.Path, flags)
@@ -253,9 +258,29 @@ func (h hostMountRoots) bound(e MountEntry) (MountStat, uint64, error) {
 	return st, seq, checkMountStat(e, st)
 }
 
+// exclusive reopens the pin's own descriptor through its /proc magic link, which
+// resolves to the held object, not a replaceable path. O_EXCL without O_CREAT
+// claims a block device until close; EBUSY means another exclusive holder. The
+// caller re-verifies rdev and diskseq of what was opened (79-U5a-R2-1).
+func (h hostMountRoots) exclusive() (openDevice, error) {
+	held, ok := h.device.(hostOpenDevice)
+	if !ok || held.File == nil {
+		return nil, errors.New("snapshot requires a held host device")
+	}
+	fd, err := unix.Open("/proc/self/fd/"+strconv.FormatUint(uint64(held.Fd()), 10), unix.O_RDONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.EBUSY) {
+		return nil, errUnattributedHolder
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reopen held device exclusively: %w", err)
+	}
+	return hostOpenDevice{os.NewFile(uintptr(fd), held.Name())}, nil
+}
+
 // SnapshotDeviceUses classifies every mount in the qualified namespace, including
 // block file binds on devtmpfs/tmpfs/other source filesystems, and opens only the
-// roots that may be uses. It never authorizes identity from source strings or
+// roots that may be uses; with no filesystem use attributed it briefly claims the
+// held device exclusively (79-U5a-R2-1). It never authorizes identity from source strings or
 // assumes access to other namespaces. b.mu is held only for the table reads: a
 // root's path walk can still wait on a parent network filesystem's dentry
 // revalidation, but then only this call waits (79-U5a-R1-4).
@@ -288,5 +313,5 @@ func (h HostMounter) SnapshotDeviceUses(s *qualifiedSession, pin *devicePin, exp
 		defer b.mu.Unlock()
 		return readMountTable(b)
 	}
-	return snapshotDeviceUses(read, expected, hostMountRoots{root})
+	return snapshotDeviceUses(read, expected, hostMountRoots{root: root, device: pin.fd})
 }
