@@ -14,7 +14,12 @@ var errUnqualifiedPaths = errors.New("CSI lifecycle requires a qualified kubelet
 
 const kubeletProfile135 = "kubernetes-v1.35.0"
 
-type mountNamespace struct{ Device, Inode uint64 }
+// mountNamespace is the pinned namespace's raw stat device/inode; owner records
+// persist it as the exact object {"device","inode"} (decisions.md).
+type mountNamespace struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
 
 // pathBootstrap owns only trusted root descriptors and private state setup/locking.
 // It grants no volume, device, daemon or metadata mutation authority. Startup must
@@ -27,6 +32,7 @@ type pathBootstrap struct {
 	namespace             mountNamespace
 	rootMountID           uint64
 	closed                bool
+	stateOpen             bool // At most one durable state store per lifetime lock.
 }
 
 // qualifiedSession deliberately has no production constructor in these
@@ -101,9 +107,16 @@ func safePathComponent(s string) bool {
 	return s != "" && s != "." && s != ".." && len(s) <= 255 && !strings.ContainsAny(s, "/\\") && strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) < 0
 }
 
-func (s *qualifiedSession) mapping(path, volume string, kind volumePathKind) (volumePathMapping, error) {
+func (s *qualifiedSession) qualified() error {
 	if s == nil || s.bootstrap == nil || s.profile == nil || s.profile.name != kubeletProfile135 || s.profile.root != s.bootstrap.rootPath || s.profile.namespace != s.bootstrap.namespace {
-		return volumePathMapping{}, errUnqualifiedPaths
+		return errUnqualifiedPaths
+	}
+	return nil
+}
+
+func (s *qualifiedSession) mapping(path, volume string, kind volumePathKind) (volumePathMapping, error) {
+	if err := s.qualified(); err != nil {
+		return volumePathMapping{}, err
 	}
 	if err := canonicalCSIPath(path); err != nil {
 		return volumePathMapping{}, err

@@ -346,3 +346,41 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   Never read/adopt their bytes or remove keyed records. Reopen after durability uncertainty
   validates the complete recoverable inventory and fsyncs both directories before effects;
   live operation/authority reconciliation remains mandatory in U6.
+
+## Durable store choices (U5b)
+
+Where the design and the bullets above are silent, U5b takes the narrowest fail-closed option:
+
+- **79-U5b-1 (layout):** owner records live directly in `node-state-dir` beside `lock`;
+  profiles in its `profiles/` subdirectory (root 0700, created under the flock). Those are the
+  "both directories". The state directory may hold only `lock`, `profiles`, owner keys and
+  exact temporaries; `profiles/` only profile keys and temporaries. At most 16 temporaries
+  across both; the 16,384-record bound counts owners plus profiles.
+- **79-U5b-2 (encoding):** a record must be byte-identical to the store's own canonical JSON
+  (field order as listed, no whitespace, Go string escaping). Unknown, duplicate, case-variant,
+  missing, null (except the reserved_unbound tuple), wrong-type or trailing data is corrupt.
+  Strings are UTF-8 without NUL, evidence strings at most 4096 bytes; evidence that cannot be
+  stored so fails the operation. Purposes are `"normal"`/`"initialization"` (profile `none`
+  uses `""`); initialization is only a filesystem stage's, a publication's is normal.
+- **79-U5b-3 (record rules):** `created` requires observed leaf evidence; `0:0` iff inode 0;
+  mount ID 0 iff empty root/filesystem/options/source; namespace device and inode nonzero;
+  every phase but reserved_unbound has a granted epoch. Capability: modes 1/2/6/7, mode 2 and
+  `ro` imply readonly, `rw` forbids it, no ro+rw or two atime flags. A replacement keeps the
+  owner identity (path, kind, volume, stage, capability, readonly, FirstEpoch, boot) and
+  observed leaf evidence; removing is terminal; a bound operation keeps its tuple, epoch,
+  nonce and purpose; a different operation starts reserved_unbound; normal never becomes
+  initialization; an unbound operation's epoch never decreases; mount namespace may change
+  only to the current namespace of the same, current boot. New owners record the current
+  boot and namespace; a publication links an existing stage owner of its volume/FirstEpoch.
+- **79-U5b-4 (retire and durability):** only a reserved_unbound or removing owner can be
+  retired, never with a held leaf witness or a linked publication; profiles have no removal.
+  Open and `recover()` validate every name, entry and record (contents and links) before
+  unlinking temporaries, then fsync both directories. Any failed mutation poisons the store:
+  reads and writes are refused until `recover()` succeeds; a temporary seen while open fails
+  listing. The store opens only from a qualified session, once per lifetime lock, and refuses
+  once its bootstrap (and so the lifetime flock) is closed.
+- **79-U5b-5 (leaf witness):** the original exclusive-creation witness is taken into volatile
+  bookkeeping only after the durable owner records `created` and leaf device/inode/type that
+  match it. Unlink needs that durable removing owner, the held witness and a fresh pin that
+  created nothing; the parent is fsynced after it. A released or lost witness is never rebuilt:
+  the leaf is then preserved as residue.
