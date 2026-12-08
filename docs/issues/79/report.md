@@ -628,3 +628,29 @@ docs/issues/79/decisions.md
 Only these paths advance to the fix head; every other completed U4/earlier-unit checkpoint
 carries forward. U4 is complete with no open finding. Native evidence remains component
 scope, with injected clocks/MemDevice/fake held-device sink; U5–U7 effects remain pending.
+
+### U5a — pinned paths and complete device-use inspection
+
+Source commit `89956d80ab706eb091771e3ae83b6bee6bcf1219` adds private path bootstrap and
+qualified-session foundations, bounded strict mountinfo inspection, complete namespace-visible
+device-use collection, held-device descriptor duplication and the consumed Go revision-5
+conditional-detach client. Bootstrap grants only private state-directory/lock setup; U7 owns
+the production qualification constructor. The legacy Node lifecycle remains unchanged until U6.
+
+The implementer completed full `make lint`, affected CSI normal tests, pinned formatting,
+Darwin unsupported-stub compilation and whitespace checks. Nine reported source hashes were
+verified before commit. Independent regression tests are in progress; no U5a review clearance,
+native mount/image/admission evidence or shared-lab execution is claimed at this checkpoint.
+
+Independent testing found **79-U5a-I1**: the mountinfo decoder requires every root to be an
+absolute canonical path, but actual kernel nsfs bind mounts can have roots such as `net:[…]`.
+Consequently, a valid unrelated namespace mount can prevent all inspection.
+
+I1 fix: `parseMountTable` (`control/csi/mount_inspect.go`) keeps Root verbatim as opaque,
+escape-validated evidence and requires a canonical absolute path only for the mountpoint.
+Root is not opened and authorizes nothing (decisions.md, 79-U5a-I1). The regression cases in
+`mount_test.go` (`nsfs-net-root`, `nsfs-mnt-root`, `opaque-root`, `opaque-label`) fail
+without the fix and pass with it; opaque mountpoints and bad Root escapes are still refused.
+A throwaway probe parsed the workstation's real `/proc/self/mountinfo` (220 entries,
+67 nsfs) and was then deleted. CSI normal and race tests, Darwin `go vet` and full
+`make lint test` pass. I1 is fixed; U5a review has not yet run.

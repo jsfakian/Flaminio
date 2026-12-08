@@ -17,7 +17,8 @@ const (
 	maxMountEntries   = 65536
 )
 
-// MountEntry preserves kernel identities/topology. Source is diagnostic only.
+// MountEntry preserves kernel identities/topology. Root and Source are opaque
+// evidence only: neither is opened or authorizes an effect.
 type MountEntry struct {
 	ID, ParentID               uint64
 	Device                     deviceNumber
@@ -190,8 +191,10 @@ func parseMountTable(r io.Reader) (MountTable, error) {
 		if e.Path, err = mountField(f[4]); err != nil {
 			return MountTable{}, err
 		}
-		if !filepath.IsAbs(e.Root) || !filepath.IsAbs(e.Path) || filepath.Clean(e.Root) != e.Root || filepath.Clean(e.Path) != e.Path {
-			return MountTable{}, errors.New("noncanonical mountinfo root/path")
+		// Root is the filesystem's show_path output (nsfs prints net:[…]), kept
+		// verbatim as opaque evidence. Only the mountpoint must be a canonical path.
+		if !filepath.IsAbs(e.Path) || filepath.Clean(e.Path) != e.Path {
+			return MountTable{}, errors.New("noncanonical mountinfo mountpoint")
 		}
 		if e.Options, err = mountOptions(f[5]); err != nil {
 			return MountTable{}, err

@@ -229,6 +229,12 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   Allow valid kernel escaped characters and omitted parents outside a namespace/chroot view,
   but reject control characters in CSI requests and incomplete/ambiguous relevant evidence.
   No arbitrary inaccessible-namespace inspection claim or source-string authorization.
+- **79-U5a-I1:** mountinfo Root is bounded decoded opaque kernel evidence, not universally
+  a canonical pathname. Linux's [mountinfo emitter](https://github.com/torvalds/linux/blob/v6.6/fs/proc_namespace.c#L145-L150)
+  delegates it to filesystem `show_path`; [nsfs](https://github.com/torvalds/linux/blob/v6.6/fs/nsfs.c#L238-L244)
+  emits namespace labels. Preserve those values without guessing a pseudo-path grammar.
+  Mountpoint Path and CSI requests remain strict canonical absolute paths; only pinned
+  descriptors/stat/topology and complete device lifetimes authorize effects, never Root text.
 - The per-incarnation profile cache has exactly schema, volume, first_epoch, profile,
   operation, authority_epoch, target_nonce, purpose and initialization_progress. It records
   Raw/Ext4 mode, not permanent per-stage access/readonly/flags; full requests stay path owners.
@@ -247,3 +253,30 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   zero process exit. Native cleanup closes all mounted-root references before ordinary
   parent-relative UMOUNT_NOFOLLOW; only the continuous original underlying-leaf witness may
   authorize unlink. Interrupted/reopened identical-inode evidence remains insufficient.
+- The durable capability keeps the design's exact keys `access_type`, `access_mode`,
+  `fs_type`, `flags`: block/mount, numeric CSI mode 1/2/6/7, empty/ext4 filesystem, and
+  sorted unique normalized flags. U6 normalizes requests; the store validates this value.
+  A stage owner's `stage` equals its canonical path; a publication links its owned stage.
+- Owner `mount_namespace` is the exact nonnull object `{device, inode}`, both unsigned
+  integers from the pinned namespace's raw stat device/inode. `boot_id` is the canonical
+  host boot UUID, retained with FirstEpoch and namespace even in unbound intent. Exactly
+  `daemon_instance`, `attach_generation`, `device_path`, `device_rdev`, `device_diskseq`
+  are all null together in reserved_unbound, otherwise all present. Leaf/device numbers
+  use canonical major:minor strings; inode fields are unsigned integers. Well-formed
+  old-boot/namespace records remain reconciliation evidence, never current live authority.
+  Profile modes are numeric Raw=1/Ext4=2; nonce uses canonical base64 JSON bytes, empty `""`.
+- Initial unbound intent already has its operation UUID and intended normal/initialization
+  purpose. Before a grant, epoch0 permits either an empty nonce or the valid challenge nonce
+  persisted before Reserve/Attach; after issuance, epoch exceeds FirstEpoch and nonce is
+  nonempty/valid. A challenge is not a grant. Unobserved leaf evidence uses `0:0`/inode0;
+  absent mount evidence uses ID0, empty root/filesystem/options and source inode0. Preserve
+  actual observed evidence rather than clearing it merely because a phase changes.
+- Bound records are limited to 64 KiB per owner, 4 KiB per profile and 16,384 total keyed
+  records. Keys are lowercase SHA256 without an extension. Reserve exact temporary names
+  `.tmp-<64 lowercase hex key>-<32 lowercase random hex>`. Under the same lifetime flock,
+  validate the complete bounded inventory before cleanup; unknown entries or bad type,
+  owner, mode or link count fail closed. Only recognized uncommitted regular root-owned
+  0600/single-link temporaries can be unlinked parent-relative, followed by directory fsync.
+  Never read/adopt their bytes or remove keyed records. Reopen after durability uncertainty
+  validates the complete recoverable inventory and fsyncs both directories before effects;
+  live operation/authority reconciliation remains mandatory in U6.

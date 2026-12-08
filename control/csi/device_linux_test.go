@@ -63,6 +63,66 @@ func TestHostDeviceFSOpenRefusesSymlink(t *testing.T) {
 	}
 }
 
+func TestHeldDeviceDuplicationUsesObjectNotReplacedPath(t *testing.T) {
+	// A regular owned file safely exercises the exact host duplication operation;
+	// this does not assert real block-device/ublk conformance.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "diagnostic-device")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := &devicePin{path: path, fd: hostOpenDevice{f}}
+	defer pin.Close()
+	old, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+"-held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("foreign"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dup, err := pin.duplicateFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dup.Close()
+	st, err := dup.Stat()
+	if err != nil || !os.SameFile(old, st) {
+		t.Fatalf("duplicated replacement instead of held object: %v %v", st, err)
+	}
+	flags, err := unix.FcntlInt(dup.Fd(), unix.F_GETFD, 0)
+	if err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("duplicate lacks CLOEXEC: %d %v", flags, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8)
+	if n, err := dup.ReadAt(buf, 0); err != nil || n != 8 || string(buf) != "original" {
+		t.Fatalf("duplicate did not retain original: %q %v", buf, err)
+	}
+	foreign, err := os.ReadFile(path)
+	if err != nil || string(foreign) != "foreign" {
+		t.Fatalf("replacement changed: %q %v", foreign, err)
+	}
+	if extra, err := pin.duplicateFile(); err == nil {
+		_ = extra.Close()
+		t.Fatal("closed original silently reopened its diagnostic path")
+	}
+	for _, p := range []*devicePin{nil, {}, {fd: &fixtureOpenDevice{fs: newFixtureDeviceFS()}}} {
+		if f, err := p.duplicateFile(); err == nil {
+			_ = f.Close()
+			t.Fatal("missing/unsupported duplicator accepted")
+		}
+	}
+}
+
 // Diagnostic paths map to private aliases for lstat and to their own loop paths
 // for open, because scratch /tmp may be nodev. All node/open/fstat/diskseq facts
 // come from hostDeviceFS; this does not prove same-path ublk identity or pinning.

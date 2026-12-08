@@ -78,6 +78,110 @@ func TestControlSocketGivesUpOnASilentDataPlane(t *testing.T) {
 	}
 }
 
+func TestConditionalDetachExactTupleAndStrictReplies(t *testing.T) {
+	expected := fixtureIdentity("v")
+	wire := "detach-device v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 240:1 11"
+	for _, answer := range []string{"ok detached", "ok absent", "ok", "ok detached extra", "ok absent ", "ok none", "ok /dev/ublkb1", "error: v: identity: stale attachment", "error: usage: detach VOLUME"} {
+		t.Run(answer, func(t *testing.T) {
+			lines := make(chan string, 3)
+			dp := ControlSocket{Path: controlServer(t, 0, answer, lines)}
+			err := dp.DetachDevice(context.Background(), expected)
+			if (err == nil) != (answer == "ok detached" || answer == "ok absent") {
+				t.Fatalf("answer=%q err=%v", answer, err)
+			}
+			if got := <-lines; got != wire {
+				t.Fatalf("command=%q want=%q", got, wire)
+			}
+			if len(lines) != 0 {
+				t.Fatal("unexpected legacy retry")
+			}
+		})
+	}
+	for _, field := range []string{"volume", "boot", "instance", "generation", "first-epoch", "rdev", "diskseq"} {
+		t.Run(field, func(t *testing.T) {
+			id := expected
+			want := wire
+			switch field {
+			case "volume":
+				id.Volume = "w"
+				want = strings.Replace(wire, " v ", " w ", 1)
+			case "boot":
+				id.BootUUID = "11234567-89ab-cdef-0123-456789abcdef"
+				want = strings.Replace(wire, "01234567", "11234567", 1)
+			case "instance":
+				id.Instance++
+				want = strings.Replace(wire, " 7 1 1 ", " 8 1 1 ", 1)
+			case "generation":
+				id.Generation++
+				want = strings.Replace(wire, " 7 1 1 ", " 7 2 1 ", 1)
+			case "first-epoch":
+				id.FirstEpoch++
+				want = strings.Replace(wire, " 7 1 1 ", " 7 1 2 ", 1)
+			case "rdev":
+				id.Rdev.Minor++
+				want = strings.Replace(wire, "240:1", "240:2", 1)
+			case "diskseq":
+				id.Diskseq++
+				want = strings.TrimSuffix(wire, "11") + "12"
+			}
+			lines := make(chan string, 3)
+			dp := ControlSocket{Path: controlServer(t, 0, "error: v: identity: stale attachment", lines)}
+			for range 2 {
+				if err := dp.DetachDevice(context.Background(), id); err == nil {
+					t.Fatal("stale tuple accepted")
+				}
+				if got := <-lines; got != want {
+					t.Fatalf("changed/reduced expected tuple %q want %q", got, want)
+				}
+			}
+			if len(lines) != 0 {
+				t.Fatal("stale reply caused name-only fallback")
+			}
+		})
+	}
+}
+
+func TestConditionalDetachValidatesBeforeSocketAndDoesNotReplayUncertainty(t *testing.T) {
+	for _, name := range []string{"volume", "volume-line", "boot-case", "boot-zero", "instance", "generation", "first-epoch", "diskseq"} {
+		t.Run(name, func(t *testing.T) {
+			id := fixtureIdentity("v")
+			switch name {
+			case "volume":
+				id.Volume = "../v"
+			case "volume-line":
+				id.Volume = "v\ndetach w"
+			case "boot-case":
+				id.BootUUID = strings.ToUpper(id.BootUUID)
+			case "boot-zero":
+				id.BootUUID = "00000000-0000-0000-0000-000000000000"
+			case "instance":
+				id.Instance = 0
+			case "generation":
+				id.Generation = 0
+			case "first-epoch":
+				id.FirstEpoch = 0
+			case "diskseq":
+				id.Diskseq = 0
+			}
+			err := (ControlSocket{Path: "/missing/not-contacted"}).DetachDevice(context.Background(), id)
+			if err == nil || !strings.Contains(err.Error(), "complete valid device lifetime") {
+				t.Fatalf("validation did not precede socket: %v", err)
+			}
+		})
+	}
+	lines := make(chan string, 3)
+	dp := ControlSocket{Path: controlServer(t, 0, "", lines), Timeout: 30 * time.Millisecond}
+	if err := dp.DetachDevice(context.Background(), fixtureIdentity("v")); err == nil {
+		t.Fatal("uncertain detach reported success")
+	}
+	if got := <-lines; !strings.HasPrefix(got, "detach-device v ") {
+		t.Fatalf("command %q", got)
+	}
+	if len(lines) != 0 {
+		t.Fatal("transport uncertainty replayed a detach")
+	}
+}
+
 func TestControlSocketKeepsTheCallersEarlierDeadline(t *testing.T) {
 	path := controlServer(t, 0, "", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
