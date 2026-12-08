@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -283,5 +284,330 @@ func TestVerifyHeldDeviceComparesTheHeldDescriptorOnly(t *testing.T) {
 	}
 	if err := verifyHeldDevice(nil, expected); err == nil {
 		t.Fatal("nil pin accepted")
+	}
+}
+
+// 79-U5c-1, independent boundaries: only exactly `TYPE=ext4` without PTTYPE is
+// ext4; every other exit-0 signature is foreign; only exit 2 with no output at
+// all is a blank candidate; only exit 8 is ambiguous; any other exit or output
+// shape is undetermined and never carries a class or a candidate.
+func TestClassifyBlkidBoundaryOutcomes(t *testing.T) {
+	const (
+		foreign = iota
+		ext4
+		candidate
+		ambiguous
+		undetermined
+	)
+	cases := []struct {
+		name string
+		r    toolResult
+		want int
+	}{
+		{"ext4dev", toolResult{stdout: []byte("TYPE=ext4dev\n")}, foreign},
+		{"ext4-prefix", toolResult{stdout: []byte("TYPE=ext\n")}, foreign},
+		{"uppercase-type", toolResult{stdout: []byte("TYPE=EXT4\n")}, foreign},
+		{"trailing-space", toolResult{stdout: []byte("TYPE=ext4 \n")}, foreign},
+		{"carriage-return", toolResult{stdout: []byte("TYPE=ext4\r\n")}, foreign},
+		{"empty-type", toolResult{stdout: []byte("TYPE=\n")}, foreign},
+		{"ext4-empty-pttype", toolResult{stdout: []byte("TYPE=ext4\nPTTYPE=\n")}, foreign},
+		{"pttype-before-ext4", toolResult{stdout: []byte("PTTYPE=gpt\nTYPE=ext4\n")}, foreign},
+		{"devname-only", toolResult{stdout: []byte("DEVNAME=/proc/self/fd/3\n")}, foreign},
+		{"swap", toolResult{stdout: []byte("TYPE=swap\nUSAGE=other\n")}, foreign},
+		{"lvm", toolResult{stdout: []byte("TYPE=LVM2_member\nUSAGE=raid\n")}, foreign},
+		{"value-with-equals", toolResult{stdout: []byte("LABEL=a=b\nTYPE=ext4\n")}, ext4},
+		{"ext4-minimal", toolResult{stdout: []byte("TYPE=ext4\n")}, ext4},
+		{"exit2-empty", toolResult{exit: 2}, candidate},
+		{"exit2-newline", toolResult{exit: 2, stdout: []byte("\n")}, undetermined},
+		{"exit2-stderr-newline", toolResult{exit: 2, stderr: []byte("\n")}, undetermined},
+		{"exit8-no-output", toolResult{exit: 8}, ambiguous},
+		{"exit8-with-output", toolResult{exit: 8, stdout: []byte("TYPE=ext4\n")}, ambiguous},
+		{"exit0-key-hyphen", toolResult{stdout: []byte("PART-ENTRY=1\n")}, undetermined},
+		{"exit0-empty-key", toolResult{stdout: []byte("=ext4\n")}, undetermined},
+		{"exit0-only-newline", toolResult{stdout: []byte("\n")}, undetermined},
+		{"exit0-stderr-only", toolResult{stderr: []byte("x")}, undetermined},
+		{"exit0-duplicate-pttype", toolResult{stdout: []byte("PTTYPE=dos\nPTTYPE=dos\n")}, undetermined},
+		{"exit0-nul", toolResult{stdout: []byte("TYPE=ext4\x00\n")}, foreign},
+	}
+	for _, exit := range []int{-1, 1, 3, 4, 5, 6, 7, 9, 16, 32, 126, 127, 128, 255} {
+		cases = append(cases, struct {
+			name string
+			r    toolResult
+			want int
+		}{fmt.Sprintf("exit-%d", exit), toolResult{exit: exit}, undetermined},
+			struct {
+				name string
+				r    toolResult
+				want int
+			}{fmt.Sprintf("exit-%d-ext4-output", exit), toolResult{exit: exit, stdout: []byte("TYPE=ext4\n")}, undetermined})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			class, cand, err := classifyBlkid(c.r)
+			if err != nil && (class != probeUnknown || cand || !errors.Is(err, errProbeUndetermined)) {
+				t.Fatalf("an error carries an outcome: %v %v %v", class, cand, err)
+			}
+			if cand && class != probeUnknown {
+				t.Fatalf("a blank candidate carries class %v", class)
+			}
+			var got int
+			switch {
+			case err != nil:
+				got = undetermined
+			case cand:
+				got = candidate
+			case class == probeExt4:
+				got = ext4
+			case class == probeForeign:
+				got = foreign
+			case class == probeAmbiguous:
+				got = ambiguous
+			default:
+				t.Fatalf("classifier produced %v without an error", class)
+			}
+			if got != c.want {
+				t.Fatalf("got %d (%v %v %v), want %d", got, class, cand, err, c.want)
+			}
+		})
+	}
+}
+
+// 79-U5c-1: exactly the first and last MiB decide; bytes at the inner edge of each
+// window count, bytes just outside both do not; tiny devices are read in full.
+func TestZeroWindowsExactWindowEdgesAndTinyDevices(t *testing.T) {
+	const mib = 1 << 20
+	for _, c := range []struct {
+		name  string
+		size  int64
+		at    int64 // -1: all zero
+		blank bool
+	}{
+		{"head-last-byte", 64 * mib, mib - 1, false},
+		{"after-head", 64 * mib, mib, true},
+		{"before-tail", 64 * mib, 63*mib - 1, true},
+		{"tail-first-byte", 64 * mib, 63 * mib, false},
+		{"two-mib-tail-first", 2 * mib, mib, false},
+		{"two-mib-plus-one-gap", 2*mib + 1, mib, true},
+		{"two-mib-plus-one-tail", 2*mib + 1, mib + 1, false},
+		{"one-byte-zero", 1, -1, true},
+		{"one-byte-set", 1, 0, false},
+		{"odd-tiny-last", 4095, 4094, false},
+		{"just-over-mib-last", mib + 1, mib, false},
+		{"unaligned-chunk-tail", 3*mib + 7, 3*mib + 6, false},
+		{"unaligned-chunk-zero", 3*mib + 7, -1, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			set := map[int64]byte{}
+			if c.at >= 0 {
+				set[c.at] = 0xff
+			}
+			d := &sparseDevice{size: c.size, set: set, fail: -1}
+			blank, err := zeroWindows(d, uint64(c.size))
+			if err != nil || blank != c.blank {
+				t.Fatalf("got %v %v, want %v", blank, err, c.blank)
+			}
+			for _, r := range d.reads {
+				if r[0] < 0 || r[1] > c.size || r[0] >= r[1] {
+					t.Fatalf("read [%d,%d) outside the %d-byte device", r[0], r[1], c.size)
+				}
+			}
+		})
+	}
+	// A device whose reported size exceeds what reads back is undetermined, in
+	// either window, never blank.
+	for _, size := range []int64{4096, 3 << 20} {
+		d := &sparseDevice{size: size - 1, fail: -1}
+		if blank, err := zeroWindows(d, uint64(size)); blank || !errors.Is(err, errProbeUndetermined) {
+			t.Fatalf("size %d over a shorter device: %v %v", size, blank, err)
+		}
+	}
+	// Short read only in the tail window.
+	tailShort := &tailShortDevice{sparseDevice{size: 8 << 20, fail: -1}, 7 << 20}
+	if blank, err := zeroWindows(tailShort, 8<<20); blank || !errors.Is(err, errProbeUndetermined) {
+		t.Fatalf("tail short read: %v %v", blank, err)
+	}
+}
+
+type tailShortDevice struct {
+	sparseDevice
+	from int64
+}
+
+func (d *tailShortDevice) ReadAt(p []byte, off int64) (int, error) {
+	n, err := d.sparseDevice.ReadAt(p, off)
+	if off >= d.from && n > 0 {
+		return n - 1, nil // a short count without an error must still fail
+	}
+	return n, err
+}
+
+// Independent oracle for 79-U5c-4 and the stage mount: every capability shape
+// (filesystem and block, every access mode including unsupported ones, optional
+// flags, atime choice, explicit ro/rw, readonly) must be accepted or refused as
+// the CSI table says, and when accepted the publication attributes, the stage -o
+// string and the expected mountinfo VFS set must each describe the request and
+// agree with each other through a model of how the kernel reports them.
+func TestNativeAccessMatrixAgreesWithAnIndependentKernelModel(t *testing.T) {
+	const (
+		rdonly, nosuid, nodev, noexec = 0x1, 0x2, 0x4, 0x8
+		atimeMask, noatime, strict    = 0x70, 0x10, 0x20
+		nodiratime, nosymfollow       = 0x80, 0x200000
+	)
+	// kernelView is how mountinfo reports a clone after mount_setattr; every
+	// reported attribute is explicitly set or cleared, so the source state is moot.
+	kernelView := func(a mountAttr) []string {
+		v := []string{"rw"}
+		if a.set&rdonly != 0 {
+			v[0] = "ro"
+		}
+		for _, f := range []struct {
+			bit  uint64
+			name string
+		}{{nosuid, "nosuid"}, {nodev, "nodev"}, {noexec, "noexec"}, {nodiratime, "nodiratime"}} {
+			if a.set&f.bit != 0 {
+				v = append(v, f.name)
+			}
+		}
+		switch a.set & atimeMask {
+		case noatime:
+			v = append(v, "noatime")
+		case 0:
+			v = append(v, "relatime")
+		}
+		slices.Sort(v)
+		return v
+	}
+	// mountView is how mountinfo reports a fresh util-linux mount with -o opts.
+	mountView := func(opts string) []string {
+		v, atime := []string{}, false
+		for _, o := range strings.Split(opts, ",") {
+			switch o {
+			case "strictatime":
+				atime = true
+			case "noatime", "relatime":
+				atime = true
+				v = append(v, o)
+			default:
+				v = append(v, o)
+			}
+		}
+		if !atime {
+			v = append(v, "relatime")
+		}
+		slices.Sort(v)
+		return v
+	}
+	checked := 0
+	for _, block := range []bool{false, true} {
+		toggles := []string{"noexec", "nodiratime"}
+		if block {
+			toggles = append(toggles, "nosuid")
+		}
+		for mode := uint32(0); mode <= 8; mode++ {
+			for mask := 0; mask < 1<<len(toggles); mask++ {
+				for _, atime := range []string{"", "noatime", "relatime", "strictatime"} {
+					for _, rw := range []string{"", "ro", "rw"} {
+						for _, readonly := range []bool{false, true} {
+							flags := []string{}
+							if !block {
+								flags = append(flags, "nodev", "nosuid")
+							}
+							for i, f := range toggles {
+								if mask&(1<<i) != 0 {
+									flags = append(flags, f)
+								}
+							}
+							for _, f := range []string{atime, rw} {
+								if f != "" {
+									flags = append(flags, f)
+								}
+							}
+							slices.Sort(flags)
+							c := ownerCapability{AccessType: "mount", AccessMode: mode, FSType: "ext4", Flags: flags}
+							if block {
+								c.AccessType, c.FSType = "block", ""
+							}
+							name := fmt.Sprintf("block=%v/mode=%d/%v/ro=%v", block, mode, flags, readonly)
+							supported := mode == 1 || mode == 2 || mode == 6 || mode == 7
+							valid := supported && (mode != 2 || readonly) && (rw != "ro" || readonly) && (rw != "rw" || !readonly)
+							attr, err := publicationAttr(c, readonly, block)
+							opts, optErr := stageMountOptions(c, readonly)
+							switch {
+							case !valid:
+								if err == nil || optErr == nil {
+									t.Fatalf("%s: invalid request accepted: %+v %v %q %v", name, attr, err, opts, optErr)
+								}
+								continue
+							case block && readonly:
+								if !errors.Is(err, errReadonlyBlockUnsupported) || optErr == nil {
+									t.Fatalf("%s: readonly block not refused by the interim gate: %v %v", name, err, optErr)
+								}
+								continue
+							case err != nil:
+								t.Fatalf("%s: valid request refused: %v", name, err)
+							case block != (optErr != nil):
+								t.Fatalf("%s: stage options %q %v", name, opts, optErr)
+							}
+							has := func(f string) bool { return slices.Contains(flags, f) }
+							// Each reported bit is set iff requested, and cleared otherwise.
+							for _, b := range []struct {
+								bit uint64
+								on  bool
+							}{{rdonly, readonly}, {nosuid, has("nosuid")}, {nodev, !block}, {noexec, has("noexec")}, {nodiratime, has("nodiratime")}, {nosymfollow, false}} {
+								if (attr.set&b.bit != 0) != b.on || (attr.clr&b.bit != 0) == b.on {
+									t.Fatalf("%s: attribute %#x set=%v clr=%v, want on=%v", name, b.bit, attr.set&b.bit != 0, attr.clr&b.bit != 0, b.on)
+								}
+							}
+							wantAtime := uint64(0)
+							if has("noatime") {
+								wantAtime = noatime
+							} else if has("strictatime") {
+								wantAtime = strict
+							}
+							if attr.clr&atimeMask != atimeMask || attr.set&atimeMask != wantAtime || attr.set&^uint64(rdonly|nosuid|nodev|noexec|nodiratime|atimeMask) != 0 {
+								t.Fatalf("%s: atime or unexpected bits in %+v", name, attr)
+							}
+							// The expected set derived straight from the request.
+							want := []string{"rw"}
+							if readonly {
+								want[0] = "ro"
+							}
+							if !block {
+								want = append(want, "nodev")
+							}
+							for _, f := range []string{"nosuid", "noexec", "nodiratime", "noatime", "relatime"} {
+								if has(f) {
+									want = append(want, f)
+								}
+							}
+							if !has("noatime") && !has("relatime") && !has("strictatime") {
+								want = append(want, "relatime")
+							}
+							slices.Sort(want)
+							want = slices.Compact(want)
+							got := expectedVFSOptions(c, readonly, block)
+							if !slices.Equal(got, want) || !slices.Equal(kernelView(attr), want) {
+								t.Fatalf("%s: expected %q, attr shows %q, request means %q", name, got, kernelView(attr), want)
+							}
+							if !block {
+								if first := strings.SplitN(opts, ",", 2)[0]; first != want[slices.IndexFunc(want, func(s string) bool { return s == "ro" || s == "rw" })] {
+									t.Fatalf("%s: stage options %q do not lead with the readonly state", name, opts)
+								}
+								if v := mountView(opts); !slices.Equal(v, want) {
+									t.Fatalf("%s: stage mount -o %q shows %q, want %q", name, opts, v, want)
+								}
+								if rest := strings.Split(opts, ",")[1:]; slices.Contains(rest, "ro") || slices.Contains(rest, "rw") {
+									t.Fatalf("%s: stage options %q repeat the readonly state", name, opts)
+								}
+							}
+							checked++
+						}
+					}
+				}
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("matrix accepted nothing")
 	}
 }

@@ -5,9 +5,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1038,5 +1042,1100 @@ func TestRootNativeMountLifecycleOnLoops(t *testing.T) {
 	p = pinPath(blockPath, "r", volumePublishPath, false)
 	if err := errors.Join(h.unmountOwned(s, p, "r", volumePublishPath, bev), p.Close()); err != nil {
 		t.Fatalf("block unpublish: %v", err)
+	}
+}
+
+// writeAt sets bytes of the held fixture through its path (the same inode).
+func writeAt(t *testing.T, path string, off int64, b []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteAt(b, off)
+	if err = errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 79-U5c-1 through the pinned probe: a blank candidate is blank only when both
+// windows of the held descriptor read back fully as zeros; size 0 or a size the
+// descriptor cannot back is undetermined, never blank.
+func TestProbeHeldDeviceBlankNeedsCompleteZeroWindows(t *testing.T) {
+	const mib = 1 << 20
+	for _, c := range []struct {
+		name  string
+		size  int64
+		set   int64 // -1: all zero
+		lie   func(uint64) uint64
+		class probeClass
+	}{
+		{name: "zero-size", size: 4 * mib, set: -1, lie: func(uint64) uint64 { return 0 }},
+		{name: "size-beyond-descriptor", size: 4 * mib, set: -1, lie: func(n uint64) uint64 { return n + mib }},
+		{name: "one-byte-beyond-tiny", size: 4096, set: -1, lie: func(n uint64) uint64 { return n + 1 }},
+		{name: "tiny-blank", size: 4096, set: -1, class: probeBlank},
+		{name: "tiny-last-byte", size: 4096, set: 4095, class: probeUnrecognized},
+		{name: "under-two-mib-overlap", size: mib + mib/2, set: mib + 10, class: probeUnrecognized},
+		{name: "last-byte", size: 4 * mib, set: 4*mib - 1, class: probeUnrecognized},
+		{name: "between-windows", size: 4 * mib, set: 2 * mib, class: probeBlank},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pin, _, path, expected := heldFixture(t, nil, c.size)
+			if c.set >= 0 {
+				writeAt(t, path, c.set, []byte{0x5a})
+			}
+			tools := &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) { return toolResult{exit: 2}, nil }}
+			h := HostMounter{native: &nativeOps{tools: tools, deviceSize: func(f *os.File) (uint64, error) {
+				n, err := fileSize(f)
+				if c.lie != nil {
+					n = c.lie(n)
+				}
+				return n, err
+			}}}
+			class, err := h.probeHeldDevice(context.Background(), fixturePathSession("/k"), pin, expected)
+			if c.lie != nil {
+				if !errors.Is(err, errProbeUndetermined) || class != probeUnknown {
+					t.Fatalf("got %v %v, want undetermined", class, err)
+				}
+				return
+			}
+			if err != nil || class != c.class {
+				t.Fatalf("got %v %v, want %v", class, err, c.class)
+			}
+		})
+	}
+	// Without a held-file duplicate, or with an invalid expected lifetime, no tool runs.
+	expected := fixtureIdentity("v")
+	tools := &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) { return toolResult{exit: 2}, nil }}
+	h := HostMounter{native: &nativeOps{tools: tools, deviceSize: fileSize}}
+	noDup := &devicePin{path: expected.Device, rdev: expected.Rdev, fd: &fixtureOpenDevice{fs: newFixtureDeviceFS()}}
+	if _, err := h.probeHeldDevice(context.Background(), fixturePathSession("/k"), noDup, expected); err == nil || len(tools.calls) != 0 {
+		t.Fatalf("probe without a held duplicate: %v %d", err, len(tools.calls))
+	}
+	pin, _, _, _ := heldFixture(t, nil, 4096)
+	bad := expected
+	bad.Instance = 0
+	if _, err := h.probeHeldDevice(context.Background(), fixturePathSession("/k"), pin, bad); err == nil || len(tools.calls) != 0 {
+		t.Fatalf("probe with an invalid lifetime: %v %d", err, len(tools.calls))
+	}
+}
+
+// 79-U5c-3: every non-blank or undetermined pre-format probe is errFormatRefused
+// (and never errFormatUnverified) with no mkfs and no fsync; once mkfs may have
+// run, every failure is errFormatUnverified (and never errFormatRefused).
+func TestFormatHeldExt4RefusedAndUnverifiedAreExclusive(t *testing.T) {
+	blank := toolResult{exit: 2}
+	for _, c := range []struct {
+		name    string
+		steps   []toolResult
+		errs    []error
+		content bool // nonzero byte in the head window before the run
+		during  func(n int, fs *fixtureDeviceFS, path string)
+		mutate  func(*DeviceIdentity)
+		syncErr error
+		want    error
+		mkfs    int
+	}{
+		{name: "ext4", steps: []toolResult{blkidExt4}, want: errFormatRefused},
+		{name: "foreign", steps: []toolResult{{stdout: []byte("TYPE=xfs\n")}}, want: errFormatRefused},
+		{name: "partition-table", steps: []toolResult{{stdout: []byte("PTTYPE=gpt\n")}}, want: errFormatRefused},
+		{name: "ambiguous", steps: []toolResult{{exit: 8}}, want: errFormatRefused},
+		{name: "unrecognized", steps: []toolResult{blank}, content: true, want: errFormatRefused},
+		{name: "probe-open-error", steps: []toolResult{{exit: 2, stderr: []byte("error")}}, want: errFormatRefused},
+		{name: "probe-killed", steps: []toolResult{{}}, errs: []error{context.Canceled}, want: errFormatRefused},
+		{name: "probe-malformed", steps: []toolResult{{stdout: []byte("TYPE")}}, want: errFormatRefused},
+		{name: "lifetime-before", steps: []toolResult{blank}, mutate: func(e *DeviceIdentity) { e.Diskseq++ }, want: errFormatRefused},
+		{name: "lifetime-during-probe", steps: []toolResult{blank}, during: func(n int, fs *fixtureDeviceFS, _ string) { fs.seq++ }, want: errFormatRefused},
+		{name: "mkfs-exit", steps: []toolResult{blank, {exit: 1}}, want: errFormatUnverified, mkfs: 1},
+		{name: "mkfs-cancelled", steps: []toolResult{blank, {}}, errs: []error{nil, context.Canceled}, want: errFormatUnverified, mkfs: 1},
+		{name: "sync", steps: []toolResult{blank, {}}, syncErr: errors.New("EIO"), want: errFormatUnverified, mkfs: 1},
+		{name: "reprobe-ambiguous", steps: []toolResult{blank, {}, {exit: 8}}, want: errFormatUnverified, mkfs: 1},
+		{name: "reprobe-exit-4", steps: []toolResult{blank, {}, {exit: 4}}, want: errFormatUnverified, mkfs: 1},
+		{name: "reprobe-killed", steps: []toolResult{blank, {}, {}}, errs: []error{nil, nil, errors.New("signal: killed")}, want: errFormatUnverified, mkfs: 1},
+		{name: "reprobe-ext4-with-pttype", steps: []toolResult{blank, {}, {stdout: []byte("TYPE=ext4\nPTTYPE=dos\n")}}, want: errFormatUnverified, mkfs: 1},
+		{name: "reprobe-unrecognized", steps: []toolResult{blank, {}, blank}, during: func(n int, _ *fixtureDeviceFS, path string) {
+			if n == 1 {
+				writeAt(t, path, 1024, []byte{0x53, 0xef})
+			}
+		}, want: errFormatUnverified, mkfs: 1},
+		{name: "lifetime-during-mkfs", steps: []toolResult{blank, {}, blkidExt4}, during: func(n int, fs *fixtureDeviceFS, _ string) {
+			if n == 1 {
+				fs.seq++
+			}
+		}, want: errFormatUnverified, mkfs: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pin, fs, path, expected := heldFixture(t, nil, 4<<20)
+			if c.content {
+				writeAt(t, path, 0, []byte{1})
+			}
+			if c.mutate != nil {
+				c.mutate(&expected)
+			}
+			mkfs, syncs := 0, 0
+			tools := &fakeTools{t: t, step: func(n int, call toolCall) (toolResult, error) {
+				if call.tool == toolMkfsExt4 {
+					mkfs++
+					if slices.Contains(call.args, "-F") || !slices.Equal(call.args, mkfsArgs()) {
+						t.Errorf("mkfs args %q", call.args)
+					}
+				}
+				if c.during != nil {
+					c.during(n, fs, path)
+				}
+				if n >= len(c.steps) {
+					t.Fatalf("unexpected tool call %d: %+v", n, call)
+				}
+				var err error
+				if n < len(c.errs) {
+					err = c.errs[n]
+				}
+				return c.steps[n], err
+			}}
+			h := HostMounter{native: &nativeOps{tools: tools, deviceSize: fileSize, sync: func(*os.File) error {
+				syncs++
+				return c.syncErr
+			}}}
+			err := h.formatHeldExt4(context.Background(), fixturePathSession("/k"), pin, expected)
+			other := errFormatUnverified
+			if c.want == errFormatUnverified {
+				other = errFormatRefused
+			}
+			if !errors.Is(err, c.want) || errors.Is(err, other) {
+				t.Fatalf("got %v, want only %v", err, c.want)
+			}
+			if mkfs != c.mkfs || c.mkfs == 0 && syncs != 0 {
+				t.Fatalf("mkfs ran %d times, fsync %d times", mkfs, syncs)
+			}
+		})
+	}
+}
+
+// 79-U5c-2 on the workstation's tools at the image's fixed paths: the runner
+// replaces the environment (debug variables in the plugin's environment do not
+// reach libblkid), runs in /, numbers inherited descriptors 3 and 4 in order,
+// bounds output, reports a nonzero exit as a result and refuses any other path
+// before executing it. Not shipped-image conformance (U7b).
+func TestHostToolRunnerEnvironmentCwdDescriptorsAndBounds(t *testing.T) {
+	for _, tool := range []string{toolBlkid, toolMkfsExt4} {
+		if _, err := os.Stat(tool); err != nil {
+			t.Skipf("%s not installed: %v", tool, err)
+		}
+	}
+	if wd, err := os.Getwd(); err != nil || wd == "/" {
+		t.Skipf("test cwd %q cannot distinguish the tool cwd", wd)
+	}
+	ctx, run := context.Background(), hostToolRunner{}
+	file := func(name string, size int64) *os.File {
+		path := filepath.Join(t.TempDir(), name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|unix.O_CLOEXEC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	zero, img := file("zero", 1<<20), file("img", 16<<20)
+	if res, err := run.run(ctx, toolMkfsExt4, mkfsArgs(), []*os.File{img}); err != nil || res.exit != 0 {
+		t.Fatalf("mkfs on inherited fd 3: %+v %v", res, err)
+	}
+
+	t.Setenv("LIBBLKID_DEBUG", "all")
+	t.Setenv("BLKID_CONF", filepath.Join(t.TempDir(), "missing.conf"))
+	res, err := run.run(ctx, toolBlkid, blkidArgs(), []*os.File{zero})
+	if err != nil || res.exit != blkidNotFound || len(res.stdout) != 0 || len(res.stderr) != 0 {
+		t.Fatalf("zero file with debug env in the plugin: exit %d err %v stdout %q stderr %.200q", res.exit, err, res.stdout, res.stderr)
+	}
+
+	probe := func(operand string, files ...*os.File) toolResult {
+		t.Helper()
+		res, err := run.run(ctx, toolBlkid, []string{"-p", "-o", "export", "--", operand}, files)
+		if err != nil {
+			t.Fatalf("%s: %v", operand, err)
+		}
+		return res
+	}
+	if r := probe("/proc/self/fd/4", zero, img); r.exit != 0 || !strings.Contains(string(r.stdout), "\nTYPE=ext4\n") {
+		t.Fatalf("second inherited file is not fd 4: %+v", r)
+	}
+	if r := probe("/proc/self/fd/3", zero, img); r.exit != blkidNotFound {
+		t.Fatalf("first inherited file is not fd 3: %+v", r)
+	}
+	// Relative to the tool's cwd: only from / does proc/self/fd/3 name the held file.
+	if r := probe("proc/self/fd/3", img); r.exit != 0 || !strings.Contains(string(r.stdout), "TYPE=ext4") {
+		t.Fatalf("tool cwd is not /: %+v", r)
+	}
+
+	many := []string{"-p", "-o", "export", "--"}
+	for range 1000 {
+		many = append(many, heldFD(0))
+	}
+	res, err = run.run(ctx, toolBlkid, many, []*os.File{img})
+	if err == nil || !strings.Contains(err.Error(), "exceeds") || len(res.stdout) > maxToolOutput {
+		t.Fatalf("unbounded output accepted: %d bytes, %v", len(res.stdout), err)
+	}
+
+	victim := file("victim", 16<<20)
+	for _, tool := range []string{"mkfs.ext4", "/sbin/mkfs.ext4", "/usr/sbin/../sbin/mkfs.ext4", "/usr/sbin/mke2fs", toolMkfsExt4 + " ", "./usr/sbin/mkfs.ext4"} {
+		if _, err := run.run(ctx, tool, mkfsArgs(), []*os.File{victim}); err == nil {
+			t.Fatalf("runner accepted %q", tool)
+		}
+	}
+	if r := probe("/proc/self/fd/3", victim); r.exit != blkidNotFound {
+		t.Fatalf("a refused tool ran: %+v", r)
+	}
+}
+
+// Design "Access and cleanup": the only umount2 in the package's production code is
+// the parent-relative UMOUNT_NOFOLLOW one; MNT_DETACH, MNT_FORCE and MNT_EXPIRE
+// appear nowhere. The flags are not observable without root, so they are pinned
+// statically here and behaviourally below.
+func TestNativeUnmountFlagsAreNeverLazyOrForced(t *testing.T) {
+	fset := token.NewFileSet()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.Ident:
+				switch n.Name {
+				case "MNT_DETACH", "MNT_FORCE", "MNT_EXPIRE", "SYS_UMOUNT2", "SYS_UMOUNT":
+					t.Errorf("%s: %s in production code", fset.Position(n.Pos()), n.Name)
+				}
+			case *ast.CallExpr:
+				sel, ok := n.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Unmount" {
+					return true
+				}
+				if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "unix" && pkg.Name != "syscall" {
+					return true // the legacy Mounter interface method
+				}
+				calls++
+				var flag *ast.SelectorExpr
+				if len(n.Args) == 2 {
+					flag, _ = n.Args[1].(*ast.SelectorExpr)
+				}
+				if flag == nil || flag.Sel.Name != "UMOUNT_NOFOLLOW" {
+					t.Errorf("%s: umount2 flags are not exactly unix.UMOUNT_NOFOLLOW", fset.Position(n.Pos()))
+				} else if pkg, ok := flag.X.(*ast.Ident); !ok || pkg.Name != "unix" {
+					t.Errorf("%s: umount2 flag is not unix.UMOUNT_NOFOLLOW", fset.Position(n.Pos()))
+				}
+			}
+			return true
+		})
+	}
+	if calls != 1 {
+		t.Fatalf("%d native umount2 calls, want exactly the parent-relative one", calls)
+	}
+	if reflect.ValueOf(HostMounter{}.ops().unmount).Pointer() != reflect.ValueOf(unmountBeneathParent).Pointer() {
+		t.Fatal("default unmount is not unmountBeneathParent")
+	}
+}
+
+// umount2 resolves BASE beneath the retained parent descriptor and does not follow
+// a final symlink: the kernel resolves the path before its permission or
+// mountpoint check, so EPERM/EINVAL means "resolved", ENOENT "not found".
+func TestUnmountBeneathParentResolvesBeneathParentWithoutFollowing(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "present"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), filepath.Join(dir, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := os.OpenFile(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if _, err := os.Lstat("present"); err == nil {
+		t.Skip("test cwd has a file named present")
+	}
+	resolved := func(err error) bool { return errors.Is(err, unix.EPERM) || errors.Is(err, unix.EINVAL) }
+	if err := unmountBeneathParent(parent, "present"); !resolved(err) {
+		t.Fatalf("present beneath parent: %v", err)
+	}
+	if err := unmountBeneathParent(parent, "dangling"); !resolved(err) {
+		t.Fatalf("final symlink followed (UMOUNT_NOFOLLOW missing?): %v", err)
+	}
+	if err := unmountBeneathParent(parent, "absent"); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("absent beneath parent: %v", err)
+	}
+}
+
+// Defaults: every nil seam is the host implementation, and a set seam is kept.
+func TestHostMounterOpsDefaultsAndOverrides(t *testing.T) {
+	fn := func(f any) uintptr { return reflect.ValueOf(f).Pointer() }
+	o := HostMounter{}.ops()
+	for name, pair := range map[string][2]any{
+		"openTree":  {o.openTree, cloneDetachedTree},
+		"setAttr":   {o.setAttr, setDetachedAttr},
+		"moveMount": {o.moveMount, attachDetachedTree},
+		"unmount":   {o.unmount, unmountBeneathParent},
+		"openBound": {o.openBound, openBoundNode},
+	} {
+		if fn(pair[0]) != fn(pair[1]) {
+			t.Fatalf("default %s is not the host implementation", name)
+		}
+	}
+	if _, ok := o.tools.(hostToolRunner); !ok {
+		t.Fatalf("default tools %T", o.tools)
+	}
+	called := false
+	o = HostMounter{native: &nativeOps{unmount: func(*os.File, string) error { called = true; return nil }}}.ops()
+	if err := o.unmount(nil, "x"); err != nil || !called || o.moveMount == nil {
+		t.Fatal("override not kept or defaults not filled")
+	}
+}
+
+// mutexHeld reports whether the bootstrap mutex is held by someone (the caller).
+func mutexHeld(b *pathBootstrap) bool {
+	if b.mu.TryLock() {
+		b.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// 79-U5c-9: mount-namespace effects and their pre-checks run under the bootstrap
+// mutex; the post-effect inspection runs without it (Inspect takes it itself);
+// probe and format take no path lock.
+func TestNativeEffectsHoldBootstrapMutexOnlyAcrossChecksAndEffect(t *testing.T) {
+	guard := func(f *mountFixture, h HostMounter, held *int) {
+		b := f.s.bootstrap
+		want := func(what string, locked bool) {
+			if mutexHeld(b) != locked {
+				t.Errorf("%s: bootstrap mutex held=%v, want %v", what, !locked, locked)
+			}
+			*held++
+		}
+		readTable, openTree, setAttr, moveMount, unmount, inspect := h.native.readTable, h.native.openTree, h.native.setAttr, h.native.moveMount, h.native.unmount, h.native.inspect
+		h.native.readTable = func(b *pathBootstrap) (MountTable, error) { want("readTable", true); return readTable(b) }
+		h.native.openTree = func(src *os.File) (*os.File, error) { want("open_tree", true); return openTree(src) }
+		h.native.setAttr = func(tree *os.File, a mountAttr) error { want("mount_setattr", true); return setAttr(tree, a) }
+		h.native.moveMount = func(tree, target *os.File) error { want("move_mount", true); return moveMount(tree, target) }
+		h.native.unmount = func(parent *os.File, base string) error { want("umount2", true); return unmount(parent, base) }
+		h.native.inspect = func(b *pathBootstrap, path string) (MountInspection, error) {
+			want("inspect", false)
+			return inspect(b, path)
+		}
+	}
+	t.Run("stage", func(t *testing.T) {
+		f := newMountFixture(t)
+		pin, _, _, expected := heldFixture(t, nil, 4096)
+		stage := f.pin(f.stagePath, MountStat{MountID: fixtureRootMount, Inode: 9, Device: deviceNumber{8, 1}, Mode: os.ModeDir})
+		e := stageEntry
+		e.Path = f.stagePath
+		root := stageRoot
+		f.insp = MountInspection{Matches: []MountEntry{e}, Stat: &root}
+		h, n := f.mounter(), 0
+		h.native.tools = &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) {
+			if !mutexHeld(f.s.bootstrap) {
+				t.Error("mount tool ran without the bootstrap mutex")
+			}
+			return toolResult{}, nil
+		}}
+		guard(f, h, &n)
+		if _, err := h.mountStage(context.Background(), f.s, stage, pin, expected, fsCapability("nodev", "nosuid"), false); err != nil || n < 2 {
+			t.Fatalf("%v (%d checks)", err, n)
+		}
+	})
+	t.Run("filesystem-publication", func(t *testing.T) {
+		f := newMountFixture(t)
+		pin, _, _, expected := heldFixture(t, nil, 4096)
+		stage, target, stageEv := f.filesystemPublication()
+		h, n := f.mounter(), 0
+		guard(f, h, &n)
+		if _, err := h.bindFilesystemPublication(f.s, target, stage, stageEv, pin, expected, fsCapability("nodev", "nosuid"), false); err != nil || n != 5 {
+			t.Fatalf("%v (%d checks)", err, n)
+		}
+	})
+	t.Run("block-publication", func(t *testing.T) {
+		f := newMountFixture(t)
+		pin, _, _, expected := heldFixture(t, nil, 4096)
+		target := f.blockPublication(pin)
+		h, n := f.mounter(), 0
+		guard(f, h, &n)
+		if _, err := h.bindBlockPublication(f.s, target, pin, expected, ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}, false); err != nil || n != 5 {
+			t.Fatalf("%v (%d checks)", err, n)
+		}
+	})
+	t.Run("unmount", func(t *testing.T) {
+		f := newMountFixture(t)
+		p, want := f.mountedPublication()
+		h, n := f.mounter(), 0
+		guard(f, h, &n)
+		if err := h.unmountOwned(f.s, p, "v", volumePublishPath, want); err != nil || n != 3 {
+			t.Fatalf("%v (%d checks)", err, n)
+		}
+		if mutexHeld(f.s.bootstrap) {
+			t.Fatal("unmount returned holding the bootstrap mutex")
+		}
+	})
+	t.Run("probe-and-format", func(t *testing.T) {
+		pin, _, _, expected := heldFixture(t, nil, 4<<20)
+		s := fixturePathSession("/k")
+		s.bootstrap.mu.Lock() // a path lock would deadlock; tools must still run
+		defer s.bootstrap.mu.Unlock()
+		tools := &fakeTools{t: t, step: func(n int, _ toolCall) (toolResult, error) {
+			return []toolResult{{exit: 2}, {}, blkidExt4}[n], nil
+		}}
+		h := HostMounter{native: &nativeOps{tools: tools, deviceSize: fileSize, sync: func(*os.File) error { return nil }}}
+		if err := h.formatHeldExt4(context.Background(), s, pin, expected); err != nil || len(tools.calls) != 3 {
+			t.Fatalf("%v %d", err, len(tools.calls))
+		}
+	})
+}
+
+// Every primitive refuses each kind of unqualified session before any seam,
+// stat, tool or device access.
+func TestEveryNativePrimitiveRefusesAnUnqualifiedSession(t *testing.T) {
+	type env struct {
+		f        *mountFixture
+		h        HostMounter
+		pin      *devicePin
+		expected DeviceIdentity
+		stage    *pinnedPath
+		target   *pinnedPath
+		block    *pinnedPath
+		stageEv  mountEvidence
+	}
+	fs, blk := fsCapability("nodev", "nosuid"), ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
+	primitives := map[string]func(env, *qualifiedSession) error{
+		"probe": func(e env, s *qualifiedSession) error {
+			_, err := e.h.probeHeldDevice(context.Background(), s, e.pin, e.expected)
+			return err
+		},
+		"format": func(e env, s *qualifiedSession) error {
+			return e.h.formatHeldExt4(context.Background(), s, e.pin, e.expected)
+		},
+		"stage": func(e env, s *qualifiedSession) error {
+			_, err := e.h.mountStage(context.Background(), s, e.stage, e.pin, e.expected, fs, false)
+			return err
+		},
+		"filesystem-publication": func(e env, s *qualifiedSession) error {
+			_, err := e.h.bindFilesystemPublication(s, e.target, e.stage, e.stageEv, e.pin, e.expected, fs, false)
+			return err
+		},
+		"block-publication": func(e env, s *qualifiedSession) error {
+			_, err := e.h.bindBlockPublication(s, e.block, e.pin, e.expected, blk, false)
+			return err
+		},
+		"readonly-block-publication": func(e env, s *qualifiedSession) error {
+			_, err := e.h.bindBlockPublication(s, e.block, e.pin, e.expected, ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, true)
+			return err
+		},
+		"unmount": func(e env, s *qualifiedSession) error {
+			return e.h.unmountOwned(s, e.target, "v", volumePublishPath, e.stageEv)
+		},
+	}
+	sessions := map[string]func(*qualifiedSession) *qualifiedSession{
+		"nil":               func(*qualifiedSession) *qualifiedSession { return nil },
+		"empty":             func(*qualifiedSession) *qualifiedSession { return &qualifiedSession{} },
+		"no-profile":        func(s *qualifiedSession) *qualifiedSession { return &qualifiedSession{bootstrap: s.bootstrap} },
+		"no-bootstrap":      func(s *qualifiedSession) *qualifiedSession { return &qualifiedSession{profile: s.profile} },
+		"other-profile":     func(s *qualifiedSession) *qualifiedSession { s.profile.name = "kubelet-v1.34"; return s },
+		"other-root":        func(s *qualifiedSession) *qualifiedSession { s.profile.root += "-other"; return s },
+		"other-namespace":   func(s *qualifiedSession) *qualifiedSession { s.profile.namespace.Inode++; return s },
+		"bootstrap-ns-only": func(s *qualifiedSession) *qualifiedSession { s.bootstrap.namespace.Device++; return s },
+	}
+	for pname, call := range primitives {
+		for sname, session := range sessions {
+			t.Run(pname+"/"+sname, func(t *testing.T) {
+				f := newMountFixture(t)
+				pin, _, _, expected := heldFixture(t, nil, 4096)
+				stage, target, stageEv := f.filesystemPublication()
+				block := f.pin(f.blockPath, MountStat{MountID: fixtureRootMount, Inode: 11, Device: deviceNumber{8, 1}})
+				h := f.mounter()
+				tools := &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) { return toolResult{exit: 2}, nil }}
+				stats, sized := 0, 0
+				stat := h.native.stat
+				h.native.tools = tools
+				h.native.stat = func(file *os.File) (MountStat, error) { stats++; return stat(file) }
+				h.native.deviceSize = func(*os.File) (uint64, error) { sized++; return 4096, nil }
+				err := call(env{f, h, pin, expected, stage, target, block, stageEv}, session(f.s))
+				if !errors.Is(err, errUnqualifiedPaths) {
+					t.Fatalf("got %v", err)
+				}
+				if len(f.trace) != 0 || len(tools.calls) != 0 || stats != 0 || sized != 0 {
+					t.Fatalf("work before refusal: trace %q tools %d stats %d sized %d", f.trace, len(tools.calls), stats, sized)
+				}
+			})
+		}
+	}
+}
+
+// stageLeaf pins an unmounted stage leaf and scripts a matching new stage mount
+// (a private copy of stageRoot, so cases may mutate it).
+func (f *mountFixture) stageLeaf() *pinnedPath {
+	stage := f.pin(f.stagePath, MountStat{MountID: fixtureRootMount, Inode: 9, Device: deviceNumber{8, 1}, Mode: os.ModeDir})
+	e := stageEntry
+	e.Path = f.stagePath
+	root := stageRoot
+	f.insp = MountInspection{Matches: []MountEntry{e}, Stat: &root}
+	return stage
+}
+
+type stageCase struct {
+	f        *mountFixture
+	stage    *pinnedPath
+	pin      *devicePin
+	fs       *fixtureDeviceFS
+	expected *DeviceIdentity
+	c        *ownerCapability
+	readonly *bool
+}
+
+// 79-U5c-6: before the tool the stage leaf must be its pinned directory inode on
+// the kubelet root mount, nothing at, below or crossing it, the namespace pinned,
+// the held lifetime verified and the capability valid for a filesystem stage.
+func TestMountStageRefusesBeforeTheTool(t *testing.T) {
+	for name, mutate := range map[string]func(stageCase){
+		"leaf-replaced": func(c stageCase) {
+			st := c.f.stats[c.stage.leaf.Name()]
+			st.Inode = 99
+			c.f.stats[c.stage.leaf.Name()] = st
+		},
+		"leaf-is-mountpoint": func(c stageCase) {
+			st := c.f.stats[c.stage.leaf.Name()]
+			st.MountID = 70
+			c.f.stats[c.stage.leaf.Name()] = st
+			c.stage.identity.MountID = 70
+		},
+		"leaf-and-parent-off-root": func(c stageCase) {
+			for _, n := range []string{c.stage.leaf.Name(), c.stage.parent.Name()} {
+				st := c.f.stats[n]
+				st.MountID = 7
+				c.f.stats[n] = st
+			}
+			c.stage.identity.MountID = 7
+		},
+		"child-below": func(c stageCase) {
+			e := stageEntry
+			e.ID, e.Path = 55, c.f.stagePath+"/x"
+			c.f.table.Entries = append(c.f.table.Entries, e)
+		},
+		"ancestor-mount": func(c stageCase) {
+			e := stageEntry
+			e.ID, e.Path = 56, filepath.Dir(c.f.stagePath)
+			c.f.table.Entries = append(c.f.table.Entries, e)
+		},
+		"namespace-changed": func(c stageCase) {
+			c.f.s.bootstrap.namespace.Inode++
+			c.f.s.profile.namespace = c.f.s.bootstrap.namespace
+		},
+		// The leaf stat agrees with the pin, so only the explicit type check refuses.
+		"leaf-not-directory": func(c stageCase) {
+			c.stage.identity.Mode = 0
+			st := c.f.stats[c.stage.leaf.Name()]
+			st.Mode = 0
+			c.f.stats[c.stage.leaf.Name()] = st
+		},
+		"held-diskseq-before": func(c stageCase) { c.fs.seq++ },
+		"expected-rdev":       func(c stageCase) { c.expected.Rdev = deviceNumber{240, 9} },
+		"pin-path":            func(c stageCase) { c.pin.path = "/dev/ublkb9" },
+		"other-volume":        func(c stageCase) { c.expected.Volume = "w" },
+		"block-capability": func(c stageCase) {
+			*c.c = ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
+		},
+		"reader-only-writable": func(c stageCase) { c.c.AccessMode = 2 },
+		"ro-flag-writable":     func(c stageCase) { c.c.Flags = []string{"nodev", "nosuid", "ro"} },
+		"rw-flag-readonly": func(c stageCase) {
+			c.c.Flags = []string{"nodev", "nosuid", "rw"}
+			*c.readonly = true
+		},
+		"no-parent": func(c stageCase) { c.stage.parent = nil },
+		"base-mismatch": func(c stageCase) {
+			c.stage.base = "other"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newMountFixture(t)
+			pin, fs, _, expected := heldFixture(t, nil, 4096)
+			stage := f.stageLeaf()
+			parent := stage.parent
+			c, readonly := fsCapability("nodev", "nosuid"), false
+			mutate(stageCase{f, stage, pin, fs, &expected, &c, &readonly})
+			h := f.mounter()
+			tools := &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) { return toolResult{}, nil }}
+			h.native.tools = tools
+			_, err := h.mountStage(context.Background(), f.s, stage, pin, expected, c, readonly)
+			stage.parent = parent
+			if err == nil || errors.Is(err, errUnverifiedMount) || len(tools.calls) != 0 {
+				t.Fatalf("got %v with %d tool calls", err, len(tools.calls))
+			}
+			if slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
+				t.Fatalf("effect after refusal: %q", f.trace)
+			}
+		})
+	}
+	// A failing tool whose aftermath cannot be read is unverified, not clean.
+	f := newMountFixture(t)
+	pin, _, _, expected := heldFixture(t, nil, 4096)
+	stage := f.stageLeaf()
+	h := f.mounter()
+	reads := 0
+	h.native.readTable = func(*pathBootstrap) (MountTable, error) {
+		if reads++; reads > 1 {
+			return MountTable{}, errors.New("mountinfo EIO")
+		}
+		return f.table, nil
+	}
+	h.native.tools = &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) { return toolResult{exit: 32}, nil }}
+	if _, err := h.mountStage(context.Background(), f.s, stage, pin, expected, fsCapability("nodev", "nosuid"), false); !errors.Is(err, errUnverifiedMount) {
+		t.Fatalf("failed tool with unreadable table: %v", err)
+	}
+}
+
+// 79-U5c-6/7: after the tool, every mismatch in the new stage mount is
+// errUnverifiedMount and returns the evidence observed; a readonly stage passes
+// ro first and must show a readonly superblock.
+func TestMountStageVerifiesTheNewMount(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		mutate   func(*mountFixture, *fixtureDeviceFS)
+		readonly bool
+		ok       bool
+		observed bool // evidence of a unique match is returned
+	}{
+		{name: "readonly", readonly: true, ok: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) {
+			f.insp.Matches[0].Options = []string{"ro", "nosuid", "nodev", "relatime"}
+			f.insp.Matches[0].SuperOptions = []string{"ro"}
+		}},
+		{name: "readonly-rw-superblock", readonly: true, observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) {
+			f.insp.Matches[0].Options = []string{"ro", "nosuid", "nodev", "relatime"}
+		}},
+		{name: "readonly-rw-mount", readonly: true, observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) {
+			f.insp.Matches[0].SuperOptions = []string{"ro"}
+		}},
+		{name: "subdirectory-root", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Matches[0].Root = "/sub" }},
+		{name: "root-not-directory", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Stat.Mode = 0 }},
+		{name: "other-parent", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Matches[0].ParentID = 2 }},
+		{name: "stat-other-mount", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Stat.MountID = 51 }},
+		{name: "children", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Children = []MountEntry{{ID: 52}} }},
+		{name: "missing-nodev", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) {
+			f.insp.Matches[0].Options = []string{"rw", "nosuid", "relatime"}
+		}},
+		{name: "extra-nosymfollow", observed: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS) {
+			f.insp.Matches[0].Options = append(slices.Clone(f.insp.Matches[0].Options), "nosymfollow")
+		}},
+		{name: "held-lifetime-after", observed: true, mutate: func(_ *mountFixture, fs *fixtureDeviceFS) { fs.seq++ }},
+		{name: "two-matches", mutate: func(f *mountFixture, _ *fixtureDeviceFS) {
+			f.insp.Matches = append(f.insp.Matches, f.insp.Matches[0])
+		}},
+		{name: "no-match", mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Matches = nil }},
+		{name: "no-stat", mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.insp.Stat = nil }},
+		{name: "inspect-error", mutate: func(f *mountFixture, _ *fixtureDeviceFS) { f.inspErr = errors.New("stacked") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMountFixture(t)
+			pin, fs, _, expected := heldFixture(t, nil, 4096)
+			stage := f.stageLeaf()
+			capability, options := fsCapability("nodev", "nosuid"), "rw,nodev,nosuid"
+			if c.readonly {
+				capability, options = ownerCapability{AccessType: "mount", AccessMode: 2, FSType: "ext4", Flags: []string{"nodev", "nosuid", "ro"}}, "ro,nodev,nosuid"
+			}
+			h := f.mounter()
+			tools := &fakeTools{t: t, step: func(_ int, call toolCall) (toolResult, error) {
+				if !slices.Equal(call.args, mountArgs(options)) {
+					t.Errorf("mount args %q, want options %q", call.args, options)
+				}
+				if c.mutate != nil {
+					c.mutate(f, fs)
+				}
+				return toolResult{}, nil
+			}}
+			h.native.tools = tools
+			ev, err := h.mountStage(context.Background(), f.s, stage, pin, expected, capability, c.readonly)
+			if len(tools.calls) != 1 {
+				t.Fatalf("%d tool calls", len(tools.calls))
+			}
+			if c.ok {
+				if err != nil || ev.Entry.ID != 50 {
+					t.Fatalf("%+v %v", ev, err)
+				}
+				return
+			}
+			if !errors.Is(err, errUnverifiedMount) {
+				t.Fatalf("got %v", err)
+			}
+			if c.observed && ev.Entry.ID != 50 {
+				t.Fatalf("observed evidence not returned: %+v", ev)
+			}
+		})
+	}
+}
+
+// 79-U5c-4/6: the filesystem clone is taken from the pinned stage leaf descriptor
+// itself (not a reopened path), attributes go on the clone, and the clone is moved
+// onto the pinned target leaf descriptor.
+func TestBindFilesystemPublicationUsesPinnedDescriptors(t *testing.T) {
+	for _, readonly := range []bool{false, true} {
+		f := newMountFixture(t)
+		pin, _, _, expected := heldFixture(t, nil, 4096)
+		stage, target, stageEv := f.filesystemPublication()
+		capability := fsCapability("nodev", "nosuid")
+		if readonly {
+			capability = ownerCapability{AccessType: "mount", AccessMode: 1, FSType: "ext4", Flags: []string{"nodev", "noexec", "nosuid", "ro"}}
+			f.insp.Matches[0].Options = []string{"ro", "nosuid", "nodev", "noexec", "relatime"}
+		}
+		stageFD, targetFD := stage.leaf.Fd(), target.leaf.Fd()
+		h := f.mounter()
+		openTree, setAttr, moveMount := h.native.openTree, h.native.setAttr, h.native.moveMount
+		h.native.openTree = func(src *os.File) (*os.File, error) {
+			if src.Fd() != stageFD {
+				t.Error("clone source is not the pinned stage leaf descriptor")
+			}
+			return openTree(src)
+		}
+		h.native.setAttr = func(tree *os.File, a mountAttr) error {
+			if tree != f.tree {
+				t.Error("attributes not set on the detached clone")
+			}
+			return setAttr(tree, a)
+		}
+		h.native.moveMount = func(tree, dst *os.File) error {
+			if tree != f.tree || dst.Fd() != targetFD {
+				t.Error("move_mount is not clone -> pinned target leaf")
+			}
+			return moveMount(tree, dst)
+		}
+		if _, err := h.bindFilesystemPublication(f.s, target, stage, stageEv, pin, expected, capability, readonly); err != nil {
+			t.Fatalf("readonly=%v: %v", readonly, err)
+		}
+		if want, _ := publicationAttr(capability, readonly, false); f.attr != want || (f.attr.set&attrRdonly != 0) != readonly {
+			t.Fatalf("readonly=%v: attr %+v", readonly, f.attr)
+		}
+	}
+}
+
+// Further filesystem publication refusals: before the effect (recorded stage
+// evidence, target leaf off the root mount, target children) with no effect; after
+// it (root, type, stat identity, readonly superblock under a writable request,
+// lifetime change, failed close of the attached clone) as errUnverifiedMount; a
+// failed move_mount attached nothing and is not unverified.
+func TestBindFilesystemPublicationMoreRefusals(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		mutate     func(*mountFixture, *pinnedPath, *mountEvidence, *fixtureDeviceFS, *HostMounter)
+		effect     bool
+		unverified bool
+	}{
+		{name: "record-subdirectory-root", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			ev.Entry.Root = "/sub"
+		}},
+		{name: "record-not-ext4", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			ev.Entry.FSType = "xfs"
+		}},
+		{name: "record-stat-other-mount", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			ev.Stat.MountID = 51
+		}},
+		{name: "record-not-directory", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			ev.Stat.Mode = 0
+		}},
+		{name: "record-empty", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			*ev = mountEvidence{}
+		}},
+		{name: "target-and-parent-off-root", mutate: func(f *mountFixture, target *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			for _, n := range []string{target.leaf.Name(), target.parent.Name()} {
+				st := f.stats[n]
+				st.MountID = 7
+				f.stats[n] = st
+			}
+			target.identity.MountID = 7
+		}},
+		{name: "target-child", mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			e := publication
+			e.ID, e.Path = 65, f.pubPath+"/x"
+			f.table.Entries = append(f.table.Entries, e)
+		}},
+		{name: "target-not-directory", mutate: func(f *mountFixture, target *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			target.identity.Mode = 0
+			st := f.stats[target.leaf.Name()]
+			st.Mode = 0
+			f.stats[target.leaf.Name()] = st
+		}},
+		{name: "stage-leaf-stat-error", mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, h *HostMounter) {
+			stat := h.native.stat
+			h.native.stat = func(file *os.File) (MountStat, error) {
+				if filepath.Base(file.Name()) == "globalmount" {
+					return MountStat{}, errors.New("EIO")
+				}
+				return stat(file)
+			}
+		}},
+		{name: "subdirectory-root", effect: true, unverified: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			f.insp.Matches[0].Root = "/sub"
+		}},
+		{name: "not-ext4", effect: true, unverified: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			f.insp.Matches[0].FSType = "xfs"
+		}},
+		{name: "stat-other-mount", effect: true, unverified: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			f.insp.Stat.MountID = 66
+		}},
+		{name: "ro-superblock-under-writable", effect: true, unverified: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			f.insp.Matches[0].SuperOptions = []string{"ro"}
+		}},
+		{name: "idmapped", effect: true, unverified: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			f.insp.Matches[0].Options = append(slices.Clone(f.insp.Matches[0].Options), "idmapped")
+		}},
+		{name: "lifetime-after-attach", effect: true, unverified: true, mutate: func(_ *mountFixture, _ *pinnedPath, _ *mountEvidence, fs *fixtureDeviceFS, h *HostMounter) {
+			move := h.native.moveMount
+			h.native.moveMount = func(tree, target *os.File) error { fs.seq++; return move(tree, target) }
+		}},
+		{name: "attached-clone-close-fails", effect: true, unverified: true, mutate: func(_ *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, h *HostMounter) {
+			move := h.native.moveMount
+			h.native.moveMount = func(tree, target *os.File) error {
+				err := move(tree, target)
+				_ = tree.Close() // the deferred close of the attached clone now fails
+				return err
+			}
+		}},
+		{name: "move-fails", effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			f.moveErr = unix.EXDEV
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMountFixture(t)
+			pin, fs, _, expected := heldFixture(t, nil, 4096)
+			stage, target, stageEv := f.filesystemPublication()
+			h := f.mounter()
+			c.mutate(f, target, &stageEv, fs, &h)
+			_, err := h.bindFilesystemPublication(f.s, target, stage, stageEv, pin, expected, fsCapability("nodev", "nosuid"), false)
+			if err == nil || errors.Is(err, errUnverifiedMount) != c.unverified {
+				t.Fatalf("got %v, unverified=%v", err, c.unverified)
+			}
+			moved := slices.ContainsFunc(f.trace, func(s string) bool { return strings.HasPrefix(s, "moveMount") })
+			if moved != c.effect || !c.effect && slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
+				t.Fatalf("effect=%v trace %q", c.effect, f.trace)
+			}
+			if !c.unverified && slices.Contains(f.trace, "inspect") {
+				t.Fatalf("inspected after a refusal or failed move: %q", f.trace)
+			}
+		})
+	}
+}
+
+// 79-U5c-5/6: the block clone source is a duplicate of the held device descriptor
+// (never a path); readonly or reader-only block is refused before any work; after
+// the bind, the bound node's identity, diskseq and the held lifetime are checked.
+func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
+	block := ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
+	t.Run("source", func(t *testing.T) {
+		f := newMountFixture(t)
+		pin, _, devPath, expected := heldFixture(t, nil, 4096)
+		target := f.blockPublication(pin)
+		heldFD, targetFD := pin.fd.(heldFileDevice).file.Fd(), target.leaf.Fd()
+		h := f.mounter()
+		openTree, moveMount := h.native.openTree, h.native.moveMount
+		h.native.openTree = func(src *os.File) (*os.File, error) {
+			if !sameInode(t, src, devPath) || src.Fd() == heldFD {
+				t.Error("block clone source is not a duplicate of the held device")
+			}
+			return openTree(src)
+		}
+		h.native.moveMount = func(tree, dst *os.File) error {
+			if dst.Fd() != targetFD {
+				t.Error("block bind target is not the pinned leaf")
+			}
+			return moveMount(tree, dst)
+		}
+		if _, err := h.bindBlockPublication(f.s, target, pin, expected, block, false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, c := range []struct {
+		name       string
+		capability ownerCapability
+		readonly   bool
+		mutate     func(*mountFixture, *pinnedPath, *fixtureDeviceFS, *DeviceIdentity, *HostMounter)
+		gate       bool // errReadonlyBlockUnsupported
+		effect     bool
+	}{
+		{name: "readonly", capability: ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}, readonly: true, gate: true},
+		{name: "reader-only-readonly", capability: ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{"ro"}}, readonly: true, gate: true},
+		{name: "reader-only-writable", capability: ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}},
+		{name: "filesystem-capability", capability: fsCapability("nodev", "nosuid")},
+		{name: "lifetime-before", capability: block, mutate: func(_ *mountFixture, _ *pinnedPath, fs *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) { fs.seq++ }},
+		{name: "other-volume", capability: block, mutate: func(_ *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, e *DeviceIdentity, _ *HostMounter) {
+			e.Volume = "w"
+		}},
+		{name: "directory-leaf", capability: block, mutate: func(f *mountFixture, target *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			target.identity.Mode = os.ModeDir
+			st := f.stats[target.leaf.Name()]
+			st.Mode = os.ModeDir
+			f.stats[target.leaf.Name()] = st
+		}},
+		{name: "target-mounted", capability: block, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			f.table.Entries = append(f.table.Entries, MountEntry{ID: 61, ParentID: fixtureRootMount, Path: f.blockPath})
+		}},
+		{name: "target-leaf-replaced", capability: block, mutate: func(f *mountFixture, target *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			st := f.stats[target.leaf.Name()]
+			st.Inode = 12
+			f.stats[target.leaf.Name()] = st
+		}},
+		{name: "held-node-other-rdev", capability: block, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			for k, v := range f.stats {
+				if v.MountID == 20 {
+					v.Rdev = deviceNumber{240, 2}
+					f.stats[k] = v
+				}
+			}
+		}},
+		{name: "open-bound-fails", capability: block, effect: true, mutate: func(_ *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, h *HostMounter) {
+			h.native.openBound = func(*os.File, string) (MountStat, uint64, error) { return MountStat{}, 0, unix.ENOENT }
+		}},
+		{name: "bound-other-inode", capability: block, effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			f.bound.Inode = 6
+		}},
+		{name: "lifetime-after-attach", capability: block, effect: true, mutate: func(_ *mountFixture, _ *pinnedPath, fs *fixtureDeviceFS, _ *DeviceIdentity, h *HostMounter) {
+			move := h.native.moveMount
+			h.native.moveMount = func(tree, target *os.File) error { fs.seq++; return move(tree, target) }
+		}},
+		{name: "stat-other-mount", capability: block, effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			f.insp.Stat.MountID = 62
+		}},
+		{name: "children", capability: block, effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			f.insp.Children = []MountEntry{{ID: 63}}
+		}},
+		{name: "nosuid-not-requested", capability: block, effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
+			f.insp.Matches[0].Options = []string{"rw", "nosuid", "relatime"}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMountFixture(t)
+			pin, fs, _, expected := heldFixture(t, nil, 4096)
+			target := f.blockPublication(pin)
+			h := f.mounter()
+			stats := 0
+			stat := h.native.stat
+			h.native.stat = func(file *os.File) (MountStat, error) { stats++; return stat(file) }
+			if c.mutate != nil {
+				c.mutate(f, target, fs, &expected, &h)
+			}
+			_, err := h.bindBlockPublication(f.s, target, pin, expected, c.capability, c.readonly)
+			switch {
+			case err == nil:
+				t.Fatal("accepted")
+			case c.gate != errors.Is(err, errReadonlyBlockUnsupported):
+				t.Fatalf("gate=%v got %v", c.gate, err)
+			case c.effect != errors.Is(err, errUnverifiedMount):
+				t.Fatalf("effect=%v got %v", c.effect, err)
+			}
+			moved := slices.ContainsFunc(f.trace, func(s string) bool { return strings.HasPrefix(s, "moveMount") })
+			if moved != c.effect || !c.effect && slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
+				t.Fatalf("effect=%v trace %q", c.effect, f.trace)
+			}
+			if c.gate && (len(f.trace) != 0 || stats != 0) {
+				t.Fatalf("readonly block did work before the gate: trace %q stats %d", f.trace, stats)
+			}
+		})
+	}
+}
+
+// 79-U5c-8 additions: the parent must be the kubelet root mount even when the
+// entry and parent agree; namespace and table failures stop before umount2; the
+// call gets the pinned parent descriptor and base; after umount2 the recorded mount
+// ID must be gone everywhere and nothing may remain below the path; a non-EBUSY
+// failure is not errMountBusy.
+func TestUnmountOwnedMoreRefusals(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mutate func(*mountFixture, *pinnedPath, *mountEvidence, *HostMounter)
+		effect bool
+	}{
+		{name: "parent-and-entry-off-root", mutate: func(f *mountFixture, p *pinnedPath, w *mountEvidence, _ *HostMounter) {
+			f.table.Entries[len(f.table.Entries)-1].ParentID = 9
+			w.Entry.ParentID = 9
+			f.stats[p.parent.Name()] = MountStat{MountID: 9, Mode: os.ModeDir}
+		}},
+		{name: "namespace-changed", mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *HostMounter) {
+			f.s.bootstrap.namespace.Inode++
+			f.s.profile.namespace = f.s.bootstrap.namespace
+		}},
+		{name: "table-error-before", mutate: func(_ *mountFixture, _ *pinnedPath, _ *mountEvidence, h *HostMounter) {
+			h.native.readTable = func(*pathBootstrap) (MountTable, error) { return MountTable{}, errors.New("EIO") }
+		}},
+		{name: "recorded-other-device", mutate: func(_ *mountFixture, _ *pinnedPath, w *mountEvidence, _ *HostMounter) {
+			w.Entry.Device = deviceNumber{240, 2}
+		}},
+		{name: "recorded-other-fstype", mutate: func(_ *mountFixture, _ *pinnedPath, w *mountEvidence, _ *HostMounter) { w.Entry.FSType = "xfs" }},
+		{name: "recorded-root-inode", mutate: func(_ *mountFixture, _ *pinnedPath, w *mountEvidence, _ *HostMounter) { w.Stat.Inode = 3 }},
+		{name: "parent-stat-error", mutate: func(f *mountFixture, p *pinnedPath, _ *mountEvidence, _ *HostMounter) {
+			f.statErr[p.parent.Name()] = errors.New("EIO")
+		}},
+		{name: "leaf-already-closed", mutate: func(_ *mountFixture, p *pinnedPath, _ *mountEvidence, _ *HostMounter) {
+			_ = p.leaf.Close()
+			p.leaf = nil
+		}},
+		{name: "moved-elsewhere-after", effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *HostMounter) {
+			e := publication
+			e.Path = f.pubPath + "-elsewhere"
+			f.after.Entries = append(slices.Clone(f.after.Entries), e)
+		}},
+		{name: "child-after", effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *HostMounter) {
+			e := publication
+			e.ID, e.Path = 67, f.pubPath+"/x"
+			f.after.Entries = append(slices.Clone(f.after.Entries), e)
+		}},
+		{name: "table-error-after", effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, h *HostMounter) {
+			read := h.native.readTable
+			h.native.readTable = func(b *pathBootstrap) (MountTable, error) {
+				if slices.Contains(f.trace, "unmount") {
+					return MountTable{}, errors.New("EIO")
+				}
+				return read(b)
+			}
+		}},
+		{name: "eperm-not-busy", effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *mountEvidence, _ *HostMounter) {
+			f.unmountErr = fmt.Errorf("umount2: %w", unix.EPERM)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMountFixture(t)
+			p, want := f.mountedPublication()
+			h := f.mounter()
+			c.mutate(f, p, &want, &h)
+			parentFD := p.parent.Fd()
+			unmount := h.native.unmount
+			h.native.unmount = func(parent *os.File, base string) error {
+				if parent.Fd() != parentFD || base != p.base {
+					t.Errorf("umount2 beneath %d/%q, want pinned parent %d/%q", parent.Fd(), base, parentFD, p.base)
+				}
+				return unmount(parent, base)
+			}
+			err := h.unmountOwned(f.s, p, "v", volumePublishPath, want)
+			if err == nil || errors.Is(err, errMountBusy) {
+				t.Fatalf("got %v", err)
+			}
+			if got := slices.Contains(f.trace, "unmount"); got != c.effect {
+				t.Fatalf("unmount called=%v trace %q", got, f.trace)
+			}
+		})
+	}
+	// A block publication (regular-file leaf) unmounts the same way.
+	f := newMountFixture(t)
+	node := MountStat{MountID: 61, Inode: 5, Device: deviceNumber{0, 6}, Rdev: deviceNumber{240, 1}, Mode: os.ModeDevice}
+	e := MountEntry{ID: 61, ParentID: fixtureRootMount, Device: deviceNumber{0, 6}, Root: "/ublkb1", Path: f.blockPath, FSType: "devtmpfs"}
+	f.table.Entries = append(f.table.Entries, e)
+	p := f.pin(f.blockPath, node)
+	if err := f.mounter().unmountOwned(f.s, p, "v", volumePublishPath, mountEvidence{Entry: e, Stat: node, Diskseq: 11}); err != nil || p.leaf != nil {
+		t.Fatalf("block unpublish: %v", err)
+	}
+	if f.unmBase != "pod" {
+		t.Fatalf("unmounted %q", f.unmBase)
 	}
 }

@@ -790,3 +790,22 @@ round-1 Nits are listed by name above. Root-gated tests have not run.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5b | code+security | `50eba10` | `6da68674a0f07e5a1d790337a05024e317b49b5c` | `control/csi/owners*.go`, `paths.go` delta, followups item 15 | complete; clear |
+
+### U5c — native mount, held-device tool and unmount primitives
+
+Source commit `a5749392fd5506565b97adc9498e512f3c1eef42` adds `control/csi/mount_native.go`,
+`mount_linux.go`, `mount_other.go`, the `native` seam in `mount.go` and decisions 79-U5c-1…9.
+Probe/format use blkid/mkfs.ext4 on the held descriptor; stage mounts use util-linux (as the
+design says) on pinned descriptors; publications use open_tree/mount_setattr/move_mount; unmount
+is parent-relative UMOUNT_NOFOLLOW. Nothing calls them yet (U6). Accepted risk recorded by the
+implementer (79-U5c-1): a FreshFs volume whose first or last MiB is not zero is refused, not
+formatted.
+
+Independent tests (mount_native_test.go, mount_linux_test.go): probe classification and zero
+windows, refused vs unverified format, tool runner environment and allowlist, the full access
+matrix against an independent model, every pre- and post-effect refusal, descriptor sources,
+unmount flags (source scan) and bootstrap-mutex scope. 56 one-line mutations: the
+implementer's tests left 30 alive; with the new tests none survive. No production finding.
+For U6: derive readonly as request OR reader-only so a reader-only block reaches the RO gate.
+Root-gated `TestRootNativeMountLifecycleOnLoops` did not run; host tools were the workstation's
+util-linux 2.37.2 and e2fsprogs, not the shipped image (U7b's `make csi-mount-test`).
