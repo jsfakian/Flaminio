@@ -216,7 +216,8 @@ func (p *pinnedPath) removeCreatedLeaf() error {
 // createLeafDir creates name beneath parent and opens its witness. No syscall
 // creates and opens a directory at once, so if the open fails the just-created
 // directory is removed best effort; the kernel refuses a non-empty directory or a
-// mountpoint (79-U5a-R2-3).
+// mountpoint (79-U5a-R2-3). It shares the R2-4 same-type residual: an empty
+// directory a root writer of the trusted parent swaps in could be removed.
 func createLeafDir(parent *os.File, name string, open func(*os.File, string, int, uint32) (*os.File, error)) (*os.File, error) {
 	if err := unix.Mkdirat(int(parent.Fd()), name, 0750); err != nil {
 		return nil, fmt.Errorf("create pinned leaf: %w", err)

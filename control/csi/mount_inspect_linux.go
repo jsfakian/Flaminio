@@ -261,7 +261,9 @@ func (h hostMountRoots) bound(e MountEntry) (MountStat, uint64, error) {
 // exclusive reopens the pin's own descriptor through its /proc magic link, which
 // resolves to the held object, not a replaceable path. O_EXCL without O_CREAT
 // claims a block device until close; EBUSY means another exclusive holder. The
-// caller re-verifies rdev and diskseq of what was opened (79-U5a-R2-1).
+// caller re-verifies rdev and diskseq of what was opened (79-U5a-R2-1). The held
+// pin must stay open for the whole call: after a concurrent Close its fd number
+// could be reused by another file; the rdev/diskseq re-check bounds that.
 func (h hostMountRoots) exclusive() (openDevice, error) {
 	held, ok := h.device.(hostOpenDevice)
 	if !ok || held.File == nil {

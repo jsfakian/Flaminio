@@ -228,6 +228,48 @@ func TestInspectIgnoresUnrelatedMountChurn(t *testing.T) {
 	}
 }
 
+// 79-U5a-R3-1: exclusive reopens the held object through its descriptor, never
+// the pin's file name. A regular file stands in for the device without root
+// (O_EXCL without O_CREAT only claims block devices): after the name is moved
+// and replaced, the probe must still reach the held inode.
+func TestExclusiveProbeReopensHeldObjectNotPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "held")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	held, err := (hostDeviceFS{}).open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	want, err := held.(hostOpenDevice).Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := (hostMountRoots{device: held}).exclusive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	got, err := probe.(hostOpenDevice).Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(want, got) {
+		t.Fatal("exclusive probe reopened a path, not the held object")
+	}
+	if _, err := (hostMountRoots{device: &fixtureOpenDevice{fs: newFixtureDeviceFS()}}).exclusive(); err == nil {
+		t.Fatal("probe without a held host device accepted")
+	}
+}
+
 // The real Linux snapshot over an owned loop node bound onto an owned tmpfs file:
 // statx/open/BLKGETDISKSEQ/identity checks with real descriptors (79-U5a-R1-8).
 func TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch(t *testing.T) {
@@ -287,6 +329,44 @@ func TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch(t *testing.T) {
 	}
 	if !errors.Is(err, errUnattributedHolder) || len(got.Uses) != 0 {
 		t.Fatalf("unattributed exclusive holder accepted: %+v %v", got.Uses, err)
+	}
+	// 79-U5a-R3-1: the probe reopens the held object, not a pathname. Pin through
+	// an owned node, move it away and put the other loop's node at its path: a
+	// reopen of the pin's path or file name would claim the wrong device.
+	node := filepath.Join(mnt, "node")
+	if err := unix.Mknod(node, unix.S_IFBLK|0600, int(unix.Mkdev(loop.rdev.Major, loop.rdev.Minor))); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := (hostDeviceFS{}).open(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer moved.Close()
+	if err := os.Rename(node, node+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mknod(node, unix.S_IFBLK|0600, int(unix.Mkdev(loops[1].rdev.Major, loops[1].rdev.Minor))); err != nil {
+		t.Fatal(err)
+	}
+	movedPin := &devicePin{path: node, rdev: loop.rdev, fd: moved}
+	beforeMoved := countOwnedInodeFDs(t, node+".moved")
+	got, err = (HostMounter{}).SnapshotDeviceUses(s, movedPin, expected)
+	if err != nil || len(got.Uses) != 1 || got.Uses[0].Mount.Path != target || !got.Uses[0].Block {
+		t.Fatalf("snapshot through moved pin: %+v %v", got.Uses, err)
+	}
+	other, err = unix.Open(loop.path, unix.O_RDONLY|unix.O_EXCL|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("snapshot kept its exclusive claim: %v", err)
+	}
+	got, err = (HostMounter{}).SnapshotDeviceUses(s, movedPin, expected)
+	if closeErr := unix.Close(other); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !errors.Is(err, errUnattributedHolder) || len(got.Uses) != 0 {
+		t.Fatalf("moved pin: unattributed exclusive holder accepted: %+v %v", got.Uses, err)
+	}
+	if after := countOwnedInodeFDs(t, node+".moved"); after != beforeMoved {
+		t.Fatalf("snapshot leaked moved-pin descriptors: %d -> %d", beforeMoved, after)
 	}
 	fd, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {

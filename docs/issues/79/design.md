@@ -82,7 +82,10 @@ Approved 2026-11-13; not implemented. [Proposal](adr-proposal.md), [initializati
   and stat identity. Strictly parse the mountinfo separator/escapes and reject malformed or
   stacked entries (a device-use snapshot refuses only hidden mounts that may be uses,
   decisions 79-U5a-R1-3, and an exclusive holder of the device no attributed filesystem use
-  explains, 79-U5a-R2-1). Source strings are diagnostic; compare device lifetime and
+  explains, 79-U5a-R2-1). That holder error means "in use by something not attributed":
+  U6/U7 treat it as in use (a refusal, never a silent retry loop or a reason to proceed) and
+  rely on an all-clear snapshot only where no workload should hold the device (before
+  attach/format, unstage after unpublish; 79-U5a-R3-2). Source strings are diagnostic; compare device lifetime and
   mounted root. Callers hold a per-volume exclusion across a snapshot and the action it
   authorizes (79-U5a-R2-5).
   For block bind mounts, mountinfo's device may be devtmpfs: stat the bound node and compare

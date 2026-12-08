@@ -702,3 +702,21 @@ New: 2 Medium, 1 Low, 2 Nits. Not clear.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5a | code+security | `92f2737` | `e76de3f9c67f5371f278c710d94ee00d9b15a812` | `control/csi/` U5a files and tests | complete; open R2-1, R2-2, R2-3 |
+
+### U5a review round 3 — both focuses, incremental
+
+Range `e76de3f..6b76553c2fd1212b5e2af8e6221e73b529676c67` (round-2 fix). Sonnet, medium.
+Closed: R2-1 (the exclusive-holder probe reaches the held bdev and re-verifies identity; no
+conflict with the daemon, the pin or udev), R2-2, R2-3; Nits R2-4, R2-5 recorded.
+New: 2 Low, 2 Nits. Not clear.
+
+- **R3-1 (Low):** no test that the probe opens the held object rather than the path: the gated
+  test leaves the loop node in place, so a mutant reopening the pathname passes.
+- **R3-2 (Low):** a workload holding its published raw volume O_EXCL makes every block-bind-only
+  snapshot refuse; the decision does not say U6/U7 must treat that as in use, not retryable.
+- **Nits:** R3-3 createLeafDir's unlink shares the R2-4 same-type residual; R3-4 the pin must
+  outlive `exclusive()` (fd-number reuse).
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5a | code+security | `92f2737` | `6b76553c2fd1212b5e2af8e6221e73b529676c67` | `control/csi/` U5a files and tests | complete; open R3-1, R3-2 |

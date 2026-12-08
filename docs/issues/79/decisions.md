@@ -290,9 +290,17 @@ raw-block readonly decision remains deferred with the approved interim refusal.
   mount stays harmless (R1-5 is kept). The brief claim can make a concurrent exclusive open of
   the device elsewhere (mount, mkfs) fail transiently; callers serialize per volume (R2-5).
   `O_NONBLOCK` is not used: it only skips removable-media checks, which ublk lacks.
+  `errUnattributedHolder` means "in use by something not attributed", not a transient fault: a
+  running workload that opens its published raw volume `O_EXCL` makes every block-bind-only
+  snapshot return it for as long as it holds the device. U6/U7 treat it as in use (a refusal,
+  `FailedPrecondition`-style), never as a reason to retry silently in a loop or to proceed, and
+  rely on an all-clear snapshot only where no workload should hold the device (before
+  attach/format, at unstage after unpublish) (79-U5a-R3-2).
 - **79-U5a-R2-3:** no syscall creates and opens a directory at once. If opening the witness
   of a just-created leaf directory fails, the pin removes it best effort (`AT_REMOVEDIR`; the
   kernel refuses a non-empty directory or a mountpoint), so a retry does not see it as foreign.
+  This removal shares the R2-4 same-type residual: an empty directory swapped in at the name
+  by a root writer of the trusted parent could be removed (79-U5a-R3-3).
 - The per-incarnation profile cache has exactly schema, volume, first_epoch, profile,
   operation, authority_epoch, target_nonce, purpose and initialization_progress. It records
   Raw/Ext4 mode, not permanent per-stage access/readonly/flags; full requests stay path owners.
