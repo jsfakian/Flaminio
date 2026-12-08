@@ -720,3 +720,18 @@ New: 2 Low, 2 Nits. Not clear.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5a | code+security | `92f2737` | `6b76553c2fd1212b5e2af8e6221e73b529676c67` | `control/csi/` U5a files and tests | complete; open R3-1, R3-2 |
+
+### U5a review round 4 — both focuses, incremental: clear
+
+Range `6b76553..a78bd5f6254b0e54d61ad77fe8feab3bc0e4b65e` (round-3 fix). Sonnet, medium.
+Closed: R3-1 (`TestExclusiveProbeReopensHeldObjectNotPath` fails for a path-reopening probe;
+the gated loop test replaces the pinned path with another loop's node), R3-2, Nits R3-3, R3-4.
+No new findings; one cosmetic Nit (an unevenly wrapped design.md line). Clear.
+
+Root-gated tests (`TestRootPaths*`, `TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch`
+with `FLAMINIO_CSI_ROOT_LOOP_TEST=1`) compile and pass `go vet` but have not run: no root in
+the implementation sessions. They need a root scratch host before U5a's native evidence is claimed.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5a | code+security | `92f2737` | `a78bd5f6254b0e54d61ad77fe8feab3bc0e4b65e` | `control/csi/` U5a files and tests | complete; clear |
