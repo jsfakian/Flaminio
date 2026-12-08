@@ -384,3 +384,34 @@ Where the design and the bullets above are silent, U5b takes the narrowest fail-
   match it. Unlink needs that durable removing owner, the held witness and a fresh pin that
   created nothing; the parent is fsynced after it. A released or lost witness is never rebuilt:
   the leaf is then preserved as residue.
+
+### U5b code review, round 1
+
+- **79-U5b-R1-1 (mount evidence namespace):** mount IDs are comparable only within their
+  recorded namespace, so a replacement that changes any mount evidence (ID, root, filesystem,
+  VFS or super options, source inode) to a non-empty value must record the current namespace
+  of the current boot, like a namespace change. Clearing it to the empty form after a verified
+  unmount stays allowed from any namespace or boot.
+- **79-U5b-R1-2 (forward phases):** a new owner is created reserved_unbound. Within one
+  operation the phase only moves forward, reserved_unbound < bound < preparing < ready, or to
+  removing from any phase. The design has no backward move: a ready retry never remounts, and
+  the initialization-to-normal handoff takes a new operation, which starts reserved_unbound.
+- **79-U5b-R1-3 (observed leaf):** once leaf evidence is recorded, whether the plugin created
+  the leaf is immutable with it: an observed leaf is never relabelled created.
+- **79-U5b-R1-4 (live publication links):** a publication inherits its owned stage's normal
+  daemon operation. When one is created, and when it leaves reserved_unbound for a live phase,
+  its stage must be normal, bound/preparing/ready (not reserved_unbound, not removing), of the
+  same access type and operation, and a bound publication's device tuple equals the stage's.
+  Recovery and listing keep only the structural link (stage kind, volume, FirstEpoch): the
+  stage moves on legitimately while a publication exists (to removing during teardown, to a
+  new operation after a restart), so applying the live rule to history would make a store of
+  legitimate records unopenable, which no reconciliation could then clear.
+- **79-U5b-R1-5 (record bound is permanent):** profiles are never removed (79-U5b-1, -4) and
+  count toward the 16,384-record bound, so after about 16k volume incarnations on one node
+  createOwner and putProfile refuse permanently. That fails closed (no state is dropped or
+  overwritten); a reclamation rule is open in docs/followups.md, item 15, to be decided later.
+- **79-U5b-R1-N (nits):** recovery validates the top directory (bounds, every owner, links)
+  before creating `profiles/`; a removing owner cannot take a created-leaf witness; the
+  production store states uid 0; removeWitnessedLeaf documents that the fresh pin's root is
+  consumed once its checks pass. An entropy failure before any file exists still poisons:
+  79-U5b-4 makes every failed mutation poison, and that rule is kept.

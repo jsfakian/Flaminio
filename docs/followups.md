@@ -24,6 +24,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 12 | Zero-copy local reads after an attach | With `--zero-copy`, local reads that waited for reconciliation fail with EINVAL, and the target drops the local replica for 3 s each time | Before the chaos run (step 8) | [#5](https://github.com/jsfakian/Flaminio/issues/5) |
 | 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | With the node agent (step 6) | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
 | 14 | Tombstones on nodes outside Kubernetes | Only the CSI node plugin sweeps tombstones; for a data node without one (fl-c), an operator confirms by hand (`lab.sh vol-confirm`) | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
+| 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 
 ## Correctness audit (2026-11-12)
 
@@ -343,3 +344,20 @@ the lab, never confirms: its replicas of deleted volumes stay, and the volume id
      S8 and S9): the old tokens still open sessions on nodes the new volume has not reached, and
      a volume created by an old metadata service starts at epoch 0 again;
    - replicas no record names, #13's.
+
+## 15. Reclaiming CSI incarnation profiles
+
+The CSI node plugin's durable state (#79, decisions 79-U5b-1, -4 and -R1-5) keeps one profile
+per volume incarnation seen on the node and never removes it: a corroborating cache of the
+incarnation's Raw/Ext4 mode and initialization progress (metadata use state stays the authority
+for formatting). Profiles count toward the store's 16,384-record bound with
+the path owners, so once about 16k incarnations have been seen on a node, `createOwner` and
+`putProfile` refuse and the node can stage no new volume. The refusal fails closed: nothing is
+dropped or overwritten.
+
+**Steps:**
+1. **Decide a reclamation rule** that never loses history still needed, for example dropping
+   the profile of an incarnation the metadata service confirms deleted, or a separate budget
+   for profiles. Not chosen yet.
+2. *Done when:* a node that has seen more incarnations than the bound still stages new volumes,
+   and no profile is dropped while reconciliation of its incarnation may still need it.

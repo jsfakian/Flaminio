@@ -2,6 +2,7 @@ package csi
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -687,13 +688,13 @@ func TestOwnerSuccessorPhaseTransitions(t *testing.T) {
 	for _, from := range phases {
 		for _, to := range phases {
 			err := checkOwnerSuccessor(at(from), at(to), testOwnerBoot, testOwnerNS)
-			refused := from == phaseRemoving && to != phaseRemoving || from != phaseReservedUnbound && to == phaseReservedUnbound
-			if refused && err == nil {
+			// Same operation: only forward (unbound < bound < preparing < ready),
+			// or to removing from any phase; removing is terminal (79-U5b-R1-2).
+			forward := from == to || to == phaseRemoving || from != phaseRemoving && slices.Index(phases, from) < slices.Index(phases, to)
+			if !forward && err == nil {
 				t.Errorf("%s -> %s accepted", from, to)
 			}
-			forward := from == to || from == phaseReservedUnbound || to == phaseRemoving ||
-				from == phaseBound && to == phasePreparing || from == phasePreparing && to == phaseReady || from == phaseBound && to == phaseReady
-			if !refused && forward && err != nil {
+			if forward && err != nil {
 				t.Errorf("%s -> %s refused: %v", from, to, err)
 			}
 		}
@@ -726,6 +727,8 @@ func TestOwnerSuccessorLeafEvidenceComponents(t *testing.T) {
 		"dev only":   func() ownerRecord { r := seen; r.LeafDev = "8:2"; return r }(),
 		"major only": func() ownerRecord { r := seen; r.LeafDev = "9:1"; return r }(),
 		"inode only": func() ownerRecord { r := seen; r.LeafIno = 5; return r }(),
+		// A leaf recorded as observed is never relabelled created (79-U5b-R1-3).
+		"seen to created": func() ownerRecord { r := seen; r.Created = true; return r }(),
 	} {
 		if checkOwnerSuccessor(seen, next, testOwnerBoot, testOwnerNS) == nil {
 			t.Errorf("leaf %s change accepted", name)
@@ -736,6 +739,59 @@ func TestOwnerSuccessorLeafEvidenceComponents(t *testing.T) {
 	for name, c := range map[string][2]ownerRecord{"observe": {bound, seen}, "observe created": {bound, created}, "keep": {created, created}} {
 		if err := checkOwnerSuccessor(c[0], c[1], testOwnerBoot, testOwnerNS); err != nil {
 			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+}
+
+// Mount IDs are comparable only within their recorded namespace: new mount
+// evidence (any component) is recorded only in the current namespace of the
+// current boot; clearing it after a verified unmount stays allowed (79-U5b-R1-1).
+func TestOwnerSuccessorMountEvidenceNamespace(t *testing.T) {
+	otherNS := mountNamespace{Device: 4, Inode: 99}
+	oldBoot := "7f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b"
+	mounted := testBound(testStageOwner(testStagePath))
+	mounted.Phase, mounted.MountID, mounted.MountRoot, mounted.MountFS, mounted.SourceIno = phaseReady, 5, "/", "ext4", 2
+	mounted.MountOptions, mounted.SuperOptions = []string{"rw"}, []string{"rw"}
+	changes := map[string]func(*ownerRecord){
+		"mount id":      func(r *ownerRecord) { r.MountID = 6 },
+		"mount root":    func(r *ownerRecord) { r.MountRoot = "/x" },
+		"mount fs":      func(r *ownerRecord) { r.MountFS = "xfs" },
+		"mount options": func(r *ownerRecord) { r.MountOptions = []string{"ro"} },
+		"super options": func(r *ownerRecord) { r.SuperOptions = []string{"ro"} },
+		"source inode":  func(r *ownerRecord) { r.SourceIno = 3 },
+	}
+	for name, mutate := range changes {
+		for where, prev := range map[string]ownerRecord{
+			"old namespace": func() ownerRecord { r := mounted; r.MountNamespace = otherNS; return r }(),
+			"old boot":      func() ownerRecord { r := mounted; r.BootID = oldBoot; return r }(),
+		} {
+			next := prev
+			next.MountOptions, next.SuperOptions = slices.Clone(prev.MountOptions), slices.Clone(prev.SuperOptions)
+			mutate(&next)
+			if err := next.validate(); err != nil {
+				t.Fatalf("%s in %s: %v", name, where, err)
+			}
+			if checkOwnerSuccessor(prev, next, testOwnerBoot, testOwnerNS) == nil {
+				t.Errorf("%s changed in the %s", name, where)
+			}
+			cleared := prev
+			cleared.MountID, cleared.MountRoot, cleared.MountFS, cleared.SourceIno = 0, "", "", 0
+			cleared.MountOptions, cleared.SuperOptions = []string{}, []string{}
+			if err := checkOwnerSuccessor(prev, cleared, testOwnerBoot, testOwnerNS); err != nil {
+				t.Errorf("clearing mount evidence in the %s refused: %v", where, err)
+			}
+		}
+		next := mounted
+		next.MountOptions, next.SuperOptions = slices.Clone(mounted.MountOptions), slices.Clone(mounted.SuperOptions)
+		mutate(&next)
+		if err := checkOwnerSuccessor(mounted, next, testOwnerBoot, testOwnerNS); err != nil {
+			t.Errorf("%s changed in the current namespace refused: %v", name, err)
+		}
+		moved := next
+		prev := mounted
+		prev.MountNamespace = otherNS
+		if err := checkOwnerSuccessor(prev, moved, testOwnerBoot, testOwnerNS); err != nil {
+			t.Errorf("%s recorded on moving to the current namespace refused: %v", name, err)
 		}
 	}
 }

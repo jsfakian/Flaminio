@@ -39,6 +39,28 @@ func openTestStateStore(dir string) (*stateStore, error) {
 	return st, nil
 }
 
+// unboundOf is r's reserved_unbound intent: the same operation and evidence
+// without a device tuple.
+func unboundOf(r ownerRecord) ownerRecord {
+	r.Phase = phaseReservedUnbound
+	r.DaemonInstance, r.AttachGeneration, r.DevicePath, r.DeviceRdev, r.DeviceDiskseq = nil, nil, nil, nil, nil
+	return r
+}
+
+// createOwnerAt creates r's unbound intent (a new owner starts reserved_unbound)
+// and moves it forward to r.
+func createOwnerAt(t *testing.T, st *stateStore, r ownerRecord) {
+	t.Helper()
+	if err := st.createOwner(unboundOf(r)); err != nil {
+		t.Fatal(err)
+	}
+	if r.Phase != phaseReservedUnbound {
+		if err := st.replaceOwner(unboundOf(r), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func privateTestDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
@@ -328,6 +350,10 @@ func TestStateStoreConditionalReplaceAndRetire(t *testing.T) {
 	if err := st.createOwner(stage); err != nil {
 		t.Fatal(err)
 	}
+	bound := testBound(stage)
+	if err := st.replaceOwner(stage, bound); err != nil {
+		t.Fatal(err)
+	}
 	other := publish
 	other.Volume = "vol-2"
 	if err := st.createOwner(other); err == nil {
@@ -344,10 +370,6 @@ func TestStateStoreConditionalReplaceAndRetire(t *testing.T) {
 	foreign.BootID, foreign.MountNamespace = testOwnerBoot, mountNamespace{Device: 4, Inode: 1}
 	if err := st.createOwner(foreign); err == nil {
 		t.Fatal("new owner recorded another namespace")
-	}
-	bound := testBound(stage)
-	if err := st.replaceOwner(stage, bound); err != nil {
-		t.Fatal(err)
 	}
 	if err := st.replaceOwner(stage, bound); !errors.Is(err, errStateConflict) {
 		t.Fatalf("stale replace: %v", err)
@@ -460,9 +482,7 @@ func witnessFixture(t *testing.T, st *stateStore, dir string) (ownerRecord, *pin
 	path := filepath.Join(dir, "leaf")
 	r := testBound(testStageOwner(path))
 	r.Stage, r.Created, r.LeafDev, r.LeafIno = path, true, id.Device.String(), id.Inode
-	if err := st.createOwner(r); err != nil {
-		t.Fatal(err)
-	}
+	createOwnerAt(t, st, r)
 	pparent, err := duplicateFile(parent)
 	if err != nil {
 		t.Fatal(err)
@@ -915,7 +935,7 @@ func TestStateStoreNeverOverwritesCorruptRecords(t *testing.T) {
 // ownerOfSize pads mount evidence so the canonical owner is exactly n bytes.
 func ownerOfSize(t *testing.T, path string, n int) ownerRecord {
 	t.Helper()
-	r := testBound(testStageOwner(path))
+	r := testStageOwner(path)
 	r.Stage, r.MountID, r.MountRoot, r.MountFS, r.SourceIno = path, 41, "/", "ext4", 2
 	r.MountOptions = []string{}
 	base := len(mustEncodeOwner(t, r))
@@ -1183,11 +1203,9 @@ func TestStateStoreInventoryRefusesBadLinksAndProfiles(t *testing.T) {
 func TestStateStoreLinkageAndKeyStability(t *testing.T) {
 	dir := privateTestDir(t)
 	st := testStateStore(t, dir)
-	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage := testBound(testStageOwner(filepath.Join(dir, "stage")))
 	stage.Stage = stage.Path
-	if err := st.createOwner(stage); err != nil {
-		t.Fatal(err)
-	}
+	createOwnerAt(t, st, stage)
 	pub := testPublishOwner(filepath.Join(dir, "pub"), stage.Path)
 	epoch := pub
 	epoch.FirstEpoch = 9
@@ -1223,15 +1241,21 @@ func TestStateStoreLinkageAndKeyStability(t *testing.T) {
 	if st.records != 2 {
 		t.Fatalf("records %d", st.records)
 	}
-	// A stage with a linked publication is not retirable from any phase.
+	// A stage with a linked publication is not retirable from any phase, even
+	// once it has moved on to a new unbound operation.
+	fresh := unboundOf(stage)
+	fresh.Operation, fresh.AuthorityEpoch, fresh.TargetNonce = testOperation2, 0, nil
+	if err := st.replaceOwner(stage, fresh); err != nil {
+		t.Fatal(err)
+	}
 	unboundPub := pub
-	if err := st.retireOwner(stage); err == nil {
+	if err := st.retireOwner(fresh); err == nil {
 		t.Fatal("unbound stage retired under a linked publication")
 	}
 	if err := st.retireOwner(unboundPub); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.retireOwner(stage); err != nil {
+	if err := st.retireOwner(fresh); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1337,9 +1361,7 @@ func blockPair(t *testing.T, st *stateStore, dir string) (stage ownerRecord, pub
 	stage = testBound(testStageOwner(filepath.Join(dir, "staging")))
 	stage.Stage = stage.Path
 	stage.Capability = ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
-	if err := st.createOwner(stage); err != nil {
-		t.Fatal(err)
-	}
+	createOwnerAt(t, st, stage)
 	created, err := openBeneath(parent, "dev", unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -1351,9 +1373,7 @@ func blockPair(t *testing.T, st *stateStore, dir string) (stage ownerRecord, pub
 	pub = testBound(testPublishOwner(filepath.Join(dir, "dev"), stage.Path))
 	pub.Capability = stage.Capability
 	pub.Created, pub.LeafDev, pub.LeafIno = true, id.Device.String(), id.Inode
-	if err := st.createOwner(pub); err != nil {
-		t.Fatal(err)
-	}
+	createOwnerAt(t, st, pub)
 	dup, err := duplicateFile(parent)
 	if err != nil {
 		t.Fatal(err)
@@ -1527,5 +1547,151 @@ func TestLeafWitnessReleasedIsNeverReused(t *testing.T) {
 	}
 	if _, err := os.Stat(r.Path); err != nil {
 		t.Fatalf("released leaf removed: %v", err)
+	}
+}
+
+// --- U5b review round 1 regressions. ---
+
+// A new owner starts reserved_unbound: creation past it is refused and writes
+// nothing (79-U5b-R1-2).
+func TestStateStoreCreateOwnerStartsUnbound(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	for _, phase := range []ownerPhase{phaseBound, phasePreparing, phaseReady, phaseRemoving} {
+		r := testBound(testStageOwner(filepath.Join(dir, string(phase))))
+		r.Stage, r.Phase = r.Path, phase
+		if err := st.createOwner(r); err == nil {
+			t.Errorf("owner created %s", phase)
+		}
+	}
+	if names := dirNames(t, dir); len(names) != 1 || st.records != 0 {
+		t.Fatalf("refused creations wrote %v %d", names, st.records)
+	}
+}
+
+// A publication is created or becomes bound only on a bound, normal stage that
+// is not removing, of its access type and operation, and binds to the stage's
+// device tuple (79-U5b-R1-4). A removing stage cannot gain a bound publication.
+func TestStateStorePublicationNeedsLiveStage(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage.Stage = stage.Path
+	createOwnerAt(t, st, stage)
+	pub := testPublishOwner(filepath.Join(dir, "pub"), stage.Path)
+	if err := st.createOwner(pub); err == nil {
+		t.Fatal("publication of an unbound stage")
+	}
+	bound := testBound(stage)
+	if err := st.replaceOwner(stage, bound); err != nil {
+		t.Fatal(err)
+	}
+	initStage := testBound(testStageOwner(filepath.Join(dir, "init")))
+	initStage.Stage, initStage.Purpose = initStage.Path, purposeInitialization
+	createOwnerAt(t, st, initStage)
+	for name, r := range map[string]ownerRecord{
+		"initialization stage": testPublishOwner(filepath.Join(dir, "pub-init"), initStage.Path),
+		"other access type": func() ownerRecord {
+			r := pub
+			r.Capability = ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
+			return r
+		}(),
+		"other operation": func() ownerRecord { r := pub; r.Operation = testOperation2; return r }(),
+	} {
+		if err := st.createOwner(r); err == nil {
+			t.Errorf("publication created with %s", name)
+		}
+	}
+	if err := st.createOwner(pub); err != nil {
+		t.Fatal(err)
+	}
+	otherTuple := testBound(pub)
+	otherTuple.AttachGeneration = u64p(6)
+	if err := st.replaceOwner(pub, otherTuple); err == nil {
+		t.Fatal("publication bound to another device lifetime")
+	}
+	// The stage moves to a new operation, bound with the same tuple: the old
+	// publication cannot bind to it.
+	renewed := unboundOf(bound)
+	renewed.Operation, renewed.AuthorityEpoch, renewed.TargetNonce = testOperation2, 0, nil
+	if err := st.replaceOwner(bound, renewed); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.replaceOwner(pub, testBound(pub)); err == nil {
+		t.Fatal("publication bound to an unbound stage")
+	}
+	renewedBound := testBound(renewed)
+	if err := st.replaceOwner(renewed, renewedBound); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.replaceOwner(pub, testBound(pub)); err == nil {
+		t.Fatal("publication bound under another operation")
+	}
+	// Removing-stage wedge: once the stage is removing, no publication binds to
+	// it or is created on it; the unbound publication retires and so the stage.
+	pub2 := testPublishOwner(filepath.Join(dir, "pub2"), stage.Path)
+	pub2.Operation = testOperation2
+	if err := st.createOwner(pub2); err != nil {
+		t.Fatal(err)
+	}
+	removing := renewedBound
+	removing.Phase = phaseRemoving
+	if err := st.replaceOwner(renewedBound, removing); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.replaceOwner(pub2, testBound(pub2)); err == nil {
+		t.Fatal("publication bound to a removing stage")
+	}
+	pub3 := pub2
+	pub3.Path = filepath.Join(dir, "pub3")
+	if err := st.createOwner(pub3); err == nil {
+		t.Fatal("publication created on a removing stage")
+	}
+	for _, r := range []ownerRecord{pub, pub2, removing} {
+		if err := st.retireOwner(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Binding with the stage's tuple, operation and live phase succeeds.
+	live := testBound(testStageOwner(filepath.Join(dir, "live")))
+	live.Stage = live.Path
+	createOwnerAt(t, st, live)
+	livePub := testPublishOwner(filepath.Join(dir, "live-pub"), live.Path)
+	if err := st.createOwner(livePub); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.replaceOwner(livePub, testBound(livePub)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Recovery validates every owner before it creates profiles/ (79-U5b-R1-N).
+func TestStateStoreOpenValidatesBeforeCreatingProfiles(t *testing.T) {
+	dir := privateTestDir(t)
+	stage := testStageOwner("/s/stage")
+	stage.Stage = stage.Path
+	writePrivate(t, filepath.Join(dir, ownerKey(stage.Path)), append(mustEncodeOwner(t, stage), '\n'), 0600)
+	if st, err := openTestStateStore(dir); err == nil {
+		_ = st.Close()
+		t.Fatal("corrupt owner opened")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, stateProfilesDir)); !os.IsNotExist(err) {
+		t.Fatalf("refused open created the profile directory: %v", err)
+	}
+}
+
+// A removing owner never takes a created-leaf witness (79-U5b-R1-N).
+func TestLeafWitnessRefusedForRemovingOwner(t *testing.T) {
+	work := t.TempDir()
+	st := testStateStore(t, privateTestDir(t))
+	r, pin, _ := witnessFixture(t, st, work)
+	defer pin.Close()
+	removing := r
+	removing.Phase = phaseRemoving
+	if err := st.replaceOwner(r, removing); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.holdWitness(removing, pin); err == nil || pin.created == nil || st.heldWitness(r.Path) {
+		t.Fatalf("removing owner took the witness: %v", err)
 	}
 }

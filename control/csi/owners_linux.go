@@ -32,7 +32,8 @@ func openStateStore(s *qualifiedSession) (_ *stateStore, err error) {
 	if err != nil {
 		return nil, err
 	}
-	st := &stateStore{boot: b, dir: dir, bootID: b.bootID, namespace: b.namespace, witnesses: map[string]*os.File{}}
+	// The production store is root-only: every entry must be owned by uid 0.
+	st := &stateStore{boot: b, dir: dir, uid: 0, bootID: b.bootID, namespace: b.namespace, witnesses: map[string]*os.File{}}
 	if err = st.recoverLocked(); err != nil {
 		return nil, errors.Join(err, st.closeFilesLocked())
 	}
@@ -185,6 +186,23 @@ func (st *stateStore) recoverLocked() error {
 	if st.boot != nil && !top.lock {
 		return errors.New("state directory lacks the lifetime lock")
 	}
+	// Validate the top directory completely before creating profiles/ (79-U5b-R1-N).
+	if len(top.keys) > maxStateRecords || len(top.temporaries) > maxStateTemporaries {
+		return errors.New("state inventory exceeds its record or temporary bound")
+	}
+	owners := make(map[string]ownerRecord, len(top.keys))
+	for _, key := range top.keys {
+		b, _, err := st.readLocked(st.dir, key, maxOwnerRecordBytes)
+		if err != nil {
+			return err
+		}
+		if owners[key], err = decodeOwner(key, b); err != nil {
+			return fmt.Errorf("owner %s: %w", key, err)
+		}
+	}
+	if err = checkOwnerLinks(owners); err != nil {
+		return err
+	}
 	if st.profiles != nil {
 		err = st.profiles.Close()
 		st.profiles = nil
@@ -219,19 +237,6 @@ func (st *stateStore) recoverLocked() error {
 	records := len(top.keys) + len(profiles.keys)
 	if records > maxStateRecords || len(top.temporaries)+len(profiles.temporaries) > maxStateTemporaries {
 		return errors.New("state inventory exceeds its record or temporary bound")
-	}
-	owners := make(map[string]ownerRecord, len(top.keys))
-	for _, key := range top.keys {
-		b, _, err := st.readLocked(st.dir, key, maxOwnerRecordBytes)
-		if err != nil {
-			return err
-		}
-		if owners[key], err = decodeOwner(key, b); err != nil {
-			return fmt.Errorf("owner %s: %w", key, err)
-		}
-	}
-	if err = checkOwnerLinks(owners); err != nil {
-		return err
 	}
 	for _, key := range profiles.keys {
 		b, _, err := st.readLocked(st.profiles, key, maxProfileRecordBytes)
@@ -457,8 +462,9 @@ func (st *stateStore) ownerRecords() ([]ownerRecord, error) {
 	return out, nil
 }
 
-// createOwner exclusively persists a new owner for this boot and namespace. A
-// publication must link an existing stage owner of its volume incarnation.
+// createOwner exclusively persists a new reserved_unbound owner for this boot and
+// namespace. A publication must link an existing stage owner of its volume
+// incarnation that it may publish (checkPublicationStage).
 func (st *stateStore) createOwner(r ownerRecord) error {
 	unlock, err := st.enter(false)
 	if err != nil {
@@ -473,6 +479,9 @@ func (st *stateStore) createOwner(r ownerRecord) error {
 	if r.BootID != st.bootID || r.MountNamespace != st.namespace {
 		return errors.New("new owner must record the current boot and mount namespace")
 	}
+	if r.Phase != phaseReservedUnbound {
+		return errors.New("new owner starts reserved_unbound")
+	}
 	if _, _, found, err := st.ownerLocked(r.Path); err != nil {
 		return err
 	} else if found {
@@ -486,6 +495,9 @@ func (st *stateStore) createOwner(r ownerRecord) error {
 		if !found || checkOwnerLinks(map[string]ownerRecord{ownerKey(r.Stage): stage, ownerKey(r.Path): r}) != nil {
 			return errors.New("publication must link an owned stage of its volume incarnation")
 		}
+		if err = checkPublicationStage(r, stage); err != nil {
+			return err
+		}
 	}
 	if st.records >= maxStateRecords {
 		return errors.New("state record bound reached")
@@ -498,7 +510,8 @@ func (st *stateStore) createOwner(r ownerRecord) error {
 }
 
 // replaceOwner commits next only if the stored record is exactly prev and next is
-// an allowed successor; an identical record is not rewritten.
+// an allowed successor; an identical record is not rewritten. A publication
+// becomes bound only on a stage it may publish (checkPublicationStage).
 func (st *stateStore) replaceOwner(prev, next ownerRecord) error {
 	unlock, err := st.enter(false)
 	if err != nil {
@@ -519,6 +532,18 @@ func (st *stateStore) replaceOwner(prev, next ownerRecord) error {
 	}
 	if err = checkOwnerSuccessor(prev, next, st.bootID, st.namespace); err != nil {
 		return err
+	}
+	if next.Kind == volumePublishPath && prev.Phase == phaseReservedUnbound && next.Phase != phaseReservedUnbound && next.Phase != phaseRemoving {
+		stage, _, found, err := st.ownerLocked(next.Stage)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return errors.New("publication must link an owned stage of its volume incarnation")
+		}
+		if err = checkPublicationStage(next, stage); err != nil {
+			return err
+		}
 	}
 	if bytes.Equal(want, data) {
 		return nil
@@ -668,6 +693,8 @@ func (st *stateStore) holdWitness(r ownerRecord, p *pinnedPath) error {
 		return errors.New("pinned path has no original created-leaf witness")
 	case !r.Created:
 		return errors.New("owner does not record a created leaf")
+	case r.Phase == phaseRemoving:
+		return errors.New("a removing owner cannot take a created-leaf witness")
 	case st.witnesses[key] != nil:
 		return errors.New("created leaf witness already held")
 	}
@@ -700,7 +727,8 @@ func (st *stateStore) releaseWitness(path string) error {
 // removeWitnessedLeaf unlinks a plugin-created leaf only with its continuous
 // original witness, a durable removing owner that records it, and a no-follow
 // parent-relative match of witness and name (79-U5a-R1-6). Any mismatch or a
-// missing witness preserves the leaf.
+// missing witness preserves the leaf. Once the checks pass, the fresh pin's root
+// reference is consumed (closed) before removal is tried, whatever its outcome.
 func (st *stateStore) removeWitnessedLeaf(r ownerRecord, p *pinnedPath) error {
 	unlock, err := st.enter(false)
 	if err != nil {

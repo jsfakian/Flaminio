@@ -485,11 +485,22 @@ func sameTuple(a, b ownerRecord) bool {
 		eqs(a.DevicePath, b.DevicePath) && eqs(a.DeviceRdev, b.DeviceRdev)
 }
 
+func sameMount(a, b ownerRecord) bool {
+	return a.MountID == b.MountID && a.MountRoot == b.MountRoot && a.MountFS == b.MountFS && a.SourceIno == b.SourceIno &&
+		slices.Equal(a.MountOptions, b.MountOptions) && slices.Equal(a.SuperOptions, b.SuperOptions)
+}
+
+// livePhases orders an operation's phases; removing is outside the order.
+var livePhases = []ownerPhase{phaseReservedUnbound, phaseBound, phasePreparing, phaseReady}
+
 // checkOwnerSuccessor allows only evidence-preserving replacements (79-U5b). The
-// owner identity never changes; observed leaf evidence is never cleared; removing
-// is terminal; a bound operation keeps its lifetime and authority; a different
+// owner identity never changes; observed leaf evidence (and whether it was
+// created) is immutable; removing is terminal; an operation's phase only moves
+// forward; a bound operation keeps its lifetime and authority; a different
 // operation starts unbound; initialization never follows a normal operation; and
-// mount IDs move only into the current namespace of the same boot.
+// namespace or new mount evidence is recorded only in the current namespace of
+// the same, current boot, since mount IDs are comparable only within their
+// namespace (79-U5b-R1-1). Clearing mount evidence stays allowed.
 func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespace) error {
 	switch {
 	case prev.Schema != next.Schema, prev.Path != next.Path, prev.Kind != next.Kind, prev.Volume != next.Volume, prev.Stage != next.Stage,
@@ -497,12 +508,12 @@ func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespac
 		prev.Capability.AccessType != next.Capability.AccessType, prev.Capability.AccessMode != next.Capability.AccessMode,
 		prev.Capability.FSType != next.Capability.FSType, !slices.Equal(prev.Capability.Flags, next.Capability.Flags):
 		return errors.New("owner identity is immutable")
-	case prev.Created && !next.Created, prev.LeafIno != 0 && (prev.LeafIno != next.LeafIno || prev.LeafDev != next.LeafDev):
+	case prev.LeafIno != 0 && (prev.Created != next.Created || prev.LeafIno != next.LeafIno || prev.LeafDev != next.LeafDev):
 		return errors.New("observed leaf evidence is immutable")
 	case prev.Phase == phaseRemoving && next.Phase != phaseRemoving:
 		return errors.New("removing owner cannot resume")
-	case prev.MountNamespace != next.MountNamespace && (next.MountNamespace != ns || next.BootID != bootID):
-		return errors.New("namespace evidence may move only to the current namespace of the same boot")
+	case (prev.MountNamespace != next.MountNamespace || !sameMount(prev, next) && next.MountID != 0) && (next.MountNamespace != ns || next.BootID != bootID):
+		return errors.New("namespace and mount evidence may move only to the current namespace of the same boot")
 	case prev.Purpose == purposeNormal && next.Purpose == purposeInitialization:
 		return errors.New("initialization cannot follow a normal operation")
 	}
@@ -515,14 +526,38 @@ func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespac
 	if prev.Purpose != next.Purpose {
 		return errors.New("operation purpose is immutable")
 	}
+	if next.Phase != phaseRemoving && slices.Index(livePhases, next.Phase) < slices.Index(livePhases, prev.Phase) {
+		return errors.New("an operation's phase only moves forward")
+	}
 	if prev.Phase != phaseReservedUnbound {
-		if next.Phase == phaseReservedUnbound || !sameTuple(prev, next) || prev.AuthorityEpoch != next.AuthorityEpoch || !bytes.Equal(prev.TargetNonce, next.TargetNonce) {
+		if !sameTuple(prev, next) || prev.AuthorityEpoch != next.AuthorityEpoch || !bytes.Equal(prev.TargetNonce, next.TargetNonce) {
 			return errors.New("a bound operation keeps its lifetime and authority")
 		}
 		return nil
 	}
 	if next.AuthorityEpoch < prev.AuthorityEpoch {
 		return errors.New("operation authority epoch cannot decrease")
+	}
+	return nil
+}
+
+// checkPublicationStage applies the live link rules when a publication is
+// created or becomes bound (79-U5b-R1-4): it inherits its owned stage's normal
+// daemon operation, so the stage must be bound and not removing, of the same
+// access type and operation, and a bound publication has the stage's tuple.
+// Recovery keeps only the structural checkOwnerLinks: stages move on legitimately.
+func checkPublicationStage(pub, stage ownerRecord) error {
+	switch {
+	case stage.Purpose != purposeNormal:
+		return errors.New("private initialization cannot publish")
+	case slices.Index(livePhases, stage.Phase) < 1:
+		return errors.New("publication requires a bound stage that is not removing")
+	case pub.Capability.AccessType != stage.Capability.AccessType:
+		return errors.New("publication access type differs from its stage")
+	case pub.Operation != stage.Operation:
+		return errors.New("publication must inherit its stage's operation")
+	case pub.Phase != phaseReservedUnbound && !sameTuple(pub, stage):
+		return errors.New("bound publication must use its stage's device lifetime")
 	}
 	return nil
 }

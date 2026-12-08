@@ -752,3 +752,28 @@ catches. No production finding. Root-gated tests did not run (no root). Observat
 review: owner phases may move back among bound/preparing/ready and be created past
 reserved_unbound; publications are not checked to share their stage's operation; `recover`
 creates `profiles/` before validating; `holdWitness` does not check the phase.
+
+### U5b review round 1 — both focuses (one reviewer; control/csi is not a safety path)
+
+Range `50eba10..993bea257fdb5a76e3f4abeaaaafd82ae162a069`, `control/csi/` (source 029f20c and
+independent tests 993bea2). Built-in code-review at medium plus repo rules; default model.
+New: 1 Medium, 4 Low, 5 Nits. Not clear. Of the test-engineer's observations, (1) and (2) are
+defects (R1-2, R1-4); (3) and (4) are not (Nits N1, N2).
+
+- **R1-1 (Medium):** mount evidence (ID, root, fs, options, source inode) can change while the
+  record keeps an old namespace or boot, contrary to the comment and design ("comparable only
+  within their recorded namespace").
+- **R1-2 (Low):** `createOwner` accepts phases past reserved_unbound; the same operation may
+  move backwards among bound/preparing/ready.
+- **R1-3 (Low):** a leaf recorded `created:false` can be relabelled `created:true`.
+- **R1-4 (Low):** a publication may link a removing, unbound, initialization or other-access stage,
+  or carry another operation; a stage in removing can then be wedged by a new publication.
+- **R1-5 (Low):** profiles are never removed and count toward the 16,384-record bound, so
+  incarnation churn eventually stops staging on the node, undocumented.
+- **Nits:** N1 create `profiles/` after validation; N2 `holdWitness` could refuse removing;
+  N3 set the store uid explicitly; N4 `removeWitnessedLeaf` consumes the pin's leaf on refusal;
+  N5 an entropy failure poisons before any mutation.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5b | code+security | `50eba10` | `993bea257fdb5a76e3f4abeaaaafd82ae162a069` | `control/csi/owners*.go`, `paths.go` delta | complete; open R1-1…R1-5 |
