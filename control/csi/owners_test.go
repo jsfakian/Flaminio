@@ -443,3 +443,462 @@ func TestStateEntryNames(t *testing.T) {
 		}
 	}
 }
+
+// --- Independent U5b regression checks (test engineer). ---
+
+// The appendix's "Local path schema1" field list, then the U5b additions, typed
+// here independently of the struct tags: the canonical bytes are exactly these
+// keys in this order, with the decided value encodings, and nothing else (no
+// credential, grant or authority_revision field can exist).
+func TestOwnerRecordExactCanonicalBytes(t *testing.T) {
+	r := testBound(testPublishOwner("/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount", testStagePath))
+	r.Capability = ownerCapability{AccessType: "mount", AccessMode: 2, FSType: "ext4", Flags: []string{"nodev", "noexec", "nosuid", "ro"}}
+	r.Readonly, r.Phase, r.Created, r.LeafDev, r.LeafIno = true, phaseReady, true, "8:1", 12
+	r.MountID, r.MountRoot, r.MountFS, r.SourceIno = 41, "/", "ext4", 2
+	r.MountOptions, r.SuperOptions = []string{"ro", "nosuid"}, []string{"ro"}
+	got, err := encodeOwner(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := strings.Repeat("U1NT", 10) + "U1M="
+	want := `{"schema":1,"path":"/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount","kind":"publish","volume":"vol-1",` +
+		`"stage":"` + testStagePath + `","capability":{"access_type":"mount","access_mode":2,"fs_type":"ext4","flags":["nodev","noexec","nosuid","ro"]},` +
+		`"readonly":true,"phase":"ready","created":true,"leaf_dev":"8:1","leaf_ino":12,"first_epoch":7,"daemon_instance":3,"attach_generation":5,` +
+		`"boot_id":"` + testOwnerBoot + `","mount_namespace":{"device":4,"inode":4026531840},"device_path":"/dev/ublkb0","device_rdev":"259:1",` +
+		`"device_diskseq":9,"mount_id":41,"mount_root":"/","mount_fs":"ext4","mount_options":["ro","nosuid"],"super_options":["ro"],"source_ino":2,` +
+		`"operation":"` + testOperation + `","authority_epoch":8,"target_nonce":"` + nonce + `","purpose":"normal"}`
+	if string(got) != want {
+		t.Fatalf("owner canonical bytes\n got %s\nwant %s", got, want)
+	}
+	if _, err := decodeOwner(ownerKey(r.Path), []byte(want)); err != nil {
+		t.Fatalf("golden owner refused: %v", err)
+	}
+	unbound := testStageOwner(testStagePath)
+	got, _ = encodeOwner(unbound)
+	want = `{"schema":1,"path":"` + testStagePath + `","kind":"stage","volume":"vol-1","stage":"` + testStagePath + `",` +
+		`"capability":{"access_type":"mount","access_mode":1,"fs_type":"ext4","flags":["nodev","nosuid"]},"readonly":false,` +
+		`"phase":"reserved_unbound","created":false,"leaf_dev":"0:0","leaf_ino":0,"first_epoch":7,"daemon_instance":null,"attach_generation":null,` +
+		`"boot_id":"` + testOwnerBoot + `","mount_namespace":{"device":4,"inode":4026531840},"device_path":null,"device_rdev":null,"device_diskseq":null,` +
+		`"mount_id":0,"mount_root":"","mount_fs":"","mount_options":[],"super_options":[],"source_ino":0,` +
+		`"operation":"` + testOperation + `","authority_epoch":0,"target_nonce":"","purpose":"normal"}`
+	if string(got) != want {
+		t.Fatalf("unbound canonical bytes\n got %s\nwant %s", got, want)
+	}
+	// Block capability: empty fs_type and an empty (not null) flags list.
+	block := testStageOwner(testStagePath)
+	block.Capability = ownerCapability{AccessType: "block", AccessMode: 7}
+	got, err = encodeOwner(block)
+	if err != nil || !bytes.Contains(got, []byte(`"capability":{"access_type":"block","access_mode":7,"fs_type":"","flags":[]}`)) {
+		t.Fatalf("block capability encoding %s %v", got, err)
+	}
+	p := testProfile(progressStarted)
+	got, _ = encodeProfile(p)
+	want = `{"schema":1,"volume":"vol-1","first_epoch":7,"profile":2,"operation":"` + testOperation + `","authority_epoch":8,` +
+		`"target_nonce":"` + nonce + `","purpose":"initialization","initialization_progress":"started"}`
+	if string(got) != want {
+		t.Fatalf("profile canonical bytes\n got %s\nwant %s", got, want)
+	}
+	raw := testProfile(progressNone)
+	raw.Profile = domain.UseProfileRaw
+	if got, _ = encodeProfile(raw); !bytes.Contains(got, []byte(`"profile":1,`)) {
+		t.Fatalf("Raw profile mode is not numeric 1: %s", got)
+	}
+	// A stored grant or credential field is not part of either schema.
+	for _, extra := range []string{`"authority_revision":1,`, `"token":"",`, `"handoff":"",`, `"grant":true,`} {
+		if _, err := decodeOwner(ownerKey(r.Path), []byte(strings.Replace(string(mustEncodeOwner(t, r)), `"purpose":`, extra+`"purpose":`, 1))); err == nil {
+			t.Errorf("owner accepted %s", extra)
+		}
+		if _, err := decodeProfile(profileKey("vol-1", 7), []byte(strings.Replace(want, `"purpose":`, extra+`"purpose":`, 1))); err == nil {
+			t.Errorf("profile accepted %s", extra)
+		}
+	}
+}
+
+func mustEncodeOwner(t *testing.T, r ownerRecord) []byte {
+	t.Helper()
+	b, err := encodeOwner(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Evidence the store writes with Go's escaping (HTML characters, U+2028,
+// control bytes) reads back; the same text unescaped is not canonical.
+func TestOwnerRecordEscapedEvidenceRoundTrip(t *testing.T) {
+	r := testBound(testStageOwner(testStagePath))
+	r.MountID, r.MountFS, r.SourceIno = 41, "ext4", 2
+	r.MountRoot = "/a<b>&c" + string(rune(0x2028)) + "d\te\x01"
+	r.MountOptions, r.SuperOptions = []string{"x=<&>"}, []string{}
+	b := mustEncodeOwner(t, r)
+	got, err := decodeOwner(ownerKey(r.Path), b)
+	if err != nil || got.MountRoot != r.MountRoot || got.MountOptions[0] != "x=<&>" {
+		t.Fatalf("escaped evidence did not round trip: %+v %v", got, err)
+	}
+	for _, raw := range []string{
+		strings.Replace(string(b), `\u003c`, "<", 1),
+		strings.Replace(string(b), `\u2028`, string(rune(0x2028)), 1),
+		strings.Replace(string(b), `\t`, `\u0009`, 1),
+	} {
+		if raw == string(b) {
+			t.Fatalf("fixture did not change: %s", b)
+		}
+		if _, err := decodeOwner(ownerKey(r.Path), []byte(raw)); err == nil {
+			t.Errorf("noncanonical escaping accepted: %s", raw)
+		}
+	}
+}
+
+// The five-field device tuple is null together exactly in reserved_unbound: any
+// single field present while unbound, or absent while bound, is corrupt; and a
+// bound operation cannot change any single field of it.
+func TestOwnerDeviceTupleNullTogetherPerField(t *testing.T) {
+	fields := map[string]func(dst *ownerRecord, src ownerRecord){
+		"daemon_instance":   func(d *ownerRecord, s ownerRecord) { d.DaemonInstance = s.DaemonInstance },
+		"attach_generation": func(d *ownerRecord, s ownerRecord) { d.AttachGeneration = s.AttachGeneration },
+		"device_path":       func(d *ownerRecord, s ownerRecord) { d.DevicePath = s.DevicePath },
+		"device_rdev":       func(d *ownerRecord, s ownerRecord) { d.DeviceRdev = s.DeviceRdev },
+		"device_diskseq":    func(d *ownerRecord, s ownerRecord) { d.DeviceDiskseq = s.DeviceDiskseq },
+	}
+	unbound := testStageOwner(testStagePath)
+	bound := testBound(unbound)
+	changed := bound
+	changed.DaemonInstance, changed.AttachGeneration, changed.DeviceDiskseq = u64p(4), u64p(6), u64p(10)
+	changed.DevicePath, changed.DeviceRdev = strp("/dev/ublkb1"), strp("259:2")
+	for name, set := range fields {
+		r := unbound
+		set(&r, bound)
+		if err := r.validate(); err == nil {
+			t.Errorf("reserved_unbound with only %s accepted", name)
+		}
+		for _, phase := range []ownerPhase{phaseBound, phasePreparing, phaseReady, phaseRemoving} {
+			r = bound
+			r.Phase = phase
+			set(&r, unbound)
+			if err := r.validate(); err == nil {
+				t.Errorf("%s without %s accepted", phase, name)
+			}
+		}
+		next := bound
+		set(&next, changed)
+		if err := next.validate(); err != nil {
+			t.Fatalf("%s change fixture invalid: %v", name, err)
+		}
+		if err := checkOwnerSuccessor(bound, next, testOwnerBoot, testOwnerNS); err == nil {
+			t.Errorf("bound operation changed %s", name)
+		}
+	}
+	for name, mutate := range map[string]func(*ownerRecord){
+		"zero daemon instance": func(r *ownerRecord) { r.DaemonInstance = u64p(0) },
+		"zero diskseq":         func(r *ownerRecord) { r.DeviceDiskseq = u64p(0) },
+		"noncanonical rdev":    func(r *ownerRecord) { r.DeviceRdev = strp("259:01") },
+		"rdev without colon":   func(r *ownerRecord) { r.DeviceRdev = strp("259") },
+		"ublk partition":       func(r *ownerRecord) { r.DevicePath = strp("/dev/ublkb0p1") },
+		"ublk id out of range": func(r *ownerRecord) { r.DevicePath = strp("/dev/ublkb1048576") },
+		"ublk leading zero":    func(r *ownerRecord) { r.DevicePath = strp("/dev/ublkb01") },
+	} {
+		r := bound
+		mutate(&r)
+		if err := r.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+// Epoch 0 means no grant yet (an empty nonce or a persisted challenge); a grant
+// has an epoch above FirstEpoch and a valid 32-byte nonzero nonce; every phase
+// after reserved_unbound needs a grant. A credential cannot hide in the nonce.
+func TestOwnerAuthorityEpochAndNonceRules(t *testing.T) {
+	type c struct {
+		phase ownerPhase
+		epoch uint64
+		nonce stateNonce
+		ok    bool
+	}
+	cases := map[string]c{
+		"unbound no challenge":        {phaseReservedUnbound, 0, nil, true},
+		"unbound challenge":           {phaseReservedUnbound, 0, testNonce(1), true},
+		"unbound zero challenge":      {phaseReservedUnbound, 0, make(stateNonce, 32), false},
+		"unbound long challenge":      {phaseReservedUnbound, 0, bytes.Repeat([]byte{1}, 33), false},
+		"unbound one-byte challenge":  {phaseReservedUnbound, 0, stateNonce{1}, false},
+		"unbound granted":             {phaseReservedUnbound, 8, testNonce(1), true},
+		"unbound granted no nonce":    {phaseReservedUnbound, 8, nil, false},
+		"unbound epoch below first":   {phaseReservedUnbound, 3, testNonce(1), false},
+		"unbound epoch at first":      {phaseReservedUnbound, 7, testNonce(1), false},
+		"unbound FLCH-sized nonce":    {phaseReservedUnbound, 8, bytes.Repeat([]byte{1}, 134), false},
+		"unbound authority-size blob": {phaseReservedUnbound, 8, bytes.Repeat([]byte{1}, 1024), false},
+	}
+	for _, phase := range []ownerPhase{phaseBound, phasePreparing, phaseReady, phaseRemoving} {
+		cases[string(phase)+" granted"] = c{phase, 8, testNonce(1), true}
+		cases[string(phase)+" epoch 0 with challenge"] = c{phase, 0, testNonce(1), false}
+		cases[string(phase)+" epoch 0 empty"] = c{phase, 0, nil, false}
+		cases[string(phase)+" epoch at first"] = c{phase, 7, testNonce(1), false}
+		cases[string(phase)+" no nonce"] = c{phase, 8, nil, false}
+	}
+	for name, tc := range cases {
+		r := testStageOwner(testStagePath)
+		if tc.phase != phaseReservedUnbound {
+			r = testBound(r)
+		}
+		r.Phase, r.AuthorityEpoch, r.TargetNonce = tc.phase, tc.epoch, tc.nonce
+		if err := r.validate(); (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v", name, err)
+		}
+	}
+	for name, mutate := range map[string]func(*incarnationProfile){
+		"epoch below first": func(p *incarnationProfile) { p.AuthorityEpoch = 3 },
+		"zero nonce":        func(p *incarnationProfile) { p.TargetNonce = make(stateNonce, 32) },
+		"FLCH-sized nonce":  func(p *incarnationProfile) { p.TargetNonce = bytes.Repeat([]byte{1}, 134) },
+		"empty operation":   func(p *incarnationProfile) { p.Operation = "" },
+		"empty purpose":     func(p *incarnationProfile) { p.Purpose = "" },
+	} {
+		for _, progress := range []initProgress{progressStarted, progressToolSucceeded} {
+			p := testProfile(progress)
+			mutate(&p)
+			if err := p.validate(); err == nil {
+				t.Errorf("%s %s accepted", progress, name)
+			}
+		}
+	}
+	for _, mode := range []domain.UseProfile{domain.UseProfileRaw, domain.UseProfileExt4} {
+		p := testProfile(progressNone)
+		p.Profile = mode
+		if err := p.validate(); err != nil {
+			t.Errorf("profile mode %d without progress refused: %v", mode, err)
+		}
+	}
+}
+
+// Which phase changes one operation may make. Refused: leaving removing, and
+// returning to reserved_unbound once bound. The forward chain and abandoning
+// an intent are allowed. A new operation must start reserved_unbound, and a
+// removing owner cannot take a new operation.
+func TestOwnerSuccessorPhaseTransitions(t *testing.T) {
+	unbound := testStageOwner(testStagePath)
+	at := func(phase ownerPhase) ownerRecord {
+		if phase == phaseReservedUnbound {
+			return unbound
+		}
+		r := testBound(unbound)
+		r.Phase = phase
+		return r
+	}
+	phases := []ownerPhase{phaseReservedUnbound, phaseBound, phasePreparing, phaseReady, phaseRemoving}
+	for _, from := range phases {
+		for _, to := range phases {
+			err := checkOwnerSuccessor(at(from), at(to), testOwnerBoot, testOwnerNS)
+			refused := from == phaseRemoving && to != phaseRemoving || from != phaseReservedUnbound && to == phaseReservedUnbound
+			if refused && err == nil {
+				t.Errorf("%s -> %s accepted", from, to)
+			}
+			forward := from == to || from == phaseReservedUnbound || to == phaseRemoving ||
+				from == phaseBound && to == phasePreparing || from == phasePreparing && to == phaseReady || from == phaseBound && to == phaseReady
+			if !refused && forward && err != nil {
+				t.Errorf("%s -> %s refused: %v", from, to, err)
+			}
+		}
+		fresh := unbound
+		fresh.Operation = testOperation2
+		err := checkOwnerSuccessor(at(from), fresh, testOwnerBoot, testOwnerNS)
+		if from == phaseRemoving && err == nil {
+			t.Errorf("removing owner took a new operation")
+		}
+		if from != phaseRemoving && err != nil {
+			t.Errorf("%s -> new unbound operation refused: %v", from, err)
+		}
+		for _, to := range phases[1:] {
+			next := at(to)
+			next.Operation = testOperation2
+			if checkOwnerSuccessor(at(from), next, testOwnerBoot, testOwnerNS) == nil {
+				t.Errorf("%s -> new operation already %s", from, to)
+			}
+		}
+	}
+}
+
+// Observed leaf evidence is immutable in each component, and observing it (or
+// marking a now-observed leaf created) is allowed.
+func TestOwnerSuccessorLeafEvidenceComponents(t *testing.T) {
+	bound := testBound(testStageOwner(testStagePath))
+	seen := bound
+	seen.LeafDev, seen.LeafIno = "8:1", 4
+	for name, next := range map[string]ownerRecord{
+		"dev only":   func() ownerRecord { r := seen; r.LeafDev = "8:2"; return r }(),
+		"major only": func() ownerRecord { r := seen; r.LeafDev = "9:1"; return r }(),
+		"inode only": func() ownerRecord { r := seen; r.LeafIno = 5; return r }(),
+	} {
+		if checkOwnerSuccessor(seen, next, testOwnerBoot, testOwnerNS) == nil {
+			t.Errorf("leaf %s change accepted", name)
+		}
+	}
+	created := seen
+	created.Created = true
+	for name, c := range map[string][2]ownerRecord{"observe": {bound, seen}, "observe created": {bound, created}, "keep": {created, created}} {
+		if err := checkOwnerSuccessor(c[0], c[1], testOwnerBoot, testOwnerNS); err != nil {
+			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+}
+
+// Every component of the owner identity is immutable across a replacement.
+func TestOwnerSuccessorIdentityComponents(t *testing.T) {
+	bound := testBound(testStageOwner(testStagePath))
+	for name, mutate := range map[string]func(*ownerRecord){
+		"path":   func(r *ownerRecord) { r.Path, r.Stage = testStagePath+"x", testStagePath+"x" },
+		"kind":   func(r *ownerRecord) { r.Kind, r.Stage = volumePublishPath, testStagePath+"x" },
+		"stage":  func(r *ownerRecord) { r.Stage = testStagePath + "x" },
+		"schema": func(r *ownerRecord) { r.Schema = 2 },
+		"access type": func(r *ownerRecord) {
+			r.Capability = ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{"nosuid"}}
+		},
+		"fs type":    func(r *ownerRecord) { r.Capability.FSType = "" },
+		"flag order": func(r *ownerRecord) { r.Capability.Flags = []string{"nodev", "nosuid", "relatime"} },
+	} {
+		next := bound
+		next.Capability.Flags = append([]string(nil), bound.Capability.Flags...)
+		mutate(&next)
+		if checkOwnerSuccessor(bound, next, testOwnerBoot, testOwnerNS) == nil {
+			t.Errorf("%s change accepted", name)
+		}
+	}
+	// A publication's path can change alone (its stage stays linked): only the
+	// path comparison refuses it.
+	pub := testBound(testPublishOwner("/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount", testStagePath))
+	moved := pub
+	moved.Path += "2"
+	if err := moved.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if checkOwnerSuccessor(pub, moved, testOwnerBoot, testOwnerNS) == nil {
+		t.Error("publication path change accepted")
+	}
+}
+
+// Progress binding is the whole (operation, epoch, nonce, purpose): any change
+// is refused, including a same-progress rewrite that must not pass as a no-op.
+func TestProfileProgressBindingComponents(t *testing.T) {
+	started := testProfile(progressStarted)
+	for name, mutate := range map[string]func(*incarnationProfile){
+		"operation": func(p *incarnationProfile) { p.Operation = testOperation2 },
+		"epoch":     func(p *incarnationProfile) { p.AuthorityEpoch = 9 },
+		"nonce":     func(p *incarnationProfile) { p.TargetNonce = testNonce(0x54) },
+	} {
+		for _, progress := range []initProgress{progressStarted, progressToolSucceeded} {
+			next := testProfile(progress)
+			mutate(&next)
+			if err := next.validate(); err != nil {
+				t.Fatalf("fixture %s: %v", name, err)
+			}
+			if write, err := checkProfileSuccessor(&started, next); err == nil || write {
+				t.Errorf("started -> %s with changed %s: write=%v err=%v", progress, name, write, err)
+			}
+			done := testProfile(progressToolSucceeded)
+			if write, err := checkProfileSuccessor(&done, next); err == nil || write {
+				t.Errorf("succeeded -> %s with changed %s: write=%v err=%v", progress, name, write, err)
+			}
+		}
+	}
+	other := testProfile(progressNone)
+	other.Volume = "vol-2"
+	if _, err := checkProfileSuccessor(&started, func() incarnationProfile { p := started; p.Volume = "vol-2"; return p }()); err == nil {
+		t.Error("profile volume changed")
+	}
+	if _, err := checkProfileSuccessor(&started, func() incarnationProfile { p := started; p.FirstEpoch = 6; return p }()); err == nil {
+		t.Error("profile FirstEpoch changed")
+	}
+	none := testProfile(progressNone)
+	if write, err := checkProfileSuccessor(&none, other); err == nil || write {
+		t.Errorf("none rewritten under another volume: %v %v", write, err)
+	}
+	// None -> started takes any valid initialization binding (none had none).
+	rebound := testProfile(progressStarted)
+	rebound.Operation, rebound.AuthorityEpoch, rebound.TargetNonce = testOperation2, 12, testNonce(9)
+	if write, err := checkProfileSuccessor(&none, rebound); err != nil || !write {
+		t.Errorf("none -> started refused: %v %v", write, err)
+	}
+}
+
+// Capability boundaries beyond the implementer's table.
+func TestOwnerCapabilityModesAndFlags(t *testing.T) {
+	fs := func(mode uint32, readonly bool, flags ...string) (ownerCapability, bool) {
+		return ownerCapability{AccessType: "mount", AccessMode: mode, FSType: "ext4", Flags: flags}, readonly
+	}
+	block := func(mode uint32, readonly bool, flags ...string) (ownerCapability, bool) {
+		if flags == nil {
+			flags = []string{}
+		}
+		return ownerCapability{AccessType: "block", AccessMode: mode, Flags: flags}, readonly
+	}
+	type c struct {
+		cap      ownerCapability
+		readonly bool
+	}
+	mk := func(cp ownerCapability, ro bool) c { return c{cp, ro} }
+	for name, tc := range map[string]c{
+		"fs mode 1":                 mk(fs(1, false, "nodev", "nosuid")),
+		"fs mode 6":                 mk(fs(6, false, "nodev", "nosuid")),
+		"fs mode 7":                 mk(fs(7, false, "nodev", "nosuid")),
+		"fs mode 2 ro":              mk(fs(2, true, "nodev", "nosuid", "ro")),
+		"fs readonly without ro":    mk(fs(1, true, "nodev", "nosuid")),
+		"fs rw":                     mk(fs(1, false, "nodev", "nosuid", "rw")),
+		"fs nodiratime and noatime": mk(fs(1, false, "noatime", "nodev", "nodiratime", "nosuid")),
+		"fs every non-ro flag":      mk(fs(1, false, "nodev", "nodiratime", "noexec", "nosuid", "rw", "strictatime")),
+		"block no flags":            mk(block(1, false)),
+		"block ro":                  mk(block(2, true, "ro")),
+		"block nosuid noexec":       mk(block(6, false, "noexec", "nosuid")),
+	} {
+		if err := tc.cap.validate(tc.readonly); err != nil {
+			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+	for name, tc := range map[string]c{
+		"mode 0":                 mk(fs(0, false, "nodev", "nosuid")),
+		"mode 3":                 mk(fs(3, false, "nodev", "nosuid")),
+		"mode 4":                 mk(fs(4, false, "nodev", "nosuid")),
+		"mode 8":                 mk(fs(8, false, "nodev", "nosuid")),
+		"mode 2 rw":              mk(fs(2, true, "nodev", "nosuid", "rw")),
+		"block mode 2 writable":  mk(block(2, false)),
+		"noatime strictatime":    mk(fs(1, false, "noatime", "nodev", "nosuid", "strictatime")),
+		"relatime strictatime":   mk(fs(1, false, "nodev", "nosuid", "relatime", "strictatime")),
+		"fs without nodev":       mk(fs(1, false, "nosuid")),
+		"fs empty type":          ownerCapabilityCase("mount", 1, "", "nodev", "nosuid"),
+		"block nil flags":        {ownerCapability{AccessType: "block", AccessMode: 1}, false},
+		"block ro not readonly":  mk(block(1, false, "ro")),
+		"block rw readonly":      mk(block(1, true, "rw")),
+		"flag with comma":        mk(fs(1, false, "nodev", "nosuid,ro")),
+		"uppercase flag":         mk(fs(1, false, "NODEV", "nosuid")),
+		"empty flag":             mk(fs(1, false, "", "nodev", "nosuid")),
+		"mixed-case access type": ownerCapabilityCase("Mount", 1, "ext4", "nodev", "nosuid"),
+	} {
+		if err := tc.cap.validate(tc.readonly); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+func ownerCapabilityCase(accessType string, mode uint32, fsType string, flags ...string) struct {
+	cap      ownerCapability
+	readonly bool
+} {
+	return struct {
+		cap      ownerCapability
+		readonly bool
+	}{ownerCapability{AccessType: accessType, AccessMode: mode, FSType: fsType, Flags: flags}, false}
+}
+
+// A path that is not valid UTF-8 would be re-encoded with replacement
+// characters and no longer match its own key: it is refused before encoding.
+func TestOwnerRecordRefusesNonUTF8Paths(t *testing.T) {
+	stage := testStageOwner(testStagePath + "\xff")
+	if _, err := encodeOwner(stage); err == nil {
+		t.Error("non-UTF-8 stage path encoded")
+	}
+	pub := testPublishOwner("/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount\xfe", testStagePath)
+	if _, err := encodeOwner(pub); err == nil {
+		t.Error("non-UTF-8 publication path encoded")
+	}
+	pub = testPublishOwner("/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount", testStagePath+"\xfe")
+	if _, err := encodeOwner(pub); err == nil {
+		t.Error("non-UTF-8 linked stage encoded")
+	}
+}

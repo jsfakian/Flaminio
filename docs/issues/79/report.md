@@ -735,3 +735,20 @@ the implementation sessions. They need a root scratch host before U5a's native e
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5a | code+security | `92f2737` | `a78bd5f6254b0e54d61ad77fe8feab3bc0e4b65e` | `control/csi/` U5a files and tests | complete; clear |
+
+### U5b — durable owner records and incarnation profiles
+
+Source commit `029f20ceb70a5f5751ed6faf980631856c3ca14b` adds the strict bounded state store
+(`control/csi/owners*.go`), the small `paths.go` hooks (namespace JSON tags,
+`qualifiedSession.qualified()`, one store per lifetime lock) and decisions 79-U5b-1…5. Nothing
+calls the store yet (U6). Implementer checks: `make lint test`, CSI race, Darwin vet.
+
+Independent tests (owners_test.go, owners_linux_test.go): canonical bytes against the schema1
+appendix, per-field device-tuple and nonce rules, the phase matrix, crash points at each write
+step, poisoning, exact size/temporary/record bounds, inventory refusal, linkage and leaf-witness
+ABA. 37 one-line mutations: the implementer's tests killed 10; with the new tests 34, the
+other three being an equivalent mutant, an ineffective one, and one only the root-gated test
+catches. No production finding. Root-gated tests did not run (no root). Observations passed to
+review: owner phases may move back among bound/preparing/ready and be created past
+reserved_unbound; publications are not checked to share their stage's operation; `recover`
+creates `profiles/` before validating; `holdWitness` does not check the phase.

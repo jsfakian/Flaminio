@@ -2,6 +2,7 @@ package csi
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -661,5 +662,870 @@ func TestRootStateStoreUsesBootstrapLockAndRefusesAfterClose(t *testing.T) {
 	}
 	if _, err := openStateStore(s); !errors.Is(err, errStateClosed) {
 		t.Fatalf("store opened on a closed bootstrap: %v", err)
+	}
+}
+
+// --- Independent U5b regression checks (test engineer). ---
+
+func testTmpName(key string, fill byte) string {
+	return ".tmp-" + key + "-" + strings.Repeat(string("0123456789abcdef"[fill&15]), 32)
+}
+
+func readFileOrNil(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// A crash at each step of a write (temporary created, written, fsynced, renamed,
+// directory fsynced) leaves one of these on-disk states. Reopening (open runs the
+// same recovery as recover()) keeps exactly the committed keyed record (old or
+// new), never adopts a temporary's bytes, removes the recognized temporary and
+// leaves a usable store.
+func TestStateStoreCrashPointsRecoverCommittedRecordOnly(t *testing.T) {
+	type state struct {
+		key, tmp []byte // nil = absent
+	}
+	oldOwner := testStageOwner("/s/stage")
+	oldOwner.Stage = oldOwner.Path
+	newOwner := testBound(oldOwner)
+	oldB, newB := mustEncodeOwner(t, oldOwner), mustEncodeOwner(t, newOwner)
+	oldP, _ := encodeProfile(testProfile(progressNone))
+	newP, _ := encodeProfile(testProfile(progressStarted))
+	for _, c := range []struct {
+		name    string
+		profile bool
+		disk    state
+		want    []byte
+	}{
+		{"create: temporary created", false, state{nil, []byte{}}, nil},
+		{"create: temporary partly written", false, state{nil, newB[:len(newB)/2]}, nil},
+		{"create: temporary complete and fsynced", false, state{nil, newB}, nil},
+		{"create: renamed, directory not fsynced", false, state{newB, nil}, newB},
+		{"replace: temporary created", false, state{oldB, []byte{}}, oldB},
+		{"replace: temporary partly written", false, state{oldB, newB[:10]}, oldB},
+		{"replace: temporary complete and fsynced", false, state{oldB, newB}, oldB},
+		{"replace: rename lost", false, state{oldB, nil}, oldB},
+		{"replace: renamed", false, state{newB, nil}, newB},
+		{"profile create: temporary complete", true, state{nil, newP}, nil},
+		{"profile step: temporary complete", true, state{oldP, newP}, oldP},
+		{"profile step: renamed", true, state{newP, nil}, newP},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := privateTestDir(t)
+			if err := os.Mkdir(filepath.Join(dir, stateProfilesDir), 0700); err != nil {
+				t.Fatal(err)
+			}
+			sub, key := dir, ownerKey(oldOwner.Path)
+			if c.profile {
+				sub, key = filepath.Join(dir, stateProfilesDir), profileKey("vol-1", 7)
+			}
+			if c.disk.key != nil {
+				writePrivate(t, filepath.Join(sub, key), c.disk.key, 0600)
+			}
+			tmp := filepath.Join(sub, testTmpName(key, 7))
+			if c.disk.tmp != nil {
+				writePrivate(t, tmp, c.disk.tmp, 0600)
+			}
+			st := testStateStore(t, dir)
+			if got := readFileOrNil(t, filepath.Join(sub, key)); !bytes.Equal(got, c.want) {
+				t.Fatalf("recovered record %s, want %s", got, c.want)
+			}
+			if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
+				t.Fatalf("temporary survived recovery: %v", err)
+			}
+			if c.profile {
+				p, found, err := st.profile("vol-1", 7)
+				if err != nil || found != (c.want != nil) || found && p.InitializationProgress == progressStarted != bytes.Equal(c.want, newP) {
+					t.Fatalf("profile after recovery %+v %v %v", p, found, err)
+				}
+				return
+			}
+			r, found, err := st.owner(oldOwner.Path)
+			if err != nil || found != (c.want != nil) || found && !bytes.Equal(mustEncodeOwner(t, r), c.want) {
+				t.Fatalf("owner after recovery %+v %v %v", r, found, err)
+			}
+			// The store is usable: the interrupted write can be redone exactly once.
+			if !found {
+				if err := st.createOwner(oldOwner); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if bytes.Equal(c.want, oldB) {
+				if err := st.replaceOwner(oldOwner, newOwner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.replaceOwner(oldOwner, newOwner); !errors.Is(err, errStateConflict) {
+				t.Fatalf("stale replace after recovery: %v", err)
+			}
+		})
+	}
+}
+
+// recover() on an open, poisoned store behaves like reopen: the crash residue of
+// a failed write (here a leftover temporary holding complete next bytes) is
+// removed, never committed, and the store becomes usable again.
+func TestStateStoreRecoverDoesNotAdoptTemporary(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage.Stage = stage.Path
+	if err := st.createOwner(stage); err != nil {
+		t.Fatal(err)
+	}
+	bound := testBound(stage)
+	tmp := filepath.Join(dir, testTmpName(ownerKey(stage.Path), 3))
+	writePrivate(t, tmp, mustEncodeOwner(t, bound), 0600)
+	st.random = bytes.NewReader(bytes.Repeat([]byte{0x33}, 16)) // collides with tmp
+	if err := st.replaceOwner(stage, bound); err == nil {
+		t.Fatal("write over an existing exact temporary succeeded")
+	}
+	if err := st.recover(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("temporary survived: %v", err)
+	}
+	r, found, err := st.owner(stage.Path)
+	if err != nil || !found || r.Phase != phaseReservedUnbound {
+		t.Fatalf("recover adopted temporary bytes: %+v %v %v", r, found, err)
+	}
+}
+
+// Any failed mutation poisons, even one that fails before touching the disk;
+// the profile directory's writes poison too; recover() clears it.
+func TestStateStorePoisonOnEveryFailedMutation(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage.Stage = stage.Path
+	st.random = bytes.NewReader(make([]byte, 15)) // entropy fails before any file exists
+	if err := st.createOwner(stage); err == nil {
+		t.Fatal("write without temporary-name entropy succeeded")
+	}
+	if names := dirNames(t, dir); len(names) != 1 {
+		t.Fatalf("failed write left %v", names)
+	}
+	if _, _, err := st.profile("vol-1", 7); !errors.Is(err, errStateUncertain) {
+		t.Fatalf("entropy failure did not poison: %v", err)
+	}
+	for name, op := range map[string]func() error{
+		"replace": func() error { return st.replaceOwner(stage, testBound(stage)) },
+		"retire":  func() error { return st.retireOwner(stage) },
+		"hold": func() error {
+			return st.holdWitness(stage, &pinnedPath{path: stage.Path})
+		},
+		"remove leaf": func() error { return st.removeWitnessedLeaf(stage, &pinnedPath{path: stage.Path}) },
+	} {
+		if err := op(); !errors.Is(err, errStateUncertain) {
+			t.Errorf("poisoned %s: %v", name, err)
+		}
+	}
+	st.random = nil
+	if err := st.recover(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.createOwner(stage); err != nil {
+		t.Fatal(err)
+	}
+	// A profile-directory commit failure poisons as well.
+	pkey := profileKey("vol-1", 7)
+	ptmp := filepath.Join(dir, stateProfilesDir, testTmpName(pkey, 5))
+	writePrivate(t, ptmp, []byte("x"), 0600)
+	st.random = bytes.NewReader(bytes.Repeat([]byte{0x55}, 16))
+	if err := st.putProfile(testProfile(progressNone)); err == nil {
+		t.Fatal("profile write over an exact temporary succeeded")
+	}
+	if b := readFileOrNil(t, ptmp); string(b) != "x" {
+		t.Fatalf("foreign profile temporary changed: %q", b)
+	}
+	if _, _, err := st.owner(stage.Path); !errors.Is(err, errStateUncertain) {
+		t.Fatalf("profile write failure did not poison: %v", err)
+	}
+	st.random = nil
+	if err := st.recover(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(ptmp); !os.IsNotExist(err) {
+		t.Fatalf("recovery kept profile temporary: %v", err)
+	}
+	if _, found, err := st.profile("vol-1", 7); found || err != nil {
+		t.Fatalf("failed profile write committed: %v %v", found, err)
+	}
+}
+
+// Corrupt state is never overwritten, adopted or removed: every reader and
+// writer of that key, and every listing, refuses, and its bytes stay intact.
+func TestStateStoreNeverOverwritesCorruptRecords(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage.Stage = stage.Path
+	key := filepath.Join(dir, ownerKey(stage.Path))
+	corrupt := append(mustEncodeOwner(t, stage), '\n')
+	writePrivate(t, key, corrupt, 0600)
+	if _, _, err := st.owner(stage.Path); err == nil {
+		t.Fatal("corrupt owner read")
+	}
+	if _, err := st.ownerRecords(); err == nil {
+		t.Fatal("listing ignored a corrupt owner")
+	}
+	if err := st.createOwner(stage); err == nil {
+		t.Fatal("owner created over corrupt state")
+	}
+	if err := st.replaceOwner(stage, testBound(stage)); err == nil {
+		t.Fatal("corrupt owner replaced")
+	}
+	if err := st.retireOwner(stage); err == nil {
+		t.Fatal("corrupt owner retired")
+	}
+	if got := readFileOrNil(t, key); !bytes.Equal(got, corrupt) {
+		t.Fatalf("corrupt owner changed: %q", got)
+	}
+	pkey := filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7))
+	pcorrupt := []byte(`{"schema":1}`)
+	writePrivate(t, pkey, pcorrupt, 0600)
+	if _, _, err := st.profile("vol-1", 7); err == nil {
+		t.Fatal("corrupt profile read")
+	}
+	for _, p := range []incarnationProfile{testProfile(progressNone), testProfile(progressStarted)} {
+		if err := st.putProfile(p); err == nil {
+			t.Fatal("profile written over corrupt state")
+		}
+	}
+	if got := readFileOrNil(t, pkey); !bytes.Equal(got, pcorrupt) {
+		t.Fatalf("corrupt profile changed: %q", got)
+	}
+	if err := st.recover(); err == nil {
+		t.Fatal("recovery accepted corrupt records")
+	}
+	if got := readFileOrNil(t, key); !bytes.Equal(got, corrupt) {
+		t.Fatalf("recovery changed corrupt owner: %q", got)
+	}
+}
+
+// ownerOfSize pads mount evidence so the canonical owner is exactly n bytes.
+func ownerOfSize(t *testing.T, path string, n int) ownerRecord {
+	t.Helper()
+	r := testBound(testStageOwner(path))
+	r.Stage, r.MountID, r.MountRoot, r.MountFS, r.SourceIno = path, 41, "/", "ext4", 2
+	r.MountOptions = []string{}
+	base := len(mustEncodeOwner(t, r))
+	for need := n - base; need > 0; {
+		// Each further option costs its length plus two quotes and a comma.
+		l := min(maxEvidenceBytes, need-3)
+		if len(r.MountOptions) == 0 {
+			l = min(maxEvidenceBytes, need-2)
+		}
+		if l < 1 {
+			t.Fatalf("cannot pad to %d", n)
+		}
+		r.MountOptions = append(r.MountOptions, strings.Repeat("o", l))
+		need = n - len(mustEncodeOwner(t, r))
+	}
+	if got := len(mustEncodeOwner(t, r)); got != n {
+		t.Fatalf("padded owner is %d bytes, want %d", got, n)
+	}
+	return r
+}
+
+// The 64 KiB owner bound is inclusive at every layer: encode, write, inventory
+// scan, read and decode accept exactly 65536 bytes and refuse one more.
+func TestStateStoreOwnerSizeBoundIsExact(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	r := ownerOfSize(t, filepath.Join(dir, "stage"), maxOwnerRecordBytes)
+	if err := st.createOwner(r); err != nil {
+		t.Fatalf("exactly 64 KiB owner refused: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = testStateStore(t, dir)
+	if got, found, err := st.owner(r.Path); err != nil || !found || len(got.MountOptions) != len(r.MountOptions) {
+		t.Fatalf("exactly 64 KiB owner unreadable: %v %v", found, err)
+	}
+	if list, err := st.ownerRecords(); err != nil || len(list) != 1 {
+		t.Fatalf("exactly 64 KiB owner unlisted: %v", err)
+	}
+	over := r
+	over.MountOptions = append(append([]string(nil), r.MountOptions...), "")
+	over.MountOptions[len(over.MountOptions)-1] = "o"
+	if b, err := json.Marshal(over.normalized()); err != nil || len(b) <= maxOwnerRecordBytes {
+		t.Fatalf("fixture not oversized: %d %v", len(b), err)
+	}
+	if _, err := encodeOwner(over); err == nil {
+		t.Fatal("owner over 64 KiB encoded")
+	}
+	big := ownerOfSize(t, filepath.Join(dir, "big"), maxOwnerRecordBytes+1-len("x"))
+	big.MountOptions[0] = big.MountOptions[0][:len(big.MountOptions[0])-1] + "oo"
+	raw, _ := json.Marshal(big.normalized())
+	if len(raw) != maxOwnerRecordBytes+1 {
+		t.Fatalf("fixture is %d bytes", len(raw))
+	}
+	if _, err := decodeOwner(ownerKey(big.Path), raw); err == nil {
+		t.Fatal("65537-byte canonical owner decoded")
+	}
+	writePrivate(t, filepath.Join(dir, ownerKey(big.Path)), raw, 0600)
+	if _, _, err := st.owner(big.Path); err == nil {
+		t.Fatal("65537-byte owner read")
+	}
+	if err := st.recover(); err == nil {
+		t.Fatal("65537-byte owner passed the inventory")
+	}
+}
+
+// Exactly 16 temporaries across both directories are recoverable; one more,
+// split so neither directory alone exceeds the bound, refuses with nothing removed.
+func TestStateStoreTemporaryBoundSpansBothDirectories(t *testing.T) {
+	for _, c := range []struct {
+		top, profiles int
+		ok            bool
+	}{{8, 8, true}, {16, 0, true}, {0, 16, true}, {9, 8, false}, {1, 16, false}} {
+		t.Run(fmt.Sprintf("%d+%d", c.top, c.profiles), func(t *testing.T) {
+			dir := privateTestDir(t)
+			pdir := filepath.Join(dir, stateProfilesDir)
+			if err := os.Mkdir(pdir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var tmps []string
+			for i := range c.top {
+				tmps = append(tmps, filepath.Join(dir, fmt.Sprintf(".tmp-%s-%032x", ownerKey("/t"), i)))
+			}
+			for i := range c.profiles {
+				tmps = append(tmps, filepath.Join(pdir, fmt.Sprintf(".tmp-%s-%032x", profileKey("v", 1), i)))
+			}
+			for _, tmp := range tmps {
+				writePrivate(t, tmp, nil, 0600)
+			}
+			st, err := openTestStateStore(dir)
+			if st != nil {
+				defer st.Close()
+			}
+			if (err == nil) != c.ok {
+				t.Fatalf("open: %v", err)
+			}
+			for _, tmp := range tmps {
+				_, statErr := os.Lstat(tmp)
+				if c.ok != os.IsNotExist(statErr) {
+					t.Fatalf("temporary %s after open(ok=%v): %v", tmp, c.ok, statErr)
+				}
+			}
+		})
+	}
+}
+
+// The 16,384-record bound counts owners plus profiles, on disk and in the
+// running count; updates of an existing profile remain possible at the bound.
+func TestStateStoreRecordBoundCountsOwnersAndProfiles(t *testing.T) {
+	dir := privateTestDir(t)
+	pdir := filepath.Join(dir, stateProfilesDir)
+	if err := os.Mkdir(pdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for e := uint64(1); e < maxStateRecords; e++ {
+		p := testProfile(progressNone)
+		p.FirstEpoch = e
+		b, err := encodeProfile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, profileKey(p.Volume, e)), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := testStateStore(t, dir)
+	if st.records != maxStateRecords-1 {
+		t.Fatalf("counted %d records", st.records)
+	}
+	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage.Stage = stage.Path
+	if err := st.createOwner(stage); err != nil {
+		t.Fatalf("last record refused: %v", err)
+	}
+	other := testStageOwner(filepath.Join(dir, "other"))
+	other.Stage = other.Path
+	if err := st.createOwner(other); err == nil {
+		t.Fatal("owner beyond the shared bound")
+	}
+	newProfile := testProfile(progressNone)
+	newProfile.FirstEpoch = maxStateRecords + 5
+	if err := st.putProfile(newProfile); err == nil {
+		t.Fatal("profile beyond the shared bound")
+	}
+	existing := testProfile(progressStarted)
+	existing.FirstEpoch = 1
+	if err := st.putProfile(existing); err != nil {
+		t.Fatalf("existing profile step refused at the bound: %v", err)
+	}
+	if err := st.retireOwner(stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.createOwner(other); err != nil {
+		t.Fatalf("retire did not free a record: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// One more keyed record on disk than the bound refuses the whole inventory.
+	extra := testStageOwner("/extra")
+	extra.Stage = extra.Path
+	writePrivate(t, filepath.Join(dir, ownerKey(extra.Path)), mustEncodeOwner(t, extra), 0600)
+	tmp := filepath.Join(dir, testTmpName(ownerKey(extra.Path), 1))
+	writePrivate(t, tmp, nil, 0600)
+	if st, err := openTestStateStore(dir); err == nil {
+		_ = st.Close()
+		t.Fatal("inventory over the record bound opened")
+	}
+	if _, err := os.Lstat(tmp); err != nil {
+		t.Fatalf("over-bound inventory cleaned up: %v", err)
+	}
+}
+
+// Inventory refusals beyond the implementer's table: corrupt profile content,
+// a publication linking another volume's or incarnation's stage, or another
+// publication. A recognized temporary in either directory survives every one.
+func TestStateStoreInventoryRefusesBadLinksAndProfiles(t *testing.T) {
+	stagePath := "/var/lib/kubelet/plugins/kubernetes.io/csi/csi.flaminio.io/abc/globalmount"
+	pubPath := "/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount"
+	stage := testStageOwner(stagePath)
+	put := func(t *testing.T, dir string, r ownerRecord) {
+		writePrivate(t, filepath.Join(dir, ownerKey(r.Path)), mustEncodeOwner(t, r), 0600)
+	}
+	cases := map[string]func(t *testing.T, dir string){
+		"publication of another volume": func(t *testing.T, dir string) {
+			put(t, dir, stage)
+			p := testPublishOwner(pubPath, stagePath)
+			p.Volume = "vol-2"
+			put(t, dir, p)
+		},
+		"publication of another incarnation": func(t *testing.T, dir string) {
+			put(t, dir, stage)
+			p := testPublishOwner(pubPath, stagePath)
+			p.FirstEpoch = 9
+			put(t, dir, p)
+		},
+		"publication linking a publication": func(t *testing.T, dir string) {
+			put(t, dir, stage)
+			put(t, dir, testPublishOwner(pubPath, stagePath))
+			put(t, dir, testPublishOwner(pubPath+"2", pubPath))
+		},
+		"profile semantic corruption": func(t *testing.T, dir string) {
+			b, _ := encodeProfile(testProfile(progressNone))
+			b = bytes.Replace(b, []byte(`"profile":2`), []byte(`"profile":0`), 1)
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7)), b, 0600)
+		},
+		"profile under another key": func(t *testing.T, dir string) {
+			b, _ := encodeProfile(testProfile(progressNone))
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 8)), b, 0600)
+		},
+		"profile record in top directory": func(t *testing.T, dir string) {
+			b, _ := encodeProfile(testProfile(progressNone))
+			writePrivate(t, filepath.Join(dir, profileKey("vol-1", 7)), b, 0600)
+		},
+		"profile subdirectory": func(t *testing.T, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, stateProfilesDir, "sub"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"profile empty record": func(t *testing.T, dir string) {
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7)), nil, 0600)
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := privateTestDir(t)
+			if err := os.Mkdir(filepath.Join(dir, stateProfilesDir), 0700); err != nil {
+				t.Fatal(err)
+			}
+			survivors := []string{
+				filepath.Join(dir, testTmpName(ownerKey("/survivor"), 15)),
+				filepath.Join(dir, stateProfilesDir, testTmpName(profileKey("s", 1), 15)),
+			}
+			for _, s := range survivors {
+				writePrivate(t, s, nil, 0600)
+			}
+			setup(t, dir)
+			if st, err := openTestStateStore(dir); err == nil {
+				_ = st.Close()
+				t.Fatal("bad inventory accepted")
+			}
+			for _, s := range survivors {
+				if _, err := os.Lstat(s); err != nil {
+					t.Fatalf("cleanup before complete validation: %v", err)
+				}
+			}
+		})
+	}
+	// The valid counterpart opens and lists both owners.
+	dir := privateTestDir(t)
+	if err := os.Mkdir(filepath.Join(dir, stateProfilesDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, dir, stage)
+	put(t, dir, testPublishOwner(pubPath, stagePath))
+	st := testStateStore(t, dir)
+	if list, err := st.ownerRecords(); err != nil || len(list) != 2 {
+		t.Fatalf("valid linked inventory: %d %v", len(list), err)
+	}
+}
+
+// createOwner's publication linkage requires a stage-kind owner of the same
+// volume and FirstEpoch; replaceOwner cannot rename a record onto another key.
+func TestStateStoreLinkageAndKeyStability(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	stage := testStageOwner(filepath.Join(dir, "stage"))
+	stage.Stage = stage.Path
+	if err := st.createOwner(stage); err != nil {
+		t.Fatal(err)
+	}
+	pub := testPublishOwner(filepath.Join(dir, "pub"), stage.Path)
+	epoch := pub
+	epoch.FirstEpoch = 9
+	if err := st.createOwner(epoch); err == nil {
+		t.Fatal("publication linked another incarnation's stage")
+	}
+	if err := st.createOwner(pub); err != nil {
+		t.Fatal(err)
+	}
+	chained := testPublishOwner(filepath.Join(dir, "pub2"), pub.Path)
+	if err := st.createOwner(chained); err == nil {
+		t.Fatal("publication linked a publication")
+	}
+	moved := stage
+	moved.Path, moved.Stage = filepath.Join(dir, "moved"), filepath.Join(dir, "moved")
+	if err := st.replaceOwner(stage, moved); err == nil {
+		t.Fatal("replace moved a record to another path")
+	}
+	if names := dirNames(t, dir); len(names) != 3 {
+		t.Fatalf("refusals changed inventory: %v", names)
+	}
+	if _, found, _ := st.owner(moved.Path); found {
+		t.Fatal("replace created a record at another key")
+	}
+	movedPub := pub
+	movedPub.Path = filepath.Join(dir, "pub-moved")
+	if err := st.replaceOwner(pub, movedPub); err == nil {
+		t.Fatal("replace moved a publication to another path")
+	}
+	if _, found, _ := st.owner(movedPub.Path); found {
+		t.Fatal("replace created a publication at another key")
+	}
+	if st.records != 2 {
+		t.Fatalf("records %d", st.records)
+	}
+	// A stage with a linked publication is not retirable from any phase.
+	unboundPub := pub
+	if err := st.retireOwner(stage); err == nil {
+		t.Fatal("unbound stage retired under a linked publication")
+	}
+	if err := st.retireOwner(unboundPub); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.retireOwner(stage); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Retirement is limited to reserved_unbound and removing owners.
+func TestStateStoreRetireOnlyUnboundOrRemoving(t *testing.T) {
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	for _, phase := range []ownerPhase{phaseBound, phasePreparing, phaseReady, phaseRemoving} {
+		stage := testStageOwner(filepath.Join(dir, string(phase)))
+		stage.Stage = stage.Path
+		if err := st.createOwner(stage); err != nil {
+			t.Fatal(err)
+		}
+		next := testBound(stage)
+		next.Phase = phase
+		if err := st.replaceOwner(stage, next); err != nil {
+			t.Fatal(err)
+		}
+		err := st.retireOwner(next)
+		if (err == nil) != (phase == phaseRemoving) {
+			t.Errorf("retire %s: %v", phase, err)
+		}
+	}
+}
+
+// Store open and lifetime rules that need no root: unqualified sessions, a
+// closed bootstrap or a second store per lifetime lock refuse before touching
+// the directory; a failed open leaves the bootstrap reusable; a store refuses
+// everything once its bootstrap closes, and closing it frees the slot.
+func TestStateStoreOpenGuardsWithoutRoot(t *testing.T) {
+	dir := privateTestDir(t)
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	b := &pathBootstrap{state: f, lock: f, rootPath: "/r", bootID: testOwnerBoot, namespace: testOwnerNS}
+	qualified := func() *qualifiedSession {
+		return &qualifiedSession{bootstrap: b, profile: &validatedKubeletProfile{name: kubeletProfile135, root: "/r", namespace: testOwnerNS}}
+	}
+	for name, s := range map[string]*qualifiedSession{
+		"nil":             nil,
+		"no profile":      {bootstrap: b},
+		"other profile":   {bootstrap: b, profile: &validatedKubeletProfile{name: "kubernetes-v1.34.0", root: "/r", namespace: testOwnerNS}},
+		"other root":      {bootstrap: b, profile: &validatedKubeletProfile{name: kubeletProfile135, root: "/x", namespace: testOwnerNS}},
+		"other namespace": {bootstrap: b, profile: &validatedKubeletProfile{name: kubeletProfile135, root: "/r", namespace: mountNamespace{Device: 4, Inode: 1}}},
+	} {
+		if _, err := openStateStore(s); !errors.Is(err, errUnqualifiedPaths) {
+			t.Errorf("%s session: %v", name, err)
+		}
+	}
+	b.stateOpen = true
+	if _, err := openStateStore(qualified()); err == nil || !strings.Contains(err.Error(), "already open") {
+		t.Fatalf("second store under one lifetime lock: %v", err)
+	}
+	b.stateOpen = false
+	// Non-root: the directory lacks a root-owned lock, so open fails closed,
+	// creates nothing and leaves the slot free.
+	if _, err := openStateStore(qualified()); err == nil {
+		t.Fatal("store opened without a root-owned lifetime lock")
+	}
+	if b.stateOpen || len(dirNames(t, dir)) != 0 {
+		t.Fatalf("failed open left state: open=%v %v", b.stateOpen, dirNames(t, dir))
+	}
+	b.closed = true
+	if _, err := openStateStore(qualified()); !errors.Is(err, errStateClosed) {
+		t.Fatalf("open on closed bootstrap: %v", err)
+	}
+	b.closed = false
+
+	st := testStateStore(t, privateTestDir(t))
+	st.boot = b
+	b.stateOpen = true
+	b.closed = true
+	stage := testStageOwner("/s")
+	for name, op := range map[string]func() error{
+		"owner":   func() error { _, _, err := st.owner("/s"); return err },
+		"list":    func() error { _, err := st.ownerRecords(); return err },
+		"create":  func() error { return st.createOwner(stage) },
+		"profile": func() error { return st.putProfile(testProfile(progressNone)) },
+		"recover": st.recover,
+	} {
+		if err := op(); !errors.Is(err, errStateClosed) {
+			t.Errorf("%s after bootstrap close: %v", name, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if b.stateOpen {
+		t.Fatal("closing the store kept the lifetime slot")
+	}
+}
+
+func blockPair(t *testing.T, st *stateStore, dir string) (stage ownerRecord, pub ownerRecord, pin *pinnedPath, parent *os.File) {
+	t.Helper()
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = parent.Close() })
+	stage = testBound(testStageOwner(filepath.Join(dir, "staging")))
+	stage.Stage = stage.Path
+	stage.Capability = ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
+	if err := st.createOwner(stage); err != nil {
+		t.Fatal(err)
+	}
+	created, err := openBeneath(parent, "dev", unix.O_CREAT|unix.O_EXCL|unix.O_RDONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := statMountFile(created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub = testBound(testPublishOwner(filepath.Join(dir, "dev"), stage.Path))
+	pub.Capability = stage.Capability
+	pub.Created, pub.LeafDev, pub.LeafIno = true, id.Device.String(), id.Inode
+	if err := st.createOwner(pub); err != nil {
+		t.Fatal(err)
+	}
+	dup, err := duplicateFile(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin = &pinnedPath{path: pub.Path, base: "dev", parent: dup, created: created, identity: id}
+	t.Cleanup(func() { _ = pin.Close() })
+	return stage, pub, pin, parent
+}
+
+// A block publication's created leaf is a regular file: its witness is held and
+// removes exactly that file; a filesystem owner refuses a file witness, and a
+// block publication refuses a directory witness.
+func TestLeafWitnessTypeFollowsOwnerKind(t *testing.T) {
+	work := t.TempDir()
+	st := testStateStore(t, privateTestDir(t))
+	_, pub, pin, parent := blockPair(t, st, work)
+	fsLike := pub
+	fsLike.Capability = ownerCapability{AccessType: "mount", AccessMode: 1, FSType: "ext4", Flags: []string{"nodev", "nosuid"}}
+	if err := st.checkWitness(fsLike, pin.created); err == nil {
+		t.Fatal("filesystem publication accepted a regular-file witness")
+	}
+	if err := st.holdWitness(pub, pin); err != nil {
+		t.Fatal(err)
+	}
+	removing := pub
+	removing.Phase = phaseRemoving
+	if err := st.replaceOwner(pub, removing); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.removeWitnessedLeaf(removing, freshPin(t, parent, pub.Path)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(pub.Path); !os.IsNotExist(err) {
+		t.Fatalf("block leaf remains: %v", err)
+	}
+	dirLeaf, err := createLeafDir(parent, "dirleaf", openBeneath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirLeaf.Close()
+	id, _ := statMountFile(dirLeaf)
+	blockDir := removing
+	blockDir.LeafDev, blockDir.LeafIno = id.Device.String(), id.Inode
+	if err := st.checkWitness(blockDir, dirLeaf); err == nil {
+		t.Fatal("block publication accepted a directory witness")
+	}
+}
+
+// Witness preconditions: matching path, a created owner, the exact durable
+// record and a fresh pin that created nothing; any refusal preserves the leaf
+// and keeps a held witness. A store restart (witness lost) never rebuilds it:
+// a matching leaf found by name is preserved.
+func TestLeafWitnessPreconditionsAndRestart(t *testing.T) {
+	work := t.TempDir()
+	dir := privateTestDir(t)
+	st := testStateStore(t, dir)
+	r, pin, parent := witnessFixture(t, st, work)
+	defer pin.Close()
+	elsewhere := *pin
+	elsewhere.path = r.Path + "x"
+	if err := st.holdWitness(r, &elsewhere); err == nil {
+		t.Fatal("witness held for another path")
+	}
+	notCreated := testStageOwner(filepath.Join(work, "plain"))
+	notCreated.Stage = notCreated.Path
+	if err := st.createOwner(notCreated); err != nil {
+		t.Fatal(err)
+	}
+	plainPin := *pin
+	plainPin.path = notCreated.Path
+	if err := st.holdWitness(notCreated, &plainPin); err == nil {
+		t.Fatal("witness held for an owner without a created leaf")
+	}
+	// Even when it records the witness's own leaf identity, an owner that
+	// observed (not created) the leaf cannot take the creation witness.
+	observed := testStageOwner(filepath.Join(work, "observed"))
+	observed.Stage, observed.LeafDev, observed.LeafIno = observed.Path, r.LeafDev, r.LeafIno
+	if err := st.createOwner(observed); err != nil {
+		t.Fatal(err)
+	}
+	observedPin := *pin
+	observedPin.path = observed.Path
+	if err := st.holdWitness(observed, &observedPin); err == nil || pin.created == nil {
+		t.Fatalf("witness held for an owner that only observed the leaf: %v", err)
+	}
+	if err := st.holdWitness(r, pin); err != nil {
+		t.Fatal(err)
+	}
+	removing := r
+	removing.Phase = phaseRemoving
+	if err := st.replaceOwner(r, removing); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.removeWitnessedLeaf(r, freshPin(t, parent, r.Path)); !errors.Is(err, errStateConflict) {
+		t.Fatalf("stale record removal: %v", err)
+	}
+	creating := freshPin(t, parent, r.Path)
+	other, err := createLeafDir(parent, "other", openBeneath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creating.created = other
+	if err := st.removeWitnessedLeaf(removing, creating); err == nil {
+		t.Fatal("removal through a pin that created a leaf")
+	}
+	if err := st.removeWitnessedLeaf(removing, freshPin(t, parent, r.Path+"x")); err == nil {
+		t.Fatal("removal through a pin of another path")
+	}
+	if err := st.removeWitnessedLeaf(removing, &pinnedPath{path: r.Path, base: "leaf"}); err == nil {
+		t.Fatal("removal without a pinned parent")
+	}
+	if _, err := os.Stat(r.Path); err != nil || !st.heldWitness(r.Path) {
+		t.Fatalf("refusals lost the leaf or witness: %v %v", err, st.heldWitness(r.Path))
+	}
+	// Restart: the volatile witness is gone with the old store.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := testStateStore(t, dir)
+	if restarted.heldWitness(r.Path) {
+		t.Fatal("witness survived a restart")
+	}
+	if err := restarted.removeWitnessedLeaf(removing, freshPin(t, parent, r.Path)); !errors.Is(err, errNoLeafWitness) {
+		t.Fatalf("removal after restart: %v", err)
+	}
+	reopened, err := openBeneath(parent, "leaf", unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.holdWitness(removing, &pinnedPath{path: r.Path, base: "leaf", leaf: reopened}); err == nil {
+		t.Fatal("witness rebuilt from a reopened leaf")
+	}
+	_ = reopened.Close()
+	if _, err := os.Stat(r.Path); err != nil {
+		t.Fatalf("leaf not preserved after restart: %v", err)
+	}
+	if err := restarted.retireOwner(removing); err != nil {
+		t.Fatalf("residue-preserving retire: %v", err)
+	}
+	if _, err := os.Stat(r.Path); err != nil {
+		t.Fatalf("retire removed the preserved leaf: %v", err)
+	}
+}
+
+// Released witness: the leaf is preserved from then on, even though its
+// identity still matches the durable record.
+func TestLeafWitnessReleasedIsNeverReused(t *testing.T) {
+	work := t.TempDir()
+	st := testStateStore(t, privateTestDir(t))
+	r, pin, parent := witnessFixture(t, st, work)
+	defer pin.Close()
+	if err := st.holdWitness(r, pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.releaseWitness(r.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.releaseWitness(r.Path); err != nil {
+		t.Fatalf("second release: %v", err)
+	}
+	if err := st.holdWitness(r, pin); err == nil {
+		t.Fatal("released witness held again from the emptied pin")
+	}
+	removing := r
+	removing.Phase = phaseRemoving
+	if err := st.replaceOwner(r, removing); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.removeWitnessedLeaf(removing, freshPin(t, parent, r.Path)); !errors.Is(err, errNoLeafWitness) {
+		t.Fatalf("released leaf removal: %v", err)
+	}
+	if _, err := os.Stat(r.Path); err != nil {
+		t.Fatalf("released leaf removed: %v", err)
 	}
 }
