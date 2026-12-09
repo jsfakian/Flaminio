@@ -887,3 +887,15 @@ contract, with no Attach or credential.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6a | code+security | `c44c0a6` | `087cd594903f3b0503ecfe5887834b0028e201f4` | `control/csi/capability*.go`, `controller.go`, `controller_use_test.go` | complete; open R1-1…R1-3 |
+
+### U6a review round 2 — both focuses, incremental: clear
+
+Range `087cd59..a7cfeb25edbd6f827a78291f2cb7293cf1cbd09f` (round-1 fix: decisions.md and
+units.md records only). Sonnet, medium. Closed R1-1…R1-3 and Nit 2: the records match
+`admitOrdinary`, the controller's create checks and design.md's quiesced upgrade, and bind U7b
+in units.md. Refusing activation when SealedRaw filesystem volumes already exist is not
+required by the design. No new findings.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6a | code+security | `c44c0a6` | `a7cfeb25edbd6f827a78291f2cb7293cf1cbd09f` | `control/csi/capability*.go`, `controller.go`, `controller_use_test.go`, U6a records | complete; clear |
