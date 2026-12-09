@@ -589,3 +589,80 @@ Where the design and the bullets above are silent, U6a takes the narrowest fail-
   - Prepare errors pass through, including FailedPrecondition when Reserved/Started work refuses
     another target or the permanent use conflicts. Retrying Prepare on another endpoint is safe:
     a same-target retry keeps its epoch (79-U3-I2).
+
+## Node lifecycle (U6b)
+
+Where the design and the bullets above are silent, U6b takes the narrowest fail-closed option.
+`control/csi/node_lifecycle.go` (validation, stage, publish), `node_attach.go` (operation
+attach, one-shot initialization) and `node_cleanup.go` (unpublish, unstage) build the four RPCs
+on the U5 primitives, the U4 daemon operation commands and the U3b metadata methods.
+
+- **79-U6b-1 (activation gate):** one unexported field, `Node.lifecycle`, gates all four RPCs
+  together; nil keeps the pre-#79 lifecycle. It holds the qualified session, the open state
+  store and the seams (host primitives, control socket, metadata client). There is no exported
+  switch: U7b's qualified startup constructs it, in the same change that turns
+  `Controller.UseAuthority` on and deletes the pre-#79 lifecycle and the nil branch
+  (79-U6a-R1-1). Until then no build of this branch is deployed with filesystem volumes to keep.
+- **79-U6b-2 (serialization):** `Node.mu`, held for each whole RPC, is the per-volume exclusion
+  across a device-use snapshot and the action it authorizes (79-U5a-R2-5).
+- **79-U6b-3 (readonly raw block):** a block request whose effective readonly is set (the
+  request, reader-only mode or `ro`) is refused `FailedPrecondition` during validation, before
+  any state, daemon, metadata or mount call, at NodePublish and also at NodeStage (a reader-only
+  block stage could never be published). The primitive's own refusal stays a second gate.
+- **79-U6b-4 (lost replies):** credentials are never kept, in memory or on disk. A daemon
+  attach reply is never trusted; once an epoch is granted, the exact operation status is
+  queried first. A normal operation whose entry is absent takes a fresh `OnlyIfTarget` Attach
+  epoch under the same operation (an unbound epoch only rises). An initialization whose entry
+  is absent may only replay its exact Reserved credentials with the stored nonce equal to the
+  current challenge; otherwise `FailedPrecondition` and quiesced manual recovery. A lost
+  Reserve reply is recovered from the read-only `GetVolume` initialization state (operation,
+  node, epoch), then the same-process Reserve replay; no credentials come from the read.
+- **79-U6b-5 (unfinished initialization):** NodeUnstage, and retiring a previous boot's
+  record, refuse an initialization record (`FailedPrecondition`) until its incarnation is
+  ReadyFs by that operation or no longer exists (NotFound or another FirstEpoch). The record is
+  the only local intent for quiesced manual recovery.
+- **79-U6b-6 (error codes):** path traversal of a symlink or another mount, a non-directory
+  component or a wrong leaf type is `InvalidArgument`; a request path without the session's
+  exact mapping is `InvalidArgument` in all four RPCs (U7a supplies mappings for recorded
+  owners after API objects disappear); an unqualified session is `FailedPrecondition`. Other
+  inspection, pin, probe, format and native effect failures are `Internal`, and so is every
+  state store failure, after which the next RPC first runs the store's `recover()`. A busy
+  unmount, a changed or ended device lifetime, a stopping entry and an entry of another
+  operation are `FailedPrecondition`; a starting entry and daemon transport failures are
+  `Unavailable`. Metadata statuses pass through, except Unimplemented, which is
+  `FailedPrecondition` (coordinated upgrade).
+- **79-U6b-7 (unrecorded mounts):** effects are recorded before they need cleanup
+  (`preparing` with leaf evidence, then the mount). A verified mount whose ready record fails
+  to persist is rolled back at once from its in-memory evidence. If that also fails, or the
+  plugin crashed between the mount and the ready record, the mount has no recorded evidence: it
+  is never adopted, and all four RPCs refuse it `FailedPrecondition` until quiesced
+  reconciliation. An unverified effect with evidence is recorded first, then rolled back only
+  through `unmountOwned` against that record.
+- **79-U6b-8 (restart before effects):** a bound or preparing normal stage whose daemon
+  lifetime ended, with nothing mounted and no recorded mount, takes a new normal operation
+  (`reserved_unbound`, leaf evidence kept) and attaches again. With a mount or mount evidence
+  it is an unexplained live change. A bound initialization whose attachment ended needs manual
+  recovery (initialization contract).
+- **79-U6b-9 (previous boot):** a previous boot's record cannot own a live object. NodeStage and
+  NodePublish retire one at their own path (a stage's publications first), and NodeUnpublish and
+  NodeUnstage retire theirs, only while nothing is mounted at the path; otherwise
+  `FailedPrecondition`. Its created leaves have no witness and stay as residue.
+- **79-U6b-10 (mount namespace):** a current-boot record whose mount evidence names another
+  mount namespace is relocated only after its device lifetime passed the status/open/status
+  check and the live mount matches all recorded evidence (unique, childless, parent the kubelet
+  root mount, root, filesystem, VFS and super options, source inode and device); the new mount
+  ID and namespace are persisted. A rollback never relocates.
+- **79-U6b-11 (exact retries):** a ready stage or publication is checked locally (daemon
+  status/open/status of the recorded lifetime, and the recorded mount) without a metadata
+  read, and nothing is remounted. NodeStage's effective readonly comes from reader-only mode or
+  an `ro` flag, since the request has no readonly field.
+- **79-U6b-12 (initialization handoff):** after Finish (or a read-back ReadyFs for the same
+  operation), the held pin is closed, the private entry is conditionally detached with its
+  recorded lifetime (absent or a replacement is success), and its absence is persisted as a new
+  normal operation, which attaches with `use_profile` Ext4 under a fresh epoch and probes ext4
+  before mounting. The incarnation profile is written (mode, progress none) with the first
+  intent when absent; the started marker precedes Start and tool success precedes Finish.
+- **79-U6b-13 (daemon replies):** an operation status epoch must be canonical decimal. A
+  conditional detach refused as `identity: stale attachment`, or an operation status of another
+  operation, means this record's lifetime is gone: cleanup continues and the replacement is
+  untouched. Operation attach commands are sent once; their recovery is the status query.

@@ -36,6 +36,14 @@ type Node struct {
 	// Retain an issued epoch across lost socket replies and kubelet retries. The daemon
 	// revalidates the exact lifetime on every use; a new process challenge replaces it.
 	attachments map[string]*targetCredentials
+
+	// lifecycle is the ownership-checking stage/publish/unpublish/unstage lifecycle of
+	// docs/issues/79 (S1–S8), with its qualified session and open state store. It gates
+	// all four RPCs together. U7b's qualified startup sets it in the same change that
+	// turns Controller.UseAuthority on and deletes the pre-#79 lifecycle below, so no
+	// release has a separate switch (79-U6a-R1-1, 79-U6b-1). Until then it is nil and no
+	// build of this branch may be deployed with filesystem volumes to keep.
+	lifecycle *nodeLifecycle
 }
 
 type targetCredentials struct {
@@ -205,6 +213,9 @@ func attachError(volume string, err error) error {
 }
 
 func (n *Node) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+	if n.lifecycle != nil {
+		return n.stageOwned(ctx, req)
+	}
 	volume, staging, vc := req.GetVolumeId(), req.GetStagingTargetPath(), req.GetVolumeCapability()
 	if !domain.ValidID(volume) || staging == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and staging path are required")
@@ -261,6 +272,9 @@ func (n *Node) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequ
 }
 
 func (n *Node) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+	if n.lifecycle != nil {
+		return n.unstageOwned(ctx, req)
+	}
 	volume, staging := req.GetVolumeId(), req.GetStagingTargetPath()
 	if !domain.ValidID(volume) || staging == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and staging path are required")
@@ -291,6 +305,9 @@ func (n *Node) unmount(ctx context.Context, target string) error {
 }
 
 func (n *Node) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	if n.lifecycle != nil {
+		return n.publishOwned(ctx, req)
+	}
 	volume, staging, target, vc := req.GetVolumeId(), req.GetStagingTargetPath(), req.GetTargetPath(), req.GetVolumeCapability()
 	if !domain.ValidID(volume) || staging == "" || target == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id, staging and target paths are required")
@@ -347,6 +364,9 @@ func (n *Node) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolume
 }
 
 func (n *Node) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
+	if n.lifecycle != nil {
+		return n.unpublishOwned(ctx, req)
+	}
 	if !domain.ValidID(req.GetVolumeId()) || req.GetTargetPath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and target path are required")
 	}

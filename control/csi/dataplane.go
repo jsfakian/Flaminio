@@ -182,6 +182,10 @@ func (s ControlSocket) DetachDevice(ctx context.Context, expected DeviceIdentity
 	}
 	line := fmt.Sprintf("detach-device %s %s %d %d %d %s %d", expected.Volume, expected.BootUUID, expected.Instance, expected.Generation, expected.FirstEpoch, expected.Rdev, expected.Diskseq)
 	answer, err := s.command(ctx, line)
+	var reply controlError
+	if errors.As(err, &reply) && string(reply) == expected.Volume+": identity: stale attachment" {
+		return errStaleDetach
+	}
 	if err != nil {
 		return err
 	}
@@ -189,6 +193,118 @@ func (s ControlSocket) DetachDevice(ctx context.Context, expected DeviceIdentity
 		return errors.New("data plane: invalid conditional-detach reply")
 	}
 	return nil
+}
+
+// errStaleDetach is the daemon's refusal to detach a lifetime other than the expected
+// one: the volume's current entry is a replacement, left untouched (#15).
+var errStaleDetach = errors.New("data plane: conditional detach found another lifetime")
+
+// errStaleOperation: the volume's daemon entry belongs to another operation or
+// purpose. It is never adopted or detached by name (initialization contract).
+var errStaleOperation = errors.New("data plane: entry belongs to another attachment operation")
+
+// operationStatus is the reply of attachment-status or initialization-status: none,
+// starting, or bound with the entry's verified token epoch and complete #15 lifetime.
+type operationStatus struct {
+	State    string // "none", "starting" or "bound"
+	Epoch    uint64
+	Identity DeviceIdentity // bound only: state running or stopping
+}
+
+func validOperationArgs(volume, operation string) bool {
+	return domain.ValidID(volume) && domain.ValidInitializationOperation(operation)
+}
+
+// validOperand bounds one unpadded base64url credential operand (attach-operation and
+// attach-init accept at most 4096 bytes each).
+func validOperand(b []byte) bool {
+	return len(b) != 0 && base64.RawURLEncoding.EncodedLen(len(b)) <= 4096
+}
+
+// AttachOperation sends the operation-bound normal attach. Its device path reply is not
+// identity authority: callers query the exact operation status before any effect.
+func (s ControlSocket) AttachOperation(ctx context.Context, volume, operation string, token, handoff []byte) (string, error) {
+	if !validOperationArgs(volume, operation) || !validOperand(token) || len(handoff) != captoken.HandoffLen {
+		return "", errors.New("data plane: valid volume, operation, bounded token and 134-byte handoff are required")
+	}
+	line := "attach-operation " + volume + " " + operation + " " + base64.RawURLEncoding.EncodeToString(token) + " " + base64.RawURLEncoding.EncodeToString(handoff)
+	return s.operationAttach(ctx, line)
+}
+
+// AttachInitialization sends the private initialization attach (attach-init).
+func (s ControlSocket) AttachInitialization(ctx context.Context, volume, operation string, ticket, token, handoff []byte) (string, error) {
+	if !validOperationArgs(volume, operation) || !validOperand(ticket) || !validOperand(token) || len(handoff) != captoken.HandoffLen {
+		return "", errors.New("data plane: valid volume, operation, bounded ticket and token and 134-byte handoff are required")
+	}
+	line := "attach-init " + volume + " " + operation + " " + base64.RawURLEncoding.EncodeToString(ticket) + " " +
+		base64.RawURLEncoding.EncodeToString(token) + " " + base64.RawURLEncoding.EncodeToString(handoff)
+	return s.operationAttach(ctx, line)
+}
+
+// operationAttach sends one command and never replays it: a lost reply is recovered
+// by the exact operation status, not by resending credentials blindly.
+func (s ControlSocket) operationAttach(ctx context.Context, line string) (string, error) {
+	dev, err := s.command(ctx, line)
+	if err == nil && !validUblkPath(dev) {
+		return "", deviceError{dev, "not a canonical ublk device path"}
+	}
+	return dev, err
+}
+
+// OperationStatus queries the exact operation's entry: attachment-status for a normal
+// operation, initialization-status for a private initialization one.
+func (s ControlSocket) OperationStatus(ctx context.Context, volume, operation string, purpose operationPurpose) (operationStatus, error) {
+	if !validOperationArgs(volume, operation) {
+		return operationStatus{}, errors.New("data plane: invalid volume or operation")
+	}
+	command := "attachment-status"
+	switch purpose {
+	case purposeNormal:
+	case purposeInitialization:
+		command = "initialization-status"
+	default:
+		return operationStatus{}, errors.New("data plane: unknown operation purpose")
+	}
+	answer, err := s.command(ctx, command+" "+volume+" "+operation)
+	var reply controlError
+	if errors.As(err, &reply) && string(reply) == volume+": stale attachment operation or purpose" {
+		return operationStatus{}, errStaleOperation
+	}
+	if err != nil {
+		return operationStatus{}, err
+	}
+	return parseOperationStatus(volume, operation, answer)
+}
+
+func parseOperationStatus(volume, operation, answer string) (operationStatus, error) {
+	if len(answer) > 4095 || !validOperationArgs(volume, operation) {
+		return operationStatus{}, errors.New("data plane: invalid operation status")
+	}
+	if answer == "none" {
+		return operationStatus{State: "none"}, nil
+	}
+	bad := func() (operationStatus, error) {
+		return operationStatus{}, fmt.Errorf("data plane: invalid operation status %q", answer)
+	}
+	f := strings.SplitN(answer, " ", 4)
+	if len(f) < 3 || f[1] != operation || (f[0] == "starting") != (len(f) == 3) {
+		return bad()
+	}
+	epoch, err := decimal(f[2], 64)
+	if err != nil || epoch == 0 || strconv.FormatUint(epoch, 10) != f[2] {
+		return bad()
+	}
+	switch f[0] {
+	case "starting":
+		return operationStatus{State: "starting", Epoch: epoch}, nil
+	case "bound":
+		id, err := parseDeviceInfo(volume, f[3])
+		if err != nil || id.State == "starting" || id.Device == "" {
+			return bad()
+		}
+		return operationStatus{State: "bound", Epoch: epoch, Identity: id}, nil
+	}
+	return bad()
 }
 
 var errLegacyDeviceInfo = errors.New("data plane: legacy device-info usage")
