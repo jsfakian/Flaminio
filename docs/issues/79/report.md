@@ -835,3 +835,17 @@ no evidence (R1-1).
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5c | code+security | `8280e9c` | `5947bc1e6c816eb5e6fe21e601d78160acb3b3b4` | `control/csi/mount_native*.go`, `mount_linux*.go`, `mount_other.go`, `mount.go` seam | complete; open R1-1…R1-3 |
+
+### U5c review round 2 — both focuses, incremental: clear
+
+Range `5947bc1..ff8aeca8ffb1b76baeb27967b5adf865491eaf84` (round-1 fix), `control/csi/` plus
+decisions.md. Sonnet, medium. Closed R1-1…R1-3 and Nits 1–5; each regression test fails on the
+pre-fix code. Post-unlock verification matches only a unique, identity-checked mount (foreign
+replacement in the gap is the accepted 79-U5c-8 residual); a killed tool can never read as
+success. No new finding of Low or worse; Nits: the runner passing the mount env and a real
+exit-races-kill are not exercised (U7b's image test covers the first); U6 must cross-reference
+the errUnverifiedMount evidence contract (added to units.md). Root-gated tests have not run.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5c | code+security | `8280e9c` | `ff8aeca8ffb1b76baeb27967b5adf865491eaf84` | `control/csi/mount_native*.go`, `mount_linux*.go`, `mount_other.go`, `mount.go` seam | complete; clear |

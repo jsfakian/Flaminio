@@ -17,7 +17,7 @@ Completed coverage carries forward through later integration; no aggregate re-re
 | U4 | Engine/daemon operation-bound attachment/status and initialization admission, authoritative metadata reads, direct socket validation/fuzz vectors | S1/S2/S7; #15 full tuple and conditional detach; #83 nonce/run-mark constraints; no ordinary public init attachment | complete: code/security R2 clear; R1-1 fixed; lint/test/contracts/native normal+race pass |
 | U5a | CSI pinned paths, bootstrap/session types, strict mount inspection/complete device-use snapshots and held-device/conditional-detach foundations | S1/S2/S6/S7; exact profile mapping, no-follow parents, bounded kernel evidence; no lifecycle activation | complete: independent tests; I1 and R1–R3 fixed; code/security R4 clear; root-gated tests not yet run |
 | U5b | Durable owner/incarnation-profile store, strict schemas, fsync/flock and original leaf-witness bookkeeping | S2/S3/S6/S7; exact path phases and monotonic corroborating init progress; no cached grant | complete: independent tests; R1 fixed; code/security R2 clear; root-gated tests not yet run |
-| U5c | Native detached mount/attributes/move, held-FD tool execution, private pinned probe error contract and normal unmount primitives | S3–S7; qualified session, verified sources, complete error-distinguishing probe, close mount-root references, no lazy/force | pending |
+| U5c | Native detached mount/attributes/move, held-FD tool execution, private pinned probe error contract and normal unmount primitives | S3–S7; qualified session, verified sources, complete error-distinguishing probe, close mount-root references, no lazy/force | complete: independent tests; R1 fixed; code/security R2 clear; root-gated tests not yet run |
 | U6a | Capability normalization and controller create/profile/prepare integration | S1/S3–S5; immutable profile identity, supported single-node mode table and target placement | pending |
 | U6b | Complete coherent node stage/publish/unpublish/unstage recovery and consumed Go operation clients | S1–S8; every crash boundary, one-shot format, exact retry/cleanup and readonly-block interim refusal | pending; activate all four lifecycle RPCs together |
 | U7a | Production kubelet-profile/inventory/live API validation, exact mapping and admission/RBAC policy | Accepted cleanup appendix; qualified v1.35.0, protected identities, minimum read-only API scope | pending |
@@ -40,5 +40,13 @@ Completed coverage carries forward through later integration; no aggregate re-re
   use global BLKROSET or claim that release gate is resolved.
 - Shared deployment remains subject to ADR 0020 physical-clock admission. Independent owned
   disposable image/mount checks must be distinguished from full admitted-node qualification.
+
+- U6 consumes the U5 primitives' settled contracts (decisions 79-U5a-*, 79-U5b-*, 79-U5c-*):
+  derive effective readonly as request OR reader-only before calling them; treat
+  `errUnattributedHolder` as in use (refuse, never retry silently or proceed); treat
+  `errUnverifiedMount` with evidence as untrusted and roll back only through `unmountOwned`'s
+  recorded-evidence comparison; create owners reserved_unbound and move phases forward only;
+  publications inherit their stage's operation; hold a per-volume exclusion across a device-use
+  snapshot and the action it authorizes.
 
 Progress, test evidence, findings and exact review checkpoints are recorded in `report.md`.
