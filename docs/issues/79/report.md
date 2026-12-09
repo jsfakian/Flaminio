@@ -864,3 +864,26 @@ error mapping, and the create-profile retry matrix. 38 mutations: 34 killed, 4 e
 production finding. For U7b's release notes: with the flag still off, mount flags outside the
 allowlist (for example StorageClass `mountOptions: [discard]`), `ro`+`rw`, two atime modes,
 any `volume_mount_group` and mixed block/filesystem requests are now refused.
+
+### U6a review round 1 — both focuses (one reviewer; control/csi is not a safety path)
+
+Range `c44c0a6..087cd594903f3b0503ecfe5887834b0028e201f4`, `control/csi/` (source a21a923 and
+independent tests 087cd59). Built-in code-review at medium plus repo rules; default model.
+New: 1 Medium, 2 Low, 2 Nits; all fixes are records, no code. Not clear. Judgements: the
+default-off flag is the right gate and nothing security-relevant depends on it (issuance gates
+live in the U3b service); the new refusals are design-mandated except the `volume_mount_group`
+refusal, which fails closed; the narrow single-node reading is CSI's own; prepare() matches the
+contract, with no Attach or credential.
+
+- **R1-1 (Medium):** the flag-off path is wire-identical but not outcome-identical: the U3b
+  service seals Unknown to Raw at the first ordinary admission, so filesystem volumes published
+  by a flag-off build are permanently SealedRaw and fail after activation.
+- **R1-2 (Low):** CreateVolume retries crossing activation, or meeting legacy headers, get
+  AlreadyExists (or Internal from a service that drops `use_profile`) and orphan the volume.
+- **R1-3 (Low):** the requests refused with the flag off were recorded only in report prose.
+- **Nits:** prepare's pre-check uses only the create profile while Validate falls back to the
+  sealed one (both end FailedPrecondition); `checkPublication` has no caller until U6b.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6a | code+security | `c44c0a6` | `087cd594903f3b0503ecfe5887834b0028e201f4` | `control/csi/capability*.go`, `controller.go`, `controller_use_test.go` | complete; open R1-1…R1-3 |

@@ -524,7 +524,16 @@ Where the design and the bullets above are silent, U6a takes the narrowest fail-
   attaches with an ordinary Attach that sends no profile, so it would refuse FreshFs and ReadyFs
   volumes (Unknown is admitted as Raw). Turning the flag on before U6b/U7b would therefore break
   filesystem staging. While off, the controller sends no profile and publishes with
-  `Attach(UnlessTarget)` exactly as before.
+  `Attach(UnlessTarget)`, the same requests as before.
+  - **Seal consequence (79-U6a-R1-1):** the same wire is not the same outcome. The U3b service
+    seals an Unknown volume Raw at its first ordinary admission (`admitOrdinary`), and both the
+    flag-off controller and today's node attach without a profile. So any filesystem volume
+    published by a build with U3b and the flag off is permanently SealedRaw, and after
+    activation its ControllerPublish fails FailedPrecondition with no reset. Therefore no
+    release or deployment may run the U3b metadata service with the controller flag or the node
+    lifecycle off, and the flag never becomes an operator toggle that defaults to off. #79 ships
+    whole, activated by U7b; an intermediate build of this branch is not deployed to a cluster
+    with filesystem volumes it needs to keep.
 - **79-U6a-2 (normalization):** normalization runs whether or not the gate is on, in
   CreateVolume, ControllerPublish and ValidateVolumeCapabilities. It is input validation with no
   dependency on the node. Node RPCs keep `checkCapabilities` until U6b. The result is the store's
@@ -541,6 +550,13 @@ Where the design and the bullets above are silent, U6a takes the narrowest fail-
     would otherwise be ignored.
   - Refusals are InvalidArgument and do not echo flag text, which may carry secrets or control
     bytes.
+  - **Upgrade item (79-U6a-R1-3):** these refusals apply with the flag off too, in CreateVolume
+    (StorageClass `mountOptions`), ControllerPublish (PV `mountOptions`) and Validate. After
+    upgrade, a PV or StorageClass with a non-allowlisted flag (for example `discard`,
+    `data=ordered`, `errors=remount-ro`), `ro`+`rw`, two atime modes, `rw` under readonly, a
+    `volume_mount_group` or a mixed block/filesystem request is refused. The repo's StorageClass
+    sets no `mountOptions`. U7b's release and upgrade notes must list these; whether `discard`
+    joins the allowlist is a design change, not U6a's.
 - **79-U6a-3 (publication table):** `checkPublication` applies the CSI single-node table to a
   publication at a new path, for U6b. The publication keeps its stage's access type, fs_type and
   mode. Only SINGLE_NODE_MULTI_WRITER admits more than one publication, and only when all of
@@ -557,6 +573,13 @@ Where the design and the bullets above are silent, U6a takes the narrowest fail-
     first admission seals.
   - CreateVolume, gate on or off, requires the reply's create profile to equal the one sent;
     otherwise it returns Internal.
+  - **Activation hazard (79-U6a-R1-2):** the create profile is part of the immutable create
+    identity, so a CreateVolume retry that crosses activation (created Unknown with the flag
+    off, retried Ext4/Raw with it on), or meets a legacy header, gets AlreadyExists; a metadata
+    service that drops `use_profile` yields Internal on every retry. The PVC never binds and,
+    with no PV, nothing deletes the volume. Correct under the identity rule; U7b's activation
+    procedure quiesces in-flight CreateVolume and upgrades the metadata service first, and a
+    volume left this way needs operator deletion.
 - **79-U6a-5 (Prepare call):** a read-only GetVolume supplies FirstEpoch.
   - FirstEpoch 0 is FailedPrecondition, since legacy volumes need the quiesced upgrade.
   - An Unimplemented Prepare is FailedPrecondition (coordinated upgrade), like CheckCreateVolume.

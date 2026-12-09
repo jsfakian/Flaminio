@@ -49,4 +49,16 @@ Completed coverage carries forward through later integration; no aggregate re-re
   publications inherit their stage's operation; hold a per-volume exclusion across a device-use
   snapshot and the action it authorizes.
 
+- U6b wires `checkPublication` (79-U6a-3) into NodePublish.
+- U7b activation is all or nothing (79-U6a-R1-1): no release or deployment runs the U3b
+  metadata service with `Controller.UseAuthority` or the U6b node lifecycle off, since
+  filesystem volumes published that way are sealed Raw for good; the flag is not an operator
+  toggle that defaults to off. Do not deploy intermediate builds of this branch to a cluster with
+  filesystem volumes to keep.
+- U7b's activation procedure quiesces in-flight CreateVolume and upgrades the metadata service
+  before turning the controller flag on (79-U6a-R1-2).
+- U7b's release and upgrade notes list the requests now refused even with the flag off
+  (79-U6a-R1-3): non-allowlisted mount flags such as `discard`, `ro`+`rw`, two atime modes, `rw`
+  under readonly, any `volume_mount_group`, mixed block/filesystem requests.
+
 Progress, test evidence, findings and exact review checkpoints are recorded in `report.md`.
