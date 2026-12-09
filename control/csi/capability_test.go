@@ -1,11 +1,15 @@
 package csi
 
 import (
+	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/flaminio/flaminio/meta/domain"
 )
@@ -178,4 +182,247 @@ func TestCheckPublicationModeTable(t *testing.T) {
 	if err := checkPublication(stage, []ownerCapability{norm(snmw, false, false, "noexec")}, norm(snmw, false, true, "noatime")); err != nil {
 		t.Fatalf("multi-writer publications differ only in flags and readonly: %v", err)
 	}
+}
+
+// independentAllowlist is the design's flag list (design, Inputs and pinned paths), kept
+// apart from the production map so a widened allowlist fails here.
+var independentAllowlist = []string{"nodev", "nodiratime", "noatime", "noexec", "nosuid", "relatime", "ro", "rw", "strictatime"}
+
+// S5 (design Tests): block/fs x every supported mode x Readonly x ro/rw. Effective readonly is
+// request OR reader-only OR an ro flag; an explicit rw under effective readonly is refused.
+func TestNormalizeCapabilityAccessMatrix(t *testing.T) {
+	modes := []csi.VolumeCapability_AccessMode_Mode{
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER, csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
+	}
+	for _, mode := range modes {
+		reader := mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
+		for _, readonly := range []bool{false, true} {
+			// Block carries no flags: always accepted, ro by request or mode alone.
+			c, ro, err := normalizeCapability(modeCap(mode, true), readonly)
+			if err != nil || ro != (readonly || reader) || c.AccessType != "block" || c.FSType != "" || c.Flags == nil || len(c.Flags) != 0 {
+				t.Fatalf("block %s readonly=%v: %+v ro=%v %v", mode, readonly, c, ro, err)
+			}
+			if err := c.validate(ro); err != nil {
+				t.Fatalf("block %s readonly=%v: store refuses %v", mode, readonly, err)
+			}
+			for _, flag := range []string{"", "ro", "rw"} {
+				var flags []string
+				if flag != "" {
+					flags = []string{flag}
+				}
+				effective := readonly || reader || flag == "ro"
+				c, ro, err := normalizeCapability(modeCap(mode, false, flags...), readonly)
+				name := fmt.Sprintf("fs %s readonly=%v flag=%q", mode, readonly, flag)
+				if flag == "rw" && effective {
+					wantCode(t, name, err, codes.InvalidArgument)
+					continue
+				}
+				want := append([]string{"nodev", "nosuid"}, flags...)
+				slices.Sort(want)
+				if err != nil || ro != effective || c.AccessType != "mount" || c.FSType != "ext4" || c.AccessMode != uint32(mode) || !slices.Equal(c.Flags, want) {
+					t.Fatalf("%s: %+v ro=%v %v; want flags %v ro=%v", name, c, ro, err, want, effective)
+				}
+				if err := c.validate(ro); err != nil {
+					t.Fatalf("%s: store refuses %v", name, err)
+				}
+			}
+		}
+	}
+}
+
+// Every flag outside the design's allowlist is refused alone; every allowlisted flag is
+// accepted alone and lands in the canonical sorted set with nosuid,nodev.
+func TestNormalizeCapabilityAllowlistExact(t *testing.T) {
+	writer := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	for _, f := range independentAllowlist {
+		c, ro, err := normalizeCapability(modeCap(writer, false, f), false)
+		want := slices.Compact(slices.Sorted(slices.Values([]string{f, "nodev", "nosuid"})))
+		if err != nil || !slices.Equal(c.Flags, want) || ro != (f == "ro") {
+			t.Fatalf("allowlisted %q: %+v ro=%v %v", f, c, ro, err)
+		}
+	}
+	for _, f := range []string{
+		"suid", "dev", "exec", "atime", "diratime", "lazytime", "nolazytime", "sync", "async", "dirsync",
+		"remount", "bind", "rbind", "move", "loop", "defaults", "auto", "noauto", "user", "users", "owner",
+		"mand", "nomand", "iversion", "noiversion", "silent", "loud", "discard", "nodelalloc", "noload",
+		"errors=remount-ro", "uid=0", "context=x", "ro=1", "RO", "Rw", "noexec ", "\tnoexec", "no exec",
+		"noexec,ro", ",", "-o", "--", "x-mount.mkdir", "nosuid\x00", "nodev\r", "noatime ", "ｒｏ",
+	} {
+		_, _, err := normalizeCapability(modeCap(writer, false, f), false)
+		wantCode(t, fmt.Sprintf("flag %q", f), err, codes.InvalidArgument)
+	}
+}
+
+// Every subset of the allowlist, in any order and with duplicates: accepted exactly when it
+// holds neither ro with rw nor two atime modes; the result is the sorted unique set plus
+// nosuid,nodev, independent of input order, accepted by the store and idempotent.
+func TestNormalizeCapabilitySubsetsCanonical(t *testing.T) {
+	writer := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	atime := map[string]bool{"noatime": true, "relatime": true, "strictatime": true}
+	for mask := 0; mask < 1<<len(independentAllowlist); mask++ {
+		var set []string
+		n := 0
+		for i, f := range independentAllowlist {
+			if mask&(1<<i) != 0 {
+				set = append(set, f)
+				if atime[f] {
+					n++
+				}
+			}
+		}
+		refuse := slices.Contains(set, "ro") && slices.Contains(set, "rw") || n > 1
+		want := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(set), "nodev", "nosuid"))))
+		reversed := slices.Clone(set)
+		slices.Reverse(reversed)
+		// Reversed and doubled input must give the same result.
+		for _, in := range [][]string{set, append(reversed, set...)} {
+			c, ro, err := normalizeCapability(modeCap(writer, false, in...), false)
+			if refuse {
+				wantCode(t, fmt.Sprintf("%v", in), err, codes.InvalidArgument)
+				continue
+			}
+			if err != nil || !slices.Equal(c.Flags, want) || ro != slices.Contains(set, "ro") {
+				t.Fatalf("%v: %+v ro=%v %v, want %v", in, c, ro, err, want)
+			}
+			if err := c.validate(ro); err != nil {
+				t.Fatalf("%v: store refuses %v", in, err)
+			}
+			c2, ro2, err := normalizeCapability(modeCap(writer, false, c.Flags...), ro)
+			if err != nil || ro2 != ro || !slices.Equal(c2.Flags, c.Flags) || c2.AccessType != c.AccessType || c2.FSType != c.FSType || c2.AccessMode != c.AccessMode {
+				t.Fatalf("%v: not idempotent: %+v ro=%v %v", in, c2, ro2, err)
+			}
+		}
+	}
+}
+
+// fs_type is exactly "" or "ext4"; malformed shapes are refused; block stores an empty JSON
+// list, which the store requires, and no filesystem type.
+func TestNormalizeCapabilityShapes(t *testing.T) {
+	writer := &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}
+	for _, fs := range []string{"ext4 ", " ext4", "Ext4", "ext3", "ext2", "ext4\x00", "xfs", "btrfs", "ext4,ro", "auto"} {
+		_, _, err := normalizeCapability(mountCap(fs), false)
+		wantCode(t, fmt.Sprintf("fs %q", fs), err, codes.InvalidArgument)
+	}
+	for name, vc := range map[string]*csi.VolumeCapability{
+		"nil mount":   {AccessMode: writer, AccessType: &csi.VolumeCapability_Mount{}},
+		"nil block":   {AccessMode: writer, AccessType: &csi.VolumeCapability_Block{}},
+		"no mode":     {AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
+		"group gid":   {AccessMode: writer, AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{VolumeMountGroup: "0"}}},
+		"group noise": {AccessMode: writer, AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4", VolumeMountGroup: " "}}},
+	} {
+		_, _, err := normalizeCapability(vc, false)
+		wantCode(t, name, err, codes.InvalidArgument)
+	}
+	c, _, err := normalizeCapability(blockCap(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(c)
+	if err != nil || string(b) != `{"access_type":"block","access_mode":1,"fs_type":"","flags":[]}` {
+		t.Fatalf("block capability JSON %s %v", b, err)
+	}
+}
+
+// S1/design "No secret logging": a refusal never carries the refused flag's text, a
+// filesystem type or control bytes back to the caller.
+func TestNormalizeCapabilityErrorsDoNotEchoInput(t *testing.T) {
+	writer := csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
+	for _, x := range []struct {
+		vc     *csi.VolumeCapability
+		secret string
+	}{
+		{modeCap(writer, false, "password=hunter2SECRET"), "hunter2SECRET"},
+		{modeCap(writer, false, "noexec", "x-SECRET-token"), "SECRET"},
+		{modeCap(writer, false, "noexec\nINJECTED line"), "INJECTED"},
+		{modeCap(writer, false, "\x1b[31mESCAPE"), "ESCAPE"},
+		{mountCap("SECRETfs"), "SECRETfs"},
+		{&csi.VolumeCapability{AccessMode: &csi.VolumeCapability_AccessMode{Mode: writer},
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{VolumeMountGroup: "SECRETgroup"}}}, "SECRETgroup"},
+	} {
+		_, _, err := normalizeCapability(x.vc, false)
+		wantCode(t, x.secret, err, codes.InvalidArgument)
+		msg := status.Convert(err).Message()
+		if strings.Contains(msg, x.secret) || strings.ContainsFunc(msg, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			t.Fatalf("refusal echoes input: %q", msg)
+		}
+	}
+}
+
+// Requests mixing block and filesystem access in any position are refused; access modes may
+// differ within one access type, which keeps a single profile.
+func TestRequestProfileMixedPositions(t *testing.T) {
+	ro, multi := csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY, csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER
+	fs := []*csi.VolumeCapability{mountCap(""), modeCap(ro, false, "ro"), modeCap(multi, false, "noexec")}
+	for i := range len(fs) + 1 {
+		mixed := slices.Insert(slices.Clone(fs), i, blockCap())
+		if p, err := requestProfile(mixed); status.Code(err) != codes.InvalidArgument || p != domain.UseProfileUnknown {
+			t.Fatalf("block at %d: %v %v", i, p, err)
+		}
+	}
+	if p, err := requestProfile(fs); err != nil || p != domain.UseProfileExt4 {
+		t.Fatalf("fs modes: %v %v", p, err)
+	}
+	if p, err := requestProfile([]*csi.VolumeCapability{modeCap(ro, true), blockCap(), modeCap(multi, true)}); err != nil || p != domain.UseProfileRaw {
+		t.Fatalf("block modes: %v %v", p, err)
+	}
+	if _, err := requestProfile([]*csi.VolumeCapability{mountCap(""), nil}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("nil entry: %v", err)
+	}
+	if _, err := requestProfile([]*csi.VolumeCapability{}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("empty list: %v", err)
+	}
+}
+
+// 79-U6a-3, exhaustively: stage block/fs x mode, up to three recorded publications of any
+// mode, a next publication of any mode and access type.
+func TestCheckPublicationExhaustive(t *testing.T) {
+	modes := []uint32{1, 2, 6, 7}
+	capOf := func(block bool, mode uint32) ownerCapability {
+		if block {
+			return ownerCapability{AccessType: "block", AccessMode: mode, Flags: []string{}}
+		}
+		return ownerCapability{AccessType: "mount", AccessMode: mode, FSType: "ext4", Flags: []string{"nodev", "nosuid"}}
+	}
+	var lists [][]uint32
+	lists = append(lists, nil)
+	for n := 1; n <= 3; n++ {
+		var grow func(prefix []uint32)
+		grow = func(prefix []uint32) {
+			if len(prefix) == n {
+				lists = append(lists, slices.Clone(prefix))
+				return
+			}
+			for _, m := range modes {
+				grow(append(prefix, m))
+			}
+		}
+		grow(nil)
+	}
+	for _, stageBlock := range []bool{false, true} {
+		for _, stageMode := range modes {
+			stage := capOf(stageBlock, stageMode)
+			for _, list := range lists {
+				existing := make([]ownerCapability, 0, len(list))
+				for _, m := range list {
+					existing = append(existing, capOf(stageBlock, m))
+				}
+				for _, nextBlock := range []bool{false, true} {
+					for _, nextMode := range modes {
+						allMulti := !slices.ContainsFunc(list, func(m uint32) bool { return m != 7 })
+						ok := nextBlock == stageBlock && nextMode == stageMode && (len(list) == 0 || nextMode == 7 && allMulti)
+						err := checkPublication(stage, existing, capOf(nextBlock, nextMode))
+						if ok != (err == nil) || err != nil && status.Code(err) != codes.FailedPrecondition {
+							t.Fatalf("stage block=%v mode %d, existing %v, next block=%v mode %d: %v", stageBlock, stageMode, list, nextBlock, nextMode, err)
+						}
+					}
+				}
+			}
+		}
+	}
+	// The filesystem type is part of the stage's identity even when the rest matches.
+	stage := capOf(false, 7)
+	other := stage
+	other.FSType = "xfs"
+	wantCode(t, "fs type differs", checkPublication(stage, nil, other), codes.FailedPrecondition)
 }

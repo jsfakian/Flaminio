@@ -849,3 +849,18 @@ the errUnverifiedMount evidence contract (added to units.md). Root-gated tests h
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U5c | code+security | `8280e9c` | `ff8aeca8ffb1b76baeb27967b5adf865491eaf84` | `control/csi/mount_native*.go`, `mount_linux*.go`, `mount_other.go`, `mount.go` seam | complete; clear |
+
+### U6a — capability normalization and the controller's profile and Prepare path
+
+Source commit `a21a9236f13533dec0bef1044e7ec4d35a31d45e` adds `control/csi/capability.go`, the
+controller changes behind the default-off `Controller.UseAuthority` (79-U6a-1: today's node
+attaches without a profile, so U7b enables it with U6b) and decisions 79-U6a-1…5. Capability
+validation is on regardless of the flag.
+
+Independent tests (capability_test.go, controller_use_test.go): the access matrix, the exact
+allowlist and all 512 flag subsets, refusals with zero metadata RPCs on every path, the
+flag-off wire format (the same test also passes at pre-U6a `c44c0a6`), the Prepare wire and
+error mapping, and the create-profile retry matrix. 38 mutations: 34 killed, 4 equivalent. No
+production finding. For U7b's release notes: with the flag still off, mount flags outside the
+allowlist (for example StorageClass `mountOptions: [discard]`), `ro`+`rw`, two atime modes,
+any `volume_mount_group` and mixed block/filesystem requests are now refused.
