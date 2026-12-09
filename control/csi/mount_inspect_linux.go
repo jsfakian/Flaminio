@@ -177,7 +177,9 @@ func inspectMounts(b *pathBootstrap, target string, read func(*pathBootstrap) (M
 			return i, errors.Join(statErr, closeErr)
 		}
 		if st.Mode&os.ModeSymlink != 0 {
-			return i, errors.New("symlink inspection target")
+			// ELOOP, as a no-follow traversal reports a symlink: the caller's
+			// InvalidArgument (79-U6b-6, 79-U6b-I3).
+			return i, fmt.Errorf("symlink inspection target: %w", unix.ELOOP)
 		}
 		i.Stat = &st
 		if len(i.Matches) == 1 {

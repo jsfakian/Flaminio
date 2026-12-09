@@ -293,6 +293,16 @@ func (l *nodeLifecycle) stage(ctx context.Context, q lifecycleRequest) error {
 		if err := l.preflight(q, 0, nil); err != nil {
 			return err
 		}
+		// Then the path's live state, before any intent, grant or attach (S1;
+		// 79-U6b-I2): a wrong leaf type or any mount there is refused now, and
+		// prepareStage checks again once the device is held.
+		insp, err := l.inspect(q.path, q.kind, q.block())
+		if err != nil {
+			return err
+		}
+		if mounted(insp) {
+			return status.Error(codes.FailedPrecondition, "stage path has a mount no record owns")
+		}
 	}
 	v, first, err := l.volume(ctx, q.volume)
 	if err != nil {
@@ -594,7 +604,7 @@ func (l *nodeLifecycle) checkReadyStage(ctx context.Context, rec ownerRecord) er
 	if rec.block() {
 		return nil
 	}
-	_, _, err = l.currentMount(rec, true)
+	_, _, err = l.readyMount(rec)
 	return err
 }
 
@@ -689,7 +699,7 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 		if !sameTuple(rec, stage) {
 			return status.Error(codes.FailedPrecondition, "publication's device lifetime differs from its stage's")
 		}
-		_, _, err := l.currentMount(rec, true)
+		_, _, err := l.readyMount(rec)
 		return err
 	case phaseReservedUnbound:
 		next := withTuple(rec, id)
@@ -722,7 +732,7 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 	if q.block() {
 		ev, err = l.ops.bindBlockPublication(l.session, leaf, pin, id, q.capability, q.readonly)
 	} else {
-		_, stageEv, serr := l.currentMount(stage, true)
+		_, stageEv, serr := l.readyMount(stage)
 		if serr != nil {
 			return serr
 		}
@@ -921,6 +931,18 @@ func (l *nodeLifecycle) currentMount(rec ownerRecord, relocate bool) (ownerRecor
 	}
 	slog.Info("relocated mount evidence to the current mount namespace", "path", rec.Path, "volume", rec.Volume)
 	return next, ev, nil
+}
+
+// readyMount is currentMount for a ready record, whose mount must be there: its
+// absence (a rolled-back mount whose ready record still became durable, or one removed
+// behind the plugin) is refused, never remounted; the record's own NodeUnpublishVolume or
+// NodeUnstageVolume cleans it up (79-U6b-11, 79-U6b-I1).
+func (l *nodeLifecycle) readyMount(rec ownerRecord) (ownerRecord, mountEvidence, error) {
+	rec, ev, err := l.currentMount(rec, true)
+	if errors.Is(err, errNotMounted) {
+		return rec, ev, status.Errorf(codes.FailedPrecondition, "%s path lost its recorded mount; its record must be cleaned up first", rec.Kind)
+	}
+	return rec, ev, err
 }
 
 // unmount removes rec's mount through a fresh pin and unmountOwned's comparison with

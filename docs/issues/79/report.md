@@ -899,3 +899,28 @@ required by the design. No new findings.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6a | code+security | `c44c0a6` | `a7cfeb25edbd6f827a78291f2cb7293cf1cbd09f` | `control/csi/capability*.go`, `controller.go`, `controller_use_test.go`, U6a records | complete; clear |
+
+### U6b — the node lifecycle on owned paths, held devices and operations
+
+Source commit `db5644f96706edca5cf028312c8d6be1c968cbef` adds `node_lifecycle.go`,
+`node_attach.go`, `node_cleanup.go`, `node_lifecycle_linux.go`, the operation clients in
+`dataplane.go` and decisions 79-U6b-1…13. All four node RPCs run on the new lifecycle behind one
+unexported `Node.lifecycle` gate, nil until U7b sets it with `Controller.UseAuthority` and
+removes the legacy path (79-U6b-1).
+
+Independent tests (`node_ownership_test.go`, `dataplane_operation_test.go`): validation with zero
+effects for 38 invalid requests, crash before and after each of about 45 calls of a fresh-ext4
+stage with restarts from the store (at most one Start and one format), the never-format matrix,
+the publication table, the effective-readonly matrix, unlink/rollback/conditional-detach and
+previous-boot/namespace cases, and the daemon client against the Rust grammar vectors. 26
+mutations: 24 killed, 2 equivalent. Findings, fixed before commit (decisions 79-U6b-I1…I4):
+
+- **I4 (Medium):** reserved_unbound records could never be cleaned up (removing needs a tuple);
+  now retired directly when nothing is mounted, with a granted epoch's daemon entry detached
+  conditionally by exact operation status.
+- **I2 (Low):** the stage path was inspected only after grant and attach; now before any effect.
+- **I3 (Low):** a symlink leaf was Internal; now ELOOP → InvalidArgument.
+- **I1 (Low):** a ready record without its mount gave code Unknown; now FailedPrecondition, and
+  unstage cleans it up (ready retries never remount, 79-U6b-11).
+
+`make lint test`, CSI race ×2 and Darwin vet pass. Root-gated and kernel tests did not run.

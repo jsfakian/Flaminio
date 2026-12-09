@@ -1,0 +1,2056 @@
+//go:build linux
+
+package csi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+)
+
+// Independent regression tests of the owned node lifecycle (#79 U6b; design "Files
+// touched": node_ownership_test.go). They reuse node_lifecycle_linux_test.go's harness
+// (real in-memory metadata service, real durable state store, real leaf files, simulated
+// kernel and daemon) and wrap its four seams so that every call lands in one ordered
+// event log. Any call can fail once, before its effect (a failed fsync, an unsent or
+// refused request) or after it (a lost reply). A crash is such a failure followed by a
+// plugin restart from the durable store.
+
+var errInjected = errors.New("injected failure")
+
+type seamFault struct {
+	event string // the event name to fail
+	nth   int    // its occurrence, from 1
+	after bool   // the effect happens, then its reply is lost
+}
+
+func (f seamFault) String() string {
+	mode := "before"
+	if f.after {
+		mode = "after"
+	}
+	return fmt.Sprintf("%s#%d/%s", f.event, f.nth, mode)
+}
+
+type seamLog struct {
+	events []string // a failed call is suffixed "!"
+	seen   map[string]int
+	fault  seamFault
+	fired  bool
+	// errs fails every call of the named event with that error, without the effect.
+	errs map[string]error
+	// hooks run before a call of the named event, whether or not it fails.
+	hooks map[string]func()
+}
+
+func (p *seamLog) do(event string, fn func() error) error {
+	if h := p.hooks[event]; h != nil {
+		h()
+	}
+	if p.seen == nil {
+		p.seen = map[string]int{}
+	}
+	p.seen[event]++
+	if err := p.errs[event]; err != nil {
+		p.events = append(p.events, event+"!")
+		return err
+	}
+	if !p.fired && p.fault.event == event && p.fault.nth == p.seen[event] {
+		p.fired = true
+		if p.fault.after {
+			if err := fn(); err != nil {
+				p.events = append(p.events, event+"!")
+				return err
+			}
+		}
+		p.events = append(p.events, event+"!")
+		return errInjected
+	}
+	err := fn()
+	if err != nil {
+		p.events = append(p.events, event+"!")
+	} else {
+		p.events = append(p.events, event)
+	}
+	return err
+}
+
+func seamCall[T any](p *seamLog, event string, fn func() (T, error)) (T, error) {
+	var out T
+	// A value returned with an error (unverified mount evidence) passes through; an
+	// injected failure before the call returns the zero value.
+	err := p.do(event, func() error {
+		var err error
+		out, err = fn()
+		return err
+	})
+	return out, err
+}
+
+// count is the number of calls of event, failed or not.
+func (p *seamLog) count(event string) int {
+	n := 0
+	for _, e := range p.events {
+		if e == event || e == event+"!" {
+			n++
+		}
+	}
+	return n
+}
+
+type seamState struct {
+	lifecycleState
+	p *seamLog
+}
+
+func (s *seamState) createOwner(r ownerRecord) error {
+	return s.p.do("state.create", func() error { return s.lifecycleState.createOwner(r) })
+}
+
+func (s *seamState) replaceOwner(prev, next ownerRecord) error {
+	return s.p.do("state.replace:"+string(next.Phase), func() error { return s.lifecycleState.replaceOwner(prev, next) })
+}
+
+func (s *seamState) retireOwner(prev ownerRecord) error {
+	return s.p.do("state.retire", func() error { return s.lifecycleState.retireOwner(prev) })
+}
+
+func (s *seamState) putProfile(next incarnationProfile) error {
+	return s.p.do("state.profile:"+string(next.InitializationProgress), func() error { return s.lifecycleState.putProfile(next) })
+}
+
+func (s *seamState) removeWitnessedLeaf(r ownerRecord, pp *pinnedPath) error {
+	return s.p.do("state.unlink", func() error { return s.lifecycleState.removeWitnessedLeaf(r, pp) })
+}
+
+type seamMeta struct {
+	lifecycleMeta
+	p *seamLog
+}
+
+func (m *seamMeta) GetVolume(ctx context.Context, id string) (*metav1.Volume, error) {
+	out, err := seamCall(m.p, "meta.get", func() (*metav1.Volume, error) { return m.lifecycleMeta.GetVolume(ctx, id) })
+	return out, lostReply(err)
+}
+
+func (m *seamMeta) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error) {
+	out, err := seamCall(m.p, "meta.attach", func() (*metav1.AttachResponse, error) { return m.lifecycleMeta.Attach(ctx, r) })
+	return out, lostReply(err)
+}
+
+func (m *seamMeta) ReserveInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
+	out, err := seamCall(m.p, "meta.reserve", func() (*metav1.InitializationResponse, error) { return m.lifecycleMeta.ReserveInitialization(ctx, r) })
+	return out, lostReply(err)
+}
+
+func (m *seamMeta) StartInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
+	out, err := seamCall(m.p, "meta.start", func() (*metav1.InitializationResponse, error) { return m.lifecycleMeta.StartInitialization(ctx, r) })
+	return out, lostReply(err)
+}
+
+func (m *seamMeta) FinishInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.VolumeResponse, error) {
+	out, err := seamCall(m.p, "meta.finish", func() (*metav1.VolumeResponse, error) { return m.lifecycleMeta.FinishInitialization(ctx, r) })
+	return out, lostReply(err)
+}
+
+// lostReply presents an injected metadata failure as the transport failure it models.
+func lostReply(err error) error {
+	if errors.Is(err, errInjected) {
+		return errLostReply
+	}
+	return err
+}
+
+type seamDaemon struct {
+	lifecycleDataplane
+	p *seamLog
+	// detached records every conditional detach request exactly as sent.
+	detached []DeviceIdentity
+	// rewrite, when set, replaces an operation status reply.
+	rewrite func(operationStatus, error) (operationStatus, error)
+}
+
+func (d *seamDaemon) AttachChallenge(ctx context.Context) ([]byte, error) {
+	return seamCall(d.p, "dp.challenge", func() ([]byte, error) { return d.lifecycleDataplane.AttachChallenge(ctx) })
+}
+
+func (d *seamDaemon) AttachOperation(ctx context.Context, volume, operation string, token, handoff []byte) (string, error) {
+	return seamCall(d.p, "dp.attach", func() (string, error) {
+		return d.lifecycleDataplane.AttachOperation(ctx, volume, operation, token, handoff)
+	})
+}
+
+func (d *seamDaemon) AttachInitialization(ctx context.Context, volume, operation string, ticket, token, handoff []byte) (string, error) {
+	return seamCall(d.p, "dp.attach-init", func() (string, error) {
+		return d.lifecycleDataplane.AttachInitialization(ctx, volume, operation, ticket, token, handoff)
+	})
+}
+
+func (d *seamDaemon) OperationStatus(ctx context.Context, volume, operation string, purpose operationPurpose) (operationStatus, error) {
+	return seamCall(d.p, "dp.status", func() (operationStatus, error) {
+		st, err := d.lifecycleDataplane.OperationStatus(ctx, volume, operation, purpose)
+		if d.rewrite != nil {
+			return d.rewrite(st, err)
+		}
+		return st, err
+	})
+}
+
+func (d *seamDaemon) DetachDevice(ctx context.Context, expected DeviceIdentity) error {
+	d.detached = append(d.detached, expected)
+	return d.p.do("dp.detach", func() error { return d.lifecycleDataplane.DetachDevice(ctx, expected) })
+}
+
+type seamOps struct {
+	lifecycleOps
+	p *seamLog
+	// readonly records the effective readonly each mount primitive received.
+	readonly []bool
+}
+
+func (o *seamOps) pinPath(s *qualifiedSession, path, volume string, kind volumePathKind, create bool) (*pinnedPath, error) {
+	return seamCall(o.p, "ops.pin", func() (*pinnedPath, error) { return o.lifecycleOps.pinPath(s, path, volume, kind, create) })
+}
+
+func (o *seamOps) pinDevice(path string, expected *DeviceIdentity) (*devicePin, error) {
+	return seamCall(o.p, "ops.pin-device", func() (*devicePin, error) { return o.lifecycleOps.pinDevice(path, expected) })
+}
+
+func (o *seamOps) Inspect(b *pathBootstrap, target string) (MountInspection, error) {
+	return seamCall(o.p, "ops.inspect", func() (MountInspection, error) { return o.lifecycleOps.Inspect(b, target) })
+}
+
+func (o *seamOps) SnapshotDeviceUses(s *qualifiedSession, pin *devicePin, expected DeviceIdentity) (DeviceUseSnapshot, error) {
+	return seamCall(o.p, "ops.snapshot", func() (DeviceUseSnapshot, error) { return o.lifecycleOps.SnapshotDeviceUses(s, pin, expected) })
+}
+
+func (o *seamOps) probeHeldDevice(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) (probeClass, error) {
+	return seamCall(o.p, "ops.probe", func() (probeClass, error) { return o.lifecycleOps.probeHeldDevice(ctx, s, pin, expected) })
+}
+
+func (o *seamOps) formatHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error {
+	return o.p.do("ops.format", func() error { return o.lifecycleOps.formatHeldExt4(ctx, s, pin, expected) })
+}
+
+func (o *seamOps) mountStage(ctx context.Context, s *qualifiedSession, stage *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+	o.readonly = append(o.readonly, readonly)
+	return seamCall(o.p, "ops.mount", func() (mountEvidence, error) {
+		return o.lifecycleOps.mountStage(ctx, s, stage, pin, expected, c, readonly)
+	})
+}
+
+func (o *seamOps) bindFilesystemPublication(s *qualifiedSession, target, stage *pinnedPath, stageMount mountEvidence, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+	o.readonly = append(o.readonly, readonly)
+	return seamCall(o.p, "ops.bind", func() (mountEvidence, error) {
+		return o.lifecycleOps.bindFilesystemPublication(s, target, stage, stageMount, pin, expected, c, readonly)
+	})
+}
+
+func (o *seamOps) bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+	o.readonly = append(o.readonly, readonly)
+	return seamCall(o.p, "ops.bind", func() (mountEvidence, error) {
+		return o.lifecycleOps.bindBlockPublication(s, target, pin, expected, c, readonly)
+	})
+}
+
+func (o *seamOps) unmountOwned(s *qualifiedSession, pp *pinnedPath, volume string, kind volumePathKind, want mountEvidence) error {
+	return o.p.do("ops.unmount", func() error { return o.lifecycleOps.unmountOwned(s, pp, volume, kind, want) })
+}
+
+// seamHarness wraps a lifecycle harness's four seams in one log.
+type seamHarness struct {
+	*lifecycleHarness
+	p     *seamLog
+	smeta *seamMeta
+	sdp   *seamDaemon
+	sops  *seamOps
+}
+
+func newSeamHarness(t *testing.T) *seamHarness {
+	h := newLifecycleHarness(t)
+	p := &seamLog{hooks: map[string]func(){}, errs: map[string]error{}}
+	s := &seamHarness{lifecycleHarness: h, p: p, smeta: &seamMeta{lifecycleMeta: h.meta, p: p},
+		sdp: &seamDaemon{lifecycleDataplane: h.daemon, p: p}, sops: &seamOps{lifecycleOps: h.kernel, p: p}}
+	s.install()
+	return s
+}
+
+// install puts the seam wrappers, and a tripwire on the legacy name-only data plane, on
+// the current node.
+func (s *seamHarness) install() {
+	l := s.node.lifecycle
+	l.state = &seamState{lifecycleState: s.state, p: s.p}
+	l.meta, l.dp, l.ops = s.smeta, s.sdp, s.sops
+	s.node.Dataplane, s.node.Mounter = &legacyTripwire{t: s.t}, nil
+}
+
+// crash restarts the plugin from its durable store; the kernel, daemon and metadata
+// service keep their state.
+func (s *seamHarness) crash() {
+	s.restartPlugin()
+	s.install()
+}
+
+// eraseState replaces the node's durable state with an empty store, as on a fresh node
+// or after the local cache was lost.
+func (s *seamHarness) eraseState() {
+	s.t.Helper()
+	if err := s.store.Close(); err != nil {
+		s.t.Fatal(err)
+	}
+	s.store = testStateStore(s.t, privateTestDir(s.t))
+	s.state.lifecycleState = s.store
+	l := s.node.lifecycle
+	s.node = &Node{NodeID: "a", lifecycle: &nodeLifecycle{node: "a", session: l.session, state: s.state, ops: l.ops, dp: l.dp, meta: l.meta}}
+	s.install()
+}
+
+// arm sets one fault and clears the occurrence counters.
+func (s *seamHarness) arm(f seamFault) {
+	s.p.fault, s.p.fired, s.p.seen = f, false, nil
+}
+
+// mark returns the current log position.
+func (s *seamHarness) mark() int { return len(s.p.events) }
+
+// since lists the logged events after mark.
+func (s *seamHarness) since(mark int) []string { return slices.Clone(s.p.events[mark:]) }
+
+// mutations lists the logged calls after mark that change state outside the plugin's
+// memory: durable state, metadata, the daemon or the kernel.
+func (s *seamHarness) mutations(mark int) []string {
+	var out []string
+	for _, e := range s.p.events[mark:] {
+		name := strings.TrimSuffix(e, "!")
+		switch {
+		case strings.HasPrefix(name, "state."), name == "meta.attach", name == "meta.reserve", name == "meta.start",
+			name == "meta.finish", name == "dp.attach", name == "dp.attach-init", name == "dp.detach",
+			name == "ops.format", name == "ops.mount", name == "ops.bind", name == "ops.unmount", name == "ops.pin":
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (s *seamHarness) profileOf(volume string, first uint64) (incarnationProfile, bool) {
+	s.t.Helper()
+	p, found, err := s.store.profile(volume, first)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return p, found
+}
+
+func (s *seamHarness) firstEpoch(volume string) uint64 { return s.init(volume).GetFirstEpoch() }
+
+// guardOrdering checks, at each effect, that what must be durable before it is: the
+// intent before any metadata grant or daemon attach, the granted epoch and nonce before
+// the daemon attach, the bound tuple before probe, format or mount, the started marker
+// and Start before the format, the tool's success before Finish, and only a normal
+// attachment of a ReadyFs volume under a mount (S2, initialization contract).
+func (s *seamHarness) guardOrdering(t *testing.T, v testVolume) {
+	rec := func(what string) (ownerRecord, bool) {
+		r, found, err := s.store.owner(v.stage)
+		if err != nil {
+			t.Errorf("%s: read state: %v", what, err)
+		}
+		return r, found
+	}
+	intent := func(what string) func() {
+		return func() {
+			if r, found := rec(what); !found || r.Operation == "" || len(r.TargetNonce) == 0 && what != "meta.attach" {
+				t.Errorf("%s without a durable intent: %+v", what, r)
+			}
+		}
+	}
+	s.p.hooks["meta.reserve"] = intent("meta.reserve")
+	s.p.hooks["meta.attach"] = intent("meta.attach")
+	granted := func(what string) func() {
+		return func() {
+			r, found := rec(what)
+			if !found || r.AuthorityEpoch == 0 || !bytes.Equal(r.TargetNonce, s.daemon.nonce) {
+				t.Errorf("%s before the granted epoch and current nonce are durable: %+v", what, r)
+			}
+		}
+	}
+	s.p.hooks["dp.attach-init"] = granted("dp.attach-init")
+	s.p.hooks["dp.attach"] = granted("dp.attach")
+	bound := func(what string) func() {
+		return func() {
+			r, found := rec(what)
+			if _, ok := recordedIdentity(r); !found || !ok || r.Phase == phaseReservedUnbound {
+				t.Errorf("%s before the bound tuple is durable: %+v", what, r)
+			}
+		}
+	}
+	s.p.hooks["ops.snapshot"] = bound("ops.snapshot")
+	s.p.hooks["ops.probe"] = bound("ops.probe")
+	s.p.hooks["meta.start"] = func() {
+		bound("meta.start")()
+		r, _ := rec("meta.start")
+		if p, found := s.profileOf(v.id, r.FirstEpoch); !found || p.InitializationProgress != progressStarted || p.Operation != r.Operation {
+			t.Errorf("Start before the durable started marker: %+v", p)
+		}
+	}
+	s.p.hooks["ops.format"] = func() {
+		bound("ops.format")()
+		r, _ := rec("ops.format")
+		if p, _ := s.profileOf(v.id, r.FirstEpoch); p.InitializationProgress != progressStarted {
+			t.Errorf("format without the durable started marker: %+v", p)
+		}
+		if s.init(v.id).GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_STARTED || s.p.count("meta.start") != 1 ||
+			!slices.Contains(s.p.events, "meta.start") {
+			t.Errorf("format without this operation's successful Start reply: %v", s.p.events)
+		}
+		if r.Purpose != purposeInitialization || s.daemon.entries[v.id] == nil || s.daemon.entries[v.id].purpose != purposeInitialization {
+			t.Errorf("format outside the private initialization attachment")
+		}
+	}
+	s.p.hooks["meta.finish"] = func() {
+		r, _ := rec("meta.finish")
+		if p, _ := s.profileOf(v.id, r.FirstEpoch); p.InitializationProgress != progressToolSucceeded {
+			t.Errorf("Finish without durable tool success: %+v", p)
+		}
+	}
+	s.p.hooks["ops.mount"] = func() {
+		bound("ops.mount")()
+		r, _ := rec("ops.mount")
+		if r.Phase != phasePreparing || r.LeafIno == 0 || r.Purpose != purposeNormal {
+			t.Errorf("mount before the leaf evidence is durable, or under an initialization record: %+v", r)
+		}
+		if e := s.daemon.entries[v.id]; e == nil || e.purpose != purposeNormal || e.operation != r.Operation {
+			t.Errorf("mount of a device that is not this record's normal attachment")
+		}
+		if !v.block {
+			if st := s.init(v.id).GetState(); st != metav1.InitializationPhase_INITIALIZATION_PHASE_READY_FS {
+				t.Errorf("filesystem mount of a volume in use state %v", st)
+			}
+		}
+	}
+}
+
+// legacyTripwire fails the test if the owned lifecycle reaches the pre-#79 name-only
+// data plane (79-U6b-1).
+type legacyTripwire struct{ t *testing.T }
+
+func (l *legacyTripwire) trip(what string) error {
+	l.t.Errorf("owned lifecycle called the legacy data plane: %s", what)
+	return errors.New("legacy data plane")
+}
+
+func (l *legacyTripwire) Status(context.Context) (string, string, error) {
+	return "", "", l.trip("status")
+}
+func (l *legacyTripwire) List(context.Context) (NodeVolumes, error) {
+	return NodeVolumes{}, l.trip("list")
+}
+func (l *legacyTripwire) DeviceInfo(context.Context, string) (DeviceIdentity, error) {
+	return DeviceIdentity{}, l.trip("device-info")
+}
+func (l *legacyTripwire) AttachChallenge(context.Context) ([]byte, error) {
+	return nil, l.trip("attach-challenge")
+}
+func (l *legacyTripwire) Attach(context.Context, string, []byte, []byte) (string, error) {
+	return "", l.trip("attach")
+}
+func (l *legacyTripwire) Detach(context.Context, string) error { return l.trip("detach") }
+func (l *legacyTripwire) Delete(context.Context, string) error { return l.trip("delete") }
+
+// mutating events can fail after their effect (a lost reply or an fsync error after
+// the rename); reads only fail before.
+func mutatingEvent(e string) bool {
+	switch {
+	case strings.HasPrefix(e, "state."), e == "meta.attach", e == "meta.reserve", e == "meta.start", e == "meta.finish",
+		e == "dp.attach", e == "dp.attach-init", e == "dp.detach", e == "ops.format":
+		return true
+	}
+	return false
+}
+
+// faultsOf lists one fault at every call of a clean run, before and (for mutations)
+// after its effect.
+func faultsOf(clean []string) []seamFault {
+	seen := map[string]int{}
+	var out []seamFault
+	for _, e := range clean {
+		seen[e]++
+		out = append(out, seamFault{event: e, nth: seen[e]})
+		if mutatingEvent(e) {
+			out = append(out, seamFault{event: e, nth: seen[e], after: true})
+		}
+	}
+	return out
+}
+
+func cleanStageEvents(t *testing.T, setup func(*seamHarness) testVolume) []string {
+	t.Helper()
+	s := newSeamHarness(t)
+	v := setup(s)
+	m := s.mark()
+	wantCode(t, "clean stage", s.stage(v), codes.OK)
+	events := s.since(m)
+	for _, e := range events {
+		if strings.HasSuffix(e, "!") {
+			t.Fatalf("clean run has a failed call: %v", events)
+		}
+	}
+	return events
+}
+
+// --- (1) The one-shot format ---
+
+// The exact step order of a fresh filesystem stage: durable intent, Reserve, durable
+// grant, attach-init, durable tuple, blank probe, durable started marker, Start, the
+// one format, durable tool success, Finish, conditional detach of the private entry,
+// a new normal operation, fresh Attach epoch, normal attach, ext4 probe and mount.
+func TestOwnedInitializationStepOrder(t *testing.T) {
+	got := cleanStageEvents(t, func(s *seamHarness) testVolume { return s.volume("pvc-1", false) })
+	var want []string
+	for _, e := range got {
+		switch e {
+		case "state.profile:none", "state.create", "meta.reserve", "dp.attach-init", "state.replace:bound", "ops.probe", "state.profile:started",
+			"meta.start", "ops.format", "state.profile:tool_succeeded", "meta.finish", "dp.detach", "meta.attach", "dp.attach",
+			"ops.mount", "state.replace:ready":
+			want = append(want, e)
+		}
+	}
+	order := []string{"state.profile:none", "state.create", "meta.reserve", "dp.attach-init", "state.replace:bound", "ops.probe", "state.profile:started",
+		"meta.start", "ops.format", "state.profile:tool_succeeded", "meta.finish", "dp.detach", "meta.attach", "dp.attach",
+		"state.replace:bound", "ops.probe", "ops.mount", "state.replace:ready"}
+	if !slices.Equal(want, order) {
+		t.Fatalf("initialization order\n got %v\nwant %v", want, order)
+	}
+}
+
+// A crash or lost reply at every call of a fresh filesystem stage, then retries with
+// plugin restarts from the durable store: at most one Start and one format ever, each
+// only after its durable predecessor; every retry before the started marker completes;
+// every uncertain start refuses for quiesced manual recovery (initialization contract).
+func TestOwnedInitializationCrashAtEveryBoundaryFormatsAtMostOnce(t *testing.T) {
+	setup := func(s *seamHarness) testVolume { return s.volume("pvc-1", false) }
+	for _, f := range faultsOf(cleanStageEvents(t, setup)) {
+		t.Run(f.String(), func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := setup(s)
+			s.guardOrdering(t, v)
+			s.arm(f)
+			err := s.stage(v)
+			if !s.p.fired {
+				t.Fatal("the fault never fired: the clean run is not deterministic")
+			}
+			for i := 0; i < 3 && err != nil; i++ {
+				if i > 0 {
+					s.crash()
+				}
+				err = s.stage(v)
+			}
+			if f.event == "state.replace:ready" && f.after {
+				s.readyWithoutMount(t, v, err)
+				err = s.stage(v)
+			}
+			if n := s.p.count("ops.format"); n > 1 {
+				t.Fatalf("formatted %d times", n)
+			}
+			if n := s.p.count("meta.start"); n > 1 {
+				t.Fatalf("started %d times", n)
+			}
+			first := s.firstEpoch(v.id)
+			p, _ := s.profileOf(v.id, first)
+			init := s.init(v.id)
+			if err == nil {
+				rec, _ := s.owner(v.stage)
+				if init.GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_READY_FS || s.kernel.formats != 1 ||
+					rec.Phase != phaseReady || rec.Purpose != purposeNormal || s.kernel.mounts[v.stage].Entry.ID == 0 {
+					t.Fatalf("staged without exactly one completed initialization: init %v formats %d record %+v", init, s.kernel.formats, rec)
+				}
+			} else {
+				wantCode(t, "unrecoverable retry", err, codes.FailedPrecondition)
+				if p.InitializationProgress != progressStarted {
+					t.Fatalf("a retry without an uncertain start did not complete: %v (profile %+v)", err, p)
+				}
+				if st := init.GetState(); st != metav1.InitializationPhase_INITIALIZATION_PHASE_RESERVED && st != metav1.InitializationPhase_INITIALIZATION_PHASE_STARTED {
+					t.Fatalf("uncertain start left use state %v", st)
+				}
+				if _, found := s.owner(v.stage); !found {
+					t.Fatal("the initialization intent was dropped")
+				}
+				wantCode(t, "unstage keeps the initialization record", s.unstage(v), codes.FailedPrecondition)
+				if _, found := s.owner(v.stage); !found {
+					t.Fatal("unstage dropped the initialization intent")
+				}
+			}
+			if p.InitializationProgress == progressStarted && err == nil {
+				t.Fatal("staged with an uncertain start")
+			}
+			s.checkNoLeakedPins()
+		})
+	}
+}
+
+// The same for normal (never formatting) stages: a raw block volume and a filesystem
+// volume whose create profile was Unknown and already holds ext4.
+func TestOwnedNormalStageCrashAtEveryBoundary(t *testing.T) {
+	for name, setup := range map[string]func(*seamHarness) testVolume{
+		"block": func(s *seamHarness) testVolume { return s.volume("pvc-b", true) },
+		"unknown ext4": func(s *seamHarness) testVolume {
+			v := s.unknownVolume("pvc-u", false)
+			s.kernel.content[v.id] = probeExt4
+			return v
+		},
+	} {
+		for _, f := range faultsOf(cleanStageEvents(t, setup)) {
+			t.Run(name+"/"+f.String(), func(t *testing.T) {
+				s := newSeamHarness(t)
+				v := setup(s)
+				s.guardOrdering(t, v)
+				s.arm(f)
+				err := s.stage(v)
+				if !s.p.fired {
+					t.Fatal("the fault never fired")
+				}
+				for i := 0; i < 3 && err != nil; i++ {
+					if i > 0 {
+						s.crash()
+					}
+					err = s.stage(v)
+				}
+				if name == "unknown ext4" && f.event == "state.replace:ready" && f.after {
+					s.readyWithoutMount(t, v, err)
+					err = s.stage(v)
+				}
+				wantCode(t, "eventual stage", err, codes.OK)
+				if s.p.count("ops.format") != 0 || s.p.count("meta.start") != 0 || s.p.count("meta.reserve") != 0 {
+					t.Fatal("a normal stage reached the initialization path")
+				}
+				rec, _ := s.owner(v.stage)
+				if e := s.daemon.entries[v.id]; rec.Phase != phaseReady || e == nil || e.operation != rec.Operation || len(s.daemon.entries) != 1 {
+					t.Fatalf("record %+v entries %v", rec, s.daemon.entries)
+				}
+				// Nothing leaked: the stage tears down completely.
+				wantCode(t, "unstage", s.unstage(v), codes.OK)
+				if len(s.daemon.entries) != 0 || len(s.kernel.mounts) != 0 {
+					t.Fatalf("after unstage: entries %v mounts %v", s.daemon.entries, s.kernel.mounts)
+				}
+				s.checkNoLeakedPins()
+			})
+		}
+	}
+}
+
+// readyWithoutMount checks the one boundary where retries alone cannot finish a stage:
+// the ready record became durable although its write reported failure, so the verified
+// mount was rolled back. The ready record is refused, never remounted, and its unstage
+// cleans it up (79-U6b-11, 79-U6b-I1).
+func (s *seamHarness) readyWithoutMount(t *testing.T, v testVolume, err error) {
+	t.Helper()
+	wantCode(t, "ready record without its mount", err, codes.FailedPrecondition)
+	if rec, _ := s.owner(v.stage); rec.Phase != phaseReady {
+		t.Fatalf("record %+v", rec)
+	}
+	wantCode(t, "unstage of the ready record", s.unstage(v), codes.OK)
+}
+
+// unknownVolume creates a volume with no create profile (as an old CSI controller did),
+// publishes it to node a and maps its stage path.
+func (s *seamHarness) unknownVolume(id string, block bool) testVolume {
+	s.t.Helper()
+	vc := mountCap("ext4")
+	if block {
+		vc = blockCap()
+	}
+	if _, err := (&Controller{Meta: s.meta.Meta}).CreateVolume(s.ctx, &csi.CreateVolumeRequest{Name: id, VolumeCapabilities: []*csi.VolumeCapability{vc}}); err != nil {
+		s.t.Fatal(err)
+	}
+	if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: id, NodeId: "a", VolumeCapability: vc}); err != nil {
+		s.t.Fatal(err)
+	}
+	return s.mapVolume(id, block, "pod-1")
+}
+
+// mapVolume maps id's stage and one target path of the given access type.
+func (s *seamHarness) mapVolume(id string, block bool, pod string) testVolume {
+	v := testVolume{id: id, block: block}
+	if block {
+		v.stage = filepath.Join(s.root, "plugins/kubernetes.io/csi/volumeDevices/staging", id)
+	} else {
+		v.stage = filepath.Join(s.root, "plugins/kubernetes.io/csi", DriverName, fmt.Sprintf("%x", sha256.Sum256([]byte(id))), "globalmount")
+	}
+	s.session.profile.mappings[v.stage] = volumePathMapping{volume: id, pv: id, kind: volumeStagePath, block: block}
+	v.target = s.target(id, pod, block)
+	return v
+}
+
+// Formatting needs the FreshFs grant and a blank probe: an Unknown, ReadyFs or
+// SealedRaw volume, or a non-blank fresh one, is never formatted, Started or Reserved.
+func TestOwnedNeverFormatsWithoutFreshBlankAuthority(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup func(*seamHarness) testVolume
+		want  codes.Code
+	}{
+		"unknown blank": {func(s *seamHarness) testVolume { return s.unknownVolume("pvc-u", false) }, codes.FailedPrecondition},
+		"unknown foreign": {func(s *seamHarness) testVolume {
+			v := s.unknownVolume("pvc-u", false)
+			s.kernel.content[v.id] = probeForeign
+			return v
+		}, codes.FailedPrecondition},
+		"ready filesystem wiped blank": {func(s *seamHarness) testVolume {
+			v := s.volume("pvc-1", false)
+			wantCode(t, "initial stage", s.stage(v), codes.OK)
+			wantCode(t, "unstage", s.unstage(v), codes.OK)
+			s.kernel.content[v.id] = probeBlank
+			return v
+		}, codes.FailedPrecondition},
+		"ready filesystem ambiguous": {func(s *seamHarness) testVolume {
+			v := s.volume("pvc-1", false)
+			wantCode(t, "initial stage", s.stage(v), codes.OK)
+			wantCode(t, "unstage", s.unstage(v), codes.OK)
+			s.kernel.content[v.id] = probeAmbiguous
+			return v
+		}, codes.FailedPrecondition},
+		"sealed raw as filesystem": {func(s *seamHarness) testVolume {
+			s.volume("pvc-r", true)
+			return s.mapVolume("pvc-r", false, "pod-9")
+		}, codes.FailedPrecondition},
+		"fresh foreign": {func(s *seamHarness) testVolume {
+			v := s.volume("pvc-1", false)
+			s.kernel.content[v.id] = probeForeign
+			return v
+		}, codes.FailedPrecondition},
+		"fresh ext4": {func(s *seamHarness) testVolume {
+			v := s.volume("pvc-1", false)
+			s.kernel.content[v.id] = probeExt4
+			return v
+		}, codes.FailedPrecondition},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := c.setup(s)
+			formats, starts, mounts := s.kernel.formats, s.meta.starts, s.kernel.mountCalls
+			for i := 0; i < 2; i++ {
+				wantCode(t, name, s.stage(v), c.want)
+				s.crash()
+			}
+			if s.kernel.formats != formats || s.meta.starts != starts || s.kernel.mountCalls != mounts {
+				t.Fatalf("formats %d->%d starts %d->%d mounts %d->%d", formats, s.kernel.formats, starts, s.meta.starts, mounts, s.kernel.mountCalls)
+			}
+			if st := s.init(v.id).GetState(); st == metav1.InitializationPhase_INITIALIZATION_PHASE_STARTED {
+				t.Fatal("a refused volume was started")
+			}
+			s.checkNoLeakedPins()
+		})
+	}
+}
+
+// Fresh-node and erased-cache cases (S2, S3): permanent metadata use state, not the
+// local profile, decides. A formatted volume restaged with no local history mounts
+// without a second format; a sealed raw volume staged as a filesystem with no local
+// history is refused before any probe.
+func TestOwnedErasedLocalHistoryNeverRegrantsFormatting(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	wantCode(t, "stage", s.stage(v), codes.OK)
+	wantCode(t, "unstage", s.unstage(v), codes.OK)
+	s.eraseState()
+	wantCode(t, "restage with no local history", s.stage(v), codes.OK)
+	if s.kernel.formats != 1 || s.meta.starts != 1 || s.meta.reserves != 1 {
+		t.Fatalf("formats %d starts %d reserves %d", s.kernel.formats, s.meta.starts, s.meta.reserves)
+	}
+
+	raw := s.volume("pvc-r", true)
+	wantCode(t, "raw stage", s.stage(raw), codes.OK)
+	wantCode(t, "raw unstage", s.unstage(raw), codes.OK)
+	s.eraseState()
+	fs := s.mapVolume(raw.id, false, "pod-7")
+	probes, m := s.kernel.probes, s.mark()
+	wantCode(t, "filesystem stage of a sealed raw volume", s.stage(fs), codes.FailedPrecondition)
+	if s.kernel.probes != probes {
+		t.Fatal("a sealed raw volume was probed for a filesystem stage")
+	}
+	if muts := s.mutations(m); len(muts) != 0 {
+		t.Fatalf("refused filesystem stage of a sealed raw volume had effects: %v", muts)
+	}
+}
+
+// After the private entry was detached and Finish recorded ReadyFs, losing every local
+// profile still never formats: the stage record keeps no grant and the volume mounts.
+func TestOwnedInitializationLostProfileAfterStartRefuses(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	s.meta.loseStart = true
+	wantCode(t, "lost Start reply", s.stage(v), codes.Unavailable)
+	// The profile cache is lost, the intent survives: metadata Started still refuses.
+	if err := os.RemoveAll(filepath.Join(s.store.dir.Name(), "profiles")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(s.store.dir.Name(), "profiles"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.crash()
+	wantCode(t, "retry with the profile lost", s.stage(v), codes.FailedPrecondition)
+	if s.kernel.formats != 0 || s.meta.starts != 1 {
+		t.Fatalf("formats %d starts %d", s.kernel.formats, s.meta.starts)
+	}
+}
+
+// --- (3) Lost replies and daemon restarts ---
+
+// A normal stage whose metadata epoch was granted but whose daemon restarted before the
+// attach takes a new challenge and a genuinely newer Attach epoch, never the old one.
+func TestOwnedNormalDaemonRestartAfterGrantTakesFreshEpoch(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-b", true)
+	s.arm(seamFault{event: "dp.attach", nth: 1})
+	wantCode(t, "attach not sent", s.stage(v), codes.Unavailable)
+	granted, _ := s.owner(v.stage)
+	if granted.AuthorityEpoch == 0 || s.daemon.attaches != 0 {
+		t.Fatalf("record %+v attaches %d", granted, s.daemon.attaches)
+	}
+	old := bytes.Clone(s.daemon.nonce)
+	s.daemon.restart()
+	s.crash()
+	wantCode(t, "retry after daemon restart", s.stage(v), codes.OK)
+	rec, _ := s.owner(v.stage)
+	if rec.Operation != granted.Operation || rec.AuthorityEpoch <= granted.AuthorityEpoch || bytes.Equal(rec.TargetNonce, old) ||
+		!bytes.Equal(rec.TargetNonce, s.daemon.nonce) || s.daemon.attaches != 1 {
+		t.Fatalf("record %+v (granted %d) attaches %d", rec, granted.AuthorityEpoch, s.daemon.attaches)
+	}
+}
+
+// A lost attach-init reply recovers in the same daemon process even across a plugin
+// restart (exact Reserved operation, same epoch); after a daemon restart it needs
+// quiesced manual recovery: no new Reserve, attach or format.
+func TestOwnedInitializationLostAttachInitReply(t *testing.T) {
+	t.Run("same daemon, plugin restart", func(t *testing.T) {
+		// attach-init reached the daemon, its reply and the status query were lost.
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		s.p.errs["dp.status"] = errors.New("data plane: no answer: EOF")
+		wantCode(t, "status unreachable", s.stage(v), codes.Unavailable)
+		delete(s.p.errs, "dp.status")
+		reserved := s.init(v.id)
+		s.crash()
+		wantCode(t, "same-process recovery", s.stage(v), codes.OK)
+		if s.daemon.attaches != 2 || s.kernel.formats != 1 || s.meta.reserves != 1 || s.init(v.id).GetOperation() != reserved.GetOperation() {
+			t.Fatalf("attaches %d formats %d reserves %d", s.daemon.attaches, s.kernel.formats, s.meta.reserves)
+		}
+	})
+	t.Run("same daemon, attach-init never sent", func(t *testing.T) {
+		// The entry is absent: the exact Reserved credentials are replayed under the same
+		// epoch with the stored nonce, never a new reservation.
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		s.arm(seamFault{event: "dp.attach-init", nth: 1})
+		wantCode(t, "attach-init not sent", s.stage(v), codes.Unavailable)
+		reserved := s.init(v.id)
+		s.crash()
+		wantCode(t, "replay", s.stage(v), codes.OK)
+		if s.meta.reserves != 2 || s.daemon.attaches != 2 || s.kernel.formats != 1 {
+			t.Fatalf("reserves %d attaches %d formats %d", s.meta.reserves, s.daemon.attaches, s.kernel.formats)
+		}
+		if p, _ := s.profileOf(v.id, reserved.GetFirstEpoch()); p.Operation != reserved.GetOperation() || p.AuthorityEpoch != reserved.GetEpoch() {
+			t.Fatalf("initialization ran under another operation or epoch: %+v, reserved %v", p, reserved)
+		}
+	})
+	t.Run("daemon restart", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		s.p.errs["dp.status"] = errors.New("data plane: no answer: EOF")
+		wantCode(t, "status unreachable", s.stage(v), codes.Unavailable)
+		delete(s.p.errs, "dp.status")
+		s.daemon.restart()
+		s.crash()
+		m := s.mark()
+		wantCode(t, "new daemon process", s.stage(v), codes.FailedPrecondition)
+		for _, e := range s.since(m) {
+			// Not even a refused attempt: a new process never replays old credentials.
+			if e := strings.TrimSuffix(e, "!"); e == "meta.reserve" || e == "dp.attach-init" || e == "dp.attach" || e == "ops.format" || e == "meta.start" {
+				t.Fatalf("new daemon process reached %s", e)
+			}
+		}
+		if st := s.init(v.id).GetState(); st != metav1.InitializationPhase_INITIALIZATION_PHASE_RESERVED {
+			t.Fatalf("use state %v", st)
+		}
+	})
+	t.Run("bound, then daemon restart before Start", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		s.p.errs["ops.snapshot"] = errors.New("injected snapshot failure")
+		wantCode(t, "fails after bind", s.stage(v), codes.Internal)
+		delete(s.p.errs, "ops.snapshot")
+		if rec, _ := s.owner(v.stage); rec.Phase != phaseBound || rec.Purpose != purposeInitialization {
+			t.Fatalf("record %+v", rec)
+		}
+		s.daemon.restart()
+		s.crash()
+		wantCode(t, "private attachment ended", s.stage(v), codes.FailedPrecondition)
+		if s.kernel.formats != 0 || s.meta.starts != 0 || s.daemon.attaches != 1 {
+			t.Fatalf("formats %d starts %d attaches %d", s.kernel.formats, s.meta.starts, s.daemon.attaches)
+		}
+		wantCode(t, "unstage keeps the record", s.unstage(v), codes.FailedPrecondition)
+	})
+}
+
+// Starting entries wait (Unavailable), stopping entries and entries of another
+// operation refuse (FailedPrecondition); none is adopted, probed or mounted.
+func TestOwnedDaemonEntryStatesMapToCodes(t *testing.T) {
+	for name, c := range map[string]struct {
+		rewrite func(operationStatus, error) (operationStatus, error)
+		want    codes.Code
+	}{
+		"starting": {func(st operationStatus, err error) (operationStatus, error) {
+			return operationStatus{State: "starting", Epoch: st.Epoch}, err
+		}, codes.Unavailable},
+		"stopping": {func(st operationStatus, err error) (operationStatus, error) {
+			st.Identity.State = "stopping"
+			return st, err
+		}, codes.FailedPrecondition},
+		"another operation": {func(operationStatus, error) (operationStatus, error) {
+			return operationStatus{}, errStaleOperation
+		}, codes.FailedPrecondition},
+		"another epoch": {func(st operationStatus, err error) (operationStatus, error) {
+			st.Epoch++
+			return st, err
+		}, codes.FailedPrecondition},
+		"another incarnation": {func(st operationStatus, err error) (operationStatus, error) {
+			st.Identity.FirstEpoch++
+			return st, err
+		}, codes.FailedPrecondition},
+		"another boot": {func(st operationStatus, err error) (operationStatus, error) {
+			st.Identity.BootUUID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+			return st, err
+		}, codes.FailedPrecondition},
+		"transport": {func(operationStatus, error) (operationStatus, error) {
+			return operationStatus{}, errors.New("data plane: no answer: EOF")
+		}, codes.Unavailable},
+		"changed while opened": {func() func(operationStatus, error) (operationStatus, error) {
+			calls := 0
+			return func(st operationStatus, err error) (operationStatus, error) {
+				calls++
+				if calls%2 == 0 && st.State == "bound" {
+					st.Identity.Generation++ // V died and W replaced it between status and open
+				}
+				return st, err
+			}
+		}(), codes.Unavailable},
+		"malformed": {func(operationStatus, error) (operationStatus, error) {
+			return operationStatus{}, deviceError{"/dev/sda", "not a canonical ublk device path"}
+		}, codes.Internal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-b", true)
+			s.sdp.rewrite = c.rewrite
+			wantCode(t, name, s.stage(v), c.want)
+			if s.p.count("ops.probe") != 0 || s.p.count("ops.pin") != 0 || s.p.count("ops.snapshot") != 0 {
+				t.Fatalf("an unverified entry was opened or used: %v", s.p.events)
+			}
+			if rec, _ := s.owner(v.stage); rec.Phase != phaseReservedUnbound {
+				t.Fatalf("unverified entry bound: %+v", rec)
+			}
+			s.checkNoLeakedPins()
+		})
+	}
+}
+
+// --- (5) Error codes, validation before effects ---
+
+// Every validation refusal precedes every seam call: no state, metadata, daemon or
+// kernel call at all (S1).
+func TestOwnedValidationRefusalsCallNoSeam(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	b := s.volume("pvc-b", true)
+	other := s.volume("pvc-2", false)
+	stage := func(id, path string, vc *csi.VolumeCapability) error {
+		_, err := s.node.NodeStageVolume(s.ctx, &csi.NodeStageVolumeRequest{VolumeId: id, StagingTargetPath: path, VolumeCapability: vc})
+		return err
+	}
+	publish := func(id, stage, target string, vc *csi.VolumeCapability, ro bool) error {
+		_, err := s.node.NodePublishVolume(s.ctx, &csi.NodePublishVolumeRequest{VolumeId: id, StagingTargetPath: stage, TargetPath: target, VolumeCapability: vc, Readonly: ro})
+		return err
+	}
+	unpublish := func(id, target string) error {
+		_, err := s.node.NodeUnpublishVolume(s.ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
+		return err
+	}
+	unstage := func(id, path string) error {
+		_, err := s.node.NodeUnstageVolume(s.ctx, &csi.NodeUnstageVolumeRequest{VolumeId: id, StagingTargetPath: path})
+		return err
+	}
+	withFlags := func(flags ...string) *csi.VolumeCapability {
+		vc := mountCap("ext4")
+		vc.GetMount().MountFlags = flags
+		return vc
+	}
+	mode := func(vc *csi.VolumeCapability, m csi.VolumeCapability_AccessMode_Mode) *csi.VolumeCapability {
+		vc.AccessMode.Mode = m
+		return vc
+	}
+	group := mountCap("ext4")
+	group.GetMount().VolumeMountGroup = "1000"
+	fs := v.capability()
+	cases := map[string]error{
+		"volume with a newline":       stage("pvc-1\n", v.stage, fs),
+		"volume with a space":         stage("pvc 1", v.stage, fs),
+		"empty volume":                stage("", v.stage, fs),
+		"overlong volume":             stage(strings.Repeat("a", 129), v.stage, fs),
+		"empty stage path":            stage(v.id, "", fs),
+		"dot-dot stage path":          stage(v.id, filepath.Dir(v.stage)+"/../"+filepath.Base(filepath.Dir(v.stage))+"/globalmount", fs),
+		"trailing slash":              stage(v.id, v.stage+"/", fs),
+		"NUL in path":                 stage(v.id, v.stage+"\x00", fs),
+		"another volume's stage":      stage(v.id, other.stage, fs),
+		"publication path as stage":   stage(v.id, v.target, fs),
+		"block on filesystem stage":   stage(v.id, v.stage, blockCap()),
+		"filesystem on block stage":   stage(b.id, b.stage, fs),
+		"nil capability":              stage(v.id, v.stage, nil),
+		"xfs":                         stage(v.id, v.stage, mountCap("xfs")),
+		"multi-node mode":             stage(v.id, v.stage, mode(mountCap("ext4"), csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)),
+		"volume mount group":          stage(v.id, v.stage, group),
+		"discard":                     stage(v.id, v.stage, withFlags("discard")),
+		"comma flags":                 stage(v.id, v.stage, withFlags("ro,nosuid")),
+		"ro and rw":                   stage(v.id, v.stage, withFlags("ro", "rw")),
+		"two atime modes":             stage(v.id, v.stage, withFlags("noatime", "strictatime")),
+		"rw under reader-only":        stage(v.id, v.stage, mode(withFlags("rw"), csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY)),
+		"rw under readonly publish":   publish(v.id, v.stage, v.target, withFlags("rw"), true),
+		"publish into a stage path":   publish(v.id, v.stage, v.stage, fs, false),
+		"another volume's target":     publish(v.id, v.stage, other.target, fs, false),
+		"another volume's staging":    publish(v.id, other.stage, v.target, fs, false),
+		"block publish of fs target":  publish(v.id, v.stage, v.target, blockCap(), false),
+		"empty target":                publish(v.id, v.stage, "", fs, false),
+		"unpublish bad volume":        unpublish("pvc 1", v.target),
+		"unpublish another's target":  unpublish(v.id, other.target),
+		"unpublish stage path":        unpublish(v.id, v.stage),
+		"unpublish relative":          unpublish(v.id, "mount"),
+		"unstage bad volume":          unstage("-pvc", v.stage),
+		"unstage publication path":    unstage(v.id, v.target),
+		"unstage another's stage":     unstage(v.id, other.stage),
+		"unstage noncanonical":        unstage(v.id, v.stage+"/."),
+		"unstage block path for fs":   unstage(v.id, b.stage),
+		"unpublish block target of v": unpublish(v.id, b.target),
+	}
+	for name, err := range cases {
+		wantCode(t, name, err, codes.InvalidArgument)
+	}
+	if len(s.p.events) != 0 {
+		t.Fatalf("validation refusals reached seams: %v", s.p.events)
+	}
+	// An unqualified session refuses all four RPCs before any seam too.
+	s.session.profile.name = "kubernetes-v0"
+	for name, err := range map[string]error{
+		"stage":     s.stage(v),
+		"publish":   s.publish(v),
+		"unpublish": s.unpublish(v, v.target),
+		"unstage":   s.unstage(v),
+	} {
+		wantCode(t, "unqualified "+name, err, codes.FailedPrecondition)
+	}
+	if len(s.p.events) != 0 {
+		t.Fatalf("unqualified session reached seams: %v", s.p.events)
+	}
+}
+
+// Path and inspection failures: traversal of a symlink or another mount and a
+// non-directory component are InvalidArgument, other inspection failures Internal; a
+// wrong leaf type is InvalidArgument (79-U6b-6).
+func TestOwnedPathFailureCodes(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		want codes.Code
+	}{
+		"symlink traversal":    {fmt.Errorf("open pinned child: %w", syscall.ELOOP), codes.InvalidArgument},
+		"mount traversal":      {fmt.Errorf("open pinned child: %w", syscall.EXDEV), codes.InvalidArgument},
+		"non-directory":        {fmt.Errorf("open pinned child: %w", syscall.ENOTDIR), codes.InvalidArgument},
+		"io error":             {fmt.Errorf("read mountinfo: %w", syscall.EIO), codes.Internal},
+		"stacked mount":        {errors.New("stacked mounts at inspection target"), codes.Internal},
+		"unreadable mountinfo": {errors.New("mountinfo target is inaccessible"), codes.Internal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-b", true)
+			s.p.errs["ops.inspect"] = c.err
+			m := s.mark()
+			wantCode(t, "unpublish of an unowned path", s.unpublish(v, v.target), c.want)
+			wantCode(t, "unstage of an unowned path", s.unstage(v), c.want)
+			if muts := s.mutations(m); len(muts) != 0 {
+				t.Fatalf("path failure had effects: %v", muts)
+			}
+			wantCode(t, "stage", s.stage(v), c.want)
+			if s.p.count("ops.pin") != 0 {
+				t.Fatal("pinned a leaf after a failed inspection")
+			}
+			delete(s.p.errs, "ops.inspect")
+			s.p.errs["ops.pin"] = c.err
+			wantCode(t, "stage with a failing pin", s.stage(v), c.want)
+			delete(s.p.errs, "ops.pin")
+			wantCode(t, "stage recovers", s.stage(v), codes.OK)
+		})
+	}
+	t.Run("wrong leaf types", func(t *testing.T) {
+		s := newSeamHarness(t)
+		b := s.volume("pvc-b", true)
+		wantCode(t, "block stage", s.stage(b), codes.OK)
+		if err := os.MkdirAll(b.target, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		wantCode(t, "block publication on a directory", s.publish(b), codes.InvalidArgument)
+		if s.p.count("ops.bind") != 0 {
+			t.Fatal("bound a block device on a directory")
+		}
+		v := s.volume("pvc-1", false)
+		if err := os.MkdirAll(filepath.Dir(v.stage), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(v.stage, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantCode(t, "filesystem stage on a file", s.stage(v), codes.InvalidArgument)
+		if s.kernel.formats != 0 || s.kernel.mountCalls != 0 || s.meta.starts != 0 {
+			t.Fatal("formatted or mounted at a file")
+		}
+	})
+}
+
+// Metadata statuses pass through, except Unimplemented, which is a coordinated-upgrade
+// FailedPrecondition; a transport failure is Unavailable. A failed read-only preflight
+// leaves no intent (79-U6b-6).
+func TestOwnedMetadataFailureCodes(t *testing.T) {
+	for name, c := range map[string]struct {
+		event string
+		err   error
+		want  codes.Code
+	}{
+		"get unimplemented":     {"meta.get", status.Error(codes.Unimplemented, "old"), codes.FailedPrecondition},
+		"get not found":         {"meta.get", status.Error(codes.NotFound, "gone"), codes.NotFound},
+		"get denied":            {"meta.get", status.Error(codes.PermissionDenied, "no"), codes.PermissionDenied},
+		"get transport":         {"meta.get", errors.New("connection reset"), codes.Unavailable},
+		"attach unimplemented":  {"meta.attach", status.Error(codes.Unimplemented, "old"), codes.FailedPrecondition},
+		"attach precondition":   {"meta.attach", status.Error(codes.FailedPrecondition, "not target"), codes.FailedPrecondition},
+		"reserve unimplemented": {"meta.reserve", status.Error(codes.Unimplemented, "old"), codes.FailedPrecondition},
+		"reserve aborted":       {"meta.reserve", status.Error(codes.Aborted, "cas"), codes.Aborted},
+		"challenge":             {"dp.challenge", errors.New("data plane: no answer"), codes.Unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSeamHarness(t)
+			block := c.event == "meta.attach"
+			v := s.volume("pvc-x", block)
+			s.p.errs[c.event] = c.err
+			wantCode(t, name, s.stage(v), c.want)
+			if s.p.count("dp.attach") != 0 || s.p.count("dp.attach-init") != 0 {
+				t.Fatal("daemon attach after a metadata failure")
+			}
+			if c.event == "meta.get" || c.event == "dp.challenge" {
+				if _, found := s.owner(v.stage); found {
+					t.Fatal("intent persisted after a failed preflight")
+				}
+			}
+		})
+	}
+	t.Run("not this node's volume", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		if _, err := s.ctrl.ControllerUnpublishVolume(s.ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: v.id, NodeId: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: v.id, NodeId: "b", VolumeCapability: blockCap()}); err != nil {
+			t.Fatal(err)
+		}
+		m := s.mark()
+		wantCode(t, "stage of another node's volume", s.stage(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("effects: %v", muts)
+		}
+	})
+}
+
+// --- (6) Effective readonly (S5) ---
+
+// Block and filesystem x every supported mode x Readonly x {none, ro, rw}: rw under
+// effective readonly is InvalidArgument; raw-block effective readonly is
+// FailedPrecondition before any seam; otherwise the primitive receives exactly
+// request OR reader-only OR ro.
+func TestOwnedEffectiveReadonlyMatrix(t *testing.T) {
+	modes := []csi.VolumeCapability_AccessMode_Mode{
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER, csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER,
+	}
+	for _, block := range []bool{false, true} {
+		for _, mode := range modes {
+			t.Run(fmt.Sprintf("block=%v/%v", block, mode), func(t *testing.T) {
+				s := newSeamHarness(t)
+				capOf := func(flags ...string) *csi.VolumeCapability {
+					vc := mountCap("ext4")
+					if block {
+						vc = blockCap()
+					} else {
+						vc.GetMount().MountFlags = flags
+					}
+					vc.AccessMode.Mode = mode
+					return vc
+				}
+				id := "pvc-m"
+				if _, err := s.ctrl.CreateVolume(s.ctx, &csi.CreateVolumeRequest{Name: id, VolumeCapabilities: []*csi.VolumeCapability{capOf()}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: id, NodeId: "a", VolumeCapability: capOf()}); err != nil {
+					t.Fatal(err)
+				}
+				v := s.mapVolume(id, block, "pod-0")
+				reader := mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
+				m := s.mark()
+				_, err := s.node.NodeStageVolume(s.ctx, &csi.NodeStageVolumeRequest{VolumeId: id, StagingTargetPath: v.stage, VolumeCapability: capOf()})
+				if block && reader {
+					wantCode(t, "reader-only block stage", err, codes.FailedPrecondition)
+					if len(s.since(m)) != 0 {
+						t.Fatalf("reader-only block stage reached seams: %v", s.since(m))
+					}
+					return
+				}
+				wantCode(t, "stage", err, codes.OK)
+				if !block && (len(s.sops.readonly) != 1 || s.sops.readonly[0] != reader) {
+					t.Fatalf("stage mount readonly %v, want %v", s.sops.readonly, reader)
+				}
+				flagSets := [][]string{nil, {"ro"}, {"rw"}}
+				if block {
+					flagSets = [][]string{nil}
+				}
+				pod := 0
+				for _, readonly := range []bool{false, true} {
+					for _, flags := range flagSets {
+						pod++
+						target := s.target(id, fmt.Sprintf("pod-%d", pod), block)
+						effective := readonly || reader || slices.Contains(flags, "ro")
+						s.sops.readonly = nil
+						m := s.mark()
+						err := s.publishAt(v, target, capOf(flags...), readonly)
+						what := fmt.Sprintf("publish readonly=%v flags=%v", readonly, flags)
+						switch {
+						case block && effective:
+							wantCode(t, what, err, codes.FailedPrecondition)
+						case slices.Contains(flags, "rw") && effective:
+							wantCode(t, what, err, codes.InvalidArgument)
+						default:
+							wantCode(t, what, err, codes.OK)
+							if len(s.sops.readonly) != 1 || s.sops.readonly[0] != effective {
+								t.Fatalf("%s: primitive readonly %v, want %v", what, s.sops.readonly, effective)
+							}
+							rec, _ := s.owner(target)
+							if rec.Readonly != effective || slices.Contains(rec.MountOptions, "ro") != effective {
+								t.Fatalf("%s: record readonly %v options %v", what, rec.Readonly, rec.MountOptions)
+							}
+							wantCode(t, what+" retry", s.publishAt(v, target, capOf(flags...), readonly), codes.OK)
+							flipped := !readonly || reader || slices.Contains(flags, "ro")
+							switch {
+							case block && flipped:
+								wantCode(t, what+" readonly block", s.publishAt(v, target, capOf(flags...), !readonly), codes.FailedPrecondition)
+							case flipped == effective:
+								wantCode(t, what+" same effective readonly", s.publishAt(v, target, capOf(flags...), !readonly), codes.OK)
+							case slices.Contains(flags, "rw") && flipped:
+								wantCode(t, what+" rw under readonly", s.publishAt(v, target, capOf(flags...), !readonly), codes.InvalidArgument)
+							default:
+								wantCode(t, what+" flipped readonly", s.publishAt(v, target, capOf(flags...), !readonly), codes.AlreadyExists)
+							}
+							wantCode(t, "unpublish", s.unpublish(v, target), codes.OK)
+							continue
+						}
+						if len(s.since(m)) != 0 {
+							t.Fatalf("%s: refusal reached seams: %v", what, s.since(m))
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// --- (8) The publication table (79-U6a-3 wired into NodePublish) ---
+
+func TestOwnedPublicationTable(t *testing.T) {
+	t.Run("multi-writer admits several publications", func(t *testing.T) {
+		s := newSeamHarness(t)
+		vc := mountCap("ext4")
+		vc.AccessMode.Mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER
+		if _, err := s.ctrl.CreateVolume(s.ctx, &csi.CreateVolumeRequest{Name: "pvc-7", VolumeCapabilities: []*csi.VolumeCapability{vc}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "pvc-7", NodeId: "a", VolumeCapability: vc}); err != nil {
+			t.Fatal(err)
+		}
+		v := s.mapVolume("pvc-7", false, "pod-1")
+		_, err := s.node.NodeStageVolume(s.ctx, &csi.NodeStageVolumeRequest{VolumeId: v.id, StagingTargetPath: v.stage, VolumeCapability: vc})
+		wantCode(t, "stage", err, codes.OK)
+		targets := []string{v.target, s.target(v.id, "pod-2", false), s.target(v.id, "pod-3", false)}
+		for i, target := range targets {
+			wantCode(t, "publish", s.publishAt(v, target, vc, i == 2), codes.OK)
+		}
+		// Another mode on a new path is refused by the table.
+		single := mountCap("ext4")
+		wantCode(t, "single writer beside multi-writers", s.publishAt(v, s.target(v.id, "pod-4", false), single, false), codes.FailedPrecondition)
+		wantCode(t, "unstage while published", s.unstage(v), codes.FailedPrecondition)
+		for _, target := range targets {
+			wantCode(t, "unpublish", s.unpublish(v, target), codes.OK)
+		}
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if len(s.kernel.mounts) != 0 || len(s.daemon.entries) != 0 {
+			t.Fatalf("mounts %v entries %v", s.kernel.mounts, s.daemon.entries)
+		}
+	})
+	t.Run("single node modes", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false, "pod-1")
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		// A first publication whose mode differs from the stage's is refused.
+		multi := mountCap("ext4")
+		multi.AccessMode.Mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER
+		m := s.mark()
+		wantCode(t, "mode differs from the stage's", s.publishAt(v, v.target, multi, false), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("refused publication had effects: %v", muts)
+		}
+		wantCode(t, "publish", s.publish(v), codes.OK)
+		// The same path with other flags is the caller's AlreadyExists, without remounting.
+		flags := mountCap("ext4")
+		flags.GetMount().MountFlags = []string{"noatime"}
+		binds := s.kernel.binds
+		wantCode(t, "same target, other flags", s.publishAt(v, v.target, flags, false), codes.AlreadyExists)
+		reader := mountCap("ext4")
+		reader.AccessMode.Mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
+		wantCode(t, "same target, other mode", s.publishAt(v, v.target, reader, false), codes.AlreadyExists)
+		// A readonly second publication of a single-writer volume is still a second one.
+		wantCode(t, "second publication", s.publishAt(v, s.target(v.id, "pod-2", false), v.capability(), true), codes.FailedPrecondition)
+		if s.kernel.binds != binds {
+			t.Fatal("refused publications remounted")
+		}
+		// A removing publication still counts against single-writer ownership.
+		s.kernel.busy = true
+		wantCode(t, "busy unpublish", s.unpublish(v, v.target), codes.FailedPrecondition)
+		s.kernel.busy = false
+		wantCode(t, "second publication beside a removing one", s.publishAt(v, s.target(v.id, "pod-3", false), v.capability(), false), codes.FailedPrecondition)
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "second target after the first is gone", s.publishAt(v, s.target(v.id, "pod-2", false), v.capability(), false), codes.OK)
+	})
+	t.Run("publish needs an owned ready stage", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		m := s.mark()
+		wantCode(t, "no stage", s.publish(v), codes.FailedPrecondition)
+		if got := s.since(m); len(s.mutations(m)) != 0 || slices.ContainsFunc(got, func(e string) bool { return !strings.HasPrefix(e, "state.") }) {
+			t.Fatalf("publish without a stage reached %v", got)
+		}
+		// An unfinished initialization stage is not publishable.
+		s.meta.loseStart = true
+		wantCode(t, "uncertain initialization", s.stage(v), codes.Unavailable)
+		m = s.mark()
+		wantCode(t, "publish on an initialization record", s.publish(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("effects: %v", muts)
+		}
+	})
+}
+
+// --- (7) Unpublish and unstage ---
+
+// Unstage conditionally detaches with the record's complete lifetime, only after an
+// all-clear device-use snapshot; an absent entry or a replacement installed before the
+// daemon handles the request is success and untouched (S7, 79-U6b-13).
+func TestOwnedUnstageConditionalDetach(t *testing.T) {
+	t.Run("exact tuple", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		rec, _ := s.owner(v.stage)
+		want, _ := recordedIdentity(rec)
+		s.sdp.detached = nil
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if len(s.sdp.detached) != 1 || !sameLifetime(s.sdp.detached[0], want) || s.sdp.detached[0].Device != want.Device {
+			t.Fatalf("detached %+v, want %+v", s.sdp.detached, want)
+		}
+		// Unmount before detach, detach before retiring the record.
+		got := s.mutations(m)
+		u, d, r := slices.Index(got, "ops.unmount"), slices.Index(got, "dp.detach"), slices.Index(got, "state.retire")
+		if u < 0 || d < u || r < d {
+			t.Fatalf("unstage order %v", got)
+		}
+	})
+	t.Run("replacement before dispatch", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		var w DeviceIdentity
+		s.p.hooks["dp.detach"] = func() {
+			// V dies, W is attached at the same volume by another operation.
+			e := s.daemon.entries[v.id]
+			w = e.id
+			w.Generation, w.Diskseq, w.Device, w.Rdev = 77, 77, "/dev/ublkb77", deviceNumber{259, 77}
+			s.daemon.entries[v.id] = &fakeEntry{operation: testOperation2, purpose: purposeNormal, epoch: e.epoch + 1, id: w}
+		}
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if e := s.daemon.entries[v.id]; e == nil || e.id != w || s.daemon.detaches != 0 {
+			t.Fatalf("replacement W was touched: %+v detaches %d", e, s.daemon.detaches)
+		}
+		if _, found := s.owner(v.stage); found {
+			t.Fatal("record kept after its lifetime ended")
+		}
+	})
+	t.Run("absent entry", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.daemon.restart()
+		s.crash()
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if s.p.count("dp.detach") != 0 {
+			t.Fatal("detached with no entry")
+		}
+	})
+	t.Run("unrecorded use of the device", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		rec, _ := s.owner(v.stage)
+		id, _ := recordedIdentity(rec)
+		// A bind of the device that no record explains, elsewhere under the root.
+		stray := filepath.Join(s.root, "stray")
+		s.kernel.mounts[stray] = mountEvidence{Entry: MountEntry{ID: 9, ParentID: testRootMount, Device: deviceNumber{0, 5}, Root: "/ublkb1", FSType: "devtmpfs"},
+			Stat: MountStat{MountID: 9, Device: deviceNumber{0, 5}, Rdev: id.Rdev, Mode: os.ModeDevice | 0o600}}
+		wantCode(t, "unstage with a dependent use", s.unstage(v), codes.FailedPrecondition)
+		if s.p.count("dp.detach") != 0 || s.daemon.entries[v.id] == nil {
+			t.Fatal("detached a device in use")
+		}
+		if _, found := s.owner(v.stage); !found {
+			t.Fatal("record dropped while the device is in use")
+		}
+		delete(s.kernel.mounts, stray)
+		wantCode(t, "retry", s.unstage(v), codes.OK)
+	})
+	t.Run("busy stage unmount", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.kernel.busy = true
+		m := s.mark()
+		wantCode(t, "busy", s.unstage(v), codes.FailedPrecondition)
+		rec, _ := s.owner(v.stage)
+		if rec.Phase != phaseRemoving || rec.MountID == 0 || slices.Contains(s.since(m), "dp.detach") || s.kernel.mounts[v.stage].Entry.ID == 0 {
+			t.Fatalf("busy unstage: record %+v events %v", rec, s.since(m))
+		}
+		wantCode(t, "stage while removing", s.stage(v), codes.FailedPrecondition)
+		wantCode(t, "publish while removing", s.publish(v), codes.FailedPrecondition)
+		s.kernel.busy = false
+		wantCode(t, "retry", s.unstage(v), codes.OK)
+		if len(s.daemon.entries) != 0 || len(s.kernel.mounts) != 0 {
+			t.Fatal("unstage did not complete")
+		}
+	})
+	t.Run("lost detach reply after unmount", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		m := s.mark()
+		s.arm(seamFault{event: "dp.detach", nth: 1, after: true})
+		wantCode(t, "lost detach reply", s.unstage(v), codes.Unavailable)
+		s.crash()
+		wantCode(t, "retry", s.unstage(v), codes.OK)
+		detaches, unmounts := 0, 0
+		for _, e := range s.since(m) {
+			switch strings.TrimSuffix(e, "!") {
+			case "dp.detach":
+				detaches++
+			case "ops.unmount":
+				unmounts++
+			}
+		}
+		if detaches != 1 || unmounts != 1 || len(s.daemon.entries) != 0 {
+			t.Fatalf("detaches %d unmounts %d entries %v", detaches, unmounts, s.daemon.entries)
+		}
+	})
+}
+
+// A granted, attached but never bound operation (the tuple's fsync failed) binds on a
+// stage retry without a second attach. (Its unstage: TestOwnedUnboundRecordsAreCleanedUp.)
+func TestOwnedTupleFsyncFailure(t *testing.T) {
+	for _, next := range []string{"stage"} {
+		t.Run(next, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-b", true)
+			s.arm(seamFault{event: "state.replace:bound", nth: 1})
+			wantCode(t, "tuple fsync failure", s.stage(v), codes.Internal)
+			if s.p.count("ops.probe") != 0 || s.p.count("ops.pin") != 0 {
+				t.Fatal("effects before the bound tuple was durable")
+			}
+			rec, _ := s.owner(v.stage)
+			if rec.Phase != phaseReservedUnbound || rec.AuthorityEpoch == 0 || s.daemon.entries[v.id] == nil {
+				t.Fatalf("record %+v", rec)
+			}
+			s.crash()
+			if next == "unstage" {
+				wantCode(t, "unstage", s.unstage(v), codes.OK)
+				if s.daemon.detaches != 1 || len(s.daemon.entries) != 0 {
+					t.Fatalf("detaches %d entries %v", s.daemon.detaches, s.daemon.entries)
+				}
+				return
+			}
+			wantCode(t, "stage", s.stage(v), codes.OK)
+			if s.daemon.attaches != 1 {
+				t.Fatalf("attaches %d", s.daemon.attaches)
+			}
+		})
+	}
+}
+
+// After a crash between the witnessed unlink and the record's retirement, a leaf of
+// identical type recreated at the path is preserved: no second unlink (S6).
+func TestOwnedUnlinkCrashPreservesRecreatedLeaf(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-1", false)
+			wantCode(t, "stage", s.stage(v), codes.OK)
+			wantCode(t, "publish", s.publish(v), codes.OK)
+			s.arm(seamFault{event: "state.retire", nth: 1})
+			wantCode(t, "crash after unlink", s.unpublish(v, v.target), codes.Internal)
+			if _, err := os.Lstat(v.target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("leaf not unlinked before the crash: %v", err)
+			}
+			if err := os.Mkdir(v.target, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if restart {
+				s.crash()
+			}
+			unlinks := s.p.count("state.unlink")
+			wantCode(t, "retry", s.unpublish(v, v.target), codes.OK)
+			if _, err := os.Stat(v.target); err != nil {
+				t.Fatal("the recreated leaf was removed")
+			}
+			if s.p.count("state.unlink") != unlinks {
+				t.Fatal("a second unlink was attempted")
+			}
+			if _, found := s.owner(v.target); found {
+				t.Fatal("record not retired")
+			}
+		})
+	}
+}
+
+// A verified publication whose ready record cannot be persisted is rolled back at once;
+// if that rollback fails, the mount is unrecorded and all four RPCs refuse it without
+// adopting or removing it (79-U6b-7).
+func TestOwnedPublicationReadyFsyncFailure(t *testing.T) {
+	t.Run("rolled back", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.arm(seamFault{event: "state.replace:ready", nth: 1})
+		wantCode(t, "ready fsync failure", s.publish(v), codes.Internal)
+		if _, ok := s.kernel.mounts[v.target]; ok {
+			t.Fatal("unrecorded mount not rolled back")
+		}
+		wantCode(t, "retry", s.publish(v), codes.OK)
+	})
+	t.Run("rollback failed", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.arm(seamFault{event: "state.replace:ready", nth: 1})
+		s.kernel.busy = true
+		wantCode(t, "ready fsync failure", s.publish(v), codes.Internal)
+		s.kernel.busy = false
+		s.crash()
+		ev := s.kernel.mounts[v.target]
+		m := s.mark()
+		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.FailedPrecondition)
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		if !sameMountEntry(s.kernel.mounts[v.target].Entry, ev.Entry) || s.p.count("ops.bind") != 1 {
+			t.Fatal("the unrecorded publication was adopted, replaced or removed")
+		}
+		for _, e := range s.since(m) {
+			if e == "ops.unmount" || e == "ops.bind" || e == "dp.detach" {
+				t.Fatalf("effect on an unrecorded mount: %v", s.since(m))
+			}
+		}
+	})
+}
+
+// --- (4) Previous boots and other mount namespaces ---
+
+func (s *seamHarness) reboot() {
+	const newBoot = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	s.daemon.restart()
+	s.session.bootstrap.bootID = newBoot
+	s.daemon.boot = newBoot
+	s.crash()
+	s.store.bootID = newBoot
+}
+
+// A previous boot's record cannot own a live object: with a mount at its path every
+// RPC refuses without mutation; an unfinished initialization record stays (79-U6b-5,
+// 79-U6b-9); unmounted records are retired by their own RPCs, leaving created leaves.
+func TestOwnedPreviousBootRecords(t *testing.T) {
+	t.Run("live mount at the path", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.reboot() // the stage mount stays in this simulated kernel
+		if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: v.id, NodeId: "a", VolumeCapability: mountCap("")}); err != nil {
+			t.Fatal(err)
+		}
+		m := s.mark()
+		wantCode(t, "stage", s.stage(v), codes.FailedPrecondition)
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("previous-boot record mutated with a live mount: %v", muts)
+		}
+		if _, found := s.owner(v.stage); !found {
+			t.Fatal("record dropped")
+		}
+	})
+	t.Run("unfinished initialization", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		s.meta.loseStart = true
+		wantCode(t, "lost Start reply", s.stage(v), codes.Unavailable)
+		s.reboot()
+		wantCode(t, "stage", s.stage(v), codes.FailedPrecondition)
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		if _, found := s.owner(v.stage); !found || s.kernel.formats != 0 {
+			t.Fatal("unfinished initialization record dropped or formatted")
+		}
+	})
+	t.Run("own RPCs retire unmounted records", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		wantCode(t, "publish", s.publish(v), codes.OK)
+		s.kernel.mounts = map[string]mountEvidence{}
+		s.reboot()
+		m := s.mark()
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if slices.Contains(s.since(m), "dp.detach") || slices.Contains(s.since(m), "dp.status") {
+			t.Fatal("detached for a previous boot's record")
+		}
+		for _, p := range []string{v.target, v.stage} {
+			if _, found := s.owner(p); found {
+				t.Fatalf("%s not retired", p)
+			}
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("created leaf %s without a witness was removed", p)
+			}
+		}
+	})
+}
+
+// Mount evidence from another mount namespace of this boot is relocated only after the
+// device lifetime passed the triple check and every recorded field matches; the new
+// mount ID and namespace are persisted. Otherwise FailedPrecondition, no unmount
+// (79-U6b-10).
+func TestOwnedMountNamespaceRestart(t *testing.T) {
+	newNS := mountNamespace{Device: 4, Inode: 4026532999}
+	setup := func(t *testing.T) (*seamHarness, testVolume) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		wantCode(t, "publish", s.publish(v), codes.OK)
+		// The plugin restarts in a new mount namespace: mount IDs change.
+		for p, ev := range s.kernel.mounts {
+			ev.Entry.ID += 1000
+			ev.Stat.MountID += 1000
+			s.kernel.mounts[p] = ev
+		}
+		s.session.bootstrap.namespace, s.session.profile.namespace = newNS, newNS
+		s.crash()
+		s.store.namespace = newNS
+		return s, v
+	}
+	t.Run("relocated", func(t *testing.T) {
+		s, v := setup(t)
+		m := s.mark()
+		wantCode(t, "stage retry", s.stage(v), codes.OK)
+		wantCode(t, "publish retry", s.publish(v), codes.OK)
+		for _, p := range []string{v.stage, v.target} {
+			rec, _ := s.owner(p)
+			if rec.MountNamespace != newNS || rec.MountID != s.kernel.mounts[p].Entry.ID {
+				t.Fatalf("%s not relocated: %+v", p, rec)
+			}
+		}
+		if slices.Contains(s.since(m), "ops.mount") || slices.Contains(s.since(m), "ops.bind") || slices.Contains(s.since(m), "ops.unmount") {
+			t.Fatalf("remounted on relocation: %v", s.since(m))
+		}
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+	})
+	t.Run("evidence differs", func(t *testing.T) {
+		s, v := setup(t)
+		ev := s.kernel.mounts[v.target]
+		ev.Entry.Options = append(slices.Clone(ev.Entry.Options), "noexec")
+		s.kernel.mounts[v.target] = ev
+		before, _ := s.owner(v.target)
+		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.FailedPrecondition)
+		if after, _ := s.owner(v.target); after.MountNamespace != before.MountNamespace || s.p.count("ops.unmount") != 0 {
+			t.Fatal("mismatched evidence relocated or unmounted")
+		}
+	})
+	t.Run("lifetime ended", func(t *testing.T) {
+		s, v := setup(t)
+		s.daemon.entries = map[string]*fakeEntry{}
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.FailedPrecondition)
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		if s.p.count("ops.unmount") != 0 {
+			t.Fatal("unmounted without a verified lifetime")
+		}
+	})
+}
+
+// --- (9) The activation gate ---
+
+// Node.lifecycle is the one gate (79-U6b-1): unexported, and no production code in this
+// package sets it, so no exported API or flag can turn the owned lifecycle on before
+// U7b's qualified startup (which changes this test with the nil branch).
+func TestNodeLifecycleGateHasNoProductionSetter(t *testing.T) {
+	f, ok := reflect.TypeOf(Node{}).FieldByName("lifecycle")
+	if !ok || f.IsExported() || f.Type != reflect.TypeOf((*nodeLifecycle)(nil)) {
+		t.Fatalf("lifecycle field %+v", f)
+	}
+	for i := 0; i < reflect.TypeOf(Node{}).NumField(); i++ {
+		if g := reflect.TypeOf(Node{}).Field(i); g.IsExported() && strings.Contains(g.Type.String(), "ifecycle") {
+			t.Fatalf("exported field %s reaches the lifecycle", g.Name)
+		}
+	}
+	fset := token.NewFileSet()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.KeyValueExpr:
+				if id, ok := n.Key.(*ast.Ident); ok && id.Name == "lifecycle" {
+					t.Errorf("%s: production code constructs Node.lifecycle", fset.Position(n.Pos()))
+				}
+			case *ast.AssignStmt:
+				for _, lhs := range n.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "lifecycle" {
+						t.Errorf("%s: production code sets Node.lifecycle", fset.Position(n.Pos()))
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+// --- Findings ---
+
+// A ready record whose recorded mount is no longer there (the ready record became
+// durable although its write reported failure, so finishEffect rolled the mount back; or
+// the mount vanished) is refused FailedPrecondition by NodeStage and NodePublish, never
+// remounted. Finding 79-U6b-I1: errNotMounted passed through unwrapped, gRPC Unknown.
+func TestOwnedReadyRecordWithoutItsMountIsFailedPrecondition(t *testing.T) {
+	t.Run("ready write failed after rename", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.unknownVolume("pvc-u", false)
+		s.kernel.content[v.id] = probeExt4
+		s.arm(seamFault{event: "state.replace:ready", nth: 1, after: true})
+		wantCode(t, "ready fsync reported failure", s.stage(v), codes.Internal)
+		if rec, _ := s.owner(v.stage); rec.Phase != phaseReady {
+			t.Fatalf("record %+v", rec)
+		}
+		if _, ok := s.kernel.mounts[v.stage]; ok {
+			t.Fatal("rollback did not run")
+		}
+		s.crash()
+		wantCode(t, "stage retry", s.stage(v), codes.FailedPrecondition)
+	})
+	t.Run("stage mount vanished", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		delete(s.kernel.mounts, v.stage)
+		wantCode(t, "stage retry", s.stage(v), codes.FailedPrecondition)
+		wantCode(t, "first publish", s.publish(v), codes.FailedPrecondition)
+	})
+	t.Run("publication mount vanished", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		wantCode(t, "publish", s.publish(v), codes.OK)
+		delete(s.kernel.mounts, v.target)
+		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+	})
+}
+
+// NodeStage checks the stage path's live state (leaf type, unrecorded mount) before any
+// intent, metadata grant or daemon attach (S1); a wrong leaf type is the caller's
+// InvalidArgument (79-U6b-6). Finding 79-U6b-I2: it was checked only after the intent,
+// the grant (for a FreshFs volume, Reserve with an epoch advance) and the attach.
+func TestOwnedStagePathCheckedBeforeAnyEffect(t *testing.T) {
+	for name, block := range map[string]bool{"fresh filesystem": false, "block": true} {
+		t.Run(name, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-1", block)
+			if err := os.MkdirAll(filepath.Dir(v.stage), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(v.stage, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m := s.mark()
+			wantCode(t, "stage on a file", s.stage(v), codes.InvalidArgument)
+			if muts := s.mutations(m); len(muts) != 0 {
+				t.Fatalf("wrong leaf type refused only after effects: %v (use state %v)", muts, s.init(v.id).GetState())
+			}
+		})
+	}
+	t.Run("unrecorded mount at an Unknown volume's stage path", func(t *testing.T) {
+		// As after an upgrade from the pre-#79 lifecycle: a live stage mount, no record.
+		s := newSeamHarness(t)
+		v := s.unknownVolume("pvc-u", false)
+		s.kernel.content[v.id] = probeExt4
+		s.kernel.mounts[v.stage] = mountEvidence{Entry: MountEntry{ID: 9, ParentID: testRootMount, Device: deviceNumber{259, 1}, Root: "/", FSType: "ext4"},
+			Stat: MountStat{MountID: 9, Device: deviceNumber{259, 1}, Inode: 2, Mode: os.ModeDir | 0o755}}
+		m := s.mark()
+		wantCode(t, "stage over an unrecorded mount", s.stage(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("unrecorded mount refused only after effects: %v (daemon entries %v)", muts, s.daemon.entries)
+		}
+	})
+}
+
+// A symlink leaf at a request path is the caller's InvalidArgument (79-U6b-6, S1).
+// Finding 79-U6b-I3: the real inspection's "symlink inspection target" was Internal.
+func TestOwnedSymlinkLeafIsInvalidArgument(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-b", true)
+	b := syntheticReadOnlyBootstrap(t, s.root)
+	b.rootMountID, b.bootID = s.session.bootstrap.rootMountID, s.session.bootstrap.bootID
+	s.sops.lifecycleOps = realInspect{fakeKernel: s.kernel, b: b}
+	if err := os.MkdirAll(filepath.Dir(v.target), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc", v.target); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, "unpublish at a symlink leaf", s.unpublish(v, v.target), codes.InvalidArgument)
+}
+
+// realInspect runs the production mount-table inspection on a test bootstrap.
+type realInspect struct {
+	*fakeKernel
+	b *pathBootstrap
+}
+
+func (r realInspect) Inspect(_ *pathBootstrap, target string) (MountInspection, error) {
+	return HostMounter{}.Inspect(r.b, target)
+}
+
+// A record still reserved_unbound, left by a non-final NodeStage/NodePublish error (a
+// lost reply, a starting entry) after which kubelet calls NodeUnstage/NodeUnpublish, is
+// retired with nothing mounted at its path; a granted stage operation's entry is first
+// conditionally detached by its exact status. Finding 79-U6b-I4: unmountRecorded always
+// persisted removing, which the store refuses without a device tuple, so both RPCs
+// returned Internal on every retry and the unbound detach was unreachable.
+func TestOwnedUnboundRecordsAreCleanedUp(t *testing.T) {
+	t.Run("stage intent after a lost metadata Attach reply", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		s.meta.loseAttach = true
+		wantCode(t, "lost Attach reply", s.stage(v), codes.Unavailable)
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if _, found := s.owner(v.stage); found {
+			t.Fatal("intent not retired")
+		}
+	})
+	t.Run("granted and attached, tuple fsync failed", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		s.arm(seamFault{event: "state.replace:bound", nth: 1})
+		wantCode(t, "tuple fsync failure", s.stage(v), codes.Internal)
+		s.crash()
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		if s.daemon.detaches != 1 || len(s.daemon.entries) != 0 {
+			t.Fatalf("this operation's entry was not detached: detaches %d entries %v", s.daemon.detaches, s.daemon.entries)
+		}
+	})
+	t.Run("publication intent while the stage's entry is starting", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.sdp.rewrite = func(st operationStatus, err error) (operationStatus, error) {
+			return operationStatus{State: "starting", Epoch: st.Epoch}, err
+		}
+		wantCode(t, "publish while starting", s.publish(v), codes.Unavailable)
+		s.sdp.rewrite = nil
+		if rec, found := s.owner(v.target); !found || rec.Phase != phaseReservedUnbound {
+			t.Fatalf("publication record %+v", rec)
+		}
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+	})
+}
+
+// A second stage path of one volume is AlreadyExists from the local records alone,
+// before any metadata read or effect (design: raw stage A -> filesystem stage B).
+func TestOwnedSecondStagePathRefusedBeforeMetadataRead(t *testing.T) {
+	s := newSeamHarness(t)
+	raw := s.unknownVolume("pvc-u", true)
+	wantCode(t, "raw stage A", s.stage(raw), codes.OK)
+	fs := s.mapVolume(raw.id, false, "pod-2")
+	m := s.mark()
+	wantCode(t, "filesystem stage B", s.stage(fs), codes.AlreadyExists)
+	if got := s.since(m); len(got) != 0 {
+		t.Fatalf("stage B reached %v", got)
+	}
+}
+
+// --- Serialization, exact retries and upgrade state ---
+
+// Node.mu is held for each whole RPC (79-U6b-2; cleanup appendix): a request whose
+// client deadline passed still waits for the running handler, and its effects never
+// interleave with that handler's.
+func TestOwnedRPCsSerializeAcrossClientDeadlines(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	wantCode(t, "stage", s.stage(v), codes.OK)
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.p.hooks["ops.bind"] = func() {
+		close(entered)
+		<-release
+	}
+	published := make(chan error, 1)
+	go func() { published <- s.publish(v) }()
+	<-entered
+	mark := len(s.p.events)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	unpublished := make(chan error, 1)
+	go func() {
+		_, err := s.node.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: v.id, TargetPath: v.target})
+		unpublished <- err
+	}()
+	unstaged := make(chan error, 1)
+	go func() {
+		_, err := s.node.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: v.id, StagingTargetPath: v.stage})
+		unstaged <- err
+	}()
+	<-ctx.Done()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case err := <-unpublished:
+		t.Fatalf("unpublish returned while publish held the node: %v", err)
+	case err := <-unstaged:
+		t.Fatalf("unstage returned while publish held the node: %v", err)
+	default:
+	}
+	if len(s.p.events) != mark {
+		t.Fatalf("effects interleaved with a running publish: %v", s.p.events[mark:])
+	}
+	delete(s.p.hooks, "ops.bind")
+	close(release)
+	wantCode(t, "publish", <-published, codes.OK)
+	// Whichever waiter ran first, the stage outlived its publication or was refused.
+	errU, errS := <-unpublished, <-unstaged
+	wantCode(t, "unpublish", errU, codes.OK)
+	if c := status.Code(errS); c != codes.OK && c != codes.FailedPrecondition {
+		t.Fatalf("unstage: %v", errS)
+	}
+	if status.Code(errS) == codes.FailedPrecondition {
+		wantCode(t, "unstage retry", s.unstage(v), codes.OK)
+	}
+	if len(s.kernel.mounts) != 0 || len(s.daemon.entries) != 0 {
+		t.Fatalf("mounts %v entries %v", s.kernel.mounts, s.daemon.entries)
+	}
+}
+
+// Ready retries are local (79-U6b-11): the daemon's status/open/status of the recorded
+// lifetime and the recorded mount, no metadata call, no write and no remount.
+func TestOwnedReadyRetriesAreLocal(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		t.Run(fmt.Sprintf("block=%v", block), func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-1", block)
+			wantCode(t, "stage", s.stage(v), codes.OK)
+			wantCode(t, "publish", s.publish(v), codes.OK)
+			m := s.mark()
+			wantCode(t, "stage retry", s.stage(v), codes.OK)
+			wantCode(t, "publish retry", s.publish(v), codes.OK)
+			for _, e := range s.since(m) {
+				if e != "dp.status" && e != "ops.pin-device" && e != "ops.inspect" {
+					t.Fatalf("ready retries reached %s: %v", e, s.since(m))
+				}
+			}
+			s.checkNoLeakedPins()
+		})
+	}
+}
+
+// Pre-#79 mounts have no records (S8): they are never adopted, unmounted or detached by
+// name; every RPC refuses them with FailedPrecondition.
+func TestOwnedLegacyMountsWithoutRecordsAreNeverTouched(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.unknownVolume("pvc-u", false)
+	s.kernel.content[v.id] = probeExt4
+	legacy := func(id uint64) mountEvidence {
+		return mountEvidence{Entry: MountEntry{ID: id, ParentID: testRootMount, Device: deviceNumber{259, 1}, Root: "/", FSType: "ext4", Options: []string{"rw"}},
+			Stat: MountStat{MountID: id, Device: deviceNumber{259, 1}, Inode: 2, Mode: os.ModeDir | 0o755}}
+	}
+	s.kernel.mounts[v.stage], s.kernel.mounts[v.target] = legacy(7), legacy(8)
+	wantCode(t, "unpublish", s.unpublish(v, v.target), codes.FailedPrecondition)
+	wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+	wantCode(t, "publish", s.publish(v), codes.FailedPrecondition)
+	wantCode(t, "stage", s.stage(v), codes.FailedPrecondition)
+	if s.p.count("ops.unmount") != 0 || s.p.count("dp.detach") != 0 || s.p.count("ops.mount") != 0 || s.p.count("ops.bind") != 0 || len(s.kernel.mounts) != 2 {
+		t.Fatalf("legacy mounts touched: %v", s.p.events)
+	}
+}
+
+// A stage whose device lifetime ended after a mount effect was recorded is an
+// unexplained live change, never a new operation (79-U6b-8).
+func TestOwnedRestartWithMountEvidenceIsUnexplained(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.unknownVolume("pvc-u", false)
+	s.kernel.content[v.id] = probeExt4
+	s.kernel.unverified, s.kernel.busy = true, true // an unverified mount whose rollback is busy
+	wantCode(t, "unverified mount", s.stage(v), codes.Internal)
+	rec, _ := s.owner(v.stage)
+	if rec.Phase != phasePreparing || rec.MountID == 0 {
+		t.Fatalf("record %+v", rec)
+	}
+	s.kernel.busy = false
+	s.daemon.restart()
+	s.crash()
+	attaches := s.daemon.attaches
+	wantCode(t, "retry after the lifetime ended", s.stage(v), codes.FailedPrecondition)
+	if after, _ := s.owner(v.stage); after.Operation != rec.Operation || s.daemon.attaches != attaches {
+		t.Fatal("a stage with mount evidence took a new operation")
+	}
+}

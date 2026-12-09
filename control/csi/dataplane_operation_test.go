@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/flaminio/flaminio/pkg/captoken"
 )
@@ -133,5 +136,216 @@ func TestOperationRepliesMapStaleAndMalformed(t *testing.T) {
 	detach := ControlSocket{Path: controlServer(t, 0, "error: v: identity: stale attachment", nil)}
 	if err := detach.DetachDevice(ctx, id); !errors.Is(err, errStaleDetach) {
 		t.Fatalf("stale detach: %v", err)
+	}
+}
+
+// The operation commands U6b sends are the daemon's grammar (flaminio-io text.rs
+// decode_control and control.rs dispatch): the shared corpus's status commands are sent
+// byte for byte, its refused volume/operation operands are never sent, and the
+// conditional detach orders its lifetime exactly as Identity::parse reads it.
+func TestOperationClientMatchesDaemonGrammar(t *testing.T) {
+	data, err := os.ReadFile("testdata/control-text-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Lifetimes []struct {
+			Words []string
+			Valid bool
+		} `json:"lifetimes"`
+		OperationCommands []struct {
+			Value string
+			Valid bool
+		} `json:"operation_commands"`
+		OperationBoundFields []struct {
+			Value string
+			Valid bool
+		} `json:"operation_bound_fields"`
+	}
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	lines := make(chan string, 64)
+	dp := ControlSocket{Path: controlServer(t, 0, "ok none", lines)}
+	purposes := map[string]operationPurpose{"attachment-status": purposeNormal, "initialization-status": purposeInitialization}
+	for _, v := range vectors.OperationCommands {
+		f := strings.Fields(v.Value)
+		purpose, status := purposes[f[0]]
+		if !status || len(f) != 3 {
+			continue // the client has no way to send extra operands
+		}
+		_, err := dp.OperationStatus(ctx, f[1], f[2], purpose)
+		if v.Valid {
+			if err != nil {
+				t.Fatalf("%q: %v", v.Value, err)
+			}
+			if got := <-lines; got+"\n" != v.Value {
+				t.Fatalf("sent %q, daemon vector %q", got, v.Value)
+			}
+		} else if err == nil {
+			t.Fatalf("%q: a command the daemon refuses was sent", v.Value)
+		}
+	}
+	// The attach commands' volume and operation operands follow the same validation.
+	for _, v := range vectors.OperationCommands {
+		f := strings.Fields(v.Value)
+		handoff := bytes.Repeat([]byte{3}, captoken.HandoffLen)
+		switch f[0] {
+		case "attach-operation":
+			_, err = dp.AttachOperation(ctx, f[1], f[2], []byte{1}, handoff)
+		case "attach-init":
+			_, err = dp.AttachInitialization(ctx, f[1], f[2], []byte{1}, []byte{1}, handoff)
+		default:
+			continue
+		}
+		if !validOperationArgs(f[1], f[2]) {
+			if err == nil {
+				t.Fatalf("%q: invalid operands sent", v.Value)
+			}
+			continue
+		}
+		got := <-lines
+		g := strings.Fields(got)
+		if len(g) != map[string]int{"attach-operation": 5, "attach-init": 6}[f[0]] || g[0] != f[0] || g[1] != f[1] || g[2] != f[2] || got != strings.Join(g, " ") {
+			t.Fatalf("sent %q for vector %q", got, v.Value)
+		}
+		for _, operand := range g[3:] {
+			if _, err := base64.RawURLEncoding.Strict().DecodeString(operand); err != nil || len(operand) > 4096 || strings.ContainsAny(operand, "=+/") {
+				t.Fatalf("operand %q is not the daemon's unpadded base64url", operand)
+			}
+		}
+	}
+	for _, v := range vectors.Lifetimes {
+		if !v.Valid {
+			continue
+		}
+		w := v.Words
+		id, err := parseDeviceInfo("v", "v running "+strings.Join(w[:4], " ")+" /dev/ublkb1 "+strings.Join(w[4:], " "))
+		if err != nil {
+			t.Fatalf("lifetime %v: %v", w, err)
+		}
+		detach := ControlSocket{Path: controlServer(t, 0, "ok detached", lines)}
+		if err := detach.DetachDevice(ctx, id); err != nil {
+			t.Fatalf("lifetime %v: %v", w, err)
+		}
+		if got, want := <-lines, "detach-device v "+strings.Join(w, " "); got != want {
+			t.Fatalf("sent %q, daemon reads %q", got, want)
+		}
+	}
+	// Each bound suffix vector is accepted after an operation prefix exactly when the
+	// daemon's corpus says it is a valid identity.
+	for _, v := range vectors.OperationBoundFields {
+		_, err := parseOperationStatus("v", testOperation, "bound "+testOperation+" 9 "+v.Value)
+		if (err == nil) != v.Valid {
+			t.Fatalf("bound %q: %v", v.Value, err)
+		}
+	}
+}
+
+// The epoch of an operation status is canonical nonzero u64 decimal (79-U6b-13); the
+// daemon's own error for an invalid operation is never the stale sentinel; a stale
+// reply names this volume exactly.
+func TestOperationStatusEpochAndSentinels(t *testing.T) {
+	for answer, ok := range map[string]bool{
+		"starting " + testOperation + " 18446744073709551615":                                      true,
+		"starting " + testOperation + " 18446744073709551616":                                      false,
+		"starting " + testOperation + " +9":                                                        false,
+		"starting " + testOperation + " 9 ":                                                        false,
+		"starting  " + testOperation + " 9":                                                        false,
+		"starting " + testOperation + "  9":                                                        false,
+		"Starting " + testOperation + " 9":                                                         false,
+		"bound " + testOperation + " 1 " + testBoundFields:                                         true,
+		"bound " + testOperation + " 1  " + testBoundFields:                                        false,
+		"bound " + testOperation + " 1 " + strings.Replace(testBoundFields, "259:4", "259:04x", 1): false,
+	} {
+		if _, err := parseOperationStatus("v", testOperation, answer); (err == nil) != ok {
+			t.Fatalf("%q: err %v, want ok=%v", answer, err, ok)
+		}
+	}
+	ctx := context.Background()
+	for reply, stale := range map[string]bool{
+		"error: v: stale attachment operation or purpose":  true,
+		"error: invalid attachment operation":              false,
+		"error: v: stale attachment operation or purpose ": false,
+		"error: v: identity: stale attachment":             false,
+		"error: v: device identity unavailable":            false,
+	} {
+		dp := ControlSocket{Path: controlServer(t, 0, reply, nil)}
+		_, err := dp.OperationStatus(ctx, "v", testOperation, purposeInitialization)
+		if err == nil || errors.Is(err, errStaleOperation) != stale {
+			t.Fatalf("%q: %v", reply, err)
+		}
+	}
+	id := DeviceIdentity{Volume: "v", BootUUID: "12345678-1234-1234-1234-123456789abc", Instance: 1, Generation: 2, FirstEpoch: 3, Rdev: deviceNumber{259, 4}, Diskseq: 5}
+	for reply, want := range map[string]error{
+		"ok detached":                          nil,
+		"ok absent":                            nil,
+		"ok":                                   errors.New("invalid"),
+		"ok stopped":                           errors.New("invalid"),
+		"error: v: identity: stale attachment": errStaleDetach,
+		"error: w: identity: stale attachment": errors.New("other volume"),
+		"error: v: identity: invalid attachment identity": errors.New("invalid"),
+		"error: v is attaching":                           errors.New("busy"),
+	} {
+		dp := ControlSocket{Path: controlServer(t, 0, reply, nil)}
+		err := dp.DetachDevice(ctx, id)
+		switch {
+		case want == nil && err != nil, want != nil && err == nil:
+			t.Fatalf("%q: %v", reply, err)
+		case errors.Is(want, errStaleDetach) != errors.Is(err, errStaleDetach):
+			t.Fatalf("%q: stale sentinel %v", reply, err)
+		}
+	}
+	// A conditional detach never goes out with an incomplete lifetime.
+	lines := make(chan string, 1)
+	silent := ControlSocket{Path: controlServer(t, 0, "ok detached", lines)}
+	for _, bad := range []DeviceIdentity{{}, {Volume: "v"}, func() DeviceIdentity { b := id; b.Diskseq = 0; return b }(),
+		func() DeviceIdentity { b := id; b.BootUUID = "00000000-0000-0000-0000-000000000000"; return b }(),
+		func() DeviceIdentity { b := id; b.Volume = "v w"; return b }()} {
+		if err := silent.DetachDevice(ctx, bad); err == nil {
+			t.Fatalf("incomplete lifetime %+v accepted", bad)
+		}
+	}
+	select {
+	case line := <-lines:
+		t.Fatalf("sent %q", line)
+	default:
+	}
+}
+
+// An operation attach is sent once: a lost reply is an error for the caller, which
+// recovers through the exact operation status, never a resend (79-U6b-13).
+func TestOperationAttachIsNeverResent(t *testing.T) {
+	lines := make(chan string, 8)
+	dp := ControlSocket{Path: controlServer(t, 0, "", lines), Timeout: 50 * time.Millisecond}
+	handoff := bytes.Repeat([]byte{3}, captoken.HandoffLen)
+	if _, err := dp.AttachOperation(context.Background(), "v", testOperation, []byte{1}, handoff); err == nil {
+		t.Fatal("lost reply reported success")
+	}
+	busy := ControlSocket{Path: controlServer(t, 0, "error: v: has an existing device lifetime; retry this handoff only after that device stops", lines)}
+	if _, err := busy.AttachInitialization(context.Background(), "v", testOperation, []byte{1}, []byte{1}, handoff); err == nil {
+		t.Fatal("refusal reported success")
+	}
+	if len(lines) != 2 {
+		t.Fatalf("operation attach sent %d times", len(lines))
+	}
+	for reply, ok := range map[string]bool{"ok /dev/ublkb0": true, "ok": false, "ok /dev/ublkb1 extra": false, "ok /dev/ublkb01": false} {
+		dp := ControlSocket{Path: controlServer(t, 0, reply, nil)}
+		if _, err := dp.AttachOperation(context.Background(), "v", testOperation, []byte{1}, handoff); (err == nil) != ok {
+			t.Fatalf("%q: %v", reply, err)
+		}
+	}
+	// The credential operands' upper bound is the daemon's 4096 characters.
+	edge := bytes.Repeat([]byte{1}, 3072)
+	if base64.RawURLEncoding.EncodedLen(len(edge)) != 4096 {
+		t.Fatal("edge length")
+	}
+	ok := ControlSocket{Path: controlServer(t, 0, "ok /dev/ublkb0", nil)}
+	if _, err := ok.AttachInitialization(context.Background(), "v", testOperation, edge, edge, handoff); err != nil {
+		t.Fatalf("4096-character operands refused: %v", err)
+	}
+	if _, err := ok.AttachInitialization(context.Background(), "v", testOperation, append(edge, 1), edge, handoff); err == nil {
+		t.Fatal("4097-character ticket accepted")
 	}
 }

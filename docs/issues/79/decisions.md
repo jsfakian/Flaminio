@@ -666,3 +666,37 @@ on the U5 primitives, the U4 daemon operation commands and the U3b metadata meth
   conditional detach refused as `identity: stale attachment`, or an operation status of another
   operation, means this record's lifetime is gone: cleanup continues and the replacement is
   untouched. Operation attach commands are sent once; their recovery is the status query.
+
+### U6b independent testing findings
+
+- **79-U6b-I1 (ready record without its mount):** a ready stage or publication whose recorded
+  mount is gone (its ready record became durable although the write reported failure, so the
+  verified mount was rolled back; or the mount was removed behind the plugin) is refused
+  `FailedPrecondition` by NodeStage and NodePublish (the exact retry, and a publication's stage
+  lookup), never remounted (79-U6b-11). Its own NodeUnstageVolume or NodeUnpublishVolume cleans
+  it up: an absent mount is a completed unmount, then the recorded lifetime is conditionally
+  detached and the record retired; a new stage then starts over. This is the narrowest option:
+  remounting the same operation would need a ready record to go back to preparing, which the
+  store's forward-only phases forbid, or a mount effect not preceded by a preparing record
+  (79-U6b-7). The crash tables' `state.replace:ready` after-effect boundary therefore expects
+  this refusal and an unstage before the stage completes, instead of completion by retries alone.
+- **79-U6b-I2 (stage path before effects):** NodeStage without a record inspects its path
+  (no-follow, beneath the pinned root) right after the local records preflight, before any
+  metadata read, store write, grant or attach: a wrong leaf type is `InvalidArgument`, any
+  mount there `FailedPrecondition` (S1, 79-U6b-6). prepareStage and format check again once the
+  device is held. A resumed record is not inspected early: its own mount may be there.
+- **79-U6b-I3 (symlink leaf):** inspection reports a symlink leaf as an error wrapping `ELOOP`,
+  the errno a no-follow traversal gives for a symlink component, so `pathStatus` maps it to
+  `InvalidArgument` like any other symlink traversal; no message is matched.
+- **79-U6b-I4 (unbound cleanup):** a `reserved_unbound` record has no tuple, so it cannot be
+  persisted removing. Unpublish and unstage retire it directly once inspection shows nothing
+  mounted at its path (`FailedPrecondition` otherwise, or if it holds mount evidence); the store
+  retires unbound owners. A stage intent with a granted epoch first has its daemon entry found
+  by the exact operation's status and, if present and matching the record's epoch, volume,
+  FirstEpoch and boot, conditionally detached with the complete tuple that status reported,
+  after the status/open/status check and an all-clear snapshot (detachRecorded); an absent or
+  replaced entry is left alone, a starting one is `Unavailable` and a mismatch
+  `FailedPrecondition`, both keeping the record. Never a name-only detach. Unfinished
+  initialization records stay kept (79-U6b-5). A created leaf of an unbound record (a stage
+  renewed after its lifetime ended) is never unlinked, since that needs a durable removing
+  owner (79-U5b-5): it stays as residue.

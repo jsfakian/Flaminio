@@ -185,10 +185,20 @@ func (l *nodeLifecycle) removePath(ctx context.Context, rec ownerRecord) error {
 }
 
 // unmountRecorded persists removing, then unmounts the recorded mount only while live
-// evidence matches it and clears the evidence. Already absent is a completed unmount.
+// evidence matches it and clears the evidence. Already absent is a completed unmount; an
+// unbound record only needs nothing mounted at its path.
 // A record from another mount namespace of this boot is relocated only after its device
 // lifetime was verified.
 func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord) (ownerRecord, error) {
+	if rec.Phase == phaseReservedUnbound {
+		// No tuple, so no removing phase: an unbound intent never mounted anything and
+		// is retired directly, with nothing mounted at its path (79-U6b-I4). A stage's
+		// granted operation is detached first by its exact status (detachRecorded).
+		if rec.MountID != 0 {
+			return rec, status.Errorf(codes.FailedPrecondition, "unbound %s record has mount evidence", rec.Kind)
+		}
+		return rec, l.absent(rec.Path, rec.Kind)
+	}
 	b := l.bootstrap()
 	relocate := false
 	if rec.MountID != 0 && rec.BootID == b.bootID && rec.MountNamespace != b.namespace {
