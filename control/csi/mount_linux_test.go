@@ -180,8 +180,13 @@ func TestProbeHeldDeviceClassifiesInheritedDescriptor(t *testing.T) {
 	}
 	other := expected
 	other.Diskseq++
-	if _, err := (HostMounter{native: &nativeOps{tools: tools}}).probeHeldDevice(context.Background(), fixturePathSession("/k"), pin, other); err == nil || len(tools.calls) != 0 {
+	if _, err := (HostMounter{native: &nativeOps{tools: tools}}).probeHeldDevice(context.Background(), fixturePathSession("/k"), pin, other); !errors.Is(err, errProbeUndetermined) || errors.Is(err, errUnqualifiedPaths) || len(tools.calls) != 0 {
 		t.Fatalf("probe ran on a different lifetime: %v %d", err, len(tools.calls))
+	}
+	// A held descriptor that cannot be duplicated is undetermined too (79-U5c-1).
+	noDup := &devicePin{path: expected.Device, rdev: expected.Rdev, fd: pin.fd.(heldFileDevice).fixtureOpenDevice}
+	if _, err := (HostMounter{native: &nativeOps{tools: tools}}).probeHeldDevice(context.Background(), fixturePathSession("/k"), noDup, expected); !errors.Is(err, errProbeUndetermined) || len(tools.calls) != 0 {
+		t.Fatalf("probe without a duplicable held descriptor: %v %d", err, len(tools.calls))
 	}
 }
 
@@ -732,8 +737,10 @@ func TestMountStageRunsToolOnInheritedDeviceAndLeaf(t *testing.T) {
 				t.Fatalf("got %v", err)
 			case (c.err || c.unverified) != (err != nil):
 				t.Fatalf("got %v", err)
-			case err == nil && (ev.Entry.ID != 50 || ev.Stat != stageRoot):
-				t.Fatalf("evidence %+v", ev)
+			case (err == nil || c.unverified) && (ev.Entry.ID != 50 || ev.Stat != stageRoot):
+				t.Fatalf("evidence %+v with %v", ev, err) // 79-U5c-7: unverified carries what was observed
+			case err != nil && !c.unverified && ev.Entry.ID != 0:
+				t.Fatalf("evidence %+v without an effect", ev)
 			}
 		})
 	}
@@ -1286,6 +1293,47 @@ func TestHostToolRunnerEnvironmentCwdDescriptorsAndBounds(t *testing.T) {
 	}
 	if r := probe("/proc/self/fd/3", victim); r.exit != blkidNotFound {
 		t.Fatalf("a refused tool ran: %+v", r)
+	}
+}
+
+// expiredAfterExit is how a context whose deadline passed after the tool exited on
+// its own looks to the runner: Err reports the deadline, but it never fired while
+// the process ran (Done is nil, so exec never interrupts it).
+type expiredAfterExit struct{ context.Context }
+
+func (expiredAfterExit) Done() <-chan struct{} { return nil }
+func (expiredAfterExit) Err() error            { return context.DeadlineExceeded }
+
+// 79-U5c-R1-1: an exit status the process reached on its own wins over a deadline
+// that expired since; a mount that exited 0 must not take the failure path.
+func TestHostToolRunnerReportsOwnExitAfterDeadline(t *testing.T) {
+	for _, tool := range []string{toolBlkid, toolMkfsExt4} {
+		if _, err := os.Stat(tool); err != nil {
+			t.Skipf("%s not installed: %v", tool, err)
+		}
+	}
+	run := hostToolRunner{}
+	file := func(size int64) *os.File {
+		f, err := os.OpenFile(filepath.Join(t.TempDir(), "img"), os.O_CREATE|os.O_EXCL|os.O_RDWR|unix.O_CLOEXEC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	zero, img := file(1<<20), file(16<<20)
+	if res, err := run.run(context.Background(), toolMkfsExt4, mkfsArgs(), []*os.File{img}); err != nil || res.exit != 0 {
+		t.Fatalf("mkfs: %+v %v", res, err)
+	}
+	ctx := expiredAfterExit{context.Background()}
+	if res, err := run.run(ctx, toolBlkid, blkidArgs(), []*os.File{img}); err != nil || res.exit != 0 || !strings.Contains(string(res.stdout), "TYPE=ext4") {
+		t.Fatalf("exit 0 after the deadline: %+v %v", res, err)
+	}
+	if res, err := run.run(ctx, toolBlkid, blkidArgs(), []*os.File{zero}); err != nil || res.exit != blkidNotFound {
+		t.Fatalf("exit 2 after the deadline: %+v %v", res, err)
 	}
 }
 
@@ -1849,6 +1897,9 @@ func TestBindFilesystemPublicationMoreRefusals(t *testing.T) {
 		{name: "record-empty", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
 			*ev = mountEvidence{}
 		}},
+		{name: "record-ro-superblock-under-writable", mutate: func(_ *mountFixture, _ *pinnedPath, ev *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
+			ev.Entry.SuperOptions = []string{"ro"}
+		}},
 		{name: "target-and-parent-off-root", mutate: func(f *mountFixture, target *pinnedPath, _ *mountEvidence, _ *fixtureDeviceFS, _ *HostMounter) {
 			for _, n := range []string{target.leaf.Name(), target.parent.Name()} {
 				st := f.stats[n]
@@ -1914,9 +1965,13 @@ func TestBindFilesystemPublicationMoreRefusals(t *testing.T) {
 			stage, target, stageEv := f.filesystemPublication()
 			h := f.mounter()
 			c.mutate(f, target, &stageEv, fs, &h)
-			_, err := h.bindFilesystemPublication(f.s, target, stage, stageEv, pin, expected, fsCapability("nodev", "nosuid"), false)
+			ev, err := h.bindFilesystemPublication(f.s, target, stage, stageEv, pin, expected, fsCapability("nodev", "nosuid"), false)
 			if err == nil || errors.Is(err, errUnverifiedMount) != c.unverified {
 				t.Fatalf("got %v, unverified=%v", err, c.unverified)
+			}
+			// 79-U5c-7: an unverified effect returns the evidence inspection observed.
+			if c.unverified && (ev.Entry.ID != 60 || ev.Stat != *f.insp.Stat) || !c.unverified && ev.Entry.ID != 0 {
+				t.Fatalf("evidence %+v with %v", ev, err)
 			}
 			moved := slices.ContainsFunc(f.trace, func(s string) bool { return strings.HasPrefix(s, "moveMount") })
 			if moved != c.effect || !c.effect && slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
@@ -2014,6 +2069,14 @@ func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
 		{name: "nosuid-not-requested", capability: block, effect: true, mutate: func(f *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, _ *HostMounter) {
 			f.insp.Matches[0].Options = []string{"rw", "nosuid", "relatime"}
 		}},
+		{name: "attached-clone-close-fails", capability: block, effect: true, mutate: func(_ *mountFixture, _ *pinnedPath, _ *fixtureDeviceFS, _ *DeviceIdentity, h *HostMounter) {
+			move := h.native.moveMount
+			h.native.moveMount = func(tree, target *os.File) error {
+				err := move(tree, target)
+				_ = tree.Close() // the deferred close of the attached clone now fails
+				return err
+			}
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newMountFixture(t)
@@ -2026,7 +2089,7 @@ func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
 			if c.mutate != nil {
 				c.mutate(f, target, fs, &expected, &h)
 			}
-			_, err := h.bindBlockPublication(f.s, target, pin, expected, c.capability, c.readonly)
+			ev, err := h.bindBlockPublication(f.s, target, pin, expected, c.capability, c.readonly)
 			switch {
 			case err == nil:
 				t.Fatal("accepted")
@@ -2034,6 +2097,8 @@ func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
 				t.Fatalf("gate=%v got %v", c.gate, err)
 			case c.effect != errors.Is(err, errUnverifiedMount):
 				t.Fatalf("effect=%v got %v", c.effect, err)
+			case c.effect && (ev.Entry.ID == 0 || ev.Entry.ID != f.insp.Matches[0].ID), !c.effect && ev.Entry.ID != 0:
+				t.Fatalf("evidence %+v with %v", ev, err) // 79-U5c-7
 			}
 			moved := slices.ContainsFunc(f.trace, func(s string) bool { return strings.HasPrefix(s, "moveMount") })
 			if moved != c.effect || !c.effect && slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {

@@ -434,11 +434,17 @@ qualified session, a verified device pin and pinned paths; U6 wires them into th
 - **79-U5c-2 (tools):** the tools are fixed absolute paths in the shipped image's merged
   `/usr` (`/usr/sbin/blkid`, `/usr/sbin/mkfs.ext4`, `/usr/bin/mount`). Each runs with only `PATH`
   and `LC_ALL=C` in its environment, cwd `/`, stdin `/dev/null` and 64 KiB output bounds.
+  mount alone also gets `LIBMOUNT_FORCE_MOUNT2=always` (amended in 79-U5c-R1-2): libmount 2.39
+  and later attach through `fsopen`/`fsmount`/`move_mount`, which does not follow the
+  `/proc/self/fd/4` target without `MOVE_MOUNT_T_SYMLINKS`, while classic `mount(2)` (verified
+  here on util-linux 2.37.2) does. Older libmount never reads the variable.
   Operands are inherited descriptors `/proc/self/fd/3` (device) and `/proc/self/fd/4` (leaf),
   passed after `--`. mkfs keeps the legacy `lazy_itable_init/lazy_journal_init/nodiscard`
   options but drops `-F`, so mke2fs keeps its mounted/in-use refusals. mount runs with
   `--no-canonicalize --internal-only --no-mtab -t ext4`. U7b's image test must prove these paths
-  and operands on the shipped tools.
+  and operands on the shipped tools. Its shipped-image test (`make csi-mount-test`) must also
+  confirm that the shipped util-linux honours `LIBMOUNT_FORCE_MOUNT2=always` and that the stage
+  mount lands on the pinned leaf that fd 4 names.
 - **79-U5c-3 (format):** the primitive probes again just before it spawns the tool, and only
   blank proceeds. Success needs exit 0, an fsync of the held descriptor, a re-probe that finds
   ext4 and the same held lifetime. `errFormatRefused` means the tool never ran.
@@ -462,7 +468,9 @@ qualified session, a verified device pin and pinned paths; U6 wires them into th
   device node descriptor itself, never a path. Afterwards each effect is inspected: it must be
   the only mount at the path, attached to the pinned leaf's mount, with no children, on the
   expected device/root/inode, and the held lifetime must be unchanged. A bound block node also
-  needs its diskseq checked.
+  needs its diskseq checked. The pin's open block descriptor keeps the device inode alive, so
+  its `dev_t` cannot be reused while held: a mount's device equal to the expected `Rdev`, plus
+  the held diskseq check, names this lifetime.
 - **79-U5c-7 (no rollback in primitives):** after an effect, any mismatch, or a failed tool that
   still left a mount at the path, returns `errUnverifiedMount` with the observed evidence. A
   `move_mount` failure attached nothing. U6 rolls back only when evidence still matches the new
@@ -474,8 +482,33 @@ qualified session, a verified device pin and pinned paths; U6 wires them into th
   `umount2(/proc/self/fd/PARENT/BASE, UMOUNT_NOFOLLOW)`. `EBUSY` returns `errMountBusy`.
   Afterwards it checks that the mount ID is gone and nothing is mounted at or below the path.
   Callers close every other mount-root reference first (e.g. a stage pin used as a publication
-  source). Unmount is never lazy, forced or recursive.
+  source). Unmount is never lazy, forced or recursive. Once the checks pass, the pin's leaf is
+  consumed whatever follows, so a retry needs a fresh pin. The path-based `umount2` removes
+  whatever is on top of the path at that moment. That residual is accepted: under the design,
+  the plugin alone mutates mounts under the kubelet root.
 - **79-U5c-9 (serialization):** mount-namespace effects hold the bootstrap mutex on a locked
   thread across their pre-checks and the effect. They release it for the post-effect Inspect,
   which takes it itself. Probe and format take no path lock; callers hold the per-volume
   exclusion (79-U5a-R2-5).
+
+### U5c code review, round 1
+
+- **79-U5c-R1-1 (evidence on every unverified effect):** refines 79-U5c-7. An unverified mount
+  tool (it failed, yet the path has a mount or the table could not be read) and a failed close
+  of an attached clone both continue to the post-effect inspection once the bootstrap mutex is
+  released. The primitive returns what inspection observed, still wrapped in
+  `errUnverifiedMount`, even when the inspection matches. The tool runner reports an exit status
+  the process reached on its own even if the context expired afterwards. A process the deadline
+  interrupted stays an error, and so does exit 0 racing the deadline's kill (Go reports the
+  context error). The mount table then decides whether the result is unverified.
+- **79-U5c-R1-2 (mount API pin):** see 79-U5c-2. The only util-linux here is 2.37.2: its
+  libmount reads only `LIBMOUNT_DEBUG`, `_FSTAB`, `_MTAB`, `_UTAB` and `_SWAPS`, so it ignores
+  the variable. That the newer libmount honours it (values `always`, `never`, `auto`) comes from
+  upstream util-linux 2.39 and later, not from a local run. U7b proves it on the shipped image.
+- **79-U5c-R1-3 (probe precondition):** a changed held lifetime or a held descriptor that cannot
+  be duplicated, found before blkid runs, is `errProbeUndetermined` like the post-tool check.
+  `errUnqualifiedPaths` stays distinct.
+- **79-U5c-R1-N (nits):** `bindFilesystemPublication` refuses a recorded readonly stage
+  superblock under a writable request before any effect. The primitives' `readonly` is the
+  effective readonly that U6 derives (request OR reader-only access mode; design "Access and
+  cleanup").

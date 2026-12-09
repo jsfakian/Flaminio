@@ -136,11 +136,11 @@ func (h HostMounter) probeHeldDevice(ctx context.Context, s *qualifiedSession, p
 
 func (o nativeOps) probe(ctx context.Context, pin *devicePin, expected DeviceIdentity) (probeClass, error) {
 	if err := verifyHeldDevice(pin, expected); err != nil {
-		return probeUnknown, err
+		return probeUnknown, fmt.Errorf("%w: %w", errProbeUndetermined, err)
 	}
 	dup, err := pin.duplicateFile()
 	if err != nil {
-		return probeUnknown, err
+		return probeUnknown, fmt.Errorf("%w: %w", errProbeUndetermined, err)
 	}
 	defer dup.Close()
 	res, err := o.tools.run(ctx, toolBlkid, blkidArgs(), []*os.File{dup})
@@ -247,7 +247,10 @@ func (o nativeOps) unmountedLeaf(b *pathBootstrap, p *pinnedPath) (MountTable, e
 // mountStage mounts the held device's ext4 filesystem on the pinned stage leaf
 // with util-linux mount, both as inherited descriptors (design: util-linux keeps
 // stage mounting). On success it returns the inspected stage mount; an error
-// wrapping errUnverifiedMount means a mount may exist at the path.
+// wrapping errUnverifiedMount means a mount may exist at the path, and comes with
+// the evidence inspection observed there (79-U5c-7). readonly, here and in the
+// publication primitives, is the effective one U6 derives: the request's or a
+// reader-only access mode's (design "Access and cleanup").
 func (h HostMounter) mountStage(ctx context.Context, s *qualifiedSession, stage *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
 	if err := s.qualified(); err != nil {
 		return mountEvidence{}, err
@@ -298,10 +301,11 @@ func (h HostMounter) mountStage(ctx context.Context, s *qualifiedSession, stage 
 		}
 		return err
 	}()
-	if err != nil {
+	if err != nil && !errors.Is(err, errUnverifiedMount) {
 		return mountEvidence{}, err
 	}
-	return o.verifyMounted(b, stage, pin, expected, nil, expectedVFSOptions(c, readonly, false), readonly)
+	ev, verifyErr := o.verifyMounted(b, stage, pin, expected, nil, expectedVFSOptions(c, readonly, false), readonly)
+	return ev, errors.Join(err, verifyErr)
 }
 
 // verifyMounted inspects a new mount on p after its effect: the only mount at the
@@ -326,6 +330,9 @@ func (o nativeOps) verifyMounted(b *pathBootstrap, p *pinnedPath, pin *devicePin
 		return bad(ev, errors.New("new mount has child mounts"))
 	case e.ParentID != p.identity.MountID || st.MountID != e.ID:
 		return bad(ev, errors.New("new mount is not attached to the pinned leaf"))
+	// The pin's open block descriptor keeps the device inode, so its dev_t cannot
+	// be reused while held: Device == expected.Rdev plus the held diskseq check
+	// below names this lifetime (79-U5c-6).
 	case src == nil && (e.FSType != "ext4" || e.Root != "/" || e.Device != expected.Rdev || !st.Mode.IsDir()):
 		return bad(ev, errors.New("stage mount is not the held device's ext4 root"))
 	case src == nil && hasMountOption(e.SuperOptions, "ro") != readonly:
@@ -360,7 +367,8 @@ func (o nativeOps) verifyMounted(b *pathBootstrap, p *pinnedPath, pin *devicePin
 // attaches it onto the pinned target leaf: no visible interval with other flags
 // (design: open_tree/mount_setattr/move_mount). The clone descriptor references
 // the attached mount root and is closed before returning; after attachment any
-// error wraps errUnverifiedMount.
+// error wraps errUnverifiedMount, and the caller still inspects the path for
+// evidence. No other pre-effect step returns errUnverifiedMount.
 func (o nativeOps) attachClone(src *os.File, srcStat MountStat, target *os.File, attr mountAttr) (err error) {
 	tree, err := o.openTree(src)
 	if err != nil {
@@ -411,6 +419,9 @@ func (h HostMounter) bindFilesystemPublication(s *qualifiedSession, target, stag
 	if se.ID == 0 || se.Device != expected.Rdev || se.FSType != "ext4" || se.Root != "/" || stageMount.Stat.MountID != se.ID || !stageMount.Stat.Mode.IsDir() {
 		return mountEvidence{}, errors.New("recorded stage mount is not the held device's ext4 root")
 	}
+	if !readonly && hasMountOption(se.SuperOptions, "ro") {
+		return mountEvidence{}, errors.New("recorded stage superblock is readonly under a writable request")
+	}
 	if err := verifyHeldDevice(pin, expected); err != nil {
 		return mountEvidence{}, err
 	}
@@ -436,10 +447,11 @@ func (h HostMounter) bindFilesystemPublication(s *qualifiedSession, target, stag
 		}
 		return o.attachClone(stage.leaf, src, target.leaf, attr)
 	}()
-	if err != nil {
+	if err != nil && !errors.Is(err, errUnverifiedMount) {
 		return mountEvidence{}, err
 	}
-	return o.verifyMounted(b, target, pin, expected, &src, expectedVFSOptions(c, readonly, false), readonly)
+	ev, verifyErr := o.verifyMounted(b, target, pin, expected, &src, expectedVFSOptions(c, readonly, false), readonly)
+	return ev, errors.Join(err, verifyErr)
 }
 
 // bindBlockPublication clones the held device node itself (never a path) onto the
@@ -482,10 +494,11 @@ func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPat
 		}
 		return o.attachClone(dev, node, target.leaf, attr)
 	}()
-	if err != nil {
+	if err != nil && !errors.Is(err, errUnverifiedMount) {
 		return mountEvidence{}, err
 	}
-	return o.verifyMounted(b, target, pin, expected, &node, expectedVFSOptions(c, readonly, true), readonly)
+	ev, verifyErr := o.verifyMounted(b, target, pin, expected, &node, expectedVFSOptions(c, readonly, true), readonly)
+	return ev, errors.Join(err, verifyErr)
 }
 
 // unmountOwned is normal cleanup of one recorded mount at a freshly pinned path
@@ -496,7 +509,11 @@ func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPat
 // re-inspected. Callers close every other mount-root reference first (inspection
 // FDs are never retained; publication sources and clones are closed by the
 // primitives). EBUSY returns errMountBusy and state is retained; there is no lazy,
-// forced or recursive unmount.
+// forced or recursive unmount. Once the checks pass, the pin's leaf is consumed
+// (closed and cleared before umount2) whatever follows, so a retry needs a fresh
+// pin. umount2 acts on whatever is mounted on top of the path at that moment: sole
+// ownership of mount mutation under the kubelet root (design) is what makes that
+// the recorded mount (79-U5c-8).
 func (h HostMounter) unmountOwned(s *qualifiedSession, p *pinnedPath, volume string, kind volumePathKind, want mountEvidence) error {
 	if err := s.qualified(); err != nil {
 		return err

@@ -81,9 +81,19 @@ const (
 	blkidAmbiguous = 8
 )
 
-// toolEnv replaces the plugin's environment: no LIBMOUNT_*, BLKID_* or MKE2FS_*
-// variable can redirect a tool's configuration or behaviour.
-var toolEnv = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+// toolEnv replaces the plugin's environment: no inherited LIBMOUNT_*, BLKID_* or
+// MKE2FS_* variable can redirect a tool's configuration or behaviour. mount alone
+// also gets LIBMOUNT_FORCE_MOUNT2=always: libmount 2.39+ would otherwise attach
+// with fsmount/move_mount, which does not follow the /proc/self/fd/4 target; it
+// pins the classic mount(2) path verified here, and older libmount never reads it
+// (79-U5c-2).
+func toolEnv(tool string) []string {
+	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+	if tool == toolMount {
+		env = append(env, "LIBMOUNT_FORCE_MOUNT2=always")
+	}
+	return env
+}
 
 // heldFD names the n-th inherited descriptor in the child (ExtraFiles start at 3).
 func heldFD(n int) string { return fmt.Sprintf("/proc/self/fd/%d", 3+n) }
@@ -138,23 +148,27 @@ func (hostToolRunner) run(ctx context.Context, tool string, args []string, files
 	}
 	var stdout, stderr boundedOutput
 	cmd := exec.CommandContext(ctx, tool, args...)
-	cmd.Env, cmd.Dir, cmd.ExtraFiles = toolEnv, "/", files
+	cmd.Env, cmd.Dir, cmd.ExtraFiles = toolEnv(tool), "/", files
 	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = &stdout, &stderr, toolWaitDelay
 	err := cmd.Run()
 	res := toolResult{stdout: stdout.buf.Bytes(), stderr: stderr.buf.Bytes()}
 	var exit *exec.ExitError
+	// An exit status the process reached on its own is reported even if ctx
+	// expired since: a mount that exited 0 is not a failure. A process the
+	// deadline interrupted makes Run return ctx's error or a signal, never a
+	// clean status.
 	switch {
-	case ctx.Err() != nil:
-		return res, fmt.Errorf("%s: %w", tool, ctx.Err())
 	case stdout.overflow || stderr.overflow:
 		return res, fmt.Errorf("%s: output exceeds %d bytes", tool, maxToolOutput)
+	case err == nil:
+		return res, nil
 	case errors.As(err, &exit) && exit.Exited():
 		res.exit = exit.ExitCode()
 		return res, nil
-	case err != nil:
-		return res, fmt.Errorf("%s: %w", tool, err)
+	case ctx.Err() != nil:
+		return res, fmt.Errorf("%s: %w", tool, ctx.Err())
 	}
-	return res, nil
+	return res, fmt.Errorf("%s: %w", tool, err)
 }
 
 // blkidExport strictly parses `blkid -o export` KEY=value lines.

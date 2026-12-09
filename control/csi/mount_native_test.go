@@ -160,6 +160,21 @@ func TestToolArgumentsUseInheritedDescriptorsAfterDoubleDash(t *testing.T) {
 	}
 }
 
+// 79-U5c-R1-2: each tool gets exactly this environment; mount alone also pins
+// libmount's classic mount(2) path, whose /proc/self/fd/4 target this unit verified.
+func TestToolEnvironmentIsExactPerTool(t *testing.T) {
+	base := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+	for tool, want := range map[string][]string{
+		toolBlkid:    base,
+		toolMkfsExt4: base,
+		toolMount:    append(slices.Clone(base), "LIBMOUNT_FORCE_MOUNT2=always"),
+	} {
+		if got := toolEnv(tool); !slices.Equal(got, want) {
+			t.Fatalf("%s env %q, want %q", tool, got, want)
+		}
+	}
+}
+
 func fsCapability(flags ...string) ownerCapability {
 	return ownerCapability{AccessType: "mount", AccessMode: 1, FSType: "ext4", Flags: append([]string{}, flags...)}
 }

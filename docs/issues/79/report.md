@@ -809,3 +809,29 @@ implementer's tests left 30 alive; with the new tests none survive. No productio
 For U6: derive readonly as request OR reader-only so a reader-only block reaches the RO gate.
 Root-gated `TestRootNativeMountLifecycleOnLoops` did not run; host tools were the workstation's
 util-linux 2.37.2 and e2fsprogs, not the shipped image (U7b's `make csi-mount-test`).
+
+### U5c review round 1 — both focuses (one reviewer; control/csi is not a safety path)
+
+Range `8280e9c..5947bc1e6c816eb5e6fe21e601d78160acb3b3b4`, `control/csi/` (source a574939 and
+independent tests 5947bc1). Built-in code-review at medium plus repo rules; default model.
+New: 1 Medium, 2 Low, 5 Nits. Not clear. Judgements: the 79-U5c-1 blank rule is the
+implementer's narrowing and sound (bytes can only veto FreshFs; never-written data reads zero);
+classic mount(2) with `/proc/self/fd` operands verified on util-linux 2.37.2; the reader-only
+block gate is U6's (effective readonly); the close-after-move_mount path is tested, but returns
+no evidence (R1-1).
+
+- **R1-1 (Medium):** a failed mount tool that left a mount, and a clone close failure after
+  move_mount, return `errUnverifiedMount` without evidence, contrary to 79-U5c-7; U6 can neither
+  roll back nor adopt (for example a deadline that expires during a long journal replay).
+- **R1-2 (Low):** the shipped image's util-linux (2.40+) uses the new mount API; without
+  `MOVE_MOUNT_T_SYMLINKS` the `/proc/self/fd/4` target would not be followed, so stage mounting
+  would fail closed. Unverified offline.
+- **R1-3 (Low):** a lifetime mismatch or duplicate failure before blkid is not wrapped in
+  `errProbeUndetermined`.
+- **Nits:** held-fd dev_t non-reuse unstated; `unmountOwned` consumes the pin leaf; refuse a
+  read-only stage superblock before a writable publication; document effective readonly;
+  state the path-based umount2 residual.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U5c | code+security | `8280e9c` | `5947bc1e6c816eb5e6fe21e601d78160acb3b3b4` | `control/csi/mount_native*.go`, `mount_linux*.go`, `mount_other.go`, `mount.go` seam | complete; open R1-1…R1-3 |
