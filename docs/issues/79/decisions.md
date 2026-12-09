@@ -512,3 +512,57 @@ qualified session, a verified device pin and pinned paths; U6 wires them into th
   superblock under a writable request before any effect. The primitives' `readonly` is the
   effective readonly that U6 derives (request OR reader-only access mode; design "Access and
   cleanup").
+
+## Capability normalization and controller integration (U6a)
+
+Where the design and the bullets above are silent, U6a takes the narrowest fail-closed option.
+`control/csi/capability.go` normalizes; `controller.go` integrates the create profile and Prepare.
+
+- **79-U6a-1 (activation gate):** the create profile and Prepare placement sit behind
+  `Controller.UseAuthority`, default off; U7b turns it on with the node lifecycle. Explicit Ext4
+  creates FreshFs, and Prepare seals Unknown to the requested profile. Today's node code
+  attaches with an ordinary Attach that sends no profile, so it would refuse FreshFs and ReadyFs
+  volumes (Unknown is admitted as Raw). Turning the flag on before U6b/U7b would therefore break
+  filesystem staging. While off, the controller sends no profile and publishes with
+  `Attach(UnlessTarget)` exactly as before.
+- **79-U6a-2 (normalization):** normalization runs whether or not the gate is on, in
+  CreateVolume, ControllerPublish and ValidateVolumeCapabilities. It is input validation with no
+  dependency on the node. Node RPCs keep `checkCapabilities` until U6b. The result is the store's
+  `ownerCapability` plus effective readonly (request OR mode 2 OR an `ro` flag), and it must pass
+  the store's `validate`, which refuses ro+rw, two atime modes and rw under effective readonly.
+  - Modes 1, 2, 6 and 7 only. Mount `fs_type` is `""` or `ext4`, stored as `ext4`. Block has no
+    flags (`[]`) and fs_type `""`.
+  - Each mount flag must be exactly one allowlisted flag. That refuses commas, whitespace,
+    control bytes, case variants and `key=value`. Flags are deduplicated and sorted, and
+    filesystems get `nosuid,nodev` added.
+  - Normalization adds nothing else. `ro`/`rw` stay as given, and no implicit `relatime` is
+    added, so spelling a request differently is a changed request, never a silent match.
+  - A non-empty `volume_mount_group` is refused: VOLUME_MOUNT_GROUP is not advertised, and a group
+    would otherwise be ignored.
+  - Refusals are InvalidArgument and do not echo flag text, which may carry secrets or control
+    bytes.
+- **79-U6a-3 (publication table):** `checkPublication` applies the CSI single-node table to a
+  publication at a new path, for U6b. The publication keeps its stage's access type, fs_type and
+  mode. Only SINGLE_NODE_MULTI_WRITER admits more than one publication, and only when all of
+  them are mode 7. SINGLE_NODE_WRITER and READER_ONLY are read narrowly as one publication at a
+  time. Readonly and flags are per publication. Refusals are FailedPrecondition. An incompatible
+  same-path retry stays the caller's AlreadyExists.
+- **79-U6a-4 (profile identity at the controller):** with the gate on, ControllerPublish and
+  ValidateVolumeCapabilities refuse a capability whose profile contradicts the volume's
+  immutable create profile.
+  - ControllerPublish refuses it with FailedPrecondition before Prepare. The create profile
+    cannot change within the FirstEpoch that Prepare compares.
+  - ValidateVolumeCapabilities returns it unconfirmed. If the create profile is Unknown, it
+    compares the sealed effective profile instead. If both are Unknown, it confirms, since the
+    first admission seals.
+  - CreateVolume, gate on or off, requires the reply's create profile to equal the one sent;
+    otherwise it returns Internal.
+- **79-U6a-5 (Prepare call):** a read-only GetVolume supplies FirstEpoch.
+  - FirstEpoch 0 is FailedPrecondition, since legacy volumes need the quiesced upgrade.
+  - An Unimplemented Prepare is FailedPrecondition (coordinated upgrade), like CheckCreateVolume.
+  - Prepare's reply must name the same volume, the requested target, the same FirstEpoch and the
+    same create profile. Otherwise the call returns Internal. The publish context keeps
+    `epoch` from that reply.
+  - Prepare errors pass through, including FailedPrecondition when Reserved/Started work refuses
+    another target or the permanent use conflicts. Retrying Prepare on another endpoint is safe:
+    a same-target retry keeps its epoch (79-U3-I2).

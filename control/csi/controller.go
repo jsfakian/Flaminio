@@ -14,6 +14,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/pkg/geometry"
 )
 
@@ -85,6 +86,13 @@ const (
 type Controller struct {
 	csi.UnimplementedControllerServer
 	Meta *Meta
+	// UseAuthority sends each new volume's immutable create profile (Raw for block, Ext4
+	// for a filesystem; Ext4 creates FreshFs) and places targets with PrepareVolumeUse
+	// instead of an ordinary Attach (docs/issues/79, initialization contract). Only the
+	// ownership-checking node lifecycle can stage FreshFs volumes, so this stays off until
+	// that lifecycle is activated with it (79-U6a-1). Off, the controller sends no profile
+	// and publishes with Attach(UnlessTarget) as before.
+	UseAuthority bool
 }
 
 func (c *Controller) ControllerGetCapabilities(context.Context, *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
@@ -102,7 +110,8 @@ func (c *Controller) ControllerGetCapabilities(context.Context, *csi.ControllerG
 }
 
 // checkCapabilities accepts single-node access, as a block device or a filesystem. A volume
-// has one target at a time, on one node.
+// has one target at a time, on one node. Only the node lifecycle still uses it; the
+// controller normalizes capabilities (normalizeCapability).
 func checkCapabilities(caps []*csi.VolumeCapability) error {
 	if len(caps) == 0 {
 		return status.Error(codes.InvalidArgument, "no volume capabilities")
@@ -224,7 +233,8 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if req.GetVolumeContentSource() != nil {
 		return nil, status.Error(codes.InvalidArgument, "volumes from snapshots or clones are not supported yet")
 	}
-	if err := checkCapabilities(req.GetVolumeCapabilities()); err != nil {
+	profile, err := requestProfile(req.GetVolumeCapabilities())
+	if err != nil {
 		return nil, err
 	}
 	p, err := parseParams(req.GetParameters())
@@ -263,6 +273,9 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		FailureDomain:       p.domain,
 		FailureDomainPolicy: p.policy,
 	}
+	if c.UseAuthority {
+		desired.UseProfile = metav1.UseProfile(profile)
+	}
 	created, err := c.Meta.CreateVolume(ctx, desired)
 	v := created.GetVolume()
 	switch status.Code(err) {
@@ -288,6 +301,10 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	}
 	if v.GetId() != req.GetName() || v.GetChunkBytes() != p.chunk || v.GetReplicas() != p.replicas || v.GetMinIsr() != p.minISR {
 		return nil, status.Error(codes.Internal, "metadata returned incompatible volume geometry")
+	}
+	// The create profile is immutable identity: a reply with another one is not this volume.
+	if v.GetUseProfile() != desired.GetUseProfile() {
+		return nil, status.Error(codes.Internal, "metadata returned an incompatible create profile")
 	}
 	if _, err := geometry.Admit(v.GetSizeBytes(), v.GetChunkBytes(), v.GetReplicas(), v.GetMinIsr()); err != nil {
 		return nil, status.Errorf(codes.Internal, "metadata returned unsupported geometry: %v", err)
@@ -320,16 +337,61 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	if req.GetVolumeId() == "" || req.GetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume and node ids are required")
 	}
-	if err := checkCapabilities([]*csi.VolumeCapability{req.GetVolumeCapability()}); err != nil {
+	vc, _, err := normalizeCapability(req.GetVolumeCapability(), req.GetReadonly())
+	if err != nil {
 		return nil, err
 	}
-	r, err := c.Meta.Attach(ctx, &metav1.AttachRequest{Volume: req.GetVolumeId(), Node: req.GetNodeId(), UnlessTarget: true})
+	var v *metav1.Volume
+	if c.UseAuthority {
+		v, err = c.prepare(ctx, req.GetVolumeId(), req.GetNodeId(), vc.profile())
+	} else {
+		var r *metav1.AttachResponse
+		r, err = c.Meta.Attach(ctx, &metav1.AttachRequest{Volume: req.GetVolumeId(), Node: req.GetNodeId(), UnlessTarget: true})
+		v = r.GetVolume()
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &csi.ControllerPublishVolumeResponse{
-		PublishContext: map[string]string{"epoch": strconv.FormatUint(r.GetVolume().GetEpoch(), 10)},
+		PublishContext: map[string]string{"epoch": strconv.FormatUint(v.GetEpoch(), 10)},
 	}, nil
+}
+
+// prepare places the target with PrepareVolumeUse: a FreshFs volume gets a target
+// reservation under a new epoch but no token; other states take the ordinary admission,
+// sealing Unknown to the requested profile. The same target keeps its epoch; Reserved and
+// Started work never moves (initialization contract; 79-U3-I2). It issues no credential and
+// has no local effect to clean up. The read-only GetVolume supplies the incarnation, which
+// Prepare compares, and the immutable create profile, which a capability cannot contradict.
+func (c *Controller) prepare(ctx context.Context, volume, node string, profile domain.UseProfile) (*metav1.Volume, error) {
+	v, err := c.Meta.GetVolume(ctx, volume)
+	if err != nil {
+		return nil, err
+	}
+	if v.GetId() != volume {
+		return nil, status.Error(codes.Internal, "metadata returned another volume")
+	}
+	first := v.GetInitialization().GetFirstEpoch()
+	if first == 0 {
+		return nil, status.Error(codes.FailedPrecondition, "volume has no verified first epoch; it needs the quiesced upgrade")
+	}
+	if created := domain.UseProfile(v.GetUseProfile()); created != domain.UseProfileUnknown && created != profile {
+		return nil, status.Error(codes.FailedPrecondition, "capability contradicts the volume's immutable create profile")
+	}
+	r, err := c.Meta.PrepareVolumeUse(ctx, &metav1.PrepareVolumeUseRequest{
+		Volume: volume, Node: node, FirstEpoch: first, Profile: metav1.UseProfile(profile),
+	})
+	if status.Code(err) == codes.Unimplemented {
+		return nil, status.Error(codes.FailedPrecondition, "metadata service lacks PrepareVolumeUse; coordinated service upgrade is required")
+	}
+	if err != nil {
+		return nil, err
+	}
+	p := r.GetVolume()
+	if p.GetId() != volume || p.GetTarget() != node || p.GetInitialization().GetFirstEpoch() != first || p.GetUseProfile() != v.GetUseProfile() {
+		return nil, status.Error(codes.Internal, "metadata returned an incompatible target placement")
+	}
+	return p, nil
 }
 
 // ControllerUnpublishVolume changes nothing. On a live node, NodeUnstageVolume has already
@@ -347,11 +409,24 @@ func (c *Controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.Va
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "no volume id")
 	}
-	if _, err := c.Meta.GetVolume(ctx, req.GetVolumeId()); err != nil {
+	v, err := c.Meta.GetVolume(ctx, req.GetVolumeId())
+	if err != nil {
 		return nil, err
 	}
-	if err := checkCapabilities(req.GetVolumeCapabilities()); err != nil {
+	profile, err := requestProfile(req.GetVolumeCapabilities())
+	if err != nil {
 		return &csi.ValidateVolumeCapabilitiesResponse{Message: status.Convert(err).Message()}, nil
+	}
+	if c.UseAuthority {
+		// The immutable create profile decides; a legacy Unknown one defers to a sealed
+		// effective profile. A volume with neither may still take either (79-U6a-4).
+		known := domain.UseProfile(v.GetUseProfile())
+		if known == domain.UseProfileUnknown {
+			known = domain.UseProfile(v.GetInitialization().GetEffectiveProfile())
+		}
+		if known != domain.UseProfileUnknown && known != profile {
+			return &csi.ValidateVolumeCapabilitiesResponse{Message: "capabilities contradict the volume's use profile"}, nil
+		}
 	}
 	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
 		VolumeCapabilities: req.GetVolumeCapabilities(),
