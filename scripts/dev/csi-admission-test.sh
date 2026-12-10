@@ -22,13 +22,16 @@
 # Then, as an installation does: rbac.yaml; the install check on the planned objects with the
 # live workloads (scripts/csi-install-check.py, pre-install mode); admission.yaml exactly as
 # shipped, with one audited exempt agent patched into its ConfigMap; the rendered driver.yaml.
-# It checks that the policy is accepted with no warning and type-checks with no warning, runs
-# each case as a server dry run or a real create against the expected allow or deny (a denial
-# must be this policy's, with the expected message), runs the install check on the live
-# objects, and prints an ok/FAIL table. Any FAIL or setup error exits non-zero.
+# It checks that the policy is accepted with no warning and type-checks with no warning (and
+# that an unbound copy with a type error does not), runs each case as a server dry run or a real
+# create against the expected allow or deny (a denial must be this policy's, with the expected
+# message), shows the Bidirectional validation through a throwaway copy without the privileged
+# one, runs the install check on the live objects, and prints an ok/FAIL table. Any FAIL or
+# setup error exits non-zero.
 #
-# It owns only the containers and the network named after its run id and its scratch
-# directory, and removes them on exit, whatever happens.
+# It refuses a remote Docker daemon (DOCKER_HOST or the current context not a unix socket). It
+# owns only the containers and the network named after its run id and its scratch directory
+# (kubectl's home and cache included), and removes them on exit, whatever happens.
 set -euo pipefail
 
 APISERVER_IMAGE=registry.k8s.io/kube-apiserver:v1.35.0@sha256:32f98b308862e1cf98c900927d84630fb86a836a480f02752a779eb85c1489f3
@@ -39,6 +42,11 @@ KUBECTL_IMAGE=registry.k8s.io/kubectl:v1.35.0@sha256:0bb95b2a450875fc8ceaea2f998
 PAUSE=registry.k8s.io/pause:3.10.1
 POLICY=flaminio-csi-node-paths
 DENIED="ValidatingAdmissionPolicy '$POLICY' with binding '$POLICY' denied request: "
+# A throwaway copy of the policy, its binding and parameters without the privileged validation,
+# and an unbound copy with a type error (the type checking's negative control).
+DERIVED=flaminio-admission-test-derived
+DERIVED_DENIED="ValidatingAdmissionPolicy '$DERIVED' with binding '$DERIVED' denied request: "
+TYPEERROR=flaminio-admission-test-typeerror
 TENANT=flaminio-admission-tenant
 DSC=system:serviceaccount:kube-system:daemon-set-controller
 AGENT=agents/node-agent
@@ -50,11 +58,11 @@ M_PRIV="privileged containers are not allowed"
 M_CAPS="the SYS_ADMIN, SYS_PTRACE and ALL capabilities are not allowed"
 M_ROOT="the admission parameters' kubeletRoot is not a canonical absolute path"
 M_NOPARAMS="failed to configure binding: no params found for policy binding with \`Deny\` parameterNotFoundAction"
+M_BIDIR="Bidirectional mount propagation is not allowed"
 M_AGENT="a system mount agent may not use a hostPath at, above or below the kubelet root, nor /proc, /sys, /run, /var/run, /var or /var/lib"
 
 die() {
-    echo "csi-admission-test: $*" >&2
-    if [[ ${#results[@]} -gt 0 ]]; then summary; fi
+    if [[ ${#results[@]} -gt 0 ]]; then summary >&2; fi
     echo "csi-admission-test: setup error: $*" >&2
     exit 1
 }
@@ -66,19 +74,24 @@ last_ok=0
 for cmd in docker openssl python3; do
     command -v "$cmd" >/dev/null || die "needs $cmd"
 done
+# Only a local daemon: never a remote one through DOCKER_HOST or the current docker context.
+if [[ -n ${DOCKER_HOST:-} ]]; then
+    [[ $DOCKER_HOST == unix://* ]] || die "refused: DOCKER_HOST is not a local unix socket: $DOCKER_HOST"
+else
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || die "refused: cannot read the current docker context"
+    [[ $endpoint == unix://* ]] || die "refused: the current docker context is not a local unix socket: $endpoint"
+fi
 docker info >/dev/null 2>&1 || die "refused: no reachable Docker daemon (docker info failed)"
 
 self=$(readlink -f "$0")
 cd "$(dirname "$self")/../.."
 RUN=flaminio-csi-admission-test-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 [[ $RUN =~ ^flaminio-csi-admission-test-[0-9a-f]{8}$ ]] || die "bad run id $RUN"
-work=$(mktemp -d /tmp/flaminio-csi-admission-test.XXXXXX)
-KCFG=$work/kubeconfig
-KUBECTL=$work/kubectl
-export KUBECONFIG=$KCFG
 
+work=''
 cleanup() {
     local rc=$? c left
+    trap '' INT TERM HUP
     if [[ $rc -ne 0 ]] && docker container inspect "$RUN-apiserver" >/dev/null 2>&1; then
         echo "csi-admission-test: last API server log lines:" >&2
         docker logs --tail 20 "$RUN-apiserver" 2>&1 | sed 's/^/  /' >&2 || true
@@ -89,14 +102,28 @@ cleanup() {
     docker network rm "$RUN" >/dev/null 2>&1 || true
     left=$(docker ps -a -q --filter "label=flaminio.admission-test=$RUN"; docker network ls -q --filter "name=^$RUN\$") || true
     [[ -z $left ]] || echo "csi-admission-test: could not remove: $left" >&2
-    rm -rf -- "$work"
+    [[ -z $work ]] || rm -rf -- "$work"
     exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+work=$(mktemp -d /tmp/flaminio-csi-admission-test.XXXXXX)
+KCFG=$work/kubeconfig
+KUBECTL=$work/kubectl
+export KUBECONFIG=$KCFG
+# kubectl's home and discovery cache are the scratch directory's, never the developer's.
+mkdir "$work/home" "$work/cache"
+# The containers run as this user, with no capability and no privilege escalation. The API
+# server's binary carries the file capability cap_net_bind_service, which the kernel must be
+# able to grant for it to start: it keeps that one in its bounding set, without
+# no-new-privileges (which ignores file capabilities, so the exec fails).
+HARDEN=(--user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges)
+APISERVER_HARDEN=(--user "$(id -u):$(id -g)" --cap-drop ALL --cap-add NET_BIND_SERVICE)
 
 # k: kubectl against this run's API server only, as its admin; kas WHO: impersonating WHO.
-k() { "$KUBECTL" --kubeconfig "$KCFG" --request-timeout=30s "$@"; }
+k() { HOME=$work/home "$KUBECTL" --kubeconfig "$KCFG" --cache-dir "$work/cache" --request-timeout=30s "$@"; }
 kas() {
     local who=$1
     shift
@@ -126,7 +153,8 @@ def values(text):
 cmd, args = sys.argv[1], sys.argv[2:]
 if cmd == "nodepod":
     # nodepod DS.json NAME NAMESPACE SERVICEACCOUNT OWNER: a Pod of the DaemonSet template as its
-    # controller writes it, with OWNER controller, noncontroller or none.
+    # controller writes it, with OWNER controller, noncontroller or none, or a controller
+    # reference with a wrong apiversion, kind or name.
     ds = json.load(open(args[0]))
     name, ns, sa, owner = args[1:5]
     t = ds["spec"]["template"]
@@ -134,7 +162,12 @@ if cmd == "nodepod":
         "nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["n1"]}]}]}}})
     meta = {"name": name, "namespace": ns, "labels": t["metadata"].get("labels", {})}
     ref = {"apiVersion": "apps/v1", "kind": "DaemonSet", "name": ds["metadata"]["name"], "uid": ds["metadata"]["uid"],
-           "controller": owner == "controller", "blockOwnerDeletion": True}
+           "controller": owner != "noncontroller", "blockOwnerDeletion": True}
+    wrong = {"apiversion": ("apiVersion", "extensions/v1beta1"), "kind": ("kind", "ReplicaSet"), "name": ("name", "flaminio-csi-other")}
+    if owner in wrong:
+        ref[wrong[owner][0]] = wrong[owner][1]
+    elif owner not in ("controller", "noncontroller", "none"):
+        sys.exit("bad owner " + owner)
     if owner != "none":
         meta["ownerReferences"] = [ref]
     json.dump({"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": spec}, sys.stdout)
@@ -150,6 +183,40 @@ elif cmd == "planned":
         if i.get("kind") == "ConfigMap":
             i["data"]["exemptions"] = args[1]
     json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)
+elif cmd == "derived":
+    # derived ADMISSION.json NAME: the planned policy, binding and ConfigMap under NAME, with
+    # empty exemptions and the privileged validation removed (exactly one).
+    items = values(open(args[0]).read())
+    name = args[1]
+    for i in items:
+        i["metadata"]["name"] = name
+        if i["kind"] == "ValidatingAdmissionPolicy":
+            vs = i["spec"]["validations"]
+            kept = [v for v in vs if v["message"] != "privileged containers are not allowed"]
+            if len(kept) != len(vs) - 1:
+                sys.exit("derived: not exactly one privileged validation")
+            i["spec"]["validations"] = kept
+        elif i["kind"] == "ValidatingAdmissionPolicyBinding":
+            i["spec"]["policyName"] = name
+            i["spec"]["paramRef"]["name"] = name
+        elif i["kind"] == "ConfigMap":
+            i["data"]["exemptions"] = ""
+        else:
+            sys.exit("derived: unexpected " + i["kind"])
+    if sorted(i["kind"] for i in items) != ["ConfigMap", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"]:
+        sys.exit("derived: not one policy, binding and ConfigMap")
+    json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)
+elif cmd == "typeerror":
+    # typeerror ADMISSION.json NAME: the planned policy alone under NAME, with one more validation
+    # that compares the boolean hostPID with a string (a type error against the Pod schema).
+    p = [i for i in values(open(args[0]).read()) if i["kind"] == "ValidatingAdmissionPolicy"]
+    if len(p) != 1:
+        sys.exit("typeerror: not one policy")
+    p = p[0]
+    p["metadata"]["name"] = args[1]
+    p["spec"]["validations"].append({"expression": "!has(object.spec.hostPID) || object.spec.hostPID != \"yes\"",
+                                     "message": "type checking negative control"})
+    json.dump(p, sys.stdout)
 elif cmd == "typecheck":
     # typecheck POLICY.json: exit 3 while not yet type-checked, 1 with warnings, else 0.
     p = json.load(open(args[0]))
@@ -180,13 +247,15 @@ record() {
     fi
 }
 # matches WANT RC OUTPUT: WANT is allow, deny:MESSAGE (this policy's denial with exactly the
-# MESSAGE it reports first), refuse:TEXT (refused by something other than the policy, with
+# MESSAGE it reports first), derived:MESSAGE (the same of the derived policy, not this one's),
+# refuse:TEXT (refused by something other than the policy, with
 # TEXT), fail:TEXT (non-zero with TEXT) or ok:TEXT (zero with TEXT).
 matches() {
     local want=$1 rc=$2 out=$3
     case $want in
         allow) [[ $rc -eq 0 ]] ;;
         deny:*) [[ $rc -ne 0 && $out == *"$DENIED${want#deny:}"* ]] ;;
+        derived:*) [[ $rc -ne 0 && $out == *"$DERIVED_DENIED${want#derived:}"* && $out != *"$DENIED"* ]] ;;
         refuse:*) [[ $rc -ne 0 && $out == *"${want#refuse:}"* && $out != *"$DENIED"* ]] ;;
         fail:*) [[ $rc -ne 0 && $out == *"${want#fail:}"* ]] ;;
         ok:*) [[ $rc -eq 0 && $out == *"${want#ok:}"* ]] ;;
@@ -282,14 +351,14 @@ ossl pkey -in "$pki/sa.key" -pubout -out "$pki/sa.pub"
 
 # --- etcd and the API server --------------------------------------------------------------
 docker network create --label "flaminio.admission-test=$RUN" "$RUN" >/dev/null
-docker run -d --name "$RUN-etcd" --network "$RUN" --label "flaminio.admission-test=$RUN" \
-    --tmpfs /var/lib/etcd:rw,size=512m -v "$pki:/pki:ro" "$ETCD_IMAGE" /usr/local/bin/etcd \
+docker run -d --name "$RUN-etcd" --network "$RUN" --label "flaminio.admission-test=$RUN" "${HARDEN[@]}" \
+    --tmpfs "/var/lib/etcd:rw,size=512m,mode=0700,uid=$(id -u),gid=$(id -g)" -v "$pki:/pki:ro" "$ETCD_IMAGE" /usr/local/bin/etcd \
     --name etcd --data-dir /var/lib/etcd/data \
     --listen-client-urls https://0.0.0.0:2379 --advertise-client-urls "https://$RUN-etcd:2379" \
     --listen-peer-urls http://127.0.0.1:2380 --initial-advertise-peer-urls http://127.0.0.1:2380 \
     --initial-cluster etcd=http://127.0.0.1:2380 \
     --cert-file /pki/etcd.crt --key-file /pki/etcd.key --trusted-ca-file /pki/ca.crt --client-cert-auth >/dev/null
-docker run -d --name "$RUN-apiserver" --network "$RUN" --label "flaminio.admission-test=$RUN" \
+docker run -d --name "$RUN-apiserver" --network "$RUN" --label "flaminio.admission-test=$RUN" "${APISERVER_HARDEN[@]}" \
     -p 127.0.0.1::6443 -v "$pki:/pki:ro" --entrypoint /usr/local/bin/kube-apiserver "$APISERVER_IMAGE" \
     --etcd-servers="https://$RUN-etcd:2379" --etcd-cafile=/pki/ca.crt \
     --etcd-certfile=/pki/apiserver-etcd.crt --etcd-keyfile=/pki/apiserver-etcd.key \
@@ -298,7 +367,7 @@ docker run -d --name "$RUN-apiserver" --network "$RUN" --label "flaminio.admissi
     --enable-admission-plugins=NodeRestriction --allow-privileged=true --profiling=false \
     --service-account-issuer=https://kubernetes.default.svc --service-account-key-file=/pki/sa.pub \
     --service-account-signing-key-file=/pki/sa.key --service-cluster-ip-range=10.96.0.0/16 >/dev/null
-addr=$(docker port "$RUN-apiserver" 6443/tcp | head -1)
+addr=$(docker port "$RUN-apiserver" 6443/tcp | head -1) || die "the API server is not running"
 [[ $addr =~ ^127\.0\.0\.1:[0-9]+$ ]] || die "the API server is not published on 127.0.0.1 only: $addr"
 k config set-cluster local --server="https://$addr" --certificate-authority="$pki/ca.crt" --embed-certs=true >/dev/null
 k config set-credentials admin --client-certificate="$pki/admin.crt" --client-key="$pki/admin.key" --embed-certs=true >/dev/null
@@ -314,7 +383,11 @@ for ((i = 0; i < 120; i++)); do
     sleep 1
 done
 [[ $ready -eq 1 ]] || die "the API server is not ready after 120 s"
-log "API server $(k version -o json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])') on https://$addr"
+server_version=$(k version -o json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])') || server_version=unknown
+log "API server $server_version on https://$addr"
+ok=0
+[[ $server_version != v1.35.0 ]] || ok=1
+record "$ok" "API server serverVersion.gitVersion is v1.35.0" ok:v1.35.0 "$server_version"
 
 # --- Cluster fixtures ---------------------------------------------------------------------
 apply_stdin() { k apply -f - >/dev/null; }
@@ -369,7 +442,7 @@ users: [{name: kcm, user: {client-certificate: /pki/kcm.crt, client-key: /pki/kc
 contexts: [{name: local, context: {cluster: local, user: kcm}}]
 current-context: local
 EOF
-docker run -d --name "$RUN-kcm" --network "$RUN" --label "flaminio.admission-test=$RUN" \
+docker run -d --name "$RUN-kcm" --network "$RUN" --label "flaminio.admission-test=$RUN" "${HARDEN[@]}" \
     -v "$pki:/pki:ro" --entrypoint /usr/local/bin/kube-controller-manager "$KCM_IMAGE" \
     --kubeconfig=/pki/kcm.kubeconfig --authentication-kubeconfig=/pki/kcm.kubeconfig \
     --authorization-kubeconfig=/pki/kcm.kubeconfig --controllers=validatingadmissionpolicy-status-controller \
@@ -399,11 +472,13 @@ container() {
     esac
     printf '{"name":"%s","image":"%s"%s%s}' "$1" "$PAUSE" "${sc:+,\"securityContext\":$sc}" "${mounts:+,\"volumeMounts\":$mounts}"
 }
-# pod NAME NAMESPACE CLASS FEATURE: a Pod with FEATURE in a container of CLASS (containers or
-# initContainers), its other container plain; hostPID and hostPath also set the Pod's field.
+# pod NAME NAMESPACE CLASS FEATURE [SERVICEACCOUNT]: a Pod with FEATURE in a container of CLASS
+# (containers or initContainers), its other container plain; hostPID and hostPath also set the
+# Pod's field.
 pod() {
     local init='' main pid='' vols='{"name":"scratch","emptyDir":{}}'
-    [[ $4 != hostPID ]] || pid='"hostPID":true,'
+    [[ -z ${5:-} ]] || pid="\"serviceAccountName\":\"$5\","
+    [[ $4 != hostPID ]] || pid+='"hostPID":true,'
     [[ $4 != hostPath ]] || vols+=',{"name":"host","hostPath":{"path":"/srv/flaminio-admission-test"}}'
     if [[ $3 == initContainers ]]; then
         init=",\"initContainers\":[$(container init "$4")]"
@@ -414,10 +489,16 @@ pod() {
     printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s","namespace":"%s"},"spec":{%s"volumes":[%s],"containers":[%s]%s}}\n' \
         "$1" "$2" "$pid" "$vols" "$main" "$init"
 }
-# agentpod NAME SERVICEACCOUNT PATH: a Pod in agents with a hostPath at PATH.
+# agentpod NAME SERVICEACCOUNT PATH [NAMESPACE] [bidir]: a Pod in NAMESPACE (agents) with a
+# hostPath at PATH; with bidir, its container privileged and the mount Bidirectional.
 agentpod() {
-    printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s","namespace":"agents"},"spec":{"serviceAccountName":"%s","volumes":[{"name":"host","hostPath":{"path":"%s"}}],"containers":[{"name":"agent","image":"%s","volumeMounts":[{"name":"host","mountPath":"/host"}]}]}}\n' \
-        "$1" "$2" "$3" "$PAUSE"
+    local sc='' prop=''
+    if [[ ${5:-} == bidir ]]; then
+        sc=',"securityContext":{"privileged":true}'
+        prop=',"mountPropagation":"Bidirectional"'
+    fi
+    printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s","namespace":"%s"},"spec":{"serviceAccountName":"%s","volumes":[{"name":"host","hostPath":{"path":"%s"}}],"containers":[{"name":"agent","image":"%s"%s,"volumeMounts":[{"name":"host","mountPath":"/host"%s}]}]}}\n' \
+        "$1" "${4:-agents}" "$2" "$3" "$PAUSE" "$sc" "$prop"
 }
 # ephemeral WHO NAMESPACE POD CONTAINER [real]: adds CONTAINER to POD's ephemeral containers
 # through the pods/ephemeralcontainers subresource, as a server dry run unless real.
@@ -464,19 +545,40 @@ if [[ $rc -eq 0 && $out != *[Ww]arning* ]]; then ok=1; fi
 record "$ok" "admission.yaml applied as shipped: accepted, no warning, no cost-estimate rejection" ok:"no warning" "$out"
 [[ $rc -eq 0 ]] || die "admission.yaml was refused"
 k patch configmap -n flaminio-system flaminio-csi-admission --type=merge -p "{\"data\":{\"exemptions\":\"$AGENT\"}}" >/dev/null
-tc=3
-for ((i = 0; i < 120; i++)); do
-    [[ $(docker inspect -f '{{.State.Running}}' "$RUN-kcm") == true ]] || die "the controller manager exited: $(docker logs --tail 5 "$RUN-kcm" 2>&1)"
-    k get validatingadmissionpolicy "$POLICY" -o json >"$m/policy.json"
-    tc=0
-    out=$(py typecheck "$m/policy.json") || tc=$?
-    [[ $tc -eq 3 ]] || break
-    sleep 1
-done
+# typecheck NAME: waits up to 120 s for the controller manager to type-check policy NAME; sets
+# tc (0 no warning, 1 warnings, 3 not type-checked) and out (its status).
+typecheck() {
+    local i
+    tc=3
+    out=''
+    for ((i = 0; i < 120; i++)); do
+        [[ $(docker inspect -f '{{.State.Running}}' "$RUN-kcm") == true ]] || die "the controller manager exited: $(docker logs --tail 5 "$RUN-kcm" 2>&1)"
+        k get validatingadmissionpolicy "$1" -o json >"$m/policy-$1.json"
+        tc=0
+        out=$(py typecheck "$m/policy-$1.json") || tc=$?
+        [[ $tc -eq 3 ]] || break
+        sleep 1
+    done
+}
+typecheck "$POLICY"
 ok=0
 [[ $tc -ne 0 ]] || ok=1
 record "$ok" "policy type-checks against the Pod schema with no warning" ok:"status.typeChecking without expressionWarnings" "${out:-not type-checked after 120 s}"
 log "policy status: $out"
+# The negative control: an unbound copy with a type error must report it.
+py typeerror "$m/admission-planned.json" "$TYPEERROR" >"$m/typeerror.json"
+k create -f "$m/typeerror.json" >/dev/null
+typecheck "$TYPEERROR"
+ok=0
+[[ $tc -ne 1 || $out != *expressionWarnings* || $out != *hostPID* ]] || ok=1
+record "$ok" "type checking negative control: a copy with a type error reports expressionWarnings" ok:"expressionWarnings on hostPID" "${out:-not type-checked after 120 s}"
+log "negative control status: $out"
+k delete validatingadmissionpolicy "$TYPEERROR" >/dev/null
+# The controller manager that type-checked them is v1.35.0 too.
+kcm_version=$(docker logs "$RUN-kcm" 2>&1 | grep -oE '"Starting" version="[^"]*"' | head -1) || true
+ok=0
+[[ $kcm_version != '"Starting" version="v1.35.0"' ]] || ok=1
+record "$ok" "controller manager reports version v1.35.0" ok:v1.35.0 "${kcm_version:-no version line in its log}"
 k apply -f "$m/driver.yaml" >/dev/null
 DS=$m/ds.json
 k get daemonset -n flaminio-system flaminio-csi-node -o json >"$DS"
@@ -494,7 +596,23 @@ pod init-plain tenant initContainers plain >"$m/init-plain.json"
 check "tenant plain init container allowed" allow dry tenant "$m/init-plain.json"
 check "tenant plain ephemeral container allowed" allow ephemeral tenant tenant plain "$(container debug plain)"
 
-features=(privileged hostPID cap=SYS_ADMIN cap=SYS_PTRACE cap=ALL cap=sys_admin cap=CAP_SYS_ADMIN hostPath Bidirectional)
+features=(privileged hostPID cap=SYS_ADMIN cap=SYS_PTRACE cap=ALL cap=sys_admin cap=sys_ptrace cap=CAP_SYS_ADMIN
+    cap=CAP_SYS_PTRACE cap=CAP_ALL hostPath Bidirectional)
+# name_of CLASS FEATURE: a Pod name, distinct for a lower-case capability.
+name_of() {
+    local n
+    n=$(tr 'A-Z_=' 'a-z-' <<<"${1%s}-$2")
+    [[ $2 != cap=*[a-z]* ]] || n+=-lower
+    echo "$n"
+}
+# label_of CLASS FEATURE: a case name; the hostPID and hostPath rows test the Pod-level field.
+label_of() {
+    case $2 in
+        hostPID | hostPath) echo "$1 row: Pod-level $2 denied (a Pod field, not a container one)" ;;
+        Bidirectional) echo "$1: privileged + Bidirectional denied (privileged message)" ;;
+        *) echo "$1: $2 denied" ;;
+    esac
+}
 want_of() {
     case $1 in
         privileged | Bidirectional) echo "$M_PRIV" ;;
@@ -505,9 +623,9 @@ want_of() {
 }
 for class in containers initContainers; do
     for f in "${features[@]}"; do
-        n=$(tr 'A-Z_=' 'a-z-' <<<"${class%s}-$f")
+        n=$(name_of "$class" "$f")
         pod "$n" tenant "$class" "$f" >"$m/$n.json"
-        check "$class: $f denied" deny:"$(want_of "$f")" dry tenant "$m/$n.json"
+        check "$(label_of "$class" "$f")" deny:"$(want_of "$f")" dry tenant "$m/$n.json"
     done
 done
 # Ephemeral containers: the Pod-level hostPID and hostPath come from the legacy Pods, which
@@ -516,14 +634,37 @@ for f in "${features[@]}"; do
     target=plain
     [[ $f != hostPID ]] || target=legacy-hostpid
     [[ $f != hostPath ]] || target=legacy-hostpath
-    check "ephemeralContainers: $f denied (target Pod $target)" deny:"$(want_of "$f")" \
-        ephemeral tenant tenant "$target" "$(container debug "$f")"
+    case $f in
+        hostPID | hostPath) name="ephemeralContainers: Pod-level $f of target Pod $target denied" ;;
+        *) name="$(label_of ephemeralContainers "$f") (target Pod $target)" ;;
+    esac
+    check "$name" deny:"$(want_of "$f")" ephemeral tenant tenant "$target" "$(container debug "$f")"
 done
 # Why Bidirectional reports the privileged message: the API itself refuses Bidirectional
 # propagation in an unprivileged container, before admission.
 pod bidir-unprivileged tenant containers unprivilegedBidirectional >"$m/bidir-unprivileged.json"
 check "containers: unprivileged Bidirectional refused by the API's own validation" \
     refuse:"Bidirectional mount propagation is available only to privileged containers" dry tenant "$m/bidir-unprivileged.json"
+
+# --- The Bidirectional validation, through a derived policy ---------------------------------
+# A tenant cannot reach the shipped Bidirectional validation (above), so a copy of the shipped
+# policy, binding and parameters under another name, with no exemption and without the
+# privileged validation, shows that validation's own denial. Its Pods run as the exempt agent
+# with no hostPath, which the shipped policy allows (below), so only the copy denies them.
+py derived "$m/admission-planned.json" "$DERIVED" >"$m/derived.json"
+k apply -f "$m/derived.json" >/dev/null
+pod agent-plain agents containers plain node-agent >"$m/agent-plain.json"
+check "exempt agent plain Pod created (derived policy's ephemeral target)" allow k create -f "$m/agent-plain.json"
+for class in containers initContainers; do
+    n=derived-$(name_of "$class" Bidirectional)
+    pod "$n" agents "$class" Bidirectional node-agent >"$m/$n.json"
+    eventually "$class: privileged + Bidirectional denied, Bidirectional message, derived policy (privileged rule removed)" \
+        derived:"$M_BIDIR" dry tenant "$m/$n.json"
+done
+eventually "ephemeralContainers: privileged + Bidirectional denied, Bidirectional message, derived policy (privileged rule removed)" \
+    derived:"$M_BIDIR" ephemeral tenant agents agent-plain "$(container debug Bidirectional)"
+k delete -f "$m/derived.json" >/dev/null
+eventually "derived policy removed: the same Pod allowed again (shipped policy only)" allow dry tenant "$m/derived-container-bidirectional.json"
 
 # --- The node plugin's exemption and its forgeries ----------------------------------------
 py nodepod "$DS" flaminio-csi-node-n1 flaminio-system flaminio-csi-node controller >"$m/node.json"
@@ -538,6 +679,10 @@ check "node Pod denied as a tenant" deny:"$M_NODE" dry tenant "$m/node.json"
 check "node Pod denied as a node" refuse:"can only create mirror pods" dry node "$m/node.json"
 check "node Pod without an owner reference denied as the daemon-set-controller" deny:"$M_NODE" dry dsc "$m/node-no-owner.json"
 check "node Pod with a non-controller owner reference denied" deny:"$M_NODE" dry dsc "$m/node-not-controller.json"
+for w in apiversion kind name; do
+    py nodepod "$DS" "node-wrong-owner-$w" flaminio-system flaminio-csi-node "$w" >"$m/node-wrong-owner-$w.json"
+    check "node Pod whose controller reference has a wrong $w denied" deny:"$M_NODE" dry dsc "$m/node-wrong-owner-$w.json"
+done
 check "node Pod with another service account denied" deny:"$M_HOSTPATH" dry dsc "$m/node-other-sa.json"
 check "node Pod in another namespace denied" deny:"$M_HOSTPATH" dry dsc "$m/node-other-ns.json"
 check "node Pod created as the daemon-set-controller" allow kas dsc create -f "$m/node.json"
@@ -565,15 +710,29 @@ check "mirror Pod created by the node" allow kas node create -f "$m/mirror.json"
 # --- Exempt agents ------------------------------------------------------------------------
 agentpod agent-kubelet2 node-agent /var/lib/kubelet2 >"$m/agent-kubelet2.json"
 agentpod agent-flannel node-agent /run/flannel >"$m/agent-flannel.json"
-check "exempt agent at /var/lib/kubelet2 allowed" allow dry admin "$m/agent-kubelet2.json"
+eventually "exempt agent at /var/lib/kubelet2 allowed" allow dry admin "$m/agent-kubelet2.json"
 check "exempt agent at /run/flannel allowed" allow dry admin "$m/agent-flannel.json"
 n=0
 for p in / /proc /proc/1/root /sys /run /var/run /var /var/lib /var/lib/kubelet /var/lib/kubelet/pods \
-    /var/lib/kubelet/plugins/csi.flaminio.io /var/lib/kubelet/ /var/lib//kubelet2 /var/lib/./kubelet2; do
+    /var/lib/kubelet/plugins/csi.flaminio.io /var/lib/kubelet/ /var/lib//kubelet2 /var/lib/./kubelet2 \
+    /run/flannel/. run/flannel; do
     n=$((n + 1))
     agentpod "agent-denied-$n" node-agent "$p" >"$m/agent-denied-$n.json"
     check "exempt agent at $p denied" deny:"$M_AGENT" dry admin "$m/agent-denied-$n.json"
 done
+# The API's own validation refuses a hostPath with a .. component before admission, so the
+# policy's /../ and trailing /.. clauses cannot fire first for a hostPath.
+for p in /var/lib/kubelet2/../kubelet /run/flannel/..; do
+    n=$((n + 1))
+    agentpod "agent-denied-$n" node-agent "$p" >"$m/agent-denied-$n.json"
+    check "exempt agent at $p refused by the API's own validation" refuse:"must not contain '..'" dry admin "$m/agent-denied-$n.json"
+done
+# An exempt agent is not a tenant: the policy lets it run privileged with a Bidirectional
+# mount, and holds it only to the paths it may use.
+agentpod agent-bidir-flannel node-agent /run/flannel agents bidir >"$m/agent-bidir-flannel.json"
+agentpod agent-bidir-kubelet node-agent /var/lib/kubelet agents bidir >"$m/agent-bidir-kubelet.json"
+check "exempt agent privileged + Bidirectional at /run/flannel allowed (agents are held to paths only)" allow dry admin "$m/agent-bidir-flannel.json"
+check "exempt agent privileged + Bidirectional at /var/lib/kubelet denied (agent path rule)" deny:"$M_AGENT" dry admin "$m/agent-bidir-kubelet.json"
 agentpod agent-unlisted unlisted /run/flannel >"$m/agent-unlisted.json"
 check "unlisted service account in the agent's namespace at /run/flannel denied" deny:"$M_HOSTPATH" dry admin "$m/agent-unlisted.json"
 check "exempt agent at /var/lib/kubelet2 created" allow k create -f "$m/agent-kubelet2.json"
@@ -589,21 +748,57 @@ agentpod probe-agent-kubelet2 node-agent /var/lib/kubelet2 >"$m/probe-agent-kube
 agentpod probe-agent-flannel node-agent /run/flannel >"$m/probe-agent-flannel.json"
 py nodepod "$DS" probe-node flaminio-system flaminio-csi-node controller >"$m/probe-node.json"
 sed 's/"static-agent-n1"/"probe-mirror"/' "$m/mirror.json" >"$m/probe-mirror.json"
-k patch configmap -n flaminio-system flaminio-csi-admission --type=merge -p '{"data":{"kubeletRoot":"/var/lib/kubelet/"}}' >/dev/null
-eventually "non-canonical kubeletRoot (/var/lib/kubelet/) denies the exempt agent" deny:"$M_ROOT" dry admin "$m/probe-agent-kubelet2.json"
-k patch configmap -n flaminio-system flaminio-csi-admission --type=merge -p '{"data":{"kubeletRoot":"/var/lib/kubelet"}}' >/dev/null
-eventually "canonical kubeletRoot restored: the exempt agent allowed again" allow dry admin "$m/probe-agent-kubelet2.json"
+params() { k patch configmap -n flaminio-system flaminio-csi-admission "$@" >/dev/null; }
+# settle WANT CMD...: waits up to 60 s for WANT, unrecorded (a parameter change back to the
+# installed state, which the next case's starting point needs).
+settle() {
+    local want=$1 out rc i
+    shift
+    for ((i = 0; i < 60; i++)); do
+        rc=0
+        out=$("$@" 2>&1) || rc=$?
+        if matches "$want" "$rc" "$out"; then return 0; fi
+        sleep 1
+    done
+    die "parameters did not settle to $want: $(tail -n 3 <<<"$out" | tr '\n' ' ')"
+}
+# Each non-canonical kubeletRoot, from the canonical one (under which the probe is allowed).
+for root in /var/lib/kubelet/ var/lib/kubelet / /var/lib//kubelet /var/lib/./kubelet /var/lib/../lib/kubelet \
+    /var/lib/kubelet/. /var/lib/kubelet/..; do
+    params --type=merge -p "{\"data\":{\"kubeletRoot\":\"$root\"}}"
+    eventually "non-canonical kubeletRoot ($root) denies the exempt agent" deny:"$M_ROOT" dry admin "$m/probe-agent-kubelet2.json"
+    params --type=merge -p '{"data":{"kubeletRoot":"/var/lib/kubelet"}}'
+    settle allow dry admin "$m/probe-agent-kubelet2.json"
+done
+check "canonical kubeletRoot restored: the exempt agent allowed again" allow dry admin "$m/probe-agent-kubelet2.json"
+# Without the exemptions key no one is exempt.
+params --type=json -p '[{"op":"remove","path":"/data/exemptions"}]'
+eventually "parameters without the exemptions key: the exempt agent denied as a tenant" deny:"$M_HOSTPATH" dry admin "$m/probe-agent-flannel.json"
+params --type=merge -p "{\"data\":{\"exemptions\":\"$AGENT\"}}"
+settle allow dry admin "$m/probe-agent-flannel.json"
+# An agent listed in exemptions but running in flaminio-system is not exempt. agents/unlisted,
+# listed in the same change, shows the change in force.
+k create serviceaccount -n flaminio-system node-agent >/dev/null
+agentpod probe-system-agent node-agent /run/flannel flaminio-system >"$m/probe-system-agent.json"
+agentpod probe-agent-unlisted unlisted /run/flannel >"$m/probe-agent-unlisted.json"
+params --type=merge -p "{\"data\":{\"exemptions\":\"$AGENT,agents/unlisted,flaminio-system/node-agent\"}}"
+eventually "exemptions with agents/unlisted added: it is allowed" allow dry admin "$m/probe-agent-unlisted.json"
+check "agent listed in exemptions but in flaminio-system denied as a tenant" deny:"$M_HOSTPATH" dry admin "$m/probe-system-agent.json"
+params --type=merge -p "{\"data\":{\"exemptions\":\"$AGENT\"}}"
+settle deny:"$M_HOSTPATH" dry admin "$m/probe-agent-unlisted.json"
+k delete serviceaccount -n flaminio-system node-agent >/dev/null
+# Deleting the parameters denies every Pod.
 k delete configmap -n flaminio-system flaminio-csi-admission >/dev/null
 eventually "parameter ConfigMap deleted: a plain tenant Pod denied" deny:"$M_NOPARAMS" dry tenant "$m/probe-plain.json"
 check "parameter ConfigMap deleted: the node Pod denied" deny:"$M_NOPARAMS" dry dsc "$m/probe-node.json"
 check "parameter ConfigMap deleted: the mirror Pod denied" deny:"$M_NOPARAMS" dry node "$m/probe-mirror.json"
 check "parameter ConfigMap deleted: the exempt agent denied" deny:"$M_NOPARAMS" dry admin "$m/probe-agent-flannel.json"
-k apply -f deploy/csi/admission.yaml >/dev/null
-k patch configmap -n flaminio-system flaminio-csi-admission --type=merge -p "{\"data\":{\"exemptions\":\"$AGENT\"}}" >/dev/null
+# Restored as installed, the ConfigMap created with the exemption in it (one informer event).
+k apply -f "$m/admission-planned-exempt.json" >/dev/null
 eventually "parameter ConfigMap restored: a plain tenant Pod allowed" allow dry tenant "$m/probe-plain.json"
-check "parameter ConfigMap restored: the node Pod allowed" allow dry dsc "$m/probe-node.json"
-check "parameter ConfigMap restored: the mirror Pod allowed" allow dry node "$m/probe-mirror.json"
-check "parameter ConfigMap restored: the exempt agent allowed" allow dry admin "$m/probe-agent-flannel.json"
+eventually "parameter ConfigMap restored: the node Pod allowed" allow dry dsc "$m/probe-node.json"
+eventually "parameter ConfigMap restored: the mirror Pod allowed" allow dry node "$m/probe-mirror.json"
+eventually "parameter ConfigMap restored: the exempt agent allowed" allow dry admin "$m/probe-agent-flannel.json"
 
 # --- Install check on the live installation -----------------------------------------------
 live_check() {
