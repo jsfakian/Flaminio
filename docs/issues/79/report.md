@@ -1120,3 +1120,13 @@ closed (validator mutations each fail named fixtures; UPDATE cannot forge a node
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U7a | code+security | `0e21a0b` | `9814183fc9be948e9464fbbe51590de9bfe91bed` | all U7a files | complete; open R2-1 |
+
+### U7a review round 3 — both focuses, incremental
+
+Range `9814183..40fc74460988973561a3da4cf32a54db54a74f46`. Sonnet, medium. R2-1 closed (the
+`/var/run` fixture fails with the fix reverted); Nits R2-2…4 closed; the denied host set is
+stated identically in the policy, validator, header, decisions and units. **Clear.**
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U7a | code+security | `0e21a0b` | `40fc74460988973561a3da4cf32a54db54a74f46` | all U7a files | **clear** |
