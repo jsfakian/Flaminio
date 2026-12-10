@@ -14,7 +14,13 @@
 # - mirror Pods, which the kubelet creates for its static Pods (a reflection; nothing runs).
 # - trusted system mount agents, each an explicit audited "namespace/serviceaccount" entry in
 #   the ConfigMap below (never in flaminio-system). They still may not use a hostPath at, above
-#   or below the kubelet root, nor /, /proc (or below it), /sys, /run, /var or /var/lib.
+#   or below the kubelet root, nor /, /proc (or below it), /sys, /run, /var/run, /var or /var/lib.
+#   So workloads that need those (other CSI node plugins, node-exporter-style agents) cannot
+#   coexist with this policy.
+#
+# The DaemonSet controller's identities above are fixed in the policy, not parameters. On a
+# cluster whose controller manager uses another identity, the node plugin's Pods are refused
+# (fail closed): do not use this policy there until a superseding plan change.
 #
 # The node plugin refuses to serve unless the API server authenticates it as exactly that
 # service account. Check an installation with scripts/csi-install-check.py: it rejects a
@@ -131,8 +137,8 @@ spec:
         !v.hostPath.path.contains('//') && !v.hostPath.path.contains('/./') && !v.hostPath.path.contains('/../') &&
         !v.hostPath.path.endsWith('/.') && !v.hostPath.path.endsWith('/..') && v.hostPath.path != variables.kubeletRoot &&
         !variables.kubeletRoot.startsWith(v.hostPath.path + '/') && !v.hostPath.path.startsWith(variables.kubeletRoot + '/') &&
-        !(v.hostPath.path in ['/proc', '/sys', '/run', '/var', '/var/lib']) && !v.hostPath.path.startsWith('/proc/')))
-      message: a system mount agent may not use a hostPath at, above or below the kubelet root, nor /proc, /sys, /run, /var or /var/lib
+        !(v.hostPath.path in ['/proc', '/sys', '/run', '/var/run', '/var', '/var/lib']) && !v.hostPath.path.startsWith('/proc/')))
+      message: a system mount agent may not use a hostPath at, above or below the kubelet root, nor /proc, /sys, /run, /var/run, /var or /var/lib
 ---
 # The policy's parameters. kubeletRoot is the node plugin's --kubelet-root. exemptions is a
 # comma-separated list of audited "namespace/serviceaccount" system mount agents; empty

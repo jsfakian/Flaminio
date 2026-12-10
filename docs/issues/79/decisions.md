@@ -949,13 +949,13 @@ stays unset and `qualifyKubeletProfile` has no production caller until U7b's sta
   itself.
 - **79-U7a-R1-6 (exempt agents' host trees):** besides a hostPath that is not canonical or is
   at, above or below the kubelet root, an exempt agent may not use `/`, `/proc` or anything
-  below it (`/proc/<pid>/root` is the host root), `/sys`, `/run`, `/var` or `/var/lib`, in the
-  policy and the validator. The policy also denies a system agent when the parameter
-  `kubeletRoot` is not canonical (absolute, not `/`, no trailing slash, no empty, `.` or `..`
-  component), the only requests that use it; the validator refuses such a ConfigMap. The
-  checks are textual: a symlinked kubelet root or hostPath, a bind mount of the kubelet root
-  elsewhere, or a hostPath below `/run` or `/sys` that reaches it another way are residual
-  trust in the host root and the administrator who audits each exemption (appendix). The
+  below it (`/proc/<pid>/root` is the host root), `/sys`, `/run`, `/var/run` (79-U7a-R2-1),
+  `/var` or `/var/lib`, in the policy and the validator. The policy also denies a system agent
+  when the parameter `kubeletRoot` is not canonical (absolute, not `/`, no trailing slash, no
+  empty, `.` or `..` component), the only requests that use it; the validator refuses such a
+  ConfigMap. The checks are textual: a symlinked kubelet root or hostPath, a bind mount of the
+  kubelet root elsewhere, or a hostPath below `/run` or `/sys` that reaches it another way are
+  residual trust in the host root and the administrator who audits each exemption (appendix). The
   node's profile check does not compare its `--kubelet-root` with the ConfigMap: the node
   ClusterRole has no ConfigMap access (79-U7a-6) and stays minimal. Its inventory already binds
   the root per node (79-U7a-1); U7b's install run of the validator compares the ConfigMap's
@@ -968,3 +968,22 @@ stays unset and `qualifyKubeletProfile` has no production caller until U7b's sta
   (`re.fullmatch`), so a trailing newline is malformed.
 - **79-U7a-R1-8 (CEL type-checking stays a U7b gate):** no cel-go dependency is added. U7b's
   admission integration test on a real API server is the binding check (units.md).
+- **79-U7a-R2-1 (`/var/run`):** `/var/run`, a symlink to `/run` on mainstream distributions,
+  joins the exempt agents' denied host trees in admission.yaml's last system-agent validation
+  and the validator's `AGENT_DENIED`. It has `/run`'s semantics: the exact path is denied, a
+  canonical path below it (`/var/run/xtables.lock`, like `/run/xtables.lock`) is allowed. Other
+  textual aliases of a denied tree or of the kubelet root (another symlink, a bind mount) remain
+  residual trust in the host root and the auditing administrator (79-U7a-R1-6).
+- **79-U7a-R2-2 (PyYAML cross-check is reported):** the script test prints whether it
+  cross-checked the validator's reader with PyYAML or skipped it because PyYAML is not
+  installed; it never skips silently.
+- **79-U7a-R2-3 (fixed DaemonSet-controller identities):** the identities that may create the
+  node plugin's Pods stay fixed in the policy (`daemon-set-controller` service account or
+  `system:kube-controller-manager`); no ConfigMap key is added. A cluster whose controller
+  manager uses another identity gets the node plugin's Pods refused (fail closed) and must not
+  use this policy until a superseding plan change. Stated in admission.yaml's header; U7b's
+  install confirms it (units.md).
+- **79-U7a-R2-4 (what cannot coexist):** an exemption never permits hostPaths at `/`, `/proc`
+  and below, `/sys`, `/run`, `/var/run`, `/var`, `/var/lib` or overlapping the kubelet root, so
+  workloads needing those (other CSI node plugins, node-exporter-style agents) cannot coexist
+  with this policy. Stated in admission.yaml's header and U7b's inventory bullet.

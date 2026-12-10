@@ -14,7 +14,7 @@ the policy's own installation. It rejects:
   flaminio-system, or one naming the node plugin's own identity;
 - an overlapping hostPath manager: any Pod or workload, exempt or not, with a hostPath at,
   above or below the kubelet root, or a non-canonical hostPath; an exempt agent's hostPath of
-  /proc (or below it), /sys, /run, /var or /var/lib;
+  /proc (or below it), /sys, /run, /var/run, /var or /var/lib;
 - any Pod or workload other than the flaminio-csi-node DaemonSet using its service account
   (a Pod is the DaemonSet's only with a controller owner reference carrying its uid), and an
   ephemeral container in a node plugin Pod;
@@ -46,7 +46,7 @@ LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 EXEMPTION = re.compile(rf"{LABEL}/{LABEL}(\.{LABEL})*")
 CONTAINER_CLASSES = ("containers", "initContainers", "ephemeralContainers")
 # Host trees an exempt agent may not mount even away from the kubelet root (as the policy).
-AGENT_DENIED = {"/proc", "/sys", "/run", "/var", "/var/lib"}
+AGENT_DENIED = {"/proc", "/sys", "/run", "/var/run", "/var", "/var/lib"}
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "deploy", "csi", "admission.yaml")
 YAML_KEY = re.compile(r"([A-Za-z][A-Za-z0-9]*):(?: (.+))?")
 YAML_PLAIN_TYPED = re.compile(r"(?i)true|false|yes|no|on|off|null|~|[-+.0-9].*")

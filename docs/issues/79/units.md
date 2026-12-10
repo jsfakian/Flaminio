@@ -73,7 +73,14 @@ Completed coverage carries forward through later integration; no aggregate re-re
   workloads and their exemptions, and runs `scripts/csi-install-check.py` against the live
   cluster before applying the policy (79-U7a-R1-7). That run also compares the ConfigMap's
   `kubeletRoot` with the node DaemonSet's `--kubelet-root` and each node's inventory
-  (79-U7a-R1-6).
+  (79-U7a-R1-6). An exemption never permits a hostPath at `/`, `/proc` or below it, `/sys`,
+  `/run`, `/var/run`, `/var`, `/var/lib` or overlapping the kubelet root, so workloads needing
+  those (other CSI node plugins, node-exporter-style agents) cannot coexist with this policy
+  (79-U7a-R2-4).
+- U7b's install confirms the cluster's DaemonSet controller authenticates as
+  `system:serviceaccount:kube-system:daemon-set-controller` or `system:kube-controller-manager`,
+  the identities fixed in the policy; on any other the node plugin's Pods are refused (fail
+  closed) and the policy must not be used there until a superseding plan change (79-U7a-R2-3).
 
 - U7b's operator and release notes name the way out of the other-namespace refusal
   (79-U6b-10, R2-1, R3-1, R4-1): when NodeUnpublish or NodeUnstage keeps returning

@@ -4,7 +4,7 @@
 # installation passes; a competing writer exemption, an overlapping hostPath manager, another
 # user of the node identity, a pre-existing tenant violation and a weakened policy fail.
 # Standard library only: the validator reads the shipped YAML itself, cross-checked here with
-# PyYAML when it is installed.
+# PyYAML when it is installed (the run says which).
 # Run by `make lint`.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -31,7 +31,7 @@ done
 # and the kubelet root they are checked against is canonical (79-U7a-R1).
 for want in "request.operation != 'CREATE'" "'system:serviceaccount:kube-system:daemon-set-controller', 'system:kube-controller-manager']" \
     "!(has(request.subResource) && request.subResource == 'ephemeralcontainers')" \
-    "!(v.hostPath.path in ['/proc', '/sys', '/run', '/var', '/var/lib']) && !v.hostPath.path.startsWith('/proc/')" \
+    "!(v.hostPath.path in ['/proc', '/sys', '/run', '/var/run', '/var', '/var/lib']) && !v.hostPath.path.startsWith('/proc/')" \
     "!variables.systemAgent || (variables.kubeletRoot.startsWith('/') && variables.kubeletRoot != '/'"; do
     if grep -qF -- "$want" "$adm"; then ok "admission.yaml has $want"; else fail "admission.yaml lacks $want"; fi
 done
@@ -83,8 +83,12 @@ try:
     import yaml
 except ImportError:
     yaml = None
-if yaml is not None and docs != [d for d in yaml.safe_load_all(open(check.SHIPPED)) if d is not None]:
+if yaml is None:
+    print("skip: PyYAML not installed; reader not cross-checked")
+elif docs != [d for d in yaml.safe_load_all(open(check.SHIPPED)) if d is not None]:
     sys.exit("the validator's reader and PyYAML read admission.yaml differently")
+else:
+    print("ok: reader cross-checked with PyYAML")
 pol = next(d for d in docs if d["kind"] == "ValidatingAdmissionPolicy")
 bind = next(d for d in docs if d["kind"] == "ValidatingAdmissionPolicyBinding")
 mc = pol["spec"]["matchConstraints"]
@@ -272,7 +276,7 @@ done
 
 # An exempt agent near, but not at, above or below, the kubelet root passes; a
 # non-canonical hostPath is refused.
-for path in /var/lib/kubelet2 /var/lib/kubelet-plugins /var/lib/kube /run/xtables.lock /sys/fs/bpf /var/log /procfs; do
+for path in /var/lib/kubelet2 /var/lib/kubelet-plugins /var/lib/kube /run/xtables.lock /var/run/xtables.lock /sys/fs/bpf /var/log /procfs; do
     w='{"kind": "DaemonSet", "metadata": {"name": "kube-proxy", "namespace": "kube-system"}, "spec": {"template": {"spec": {"serviceAccountName": "kube-proxy", "volumes": [{"name": "x", "hostPath": {"path": "'"$path"'"}}], "containers": [{"name": "c"}]}}}}'
     workloads "$node_ds" "$node_pod" "$w"
     expect PASS "exempt agent hostPath $path"
@@ -282,8 +286,8 @@ for path in /run//xtables.lock /run/./x /run/x/ /var/lib/kubelet/. /var/lib/kube
     workloads "$node_ds" "$node_pod" "$w"
     expect FAIL "exempt agent with non-canonical hostPath $path" "competing writer exemption: DaemonSet kube-system/kube-proxy mounts hostPath"
 done
-# Host trees that reach the kubelet root another way (79-U7a-R1-6).
-for path in /proc /proc/1/root /sys /run /var /var/lib; do
+# Host trees that reach the kubelet root another way (79-U7a-R1-6, R2-1).
+for path in /proc /proc/1/root /sys /run /var/run /var /var/lib; do
     w='{"kind": "DaemonSet", "metadata": {"name": "kube-proxy", "namespace": "kube-system"}, "spec": {"template": {"spec": {"serviceAccountName": "kube-proxy", "volumes": [{"name": "x", "hostPath": {"path": "'"$path"'"}}], "containers": [{"name": "c"}]}}}}'
     workloads "$node_ds" "$node_pod" "$w"
     expect FAIL "exempt agent with host tree $path" "competing writer exemption: DaemonSet kube-system/kube-proxy mounts"

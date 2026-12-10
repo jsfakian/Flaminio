@@ -1104,3 +1104,19 @@ and complete. Not clear.
 |---|---|---|---|---|---|
 | U7a-A | code+security | `0e21a0b` | `8e730ec22a05218c46e15c834a1e6481cab4a3da` | `control/` | complete; open A1 |
 | U7a-B | code+security | `0e21a0b` | `8e730ec22a05218c46e15c834a1e6481cab4a3da` | `deploy/`, `scripts/`, Makefile | complete; open B1, B3–B6 (B2 → U7b gate) |
+
+### U7a review round 2 — both focuses, both parts, incremental
+
+Range `04a7212..9814183fc9be948e9464fbbe51590de9bfe91bed`. Sonnet, medium. A1, B1–B6 and the Nits
+closed (validator mutations each fail named fixtures; UPDATE cannot forge a node Pod since
+`serviceAccountName` is immutable; the B4 reader fails closed). New: 1 Low, 3 Nits. Not clear.
+
+- **R2-1 (Low):** `/var/run` (a symlink to `/run` on mainstream distros) is not in the exempt
+  agents' denied host paths.
+- **Nits:** R2-2 the reader/PyYAML cross-check is skipped silently; R2-3 the controller
+  identities are hard-coded in the policy (fail-closed; document the step); R2-4 the rollout
+  header overstates what an exemption permits.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U7a | code+security | `0e21a0b` | `9814183fc9be948e9464fbbe51590de9bfe91bed` | all U7a files | complete; open R2-1 |
