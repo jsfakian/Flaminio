@@ -42,6 +42,7 @@ Usage (read-only):
       -A -o json >workloads.json
   scripts/csi-install-check.py policy.json params.json workloads.json
 It reads the shipped policy from deploy/csi/admission.yaml next to this script.
+Each file holds one JSON object, a List, or objects printed back to back.
 Exit status 0: the installation passes; 1: it does not (reasons on stderr); 2: bad input.
 """
 import json
@@ -416,6 +417,23 @@ def check(items, shipped):
     return errors
 
 
+def json_values(text):
+    """The JSON values in text: one object, a List, or values printed back to back (as
+    `kubectl apply --dry-run=client -o json` prints several objects). Anything else is a
+    ValueError."""
+    decoder, values, i = json.JSONDecoder(), [], 0
+    while True:
+        while i < len(text) and text[i] in " \t\n\r":
+            i += 1
+        if i == len(text):
+            break
+        value, i = decoder.raw_decode(text, i)
+        values.append(value)
+    if not values:
+        raise ValueError("no JSON value")
+    return values
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__, file=sys.stderr)
@@ -424,8 +442,9 @@ def main(argv):
     try:
         for name in argv[1:]:
             with open(name, encoding="utf-8") as f:
-                doc = json.load(f)
-            items.extend(doc.get("items", []) if doc.get("kind", "").endswith("List") else [doc])
+                docs = json_values(f.read())
+            for doc in docs:
+                items.extend(doc.get("items", []) if doc.get("kind", "").endswith("List") else [doc])
         if not all(isinstance(i, dict) for i in items):
             raise ValueError("every item must be an object")
         shipped = shipped_policy()

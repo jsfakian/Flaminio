@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Shipped-image mount conformance of the CSI node plugin (issue #79, design "Tests" S1-S8 and
-# the cleanup appendix's "Required checks"). Usage: make csi-mount-test
+# Shipped-image mount conformance of the CSI node plugin (issue #79, design "Tests" and the
+# cleanup appendix's "Required checks"). Usage: make csi-mount-test
 #
-# Opt-in and local: needs Linux, root (through sudo) and the network for the image's pinned
-# base. It is not part of `make test` or CI, and it refuses to run on a Flaminio or Kubernetes
-# node (the lab VMs included): it attaches loop devices, which are host-wide.
+# It covers the root-only primitives of S3-S7 (inspect, format, stage, publish, access and
+# native cleanup on real loops), with the root path and state-store checks they build on. S1's
+# socket grammar and S2's and S8's ownership, crash and restart state machine stay with the
+# unit tests, which need no root.
 #
-# 1. As the invoking user: builds the CSI image exactly as `make csi-deploy` does
+# Opt-in and local: needs Linux, root (sudo unless already root) and the network for the
+# image's pinned base. It is not part of `make test` or CI, and it refuses to run on a Flaminio
+# or Kubernetes node (the lab VMs included: /etc/flaminio, /var/lib/kubelet or /run/flaminio,
+# or a running kubelet, k3s, k0s or flaminio-io): it attaches loop devices, which are
+# host-wide.
+#
+# 1. As whoever invokes make (root too, when root runs it): builds the CSI image exactly as `make csi-deploy` does
 #    (scripts/dev/csi-image.sh, into a scratch tarball; never imported or pushed), exports its
 #    root filesystem, and builds the control/csi tests as one static binary.
 # 2. As root, in a private mount namespace (its internal entry point refuses to run in PID
@@ -157,13 +164,17 @@ if [[ ${1:-} == __inside ]]; then
 fi
 
 [[ $(uname -s) == Linux ]] || die "needs Linux (loop devices, mount namespaces)"
-[[ ! -e /etc/flaminio ]] || die "refused: /etc/flaminio exists, this looks like a Flaminio node (never run on lab VMs)"
+for node_path in /etc/flaminio /var/lib/kubelet /run/flaminio; do
+    [[ ! -e $node_path ]] || die "refused: $node_path exists, this looks like a Flaminio or Kubernetes node (never run on lab VMs)"
+done
 # Any kubelet build (kubelet-prefixed names, MicroK8s' kubelite), k3s's or k0s's processes, or
 # the Flaminio daemon (79-U7b-12). pgrep -x anchors the pattern to the whole process name.
 if pgrep -x 'kubelet.*|kubelite|k3s.*|k0s.*|flaminio-io' >/dev/null; then
     die "refused: a kubelet, k3s or Flaminio node runs here (never run on lab VMs)"
 fi
-for cmd in go python3 unshare chroot tar losetup mountpoint sudo; do
+needs=(go python3 unshare chroot tar losetup mountpoint)
+[[ $EUID -eq 0 ]] || needs+=(sudo)
+for cmd in "${needs[@]}"; do
     command -v "$cmd" >/dev/null || die "needs $cmd"
 done
 self=$(readlink -f "$0")

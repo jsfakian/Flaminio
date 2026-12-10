@@ -1126,3 +1126,47 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
   `parseVolumeStatus` (added by #15) had no production caller and no use in the plan: the
   lifecycle reads the exact operation status and `device-info`. Deleted with their tests;
   the data plane's `status [VOLUME]` command is unchanged.
+
+## U7b review round 1 fixes
+
+- **79-U7b-R1-1 (install check input, B1):** each file `scripts/csi-install-check.py` reads
+  holds one JSON object, a `List`, or JSON values back to back with whitespace between them
+  (`json.JSONDecoder.raw_decode` in a loop), since `kubectl apply --dry-run=client -o json` on a
+  multi-document file may print concatenated objects. An empty file, trailing text or a
+  non-object value is bad input (exit 2). The upgrade notes say the check reads either shape.
+- **79-U7b-R1-2 (drain gate, B2):** the gate is that no VolumeAttachment with
+  `spec.attacher` `csi.flaminio.io` (`DriverName`, the CSIDriver's name) remains; the per-node
+  check filters by Flaminio's device nodes, not by CSI path: a mount whose source is
+  `/dev/ublkbN` (a filesystem stage or publication) or whose root is `/ublkbN` (a raw-block
+  publication: the old plugin's `mount --bind /dev/ublkbN`, and U5c's `bindBlockPublication`,
+  which clones the held device node onto the publication file, both mount `/dev`'s devtmpfs
+  at root `/ublkbN`). A raw-block stage is not a mount in either plugin.
+- **79-U7b-R1-3 (manual socket sender, B3):** the notes' `ctl` takes the command and each field
+  as separate arguments, checks the command's arity and each field's form (volume: the
+  `domain.ValidID` grammar; operation: lowercase UUIDv4, the data plane's `valid_operation`,
+  not 64 hex as the finding guessed; boot id: lowercase UUID, `canonical_boot`; decimals;
+  `MAJ:MIN`) with `re.fullmatch`, and builds the line from the checked fields; anything else
+  exits non-zero before connecting. It runs with `python3 -I`.
+  `TestUpgradeNotesSocketSenderRefusesMalformedFields` runs the notes' helper against a
+  stand-in socket.
+- **79-U7b-R1-4 (inventory and render, B4):** a missing inventory never starts the plugin: the
+  hostPath of type `File` keeps the Pod in `ContainerCreating` with a FailedMount event; only a
+  malformed or mismatching one is a logged refusal. The notes say so in the inventory section
+  and step 8, and step 7.2 renders `driver.yaml`'s only placeholders, `{{CSI_IMAGE}}` and
+  `{{META_ENDPOINTS}}`, with a `sed` line equivalent to the lab's `render`; the notes test
+  checks that line fills every placeholder `driver.yaml` has.
+- **79-U7b-R1-5 (harness guards, B6):** `scripts/dev/csi-mount-test.sh` also refuses a host
+  with `/var/lib/kubelet` or `/run/flaminio`, and needs `sudo` only when not already root. Its
+  header states the build runs as whoever invokes make, and that it covers the root-only
+  primitives of S3–S7 while S1, S2 and S8 stay with the unit tests. Amends 79-U7b-7.
+- **79-U7b-R1-6 (Nits taken):** A1 stale comment removed and the findings test's doc comment
+  restored; A2 the source scan's literal-`Meta`, exact-count design stated; A4
+  `deviceInfoError` and `attachError` moved to `node_attach.go`; B5 README states the exact
+  kubelet requirement without a version range; B8 ADR 0021 keeps the proposal's sentence that
+  the incomplete raw-block readonly capability does not fulfil #79's done criteria.
+- **79-U7b-R1-7 (A3 accepted):** `List` mapping an old daemon's usage reply to a volume limit of
+  1 is kept: it only lowers NodeGetInfo's advertised limit, and an old daemon fails the
+  operation-bound commands anyway.
+- **79-U7b-R1-8 (B7 accepted):** the install check's flag reader accepting flag names Go's flag
+  package rejects is kept: such a container fails closed at start (`flag provided but not
+  defined`), so the check can only pass a DaemonSet whose Pods never serve.

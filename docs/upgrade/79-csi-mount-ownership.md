@@ -76,8 +76,11 @@ printf '{"schema":1,"profile":"kubernetes-v1.35.0","node":"%s","kubelet_root":"/
 ```
 
 (Use the real paths of your kubelet binary and configuration, and the Node's name if it differs
-from the host name.) A missing, malformed or mismatching inventory stops the plugin before it
-listens.
+from the host name.) A malformed or mismatching inventory stops the plugin before it listens,
+and it names the refusal in its log. A missing one never starts it: `driver.yaml` mounts the
+file as a hostPath of type `File`, so the node's Pod stays in `ContainerCreating` and its events
+(`kubectl -n flaminio-system describe pod POD`) show the hostPath type check failing for
+`/etc/flaminio/kubelet-inventory.json`.
 
 `scripts/csi-install-check.py` compares the admission ConfigMap's `kubeletRoot` with the node
 DaemonSet's `--kubelet-root`; it cannot read the inventories on the hosts. The plugin compares
@@ -136,11 +139,26 @@ for i in json.load(sys.stdin)["items"]:
    `flaminio-meta --server HOST:PORT --cert ... --key ... --ca ... delete VOLUME`.
 2. **Drain every Flaminio volume from every node.** Delete or evict the Pods that use them (for
    example `kubectl drain NODE --ignore-daemonsets`), so the old plugin unpublishes and
-   unstages them. Wait until no VolumeAttachment of `csi.flaminio.io` remains
-   (`kubectl get volumeattachments`) and, on each node, nothing is mounted from the driver:
-   `findmnt -rn -o TARGET | grep -e /plugins/kubernetes.io/csi/ -e /volumes/kubernetes.io~csi/`
-   prints nothing. The new plugin has no record of the old one's mounts and refuses them
-   (FailedPrecondition) until they are unmounted by hand (79-U6b-7).
+   unstages them. The gate is that no VolumeAttachment of the driver remains; this prints
+   nothing:
+
+   ```bash
+   kubectl get volumeattachments -o jsonpath='{range .items[?(@.spec.attacher=="csi.flaminio.io")]}{.metadata.name}{"\n"}{end}'
+   ```
+
+   Then, on each node, nothing of a Flaminio device (`/dev/ublkbN`) is mounted; this prints
+   nothing:
+
+   ```bash
+   findmnt -rn -v -o SOURCE,FSROOT,TARGET | awk '$1 ~ /^\/dev\/ublkb[0-9]+$/ || $2 ~ /^\/ublkb[0-9]+$/'
+   ```
+
+   A filesystem volume's stage and publications are mounts whose source is `/dev/ublkbN`. A
+   raw-block publication is a bind mount of the device node itself onto the publication file
+   (the old plugin binds `/dev/ublkbN`; the new one clones the device node it holds): its
+   source is `/dev`'s filesystem (`devtmpfs` or `udev`) and its root `/ublkbN`. A raw-block
+   stage is no mount at all. The new plugin has no record of the old one's mounts and refuses
+   them (FailedPrecondition) until they are unmounted by hand (79-U6b-7).
 3. **Remove the old driver** (`kubectl delete -f` with the old `deploy/csi/driver.yaml`; in the
    lab, `make csi-undeploy`).
 4. **Upgrade the metadata service, then the data-plane nodes**, every instance (in the lab:
@@ -156,20 +174,32 @@ for i in json.load(sys.stdin)["items"]:
       `namespace/serviceaccount` in the `exemptions` of `deploy/csi/admission.yaml`'s ConfigMap
       (comma-separated); set `kubeletRoot` to the plugin's `--kubelet-root`. Workloads not
       listed can no longer create Pods.
-   2. Check the planned objects against the live cluster, read-only:
+   2. Render the driver: `deploy/csi/driver.yaml` has two placeholders, `{{CSI_IMAGE}}` (the
+      CSI image, which every node must already hold: `imagePullPolicy: Never`) and
+      `{{META_ENDPOINTS}}` (the metadata service's `HOST:PORT` list, comma-separated), filled
+      in as the lab's `render` does:
+
+      ```bash
+      image=REGISTRY/flaminio-csi:TAG meta=HOST:PORT,HOST:PORT
+      sed -e "s|{{CSI_IMAGE}}|$image|g" -e "s|{{META_ENDPOINTS}}|$meta|g" deploy/csi/driver.yaml >driver.yaml
+      grep -n '{{' driver.yaml   # prints nothing: every placeholder is filled
+      ```
+
+   3. Check the planned objects against the live cluster, read-only:
 
       ```bash
       kubectl get pods,daemonsets,deployments,statefulsets,replicasets,replicationcontrollers,jobs,cronjobs \
           -A -o json >workloads.json
       kubectl apply --dry-run=client -o json -f deploy/csi/admission.yaml >admission.json
-      kubectl apply --dry-run=client -o json -f driver.yaml >driver.json   # rendered: image, metadata endpoints
+      kubectl apply --dry-run=client -o json -f driver.yaml >driver.json   # the rendered driver.yaml
       scripts/csi-install-check.py admission.json driver.json workloads.json
       ```
 
-      Fix everything it reports. It rejects a competing writer exemption, a hostPath manager
+      Each file may hold one object, a `List`, or several objects printed back to back, as
+      `kubectl` prints them; the check reads any of these. Fix everything it reports. It rejects a competing writer exemption, a hostPath manager
       at, above or below the kubelet root, other users of the node identity, pre-existing
       tenant violations and a node DaemonSet whose `--kubelet-root` differs from `kubeletRoot`.
-   3. `kubectl apply -f deploy/csi/admission.yaml`.
+   4. `kubectl apply -f deploy/csi/admission.yaml`.
 
    **What cannot coexist with the policy:** an exemption never permits a hostPath at `/`,
    `/proc` or below it, `/sys`, `/run`, `/var/run`, `/var`, `/var/lib`, or at, above or below the
@@ -182,13 +212,17 @@ for i in json.load(sys.stdin)["items"]:
    creation in the cluster.** To remove the policy, delete the binding first:
    `kubectl delete validatingadmissionpolicybinding flaminio-csi-node-paths`, then the policy
    `flaminio-csi-node-paths`, then the ConfigMap.
-8. **Apply the driver** (`kubectl apply -f` the rendered `deploy/csi/driver.yaml`) and wait for
+8. **Apply the driver**, after every node has its inventory: `kubectl apply -f driver.yaml`,
+   the one rendered in step 7.2, and wait for
    `kubectl -n flaminio-system rollout status ds/flaminio-csi-node`. If the DaemonSet's Pods
    are not created and its events (`kubectl -n flaminio-system describe ds flaminio-csi-node`)
    show a denial by `flaminio-csi-node-paths`, the DaemonSet controller has another identity:
-   remove the policy as above and do not use it there. A node plugin that starts and exits
-   names its refusal in its log (profile, inventory, kubelet version, identity, propagation).
-9. **Check the live installation:** rerun step 7.2's commands with the installed objects in
+   remove the policy as above and do not use it there. A node's Pod stuck in
+   `ContainerCreating` whose events show the hostPath type check failing for
+   `/etc/flaminio/kubelet-inventory.json` has no inventory: write it (above). A node plugin
+   that starts and exits names its refusal in its log (profile, inventory, kubelet version,
+   identity, propagation).
+9. **Check the live installation:** rerun step 7.3's commands with the installed objects in
    place of the planned ones:
 
    ```bash
@@ -245,13 +279,23 @@ way out, in this order (79-U6b-R5-1):
    device (`findmnt -S /dev/ublkbN` prints nothing in any namespace).
 3. Only then end the device lifetime by detaching the record's exact operation. No operator
    command sends these lines: write them to the data plane's root-only control socket, as the
-   lab's `node.sh` does:
+   lab's `node.sh` does. This sender takes each field as its own argument and refuses, before
+   connecting, any command or field outside its form: the volume id, the operation (a UUIDv4,
+   lowercase), the boot id (a UUID, lowercase), decimals and `MAJ:MIN`:
 
    ```bash
-   ctl() { sudo python3 -c 'import socket, sys
+   ctl() { sudo python3 -I -c 'import re, socket, sys
+   F = {"VOLUME": "[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", "N": "[0-9]{1,20}", "MAJ:MIN": "[0-9]{1,10}:[0-9]{1,10}",
+        "OPERATION": "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        "BOOT_ID": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"}
+   C = {"attachment-status": ["VOLUME", "OPERATION"], "initialization-status": ["VOLUME", "OPERATION"],
+        "detach-device": ["VOLUME", "BOOT_ID", "N", "N", "N", "MAJ:MIN", "N"]}
+   w = sys.argv[1:]; form = C.get(w[0] if w else "")
+   if form is None or len(w) != 1 + len(form) or not all(re.fullmatch(F[k], a) for k, a in zip(form, w[1:])):
+       sys.exit("ctl: refused: %r" % w)
    s = socket.socket(socket.AF_UNIX); s.settimeout(60); s.connect("/run/flaminio/node.sock")
-   s.sendall((sys.argv[1] + "\n").encode()); print(s.makefile().readline().strip())' "$1"; }
-   ctl "attachment-status VOLUME OPERATION"      # initialization-status for purpose "initialization"
+   s.sendall((" ".join(w) + "\n").encode()); print(s.makefile().readline().strip())' "$@"; }
+   ctl attachment-status VOLUME OPERATION      # initialization-status for purpose "initialization"
    ```
 
    The reply is `ok bound OPERATION EPOCH VOLUME STATE BOOT_ID INSTANCE GENERATION FIRST_EPOCH
@@ -259,7 +303,7 @@ way out, in this order (79-U6b-R5-1):
    fields equal the record's, detach that exact lifetime:
 
    ```bash
-   ctl "detach-device VOLUME BOOT_ID INSTANCE GENERATION FIRST_EPOCH MAJ:MIN DISKSEQ"
+   ctl detach-device VOLUME BOOT_ID INSTANCE GENERATION FIRST_EPOCH MAJ:MIN DISKSEQ
    ```
 
    It answers `ok detached`, `ok absent`, or `error: VOLUME: identity: stale attachment` when

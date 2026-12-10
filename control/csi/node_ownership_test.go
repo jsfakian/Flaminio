@@ -1804,9 +1804,6 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 
 // --- (9) The activation gate ---
 
-// Node.lifecycle is the one gate (79-U6b-1): unexported, and no production code in this
-// package sets it, so no exported API or flag can turn the owned lifecycle on before
-// U7b's qualified startup (which changes this test with the nil branch).
 // 79-U7b-1: the qualified lifecycle is the only node lifecycle. NewNode's newNode is the
 // only production code that constructs Node.lifecycle, and it always does; the command
 // builds its Node only through csi.NewNode. No legacy path is left: the Node's data plane
@@ -1927,7 +1924,9 @@ func TestNodeLifecycleOnlyFromQualifiedStartup(t *testing.T) {
 // Controller reaches the metadata service only through GetVolume, CreateVolume,
 // CheckCreateVolume, DeleteVolume and PrepareVolumeUse; and no production code sends the
 // daemon's name-only attach, detach or device-info line. The wire tests check the requests
-// the existing paths send; this catches a new path that bypasses them.
+// the existing paths send; this catches a new path that bypasses them. By design it
+// matches the literal `Meta` selector (c.Meta.X) and exact counts: an alias of the client or
+// a second call site fails the scan, to be reviewed and the test updated, never passed.
 func TestNoUnprofiledCreateOrNameOnlyAttachInProduction(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -2077,6 +2076,15 @@ func TestNewNodeRefusesBeforeAnyEffect(t *testing.T) {
 	}
 }
 
+// --- Findings ---
+
+// A ready record whose recorded mount is no longer there (the ready record became
+// durable although its write reported failure, so finishEffect rolled the mount back; or
+// the mount vanished) is never remounted. kubelet sends no NodeUnstageVolume or
+// NodeUnpublishVolume after a final error, so the record's own retry retires it as its
+// cleanup RPC would and starts over under a new record; a publication's stage lookup
+// still refuses a stage whose mount is gone. Findings 79-U6b-I1 (errNotMounted passed
+// through unwrapped, gRPC Unknown) and 79-U6b-R1-A3 (only NodeUnstage recovered it).
 func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
 	t.Run("restage ready write failed after rename", func(t *testing.T) {
 		// A blank FreshFs volume is initialized once (79-U6b-R2-2: the retry must not

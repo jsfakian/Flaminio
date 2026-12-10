@@ -1,13 +1,16 @@
 package csi
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -1129,7 +1132,7 @@ func TestUpgradeNotesInventoryFlagsAndSocketLines(t *testing.T) {
 		{"attachment-status VOLUME OPERATION", `["attachment-status", volume, operation] =>`},
 		{"detach-device VOLUME BOOT_ID INSTANCE GENERATION FIRST_EPOCH MAJ:MIN DISKSEQ", `["detach-device", volume, identity @ ..] =>`},
 	} {
-		if !strings.Contains(doc, `ctl "`+x.line+`"`) || !strings.Contains(string(control), x.arm) {
+		if !strings.Contains(doc, "ctl "+x.line) || !strings.Contains(string(control), x.arm) {
 			t.Errorf("socket line %q: notes or daemon dispatch differ", x.line)
 		}
 	}
@@ -1158,5 +1161,120 @@ func TestUpgradeNotesInventoryFlagsAndSocketLines(t *testing.T) {
 		if !strings.Contains(string(control), s) {
 			t.Errorf("daemon dispatch lacks %s", s)
 		}
+	}
+
+	// The drain gate names the driver's attacher and Flaminio's device nodes (79-U7b-R1-2).
+	if !strings.Contains(doc, `@.spec.attacher=="`+DriverName+`"`) || !strings.Contains(string(control), `format!("ok /dev/ublkb{id}")`) ||
+		!strings.Contains(doc, `$1 ~ /^\/dev\/ublkb[0-9]+$/ || $2 ~ /^\/ublkb[0-9]+$/`) {
+		t.Error("the drain gate's VolumeAttachment attacher or device filter differs from the driver's")
+	}
+	// The render line fills every placeholder of driver.yaml (79-U7b-R1-4).
+	driver, err := os.ReadFile("../../deploy/csi/driver.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sedLine := regexp.MustCompile(`(?m)^ *sed (-e "s\|\{\{[A-Z_]+\}\}\|\$[a-z]+\|g" )+deploy/csi/driver\.yaml >driver\.yaml$`).FindString(doc)
+	placeholders := regexp.MustCompile(`\{\{[A-Z_]+\}\}`).FindAllString(string(driver), -1)
+	if len(placeholders) == 0 {
+		t.Fatal("driver.yaml has no placeholders")
+	}
+	for _, p := range placeholders {
+		if !strings.Contains(sedLine, `"s|`+p+`|`) {
+			t.Errorf("the notes' render line %q does not fill %s", sedLine, p)
+		}
+	}
+}
+
+// TestUpgradeNotesSocketSenderRefusesMalformedFields runs the notes' ctl helper against a
+// stand-in socket: a well-formed command is sent as one line of its fields, and anything
+// else is refused before connecting (79-U7b-R1-3).
+func TestUpgradeNotesSocketSenderRefusesMalformedFields(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	raw, err := os.ReadFile("../../docs/upgrade/79-csi-mount-ownership.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(raw), "ctl() { sudo python3 -I -c '")
+	code, _, ok2 := strings.Cut(rest, `' "$@"; }`)
+	if !ok || !ok2 || strings.Count(code, `"/run/flaminio/node.sock"`) != 1 {
+		t.Fatal("no ctl helper connecting to /run/flaminio/node.sock in the notes")
+	}
+	// The block is indented under its list item; rendered, as a reader copies it, it is not.
+	code = strings.ReplaceAll(code, "\n   ", "\n")
+	sock := filepath.Join(t.TempDir(), "node.sock")
+	code = strings.Replace(code, `"/run/flaminio/node.sock"`, strconv.Quote(sock), 1)
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := make(chan string, 64) // never blocks the accept loop: more than every case below
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			lines <- line
+			_, _ = c.Write([]byte("ok none\n"))
+			_ = c.Close()
+		}
+	}()
+	defer func() { _ = l.Close(); <-done }()
+
+	const (
+		vol  = "pvc-0f9e0a8c-1111-4222-8333-444455556666"
+		op   = "0f9e0a8c-1111-4222-8333-444455556666"
+		boot = "12345678-1234-1234-1234-123456789abc"
+	)
+	run := func(args ...string) (string, error) {
+		out, err := exec.Command(python, append([]string{"-I", "-c", code}, args...)...).CombinedOutput()
+		return string(out), err
+	}
+	for _, args := range [][]string{
+		{"attachment-status", vol, op},
+		{"initialization-status", vol, op},
+		{"detach-device", vol, boot, "1", "2", "3", "259:1", "4"},
+	} {
+		out, err := run(args...)
+		if err != nil || strings.TrimSpace(out) != "ok none" {
+			t.Fatalf("ctl %q: %v %s", args, err, out)
+		}
+		if got := <-lines; got != strings.Join(args, " ")+"\n" {
+			t.Fatalf("ctl %q sent %q", args, got)
+		}
+	}
+	for _, args := range [][]string{
+		{},
+		{"attachment-status " + vol + " " + op},
+		{"detach", vol},
+		{"attachment-status", vol},
+		{"attachment-status", vol, op, "x"},
+		{"attachment-status", vol + "\nlist", op},
+		{"attachment-status", vol + " x", op},
+		{"attachment-status", "-v", op},
+		{"attachment-status", strings.Repeat("v", 129), op},
+		{"attachment-status", vol, strings.ToUpper(op)},
+		{"attachment-status", vol, strings.Repeat("ab", 32)},
+		{"attachment-status", vol, op + "\n"},
+		{"detach-device", vol, strings.ToUpper(boot), "1", "2", "3", "259:1", "4"},
+		{"detach-device", vol, boot, "1", "-2", "3", "259:1", "4"},
+		{"detach-device", vol, boot, "1", "2", "3", "259", "4"},
+		{"detach-device", vol, boot, "1", "2", "3", "259:1\t", "4"},
+		{"detach-device", vol, boot, "1", "2", "3", "259:1", "４"},
+	} {
+		if out, err := run(args...); err == nil || !strings.Contains(out, "ctl: refused") {
+			t.Errorf("ctl %q: not refused: %v %s", args, err, out)
+		}
+	}
+	select {
+	case got := <-lines:
+		t.Fatalf("a refused command reached the socket: %q", got)
+	default:
 	}
 }

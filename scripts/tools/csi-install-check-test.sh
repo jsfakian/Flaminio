@@ -133,6 +133,32 @@ params "kube-system/kube-proxy"
 workloads "$node_ds" "$node_pod" "$tenant" "$agent"
 expect PASS "good installation passes"
 
+# Each file may hold one object, a List, or objects printed back to back, pretty-printed as
+# kubectl prints several objects (79-U7b-R1-1); anything else after them is bad input.
+python3 -B - "$work" <<'PY'
+import json, os, sys
+work = sys.argv[1]
+for name in ("policy", "workloads"):
+    items = json.load(open(os.path.join(work, name + ".json")))["items"]
+    with open(os.path.join(work, name + "-stream.json"), "w") as f:
+        f.write("".join(json.dumps(i, indent=4) + "\n" for i in items))
+PY
+stream() { # stream WANT_RC NAME [PATTERN]: the check on the back-to-back policy and workloads
+    local rc=0 out
+    out=$(python3 "$CHECK" "$work/policy-stream.json" "$work/params.json" "$work/workloads-stream.json" 2>&1) || rc=$?
+    if [ "$rc" -eq "$1" ] && grep -qF -- "${3:-}" <<<"$out"; then ok "$2"; else fail "$2 (exit $rc): $out"; fi
+}
+stream 0 "objects printed back to back pass"
+cp "$work/workloads-stream.json" "$work/good-stream.json"
+printf '{"kind": "Pod", "metadata": {"name": "p", "namespace": "app"}, "spec": {"containers": [{"name": "c", "securityContext": {"privileged": true}}]}}' >>"$work/workloads-stream.json"
+stream 1 "a violation in the last of the objects printed back to back" "Pod app/p: privileged"
+for junk in 'x' ']' '{"kind": "Pod"' '5' '"s"'; do
+    { cat "$work/good-stream.json"; printf '%s\n' "$junk"; } >"$work/workloads-stream.json"
+    stream 2 "objects followed by $junk are bad input" "bad input"
+done
+: >"$work/workloads-stream.json"
+stream 2 "an empty file is bad input" "bad input"
+
 params "kube-system/kube-proxy,flaminio-system/helper"
 expect FAIL "exemption in the controlled namespace" "competing writer exemption: flaminio-system/helper"
 params "kube-system/kube-proxy,kube-system/*"
@@ -568,9 +594,13 @@ pd = vols.get("plugin-dir", {}).get("hostPath", {}).get("path")
 (ok if reg and f"--kubelet-registration-path={pd}/csi.sock" in reg[0]["args"] and pd == f"{kroot}/plugins/csi.flaminio.io" else fail)(
     "the registrar registers the plugin directory's socket under the kubelet root")
 
-def check(name, admission, driver, live, want_rc, want=""):
+def check(name, admission, driver, live, want_rc, want="", stream=False):
     for f, docs in (("admission.json", admission), ("driver.json", driver), ("live.json", live)):
-        json.dump({"kind": "List", "items": docs}, open(os.path.join(work, f), "w"))
+        with open(os.path.join(work, f), "w") as out:
+            if stream:  # back to back, pretty-printed, as kubectl prints several objects
+                out.write("".join(json.dumps(d, indent=4) + "\n" for d in docs))
+            else:
+                json.dump({"kind": "List", "items": docs}, out)
     r = subprocess.run([sys.executable, os.path.join(root, "scripts/csi-install-check.py")] + [os.path.join(work, f) for f in ("admission.json", "driver.json", "live.json")],
                        capture_output=True, text=True)
     if r.returncode == want_rc and want in r.stderr + r.stdout:
@@ -583,6 +613,7 @@ live = [
     {"kind": "Pod", "metadata": {"name": "web", "namespace": "app"}, "spec": {"containers": [{"name": "c"}]}},
 ]
 check("pre-install check passes on the shipped admission.yaml and driver.yaml", adm, drv + rbac, live, 0)
+check("pre-install check passes on objects printed back to back (79-U7b-R1-1)", adm, drv + rbac, live, 0, stream=True)
 # The controller and failover Deployments are tenants; enabling the failover's commented
 # manual-lockout hostPaths is denied (79-U7b-5).
 d2 = copy.deepcopy(drv)
@@ -598,6 +629,7 @@ n4 = find(d4, "DaemonSet", "flaminio-csi-node", "flaminio-system")
 n4["spec"]["template"]["spec"]["containers"][0]["args"] = [a if not a.startswith("--kubelet-root=") else "--kubelet-root=/srv/kubelet"
                                                            for a in n4["spec"]["template"]["spec"]["containers"][0]["args"]]
 check("pre-install check refuses a rendered driver whose --kubelet-root differs", adm, d4, live, 1, "differs from the ConfigMap's kubeletRoot")
+check("pre-install check refuses it printed back to back", adm, d4, live, 1, "differs from the ConfigMap's kubeletRoot", stream=True)
 # Upgrade order: with the old driver still installed (its DaemonSet and Pods live), the
 # check fails until step 3 removes it.
 old_ds = copy.deepcopy(ds)

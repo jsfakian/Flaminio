@@ -2,8 +2,9 @@
 # Checks the refusal guards of scripts/dev/csi-mount-test.sh (issue #79, 79-U7b-7) without
 # root and without running the harness: with stubbed tools it refuses a non-Linux host, a
 # host running a kubelet (any kubelet-prefixed name or kubelite), k3s, k0s or flaminio-io, a
-# host with /etc/flaminio (in a private user and mount namespace, when available) and a host
-# missing a tool, each before building anything; its internal entry point refuses a scratch
+# host with /etc/flaminio, /var/lib/kubelet or /run/flaminio (in a private user and mount
+# namespace, when available) and a host missing a tool, each before building anything; it
+# needs sudo only when not already root; its internal entry point refuses a scratch
 # directory it did not prepare and PID 1's mount namespace; the tests it requires exist and
 # are selected by its run pattern; and nothing runs it but its own make target. A stubbed
 # `go`, `sudo` and `unshare` stop any run that gets past the guards, so a regressed guard
@@ -58,8 +59,8 @@ expect "refuses a non-Linux host" 1 "needs Linux" FAKE_UNAME=Darwin
 for p in kubelet k3s flaminio-io kubelite kubelet-v1.35 k3s-server k3s-agent k0s; do
     expect "refuses a host running $p" 1 "refused: a kubelet, k3s or Flaminio node runs here" FAKE_PGREP="$p"
 done
-if [ -e /etc/flaminio ]; then
-    echo "skip: this host has /etc/flaminio; the clean-host control and the missing-tool case need a host without it"
+if [ -e /etc/flaminio ] || [ -e /var/lib/kubelet ] || [ -e /run/flaminio ]; then
+    echo "skip: this host has /etc/flaminio, /var/lib/kubelet or /run/flaminio; the clean-host control and the missing-tool cases need a host without them"
 else
     expect "a clean host passes the guards (stubbed go stops it)" 97 "REACHED-go env GOHOSTARCH"
     for p in kubectl mykubelet flaminio-iox; do
@@ -78,19 +79,47 @@ else
     fi
     printf '#!/bin/sh\nexit 0\n' >"$stub/losetup"
     chmod +x "$stub/losetup"
+    # sudo is needed only when not already root (79-U7b-R1-6).
+    mv "$stub/sudo" "$work/sudo.stub"
+    out=$(env PATH="$stub:$work/min" "$bashdir/bash" "$HARNESS" 2>&1) && rc=0 || rc=$?
+    if [ "$(id -u)" -ne 0 ]; then
+        if [ "$rc" -eq 1 ] && grep -qF "needs sudo" <<<"$out" && ! grep -q REACHED <<<"$out"; then
+            ok "refuses a non-root user without sudo"
+        else
+            fail "non-root without sudo (exit $rc): $out"
+        fi
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        out=$(env PATH="$stub:$work/min" "$bashdir/bash" "$HARNESS" 2>&1) && rc=0 || rc=$?
+    elif unshare -r true 2>/dev/null; then
+        out=$(unshare -r env PATH="$stub:$work/min" "$bashdir/bash" "$HARNESS" 2>&1) && rc=0 || rc=$?
+    else
+        out="skip"
+    fi
+    if [ "$out" = skip ]; then
+        echo "skip: no unprivileged user namespace; root without sudo not exercised"
+    elif [ "$rc" -eq 97 ] && grep -qF "REACHED-go env GOHOSTARCH" <<<"$out"; then
+        ok "root without sudo passes the guards (stubbed go stops it)"
+    else
+        fail "root without sudo (exit $rc): $out"
+    fi
+    mv "$work/sudo.stub" "$stub/sudo"
 fi
 
-# /etc/flaminio, seen through a private tmpfs on /etc in a user and mount namespace.
+# /etc/flaminio, /var/lib/kubelet and /run/flaminio, each seen through a private tmpfs on
+# its parent in a user and mount namespace.
 if unshare -rm true 2>/dev/null; then
-    out=$(unshare -rm env PATH="$stub:$PATH" HARNESS="$HARNESS" bash -c \
-        'mount -t tmpfs csi-guard-test /etc && mkdir /etc/flaminio && exec bash "$HARNESS"' 2>&1) && rc=0 || rc=$?
-    if [ "$rc" -eq 1 ] && grep -qF "refused: /etc/flaminio exists" <<<"$out" && ! grep -q REACHED <<<"$out"; then
-        ok "refuses a host with /etc/flaminio"
-    else
-        fail "/etc/flaminio (exit $rc): $out"
-    fi
+    for node_path in /etc/flaminio /var/lib/kubelet /run/flaminio; do
+        out=$(unshare -rm env PATH="$stub:$PATH" HARNESS="$HARNESS" P="$node_path" bash -c \
+            'mount -t tmpfs csi-guard-test "${P%/*}" && mkdir "$P" && exec bash "$HARNESS"' 2>&1) && rc=0 || rc=$?
+        if [ "$rc" -eq 1 ] && grep -qF "refused: $node_path exists" <<<"$out" && ! grep -q REACHED <<<"$out"; then
+            ok "refuses a host with $node_path"
+        else
+            fail "$node_path (exit $rc): $out"
+        fi
+    done
 else
-    echo "skip: no unprivileged user namespace; /etc/flaminio guard not exercised"
+    echo "skip: no unprivileged user namespace; /etc/flaminio, /var/lib/kubelet and /run/flaminio guards not exercised"
 fi
 
 # The internal entry point refuses a scratch directory without the image, its tarball and

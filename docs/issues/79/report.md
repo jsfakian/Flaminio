@@ -1160,3 +1160,30 @@ ADR 0021. Independent tests and fixes (`3139bb8`). Decisions 79-U7b-1…15.
   deployment on upstream kubelet v1.35.0. The lab's k3s nodes are refused by the profile.
 - `make hygiene` fails on `main` as well: three new RustSec advisories against serde_json in
   `dataplane/Cargo.lock`, which this branch does not change.
+
+### U7b review round 1 — both focuses, two parts
+
+Range `2504fea..3139bb8b8208279ef3a498308f9a51e7642a23b4`. Sonnet, medium. Part A (Go under
+`control/`): clear, 4 Nits (startup releases everything on each refusal; the deletion removed
+nothing the plan keeps; every create and publish goes through the authority). Part B
+(deploy, scripts, docs): 1 Medium, 3 Low, 4 Nits; harness safety, the 79-U7b-4 deviation,
+flag parsing, socket grammar and the upgrade notes' coverage of units.md judged sound. Not
+clear.
+
+- **B1 (Medium):** the pre-install check reads one JSON object or List per file, but
+  `kubectl apply --dry-run=client -o json` on a multi-document file likely prints concatenated
+  objects; tests only use List-wrapped input.
+- **B2 (Low):** the drain gate's `findmnt` filter matches every CSI driver's mounts and misses
+  raw-block volumes.
+- **B3 (Low):** the notes' manual socket sender does not validate ids before writing a line.
+- **B4 (Low):** a missing inventory leaves Pods in ContainerCreating (hostPath type File), not a
+  logged refusal; the notes do not name driver.yaml's placeholders or how to render it.
+- **Nits:** A1 stale/lost test comments, A2 source-scan guard limits, A3 `List` maps old usage
+  replies to Limit 1, A4 helper placement; B5 README "Kubernetes ≥ 1.29" wording, B6 harness
+  header/guards, B7 parser accepts flag names Go rejects (fails closed at start), B8 ADR drops one
+  proposal sentence.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U7b-A | code+security | `2504fea` | `3139bb8b8208279ef3a498308f9a51e7642a23b4` | `control/` | **clear** (Nits only) |
+| U7b-B | code+security | `2504fea` | `3139bb8b8208279ef3a498308f9a51e7642a23b4` | deploy, scripts, docs, Makefile, README | complete; open B1–B4 |

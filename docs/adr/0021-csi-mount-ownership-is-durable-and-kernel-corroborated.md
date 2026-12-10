@@ -60,7 +60,8 @@ See the approved [intent](../issues/79/intent.md), [specification](../issues/79/
 - A VFS readonly mount is not raw-block write prevention. The raw-block readonly mechanism is
   not chosen: a later plan of #79 chooses it, and it stays a release gate for #79. Until then a
   readonly raw-block publication fails closed (`FailedPrecondition`) before exposure, never with
-  a global `BLKROSET` on the shared device.
+  a global `BLKROSET` on the shared device. This decision does not accept that incomplete
+  capability as fulfilling #79's done criteria.
 
 ## Options
 

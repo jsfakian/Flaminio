@@ -158,8 +158,9 @@ publish it anywhere.
 
 ## Requirements (target)
 
-- Kubernetes ≥ 1.29; the CSI node plugin needs the upstream kubelet exactly v1.35.0 on every
-  storage node (vendor builds such as k3s are refused), a root-owned kubelet inventory per node
+- Kubernetes with the upstream kubelet exactly v1.35.0 on every storage node: the CSI node
+  plugin refuses any other kubelet version and vendor builds such as k3s. It also needs a
+  root-owned kubelet inventory per node
   and the fail-closed admission policy `deploy/csi/admission.yaml`. Upgrading an existing
   installation is quiesced: drain volumes, upgrade the metadata service and nodes, then the
   driver. See the [#79 upgrade notes](docs/upgrade/79-csi-mount-ownership.md) and

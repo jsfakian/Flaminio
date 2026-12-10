@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"strings"
 	"sync"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -109,40 +107,6 @@ func (n *Node) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequ
 		}})
 	}
 	return &csi.NodeGetCapabilitiesResponse{Capabilities: caps}, nil
-}
-
-func deviceInfoError(err error) error {
-	var invalid deviceError
-	if errors.As(err, &invalid) {
-		return status.Error(codes.Internal, err.Error())
-	}
-	return status.Error(codes.Unavailable, err.Error())
-}
-
-func attachError(volume string, err error) error {
-	var reply controlError
-	if errors.As(err, &reply) {
-		s := string(reply)
-		switch {
-		case strings.HasPrefix(s, volume+": limit: ") || strings.Contains(s, "one volume at a time"):
-			return status.Error(codes.ResourceExhausted, err.Error())
-		case strings.HasPrefix(s, volume+": epoch: ") || s == volume+" is stopping here":
-			return status.Error(codes.FailedPrecondition, err.Error())
-		case strings.HasPrefix(s, volume+": no answer within ") || strings.HasPrefix(s, "no answer within ") ||
-			s == volume+": its caller's time ran out before it could begin" ||
-			s == volume+": no answer from the metadata service before the attach deadline":
-			return status.Error(codes.DeadlineExceeded, err.Error())
-		}
-	}
-	var timeout net.Error
-	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
-		return status.Error(codes.DeadlineExceeded, err.Error())
-	}
-	var invalid deviceError
-	if errors.As(err, &invalid) {
-		return status.Error(codes.Internal, err.Error())
-	}
-	return status.Error(codes.Unavailable, err.Error())
 }
 
 func (n *Node) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {

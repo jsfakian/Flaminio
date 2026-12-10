@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"net"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -384,4 +386,38 @@ func (l *nodeLifecycle) finish(ctx context.Context, rec ownerRecord, v *metav1.V
 		return status.Error(codes.Internal, "finish initialization did not record this operation's filesystem")
 	}
 	return nil
+}
+
+func deviceInfoError(err error) error {
+	var invalid deviceError
+	if errors.As(err, &invalid) {
+		return status.Error(codes.Internal, err.Error())
+	}
+	return status.Error(codes.Unavailable, err.Error())
+}
+
+func attachError(volume string, err error) error {
+	var reply controlError
+	if errors.As(err, &reply) {
+		s := string(reply)
+		switch {
+		case strings.HasPrefix(s, volume+": limit: ") || strings.Contains(s, "one volume at a time"):
+			return status.Error(codes.ResourceExhausted, err.Error())
+		case strings.HasPrefix(s, volume+": epoch: ") || s == volume+" is stopping here":
+			return status.Error(codes.FailedPrecondition, err.Error())
+		case strings.HasPrefix(s, volume+": no answer within ") || strings.HasPrefix(s, "no answer within ") ||
+			s == volume+": its caller's time ran out before it could begin" ||
+			s == volume+": no answer from the metadata service before the attach deadline":
+			return status.Error(codes.DeadlineExceeded, err.Error())
+		}
+	}
+	var timeout net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	}
+	var invalid deviceError
+	if errors.As(err, &invalid) {
+		return status.Error(codes.Internal, err.Error())
+	}
+	return status.Error(codes.Unavailable, err.Error())
 }
