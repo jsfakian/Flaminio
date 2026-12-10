@@ -176,11 +176,16 @@ Package: kubernetes-cni
 Pin: version $KUBERNETES_CNI_VERSION-*
 Pin-Priority: 1001
 EOF
+        # The source goes however this ends: a die, a hang-up, an interrupt or a kill (after a
+        # SIGKILL, the next host_prereqs removes it).
+        trap 'sudo rm -f "$apt_list"' EXIT
+        trap 'exit 1' HUP INT TERM
         echo "deb [signed-by=$keyring] https://pkgs.k8s.io/core:/stable:/$minor/deb/ /" | sudo tee "$apt_list" >/dev/null
         sudo apt-get update -qq -o Dir::Etc::sourcelist="$apt_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 &&
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" >/dev/null &&
             sudo apt-mark hold "${packages[@]}" >/dev/null || ok=0
         sudo rm -f "$apt_list"
+        trap - EXIT HUP INT TERM
         ((ok)) || die "installing ${packages[*]} from pkgs.k8s.io failed (an expired signing key? docs/lab.md)"
     fi
     kubernetes_held ||
@@ -308,14 +313,14 @@ token_delete() {
 }
 
 agent() {
+    local join TOKEN CA_HASH
+    # The token and CA hash, from the root-only file lab.sh wrote over stdin: read once, then
+    # removed before anything can refuse.
+    join=$(sudo cat "$join_file" 2>/dev/null) || die "no join token in $join_file (lab.sh k8s up writes it)"
+    sudo rm -f "$join_file"
     valid_node
     : "${SERVER_IP:?}"
     [[ $SERVER_IP =~ $ip4 ]] || die "invalid server address"
-    local join TOKEN CA_HASH
-    # The token and CA hash, from the root-only file lab.sh wrote over stdin: read once, then
-    # removed, whatever follows.
-    join=$(sudo cat "$join_file" 2>/dev/null) || die "no join token in $join_file (lab.sh k8s up writes it)"
-    sudo rm -f "$join_file"
     [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || die "invalid join token or CA hash in $join_file"
     TOKEN=${BASH_REMATCH[1]} CA_HASH=${BASH_REMATCH[2]}
     install_all

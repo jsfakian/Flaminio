@@ -499,7 +499,9 @@ the overlay (`make mesh-up`). Layout:
   `CONFIRM=yes make k8s-uninstall` removes it, with k3s's own uninstallers.
 
 `make k8s-uninstall` first checks every VM, read-only, and refuses before touching any while a
-Flaminio device is mounted under `/var/lib/kubelet` on one (`make csi-undeploy` first). It runs
+Flaminio device is mounted under `/var/lib/kubelet` on one (`make csi-undeploy` first). A
+Flaminio mount published after that pre-check is caught only by that VM's own re-check, at the
+start of its uninstall. It runs
 `kubeadm reset` (its output is shown if it fails, as is a failing k3s uninstaller's), then removes what `k8s-up` installed and
 what reset leaves: the packages and their apt source, containerd, runc and their configuration,
 `/etc/kubernetes`, `/var/lib/kubelet` (the CSI node plugin's private state with it), the API

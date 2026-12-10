@@ -63,7 +63,8 @@ Tear down:
 
 ```bash
 make demo-down
-# and restore the lab's Kubernetes (k8s-uninstall, then k8s-up: the kubeadm lab):
+# or, instead, also restore the lab's Kubernetes (k8s-uninstall, then k8s-up: the kubeadm
+# lab; refused once the demo marker is gone):
 RESTORE_LAB_K8S=1 make demo-down
 # also delete Lima:
 DESTROY_LIMA=1 RESTORE_LAB_K8S=1 make demo-down

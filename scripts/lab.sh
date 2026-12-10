@@ -1000,6 +1000,15 @@ k8s_env() {
         "CONTAINERD_SHA256=$CONTAINERD_SHA256" "RUNC_VERSION=$RUNC_VERSION" "RUNC_SHA256=$RUNC_SHA256" "$@"
 }
 
+# k8s_join_abort VM MESSAGE: k8s up's joins failed (on VM, if not empty). No join file stays on
+# VM and no bootstrap token on the server, then dies with MESSAGE.
+k8s_join_abort() {
+    [[ -z $1 ]] || vssh "$1" "sudo rm -f /run/flaminio-kubeadm-join" || warn "$1: cannot remove /run/flaminio-kubeadm-join"
+    run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete ||
+        warn "$VM_W: deleting the bootstrap tokens failed (above): they expire within the hour"
+    die "$2"
+}
+
 # k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory: kubeadm's control plane on the
 # witness, workers on the data VMs (scripts/guest/kubeadm.sh).
 cmd_k8s() {
@@ -1011,18 +1020,20 @@ cmd_k8s() {
             ENV_VARS=$(k8s_env "NODE_NAME=$VM_W" "NODE_IP=$VM_W_WG") run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" server
             ENV_VARS=$(guest_env "FLANNEL_VERSION=$FLANNEL_VERSION" "FLANNEL_SHA256=$FLANNEL_SHA256") \
                 run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" cni
-            join=$(run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token)
-            [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || die "unexpected join token from $VM_W"
+            join=$(run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token) || k8s_join_abort "" "kubeadm token failed on $VM_W"
+            [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || k8s_join_abort "" "unexpected join token from $VM_W"
             token=${BASH_REMATCH[1]} ca=${BASH_REMATCH[2]}
             for vm in $(vms_of all); do
                 # The token over stdin into a root-only file, never on a command line.
                 printf '%s %s\n' "$token" "$ca" |
-                    vssh "$vm" "sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join" || die "$vm: cannot pass the join token"
+                    vssh "$vm" "sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join" ||
+                    k8s_join_abort "$vm" "$vm: cannot pass the join token"
                 ENV_VARS=$(k8s_env "NODE_NAME=$vm" "NODE_IP=$(vmvar "$vm" WG)" "SERVER_IP=$VM_W_WG") \
-                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" agent
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" agent || k8s_join_abort "$vm" "$vm: kubeadm join failed (above)"
             done
-            # The workers have joined: no bootstrap token is left to join with.
-            run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete
+            # The workers have joined: no bootstrap token is left to join with. The Ready wait
+            # below comes after, so no exit from here on leaves one.
+            run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete || die "$VM_W: deleting the bootstrap tokens failed (above)"
             local start=$SECONDS
             until [[ $(kubectl_w get nodes --no-headers 2>/dev/null | awk '$2 == "Ready"' | wc -l) -eq 3 ]]; do
                 ((SECONDS - start < 300)) || die "not every node Ready after 300 s: $(kubectl_w get nodes 2>&1)"

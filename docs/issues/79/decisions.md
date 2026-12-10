@@ -1393,6 +1393,29 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   before the rename and the directory after it; `CSI_ADMISSION_EXEMPTIONS` set but empty means
   no exemption (`${VAR=default}` in lab.conf); the control-plane and flannel images are pinned by
   tag, not digest (docs/lab.md), as kubeadm and flannel's pinned manifest name them.
+- **79-U7b-K-15 (no bootstrap token or join file outlives a failed `k8s up`; review KR2-2):**
+  a failed `kubeadm.sh token`, a malformed token, a failed pass of the token over stdin or a
+  failed join goes through `k8s_join_abort`: it removes `/run/flaminio-kubeadm-join` from the VM
+  being joined, runs `token-delete` on the server (warning if either fails: the tokens expire
+  within the hour), then dies. The Ready wait follows the normal `token-delete`, so it needs
+  nothing more; a failing normal `token-delete` now dies. `kubeadm.sh agent` reads and removes
+  the join file before any validation, so an invalid node name or address leaves none.
+- **79-U7b-K-16 (the pkgs.k8s.io source on a kill; review nit):** `install_kubernetes` removes
+  the source in an EXIT trap while it exists, with HUP, INT and TERM turned into an exit, then
+  clears both traps; a SIGKILL's leftover is removed by the next `host_prereqs`.
+- **79-U7b-K-17 (`RESTORE_LAB_K8S=1` needs an active demo; review nit):** demo-down with
+  `RESTORE_LAB_K8S=1` and no demo marker refuses before anything ("no demo was active; use make
+  k8s-uninstall/k8s-up") instead of rebuilding a possibly healthy lab; its closing hint names
+  `CONFIRM=yes make k8s-uninstall`, then `make k8s-up`, since rerunning with the marker gone
+  would refuse (docs/demo.md says so).
+- **79-U7b-K-18 (tests; review KR2-1):** token-delete runs against a fake kubeadm printing a
+  v1.35 `token list` table (header, init's token, k8s-up's, an upper-case malformed line): it
+  deletes each well-formed id once by its 6-character id, and refuses when list or delete fails.
+  `install_kubernetes` runs against a configurable dpkg: it fetches, writes the source,
+  refreshes it, installs, holds and removes the source when one package is `ii`, one is held at
+  another version, or kubernetes-cni is missing; nothing is fetched when all five are `hi` at the
+  pins. Each catches its mutation (awk `{print $1}`, the `hi ` prefix dropped, the
+  kubernetes-cni clause replaced by `true`), as do the KR2-2 and nit cases theirs (checked).
 
 ### Admission harness review fixes
 

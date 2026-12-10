@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tear down demo namespaces. RESTORE_LAB_K8S=1 then restores the lab's Kubernetes: k8s-uninstall
 # on fl-a, fl-b and fl-w (the demo's k3s agents, any k3s left on fl-w, and any kubeadm state),
-# then k8s-up (kubeadm, upstream v1.35.0; docs/lab.md).
+# then k8s-up (kubeadm, upstream v1.35.0; docs/lab.md); only while the demo is active.
 set -euo pipefail
 # shellcheck source=../lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib.sh"
@@ -9,6 +9,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 export KUBECONFIG="$LOCAL_STATE_DIR/kubeconfig"
+
+# Without an active demo the lab's own cluster may be healthy: never rebuilt from here.
+[[ ${RESTORE_LAB_K8S:-0} != 1 || -f $DEMO_DIR/active ]] ||
+    die "no demo was active; use make k8s-uninstall/k8s-up"
 
 if [[ -f $DEMO_DIR/active ]] && command -v kubectl >/dev/null && [[ -f $LOCAL_STATE_DIR/kubeconfig ]]; then
     log "deleting demo namespaces"
@@ -36,4 +40,5 @@ fi
 # Clear DEMO_CP_SRC_IP forwards by re-running net-setup without it if unset in the environment
 # the operator used; document that operators should `unset DEMO_CP_SRC_IP && make net-setup`.
 log "demo marker cleared. To drop Mac UDP forwards: unset DEMO_CP_SRC_IP && make net-setup"
-log "To restore the lab's Kubernetes (kubeadm): RESTORE_LAB_K8S=1 $0"
+[[ ${RESTORE_LAB_K8S:-0} == 1 ]] ||
+    log "To restore the lab's Kubernetes (kubeadm): CONFIRM=yes make k8s-uninstall, then make k8s-up"
