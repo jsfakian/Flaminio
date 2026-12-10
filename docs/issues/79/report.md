@@ -1130,3 +1130,33 @@ stated identically in the policy, validator, header, decisions and units. **Clea
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U7a | code+security | `0e21a0b` | `40fc74460988973561a3da4cf32a54db54a74f46` | all U7a files | **clear** |
+
+### U7b — activation, conformance harness, upgrade notes and ADR
+
+Part 1 (`52ac99d`): `NewNode` is the only production node constructor (path bootstrap →
+`qualifyKubeletProfile` → owner state store → lifecycle, before any listener; any refusal stops
+startup); new node flags; `Controller.UseAuthority` and every legacy controller/node branch,
+mount helper and name-only daemon call deleted (about 1,800 lines); driver.yaml passes the
+flags and mounts the inventory. Part 2 (`75c2ea8`): opt-in `make csi-mount-test`
+(`scripts/dev/csi-mount-test.sh`); install-check kubeletRoot comparison and pre-install mode;
+`docs/upgrade/79-csi-mount-ownership.md`; README, lab guide, Makefile help, follow-ups §16–§18;
+ADR 0021. Independent tests and fixes (`3139bb8`). Decisions 79-U7b-1…15.
+
+- **Deviation for the human (79-U7b-4):** the node-state directory is not a separate hostPath;
+  it lives under the kubelet root, which is already mounted at the same host path with
+  Bidirectional propagation (a nested hostPath would propagate back and pile up on restarts).
+- Independent tests: qualified startup and each refusal (no listener, lock released, store
+  untouched), no unprofiled create or name-only daemon line in production, manifests vs
+  main.go/RBAC/policy (pre-install mode passes on the shipped manifests), install-check flag
+  forms, harness guards without root, the upgrade notes' inventory example and socket lines
+  against the real parser and `control.rs`.
+- **I1 (Low, fixed):** Go's flag parser stops at `--` or the first non-flag word and the rest
+  was ignored, so the install check could accept a `--kubelet-root` the plugin never read.
+  Every mode now refuses leftover arguments and the check reads flags where Go stops. Harness
+  hardening (private mount namespace, more kubelet names), stricter root loop assertions, and
+  the unused `VolumeStatus` client deleted.
+- Not run: `make csi-mount-test` and every root-gated test (no root; the startup root tests ran
+  in a user namespace only); the admission integration test on a real API server; any
+  deployment on upstream kubelet v1.35.0. The lab's k3s nodes are refused by the profile.
+- `make hygiene` fails on `main` as well: three new RustSec advisories against serde_json in
+  `dataplane/Cargo.lock`, which this branch does not change.
