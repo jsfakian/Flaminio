@@ -53,7 +53,7 @@ type lifecycleOps interface {
 	unmountOwned(s *qualifiedSession, p *pinnedPath, volume string, kind volumePathKind, want mountEvidence) error
 }
 
-// hostLifecycleOps runs the host primitives; U7b's startup constructs it.
+// hostLifecycleOps runs the host primitives; NewNode constructs it.
 type hostLifecycleOps struct{ HostMounter }
 
 var _ lifecycleOps = hostLifecycleOps{}
@@ -81,8 +81,8 @@ type lifecycleMeta interface {
 	FinishInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.VolumeResponse, error)
 }
 
-// nodeLifecycle holds the qualified session, the open state store and its seams. U7b's
-// startup constructs it from the production qualification (79-U6b-1).
+// nodeLifecycle holds the qualified session, the open state store and its seams. NewNode
+// constructs it from the production qualification (79-U6b-1, 79-U7b-1).
 type nodeLifecycle struct {
 	node    string
 	session *qualifiedSession

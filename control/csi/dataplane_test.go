@@ -2,20 +2,16 @@ package csi
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/flaminio/flaminio/meta/domain"
 	"google.golang.org/grpc/codes"
 )
@@ -69,7 +65,7 @@ func controlServer(t *testing.T, delay time.Duration, answer string, lines chan<
 func TestControlSocketGivesUpOnASilentDataPlane(t *testing.T) {
 	path := controlServer(t, 0, "", nil)
 	start := time.Now()
-	_, err := ControlSocket{Path: path, Timeout: 50 * time.Millisecond}.Attach(context.Background(), "v", []byte("t"), make([]byte, 134))
+	_, err := ControlSocket{Path: path, Timeout: 50 * time.Millisecond}.AttachOperation(context.Background(), "v", testOperation, []byte("t"), make([]byte, 134))
 	if err == nil || !strings.Contains(err.Error(), "no answer") {
 		t.Fatalf("got %v, want no answer", err)
 	}
@@ -189,7 +185,7 @@ func TestControlSocketKeepsTheCallersEarlierDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := ControlSocket{Path: path, Timeout: 10 * time.Second}.Attach(ctx, "v", []byte("t"), make([]byte, 134))
+	_, err := ControlSocket{Path: path, Timeout: 10 * time.Second}.AttachOperation(ctx, "v", testOperation, []byte("t"), make([]byte, 134))
 	if err == nil {
 		t.Fatal("attach succeeded")
 	}
@@ -207,28 +203,9 @@ func TestControlSocketDefaultWaitsForTheDataPlane(t *testing.T) {
 		}
 	}
 	path := controlServer(t, 200*time.Millisecond, "ok /dev/ublkb3", nil)
-	dev, err := ControlSocket{Path: path}.Attach(context.Background(), "v", []byte("t"), make([]byte, 134))
+	dev, err := ControlSocket{Path: path}.AttachOperation(context.Background(), "v", testOperation, []byte("t"), make([]byte, 134))
 	if err != nil || dev != "/dev/ublkb3" {
 		t.Fatalf("got %q, %v", dev, err)
-	}
-}
-
-func TestControlSocketTellsTheDataPlaneItsTimeLeft(t *testing.T) {
-	lines := make(chan string, 1)
-	path := controlServer(t, 0, "ok /dev/ublkb3", lines)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := (ControlSocket{Path: path}).Attach(ctx, "v", []byte("t"), make([]byte, 134)); err != nil {
-		t.Fatal(err)
-	}
-	// "attach v dA== HANDOFF MS": the caller's 3 s, less the answer's margin.
-	fields := strings.Fields(<-lines)
-	if len(fields) != 5 {
-		t.Fatalf("command %q", fields)
-	}
-	ms, err := strconv.Atoi(fields[4])
-	if err != nil || ms > 2000 || ms < 1500 {
-		t.Fatalf("time left %q, want about 2000 ms", fields[4])
 	}
 }
 
@@ -265,7 +242,7 @@ func TestControlSocketRefusesAnOlderDataPlane(t *testing.T) {
 		<-served
 		_ = os.RemoveAll(dir)
 	})
-	dev, err := ControlSocket{Path: path}.Attach(context.Background(), "v", []byte("t"), make([]byte, 134))
+	dev, err := ControlSocket{Path: path}.AttachOperation(context.Background(), "v", testOperation, []byte("t"), make([]byte, 134))
 	if err == nil || dev != "" || !strings.Contains(err.Error(), "usage: attach") {
 		t.Fatalf("got %q, %v; want old-server refusal", dev, err)
 	}
@@ -281,61 +258,11 @@ func TestAttachChallengeRejectsOldMalformedAndZeroReplies(t *testing.T) {
 		})
 	}
 }
-func TestControlSocketRetriesExactEncodedProofWithoutLegacyFallback(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "c.sock")
-	lis, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lis.Close()
-	lines := make(chan string, 3)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < 3; i++ {
-			conn, err := lis.Accept()
-			if err != nil {
-				return
-			}
-			line, _ := bufio.NewReader(conn).ReadString('\n')
-			lines <- strings.TrimSpace(line)
-			answer := "error: v has an existing device lifetime; retry this handoff only after that device stops"
-			if i == 1 {
-				answer = "error: v: the node dropped the attach without an answer (see its log)"
-			}
-			if i == 2 {
-				answer = "ok /dev/ublkb83"
-			}
-			_, _ = conn.Write([]byte(answer + "\n"))
-			_ = conn.Close()
-		}
-	}()
-	token := []byte{0xfb, 0xff, 0x01}
-	handoff := bytes.Repeat([]byte{0xfb}, 134)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	dev, err := (ControlSocket{Path: path}).Attach(ctx, "v", token, handoff)
-	if err != nil || dev != "/dev/ublkb83" {
-		t.Fatalf("%q %v", dev, err)
-	}
-	<-done
-	for i := 0; i < 3; i++ {
-		fields := strings.Fields(<-lines)
-		if len(fields) != 5 || fields[0] != "attach" || fields[2] != base64.StdEncoding.EncodeToString(token) || fields[3] != base64.RawURLEncoding.EncodeToString(handoff) || len(fields[3]) != 179 {
-			t.Fatalf("changed/legacy encoding: %q", fields)
-		}
-	}
-}
-
 func TestControlSocketRejectsIDsBeforeSendingCommands(t *testing.T) {
 	s := ControlSocket{Path: "/missing/not-contacted"}
 	for _, volume := range []string{"", "-v", "_v", ".v", "v\nstatus", "v w", "v/../w", strings.Repeat("v", 129), "é", "v\x00"} {
 		for _, call := range []func() error{
-			func() error { _, e := s.Attach(context.Background(), volume, []byte("t"), make([]byte, 134)); return e },
-			func() error { return s.Detach(context.Background(), volume) },
 			func() error { return s.Delete(context.Background(), volume) },
-			func() error { _, e := s.DeviceInfo(context.Background(), volume); return e },
 			func() error { _, e := s.VolumeStatus(context.Background(), volume); return e },
 		} {
 			if err := call(); err == nil || !strings.Contains(err.Error(), "volume") || strings.Contains(err.Error(), "connect") {
@@ -438,22 +365,6 @@ func TestControlSocketAnswerBoundAndPrintableASCII(t *testing.T) {
 		if _, err := s.command(context.Background(), "list"); err == nil {
 			t.Fatalf("accepted invalid answer of %d bytes", len(answer))
 		}
-	}
-}
-
-func TestLegacyUsageDoesNotAuthorizePreProofDaemon(t *testing.T) {
-	const oldUsage = "error: usage: attach VOLUME TOKEN-BASE64 [MS] | detach VOLUME | delete VOLUME | status"
-	lines := make(chan string, 3)
-	dp := ControlSocket{Path: controlServer(t, 0, oldUsage, lines)}
-	mnt := newFakeMounter()
-	n := &Node{NodeID: "a", Dataplane: dp, Mounter: mnt}
-	_, err := n.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{VolumeId: "v", StagingTargetPath: t.TempDir(), VolumeCapability: mountCap("ext4")})
-	wantCode(t, "pre-proof daemon", err, codes.Unavailable)
-	if <-lines != "device-info v" || <-lines != "attach-challenge" || len(lines) != 0 || mnt.probes+mnt.formats+mnt.mountCalls != 0 {
-		t.Fatal("legacy usage authorized effects")
-	}
-	if _, err := dp.DeviceInfo(context.Background(), "v"); !errors.Is(err, errLegacyDeviceInfo) {
-		t.Fatalf("legacy grammar not recognized: %v", err)
 	}
 }
 

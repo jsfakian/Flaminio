@@ -436,7 +436,7 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 	s := &qualifiedSession{bootstrap: b, profile: &validatedKubeletProfile{name: kubeletProfile135, root: root, namespace: testOwnerNS, mappings: map[string]volumePathMapping{}}}
 	store := testStateStore(t, privateTestDir(t))
 	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-	h := &lifecycleHarness{t: t, ctx: context.Background(), root: root, meta: &testMeta{Meta: m}, ctrl: &Controller{Meta: m, UseAuthority: true},
+	h := &lifecycleHarness{t: t, ctx: context.Background(), root: root, meta: &testMeta{Meta: m}, ctrl: &Controller{Meta: m},
 		kernel: newFakeKernel(), daemon: newFakeDaemon(key.Public().(ed25519.PublicKey)), store: store, session: s}
 	h.state = &faultState{lifecycleState: store}
 	h.node = &Node{NodeID: "a", lifecycle: &nodeLifecycle{node: "a", session: s, state: h.state, ops: h.kernel, dp: h.daemon, meta: h.meta}}
@@ -717,7 +717,7 @@ func TestOwnedValidationBeforeEffects(t *testing.T) {
 func TestOwnedRawStageThenFilesystemStageAlreadyExists(t *testing.T) {
 	h := newLifecycleHarness(t)
 	// One Unknown-profile volume, a raw stage at its block path, then a filesystem stage.
-	if _, err := (&Controller{Meta: h.meta.Meta}).CreateVolume(h.ctx, &csi.CreateVolumeRequest{Name: "pvc-u", VolumeCapabilities: []*csi.VolumeCapability{blockCap()}}); err != nil {
+	if err := createUnknown(h.meta.Meta, "pvc-u"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.ctrl.ControllerPublishVolume(h.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "pvc-u", NodeId: "a", VolumeCapability: blockCap()}); err != nil {

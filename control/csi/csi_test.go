@@ -1,13 +1,9 @@
 package csi
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"errors"
-	"io"
 	"net"
-	"path/filepath"
 	"slices"
 	"testing"
 
@@ -162,9 +158,14 @@ func TestController(t *testing.T) {
 	_, err = c.ControllerUnpublishVolume(ctx, &csi.ControllerUnpublishVolumeRequest{VolumeId: "pvc-1", NodeId: "b"})
 	wantCode(t, "unpublish", err, codes.OK)
 
-	vr, err := c.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "pvc-1", VolumeCapabilities: []*csi.VolumeCapability{blockCap()}})
+	vr, err := c.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "pvc-1", VolumeCapabilities: []*csi.VolumeCapability{mountCap("")}})
 	if err != nil || vr.Confirmed == nil {
 		t.Fatalf("validate: %v %v", vr, err)
+	}
+	// A filesystem volume's create profile refuses a block capability.
+	vr, err = c.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "pvc-1", VolumeCapabilities: []*csi.VolumeCapability{blockCap()}})
+	if err != nil || vr.Confirmed != nil {
+		t.Fatalf("validate block on a filesystem volume: %v %v", vr, err)
 	}
 	_, err = c.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "nope", VolumeCapabilities: []*csi.VolumeCapability{blockCap()}})
 	wantCode(t, "validate a missing volume", err, codes.NotFound)
@@ -195,211 +196,13 @@ func TestControllerCreateIdentityConflicts(t *testing.T) {
 	wantCode(t, "replicas conflict", create("pvc-id", map[string]string{"replicas": "2", "failureDomain": "zone"}), codes.AlreadyExists)
 }
 
-type fakeDataplane struct {
-	volume, device string
-	tokens         int
-	detaches       int
-	token          []byte
-}
+// fakeDataplane answers the Node's and the tombstone sweep's data plane: a limit of one.
+type fakeDataplane struct{}
 
-func (f *fakeDataplane) Status(context.Context) (string, string, error) {
-	return f.volume, f.device, nil
-}
+func (fakeDataplane) List(context.Context) (NodeVolumes, error) { return NodeVolumes{Limit: 1}, nil }
 
-func (f *fakeDataplane) List(context.Context) (NodeVolumes, error) {
-	return NodeVolumes{Limit: 1}, nil
-}
+func (fakeDataplane) Delete(context.Context, string) error { return nil }
 
-func (f *fakeDataplane) DeviceInfo(context.Context, string) (DeviceIdentity, error) {
-	return DeviceIdentity{}, errLegacyDeviceInfo
-}
-
-func (f *fakeDataplane) AttachChallenge(context.Context) ([]byte, error) {
-	return bytes.Repeat([]byte{1}, 32), nil
-}
-
-// Attach counts new lifetimes; an exact retained-credential retry returns its live device.
-func (f *fakeDataplane) Attach(_ context.Context, volume string, token, _ []byte) (string, error) {
-	if f.volume == volume && bytes.Equal(f.token, token) {
-		return f.device, nil
-	}
-	f.token = bytes.Clone(token)
-	f.volume, f.device = volume, "/dev/ublkb1"
-	if volume == "pvc-2" {
-		f.device = "/dev/ublkb2"
-	}
-	f.tokens++
-	return f.device, nil
-}
-
-func (f *fakeDataplane) Detach(_ context.Context, volume string) error {
-	if f.volume == volume {
-		f.volume, f.device = "", ""
-		f.detaches++
-	}
-	return nil
-}
-
-func (f *fakeDataplane) Delete(context.Context, string) error { return nil }
-
-type fakeMounter struct {
-	HostMounter
-	fs                               map[string]string // device -> signature
-	mounts                           map[string]string // target -> source
-	formats                          int
-	probes, mountCalls, unmountCalls int
-	toolCheck                        func()
-}
-
-func newFakeMounter() *fakeMounter {
-	return &fakeMounter{HostMounter: HostMounter{devices: newFixtureDeviceFS()}, fs: map[string]string{}, mounts: map[string]string{}}
-}
-
-func (f *fakeMounter) FSType(_ context.Context, dev string) (string, error) {
-	if f.toolCheck != nil {
-		f.toolCheck()
-	}
-	f.probes++
-	return f.fs[dev], nil
-}
-
-func (f *fakeMounter) Format(_ context.Context, dev, fs string) error {
-	if f.toolCheck != nil {
-		f.toolCheck()
-	}
-	f.fs[dev] = fs
-	f.formats++
-	return nil
-}
-
-func (f *fakeMounter) Mount(_ context.Context, source, target, _ string, _ []string) error {
-	if f.toolCheck != nil {
-		f.toolCheck()
-	}
-	f.mountCalls++
-	f.mounts[target] = source
-	return nil
-}
-
-func (f *fakeMounter) Unmount(_ context.Context, target string) error {
-	f.unmountCalls++
-	delete(f.mounts, target)
-	return nil
-}
-
-func (f *fakeMounter) IsMountPoint(target string) (bool, error) {
-	_, ok := f.mounts[target]
-	return ok, nil
-}
-
-func (f *fakeMounter) mountDevice(target string) (deviceNumber, bool, error) {
-	if f.toolCheck != nil {
-		f.toolCheck()
-	}
-	if _, ok := f.mounts[target]; !ok {
-		return deviceNumber{}, false, nil
-	}
-	rdev, err := f.blockDevice(target)
-	return rdev, true, err
-}
-
-func (f *fakeMounter) blockDevice(path string) (deviceNumber, error) {
-	if f.toolCheck != nil {
-		f.toolCheck()
-	}
-	for i := 0; i <= len(f.mounts); i++ {
-		if source, ok := f.mounts[path]; ok {
-			path = source
-		} else {
-			return f.HostMounter.blockDevice(path)
-		}
-	}
-	return deviceNumber{}, errors.New("cyclic fake mount")
-}
-
-func TestNode(t *testing.T) {
-	m := metaFixture(t)
-	ctx := context.Background()
-	c := &Controller{Meta: m}
-	first := map[string]uint64{} // each volume's first epoch (docs/issues/30)
-	for _, name := range []string{"pvc-1", "pvc-2"} {
-		if _, err := c.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: name, VolumeCapabilities: []*csi.VolumeCapability{mountCap("")}}); err != nil {
-			t.Fatal(err)
-		}
-		v, _ := m.GetVolume(ctx, name)
-		first[name] = v.Epoch
-	}
-	dp := &fakeDataplane{}
-	mnt := newFakeMounter()
-	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: mnt}
-	dir := t.TempDir()
-	staging, target := filepath.Join(dir, "staging"), filepath.Join(dir, "target")
-	stage := func(volume string) error {
-		_, err := n.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: volume, StagingTargetPath: staging, VolumeCapability: mountCap("ext4")})
-		return err
-	}
-	epoch := func(volume string) uint64 {
-		v, _ := m.GetVolume(ctx, volume)
-		return v.Epoch
-	}
-
-	// Not published to this node: the agent may not start the target.
-	wantCode(t, "stage unpublished", stage("pvc-1"), codes.FailedPrecondition)
-	if _, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "pvc-1", NodeId: "a", VolumeCapability: mountCap("")}); err != nil {
-		t.Fatal(err)
-	}
-	// Staging starts the target under a new epoch, formats the empty device and mounts it.
-	wantCode(t, "stage", stage("pvc-1"), codes.OK)
-	if dp.volume != "pvc-1" || epoch("pvc-1") != first["pvc-1"]+2 || mnt.formats != 1 || mnt.mounts[staging] != "/dev/ublkb1" {
-		t.Fatalf("after stage: dataplane %+v epoch %d mounter %+v", dp, epoch("pvc-1"), mnt)
-	}
-	// Staging again (a kubelet retry) changes nothing.
-	wantCode(t, "stage again", stage("pvc-1"), codes.OK)
-	if dp.tokens != 1 || epoch("pvc-1") != first["pvc-1"]+2 || mnt.formats != 1 {
-		t.Fatalf("restage: dataplane %+v epoch %d formats %d", dp, epoch("pvc-1"), mnt.formats)
-	}
-	// One volume per node.
-	if _, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "pvc-2", NodeId: "a", VolumeCapability: mountCap("")}); err != nil {
-		t.Fatal(err)
-	}
-	wantCode(t, "a second volume", stage("pvc-2"), codes.ResourceExhausted)
-
-	_, err := n.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging, TargetPath: target, VolumeCapability: mountCap("ext4")})
-	wantCode(t, "publish", err, codes.OK)
-	if mnt.mounts[target] != staging {
-		t.Fatalf("publish: mounts %v", mnt.mounts)
-	}
-	_, err = n.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: "pvc-1", TargetPath: target})
-	wantCode(t, "unpublish", err, codes.OK)
-	_, err = n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging})
-	wantCode(t, "unstage", err, codes.OK)
-	if len(mnt.mounts) != 0 || dp.volume != "" || dp.detaches != 1 {
-		t.Fatalf("after unstage: mounts %v dataplane %+v", mnt.mounts, dp)
-	}
-
-	// After a restart of the data plane, staging again starts the target under yet another
-	// epoch: never the one it had.
-	wantCode(t, "stage after a restart", stage("pvc-2"), codes.OK)
-	if epoch("pvc-2") != first["pvc-2"]+2 {
-		t.Fatalf("pvc-2 epoch %d, first %d", epoch("pvc-2"), first["pvc-2"])
-	}
-
-	// A device with something else on it is never formatted.
-	_, _ = n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-2", StagingTargetPath: staging})
-	mnt.fs["/dev/ublkb2"] = "xfs"
-	wantCode(t, "stage over another filesystem", stage("pvc-2"), codes.FailedPrecondition)
-	if mnt.formats != 2 {
-		t.Fatalf("formats %d", mnt.formats)
-	}
-}
-
-func TestUnescapeMountinfo(t *testing.T) {
-	if got := unescapeMountinfo(`/var/lib/kubelet/a\040b\134c`); got != `/var/lib/kubelet/a b\c` {
-		t.Fatalf("got %q", got)
-	}
-}
-
-// A fake wire service records the complete desired identity and rejects unsafe Get fallback.
 type geometryMetaFake struct {
 	metav1.UnimplementedMetadataServiceServer
 	creates, checks, gets int
@@ -407,6 +210,14 @@ type geometryMetaFake struct {
 	checked               *metav1.CheckCreateVolumeRequest
 	createCode, checkCode codes.Code
 	actual                uint64
+	dropProfile           bool // reply without the request's create profile
+}
+
+func (f *geometryMetaFake) profile(r *metav1.CreateVolumeRequest) metav1.UseProfile {
+	if f.dropProfile {
+		return metav1.UseProfile_USE_PROFILE_UNKNOWN
+	}
+	return r.GetUseProfile()
 }
 
 func (f *geometryMetaFake) CreateVolume(_ context.Context, r *metav1.CreateVolumeRequest) (*metav1.CreateVolumeResponse, error) {
@@ -415,7 +226,7 @@ func (f *geometryMetaFake) CreateVolume(_ context.Context, r *metav1.CreateVolum
 	if f.createCode != codes.OK {
 		return nil, status.Error(f.createCode, "fake create")
 	}
-	return &metav1.CreateVolumeResponse{Volume: &metav1.Volume{Id: r.Id, SizeBytes: r.SizeBytes, ChunkBytes: r.ChunkBytes, Replicas: r.Replicas, MinIsr: r.MinIsr}}, nil
+	return &metav1.CreateVolumeResponse{Volume: &metav1.Volume{Id: r.Id, SizeBytes: r.SizeBytes, ChunkBytes: r.ChunkBytes, Replicas: r.Replicas, MinIsr: r.MinIsr, UseProfile: f.profile(r)}}, nil
 }
 func (f *geometryMetaFake) CheckCreateVolume(_ context.Context, r *metav1.CheckCreateVolumeRequest) (*metav1.CheckCreateVolumeResponse, error) {
 	f.checks++
@@ -424,7 +235,7 @@ func (f *geometryMetaFake) CheckCreateVolume(_ context.Context, r *metav1.CheckC
 		return nil, status.Error(f.checkCode, "fake check")
 	}
 	d := r.Desired
-	return &metav1.CheckCreateVolumeResponse{Volume: &metav1.Volume{Id: d.Id, SizeBytes: f.actual, ChunkBytes: d.ChunkBytes, Replicas: d.Replicas, MinIsr: d.MinIsr}}, nil
+	return &metav1.CheckCreateVolumeResponse{Volume: &metav1.Volume{Id: d.Id, SizeBytes: f.actual, ChunkBytes: d.ChunkBytes, Replicas: d.Replicas, MinIsr: d.MinIsr, UseProfile: f.profile(d)}}, nil
 }
 func (f *geometryMetaFake) GetVolume(context.Context, *metav1.GetVolumeRequest) (*metav1.GetVolumeResponse, error) {
 	f.gets++
@@ -496,7 +307,7 @@ func TestGeometryAuthoritativeRetry(t *testing.T) {
 			req := &csi.CreateVolumeRequest{Name: "v", VolumeCapabilities: []*csi.VolumeCapability{blockCap()}, CapacityRange: &csi.CapacityRange{RequiredBytes: (1 << 20) + 1, LimitBytes: 5 << 20}, Parameters: map[string]string{ParamChunkSize: "1Mi", ParamReplicas: "3", ParamMinISR: "2", ParamFailureDomain: "zone", ParamFailureDomainPolicy: "bestEffort"}, AccessibilityRequirements: &csi.TopologyRequirement{Preferred: []*csi.Topology{{Segments: map[string]string{TopologyKey: "preferred"}}}}}
 			got, e := c.CreateVolume(context.Background(), req)
 			wantCode(t, x.name, e, x.want)
-			want := &metav1.CreateVolumeRequest{Id: "v", SizeBytes: 2 << 20, ChunkBytes: 1 << 20, Replicas: 3, MinIsr: 2, PreferNode: "preferred", FailureDomain: "zone", FailureDomainPolicy: "bestEffort"}
+			want := &metav1.CreateVolumeRequest{Id: "v", SizeBytes: 2 << 20, ChunkBytes: 1 << 20, Replicas: 3, MinIsr: 2, PreferNode: "preferred", FailureDomain: "zone", FailureDomainPolicy: "bestEffort", UseProfile: metav1.UseProfile_USE_PROFILE_RAW}
 			if f.creates != 1 || f.checks != 1 || f.gets != 0 || !proto.Equal(f.created, want) || !proto.Equal(f.checked.Desired, want) || f.checked.RequiredBytes != req.CapacityRange.RequiredBytes || f.checked.LimitBytes != req.CapacityRange.LimitBytes {
 				t.Fatalf("unsafe/incomplete retry %+v", f)
 			}
@@ -536,162 +347,5 @@ func TestGeometryInvalidParametersMakeNoRPC(t *testing.T) {
 		if status.Code(e) != codes.InvalidArgument || f.creates+f.checks+f.gets != 0 {
 			t.Fatalf("invalid parameters %v reached metadata: %v %+v", p, e, f)
 		}
-	}
-}
-
-type handoffDataplane struct {
-	fakeDataplane
-	nonce                    []byte
-	challengeErr             error
-	failures                 []error
-	seenTokens, seenHandoffs [][]byte
-}
-
-func (d *handoffDataplane) AttachChallenge(context.Context) ([]byte, error) {
-	return bytes.Clone(d.nonce), d.challengeErr
-}
-func (d *handoffDataplane) Attach(_ context.Context, _ string, token, handoff []byte) (string, error) {
-	d.seenTokens = append(d.seenTokens, bytes.Clone(token))
-	d.seenHandoffs = append(d.seenHandoffs, bytes.Clone(handoff))
-	if len(d.failures) > 0 {
-		err := d.failures[0]
-		d.failures = d.failures[1:]
-		return "", err
-	}
-	return "/dev/ublkb83", nil
-}
-func TestNodeRetainsProcessProofAcrossKubeletRetriesAndClearsOnUnstage(t *testing.T) {
-	m := metaFixture(t)
-	ctx := context.Background()
-	c := &Controller{Meta: m}
-	if _, err := c.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-proof", VolumeCapabilities: []*csi.VolumeCapability{blockCap()}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "pvc-proof", NodeId: "a", VolumeCapability: blockCap()}); err != nil {
-		t.Fatal(err)
-	}
-	epoch := func() uint64 {
-		v, err := m.GetVolume(ctx, "pvc-proof")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return v.Epoch
-	}
-	before := epoch()
-	dp := &handoffDataplane{fakeDataplane: fakeDataplane{volume: "pvc-proof", device: "/dev/scalar-must-not-be-adopted"}, nonce: bytes.Repeat([]byte{1}, 32), failures: []error{io.ErrUnexpectedEOF, controlError("pvc-proof has an existing device lifetime; retry this handoff only after that device stops")}}
-	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: newFakeMounter()}
-	for i := 0; i < 2; i++ {
-		dev, err := n.device(ctx, "pvc-proof")
-		if err == nil || dev != nil {
-			t.Fatalf("ambiguous retry adopted scalar status: %v %v", dev, err)
-		}
-		if epoch() != before+1 || n.attachments["pvc-proof"] == nil || dp.detaches != 0 {
-			t.Fatal("retry lost proof, reminted or detached")
-		}
-	}
-	dev, err := n.device(ctx, "pvc-proof")
-	if err != nil || dev.path != "/dev/ublkb83" {
-		t.Fatalf("exact retry %v %v", dev, err)
-	}
-	_ = dev.Close()
-	for i := 1; i < len(dp.seenTokens); i++ {
-		if !bytes.Equal(dp.seenTokens[0], dp.seenTokens[i]) || !bytes.Equal(dp.seenHandoffs[0], dp.seenHandoffs[i]) {
-			t.Fatal("retry changed issued credentials")
-		}
-	}
-	dp.nonce = bytes.Repeat([]byte{2}, 32)
-	if pin, err := n.device(ctx, "pvc-proof"); err != nil {
-		t.Fatal(err)
-	} else {
-		_ = pin.Close()
-	}
-	if epoch() != before+2 || bytes.Equal(dp.seenTokens[0], dp.seenTokens[3]) {
-		t.Fatal("new daemon reused old process proof")
-	}
-	if _, err := n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-proof", StagingTargetPath: t.TempDir()}); err != nil {
-		t.Fatal(err)
-	}
-	if n.attachments["pvc-proof"] != nil {
-		t.Fatal("unstage retained credentials")
-	}
-	dp.challengeErr = io.EOF
-	prior := epoch()
-	calls := len(dp.seenTokens)
-	if _, err := n.device(ctx, "pvc-proof"); err == nil {
-		t.Fatal("unhealthy daemon admitted")
-	}
-	if epoch() != prior || len(dp.seenTokens) != calls {
-		t.Fatal("failed challenge reached metadata or attach")
-	}
-}
-
-type multiProofDataplane struct {
-	fakeDataplane
-	live   map[string]DeviceIdentity
-	proofs map[string][]byte
-	starts map[string]int
-}
-
-func (d *multiProofDataplane) DeviceInfo(_ context.Context, volume string) (DeviceIdentity, error) {
-	return d.live[volume], nil
-}
-func (d *multiProofDataplane) Attach(_ context.Context, volume string, token, _ []byte) (string, error) {
-	if info, ok := d.live[volume]; ok {
-		if !bytes.Equal(d.proofs[volume], token) {
-			return "", controlError(volume + " has an existing device lifetime; retry this handoff only after that device stops")
-		}
-		return info.Device, nil
-	}
-	info := fixtureIdentity(volume)
-	if volume == "pvc-b" {
-		info.Device = "/dev/ublkb2"
-		info.Generation = 2
-	}
-	d.live[volume] = info
-	d.proofs[volume] = bytes.Clone(token)
-	d.starts[volume]++
-	return info.Device, nil
-}
-func (d *multiProofDataplane) Detach(_ context.Context, volume string) error {
-	delete(d.live, volume)
-	return nil
-}
-
-func TestNodeRetainsIndependentProofsForSeveralVolumes(t *testing.T) {
-	m := metaFixture(t)
-	c := &Controller{Meta: m}
-	ctx := context.Background()
-	before := map[string]uint64{}
-	for _, volume := range []string{"pvc-a", "pvc-b"} {
-		if _, err := c.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: volume, VolumeCapabilities: []*csi.VolumeCapability{blockCap()}}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: volume, NodeId: "a", VolumeCapability: blockCap()}); err != nil {
-			t.Fatal(err)
-		}
-		v, err := m.GetVolume(ctx, volume)
-		if err != nil {
-			t.Fatal(err)
-		}
-		before[volume] = v.Epoch
-	}
-	dp := &multiProofDataplane{fakeDataplane: fakeDataplane{volume: "some-other-volume", device: "/dev/ublkb99"}, live: map[string]DeviceIdentity{}, proofs: map[string][]byte{}, starts: map[string]int{}}
-	n := &Node{NodeID: "a", Meta: m, Dataplane: dp, Mounter: newFakeMounter()}
-	for _, volume := range []string{"pvc-a", "pvc-b", "pvc-a", "pvc-b"} {
-		pin, err := n.device(ctx, volume)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = pin.Close()
-		v, err := m.GetVolume(ctx, volume)
-		if err != nil || v.Epoch != before[volume]+1 || dp.starts[volume] != 1 {
-			t.Fatalf("%s reminted or restarted: epoch=%v starts=%d err=%v", volume, v, dp.starts[volume], err)
-		}
-	}
-	if _, err := n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "pvc-a", StagingTargetPath: t.TempDir()}); err != nil {
-		t.Fatal(err)
-	}
-	if n.attachments["pvc-a"] != nil || n.attachments["pvc-b"] == nil {
-		t.Fatal("unstage cleared another volume's proof")
 	}
 }

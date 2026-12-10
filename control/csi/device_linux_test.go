@@ -1,7 +1,6 @@
 package csi
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -18,9 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	"golang.org/x/sys/unix"
-	"google.golang.org/grpc/codes"
 )
 
 func TestHostDeviceFSOpenRefusesSymlink(t *testing.T) {
@@ -145,10 +142,6 @@ func (f *loopPathDeviceFS) lstat(path string) (deviceStat, error) {
 	return f.hostDeviceFS.lstat(f.path(path))
 }
 
-func (f *loopPathDeviceFS) stat(path string) (deviceStat, error) {
-	return f.hostDeviceFS.stat(f.path(path))
-}
-
 func (f *loopPathDeviceFS) open(path string) (openDevice, error) {
 	actual := f.path(path)
 	if mapped, ok := f.openPaths[path]; ok {
@@ -196,36 +189,6 @@ type rootLoopDevice struct {
 	path, backing, alias string
 	rdev                 deviceNumber
 	diskseq              uint64
-}
-
-// Record every requested volume, even when the embedded fake has no attachment.
-type rootLoopDetachRecorder struct {
-	Dataplane
-	detachedVolumes []string
-}
-
-func (d *rootLoopDetachRecorder) Detach(ctx context.Context, volume string) error {
-	d.detachedVolumes = append(d.detachedVolumes, volume)
-	return d.Dataplane.Detach(ctx, volume)
-}
-
-func TestRootLoopDetachRecorderRecordsUnattachedVolumes(t *testing.T) {
-	base := &identityDataplane{}
-	dp := &rootLoopDetachRecorder{Dataplane: base}
-	n := seededProofNode(dp, nil, "v")
-	want := []string{"v", "w"}
-	for _, volume := range want {
-		if err := n.Dataplane.Detach(context.Background(), volume); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !slices.Equal(dp.detachedVolumes, want) {
-		t.Fatalf("detach calls=%v want=%v", dp.detachedVolumes, want)
-	}
-	// This fixture reproduces the old counter's blind spot for both volumes.
-	if base.detaches != 0 {
-		t.Fatalf("unattached fake counted %d detaches", base.detaches)
-	}
 }
 
 func rootLoopDevices(t *testing.T) []rootLoopDevice {
@@ -325,78 +288,40 @@ func rootLoopDevices(t *testing.T) []rootLoopDevice {
 	return loops
 }
 
-// These are real Linux comparison tests with fake tool/mount effects. They do
-// not establish ublk ID pinning, raw-block restart safety or clock admission.
+// These are real Linux comparisons of the device pin (79-U5a): the expected lifetime's
+// path, rdev and diskseq against the opened node. They do not establish ublk ID pinning,
+// raw-block restart safety or clock admission.
 func TestHostMounterRootLoopIdentityComparisons(t *testing.T) {
 	loops := rootLoopDevices(t)
 	const pathA, pathB = "/dev/ublkb1048574", "/dev/ublkb1048575"
-	cases := []string{
-		"foreign-loop-path", "reply-node-versus-sysfs", "reply-sysfs-versus-node", "reply-rdev", "diskseq", "fstat-race",
-		"second-diskseq", "second-generation", "second-first-epoch", "second-boot", "second-instance", "second-rdev", "second-path",
-		"second-volume-path-reused", "second-newer-same-volume", "second-none", "second-starting", "second-stopping", "foreign-filesystem-mount", "foreign-block-mount",
-	}
-	for _, name := range cases {
+	for _, name := range []string{"match", "foreign-loop-path", "reply-node-versus-sysfs", "reply-sysfs-versus-node", "reply-rdev", "diskseq", "fstat-race"} {
 		t.Run(name, func(t *testing.T) {
-			first := fixtureIdentity("v")
-			first.Device, first.Rdev, first.Diskseq = pathA, loops[0].rdev, loops[0].diskseq
-			next := first
-			sysfsRdev := first.Rdev
+			expected := fixtureIdentity("v")
+			expected.Device, expected.Rdev, expected.Diskseq = pathA, loops[0].rdev, loops[0].diskseq
+			sysfsRdev := expected.Rdev
 			fs := &loopPathDeviceFS{
 				paths:     map[string]string{pathA: loops[0].alias, pathB: loops[1].alias},
 				openPaths: map[string]string{pathA: loops[0].path, pathB: loops[1].path},
 			}
-			want, wantOpens, wantInfos := codes.Unavailable, 1, 2
-			wantSeqs := 1
+			wantOpens, wantSeqs := 1, 1
 			switch name {
 			case "foreign-loop-path":
-				first.Device = loops[0].path
-				want, wantOpens, wantInfos = codes.Internal, 0, 1
+				expected.Device = loops[0].path
+				wantOpens, wantSeqs = 0, 0
 			case "reply-node-versus-sysfs":
 				sysfsRdev = loops[1].rdev
-				want, wantOpens, wantInfos = codes.Internal, 0, 1
+				wantOpens, wantSeqs = 0, 0
 			case "reply-sysfs-versus-node":
-				first.Rdev, sysfsRdev = loops[1].rdev, loops[1].rdev
-				want, wantOpens, wantInfos = codes.Internal, 0, 1
+				expected.Rdev, sysfsRdev = loops[1].rdev, loops[1].rdev
+				wantOpens, wantSeqs = 0, 0
 			case "reply-rdev":
-				first.Rdev = loops[1].rdev
-				want, wantInfos = codes.Internal, 1
+				expected.Rdev = loops[1].rdev
 				wantSeqs = 0
 			case "diskseq":
-				first.Diskseq++
-				want, wantInfos = codes.Internal, 1
+				expected.Diskseq++
 			case "fstat-race":
 				fs.openPath = loops[1].path
-				want, wantInfos = codes.Internal, 1
 				wantSeqs = 0
-			case "second-diskseq":
-				next.Diskseq++
-			case "second-generation":
-				next.Generation++
-			case "second-first-epoch":
-				next.FirstEpoch++
-			case "second-boot":
-				next.BootUUID = "11234567-89ab-cdef-0123-456789abcdef"
-			case "second-instance":
-				next.Instance++
-			case "second-rdev":
-				next.Rdev = loops[1].rdev
-			case "second-path":
-				next.Device = pathB
-			case "second-volume-path-reused":
-				next.Volume = "w"
-				next.Rdev, next.Diskseq = loops[1].rdev, loops[1].diskseq
-			case "second-newer-same-volume":
-				next.Generation++
-				next.FirstEpoch++
-			case "second-none":
-				next = DeviceIdentity{}
-			case "second-starting":
-				next.State = "starting"
-			case "second-stopping":
-				next.State = "stopping"
-				want = codes.FailedPrecondition
-			case "foreign-filesystem-mount", "foreign-block-mount":
-				want = codes.FailedPrecondition
 			}
 			sysfsRoot := t.TempDir()
 			devDir := filepath.Join(sysfsRoot, filepath.Base(pathA))
@@ -406,113 +331,26 @@ func TestHostMounterRootLoopIdentityComparisons(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(devDir, "dev"), []byte(sysfsRdev.String()+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			mnt := newFakeMounter()
-			mnt.HostMounter = HostMounter{devices: fs, sysfsRoot: sysfsRoot}
-			stage, target := filepath.Join(t.TempDir(), "stage"), filepath.Join(t.TempDir(), "target")
-			if name == "foreign-filesystem-mount" {
-				mnt.mounts[stage] = pathB
-			}
-			if name == "foreign-block-mount" {
-				mnt.mounts[target] = pathB
-			}
-			dp := &identityDataplane{identities: []DeviceIdentity{first, next}}
-			detaches := &rootLoopDetachRecorder{Dataplane: dp}
-			n := seededProofNode(detaches, mnt, "v")
-			var err error
-			if name == "foreign-block-mount" {
-				_, err = n.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v", StagingTargetPath: stage, TargetPath: target, VolumeCapability: blockCap()})
+			pin, err := HostMounter{devices: fs, sysfsRoot: sysfsRoot}.pinDevice(expected.Device, &expected)
+			if name == "match" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := pin.Close(); err != nil {
+					t.Fatal(err)
+				}
 			} else {
-				_, err = n.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{VolumeId: "v", StagingTargetPath: stage, VolumeCapability: mountCap("ext4")})
+				var invalid deviceError
+				if !errors.As(err, &invalid) || pin != nil {
+					t.Fatalf("pinned a mismatched device: %v", err)
+				}
 			}
-			wantCode(t, name, err, want)
-			if fs.active != 0 || fs.opens != wantOpens || fs.closes != wantOpens || dp.infoCalls != wantInfos {
-				t.Errorf("pins active=%d opens=%d closes=%d want=%d device-info=%d want=%d", fs.active, fs.opens, fs.closes, wantOpens, dp.infoCalls, wantInfos)
+			if fs.active != 0 || fs.opens != wantOpens || fs.closes != wantOpens || fs.fstats != wantOpens || fs.diskseqs != wantSeqs {
+				t.Errorf("pins active=%d opens=%d closes=%d fstat=%d BLKGETDISKSEQ=%d, want opens %d diskseq %d", fs.active, fs.opens, fs.closes, fs.fstats, fs.diskseqs, wantOpens, wantSeqs)
 			}
-			if wantOpens == 0 {
-				wantSeqs = 0
-			}
-			if fs.fstats != wantOpens || fs.diskseqs != wantSeqs {
-				t.Errorf("syscall reachability: fstat=%d want=%d BLKGETDISKSEQ=%d want=%d", fs.fstats, wantOpens, fs.diskseqs, wantSeqs)
-			}
-			if mnt.probes+mnt.formats+mnt.mountCalls+mnt.unmountCalls != 0 || len(mnt.fs) != 0 || len(detaches.detachedVolumes) != 0 {
-				t.Errorf("unexpected effects: probe=%d format=%d mount/bind=%d unmount=%d detach volumes=%v", mnt.probes, mnt.formats, mnt.mountCalls, mnt.unmountCalls, detaches.detachedVolumes)
-			}
-			if name == "foreign-filesystem-mount" && (len(mnt.mounts) != 1 || mnt.mounts[stage] != pathB) || name == "foreign-block-mount" && (len(mnt.mounts) != 1 || mnt.mounts[target] != pathB) || !strings.HasPrefix(name, "foreign-") && len(mnt.mounts) != 0 {
-				t.Errorf("mount context changed: %v", mnt.mounts)
-			}
-			t.Logf("code=%s zero probe/format/mount/bind/unmount/detach; pins closed=%d active=%d fstat=%d BLKGETDISKSEQ=%d device-info=%d", want, fs.closes, fs.active, fs.fstats, fs.diskseqs, dp.infoCalls)
+			t.Logf("err=%v pins closed=%d active=%d fstat=%d BLKGETDISKSEQ=%d", err, fs.closes, fs.active, fs.fstats, fs.diskseqs)
 		})
 	}
-}
-
-// This counter delegates every device operation to the production host opener;
-// unlike the loop comparison fixture, it has no path or sysfs substitutions.
-type rootUblkDeviceFS struct {
-	hostDeviceFS
-	active, opens, closes, fstats, diskseqs int
-}
-
-func (f *rootUblkDeviceFS) open(path string) (openDevice, error) {
-	fd, err := f.hostDeviceFS.open(path)
-	if err != nil {
-		return nil, err
-	}
-	f.active++
-	f.opens++
-	return &rootUblkOpenDevice{openDevice: fd, fs: f}, nil
-}
-
-type rootUblkOpenDevice struct {
-	openDevice
-	fs     *rootUblkDeviceFS
-	closed bool
-}
-
-func (f *rootUblkOpenDevice) stat() (deviceStat, error) {
-	f.fs.fstats++
-	return f.openDevice.stat()
-}
-
-func (f *rootUblkOpenDevice) diskseq() (uint64, error) {
-	f.fs.diskseqs++
-	return f.openDevice.diskseq()
-}
-
-func (f *rootUblkOpenDevice) Close() error {
-	if f.closed {
-		return errors.New("double close")
-	}
-	f.closed = true
-	f.fs.active--
-	f.fs.closes++
-	return f.openDevice.Close()
-}
-
-// Keep real HostMounter identity and mount-table collectors, but trap every
-// lifecycle tool before it could probe, format, mount, bind or unmount anything.
-type rootUblkMounter struct {
-	HostMounter
-	probes, formats, mounts, unmounts int
-}
-
-func (m *rootUblkMounter) FSType(context.Context, string) (string, error) {
-	m.probes++
-	return "", errors.New("unexpected filesystem probe")
-}
-
-func (m *rootUblkMounter) Format(context.Context, string, string) error {
-	m.formats++
-	return errors.New("unexpected format")
-}
-
-func (m *rootUblkMounter) Mount(context.Context, string, string, string, []string) error {
-	m.mounts++
-	return errors.New("unexpected mount/bind")
-}
-
-func (m *rootUblkMounter) Unmount(context.Context, string) error {
-	m.unmounts++
-	return errors.New("unexpected unmount")
 }
 
 type rootUblkBridgeOutput struct {
@@ -767,116 +605,13 @@ func rootUblkMountCases(t *testing.T, identities []DeviceIdentity) {
 	if paths := rootUblkKernelPaths(t); !slices.Equal(paths, expectedPaths) {
 		t.Fatalf("kernel inventory differs from the bridge ownership ledger: got=%v want=%v", paths, expectedPaths)
 	}
-	for _, name := range []string{"wrong-diskseq", "second-generation", "second-foreign-volume", "second-newer-same-volume", "second-stopping", "foreign-filesystem-mount", "foreign-block-mount", "own-block-mount-control"} {
-		t.Run(name, func(t *testing.T) {
-			first, next := identities[0], identities[0]
-			want, wantInfos := codes.Unavailable, 2
-			stage, target := filepath.Join(t.TempDir(), "stage"), filepath.Join(t.TempDir(), "target")
-			if err := os.Mkdir(stage, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			mounted := ""
-			switch name {
-			case "wrong-diskseq":
-				first.Diskseq++
-				want, wantInfos = codes.Internal, 1
-			case "second-generation":
-				next.Generation++
-			case "second-foreign-volume":
-				next.Volume, next.Generation = "w", next.Generation+1
-			case "second-newer-same-volume":
-				next.Generation++
-				next.FirstEpoch++
-			case "second-stopping":
-				next.State, want = "stopping", codes.FailedPrecondition
-			case "foreign-filesystem-mount":
-				if err := unix.Mount("flaminio-csi-foreign", stage, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, "size=64k,mode=0700"); err != nil {
-					t.Fatal(err)
-				}
-				mounted, want = stage, codes.FailedPrecondition
-			case "foreign-block-mount", "own-block-mount-control":
-				if err := os.WriteFile(target, nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				source := identities[1].Device
-				want = codes.FailedPrecondition
-				if name == "own-block-mount-control" {
-					source, want = identities[0].Device, codes.OK
-				}
-				if err := unix.Mount(source, target, "", unix.MS_BIND, ""); err != nil {
-					t.Fatal(err)
-				}
-				mounted = target
-			}
-			if mounted != "" {
-				t.Cleanup(func() {
-					if err := unix.Unmount(mounted, 0); err != nil {
-						t.Errorf("unmount own test fixture: %v", err)
-					}
-				})
-				if found, err := (HostMounter{}).IsMountPoint(mounted); err != nil || !found {
-					t.Fatalf("real mount fixture missing: mounted=%v err=%v", found, err)
-				}
-			}
-			sentinel := filepath.Join(stage, "foreign-sentinel")
-			if name == "foreign-filesystem-mount" {
-				if err := os.WriteFile(sentinel, []byte("foreign mount remains\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			before, err := os.ReadFile("/proc/self/mountinfo")
-			if err != nil {
-				t.Fatal(err)
-			}
-			fs := &rootUblkDeviceFS{}
-			mnt := &rootUblkMounter{HostMounter: HostMounter{devices: fs}}
-			dp := &identityDataplane{identities: []DeviceIdentity{first, next}}
-			detaches := &rootLoopDetachRecorder{Dataplane: dp}
-			n := seededProofNode(detaches, mnt, "v")
-			if strings.Contains(name, "block-mount") {
-				_, err = n.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{VolumeId: "v", StagingTargetPath: stage, TargetPath: target, VolumeCapability: blockCap()})
-			} else {
-				_, err = n.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{VolumeId: "v", StagingTargetPath: stage, VolumeCapability: mountCap("ext4")})
-			}
-			wantCode(t, name, err, want)
-			if fs.active != 0 || fs.opens != 1 || fs.closes != 1 || fs.fstats != 1 || fs.diskseqs != 1 || dp.infoCalls != wantInfos || dp.attachCalls != 1 {
-				t.Errorf("pins active=%d opens=%d closes=%d fstat=%d BLKGETDISKSEQ=%d device-info=%d want=%d attach=%d", fs.active, fs.opens, fs.closes, fs.fstats, fs.diskseqs, dp.infoCalls, wantInfos, dp.attachCalls)
-			}
-			if mnt.probes+mnt.formats+mnt.mounts+mnt.unmounts != 0 || len(detaches.detachedVolumes) != 0 {
-				t.Errorf("unexpected effects probe=%d format=%d mount/bind=%d unmount=%d detach=%v", mnt.probes, mnt.formats, mnt.mounts, mnt.unmounts, detaches.detachedVolumes)
-			}
-			after, err := os.ReadFile("/proc/self/mountinfo")
-			if err != nil || !bytes.Equal(before, after) {
-				t.Errorf("real mount table changed: err=%v", err)
-			}
-			if name == "foreign-filesystem-mount" {
-				if data, err := os.ReadFile(sentinel); err != nil || string(data) != "foreign mount remains\n" {
-					t.Errorf("foreign filesystem changed: %q %v", data, err)
-				}
-			}
-			if mounted != "" {
-				rdev, found, err := (HostMounter{}).mountDevice(mounted)
-				if err != nil || !found {
-					t.Errorf("existing real mount lost: %v", err)
-				}
-				if mounted == target {
-					block, err := (HostMounter{}).blockDevice(target)
-					wantBlock := identities[1].Rdev
-					if want == codes.OK {
-						wantBlock = identities[0].Rdev
-					}
-					if err != nil || block != wantBlock {
-						t.Errorf("existing raw-block bind changed: got=%s want=%s err=%v", block, wantBlock, err)
-					}
-					t.Logf("real preserved raw bind target=%s mountinfo_device=%s stat_rdev=%s", target, rdev, block)
-				} else {
-					if rdev == identities[0].Rdev {
-						t.Error("foreign tmpfs fixture unexpectedly matches the owned device")
-					}
-					t.Logf("real preserved tmpfs target=%s mountinfo_device=%s", stage, rdev)
-				}
-			}
-			t.Logf("code=%s zero probe/format/mount/bind/unmount/detach; pins closed=%d active=%d fstat=%d BLKGETDISKSEQ=%d device-info=%d real_mountinfo_unchanged=true", want, fs.closes, fs.active, fs.fstats, fs.diskseqs, dp.infoCalls)
-		})
+	// The pin refuses the real device under a changed diskseq, before any effect.
+	for i, identity := range identities {
+		wrong := identity
+		wrong.Diskseq++
+		if pin, err := (HostMounter{}).pinDevice(wrong.Device, &wrong); err == nil {
+			_ = pin.Close()
+			t.Fatalf("device %d pinned under a wrong diskseq", i)
+		}
 	}
 }

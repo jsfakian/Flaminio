@@ -82,17 +82,14 @@ const (
 )
 
 // Controller is the CSI controller service: volumes are created, deleted and moved between
-// nodes in the metadata service, as an administrator identity.
+// nodes in the metadata service, as an administrator identity. Every new volume carries its
+// immutable create profile (Raw for block, Ext4 for a filesystem; Ext4 creates FreshFs) and
+// every target is placed with PrepareVolumeUse, never an ordinary Attach (docs/issues/79,
+// initialization contract). There is no switch back: a filesystem volume published without
+// its profile would be sealed Raw for good (79-U6a-R1-1, 79-U7b-2).
 type Controller struct {
 	csi.UnimplementedControllerServer
 	Meta *Meta
-	// UseAuthority sends each new volume's immutable create profile (Raw for block, Ext4
-	// for a filesystem; Ext4 creates FreshFs) and places targets with PrepareVolumeUse
-	// instead of an ordinary Attach (docs/issues/79, initialization contract). Only the
-	// ownership-checking node lifecycle can stage FreshFs volumes, so this stays off until
-	// that lifecycle is activated with it (79-U6a-1). Off, the controller sends no profile
-	// and publishes with Attach(UnlessTarget) as before.
-	UseAuthority bool
 }
 
 func (c *Controller) ControllerGetCapabilities(context.Context, *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
@@ -107,35 +104,6 @@ func (c *Controller) ControllerGetCapabilities(context.Context, *csi.ControllerG
 		}})
 	}
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
-}
-
-// checkCapabilities accepts single-node access, as a block device or a filesystem. A volume
-// has one target at a time, on one node. Only the node lifecycle still uses it; the
-// controller normalizes capabilities (normalizeCapability).
-func checkCapabilities(caps []*csi.VolumeCapability) error {
-	if len(caps) == 0 {
-		return status.Error(codes.InvalidArgument, "no volume capabilities")
-	}
-	for _, c := range caps {
-		switch c.GetAccessMode().GetMode() {
-		case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-			csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
-			csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
-			csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:
-		default:
-			return status.Errorf(codes.InvalidArgument, "access mode %s: a volume is served from one node at a time", c.GetAccessMode().GetMode())
-		}
-		switch {
-		case c.GetBlock() != nil:
-		case c.GetMount() != nil:
-			if fs := c.GetMount().GetFsType(); fs != "" && fs != "ext4" {
-				return status.Errorf(codes.InvalidArgument, "filesystem %q: ext4 only, for now", fs)
-			}
-		default:
-			return status.Error(codes.InvalidArgument, "access type: block or mount")
-		}
-	}
-	return nil
 }
 
 type volumeParams struct {
@@ -272,9 +240,7 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		PreferNode:          preferredNode(req.GetAccessibilityRequirements()),
 		FailureDomain:       p.domain,
 		FailureDomainPolicy: p.policy,
-	}
-	if c.UseAuthority {
-		desired.UseProfile = metav1.UseProfile(profile)
+		UseProfile:          metav1.UseProfile(profile),
 	}
 	created, err := c.Meta.CreateVolume(ctx, desired)
 	v := created.GetVolume()
@@ -341,14 +307,7 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 	if err != nil {
 		return nil, err
 	}
-	var v *metav1.Volume
-	if c.UseAuthority {
-		v, err = c.prepare(ctx, req.GetVolumeId(), req.GetNodeId(), vc.profile())
-	} else {
-		var r *metav1.AttachResponse
-		r, err = c.Meta.Attach(ctx, &metav1.AttachRequest{Volume: req.GetVolumeId(), Node: req.GetNodeId(), UnlessTarget: true})
-		v = r.GetVolume()
-	}
+	v, err := c.prepare(ctx, req.GetVolumeId(), req.GetNodeId(), vc.profile())
 	if err != nil {
 		return nil, err
 	}
@@ -417,16 +376,14 @@ func (c *Controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.Va
 	if err != nil {
 		return &csi.ValidateVolumeCapabilitiesResponse{Message: status.Convert(err).Message()}, nil
 	}
-	if c.UseAuthority {
-		// The immutable create profile decides; a legacy Unknown one defers to a sealed
-		// effective profile. A volume with neither may still take either (79-U6a-4).
-		known := domain.UseProfile(v.GetUseProfile())
-		if known == domain.UseProfileUnknown {
-			known = domain.UseProfile(v.GetInitialization().GetEffectiveProfile())
-		}
-		if known != domain.UseProfileUnknown && known != profile {
-			return &csi.ValidateVolumeCapabilitiesResponse{Message: "capabilities contradict the volume's use profile"}, nil
-		}
+	// The immutable create profile decides; a legacy Unknown one defers to a sealed
+	// effective profile. A volume with neither may still take either (79-U6a-4).
+	known := domain.UseProfile(v.GetUseProfile())
+	if known == domain.UseProfileUnknown {
+		known = domain.UseProfile(v.GetInitialization().GetEffectiveProfile())
+	}
+	if known != domain.UseProfileUnknown && known != profile {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: "capabilities contradict the volume's use profile"}, nil
 	}
 	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
 		VolumeCapabilities: req.GetVolumeCapabilities(),

@@ -34,11 +34,23 @@ func createWith(t *testing.T, c *Controller, name string, caps ...*csi.VolumeCap
 	return err
 }
 
+// createUnknown creates or resumes a volume as the controller did before #79: with no create
+// profile, so it stays Unknown. The controller itself always sends one now (79-U7b-2).
+func createUnknown(m *Meta, name string) error {
+	ctx := context.Background()
+	desired := &metav1.CreateVolumeRequest{Id: name, SizeBytes: 256 << 20, ChunkBytes: 256 << 20, Replicas: 1, MinIsr: 1}
+	_, err := m.CreateVolume(ctx, desired)
+	if status.Code(err) == codes.AlreadyExists {
+		_, err = m.CheckCreateVolume(ctx, &metav1.CheckCreateVolumeRequest{Desired: desired, RequiredBytes: 1 << 20})
+	}
+	return err
+}
+
 // docs/issues/79: new explicit profiles create FreshFs or SealedRaw; the profile is
 // immutable create identity across retries; mixed requests create nothing.
 func TestControllerCreateProfile(t *testing.T) {
 	m := metaFixture(t)
-	c := &Controller{Meta: m, UseAuthority: true}
+	c := &Controller{Meta: m}
 	ctx := context.Background()
 	for _, x := range []struct {
 		name    string
@@ -67,19 +79,18 @@ func TestControllerCreateProfile(t *testing.T) {
 	wantCode(t, "refused create left a volume", err, codes.NotFound)
 
 	// A volume created without a profile is Unknown; an explicit retry cannot match it.
-	off := &Controller{Meta: m}
-	wantCode(t, "gate off", createWith(t, off, "pvc-legacy", mountCap("")), codes.OK)
+	wantCode(t, "create without a profile", createUnknown(m, "pvc-legacy"), codes.OK)
 	if v, _ := m.GetVolume(ctx, "pvc-legacy"); v.GetUseProfile() != metav1.UseProfile_USE_PROFILE_UNKNOWN ||
 		v.GetInitialization().GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_UNKNOWN {
-		t.Fatalf("gate off: %v %v", v.GetUseProfile(), v.GetInitialization())
+		t.Fatalf("no profile: %v %v", v.GetUseProfile(), v.GetInitialization())
 	}
 	wantCode(t, "explicit retry of an unknown volume", createWith(t, c, "pvc-legacy", mountCap("")), codes.AlreadyExists)
-	wantCode(t, "unknown retry of an explicit volume", createWith(t, off, "pvc-fs", mountCap("")), codes.AlreadyExists)
+	wantCode(t, "unknown retry of an explicit volume", createUnknown(m, "pvc-fs"), codes.AlreadyExists)
 }
 
 func TestControllerCreateProfileReplyChecked(t *testing.T) {
-	f := &geometryMetaFake{}
-	c := &Controller{Meta: serveMeta(t, f), UseAuthority: true}
+	f := &geometryMetaFake{dropProfile: true}
+	c := &Controller{Meta: serveMeta(t, f)}
 	// The fake echoes no profile: the reply is not the requested volume.
 	wantCode(t, "reply without profile", createWith(t, c, "pvc", mountCap("")), codes.Internal)
 	if f.created.GetUseProfile() != metav1.UseProfile_USE_PROFILE_EXT4 {
@@ -89,13 +100,6 @@ func TestControllerCreateProfileReplyChecked(t *testing.T) {
 	wantCode(t, "check reply without profile", createWith(t, c, "pvc", blockCap()), codes.Internal)
 	if f.checked.GetDesired().GetUseProfile() != metav1.UseProfile_USE_PROFILE_RAW {
 		t.Fatalf("checked profile %v", f.checked.GetDesired().GetUseProfile())
-	}
-	// Off, nothing is sent, so an old reply stays compatible.
-	f.createCode = codes.OK
-	c.UseAuthority = false
-	wantCode(t, "gate off", createWith(t, c, "pvc", mountCap("")), codes.OK)
-	if f.created.GetUseProfile() != metav1.UseProfile_USE_PROFILE_UNKNOWN {
-		t.Fatalf("gate off sent profile %v", f.created.GetUseProfile())
 	}
 }
 
@@ -108,7 +112,7 @@ func publishWith(c *Controller, volume, node string, vc *csi.VolumeCapability) (
 // same-target retries keep the epoch, Reserved work stays put, profiles never convert.
 func TestControllerPublishPrepare(t *testing.T) {
 	m := metaFixture(t)
-	c := &Controller{Meta: m, UseAuthority: true}
+	c := &Controller{Meta: m}
 	ctx := context.Background()
 	wantCode(t, "create fs", createWith(t, c, "pvc-fs", mountCap("")), codes.OK)
 	v0, _ := m.GetVolume(ctx, "pvc-fs")
@@ -162,7 +166,7 @@ func TestControllerPublishPrepare(t *testing.T) {
 	if _, err := publishWith(c, "pvc-raw", "a", blockCap()); err != nil {
 		t.Fatalf("raw publish: %v", err)
 	}
-	wantCode(t, "create unknown", createWith(t, &Controller{Meta: m}, "pvc-old", mountCap("")), codes.OK)
+	wantCode(t, "create unknown", createUnknown(m, "pvc-old"), codes.OK)
 	if _, err := publishWith(c, "pvc-old", "a", mountCap("")); err != nil ||
 		state("pvc-old").GetInitialization().GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_READY_FS {
 		t.Fatalf("unknown sealed by fs publish: %v %v", err, state("pvc-old").GetInitialization())
@@ -228,7 +232,7 @@ func TestControllerPublishPrepareChecks(t *testing.T) {
 		{"reply other volume", good(), &metav1.Volume{Id: "w", Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
 	} {
 		f := &prepareMetaFake{volume: x.volume, prepared: x.prepared, unimplemented: x.unimpl}
-		c := &Controller{Meta: serveMeta(t, f), UseAuthority: true}
+		c := &Controller{Meta: serveMeta(t, f)}
 		epoch, err := publishWith(c, "v", "a", x.vc)
 		wantCode(t, x.name, err, x.code)
 		if f.prepares != x.prepares || f.attaches != 0 {
@@ -241,29 +245,23 @@ func TestControllerPublishPrepareChecks(t *testing.T) {
 			}
 		}
 	}
-	// Off, the ordinary Attach(UnlessTarget) path stays; invalid capabilities make no RPC.
-	f := &prepareMetaFake{volume: good()}
+	// Invalid capabilities make no RPC.
+	f := &prepareMetaFake{volume: good(), prepared: good()}
 	c := &Controller{Meta: serveMeta(t, f)}
-	if _, err := publishWith(c, "v", "a", mountCap("")); err != nil || f.attaches != 1 || f.prepares != 0 || f.gets != 0 {
-		t.Fatalf("gate off: %v attaches=%d prepares=%d gets=%d", err, f.attaches, f.prepares, f.gets)
-	}
 	_, err := publishWith(c, "v", "a", modeCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, false, "ro", "rw"))
-	wantCode(t, "gate off, conflicting flags", err, codes.InvalidArgument)
-	if f.attaches != 1 {
-		t.Fatalf("refused publish attached")
-	}
+	wantCode(t, "conflicting flags", err, codes.InvalidArgument)
 	r, err := c.ControllerPublishVolume(context.Background(), &csi.ControllerPublishVolumeRequest{
 		VolumeId: "v", NodeId: "a", Readonly: true, VolumeCapability: modeCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, false, "rw"),
 	})
 	wantCode(t, "readonly publish with rw", err, codes.InvalidArgument)
-	if r != nil || f.attaches != 1 {
-		t.Fatalf("refused readonly publish attached")
+	if r != nil || f.gets+f.prepares+f.attaches != 0 {
+		t.Fatalf("refused publish reached metadata: gets=%d prepares=%d attaches=%d", f.gets, f.prepares, f.attaches)
 	}
 }
 
 func TestControllerValidateProfile(t *testing.T) {
 	m := metaFixture(t)
-	c := &Controller{Meta: m, UseAuthority: true}
+	c := &Controller{Meta: m}
 	validate := func(c *Controller, volume string, caps ...*csi.VolumeCapability) bool {
 		t.Helper()
 		r, err := c.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{VolumeId: volume, VolumeCapabilities: caps})
@@ -277,7 +275,7 @@ func TestControllerValidateProfile(t *testing.T) {
 	}
 	wantCode(t, "create fs", createWith(t, c, "pvc-fs", mountCap("")), codes.OK)
 	wantCode(t, "create raw", createWith(t, c, "pvc-raw", blockCap()), codes.OK)
-	wantCode(t, "create unknown", createWith(t, &Controller{Meta: m}, "pvc-old", mountCap("")), codes.OK)
+	wantCode(t, "create unknown", createUnknown(m, "pvc-old"), codes.OK)
 	for _, x := range []struct {
 		c      *Controller
 		volume string
@@ -293,12 +291,9 @@ func TestControllerValidateProfile(t *testing.T) {
 		{c, "pvc-fs", []*csi.VolumeCapability{mountCap(""), blockCap()}, false},
 		{c, "pvc-fs", []*csi.VolumeCapability{mountCap("xfs")}, false},
 		{c, "pvc-fs", nil, false},
-		// Off, profiles are not compared; capabilities are still normalized.
-		{&Controller{Meta: m}, "pvc-fs", []*csi.VolumeCapability{blockCap()}, true},
-		{&Controller{Meta: m}, "pvc-fs", []*csi.VolumeCapability{mountCap(""), blockCap()}, false},
 	} {
 		if got := validate(x.c, x.volume, x.caps...); got != x.want {
-			t.Fatalf("validate %s %v (gate %v): %v, want %v", x.volume, x.caps, x.c.UseAuthority, got, x.want)
+			t.Fatalf("validate %s %v: %v, want %v", x.volume, x.caps, got, x.want)
 		}
 	}
 	// A sealed effective profile decides for an Unknown create profile.
@@ -420,13 +415,13 @@ func noSecret(t *testing.T, what string, msg string) {
 	}
 }
 
-// S1: every refusal of CreateVolume and ControllerPublishVolume, gate on or off, is
-// InvalidArgument with zero metadata RPCs; ValidateVolumeCapabilities only reads.
+// S1: every refusal of CreateVolume and ControllerPublishVolume is InvalidArgument with zero
+// metadata RPCs; ValidateVolumeCapabilities only reads.
 func TestControllerRefusalsMakeNoMetadataRPC(t *testing.T) {
 	m, log := recordedFixture(t)
 	ctx := context.Background()
-	for _, gate := range []bool{false, true} {
-		c := &Controller{Meta: m, UseAuthority: gate}
+	{
+		c := &Controller{Meta: m}
 		create := func(caps ...*csi.VolumeCapability) error {
 			_, err := c.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-r", CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 20},
 				Parameters: map[string]string{"replicas": "1"}, VolumeCapabilities: caps})
@@ -434,7 +429,6 @@ func TestControllerRefusalsMakeNoMetadataRPC(t *testing.T) {
 		}
 		check := func(what string, err error) {
 			t.Helper()
-			what = fmt.Sprintf("gate %v, %s", gate, what)
 			wantCode(t, what, err, codes.InvalidArgument)
 			noSecret(t, what, status.Convert(err).Message())
 			if calls := log.take(); len(calls) != 0 {
@@ -466,8 +460,8 @@ func TestControllerRefusalsMakeNoMetadataRPC(t *testing.T) {
 	// Validate reads the volume (NotFound first), then reports refusals unconfirmed.
 	wantCode(t, "create", createWith(t, &Controller{Meta: m}, "pvc-v", mountCap("")), codes.OK)
 	log.take()
-	for _, gate := range []bool{false, true} {
-		c := &Controller{Meta: m, UseAuthority: gate}
+	{
+		c := &Controller{Meta: m}
 		for _, x := range refusedCapabilities() {
 			if x.readonly {
 				continue
@@ -480,71 +474,6 @@ func TestControllerRefusalsMakeNoMetadataRPC(t *testing.T) {
 			if got := methodsOf(log.take()); !slices.Equal(got, []string{"GetVolume"}) {
 				t.Fatalf("validate %s: RPCs %v", x.name, got)
 			}
-		}
-	}
-}
-
-// legacyWireFake answers like an old metadata service: no profiles anywhere.
-type legacyWireFake struct {
-	metav1.UnimplementedMetadataServiceServer
-}
-
-func (legacyWireFake) CreateVolume(_ context.Context, r *metav1.CreateVolumeRequest) (*metav1.CreateVolumeResponse, error) {
-	return &metav1.CreateVolumeResponse{Volume: &metav1.Volume{Id: r.Id, SizeBytes: r.SizeBytes, ChunkBytes: r.ChunkBytes, Replicas: r.Replicas, MinIsr: r.MinIsr}}, nil
-}
-
-func (legacyWireFake) GetVolume(_ context.Context, r *metav1.GetVolumeRequest) (*metav1.GetVolumeResponse, error) {
-	return &metav1.GetVolumeResponse{Volume: &metav1.Volume{Id: r.Id, Epoch: 41, Target: "x"}}, nil
-}
-
-func (legacyWireFake) Attach(_ context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error) {
-	return &metav1.AttachResponse{Volume: &metav1.Volume{Id: r.Volume, Epoch: 42, Target: r.Node}, Token: []byte("token")}, nil
-}
-
-// 79-U6a-1: with the gate off, previously valid requests put exactly the pre-U6a requests
-// on the wire and return the same replies: CreateVolume without a profile,
-// ControllerPublish as one Attach(UnlessTarget) with only the epoch in its context, and
-// ValidateVolumeCapabilities as one GetVolume echoing the request's capabilities.
-// This test uses only pre-U6a API, so it also runs unchanged against c44c0a6.
-func TestControllerGateOffWireUnchanged(t *testing.T) {
-	m, log := serveRecorded(t, legacyWireFake{})
-	c := &Controller{Meta: m}
-	ctx := context.Background()
-	var caps []*csi.VolumeCapability
-	for _, mode := range []csi.VolumeCapability_AccessMode_Mode{1, 2, 6, 7} {
-		access := &csi.VolumeCapability_AccessMode{Mode: mode}
-		caps = append(caps,
-			&csi.VolumeCapability{AccessMode: access, AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}}},
-			&csi.VolumeCapability{AccessMode: access, AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
-			&csi.VolumeCapability{AccessMode: access, AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "ext4", MountFlags: []string{"noatime", "noexec", "nosuid"}}}},
-			&csi.VolumeCapability{AccessMode: access, AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: []string{"ro"}}}},
-		)
-	}
-	for i, vc := range caps {
-		for _, readonly := range []bool{false, true} {
-			r, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "pvc-w", NodeId: "a", VolumeCapability: vc, Readonly: readonly})
-			calls := log.take()
-			if err != nil || len(calls) != 1 || path.Base(calls[0].method) != "Attach" ||
-				!proto.Equal(calls[0].req, &metav1.AttachRequest{Volume: "pvc-w", Node: "a", UnlessTarget: true}) ||
-				!maps.Equal(r.GetPublishContext(), map[string]string{"epoch": "42"}) {
-				t.Fatalf("publish %d readonly=%v: %v %v %v", i, readonly, r, err, calls)
-			}
-		}
-		r, err := c.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-w", CapacityRange: &csi.CapacityRange{RequiredBytes: 1 << 20},
-			Parameters: map[string]string{"replicas": "1"}, VolumeCapabilities: []*csi.VolumeCapability{vc, vc}})
-		calls := log.take()
-		want := &metav1.CreateVolumeRequest{Id: "pvc-w", SizeBytes: 256 << 20, ChunkBytes: 256 << 20, Replicas: 1, MinIsr: 1}
-		if err != nil || len(calls) != 1 || path.Base(calls[0].method) != "CreateVolume" || !proto.Equal(calls[0].req, want) ||
-			!proto.Equal(r, &csi.CreateVolumeResponse{Volume: &csi.Volume{VolumeId: "pvc-w", CapacityBytes: 256 << 20}}) {
-			t.Fatalf("create %d: %v %v %v", i, r, err, calls)
-		}
-		params := map[string]string{"k": "v"}
-		vr, err := c.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "pvc-w", VolumeCapabilities: []*csi.VolumeCapability{vc}, Parameters: params})
-		calls = log.take()
-		if err != nil || len(calls) != 1 || path.Base(calls[0].method) != "GetVolume" ||
-			!proto.Equal(vr, &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
-				VolumeCapabilities: []*csi.VolumeCapability{vc}, Parameters: params}}) {
-			t.Fatalf("validate %d: %v %v %v", i, vr, err, calls)
 		}
 	}
 }
@@ -586,7 +515,7 @@ func TestControllerPublishPrepareWire(t *testing.T) {
 			read := &metav1.Volume{Id: "v", Epoch: 3, Target: "old", UseProfile: created, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 			placed := &metav1.Volume{Id: "v", Epoch: 9, Target: "n", UseProfile: created, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 			m, log := serveRecorded(t, &prepareWireFake{volume: read, prepared: placed})
-			c := &Controller{Meta: m, UseAuthority: true}
+			c := &Controller{Meta: m}
 			r, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: vc})
 			calls := log.take()
 			if created != metav1.UseProfile_USE_PROFILE_UNKNOWN && created != requested {
@@ -610,11 +539,11 @@ func TestControllerPublishPrepareWire(t *testing.T) {
 	read := &metav1.Volume{Id: "v", Epoch: 3, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 	sealed := &metav1.Volume{Id: "v", Epoch: 4, Target: "n", UseProfile: metav1.UseProfile_USE_PROFILE_RAW, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 	m, _ := serveRecorded(t, &prepareWireFake{volume: read, prepared: sealed})
-	_, err := (&Controller{Meta: m, UseAuthority: true}).ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: blockCap()})
+	_, err := (&Controller{Meta: m}).ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: blockCap()})
 	wantCode(t, "reply rewrites an unknown create profile", err, codes.Internal)
 	// An empty reply is not a placement.
 	m, _ = serveRecorded(t, &prepareWireFake{volume: read})
-	_, err = (&Controller{Meta: m, UseAuthority: true}).ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: blockCap()})
+	_, err = (&Controller{Meta: m}).ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: blockCap()})
 	wantCode(t, "empty prepare reply", err, codes.Internal)
 }
 
@@ -625,7 +554,7 @@ func TestControllerPublishPrepareErrors(t *testing.T) {
 	read := &metav1.Volume{Id: "v", Epoch: 3, UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 	for _, code := range []codes.Code{codes.NotFound, codes.PermissionDenied, codes.FailedPrecondition, codes.Aborted, codes.Internal, codes.Unavailable} {
 		m, log := serveRecorded(t, &prepareWireFake{volume: read, getErr: status.Error(code, "read")})
-		c := &Controller{Meta: m, UseAuthority: true}
+		c := &Controller{Meta: m}
 		_, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: mountCap("")})
 		wantCode(t, "get "+code.String(), err, code)
 		if got := methodsOf(log.take()); !slices.Equal(got, []string{"GetVolume"}) {
@@ -638,7 +567,7 @@ func TestControllerPublishPrepareErrors(t *testing.T) {
 		{codes.Unavailable, codes.Unavailable}, {codes.Unimplemented, codes.FailedPrecondition},
 	} {
 		m, log := serveRecorded(t, &prepareWireFake{volume: read, prepareErr: status.Error(x.code, "prepare")})
-		c := &Controller{Meta: m, UseAuthority: true}
+		c := &Controller{Meta: m}
 		r, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: mountCap("")})
 		wantCode(t, "prepare "+x.code.String(), err, x.want)
 		if r != nil || !slices.Equal(methodsOf(log.take()), []string{"GetVolume", "PrepareVolumeUse"}) {
@@ -667,43 +596,38 @@ func (f *profileWireFake) CheckCreateVolume(_ context.Context, r *metav1.CheckCr
 }
 
 // 79-U6a-4: the profile sent is Raw for every block mode and Ext4 for every filesystem
-// mode (gate on), Unknown with the gate off; a reply (Create or CheckCreate) with any other
-// create profile is Internal, gate on or off.
+// mode; a reply (Create or CheckCreate) with any other create profile is Internal.
 func TestControllerCreateProfileWire(t *testing.T) {
 	profiles := []metav1.UseProfile{metav1.UseProfile_USE_PROFILE_UNKNOWN, metav1.UseProfile_USE_PROFILE_RAW, metav1.UseProfile_USE_PROFILE_EXT4}
 	for _, mode := range []csi.VolumeCapability_AccessMode_Mode{1, 2, 6, 7} {
 		for _, block := range []bool{false, true} {
-			for _, gate := range []bool{false, true} {
-				want := metav1.UseProfile_USE_PROFILE_UNKNOWN
-				if gate && block {
-					want = metav1.UseProfile_USE_PROFILE_RAW
-				} else if gate {
-					want = metav1.UseProfile_USE_PROFILE_EXT4
-				}
-				for _, exists := range []bool{false, true} {
-					for _, reply := range profiles {
-						f := &profileWireFake{exists: exists, reply: reply}
-						m, log := serveRecorded(t, f)
-						c := &Controller{Meta: m, UseAuthority: gate}
-						err := createWith(t, c, "pvc", modeCap(mode, block))
-						name := fmt.Sprintf("mode %v block=%v gate=%v exists=%v reply %v", mode, block, gate, exists, reply)
-						if reply == want {
-							wantCode(t, name, err, codes.OK)
-						} else {
-							wantCode(t, name, err, codes.Internal)
+			want := metav1.UseProfile_USE_PROFILE_EXT4
+			if block {
+				want = metav1.UseProfile_USE_PROFILE_RAW
+			}
+			for _, exists := range []bool{false, true} {
+				for _, reply := range profiles {
+					f := &profileWireFake{exists: exists, reply: reply}
+					m, log := serveRecorded(t, f)
+					c := &Controller{Meta: m}
+					err := createWith(t, c, "pvc", modeCap(mode, block))
+					name := fmt.Sprintf("mode %v block=%v exists=%v reply %v", mode, block, exists, reply)
+					if reply == want {
+						wantCode(t, name, err, codes.OK)
+					} else {
+						wantCode(t, name, err, codes.Internal)
+					}
+					calls := log.take()
+					sent := calls[0].req.(*metav1.CreateVolumeRequest).GetUseProfile()
+					if exists {
+						if len(calls) != 2 || calls[1].req.(*metav1.CheckCreateVolumeRequest).GetDesired().GetUseProfile() != want {
+							t.Fatalf("%s: check request %v", name, calls)
 						}
-						calls := log.take()
-						sent := calls[0].req.(*metav1.CreateVolumeRequest).GetUseProfile()
-						if exists {
-							if len(calls) != 2 || calls[1].req.(*metav1.CheckCreateVolumeRequest).GetDesired().GetUseProfile() != want {
-								t.Fatalf("%s: check request %v", name, calls)
-							}
-						} else if len(calls) != 1 {
-							t.Fatalf("%s: RPCs %v", name, methodsOf(calls))
-						}
-						if sent != want {
-							t.Fatalf("%s: sent %v, want %v", name, sent, want)
-						}
+					} else if len(calls) != 1 {
+						t.Fatalf("%s: RPCs %v", name, methodsOf(calls))
+					}
+					if sent != want {
+						t.Fatalf("%s: sent %v, want %v", name, sent, want)
 					}
 				}
 			}
@@ -717,11 +641,11 @@ func TestControllerCreateProfileWire(t *testing.T) {
 func TestControllerCreateProfileRetryMatrix(t *testing.T) {
 	m := metaFixture(t)
 	ctx := context.Background()
-	on, off := &Controller{Meta: m, UseAuthority: true}, &Controller{Meta: m}
+	on := &Controller{Meta: m}
 	multi, reader := csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER, csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
 	wantCode(t, "fs", createWith(t, on, "pvc-fs", mountCap("")), codes.OK)
 	wantCode(t, "raw", createWith(t, on, "pvc-raw", blockCap()), codes.OK)
-	wantCode(t, "unknown", createWith(t, off, "pvc-old", blockCap()), codes.OK)
+	wantCode(t, "unknown", createUnknown(m, "pvc-old"), codes.OK)
 	before := map[string]*metav1.Volume{}
 	for _, n := range []string{"pvc-fs", "pvc-raw", "pvc-old"} {
 		before[n], _ = m.GetVolume(ctx, n)
@@ -734,17 +658,18 @@ func TestControllerCreateProfileRetryMatrix(t *testing.T) {
 	}{
 		{on, "pvc-fs", []*csi.VolumeCapability{modeCap(reader, false, "ro"), modeCap(multi, false)}, codes.OK},
 		{on, "pvc-raw", []*csi.VolumeCapability{modeCap(multi, true), modeCap(reader, true)}, codes.OK},
-		{off, "pvc-old", []*csi.VolumeCapability{mountCap("")}, codes.OK}, // Unknown is not compared to the capability
-		{off, "pvc-raw", []*csi.VolumeCapability{blockCap()}, codes.AlreadyExists},
-		{off, "pvc-fs", []*csi.VolumeCapability{mountCap("ext4")}, codes.AlreadyExists},
 		{on, "pvc-old", []*csi.VolumeCapability{blockCap()}, codes.AlreadyExists},
 		{on, "pvc-old", []*csi.VolumeCapability{mountCap("")}, codes.AlreadyExists},
 		{on, "pvc-raw", []*csi.VolumeCapability{mountCap("")}, codes.AlreadyExists},
 		{on, "pvc-fs", []*csi.VolumeCapability{blockCap()}, codes.AlreadyExists},
 		{on, "pvc-fs", []*csi.VolumeCapability{mountCap(""), blockCap()}, codes.InvalidArgument},
 	} {
-		wantCode(t, fmt.Sprintf("%s gate %v %v", x.name, x.c.UseAuthority, x.caps), createWith(t, x.c, x.name, x.caps...), x.want)
+		wantCode(t, fmt.Sprintf("%s %v", x.name, x.caps), createWith(t, x.c, x.name, x.caps...), x.want)
 	}
+	// Retries without a profile, as before #79: only an Unknown volume matches.
+	wantCode(t, "unknown retry of unknown", createUnknown(m, "pvc-old"), codes.OK)
+	wantCode(t, "unknown retry of raw", createUnknown(m, "pvc-raw"), codes.AlreadyExists)
+	wantCode(t, "unknown retry of fs", createUnknown(m, "pvc-fs"), codes.AlreadyExists)
 	for n, v := range before {
 		if after, err := m.GetVolume(ctx, n); err != nil || !proto.Equal(after, v) {
 			t.Fatalf("%s changed by retries: %v -> %v %v", n, v, after, err)

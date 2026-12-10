@@ -2,6 +2,8 @@
 //
 //	flaminio-csi controller --meta host:7400,... --cert c.crt --key c.key --ca ca.crt
 //	flaminio-csi node --node-id fl-a --meta ... --cert agent.crt --key agent.key --ca ca.crt
+//	                  --kubelet-profile kubernetes-v1.35.0 --kubelet-inventory PATH
+//	                  [--kubelet-root /var/lib/kubelet] [--node-state-dir DIR]
 //	flaminio-csi failover --meta ... --cert c.crt --key c.key --ca ca.crt [--grace 40s]
 //	                     [--failover-authority-config PATH]
 //	flaminio-csi fence-sign --config PATH --node NAME --node-uid UID --machine-id ID
@@ -10,7 +12,10 @@
 //
 // The controller authenticates to the metadata service as an administrator identity
 // (.../flaminio/admin/<name>); the node plugin as its node's agent (.../flaminio/node/<node>/agent),
-// which may only restart targets the metadata service already places on that node. The
+// which may only restart targets the metadata service already places on that node. Before it
+// listens, the node plugin pins its kubelet root and private state directory, qualifies the
+// kubelet profile (the administrator's inventory, the Node's kubelet version and its own API
+// identity) and opens its owner state; any refusal stops it (docs/issues/79). The
 // failover controller (control/failover) investigates candidates from node readiness and
 // metadata liveness, and marks a node out of service only with verified shutdown evidence
 // from an explicitly configured authority (default: observe-only). Scoped partition recovery
@@ -62,6 +67,10 @@ func run(args []string) error {
 	fs.StringVar(&files.CA, "ca", "", "CA bundle")
 	nodeID := fs.String("node-id", "", "node: this node's name")
 	control := fs.String("control-socket", "/run/flaminio/node.sock", "node: the data plane's control socket")
+	kubeletRoot := fs.String("kubelet-root", "/var/lib/kubelet", "node: the kubelet's root directory")
+	stateDir := fs.String("node-state-dir", "/var/lib/kubelet/plugins/csi.flaminio.io/node-state", "node: the plugin's private state directory")
+	kubeletProfile := fs.String("kubelet-profile", "", "node: the qualified kubelet profile (required; only kubernetes-v1.35.0)")
+	inventory := fs.String("kubelet-inventory", "", "node: the administrator's kubelet inventory file of this node (required)")
 	grace := fs.Duration("grace", 40*time.Second, "failover: how long a node must have been not Ready (candidate timing only)")
 	interval := fs.Duration("interval", 5*time.Second, "failover: how often to look")
 	authConfig := fs.String("failover-authority-config", "", "failover: authority config path (unset = observe-only)")
@@ -84,24 +93,27 @@ func run(args []string) error {
 	case "failover":
 		return runFailover(ctx, meta, *grace, *interval, *authConfig)
 	}
-	if *nodeID == "" {
-		return fmt.Errorf("--node-id is required")
+	if *nodeID == "" || *kubeletProfile == "" || *inventory == "" {
+		return fmt.Errorf("--node-id, --kubelet-profile and --kubelet-inventory are required")
 	}
-	node := &csi.Node{
-		NodeID:    *nodeID,
-		Meta:      meta,
-		Dataplane: csi.ControlSocket{Path: *control},
-		Mounter:   csi.HostMounter{},
+	kube, err := failover.InCluster()
+	if err != nil {
+		return fmt.Errorf("node plugin needs the in-cluster Kubernetes API: %w", err)
+	}
+	dataplane := csi.ControlSocket{Path: *control}
+	node, err := csi.NewNode(ctx, csi.NodeConfig{
+		NodeID: *nodeID, KubeletRoot: *kubeletRoot, NodeStateDir: *stateDir,
+		KubeletProfile: *kubeletProfile, KubeletInventory: *inventory,
+		Meta: meta, Dataplane: dataplane, Kube: kube,
+	})
+	if err != nil {
+		return fmt.Errorf("node plugin refused to start: %w", err)
 	}
 	// The CSI node plugin is the node's agent for now: copy zone/rack from the Kubernetes
 	// Node into the metadata service so placement can spread across failure domains, and
 	// delete local replicas of volumes the metadata service has tombstoned.
-	if kube, err := failover.InCluster(); err == nil {
-		go csi.SyncTopologyLabels(ctx, meta, kube, *nodeID)
-	} else {
-		slog.Debug("topology labels: not in cluster", "error", err)
-	}
-	go csi.SweepTombstones(ctx, meta, node.Dataplane, *nodeID)
+	go csi.SyncTopologyLabels(ctx, meta, kube, *nodeID)
+	go csi.SweepTombstones(ctx, meta, dataplane, *nodeID)
 	return csi.Serve(ctx, *endpoint, csi.Identity{}, nil, node)
 }
 

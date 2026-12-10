@@ -294,13 +294,13 @@ func newSeamHarness(t *testing.T) *seamHarness {
 	return s
 }
 
-// install puts the seam wrappers, and a tripwire on the legacy name-only data plane, on
-// the current node.
+// install puts the seam wrappers, and a tripwire on the Node's own data plane (NodeGetInfo's
+// list and the tombstone sweep's delete), on the current node.
 func (s *seamHarness) install() {
 	l := s.node.lifecycle
 	l.state = &seamState{lifecycleState: s.state, p: s.p}
 	l.meta, l.dp, l.ops = s.smeta, s.sdp, s.sops
-	s.node.Dataplane, s.node.Mounter = &legacyTripwire{t: s.t}, nil
+	s.node.Dataplane = &legacyTripwire{t: s.t}
 }
 
 // crash restarts the plugin from its durable store; the kernel, daemon and metadata
@@ -448,31 +448,18 @@ func (s *seamHarness) guardOrdering(t *testing.T, v testVolume) {
 	}
 }
 
-// legacyTripwire fails the test if the owned lifecycle reaches the pre-#79 name-only
-// data plane (79-U6b-1).
+// legacyTripwire fails the test if a volume RPC reaches the Node's own data plane, which
+// serves only NodeGetInfo and the tombstone sweep; the lifecycle has its own seams.
 type legacyTripwire struct{ t *testing.T }
 
 func (l *legacyTripwire) trip(what string) error {
-	l.t.Errorf("owned lifecycle called the legacy data plane: %s", what)
-	return errors.New("legacy data plane")
+	l.t.Errorf("volume RPC called the Node's data plane: %s", what)
+	return errors.New("node data plane")
 }
 
-func (l *legacyTripwire) Status(context.Context) (string, string, error) {
-	return "", "", l.trip("status")
-}
 func (l *legacyTripwire) List(context.Context) (NodeVolumes, error) {
 	return NodeVolumes{}, l.trip("list")
 }
-func (l *legacyTripwire) DeviceInfo(context.Context, string) (DeviceIdentity, error) {
-	return DeviceIdentity{}, l.trip("device-info")
-}
-func (l *legacyTripwire) AttachChallenge(context.Context) ([]byte, error) {
-	return nil, l.trip("attach-challenge")
-}
-func (l *legacyTripwire) Attach(context.Context, string, []byte, []byte) (string, error) {
-	return "", l.trip("attach")
-}
-func (l *legacyTripwire) Detach(context.Context, string) error { return l.trip("detach") }
 func (l *legacyTripwire) Delete(context.Context, string) error { return l.trip("delete") }
 
 // mutating events can fail after their effect (a lost reply or an fsync error after
@@ -680,7 +667,7 @@ func (s *seamHarness) unknownVolume(id string, block bool) testVolume {
 	if block {
 		vc = blockCap()
 	}
-	if _, err := (&Controller{Meta: s.meta.Meta}).CreateVolume(s.ctx, &csi.CreateVolumeRequest{Name: id, VolumeCapabilities: []*csi.VolumeCapability{vc}}); err != nil {
+	if err := createUnknown(s.meta.Meta, id); err != nil {
 		s.t.Fatal(err)
 	}
 	if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: id, NodeId: "a", VolumeCapability: vc}); err != nil {
@@ -1819,21 +1806,47 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 // Node.lifecycle is the one gate (79-U6b-1): unexported, and no production code in this
 // package sets it, so no exported API or flag can turn the owned lifecycle on before
 // U7b's qualified startup (which changes this test with the nil branch).
-func TestNodeLifecycleGateHasNoProductionSetter(t *testing.T) {
+// 79-U7b-1: the qualified lifecycle is the only node lifecycle. NewNode's newNode is the
+// only production code that constructs Node.lifecycle, and it always does; the command
+// builds its Node only through csi.NewNode. No legacy path is left: the Node's data plane
+// has no name-only attach, detach or status, the controller has no authority switch, and a
+// Node without a lifecycle refuses all four volume RPCs before any effect.
+func TestNodeLifecycleOnlyFromQualifiedStartup(t *testing.T) {
 	f, ok := reflect.TypeOf(Node{}).FieldByName("lifecycle")
 	if !ok || f.IsExported() || f.Type != reflect.TypeOf((*nodeLifecycle)(nil)) {
 		t.Fatalf("lifecycle field %+v", f)
 	}
+	var exported []string
 	for i := 0; i < reflect.TypeOf(Node{}).NumField(); i++ {
-		if g := reflect.TypeOf(Node{}).Field(i); g.IsExported() && strings.Contains(g.Type.String(), "ifecycle") {
-			t.Fatalf("exported field %s reaches the lifecycle", g.Name)
+		if g := reflect.TypeOf(Node{}).Field(i); g.IsExported() && !g.Anonymous {
+			exported = append(exported, g.Name)
 		}
 	}
+	if !slices.Equal(exported, []string{"NodeID", "Dataplane"}) {
+		t.Fatalf("Node's exported fields %v reach another lifecycle", exported)
+	}
+	var methods []string
+	for i := 0; i < reflect.TypeOf((*Dataplane)(nil)).Elem().NumMethod(); i++ {
+		methods = append(methods, reflect.TypeOf((*Dataplane)(nil)).Elem().Method(i).Name)
+	}
+	if !slices.Equal(methods, []string{"Delete", "List"}) {
+		t.Fatalf("Node's data plane has %v", methods)
+	}
+	for _, name := range []string{"Attach", "Detach", "Status", "DeviceInfo"} {
+		if _, ok := reflect.TypeOf(ControlSocket{}).MethodByName(name); ok {
+			t.Fatalf("control socket client keeps the name-only %s", name)
+		}
+	}
+	if n := reflect.TypeOf(Controller{}).NumField(); n != 2 {
+		t.Fatalf("Controller has %d fields: an authority switch is back", n)
+	}
+
 	fset := token.NewFileSet()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
+	constructions := 0
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -1842,33 +1855,71 @@ func TestNodeLifecycleGateHasNoProductionSetter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.KeyValueExpr:
-				if id, ok := n.Key.(*ast.Ident); ok && id.Name == "lifecycle" {
-					t.Errorf("%s: production code constructs Node.lifecycle", fset.Position(n.Pos()))
-				}
-			case *ast.AssignStmt:
-				for _, lhs := range n.Lhs {
-					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "lifecycle" {
-						t.Errorf("%s: production code sets Node.lifecycle", fset.Position(n.Pos()))
+		for _, decl := range file.Decls {
+			fn, _ := decl.(*ast.FuncDecl)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.KeyValueExpr:
+					if id, ok := n.Key.(*ast.Ident); ok && id.Name == "lifecycle" {
+						if fn == nil || fn.Name.Name != "newNode" {
+							t.Errorf("%s: Node.lifecycle constructed outside newNode", fset.Position(n.Pos()))
+						}
+						if lit, ok := n.Value.(*ast.UnaryExpr); !ok || lit.Op != token.AND {
+							t.Errorf("%s: newNode's lifecycle is not a new nodeLifecycle", fset.Position(n.Pos()))
+						}
+						constructions++
+					}
+				case *ast.AssignStmt:
+					for _, lhs := range n.Lhs {
+						if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "lifecycle" {
+							t.Errorf("%s: production code sets Node.lifecycle", fset.Position(n.Pos()))
+						}
 					}
 				}
-			}
-			return true
-		})
+				return true
+			})
+		}
 	}
+	if constructions != 1 {
+		t.Fatalf("newNode constructs the lifecycle %d times", constructions)
+	}
+	main, err := parser.ParseFile(fset, "../cmd/flaminio-csi/main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newNodes := 0
+	ast.Inspect(main, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CompositeLit:
+			if sel, ok := n.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "Node" {
+				t.Errorf("%s: the command builds a csi.Node without NewNode", fset.Position(n.Pos()))
+			}
+		case *ast.SelectorExpr:
+			if id, ok := n.X.(*ast.Ident); ok && id.Name == "csi" && n.Sel.Name == "NewNode" {
+				newNodes++
+			}
+		}
+		return true
+	})
+	if newNodes != 1 {
+		t.Fatalf("the command calls csi.NewNode %d times", newNodes)
+	}
+
+	if _, err := NewNode(context.Background(), NodeConfig{NodeID: "a"}); err == nil {
+		t.Fatal("NewNode started without the metadata service or the Kubernetes API")
+	}
+	n := &Node{NodeID: "a", Dataplane: &legacyTripwire{t: t}}
+	ctx := context.Background()
+	_, err = n.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "v", StagingTargetPath: "/s", VolumeCapability: mountCap("")})
+	wantCode(t, "stage", err, codes.FailedPrecondition)
+	_, err = n.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: "v", StagingTargetPath: "/s", TargetPath: "/t", VolumeCapability: mountCap("")})
+	wantCode(t, "publish", err, codes.FailedPrecondition)
+	_, err = n.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: "v", TargetPath: "/t"})
+	wantCode(t, "unpublish", err, codes.FailedPrecondition)
+	_, err = n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "v", StagingTargetPath: "/s"})
+	wantCode(t, "unstage", err, codes.FailedPrecondition)
 }
 
-// --- Findings ---
-
-// A ready record whose recorded mount is no longer there (the ready record became
-// durable although its write reported failure, so finishEffect rolled the mount back; or
-// the mount vanished) is never remounted. kubelet sends no NodeUnstageVolume or
-// NodeUnpublishVolume after a final error, so the record's own retry retires it as its
-// cleanup RPC would and starts over under a new record; a publication's stage lookup
-// still refuses a stage whose mount is gone. Findings 79-U6b-I1 (errNotMounted passed
-// through unwrapped, gRPC Unknown) and 79-U6b-R1-A3 (only NodeUnstage recovered it).
 func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
 	t.Run("restage ready write failed after rename", func(t *testing.T) {
 		// A blank FreshFs volume is initialized once (79-U6b-R2-2: the retry must not

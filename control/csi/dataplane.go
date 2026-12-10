@@ -17,20 +17,12 @@ import (
 	"github.com/flaminio/flaminio/pkg/captoken"
 )
 
-// Dataplane is what the node plugin needs from the node's data plane (flaminio-io node).
+// Dataplane is what the node plugin's Node and tombstone sweep need from the node's data
+// plane (flaminio-io node). The volume lifecycle uses only the operation-bound commands
+// (lifecycleDataplane); there is no name-only attach, detach or status.
 type Dataplane interface {
-	// Status returns the attached volume and its device, or empty strings.
-	Status(ctx context.Context) (volume, device string, err error)
 	// List reports the configured limit and every entry, including starting and stopping.
 	List(ctx context.Context) (NodeVolumes, error)
-	// DeviceInfo returns the daemon's authoritative lifetime, or its absence.
-	DeviceInfo(ctx context.Context, volume string) (DeviceIdentity, error)
-	// AttachChallenge returns the healthy daemon's process nonce, before metadata issues a handoff.
-	AttachChallenge(ctx context.Context) ([]byte, error)
-	// Attach starts or revalidates the exact target lifetime bound to token and handoff.
-	Attach(ctx context.Context, volume string, token, handoff []byte) (device string, err error)
-	// Detach stops the volume's target and device. Not attached is not an error.
-	Detach(ctx context.Context, volume string) error
 	// Delete removes this node's chunk replicas of a volume deleted from the metadata service.
 	// Nothing to delete is not an error.
 	Delete(ctx context.Context, volume string) error
@@ -59,10 +51,6 @@ func (s ControlSocket) timeout() time.Duration {
 	}
 	return s.Timeout
 }
-
-// answerMargin is how much sooner than this caller the data plane must end an attach, for its
-// answer to come back in time.
-const answerMargin = time.Second
 
 // deadline is when a command gives up: after its timeout, or at the caller's deadline if that
 // comes first.
@@ -128,24 +116,6 @@ func (s ControlSocket) AttachChallenge(ctx context.Context) ([]byte, error) {
 	return nonce, nil
 }
 
-func (s ControlSocket) Status(ctx context.Context) (string, string, error) {
-	answer, err := s.command(ctx, "status")
-	if err != nil {
-		return "", "", err
-	}
-	if answer == "none" {
-		return "", "", nil
-	}
-	fields := strings.Split(answer, " ")
-	if len(fields) != 2 || !domain.ValidID(fields[0]) {
-		return "", "", fmt.Errorf("data plane: unexpected status %q", answer)
-	}
-	if !validUblkPath(fields[1]) {
-		return "", "", deviceError{fields[1], "not a canonical ublk device path"}
-	}
-	return fields[0], fields[1], nil
-}
-
 // NodeVolumes is the configured capacity and the entries currently occupying it.
 type NodeVolumes struct {
 	Limit   int
@@ -169,7 +139,7 @@ func (d DeviceIdentity) validLifetime() bool {
 }
 
 // ConditionalDetacher is the strict cleanup seam. The complete node lifecycle
-// consumes it instead of the legacy name-only Detach method.
+// consumes it; the control socket client has no name-only detach.
 type ConditionalDetacher interface {
 	DetachDevice(context.Context, DeviceIdentity) error
 }
@@ -307,8 +277,6 @@ func parseOperationStatus(volume, operation, answer string) (operationStatus, er
 	return bad()
 }
 
-var errLegacyDeviceInfo = errors.New("data plane: legacy device-info usage")
-
 // Only exact historical dispatcher usage answers identify the older protocol. In
 // particular, clock quarantine, arbitrary errors and malformed identities do not.
 func legacyUsage(err error) bool {
@@ -362,20 +330,6 @@ func parseList(answer string) (NodeVolumes, error) {
 	return r, nil
 }
 
-func (s ControlSocket) DeviceInfo(ctx context.Context, volume string) (DeviceIdentity, error) {
-	if !domain.ValidID(volume) {
-		return DeviceIdentity{}, errors.New("data plane: invalid volume id")
-	}
-	answer, err := s.command(ctx, "device-info "+volume)
-	if legacyUsage(err) {
-		return DeviceIdentity{}, errLegacyDeviceInfo
-	}
-	if err != nil {
-		return DeviceIdentity{}, err
-	}
-	return parseDeviceInfo(volume, answer)
-}
-
 func parseDeviceInfo(volume, answer string) (DeviceIdentity, error) {
 	if len(answer) > 4095 {
 		return DeviceIdentity{}, errors.New("data plane: oversized device-info")
@@ -420,7 +374,7 @@ func parseDeviceInfo(volume, answer string) (DeviceIdentity, error) {
 }
 
 // VolumeStatus parses the additive per-volume status without accepting extra fields.
-// Lifecycle operations use DeviceInfo, whose FirstEpoch and diskseq are authoritative.
+// The lifecycle uses the exact operation status, whose FirstEpoch and diskseq are authoritative.
 func (s ControlSocket) VolumeStatus(ctx context.Context, volume string) (DeviceIdentity, error) {
 	if !domain.ValidID(volume) {
 		return DeviceIdentity{}, errors.New("data plane: invalid volume id")
@@ -492,66 +446,6 @@ func canonicalBootUUID(s string) bool {
 		}
 	}
 	return s != "00000000-0000-0000-0000-000000000000"
-}
-
-// Attach tells the data plane how long this caller still waits, less answerMargin, so that it
-// ends the attach in time to answer with its cause rather than leave the caller with only its
-// own deadline (docs/issues/6).
-//
-// Retries keep these exact credentials. A newer epoch may have to wait for the old device's
-// ordinary metadata refresh, deposition and retirement; status cannot authorize adoption.
-func (s ControlSocket) Attach(ctx context.Context, volume string, token, handoff []byte) (string, error) {
-	if !domain.ValidID(volume) || len(token) == 0 || base64.StdEncoding.EncodedLen(len(token)) > 4096 || len(handoff) != captoken.HandoffLen {
-		return "", errors.New("data plane: valid volume, bounded token and 134-byte target handoff are required")
-	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout())
-	defer cancel()
-	line := "attach " + volume + " " + base64.StdEncoding.EncodeToString(token) + " " + base64.RawURLEncoding.EncodeToString(handoff)
-	for {
-		within := max(time.Until(s.deadline(ctx))-answerMargin, 0)
-		dev, err := s.command(ctx, fmt.Sprintf("%s %d", line, within.Milliseconds()))
-		if err == nil && !validUblkPath(dev) {
-			return "", deviceError{dev, "not a canonical ublk device path"}
-		}
-		if err == nil || !retryAttach(err) {
-			return dev, err
-		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", fmt.Errorf("data plane: attach wait ended: %w (last attempt: %v)", ctx.Err(), err)
-		case <-timer.C:
-		}
-	}
-}
-
-func retryAttach(err error) bool {
-	var reply controlError
-	if errors.As(err, &reply) {
-		reason := string(reply)
-		// #15 adds the validated volume prefix to these existing ambiguous replies.
-		if volume, rest, ok := strings.Cut(reason, ": "); ok && domain.ValidID(volume) {
-			reason = rest
-		}
-		return strings.Contains(reason, "has an existing device lifetime; retry this handoff only after that device stops") ||
-			reason == "existing target lifetime is no longer live" ||
-			reason == "already attaching" || strings.HasPrefix(reason, "no answer within ") ||
-			reason == "the node dropped the attach without an answer (see its log)"
-	}
-	var network net.Error
-	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-}
-
-func (s ControlSocket) Detach(ctx context.Context, volume string) error {
-	if !domain.ValidID(volume) {
-		return errors.New("data plane: invalid volume id")
-	}
-	_, err := s.command(ctx, "detach "+volume)
-	if err != nil && strings.Contains(err.Error(), "is not attached here") {
-		return nil
-	}
-	return err
 }
 
 func (s ControlSocket) Delete(ctx context.Context, volume string) error {

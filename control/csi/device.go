@@ -63,7 +63,6 @@ type openDevice interface {
 
 type deviceFS interface {
 	lstat(string) (deviceStat, error)
-	stat(string) (deviceStat, error)
 	readFile(string) ([]byte, error)
 	open(string) (openDevice, error)
 }
@@ -171,15 +170,4 @@ func (h HostMounter) pinDevice(path string, expected *DeviceIdentity) (*devicePi
 	}
 	keep = true
 	return &devicePin{path: path, rdev: st.rdev, fd: fd}, nil
-}
-
-func (h HostMounter) blockDevice(path string) (deviceNumber, error) {
-	st, err := h.deviceFS().stat(path)
-	if err != nil {
-		return deviceNumber{}, err
-	}
-	if !st.block() {
-		return deviceNumber{}, errors.New("target is not a block device")
-	}
-	return st.rdev, nil
 }

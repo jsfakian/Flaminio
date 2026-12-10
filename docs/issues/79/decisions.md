@@ -987,3 +987,54 @@ stays unset and `qualifyKubeletProfile` has no production caller until U7b's sta
   and below, `/sys`, `/run`, `/var/run`, `/var`, `/var/lib` or overlapping the kubelet root, so
   workloads needing those (other CSI node plugins, node-exporter-style agents) cannot coexist
   with this policy. Stated in admission.yaml's header and U7b's inventory bullet.
+
+## Startup, activation and deployment (U7b, part 1)
+
+Where the design and the bullets above are silent, U7b takes the narrowest fail-closed option.
+`control/csi/node.go` (`NewNode`), `control/cmd/flaminio-csi/main.go` and
+`deploy/csi/driver.yaml` activate the U6b lifecycle and the U6a controller together
+(79-U6a-R1-1, 79-U6b-1).
+
+- **79-U7b-1 (node startup, no legacy lifecycle):** `csi.NewNode` is the node plugin's only
+  constructor and the only production code that sets `Node.lifecycle`. Before any listener, in
+  order: `acquirePathBootstrap(--kubelet-root, --node-state-dir)`, `qualifyKubeletProfile` with
+  the in-cluster API client (`failover.InCluster`, now required in node mode; the same client
+  feeds the topology labels), `openStateStore`, then the lifecycle with the host primitives, the
+  control socket and the agent's metadata client. Any refusal releases what was acquired and the
+  command exits non-zero; nothing falls back. The bootstrap's flock and the store stay open for
+  the life of the process. The pre-#79 lifecycle is deleted, not kept behind a switch: the nil
+  branch, `Node.device` and its retained-credentials map, `checkMounted`, `unmount`, the
+  `Mounter` interface and `HostMounter`'s `FSType`/`Format`/`Mount`/`Unmount`/`IsMountPoint`/
+  `mountDevice`/`blockDevice`, `checkCapabilities`, and `Node.Meta`/`Node.Mounter`. The Node's
+  `Dataplane` narrows to `List` (NodeGetInfo) and `Delete` (tombstone sweep), and the control
+  socket client loses the name-only `Attach` (with its retry loop and remaining-time operand),
+  `Detach`, `Status` and `DeviceInfo`; the lifecycle uses only the operation-bound commands. A
+  `Node` built without `NewNode` (tests only) refuses all four volume RPCs `FailedPrecondition`.
+- **79-U7b-2 (controller):** `Controller.UseAuthority` and its ordinary `Attach(UnlessTarget)`
+  and no-profile branches are deleted rather than set true: every CreateVolume sends the create
+  profile and every ControllerPublish goes through `PrepareVolumeUse`. Tests that need an
+  Unknown volume create it through the metadata client as a pre-#79 controller did.
+- **79-U7b-3 (flags):** `--kubelet-root` (default `/var/lib/kubelet`), `--node-state-dir`
+  (default `/var/lib/kubelet/plugins/csi.flaminio.io/node-state`), `--kubelet-profile` and
+  `--kubelet-inventory`, the last two required with no default (an empty one refuses before the
+  bootstrap). The deployment's inventory is `/etc/flaminio/kubelet-inventory.json`, a read-only
+  hostPath file at the same path. `--node-id` stays the one node name: the metadata node, the
+  inventory's `node` and the Kubernetes Node (the DaemonSet passes `spec.nodeName`).
+- **79-U7b-4 (state directory mount):** the design's "mount the plugin directory separately at
+  that host path" is met through the kubelet root's mount, which already shows
+  `/var/lib/kubelet/plugins/csi.flaminio.io/node-state` at its host path; no second hostPath is
+  added. A hostPath mounted inside the Bidirectional kubelet root mount would be created under a
+  shared mount, so the container runtime's bind would propagate onto the host and stack there
+  on every plugin start. `/csi` stays the socket mount. Residual: the registrar and
+  liveness-probe sidecars, which mount `/csi` (the plugin directory), can reach `node-state`
+  (root 0700) as root; they are same-Pod images the administrator deploys.
+- **79-U7b-5 (admission fit):** the node DaemonSet's Pods are exactly the policy's `nodePod`
+  (flaminio-system, service account flaminio-csi-node, controller owner reference to DaemonSet
+  flaminio-csi-node, created by the DaemonSet controller); privileged, hostPaths and the
+  Bidirectional kubelet root are allowed only there. The controller and failover Deployments
+  pass as tenants (emptyDir and Secret volumes only, all capabilities dropped). The failover
+  Deployment's commented-out manual-lockout-v1 hostPath mounts (#82) would be denied; enabling
+  that authority needs its config and proofs from another volume source, which the operator
+  notes must say.
+- **79-U7b-6 (publication table):** verified: `checkPublication` runs in `publishOwned`, now the
+  only NodePublishVolume path (79-U6a-3).
