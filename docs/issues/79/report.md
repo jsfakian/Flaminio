@@ -1187,3 +1187,17 @@ clear.
 |---|---|---|---|---|---|
 | U7b-A | code+security | `2504fea` | `3139bb8b8208279ef3a498308f9a51e7642a23b4` | `control/` | **clear** (Nits only) |
 | U7b-B | code+security | `2504fea` | `3139bb8b8208279ef3a498308f9a51e7642a23b4` | deploy, scripts, docs, Makefile, README | complete; open B1–B4 |
+
+### U7b review round 2 — both focuses, both parts, incremental
+
+Range `1df338e..9ef9ba455b32513076e5d42a92a9198897eaa6fa`. Sonnet, medium. B1–B4 and the Nits
+closed: the stream reader has no false pass; the sender's regexes match `domain.idPattern`,
+`valid_operation` and `canonical_boot` (the daemon is stricter on all-zero and zero values,
+which is harmless); the drain filter's fields and the raw-block bind's FSROOT are right; the
+harness's namespace check applies on the root-without-sudo path. New: Nits only. R2-1 taken
+(the drain filter also matches a `/dev/ublkbN[/sub]` bind); R2-2 and R2-3 (line wrapping) not
+taken. **Clear.**
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U7b | code+security | `2504fea` | `9ef9ba455b32513076e5d42a92a9198897eaa6fa` | all U7b files | **clear** |

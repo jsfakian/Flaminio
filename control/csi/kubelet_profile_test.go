@@ -1165,7 +1165,7 @@ func TestUpgradeNotesInventoryFlagsAndSocketLines(t *testing.T) {
 
 	// The drain gate names the driver's attacher and Flaminio's device nodes (79-U7b-R1-2).
 	if !strings.Contains(doc, `@.spec.attacher=="`+DriverName+`"`) || !strings.Contains(string(control), `format!("ok /dev/ublkb{id}")`) ||
-		!strings.Contains(doc, `$1 ~ /^\/dev\/ublkb[0-9]+$/ || $2 ~ /^\/ublkb[0-9]+$/`) {
+		!strings.Contains(doc, `$1 ~ /^\/dev\/ublkb[0-9]+(\[|$)/ || $2 ~ /^\/ublkb[0-9]+$/`) {
 		t.Error("the drain gate's VolumeAttachment attacher or device filter differs from the driver's")
 	}
 	// The render line fills every placeholder of driver.yaml (79-U7b-R1-4).

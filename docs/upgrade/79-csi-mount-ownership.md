@@ -150,7 +150,7 @@ for i in json.load(sys.stdin)["items"]:
    nothing:
 
    ```bash
-   findmnt -rn -v -o SOURCE,FSROOT,TARGET | awk '$1 ~ /^\/dev\/ublkb[0-9]+$/ || $2 ~ /^\/ublkb[0-9]+$/'
+   findmnt -rn -v -o SOURCE,FSROOT,TARGET | awk '$1 ~ /^\/dev\/ublkb[0-9]+(\[|$)/ || $2 ~ /^\/ublkb[0-9]+$/'
    ```
 
    A filesystem volume's stage and publications are mounts whose source is `/dev/ublkbN`. A

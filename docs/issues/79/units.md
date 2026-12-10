@@ -21,7 +21,7 @@ Completed coverage carries forward through later integration; no aggregate re-re
 | U6a | Capability normalization and controller create/profile/prepare integration | S1/S3–S5; immutable profile identity, supported single-node mode table and target placement | complete: independent tests; R1 records; code/security R2 clear; controller flag off until U7b |
 | U6b | Complete coherent node stage/publish/unpublish/unstage recovery and consumed Go operation clients | S1–S8; every crash boundary, one-shot format, exact retry/cleanup and readonly-block interim refusal | complete: independent tests; code/security loop 5 rounds + one user-approved record round, clear; lifecycle unset until U7b, which activates all four RPCs together |
 | U7a | Production kubelet-profile/inventory/live API validation, exact mapping and admission/RBAC policy | Accepted cleanup appendix; qualified v1.35.0, protected identities, minimum read-only API scope | complete: independent tests (I1, I2 fixed); code/security R3 clear; not wired until U7b |
-| U7b | CLI/startup/deployment activation, shipped CSI image/owned-loop conformance harness and release documentation | Complete profile and lifecycle wiring before activation; image/admission evidence, upgrade/lab/help/ADR records | pending |
+| U7b | CLI/startup/deployment activation, shipped CSI image/owned-loop conformance harness and release documentation | Complete profile and lifecycle wiring before activation; image/admission evidence, upgrade/lab/help/ADR records | complete: independent tests (I1 fixed); code/security R2 clear; harness, admission integration and qualified-node deployment not run (lab pending) |
 
 ## Integration constraints
 
