@@ -1005,3 +1005,20 @@ publish retry, but open through NodeUnpublish. New: 1 Medium, 1 Nit. Not clear.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6b | code+security | `1756cb7` | `0c0242b351cd612bf17449de60c7ec06bc665481` | all U6b files and tests | complete; open R3-1 |
+
+### U6b review round 4 — both focuses, incremental
+
+Range `0c0242b..99dd885d230c12c3a5a1414fbaabb2c19b98f509` (round-3 fix). Sonnet, medium. R3-1
+closed (each new test fails with the check reverted; nothing is written before the check on any
+path; previous-boot, ended-lifetime and reappearing-mount behaviour unchanged; the double status
+query is harmless); Nit R3-2 closed. New: 1 Low, 1 Nit.
+
+- **R4-1 (Low):** no operator procedure for the "quiesced reconciliation is required" refusal.
+  Fixed as a record: a binding U7b release-note item in units.md (unmount in that namespace or
+  end the device lifetime, then retry).
+- **Nit R4-2:** no stage variant of the ended-lifetime, nothing-mounted case (shared code path
+  with the tested publication case); not taken.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6b | code+security | `1756cb7` | `99dd885d230c12c3a5a1414fbaabb2c19b98f509` | all U6b files and tests | complete; R4-1 fixed in units.md, pending round 5 |

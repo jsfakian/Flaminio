@@ -61,4 +61,11 @@ Completed coverage carries forward through later integration; no aggregate re-re
   (79-U6a-R1-3): non-allowlisted mount flags such as `discard`, `ro`+`rw`, two atime modes, `rw`
   under readonly, any `volume_mount_group`, mixed block/filesystem requests.
 
+- U7b's operator and release notes name the way out of the other-namespace refusal
+  (79-U6b-10, R2-1, R3-1, R4-1): when NodeUnpublish or NodeUnstage keeps returning
+  FailedPrecondition "quiesced reconciliation is required" for a current-boot record from
+  another mount namespace whose device lifetime is still live, unmount the volume in that
+  namespace or end the device lifetime (detach it through the daemon), then retry; the next
+  call retires the record because nothing is mounted and the lifetime has ended.
+
 Progress, test evidence, findings and exact review checkpoints are recorded in `report.md`.
