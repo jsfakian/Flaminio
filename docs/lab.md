@@ -128,7 +128,7 @@ All of it is idempotent, and everything Flaminio-specific is named or tagged `fl
 | `pki-issue` | In the VMs: keys and certificates in `/etc/flaminio/pki` (root only). On the workstation: the two lab CAs and the token key in `.lab/pki` | Delete the directories |
 | `etcd-up` | In the VMs: etcd in `/usr/local/bin`, `flaminio-etcd.service`, data in `/var/lib/flaminio-etcd` | `make etcd-down`; `lab.sh etcd wipe cluster` with `CONFIRM=yes` deletes the data |
 | `meta-up` | In the VMs: `/usr/local/bin/flaminio-meta`, `flaminio-meta.service` | `make meta-down` |
-| `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io apt source, keyring and pin, and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
+| `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io keyring and apt pin (its apt source only while the packages install), and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
 
 `net-setup` makes the tagged rules exactly the configured set: it removes every `flaminio-lab`
 rule, then adds them again. The rules are **not persistent**: after a server reboots, run
@@ -433,9 +433,8 @@ The day-to-day lab control plane remains fl-w (`make k8s-up` below). The demo st
 whose kubelet the CSI node plugin refuses (#79): on the demo, Flaminio volumes cannot be
 staged or published. Its agents on fl-a and fl-b cannot share the VMs with the lab's kubeadm
 cluster, so run `CONFIRM=yes make k8s-uninstall` before `make demo-up`; afterwards,
-`make demo-down`, then `CONFIRM=yes make k8s-uninstall` (which also removes the demo's k3s
-agents) and `make k8s-up`. `RESTORE_LAB_K8S=1 make demo-down` restores the old k3s layout on
-fl-w, not the kubeadm lab.
+`RESTORE_LAB_K8S=1 make demo-down`, which runs `CONFIRM=yes make k8s-uninstall` (removing the
+demo's k3s agents) and then `make k8s-up`, restoring the kubeadm lab.
 
 ## Kubernetes (upstream v1.35.0, kubeadm)
 
@@ -458,7 +457,8 @@ the overlay (`make mesh-up`). Layout:
   listens on 127.0.0.1:2379/2380 only, beside the metadata etcd on 10.77.0.3:2379/2380, and keeps
   its data in `/var/lib/etcd` (the metadata etcd's is `/var/lib/flaminio-etcd`).
 - **Workers fl-a and fl-b** (`kubeadm join`, with a bootstrap token valid one hour, made for each
-  `k8s-up`), labelled `flaminio.io/storage=true`. Each Node's name is its VM's name, which is
+  `k8s-up`, passed to each worker over ssh's stdin into a root-only file, and deleted, with the
+  one `kubeadm init` made, once the workers have joined), labelled `flaminio.io/storage=true`. Each Node's name is its VM's name, which is
   also its Flaminio node id and the CSI node plugin's `--node-id`.
 - **Addresses:** every node address is its overlay address. The API server listens only on
   10.77.0.3:6443, and flannel's VXLAN runs over `wg0`, so pod traffic between the servers is
@@ -474,8 +474,18 @@ the overlay (`make mesh-up`). Layout:
   package against the signed index; the signing key must have `KUBERNETES_APT_KEY_FPR`);
   containerd and runc from their releases, checked against `CONTAINERD_SHA256` and
   `RUNC_SHA256`; flannel's `kube-flannel.yml` checked against `FLANNEL_SHA256`, with one
-  checked edit (`--iface=wg0`). The control-plane images come from registry.k8s.io at kubeadm's
-  versions for v1.35.0.
+  checked edit (`--iface=wg0`). The control-plane images (registry.k8s.io, kubeadm's for
+  v1.35.0) and flannel's (`ghcr.io/flannel-io`, as its pinned manifest names them) are pinned
+  by tag, not by digest: the registry decides what a tag pulls.
+- **The apt key expires.** pkgs.k8s.io's signing key (`KUBERNETES_APT_KEY_FPR`) expires on
+  2026-12-29 unless the project extends it. Its source,
+  `/etc/apt/sources.list.d/flaminio-kubernetes.list`, exists only while `k8s-up` installs the
+  packages (it refreshes that source alone, then removes it), so the VMs' other `apt-get update`s
+  never read it, and a `k8s-up` on VMs whose packages are already installed and held fetches
+  nothing. After the expiry, a fresh install fails at that refresh: if the project extended the
+  key (same fingerprint), rerun `make k8s-up`, which downloads it again; if it published a new
+  key, check its fingerprint against [the Kubernetes documentation](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/)
+  and set `KUBERNETES_APT_KEY_FPR` in `scripts/lab.conf` (a decision in docs/issues/79).
 - **Kubelet inventory:** `k8s-up` (and `make k8s-inventory`, and every `csi-deploy`) checks that
   fl-a's and fl-b's Nodes report kubelet `v1.35.0`, then runs `scripts/guest/kubelet-inventory.sh`
   on each. It writes `/etc/flaminio/kubelet-inventory.json` (root, 0644; the
@@ -488,8 +498,9 @@ the overlay (`make mesh-up`). Layout:
 - **k3s:** `k8s-up` refuses a VM where k3s is installed (an older lab's, or the demo's agents):
   `CONFIRM=yes make k8s-uninstall` removes it, with k3s's own uninstallers.
 
-`make k8s-uninstall` refuses while a Flaminio device is mounted under `/var/lib/kubelet`
-(`make csi-undeploy` first). It runs `kubeadm reset`, then removes what `k8s-up` installed and
+`make k8s-uninstall` first checks every VM, read-only, and refuses before touching any while a
+Flaminio device is mounted under `/var/lib/kubelet` on one (`make csi-undeploy` first). It runs
+`kubeadm reset` (its output is shown if it fails, as is a failing k3s uninstaller's), then removes what `k8s-up` installed and
 what reset leaves: the packages and their apt source, containerd, runc and their configuration,
 `/etc/kubernetes`, `/var/lib/kubelet` (the CSI node plugin's private state with it), the API
 server's `/var/lib/etcd`, containerd's images, the CNI configuration, flannel's interfaces and

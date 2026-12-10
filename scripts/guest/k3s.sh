@@ -6,6 +6,21 @@
 #   server  K3S_VERSION, NODE_IP
 #   agent   K3S_VERSION, NODE_IP, SERVER_IP, TOKEN
 config=/etc/rancher/k3s/config.yaml
+kubelet=/usr/bin/kubelet
+kubernetes=/etc/kubernetes
+# KUBELET_BIN and KUBERNETES_DIR override these only under FLAMINIO_SCRIPT_TEST=1
+# (scripts/tools/lab-kubernetes-test.sh).
+if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
+    kubelet=${KUBELET_BIN:-$kubelet} kubernetes=${KUBERNETES_DIR:-$kubernetes}
+fi
+
+# The lab's kubeadm cluster (kubeadm.sh) holds the same ports, interfaces and tool names.
+no_kubeadm() {
+    [[ ! -e $kubelet && ! -e $kubernetes ]] ||
+        die "the lab's Kubernetes (kubeadm) is installed here: remove it first (CONFIRM=yes make k8s-uninstall)"
+    [[ $(systemctl show -p LoadState --value kubelet 2>/dev/null) == not-found ]] ||
+        die "the kubelet unit exists here: remove the lab's Kubernetes first (CONFIRM=yes make k8s-uninstall)"
+}
 
 # The install script of the pinned release (not get.k3s.io's latest); it checks the binary
 # against the release's sha256 list.
@@ -26,6 +41,7 @@ unit() { if [[ -e /etc/systemd/system/k3s-agent.service ]]; then echo k3s-agent;
 
 server() {
     : "${K3S_VERSION:?}" "${NODE_IP:?}"
+    no_kubeadm
     sudo install -d /etc/rancher/k3s
     # The witness runs the control plane and no workloads: it holds no volume data.
     sudo tee "$config" >/dev/null <<EOF
@@ -50,6 +66,7 @@ EOF
 
 agent() {
     : "${K3S_VERSION:?}" "${NODE_IP:?}" "${SERVER_IP:?}" "${TOKEN:?}"
+    no_kubeadm
     sudo install -d /etc/rancher/k3s
     sudo tee "$config" >/dev/null <<EOF
 node-ip: $NODE_IP

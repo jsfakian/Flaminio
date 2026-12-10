@@ -1266,7 +1266,15 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   `KUBERNETES_APT_KEY_FPR` (DE15B144…9A296436). The key expires 2026-12-29 unless the project
   extends it (same fingerprint); a new key needs a new pin. Verified on 2026-12-10: the deb's
   `/usr/bin/kubelet` is byte-identical to `dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubelet`,
-  whose published SHA-256 is `KUBELET_SHA256`.
+  whose published SHA-256 is `KUBELET_SHA256`. *Amended (review KR1-2):* so that the key's
+  expiry never breaks the VMs' other `apt-get update`s (wg.sh, provision.sh, bench-reads.sh,
+  host_prereqs), `flaminio-kubernetes.list` exists only during the install: written, refreshed
+  alone (`-o Dir::Etc::sourcelist=<list> -o Dir::Etc::sourceparts=- -o
+  APT::Get::List-Cleanup=0`), and removed once the packages are installed and held, or when that
+  fails. host_prereqs removes a list an older run left before the system's refresh. When every
+  package is already installed and held at its pin (`dpkg-query` status `hi`, version), nothing
+  is fetched, so `k8s-up` on an installed lab keeps working after the expiry; docs/lab.md says
+  what to do for a fresh install then.
 - **79-U7b-K-2 (runtime):** containerd 2.3.8 (the 2.3 LTS line, which containerd recommends for
   Kubernetes 1.35) and runc v1.5.3 (containerd 2.3.8's tested runc), from their GitHub releases,
   checked against SHA-256 sums pinned in `lab.conf` (cross-checked with the releases' published
@@ -1294,7 +1302,14 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   file that is removed afterwards, not on a command line. Each Node's name is its VM's name, set
   explicitly: the Flaminio node id, the CSI `--node-id` (`spec.nodeName`) and the inventory's
   `node` are the same string. The token and hash are validated in lab.sh before they reach a
-  remote shell.
+  remote shell. *Amended (review KR1-3):* they no longer travel as `TOKEN=`/`CA_HASH=` words on
+  the ssh and `env` command lines: lab.sh writes "TOKEN CA_HASH" over ssh's stdin into the
+  root-only `/run/flaminio-kubeadm-join` (`sudo install -m 600 /dev/stdin`; tmpfs), which
+  `kubeadm.sh agent` reads once, removes before anything else, and validates. After the last
+  join, `kubeadm.sh token-delete` on fl-w deletes every bootstrap token by its id (the public
+  half), `k8s-up`'s and the one `kubeadm init` always makes (kubeadm defaults an empty
+  `bootstrapTokens` to one token, and its `bootstrap-token` phase is needed for joins). A join
+  that fails leaves its token to expire within the hour.
 - **79-U7b-K-5 (CNI):** flannel v0.28.11, the release's `kube-flannel.yml` checked against a
   pinned SHA-256, with one checked edit (`--iface=wg0` after `--kube-subnet-mgr`), and the pod
   CIDR 10.244.0.0/16, its default, so no other edit. Chosen over kube-router and others as the
@@ -1345,10 +1360,39 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   The data disk, the metadata etcd (`/var/lib/flaminio-etcd`), `flaminio-meta`, the node units
   and the rest of `/etc/flaminio` are never touched.
 - **79-U7b-K-10 (demo and confirmations):** the demo (`scripts/demo/*`, Lima k3s) is unchanged
-  and stays on k3s, which the node plugin refuses; it needs `k8s-uninstall` first, and its
-  `RESTORE_LAB_K8S=1` restores the old k3s layout, not the kubeadm lab (docs/lab.md, demo.md).
+  and stays on k3s, which the node plugin refuses; it needs `k8s-uninstall` first. *Amended
+  (review KR1-1):* `RESTORE_LAB_K8S=1 make demo-down` restores the kubeadm lab: after the demo's
+  namespaces and marker go, `scripts/demo/reset.sh` runs `CONFIRM=yes lab.sh k8s uninstall`
+  (fl-a, fl-b and fl-w: the demo's k3s agents, any k3s left on fl-w, any kubeadm state; the
+  variable is the confirmation) and then `lab.sh k8s up`, so the separate k8s-uninstall step
+  after demo-down is gone from docs/lab.md and demo.md.
   `confirm.sh`'s "nothing can sweep" check now also requires the `kubelet` unit to be absent or
   inactive and disabled, as for k3s.
+
+### Lab Kubernetes review fixes (review KR1)
+
+- **79-U7b-K-11 (uninstall: checks before removal, closed on errors, visible failures):**
+  `k8s-uninstall` first runs the read-only `kubeadm.sh mounts` on fl-a, fl-b and fl-w and refuses
+  before touching any VM if one has a Flaminio device mounted under `/var/lib/kubelet`. Every
+  mount guard reads `findmnt`'s whole output first and refuses if findmnt fails (a failing
+  findmnt, or SIGPIPE under `grep -q` with pipefail, used to read as "nothing mounted"). A
+  failing `kubeadm reset` refuses with the last 40 lines of its output on stderr; a failing k3s
+  uninstaller prints the same and a WARNING, and the uninstall goes on (k8s-up refuses a VM
+  where k3s remains). Each iptables table is saved whole before the filtered restore, so a
+  failing save restores nothing; `/etc/rancher/k3s` is removed with `--one-file-system` like
+  the rest. The iptables filter (`kube_rules_filter`) and kubeadm init's configuration
+  (`init_config`) are functions, so `lab-kubernetes-test.sh` checks them offline, with the
+  uninstall run against a fake VM whose sudo records instead of running.
+- **79-U7b-K-12 (k3s refuses the kubeadm lab):** `k3s.sh server` and `agent` refuse where
+  `/usr/bin/kubelet` or `/etc/kubernetes` exists or the `kubelet` unit is loaded, as kubeadm.sh's
+  `no_k3s` does for k3s: `CONFIRM=yes make k8s-uninstall` first.
+- **79-U7b-K-13 (the demo's kubeconfig):** `k8s-uninstall` keeps `.lab/kubeconfig` while the
+  demo is active (`.lab/demo/active`): it is then the Lima API server's, not the lab's.
+- **79-U7b-K-14 (review nits):** host_prereqs applies only `/etc/sysctl.d/90-flaminio-k8s.conf`
+  (`sysctl -p`), not every sysctl file; kubelet-inventory.sh fsyncs the temporary inventory
+  before the rename and the directory after it; `CSI_ADMISSION_EXEMPTIONS` set but empty means
+  no exemption (`${VAR=default}` in lab.conf); the control-plane and flannel images are pinned by
+  tag, not digest (docs/lab.md), as kubeadm and flannel's pinned manifest name them.
 
 ### Admission harness review fixes
 

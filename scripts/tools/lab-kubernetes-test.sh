@@ -4,9 +4,15 @@
 #   unit, /proc and client certificate: its canonical JSON, and a refusal, with nothing
 #   written, for every mismatch;
 # - guest/kubeadm.sh's refusals before any privileged step (sudo is a stub that fails the case);
+#   its uninstall, with sudo recording instead of running: what it removes, the mount guards
+#   failing closed, the output of a failing kubeadm reset or k3s uninstaller; its iptables
+#   filter and its kubeadm init configuration;
+# - guest/k3s.sh's refusal on a VM with the lab's kubeadm;
 # - lab.sh's k8s and CSI install helpers, extracted from lab.sh, against fake VMs: argument
-#   validation, the join token's form, the kubelet version gate, the admission exemptions and
-#   the planned-workload filter.
+#   validation, the join token's form and path, the kubelet version gate, the uninstall's mount
+#   check, the admission exemptions, the planned-workload filter, the install's order and the
+#   undeploy's;
+# - demo/reset.sh's RESTORE_LAB_K8S=1, in a copy of scripts/ with a fake lab.sh.
 # Run by `make lint`.
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
     echo "lab-kubernetes-test: needs bash >= 4.4 (found $BASH_VERSION); skipped"
@@ -33,9 +39,17 @@ fail() {
 mkdir -p "$t/bin"
 # sudo runs its command; install drops -o/-g (the test is not root); systemctl and pgrep answer
 # from the case's state.
+# A command listed in sudo-allow runs; with no-sudo any other fails the case; with
+# sudo-record it is recorded, and runs only if it is one of the case's fakes (under $STATE).
 cat >"$t/bin/sudo" <<'STUB'
 #!/usr/bin/env bash
+[[ ! -e $STATE/sudo-allow ]] || ! grep -qxF -- "$*" "$STATE/sudo-allow" || exec "$@"
 [[ ! -e $STATE/no-sudo ]] || { echo "sudo $*" >>"$STATE/sudo.log"; exit 99; }
+if [[ -e $STATE/sudo-record ]]; then
+    echo "$*" >>"$STATE/sudo.log"
+    [[ $1 != "$STATE"/* ]] || exec "$@"
+    exit 0
+fi
 exec "$@"
 STUB
 cat >"$t/bin/install" <<'STUB'
@@ -62,10 +76,31 @@ cat >"$t/bin/pgrep" <<'STUB'
 [[ $* == "-x kubelet" ]] || exit 2
 [[ -s $STATE/pgrep ]] && cat "$STATE/pgrep"
 STUB
+# findmnt fails if the case says so: always (findmnt-fail), or for the plain TARGET listing
+# only (findmnt-fail-target).
 cat >"$t/bin/findmnt" <<'STUB'
 #!/usr/bin/env bash
-cat "$STATE/mounts" 2>/dev/null || true
+[[ ! -e $STATE/findmnt-fail ]] || exit 1
+[[ ! -e $STATE/findmnt-fail-target || $* != "-rn -o TARGET" ]] || exit 1
+if [[ $* == "-rn -o TARGET" ]]; then
+    awk '{print $NF}' "$STATE/mounts" 2>/dev/null || true
+else
+    cat "$STATE/mounts" 2>/dev/null || true
+fi
 STUB
+# sync records what it synced, and whether it existed then.
+cat >"$t/bin/sync" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 != -- ]] || shift
+if [[ -f $1 ]]; then echo "file ${1##*/}"; elif [[ -d $1 ]]; then echo "dir $1"; else echo "missing $1"; fi >>"$STATE/sync.log"
+STUB
+# No package and no interface on the fake VM.
+printf '#!/bin/sh
+exit 0
+' >"$t/bin/dpkg-query"
+printf '#!/bin/sh
+exit 1
+' >"$t/bin/ip"
 chmod +x "$t/bin"/*
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -keyout "$t/k.pem" -out "$t/node.pem" \
@@ -128,6 +163,9 @@ else
     [[ $out == "$want" ]] || fail "inventory printed '$out', want '$want'"
     [[ $(cat "$f") == "$want" && $(wc -c <"$f") == $((${#want} + 1)) ]] || fail "inventory file is not the line and one newline"
     [[ $(stat -c '%a %h' "$f") == "644 1" ]] || fail "inventory mode and links: $(stat -c '%a %h' "$f")"
+    # Synced while still the temporary file, then its directory after the rename.
+    [[ $(sed 's/[0-9]*$//' "$s/sync.log" 2>/dev/null) == "file .kubelet-inventory.json."$'\n'"dir $s/root/etc/flaminio" ]] ||
+        fail "inventory not synced before its rename and after: $(tr '\n' ';' <"$s/sync.log" 2>/dev/null)"
     # The canonical JSON control/csi/kubelet_profile.go requires: re-encoding the parsed fields
     # in that order, without spaces, gives the same bytes.
     python3 -I -c 'import json, sys
@@ -189,16 +227,23 @@ case_; args /usr/bin/kubelet "--config=$s/kubelet/config.yaml" --root-dir=/var/l
 
 # --- kubeadm.sh: refusals before any privileged step ---
 
+# kubeadm.sh ACTION, as run_on_vm runs it, with no-sudo (or sudo-record, if the case made it);
+# the join token file holds "$tok CA_HASH", and reading and removing it are allowed.
 kubeadm() {
     cat "$guest/common.sh" "$guest/kubeadm.sh" >"$t/script"
     rc=0
-    touch "$s/no-sudo"
+    [[ -e $s/sudo-record ]] || touch "$s/no-sudo"
     rm -f "$s/sudo.log"
-    env PATH="$t/bin:$PATH" STATE="$s" KUBERNETES_VERSION="${kv-v1.35.0}" KUBERNETES_CNI_VERSION=1.8.0 \
+    mkdir -p "$s/k3sbin"
+    printf '%s sha256:%s\n' "${tok-abcdef.0123456789abcdef}" "$(printf '%064d' 3)" >"$s/join"
+    printf 'cat %s\nrm -f %s\n' "$s/join" "$s/join" >"$s/sudo-allow"
+    env PATH="$t/bin:$PATH" STATE="$s" FLAMINIO_SCRIPT_TEST=1 KUBEADM_BIN="$s/kubeadm" K3S_BIN_DIR="$s/k3sbin" \
+        JOIN_FILE="$s/join" KUBERNETES_VERSION="${kv-v1.35.0}" KUBERNETES_CNI_VERSION=1.8.0 \
         KUBERNETES_APT_KEY_FPR=DE15B14486CD377B9E876E1A234654DA9A296436 CONTAINERD_VERSION=2.3.8 \
         CONTAINERD_SHA256="$(printf '%064d' 1)" RUNC_VERSION=v1.5.3 RUNC_SHA256="$(printf '%064d' 2)" \
-        NODE_NAME="${kn-fl-a}" NODE_IP="${kip-10.77.0.1}" SERVER_IP=10.77.0.3 TOKEN="${tok-abcdef.0123456789abcdef}" \
-        CA_HASH="sha256:$(printf '%064d' 3)" bash "$t/script" "$@" >/dev/null 2>"$t/err" || rc=$?
+        NODE_NAME="${kn-fl-a}" NODE_IP="${kip-10.77.0.1}" SERVER_IP=10.77.0.3 \
+        bash "$t/script" "$@" >/dev/null 2>"$t/err" || rc=$?
+    rm -f "$s/sudo-allow"
 }
 kubeadm_refused() {
     if ((rc == 0)) || ! grep -qE -- "$2" "$t/err"; then
@@ -215,6 +260,16 @@ kn='fl-a;id' kubeadm agent; kubeadm_refused "node name with a semicolon" "invali
 kip=10.77.0.256 kubeadm server; kubeadm_refused "invalid address" "invalid node address"
 tok='abcdef.0123456789abcdef --x' kubeadm agent; kubeadm_refused "token with more words" "invalid join token"
 tok='ABCDEF.0123456789abcdef' kubeadm agent; kubeadm_refused "token with capitals" "invalid join token"
+[[ ! -e $s/join ]] || fail "kubeadm.sh agent: an invalid join token file was left"
+# No token file: refused (the harness writes one; this case runs without it).
+rm -f "$s/join" "$s/sudo.log"
+printf 'cat %s\n' "$s/join" >"$s/sudo-allow"
+cat "$guest/common.sh" "$guest/kubeadm.sh" >"$t/script"
+rc=0
+env PATH="$t/bin:$PATH" STATE="$s" FLAMINIO_SCRIPT_TEST=1 JOIN_FILE="$s/join" NODE_NAME=fl-a NODE_IP=10.77.0.1 \
+    SERVER_IP=10.77.0.3 bash "$t/script" agent >/dev/null 2>"$t/err" || rc=$?
+rm -f "$s/sudo-allow"
+kubeadm_refused "agent without a join token file" "no join token"
 echo loaded >"$s/k3s-agent.LoadState"
 kubeadm server; kubeadm_refused "a k3s agent installed" "remove k3s first"
 rm "$s/k3s-agent.LoadState"
@@ -224,6 +279,250 @@ echo "udev /ublkb0 /var/lib/kubelet/pods/u/volumeDevices/kubernetes.io~csi/pv" >
 kubeadm uninstall; kubeadm_refused "uninstall under a raw-block publication" "Flaminio volume is mounted"
 rm "$s/mounts"
 kubeadm bogus; kubeadm_refused "unknown action" "usage"
+
+# The mount check alone: read-only, and closed when findmnt fails.
+kubeadm mounts
+((rc == 0)) || fail "kubeadm.sh mounts with nothing mounted: exit $rc ($(tail -1 "$t/err"))"
+[[ ! -e $s/sudo.log ]] || fail "kubeadm.sh mounts: privileged: $(head -1 "$s/sudo.log")"
+echo "/dev/ublkb7[/x] / /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pv/mount" >"$s/mounts"
+kubeadm mounts; kubeadm_refused "mounts under a volume" "Flaminio volume is mounted"
+rm "$s/mounts"
+touch "$s/findmnt-fail"
+kubeadm mounts; kubeadm_refused "mounts when findmnt fails" "findmnt failed"
+kubeadm uninstall; kubeadm_refused "uninstall when findmnt fails" "findmnt failed"
+rm "$s/findmnt-fail"
+
+# --- kubeadm.sh uninstall, with sudo recording instead of running ---
+
+# uninstall on a fresh fake VM (neither k3s nor kubeadm unless the case adds them).
+uninstall_case() {
+    fresh
+    rm -f "$s/no-sudo"
+    touch "$s/sudo-record"
+    mkdir -p "$s/k3sbin"
+}
+# The last uninstall (with sudo recording) refused, saying PATTERN.
+uninstall_refused() {
+    if ((rc == 0)) || ! grep -qE -- "$2" "$t/err"; then
+        fail "uninstall: $1: exit $rc, said '$(tail -1 "$t/err")'; want a refusal matching '$2'"
+    fi
+}
+uninstall_case
+kubeadm uninstall
+if ((rc != 0)); then
+    fail "uninstall with neither k3s nor kubeadm: exit $rc ($(tail -1 "$t/err"))"
+else
+    grep -qE 'reset|uninstall\.sh' "$s/sudo.log" && fail "uninstall with neither k3s nor kubeadm: ran $(grep -E 'reset|uninstall\.sh' "$s/sudo.log")"
+    grep -qx 'rm -f .* /etc/flaminio/kubelet-inventory.json' "$s/sudo.log" || fail "uninstall: the kubelet inventory not removed"
+    grep -qx 'rm -rf --one-file-system /etc/kubernetes /var/lib/kubelet /var/lib/etcd .*' "$s/sudo.log" ||
+        fail "uninstall: kubeadm's state not removed"
+    # What it removes: never Flaminio's state, a disk, or /etc/flaminio beyond the inventory;
+    # rm -r only within one filesystem.
+    rms=$(grep -E '^(rm|rmdir) ' "$s/sudo.log")
+    bad=$(tr ' ' '\n' <<<"$rms" | grep -E '^/var/lib/flaminio|^/dev/|^/etc/flaminio' | grep -vx /etc/flaminio/kubelet-inventory.json)
+    [[ -z $bad ]] || fail "uninstall removes $(tr '\n' ' ' <<<"$bad")"
+    grep -E '^rm -[a-z]*r' <<<"$rms" | grep -v -- --one-file-system && fail "uninstall: rm -r across filesystems"
+fi
+# The same, in the script's text: uninstall's rm and findmnt lines (continuations joined).
+awk '/^uninstall\(\) \{/ {on = 1} on && /^}/ {on = 0} on' "$guest/kubeadm.sh" | sed -e ':a' -e '/\\$/N; s/\\\n//; ta' |
+    grep -E '(^|[^a-z])(rm|rmdir|findmnt) ' >"$t/rm-lines"
+[[ -s $t/rm-lines ]] || fail "uninstall: no rm line found in kubeadm.sh"
+if grep -E '/var/lib/flaminio|data_disk|/dev/[a-z]|\$disk|/etc/flaminio' "$t/rm-lines" | grep -vE '/dev/null' |
+    grep -v '/etc/flaminio/kubelet-inventory.json$'; then
+    fail "uninstall's rm or findmnt lines name Flaminio's state or a disk (above)"
+fi
+
+# A failing kubeadm reset: refused, with its output.
+uninstall_case
+printf '#!/bin/sh\necho "reset: diagnostic 4711" >&2\nexit 1\n' >"$s/kubeadm"
+chmod +x "$s/kubeadm"
+kubeadm uninstall
+uninstall_refused "a failing kubeadm reset" "kubeadm reset failed"
+grep -q 'reset: diagnostic 4711' "$t/err" || fail "a failing kubeadm reset: its output not shown"
+grep -q '^rm -rf --one-file-system /etc/kubernetes' "$s/sudo.log" && fail "a failing kubeadm reset: state removed anyway"
+# A failing k3s uninstaller: its output, a warning, and the rest goes on.
+uninstall_case
+printf '#!/bin/sh\necho "k3s: diagnostic 4712"\nexit 1\n' >"$s/k3sbin/k3s-agent-uninstall.sh"
+chmod +x "$s/k3sbin/k3s-agent-uninstall.sh"
+kubeadm uninstall
+((rc == 0)) || fail "a failing k3s uninstaller: exit $rc ($(tail -1 "$t/err"))"
+grep -q 'k3s: diagnostic 4712' "$t/err" || fail "a failing k3s uninstaller: its output not shown"
+grep -q 'WARNING:.*k3s-agent-uninstall.sh failed' "$t/err" ||
+    fail "a failing k3s uninstaller: no output or warning ($(tr '\n' ';' <"$t/err"))"
+# A mount left under the kubelet root after reset, and findmnt failing then: refused.
+uninstall_case
+echo "tmpfs / /var/lib/kubelet/pods/u/volumes/kubernetes.io~projected/token" >"$s/mounts"
+kubeadm uninstall
+uninstall_refused "a mount left after reset" "mounts remain under /var/lib/kubelet"
+uninstall_case
+touch "$s/findmnt-fail-target"
+kubeadm uninstall
+uninstall_refused "findmnt failing after reset" "findmnt failed"
+grep -q '^rm -rf --one-file-system /etc/kubernetes' "$s/sudo.log" && fail "findmnt failing after reset: state removed anyway"
+
+# Extract a function from a script: its definition line to its closing brace.
+extract_from() {
+    awk -v f="$2() {" '
+        index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
+        on { print; if ($0 == "}") on = 0 }' "$1"
+}
+
+# The pkgs.k8s.io source: refreshed alone, removed once the packages are held (or the install
+# fails), and nothing fetched when they already are; host_prereqs drops a leftover one before
+# the system's refresh, and applies only its own sysctls.
+apt_case() {
+    a=$t/apt.$((n += 1))
+    mkdir -p "$a"
+    printf '#!/bin/sh\necho "Kubernetes v1.35.0"\n' >"$a/kubelet"
+    chmod +x "$a/kubelet"
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source <(for f in install_kubernetes kubernetes_held host_prereqs; do extract_from "$guest/kubeadm.sh" "$f"; done |
+            sed "s#/usr/bin/kubelet#$a/kubelet#g")
+        log() { :; }
+        die() { echo "$*" >&2; exit 1; }
+        sudo() {
+            echo "sudo $*" >>"$a/calls"
+            [[ ! -e $a/update-fails || $* != *"apt-get update"* ]] || return 100
+            [[ $* != "apt-mark hold "* ]] || touch "$a/held"
+            [[ $1 != tee ]] || cat >/dev/null
+        }
+        curl() { echo "curl $*" >>"$a/calls"; }
+        gpg() { [[ $* != *--show-keys* ]] || echo "fpr:::::::::DE15B14486CD377B9E876E1A234654DA9A296436:"; }
+        dpkg-query() {
+            [[ -e $a/held ]] || return 1
+            [[ ${*: -1} == kubernetes-cni ]] && echo "hi 1.8.0-1.1" || echo "hi 1.35.0-1.1"
+        }
+        swapon() { :; }
+        # shellcheck disable=SC2034 # read by the extracted functions
+        apt_list=/etc/apt/sources.list.d/flaminio-kubernetes.list apt_pin=/etc/apt/preferences.d/flaminio-kubernetes
+        # shellcheck disable=SC2034
+        keyring=/etc/apt/keyrings/flaminio-kubernetes.gpg packages=(kubeadm kubelet kubectl cri-tools kubernetes-cni)
+        # shellcheck disable=SC2034
+        KUBERNETES_VERSION=v1.35.0 KUBERNETES_CNI_VERSION=1.8.0 KUBERNETES_APT_KEY_FPR=DE15B14486CD377B9E876E1A234654DA9A296436
+        eval "$1"
+    ) 2>"$a/err" || rc=$?
+}
+# The line of the first call in $a/calls matching a fixed string (0 if none).
+apt_at() { grep -nF -- "$1" "$a/calls" | head -1 | cut -d: -f1 | grep . || echo 0; }
+list=/etc/apt/sources.list.d/flaminio-kubernetes.list
+apt_case install_kubernetes
+((rc == 0)) || fail "install_kubernetes: exit $rc ($(tail -1 "$a/err"))"
+update=$(apt_at "sudo apt-get update -qq -o Dir::Etc::sourcelist=$list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0")
+((update > 0)) || fail "install_kubernetes: pkgs.k8s.io not refreshed alone ($(grep 'apt-get update' "$a/calls"))"
+[[ $(grep -c 'apt-get update' "$a/calls") == 1 ]] || fail "install_kubernetes: another apt-get update"
+((update > $(apt_at "sudo tee $list") && $(apt_at "sudo apt-mark hold") > 0 &&
+    $(apt_at "sudo rm -f $list") > $(apt_at "sudo apt-mark hold"))) || fail "install_kubernetes: the source not removed after the hold"
+apt_case 'touch "$a/held"; install_kubernetes'
+((rc == 0)) || fail "install_kubernetes, held: exit $rc ($(tail -1 "$a/err"))"
+grep -qE 'curl|apt-get|tee' "$a/calls" && fail "install_kubernetes, held: fetched $(grep -E 'curl|apt-get|tee' "$a/calls" | head -1)"
+apt_case 'touch "$a/update-fails"; install_kubernetes'
+((rc != 0)) || fail "install_kubernetes, refresh fails: exit 0"
+grep -q 'apt-get install' "$a/calls" && fail "install_kubernetes, refresh fails: installed anyway"
+(($(apt_at "sudo rm -f $list") > $(apt_at "apt-get update"))) || fail "install_kubernetes, refresh fails: the source left"
+apt_case host_prereqs
+(($(apt_at "sudo rm -f $list") > 0 && $(apt_at "sudo rm -f $list") < $(apt_at "sudo apt-get update -qq"))) ||
+    fail "host_prereqs: a leftover pkgs.k8s.io source not removed before the system's refresh"
+((rc == 0)) || fail "host_prereqs: exit $rc ($(tail -1 "$a/err"))"
+if ! grep -qx 'sudo sysctl --quiet -p /etc/sysctl.d/90-flaminio-k8s.conf' "$a/calls" || grep -q 'sysctl.*--system' "$a/calls"; then
+    fail "host_prereqs: sysctl $(grep sysctl "$a/calls")"
+fi
+
+# The iptables filter: Kubernetes', the CNI plugins' and flannel's rules go; wg0's and
+# partition.sh's stay.
+cat >"$t/iptables" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:KUBE-FIREWALL - [0:0]
+:KUBE-SERVICES - [0:0]
+:CNI-FORWARD - [0:0]
+:FLANNEL-FWD - [0:0]
+-A INPUT -i wg0 -m comment --comment flaminio-partition -j DROP
+-A INPUT -p udp -m udp --dport 51820 -j ACCEPT
+-A INPUT -j KUBE-FIREWALL
+-A FORWARD -m comment --comment "CNI firewall plugin rules" -j CNI-FORWARD
+-A FORWARD -m comment --comment "flanneld forward" -j FLANNEL-FWD
+-A FORWARD -i wg0 -j ACCEPT
+-A OUTPUT -o wg0 -m comment --comment flaminio-partition -j DROP
+-A KUBE-SERVICES -d 10.96.0.1/32 -j ACCEPT
+COMMIT
+*nat
+:POSTROUTING ACCEPT [0:0]
+:FLANNEL-POSTRTG - [0:0]
+-A POSTROUTING -m comment --comment "flanneld masq" -j FLANNEL-POSTRTG
+-A POSTROUTING -s 10.244.0.0/16 -d 10.244.0.0/16 -m comment --comment "flanneld masq" -j RETURN
+COMMIT
+EOF
+(
+    # shellcheck source=/dev/null
+    source <(extract_from "$guest/kubeadm.sh" kube_rules_filter)
+    kube_rules_filter <"$t/iptables" >"$t/iptables.out"
+)
+cat >"$t/iptables.want" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -i wg0 -m comment --comment flaminio-partition -j DROP
+-A INPUT -p udp -m udp --dport 51820 -j ACCEPT
+-A FORWARD -i wg0 -j ACCEPT
+-A OUTPUT -o wg0 -m comment --comment flaminio-partition -j DROP
+COMMIT
+*nat
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+EOF
+diff "$t/iptables.want" "$t/iptables.out" >/dev/null || fail "iptables filter: $(diff "$t/iptables.want" "$t/iptables.out" | tr '\n' ';')"
+
+# kubeadm init's configuration: the API server bound and advertised on the overlay, its etcd
+# on 127.0.0.1 only, and exactly the two port checks ignored.
+(
+    # shellcheck source=/dev/null
+    source <(extract_from "$guest/kubeadm.sh" init_config)
+    NODE_IP=10.77.0.3 NODE_NAME=fl-w KUBERNETES_VERSION=v1.35.0 cri=unix:///run/containerd/containerd.sock init_config
+) >"$t/init.yaml"
+want_line() { grep -qxF -- "$1" "$t/init.yaml" || fail "init config: no line '$1'"; }
+want_line "  advertiseAddress: 10.77.0.3"
+want_line "    - {name: bind-address, value: 10.77.0.3}"
+want_line "controlPlaneEndpoint: 10.77.0.3:6443"
+want_line "    - {name: node-ip, value: 10.77.0.3}"
+[[ $(grep -c ignorePreflightErrors "$t/init.yaml") == 1 ]] && want_line "  ignorePreflightErrors: [Port-2379, Port-2380]"
+[[ $(grep -c ignorePreflightErrors "$t/init.yaml") == 1 ]] || fail "init config: more than one ignorePreflightErrors"
+urls=$(awk '/^etcd:/ {on = 1} on' "$t/init.yaml" | grep -oE 'https?://[^", }]*')
+if [[ $(wc -l <<<"$urls") != 5 ]] || grep -qvE '^https://127\.0\.0\.1:23(79|80)$' <<<"$urls"; then
+    fail "init config: etcd URLs $(tr '\n' ' ' <<<"$urls")"
+fi
+for k in listen-client-urls advertise-client-urls listen-peer-urls initial-advertise-peer-urls initial-cluster; do
+    grep -qE "^      - \{name: $k, value: \"[^\"]*https://127\.0\.0\.1:23(79|80)\"\}$" "$t/init.yaml" || fail "init config: etcd's $k not on 127.0.0.1"
+done
+grep -E 'https?://' "$t/init.yaml" | grep -v '127\.0\.0\.1' && fail "init config: a URL off 127.0.0.1 (above)"
+
+# --- k3s.sh: refuses where the lab's kubeadm is ---
+
+k3s() {
+    cat "$guest/common.sh" "$guest/k3s.sh" >"$t/script"
+    rc=0
+    touch "$s/no-sudo"
+    rm -f "$s/sudo.log"
+    env PATH="$t/bin:$PATH" STATE="$s" FLAMINIO_SCRIPT_TEST=1 KUBELET_BIN="$s/usr-bin-kubelet" KUBERNETES_DIR="$s/etc-kubernetes" \
+        K3S_VERSION=v1.31.4+k3s1 NODE_IP=10.77.0.1 SERVER_IP=10.77.0.10 TOKEN=x bash "$t/script" "$@" >/dev/null 2>"$t/err" || rc=$?
+}
+fresh
+k3s agent
+[[ $rc == 99 && -e $s/sudo.log ]] || fail "k3s.sh agent on a VM without kubeadm: exit $rc, want it to reach sudo ($(tail -1 "$t/err"))"
+touch "$s/usr-bin-kubelet"
+k3s server; kubeadm_refused "k3s.sh server where /usr/bin/kubelet is" "k8s-uninstall"
+k3s agent; kubeadm_refused "k3s.sh agent where /usr/bin/kubelet is" "k8s-uninstall"
+rm "$s/usr-bin-kubelet"
+mkdir "$s/etc-kubernetes"
+k3s agent; kubeadm_refused "k3s.sh agent where /etc/kubernetes is" "k8s-uninstall"
+rmdir "$s/etc-kubernetes"
+echo loaded >"$s/kubelet.LoadState"
+k3s server; kubeadm_refused "k3s.sh server where the kubelet unit is" "k8s-uninstall"
+rm "$s/kubelet.LoadState"
 
 # --- lab.sh's helpers ---
 
@@ -235,7 +534,7 @@ extract() {
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
         on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
 }
-for f in cmd_k8s k8s_env csi_admission_manifest csi_planned_workloads; do
+for f in cmd_k8s k8s_env demo_active kubectl_lab cmd_csi csi_install csi_workloads csi_admission_manifest csi_planned_workloads; do
     # shellcheck source=/dev/null
     source <(extract "$f")
     declare -F "$f" >/dev/null || {
@@ -252,26 +551,46 @@ run_on_vm() {
     rec "run_on_vm $vm $script $* ENV ${ENV_VARS:-}"
     case "$script $1" in
         "kubeadm.sh token") cat "$w/token" ;;
+        "kubeadm.sh mounts") [[ ! -e $w/mounted-$vm ]] ;;
         "kubelet-inventory.sh write") echo "{}" ;;
     esac
 }
-vssh() { rec "vssh $*"; }
+# What goes to the join token file arrives on stdin; it is kept per VM.
+vssh() {
+    rec "vssh $*"
+    [[ $* != *flaminio-kubeadm-join* ]] || cat >"$w/stdin-$1"
+}
 kubectl_w() {
     rec "kubectl $*"
     case "$*" in
         "get nodes --no-headers") printf 'fl-a Ready\nfl-b Ready\nfl-w Ready\n' ;;
         "get node "*" -o jsonpath={.status.nodeInfo.kubeletVersion}") cat "$w/version" ;;
+        "get pod -n kube-system kube-controller-manager-fl-w -o jsonpath={.spec.containers[0].command}") cat "$w/kcm" ;;
+        "get pods,daemonsets,"*) echo '{"kind":"List","items":[]}' ;;
+        "apply --dry-run=client -o json -f -") cat ;;
     esac
 }
+# The applied manifests, in order.
+kubectl_apply() {
+    applies=$((${applies:-0} + 1))
+    cat >"$w/applied.$applies"
+    rec "apply $applies"
+}
+render() { echo "kind: Driver $CSI_IMAGE $META_ENDPOINTS"; }
+render_csi_placeholder() { echo "kind: Placeholder"; }
+meta_endpoints() { echo 10.77.0.1:2379; }
+# The line of the first call matching a pattern (0 if none).
+at() { grep -nE -- "$1" "$w/calls" | head -1 | cut -d: -f1 | grep . || echo 0; }
 # run WHAT RC CODE: CODE in a subshell (die exits) exits RC.
 run() {
     w=$t/lab.$((n += 1))
     mkdir -p "$w"
     echo "abcdef.0123456789abcdef sha256:$(printf '%064d' 3)" >"$w/token"
     echo v1.35.0 >"$w/version"
+    echo '["kube-controller-manager","--use-service-account-credentials=true"]' >"$w/kcm"
     what=$1
     rc=0
-    (eval "$3") >"$w/out" 2>"$w/err" || rc=$?
+    (eval "$3") </dev/null >"$w/out" 2>"$w/err" || rc=$?
     ((rc == $2)) || fail "$what: exit $rc, want $2 ($(tail -1 "$w/err"))"
 }
 called() {
@@ -287,15 +606,40 @@ run "k8s up: an extra argument" 1 'cmd_k8s up a'
 called . no
 run "k8s uninstall: no CONFIRM" 1 'CONFIRM= cmd_k8s uninstall'
 called . no
-run "k8s uninstall" 0 'CONFIRM=yes cmd_k8s uninstall'
+run "k8s uninstall" 0 'touch "$LOCAL_STATE_DIR/kubeconfig"; CONFIRM=yes cmd_k8s uninstall'
 called "run_on_vm fl-a kubeadm.sh uninstall"
 called "run_on_vm fl-b kubeadm.sh uninstall"
 called "run_on_vm fl-w kubeadm.sh uninstall"
+# Every VM's mount check before any VM's uninstall.
+for vm in fl-a fl-b fl-w; do
+    (($(at "run_on_vm $vm kubeadm.sh mounts") > 0 && $(at "run_on_vm $vm kubeadm.sh mounts") < $(at "kubeadm.sh uninstall"))) ||
+        fail "k8s uninstall: $vm's mount check not before the first uninstall"
+done
+[[ ! -e $LOCAL_STATE_DIR/kubeconfig ]] || fail "k8s uninstall: the kubeconfig kept"
+run "k8s uninstall: a volume mounted on fl-w" 1 'touch "$w/mounted-fl-w"; CONFIRM=yes cmd_k8s uninstall'
+called "kubeadm.sh uninstall" no
+# While the demo is active, its kubeconfig stays.
+run "k8s uninstall: demo active" 0 'mkdir -p "$LOCAL_STATE_DIR/demo"; touch "$LOCAL_STATE_DIR/demo/active" "$LOCAL_STATE_DIR/kubeconfig"
+    CONFIRM=yes cmd_k8s uninstall'
+[[ -e $LOCAL_STATE_DIR/kubeconfig ]] || fail "k8s uninstall: the demo's kubeconfig removed"
+rm -f "$LOCAL_STATE_DIR/demo/active" "$LOCAL_STATE_DIR/kubeconfig"
 run "k8s up" 0 'cmd_k8s up'
 called "run_on_vm fl-w kubeadm.sh server ENV .*NODE_NAME=fl-w NODE_IP=10.77.0.3"
 called "run_on_vm fl-w kubeadm.sh cni ENV FLANNEL_VERSION=v"
-called "run_on_vm fl-a kubeadm.sh agent ENV .*KUBERNETES_VERSION=v1.35.0 .*NODE_NAME=fl-a NODE_IP=10.77.0.1 SERVER_IP=10.77.0.3 TOKEN=abcdef.0123456789abcdef CA_HASH=sha256:0+3 "
+called "run_on_vm fl-a kubeadm.sh agent ENV .*KUBERNETES_VERSION=v1.35.0 .*NODE_NAME=fl-a NODE_IP=10.77.0.1 SERVER_IP=10.77.0.3 "
 called "run_on_vm fl-b kubelet-inventory.sh write ENV NODE_NAME=fl-b KUBELET_SHA256=[0-9a-f]{64}"
+# The token never on a command line: over stdin into the root-only file, before each join;
+# every bootstrap token deleted after the last.
+called "0123456789abcdef" no
+for vm in fl-a fl-b; do
+    [[ $(cat "$w/stdin-$vm" 2>/dev/null) == "abcdef.0123456789abcdef sha256:$(printf '%064d' 3)" ]] ||
+        fail "k8s up: $vm did not get the join token on stdin"
+    (($(at "vssh $vm sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join") > 0 &&
+        $(at "vssh $vm sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join") < $(at "run_on_vm $vm kubeadm.sh agent"))) ||
+        fail "k8s up: $vm's join token not written before its join"
+    (($(at "run_on_vm $vm kubeadm.sh agent") < $(at "run_on_vm fl-w kubeadm.sh token-delete"))) ||
+        fail "k8s up: bootstrap tokens not deleted after $vm joined"
+done
 for bad in 'abcdef.0123456789abcdef sha256:0; touch /x' '$(id) sha256:0' 'abcdef.0123456789abcdef'; do
     run "k8s up: join token '$bad'" 1 'printf "%s\n" "$bad" >"$w/token"; cmd_k8s up'
     called "kubeadm.sh agent" no
@@ -305,6 +649,24 @@ for v in v1.35.0+k3s1 v1.35.1 v1.36.5+k3s1 ""; do
     called "kubelet-inventory.sh" no
 done
 
+# The install: the check passes before anything is applied, then the policy, then the driver.
+run "csi install" 0 'python3() { rec "check $*"; }; csi_install docker.io/flaminio/csi:dev-1'
+(($(at "^check .*csi-install-check.py") > 0 && $(at "^check ") < $(at "^apply "))) || fail "csi install: applied before the check"
+if ! cmp -s "$w/applied.1" "$LOCAL_STATE_DIR/csi-install/admission.yaml" || ! cmp -s "$w/applied.2" "$LOCAL_STATE_DIR/csi-install/driver.yaml" ||
+    [[ -e $w/applied.3 ]]; then
+    fail "csi install: not the policy, then the driver"
+fi
+run "csi install: the check refuses" 1 'python3() { rec "check $*"; return 1; }; csi_install docker.io/flaminio/csi:dev-1'
+called "^apply " no
+run "csi install: no controller identity" 1 'echo "[\"kube-controller-manager\"]" >"$w/kcm"; python3() { rec "check"; }; csi_install x'
+called "^(apply|check)" no
+# The undeploy: the driver, then the binding, the policy and its ConfigMap, in that order.
+run "csi undeploy" 0 'cmd_csi undeploy'
+driver=$(at "vssh fl-w kubectl delete --ignore-not-found -f -") binding=$(at "delete validatingadmissionpolicybinding flaminio-csi-node-paths")
+policy=$(at "delete validatingadmissionpolicy flaminio-csi-node-paths") params=$(at "delete configmap -n flaminio-system flaminio-csi-admission")
+((driver > 0 && driver < binding && binding < policy && policy < params)) ||
+    fail "csi undeploy: order driver $driver, binding $binding, policy $policy, ConfigMap $params"
+
 # The admission manifest: the shipped file with only the exemptions line filled in.
 run "admission manifest" 0 'csi_admission_manifest'
 [[ $(diff "$REPO_ROOT/deploy/csi/admission.yaml" "$w/out" | grep -c '^[<>]') == 2 ]] ||
@@ -312,6 +674,11 @@ run "admission manifest" 0 'csi_admission_manifest'
 grep -qx '  exemptions: "kube-system/kube-proxy,kube-flannel/flannel"' "$w/out" || fail "admission manifest: exemptions not set"
 run "admission manifest, none" 0 'CSI_ADMISSION_EXEMPTIONS= csi_admission_manifest'
 cmp -s "$REPO_ROOT/deploy/csi/admission.yaml" "$w/out" || fail "admission manifest, none: not the shipped file"
+# lab.conf: set but empty means none; unset, the audited list.
+run "lab.conf, exemptions empty" 0 'export CSI_ADMISSION_EXEMPTIONS=; source "$SCRIPTS/lab.conf"; csi_admission_manifest'
+cmp -s "$REPO_ROOT/deploy/csi/admission.yaml" "$w/out" || fail "lab.conf, exemptions empty: not the shipped file"
+run "lab.conf, exemptions unset" 0 'unset CSI_ADMISSION_EXEMPTIONS; source "$SCRIPTS/lab.conf"; echo "$CSI_ADMISSION_EXEMPTIONS"'
+[[ $(cat "$w/out") == kube-system/kube-proxy,kube-flannel/flannel ]] || fail "lab.conf, exemptions unset: '$(cat "$w/out")'"
 for bad in flaminio-system/x a/b,a/b 'a/b,' ,a/b a/b,,c/d A/b 'a/b|c' 'a/b"' 'a/b c/d' '*/b' a 'a/b/c' -a/b; do
     run "admission manifest, exemptions '$bad'" 1 'CSI_ADMISSION_EXEMPTIONS=$bad csi_admission_manifest'
 done
@@ -333,6 +700,28 @@ run "planned workloads" 0 'csi_planned_workloads <"$t/workloads.json"'
 [[ $(jq -c '[.items[] | "\(.metadata.namespace)/\(.metadata.name)"]' "$w/out") == \
     '["flaminio-system/forged","flaminio-system/notcontroller","flaminio-system/bare","tenant/flaminio-csi-node","kube-system/kube-proxy"]' ]] ||
     fail "planned workloads: $(jq -c '[.items[].metadata.name]' "$w/out")"
+
+# --- demo/reset.sh: RESTORE_LAB_K8S=1 restores the kubeadm lab ---
+
+# A copy of scripts/ with lab.sh a fake that records its calls; ssh fails, and is recorded.
+r=$t/reset
+mkdir -p "$r/scripts/demo" "$r/bin"
+cp "$SCRIPTS/lib.sh" "$SCRIPTS/lab.conf" "$r/scripts/"
+cp "$SCRIPTS/demo/reset.sh" "$SCRIPTS/demo/common.sh" "$r/scripts/demo/"
+printf '#!/usr/bin/env bash
+echo "CONFIRM=${CONFIRM:-} $*" >>"%s/calls"
+' "$r" >"$r/scripts/lab.sh"
+printf '#!/bin/sh
+echo "ssh $*" >>"%s/calls"
+exit 255
+' "$r" >"$r/bin/ssh"
+chmod +x "$r/scripts/lab.sh" "$r/bin/ssh"
+rc=0
+env -u LOCAL_STATE_DIR -u CONFIRM PATH="$r/bin:$PATH" RESTORE_LAB_K8S=1 bash "$r/scripts/demo/reset.sh" >/dev/null 2>"$t/err" || rc=$?
+((rc == 0)) || fail "reset.sh RESTORE_LAB_K8S=1: exit $rc ($(tail -1 "$t/err"))"
+[[ $(cat "$r/calls" 2>/dev/null) == "CONFIRM=yes k8s uninstall"$'\n'"CONFIRM= k8s up" ]] ||
+    fail "reset.sh RESTORE_LAB_K8S=1: calls $(tr '\n' ';' <"$r/calls" 2>/dev/null), want k8s uninstall (CONFIRM=yes), then k8s up"
+grep -q 'k3s' "$t/err" && fail "reset.sh RESTORE_LAB_K8S=1 still speaks of k3s: $(grep k3s "$t/err")"
 
 ((failed == 0)) || exit 1
 echo "lab-kubernetes-test: ok"

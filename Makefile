@@ -439,7 +439,7 @@ csi-undeploy: ## Remove the test namespace, the CSI driver and its admission pol
 demo-up: ## Lima k3s CP on this Mac + join fl-a/fl-b (requires DEMO_CP_SRC_IP=…; k8s-uninstall first; the CSI node plugin refuses k3s)
 	DEMO_CP_SRC_IP=$(DEMO_CP_SRC_IP) DEMO_CP_ENDPOINT=$(DEMO_CP_ENDPOINT) scripts/demo/demo-up.sh
 
-demo-down: ## Tear down demo namespaces; RESTORE_LAB_K8S=1 restores the old k3s lab layout, not kubeadm (docs/lab.md); DESTROY_LIMA=1 deletes Lima
+demo-down: ## Tear down demo namespaces; RESTORE_LAB_K8S=1 then runs k8s-uninstall and k8s-up (the kubeadm lab); DESTROY_LIMA=1 deletes Lima
 	RESTORE_LAB_K8S=$(RESTORE_LAB_K8S) DESTROY_LIMA=$(DESTROY_LIMA) KEEP_MONITORING=$(KEEP_MONITORING) scripts/demo/reset.sh
 
 demo-obs: ## Prometheus + Grafana + status exporter + scoreboard (needs demo-up + helm)

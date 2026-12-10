@@ -13,9 +13,9 @@ The demo stays on k3s, while the lab runs upstream Kubernetes v1.35.0 through ku
 ([lab guide](lab.md)): since #79 the CSI node plugin serves only the upstream v1.35.0 kubelet and
 refuses k3s, so volumes cannot be staged or published on the demo. Run
 `CONFIRM=yes make k8s-uninstall` before `make demo-up` (k3s and the lab's kubelet cannot share
-fl-a and fl-b), and afterwards `make demo-down`, `CONFIRM=yes make k8s-uninstall` and
-`make k8s-up` to return to the lab. `RESTORE_LAB_K8S=1` restores the old k3s layout on fl-w,
-not the kubeadm lab.
+fl-a and fl-b), and afterwards `RESTORE_LAB_K8S=1 make demo-down` to return to the lab: it runs
+`CONFIRM=yes make k8s-uninstall` (removing the demo's k3s agents) and then `make k8s-up`, the
+kubeadm lab.
 
 ## Prerequisites
 
@@ -63,7 +63,7 @@ Tear down:
 
 ```bash
 make demo-down
-# restore the old k3s layout on fl-w (not the kubeadm lab: see above):
+# and restore the lab's Kubernetes (k8s-uninstall, then k8s-up: the kubeadm lab):
 RESTORE_LAB_K8S=1 make demo-down
 # also delete Lima:
 DESTROY_LIMA=1 RESTORE_LAB_K8S=1 make demo-down

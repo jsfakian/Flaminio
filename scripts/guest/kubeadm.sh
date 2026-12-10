@@ -2,16 +2,20 @@
 # Upstream Kubernetes in a lab VM, over the overlay (#79, decisions 79-U7b-K-*): kubeadm's
 # control plane on the witness, workers on the data VMs. Every Kubernetes address is an overlay
 # address, and flannel's VXLAN runs over wg0, so pod traffic between the servers is encrypted.
-# Usage: kubeadm.sh server | token | agent | cni | down | uninstall | status
-#   server     NODE_NAME, NODE_IP and the pins: install, then kubeadm init (once)
-#   token      prints "TOKEN CA_HASH": a bootstrap token valid one hour, for agent
-#   agent      NODE_NAME, NODE_IP, SERVER_IP, TOKEN, CA_HASH and the pins: install, then join (once)
-#   cni        FLANNEL_VERSION, FLANNEL_SHA256, on the server: flannel, over wg0
-#   down       stops the kubelet, every pod and containerd (the cluster's state is kept)
-#   uninstall  kubeadm reset, then everything this script installed; also a k3s left by an older
-#              lab or by the demo. Refuses while a Flaminio device is mounted under the kubelet
-#              root. Never touches the data disk, the metadata etcd or /etc/flaminio, except the
-#              kubelet inventory (kubelet-inventory.sh)
+# Usage: kubeadm.sh server | token | token-delete | agent | cni | down | mounts | uninstall | status
+#   server        NODE_NAME, NODE_IP and the pins: install, then kubeadm init (once)
+#   token         prints "TOKEN CA_HASH": a bootstrap token valid one hour, for agent
+#   token-delete  on the server, after the joins: deletes every bootstrap token, init's included
+#   agent         NODE_NAME, NODE_IP, SERVER_IP and the pins, and "TOKEN CA_HASH" in the
+#                 root-only /run/flaminio-kubeadm-join (lab.sh writes it over stdin, never on a
+#                 command line; read once and removed): install, then join (once)
+#   cni           FLANNEL_VERSION, FLANNEL_SHA256, on the server: flannel, over wg0
+#   down          stops the kubelet, every pod and containerd (the cluster's state is kept)
+#   mounts        read-only: refuses while a Flaminio device is mounted under the kubelet root
+#   uninstall     kubeadm reset, then everything this script installed; also a k3s left by an
+#                 older lab or by the demo. Refuses as mounts does. Never touches the data disk,
+#                 the metadata etcd or /etc/flaminio, except the kubelet inventory
+#                 (kubelet-inventory.sh)
 #   status
 # The pins (scripts/lab.conf): KUBERNETES_VERSION (exactly v1.35.0, the only qualified kubelet
 # profile), KUBERNETES_CNI_VERSION, KUBERNETES_APT_KEY_FPR, CONTAINERD_VERSION,
@@ -25,6 +29,15 @@ apt_list=/etc/apt/sources.list.d/flaminio-kubernetes.list
 apt_pin=/etc/apt/preferences.d/flaminio-kubernetes
 packages=(kubeadm kubelet kubectl cri-tools kubernetes-cni)
 containerd_bins=(containerd containerd-shim-runc-v2 containerd-stress ctr)
+kubeadm_bin=/usr/bin/kubeadm
+k3s_bin=/usr/local/bin
+join_file=/run/flaminio-kubeadm-join
+# KUBEADM_BIN, K3S_BIN_DIR and JOIN_FILE override these only under FLAMINIO_SCRIPT_TEST=1
+# (scripts/tools/lab-kubernetes-test.sh).
+if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
+    kubeadm_bin=${KUBEADM_BIN:-$kubeadm_bin} k3s_bin=${K3S_BIN_DIR:-$k3s_bin} join_file=${JOIN_FILE:-$join_file}
+fi
+warn() { printf '\033[1;33m[%s] WARNING:\033[0m %s\n' "$(hostname)" "$*" >&2; }
 k() { sudo "$kubectl" --kubeconfig "$admin" "$@"; }
 
 ip4='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
@@ -52,7 +65,7 @@ valid_pins() {
 # A k3s (an older lab's, or the demo's agents) holds the same ports, interfaces and tool names.
 no_k3s() {
     local u
-    [[ ! -e /usr/local/bin/k3s ]] || die "k3s is installed here: remove it first (CONFIRM=yes make k8s-uninstall)"
+    [[ ! -e $k3s_bin/k3s ]] || die "k3s is installed here: remove it first (CONFIRM=yes make k8s-uninstall)"
     for u in k3s k3s-agent; do
         [[ $(systemctl show -p LoadState --value "$u" 2>/dev/null) == not-found ]] ||
             die "the $u unit exists here: remove k3s first (CONFIRM=yes make k8s-uninstall)"
@@ -67,9 +80,11 @@ host_prereqs() {
     sudo modprobe br_netfilter
     printf 'net.ipv4.ip_forward = 1\nnet.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\n' |
         sudo tee /etc/sysctl.d/90-flaminio-k8s.conf >/dev/null
-    sudo sysctl --quiet --system
+    sudo sysctl --quiet -p /etc/sysctl.d/90-flaminio-k8s.conf
     # kubeadm's preflight wants conntrack for older versions only; socat and ethtool for port
-    # forwarding and its warnings.
+    # forwarding and its warnings. pkgs.k8s.io's source, if an older run left it, is not
+    # refreshed with the system's: its key expires (install_kubernetes).
+    sudo rm -f "$apt_list"
     sudo apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl gpg socat ethtool conntrack iptables >/dev/null
 }
@@ -134,18 +149,21 @@ EOF
 # kubeadm, kubelet and kubectl from pkgs.k8s.io's repository of this minor version, pinned at
 # 1.35.0-* and held; cri-tools and kubernetes-cni (their dependencies) held too. apt checks
 # each package against the signed index; the signing key must have the pinned fingerprint.
+# That key expires (lab.conf): the repository's source is refreshed on its own and removed
+# once the packages are held, so the VM's other `apt-get update`s never read it; nothing is
+# fetched when the pinned packages are already installed and held.
 install_kubernetes() {
-    local minor=${KUBERNETES_VERSION%.*} v=${KUBERNETES_VERSION#v} tmp fpr p
-    tmp=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$tmp/Release.key" "https://pkgs.k8s.io/core:/stable:/$minor/deb/Release.key"
-    gpg --batch --yes --dearmor -o "$tmp/key.gpg" "$tmp/Release.key"
-    fpr=$(gpg --batch --show-keys --with-colons "$tmp/key.gpg" | awk -F: '$1 == "fpr" {print $10}')
-    [[ $fpr == "$KUBERNETES_APT_KEY_FPR" ]] || die "pkgs.k8s.io's key has fingerprint '$fpr', not the pinned $KUBERNETES_APT_KEY_FPR"
-    sudo install -d -m 755 /etc/apt/keyrings
-    sudo install -m 644 "$tmp/key.gpg" "$keyring"
-    rm -rf "$tmp"
-    echo "deb [signed-by=$keyring] https://pkgs.k8s.io/core:/stable:/$minor/deb/ /" | sudo tee "$apt_list" >/dev/null
-    sudo tee "$apt_pin" >/dev/null <<EOF
+    local minor=${KUBERNETES_VERSION%.*} v=${KUBERNETES_VERSION#v} tmp fpr ok=1
+    if ! kubernetes_held; then
+        tmp=$(mktemp -d)
+        curl -fsSL --retry 3 -o "$tmp/Release.key" "https://pkgs.k8s.io/core:/stable:/$minor/deb/Release.key"
+        gpg --batch --yes --dearmor -o "$tmp/key.gpg" "$tmp/Release.key"
+        fpr=$(gpg --batch --show-keys --with-colons "$tmp/key.gpg" | awk -F: '$1 == "fpr" {print $10}')
+        [[ $fpr == "$KUBERNETES_APT_KEY_FPR" ]] || die "pkgs.k8s.io's key has fingerprint '$fpr', not the pinned $KUBERNETES_APT_KEY_FPR"
+        sudo install -d -m 755 /etc/apt/keyrings
+        sudo install -m 644 "$tmp/key.gpg" "$keyring"
+        rm -rf "$tmp"
+        sudo tee "$apt_pin" >/dev/null <<EOF
 Package: kubeadm kubelet kubectl
 Pin: version $v-*
 Pin-Priority: 1001
@@ -158,15 +176,26 @@ Package: kubernetes-cni
 Pin: version $KUBERNETES_CNI_VERSION-*
 Pin-Priority: 1001
 EOF
-    sudo apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" >/dev/null
-    sudo apt-mark hold "${packages[@]}" >/dev/null
-    for p in kubeadm kubelet kubectl cri-tools; do
-        [[ $(dpkg-query -W -f '${Version}' "$p") == "$v"-* ]] || die "$p is $(dpkg-query -W -f '${Version}' "$p"), not $v"
-    done
-    [[ $(dpkg-query -W -f '${Version}' kubernetes-cni) == "$KUBERNETES_CNI_VERSION"-* ]] || die "kubernetes-cni is not $KUBERNETES_CNI_VERSION"
+        echo "deb [signed-by=$keyring] https://pkgs.k8s.io/core:/stable:/$minor/deb/ /" | sudo tee "$apt_list" >/dev/null
+        sudo apt-get update -qq -o Dir::Etc::sourcelist="$apt_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 &&
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" >/dev/null &&
+            sudo apt-mark hold "${packages[@]}" >/dev/null || ok=0
+        sudo rm -f "$apt_list"
+        ((ok)) || die "installing ${packages[*]} from pkgs.k8s.io failed (an expired signing key? docs/lab.md)"
+    fi
+    kubernetes_held ||
+        die "not every package is installed and held at its pin: $(dpkg-query -W -f '${Package} ${db:Status-Abbrev}${Version}; ' "${packages[@]}" 2>&1)"
     [[ $(/usr/bin/kubelet --version) == "Kubernetes $KUBERNETES_VERSION" ]] || die "kubelet reports '$(/usr/bin/kubelet --version)'"
     sudo systemctl enable --quiet kubelet
+}
+
+# Whether every package is installed and held at its pinned version.
+kubernetes_held() {
+    local v=${KUBERNETES_VERSION#v} p
+    for p in kubeadm kubelet kubectl cri-tools; do
+        [[ $(dpkg-query -W -f '${db:Status-Abbrev}${Version}' "$p" 2>/dev/null) == "hi $v-"* ]] || return 1
+    done
+    [[ $(dpkg-query -W -f '${db:Status-Abbrev}${Version}' kubernetes-cni 2>/dev/null) == "hi $KUBERNETES_CNI_VERSION-"* ]]
 }
 
 install_all() {
@@ -178,25 +207,14 @@ install_all() {
     log "containerd $CONTAINERD_VERSION, runc $RUNC_VERSION, kubeadm/kubelet/kubectl $KUBERNETES_VERSION installed"
 }
 
-server() {
-    valid_node
-    install_all
-    if sudo test -f "$admin"; then
-        log "control plane already initialized"
-        sudo systemctl start containerd kubelet
-    else
-        # Secrets are encrypted at rest with a key made here, readable by root only.
-        if ! sudo test -f /etc/kubernetes/enc/encryption.yaml; then
-            sudo install -d -m 700 /etc/kubernetes/enc
-            printf 'apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources: [secrets]\n    providers:\n      - secretbox:\n          keys:\n            - name: key1\n              secret: %s\n      - identity: {}\n' \
-                "$(head -c 32 /dev/urandom | base64)" | sudo install -m 600 /dev/stdin /etc/kubernetes/enc/encryption.yaml
-        fi
-        # The control plane on the overlay address. Its own etcd (the API server's, not
-        # Flaminio's metadata etcd, which holds 10.77.0.x:2379/2380) listens on 127.0.0.1 only:
-        # kubeadm's preflight checks those ports on every address, hence the two ignored checks.
-        # kube-controller-manager keeps kubeadm's --use-service-account-credentials=true, the
-        # DaemonSet-controller identity the CSI admission policy expects.
-        sudo tee /etc/kubernetes/flaminio-kubeadm.yaml >/dev/null <<EOF
+# kubeadm init's configuration: the control plane on the overlay address. Its own etcd (the
+# API server's, not Flaminio's metadata etcd, which holds 10.77.0.x:2379/2380) listens on
+# 127.0.0.1 only: kubeadm's preflight checks those ports on every address, hence the two
+# ignored checks.
+# kube-controller-manager keeps kubeadm's --use-service-account-credentials=true, the
+# DaemonSet-controller identity the CSI admission policy expects.
+init_config() {
+    cat <<EOF
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
 bootstrapTokens:
@@ -236,6 +254,22 @@ etcd:
       - {name: initial-advertise-peer-urls, value: "https://127.0.0.1:2380"}
       - {name: initial-cluster, value: "$NODE_NAME=https://127.0.0.1:2380"}
 EOF
+}
+
+server() {
+    valid_node
+    install_all
+    if sudo test -f "$admin"; then
+        log "control plane already initialized"
+        sudo systemctl start containerd kubelet
+    else
+        # Secrets are encrypted at rest with a key made here, readable by root only.
+        if ! sudo test -f /etc/kubernetes/enc/encryption.yaml; then
+            sudo install -d -m 700 /etc/kubernetes/enc
+            printf 'apiVersion: apiserver.config.k8s.io/v1\nkind: EncryptionConfiguration\nresources:\n  - resources: [secrets]\n    providers:\n      - secretbox:\n          keys:\n            - name: key1\n              secret: %s\n      - identity: {}\n' \
+                "$(head -c 32 /dev/urandom | base64)" | sudo install -m 600 /dev/stdin /etc/kubernetes/enc/encryption.yaml
+        fi
+        init_config | sudo tee /etc/kubernetes/flaminio-kubeadm.yaml >/dev/null
         sudo kubeadm init --config /etc/kubernetes/flaminio-kubeadm.yaml --skip-token-print >&2
         log "control plane initialized on $NODE_IP"
     fi
@@ -261,11 +295,29 @@ token() {
     echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
 }
 
+# Every bootstrap token, by its id (the token's public half): once the workers have joined,
+# neither k8s-up's nor the one kubeadm init made is needed.
+token_delete() {
+    local out id ids
+    out=$(sudo "$kubeadm_bin" token list 2>&1) || die "kubeadm token list failed"
+    mapfile -t ids < <(awk '$1 ~ /^[a-z0-9]{6}\.[a-z0-9]{16}$/ {print substr($1, 1, 6)}' <<<"$out")
+    for id in "${ids[@]}"; do
+        sudo "$kubeadm_bin" token delete "$id" >/dev/null || die "kubeadm token delete $id failed"
+    done
+    log "bootstrap tokens deleted"
+}
+
 agent() {
     valid_node
-    : "${SERVER_IP:?}" "${TOKEN:?}" "${CA_HASH:?}"
+    : "${SERVER_IP:?}"
     [[ $SERVER_IP =~ $ip4 ]] || die "invalid server address"
-    [[ $TOKEN =~ ^[a-z0-9]{6}\.[a-z0-9]{16}$ && $CA_HASH =~ ^sha256:[0-9a-f]{64}$ ]] || die "invalid join token or CA hash"
+    local join TOKEN CA_HASH
+    # The token and CA hash, from the root-only file lab.sh wrote over stdin: read once, then
+    # removed, whatever follows.
+    join=$(sudo cat "$join_file" 2>/dev/null) || die "no join token in $join_file (lab.sh k8s up writes it)"
+    sudo rm -f "$join_file"
+    [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || die "invalid join token or CA hash in $join_file"
+    TOKEN=${BASH_REMATCH[1]} CA_HASH=${BASH_REMATCH[2]}
     install_all
     if sudo test -f /etc/kubernetes/kubelet.conf; then
         log "already joined"
@@ -328,30 +380,57 @@ down() {
 }
 
 # A Flaminio device (/dev/ublkbN) mounted under the kubelet root: a filesystem stage or
-# publication, or a raw-block publication (a bind of the device node; docs/upgrade/79).
+# publication, or a raw-block publication (a bind of the device node; docs/upgrade/79). The
+# mount table is read whole first: a failing findmnt refuses, never reads as "none".
 flaminio_mounts() {
-    findmnt -rn -v -o SOURCE,FSROOT,TARGET |
-        awk '($1 ~ /^\/dev\/ublkb[0-9]+(\[|$)/ || $2 ~ /^\/ublkb[0-9]+$/) && $3 ~ /^\/var\/lib\/kubelet(\/|$)/'
+    local m
+    m=$(findmnt -rn -v -o SOURCE,FSROOT,TARGET) || die "findmnt failed: cannot tell what is mounted"
+    awk '($1 ~ /^\/dev\/ublkb[0-9]+(\[|$)/ || $2 ~ /^\/ublkb[0-9]+$/) && $3 ~ /^\/var\/lib\/kubelet(\/|$)/' <<<"$m"
+}
+
+# Read-only: refuses while a Flaminio device is mounted under the kubelet root.
+mounts() {
+    local m
+    m=$(flaminio_mounts) || exit 1
+    [[ -z $m ]] ||
+        die "a Flaminio volume is mounted under /var/lib/kubelet: drain the node first (make csi-undeploy): $(tr '\n' ';' <<<"$m")"
+}
+
+# An iptables-save dump (stdin) less the rules and chains of Kubernetes, its CNI plugins and
+# flannel, as k3s-killall.sh drops them; everything else (wg0's, partition.sh's) is kept.
+kube_rules_filter() { grep -v -e KUBE- -e CNI- -e FLANNEL -e flannel || true; }
+
+# A command's output, captured; its last lines on stderr if it fails. Returns its status.
+noisy() {
+    local out rc=0
+    out=$("$@" 2>&1) || rc=$?
+    ((rc == 0)) || printf '%s\n' "$out" | tail -n 40 >&2
+    return "$rc"
 }
 
 uninstall() {
-    local s pkgs t
-    [[ -z $(flaminio_mounts) ]] ||
-        die "a Flaminio volume is mounted under /var/lib/kubelet: drain the node first (make csi-undeploy): $(flaminio_mounts | tr '\n' ';')"
+    local s pkgs t m rules
+    mounts
     # k3s's own uninstallers (an older lab's cluster, or the demo's agents).
     for s in k3s-uninstall.sh k3s-agent-uninstall.sh; do
-        [[ ! -x /usr/local/bin/$s ]] || { sudo "/usr/local/bin/$s" >/dev/null 2>&1 || true; log "k3s removed ($s)"; }
+        [[ -x $k3s_bin/$s ]] || continue
+        if noisy sudo "$k3s_bin/$s"; then
+            log "k3s removed ($s)"
+        else
+            warn "$s failed (its output's last lines above): k3s may remain, and k8s-up refuses it until it is removed"
+        fi
     done
-    sudo rm -rf /etc/rancher/k3s
-    if [[ -x /usr/bin/kubeadm ]]; then
+    sudo rm -rf --one-file-system /etc/rancher/k3s
+    if [[ -x $kubeadm_bin ]]; then
         [[ ! -e /etc/systemd/system/containerd.service ]] || sudo systemctl start containerd 2>/dev/null || true
         # remove-etcd-member would read its endpoint from the etcd Pod's annotation, the overlay
         # address, where the metadata etcd listens: skipped; this node's etcd data goes below.
-        sudo kubeadm reset -f --skip-phases=remove-etcd-member --cri-socket "$cri" >/dev/null 2>&1 ||
-            die "kubeadm reset failed"
+        noisy sudo "$kubeadm_bin" reset -f --skip-phases=remove-etcd-member --cri-socket "$cri" ||
+            die "kubeadm reset failed (its output's last lines above)"
     fi
-    ! findmnt -rn -o TARGET | grep -qE '^/var/lib/kubelet(/|$)' ||
-        die "mounts remain under /var/lib/kubelet after kubeadm reset: $(findmnt -rn -o TARGET | grep -E '^/var/lib/kubelet(/|$)' | tr '\n' ' ')"
+    m=$(findmnt -rn -o TARGET) || die "findmnt failed: cannot tell whether mounts remain under /var/lib/kubelet"
+    m=$(grep -E '^/var/lib/kubelet(/|$)' <<<"$m" || true)
+    [[ -z $m ]] || die "mounts remain under /var/lib/kubelet after kubeadm reset: $(tr '\n' ' ' <<<"$m")"
     sudo systemctl disable --now kubelet >/dev/null 2>&1 || true
     sudo systemctl disable --now containerd >/dev/null 2>&1 || true
     mapfile -t pkgs < <(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' "${packages[@]}" 2>/dev/null | awk '$1 !~ /^u/ {print $2}')
@@ -373,9 +452,11 @@ uninstall() {
     sudo rmdir /opt/cni/bin /opt/cni 2>/dev/null || true
     for s in cni0 flannel.1; do ! ip link show "$s" >/dev/null 2>&1 || sudo ip link delete "$s"; done
     sudo ip netns list 2>/dev/null | awk '/^cni-/ {print $1}' | while read -r s; do sudo ip netns delete "$s"; done
+    # Each table read whole first: a failing save restores nothing.
     for t in iptables ip6tables; do
         command -v "$t-save" >/dev/null || continue
-        sudo "$t-save" | { grep -v -e KUBE- -e CNI- -e FLANNEL -e flannel || true; } | sudo "$t-restore"
+        rules=$(sudo "$t-save") || die "$t-save failed"
+        kube_rules_filter <<<"$rules" | sudo "$t-restore" || die "$t-restore failed"
     done
     log "Kubernetes removed"
 }
@@ -390,16 +471,18 @@ status() {
     else
         echo "  kubelet: not installed"
     fi
-    [[ ! -e /usr/local/bin/k3s ]] || echo "  k3s: installed (remove it: CONFIRM=yes make k8s-uninstall)"
+    [[ ! -e $k3s_bin/k3s ]] || echo "  k3s: installed (remove it: CONFIRM=yes make k8s-uninstall)"
 }
 
 case "${1:-status}" in
     server) server ;;
     token) token ;;
+    token-delete) token_delete ;;
     agent) agent ;;
     cni) cni ;;
     down) down ;;
+    mounts) mounts ;;
     uninstall) uninstall ;;
     status) status ;;
-    *) die "usage: kubeadm.sh server|token|agent|cni|down|uninstall|status" ;;
+    *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|down|mounts|uninstall|status" ;;
 esac

@@ -91,7 +91,11 @@ if sudo test -f "$inventory" && ! sudo test -L "$inventory" &&
 else
     tmp="$dir/.kubelet-inventory.json.$$"
     printf '%s\n' "$line" | sudo install -o root -g root -m 644 /dev/stdin "$tmp"
+    # On disk before the rename, and the rename itself after: a crash leaves the old file or
+    # the new one, never an empty one.
+    sudo sync -- "$tmp" || die "cannot sync $tmp"
     sudo mv -f -T "$tmp" "$inventory"
+    sudo sync -- "$dir" || die "cannot sync $dir"
     log "kubelet inventory written: $inventory"
 fi
 printf '%s\n' "$line"

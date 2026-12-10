@@ -1015,9 +1015,14 @@ cmd_k8s() {
             [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || die "unexpected join token from $VM_W"
             token=${BASH_REMATCH[1]} ca=${BASH_REMATCH[2]}
             for vm in $(vms_of all); do
-                ENV_VARS=$(k8s_env "NODE_NAME=$vm" "NODE_IP=$(vmvar "$vm" WG)" "SERVER_IP=$VM_W_WG" \
-                    "TOKEN=$token" "CA_HASH=$ca") run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" agent
+                # The token over stdin into a root-only file, never on a command line.
+                printf '%s %s\n' "$token" "$ca" |
+                    vssh "$vm" "sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join" || die "$vm: cannot pass the join token"
+                ENV_VARS=$(k8s_env "NODE_NAME=$vm" "NODE_IP=$(vmvar "$vm" WG)" "SERVER_IP=$VM_W_WG") \
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" agent
             done
+            # The workers have joined: no bootstrap token is left to join with.
+            run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete
             local start=$SECONDS
             until [[ $(kubectl_w get nodes --no-headers 2>/dev/null | awk '$2 == "Ready"' | wc -l) -eq 3 ]]; do
                 ((SECONDS - start < 300)) || die "not every node Ready after 300 s: $(kubectl_w get nodes 2>&1)"
@@ -1043,8 +1048,15 @@ cmd_k8s() {
         down | uninstall)
             [[ $action == uninstall && ${CONFIRM:-} != yes ]] &&
                 die "this removes Kubernetes (and any k3s left here) and their state from every VM; rerun with CONFIRM=yes"
+            # Every VM checked (read-only) before any is touched.
+            if [[ $action == uninstall ]]; then
+                for vm in $(vms_of all) "$VM_W"; do
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" mounts || die "$vm: the mount check refused (above): nothing removed"
+                done
+            fi
             for vm in $(vms_of all) "$VM_W"; do run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" "$action"; done
-            [[ $action == down ]] || rm -f "$LOCAL_STATE_DIR/kubeconfig"
+            # The demo's kubeconfig (its Lima API server) stays while the demo is active.
+            [[ $action == down ]] || demo_active || rm -f "$LOCAL_STATE_DIR/kubeconfig"
             ;;
         status)
             for vm in $(vms_of cluster); do log "$vm"; run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" status; done
