@@ -1038,3 +1038,49 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
   notes must say.
 - **79-U7b-6 (publication table):** verified: `checkPublication` runs in `publishOwned`, now the
   only NodePublishVolume path (79-U6a-3).
+
+## Conformance harness, install check and release notes (U7b, part 2)
+
+- **79-U7b-7 (shipped-image harness):** `make csi-mount-test` runs
+  `scripts/dev/csi-mount-test.sh`, beside the other opt-in harnesses (`meta-interop`,
+  `clock-interop`): `scripts/tools/` holds the script tests `make lint` runs, which this one must
+  never be. The design's "disposable `scripts/tools/` tests" names the kind, not the directory.
+  It builds the image with `scripts/dev/csi-image.sh` as `make csi-deploy` does, exports its root
+  filesystem with the pinned crane, unpacks it as root onto its own tmpfs in a private mount
+  namespace and runs the root-gated `control/csi` tests (`FLAMINIO_CSI_ROOT_LOOP_TEST=1`,
+  `FLAMINIO_CSI_PATH_ROOT_TEST=1`) chrooted there, so the tools are the image's own. That is
+  the image's userspace on the host kernel, without a container runtime: the runtime's seccomp,
+  the shared kubelet-root propagation, the kubelet profile and admission are not exercised
+  (follow-up 18). A listed test that fails, skips or does not run fails the run; so does a mount
+  or loop left behind (a leaked loop backed in its tmpfs is detached). It refuses a host with
+  `/etc/flaminio` or a running kubelet, k3s or flaminio-io. The new
+  `TestRootNativeMountRefusalsAndInjectedFailuresOnLoops` adds the feasible real injections: a
+  cancelled format (refused, mkfs never ran), a failed mount tool on a blank device (no mount
+  left), a partition table and an existing ext4 (format refused), a writable publication's
+  writes, and stacked and child mounts refusing the normal unmount. A mkfs killed mid-run and
+  fsync failures are timing- or fault-dependent and stay with the fake-tool unit tests
+  (79-U5c-3). A tmpfs mounted through inherited fd 4 with `LIBMOUNT_FORCE_MOUNT2=always`
+  checks the variable directly on the image's libmount (79-U5c-R1-2).
+- **79-U7b-8 (lab admission):** `scripts/lab.sh` does not apply `admission.yaml`. Its k3s
+  nodes are refused by the profile (79-U7a-5), so the node plugin cannot serve there whatever
+  the policy; applying a cluster-wide Deny policy to the lab would only deny its other
+  privileged or hostPath workloads (the Longhorn comparison demo among them). The plan's lab
+  install (units.md: inventory, exemptions, the validator before the policy) waits for
+  qualified lab nodes, follow-up 17; the procedure is in docs/upgrade/79-csi-mount-ownership.md.
+- **79-U7b-9 (install check, kubelet root):** `scripts/csi-install-check.py` requires the node
+  DaemonSet's `flaminio-csi` container to pass exactly one `--kubelet-root` (in `command` or
+  `args`, any form Go's flag package reads: one or two dashes, `=` or the next word) equal to
+  the ConfigMap's `kubeletRoot`; no such container, none or two are refused. The inventories
+  are on the hosts: the node compares its inventory's `kubelet_root` with `--kubelet-root` at
+  start (79-U7a-1), which closes the chain. Before the first install the validator runs on the
+  planned objects (`kubectl apply --dry-run=client -o json` of admission.yaml and the rendered
+  driver.yaml) with the live workloads, since the installed-policy checks cannot pass before
+  the policy exists; after applying, on the installed objects.
+- **79-U7b-10 (release notes):** the repository keeps no release notes, changelog or upgrade
+  directory, so the notes are a new `docs/upgrade/79-csi-mount-ownership.md`, linked from
+  README.md, docs/lab.md and ADR 0021. No operator command sends `attachment-status`,
+  `initialization-status` or `detach-device` (the lab's `node.sh` sends none of them): the
+  notes give the exact socket lines and a python3 sender like `node.sh`'s.
+- **79-U7b-11 (ADR):** the accepted proposal is ADR 0021, status Accepted, dated 2026-11-13
+  (plan approval), with #15 and #83 named as the merged contracts they now are (units.md).
+  `adr-proposal.md` stays as the plan's record.

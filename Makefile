@@ -56,7 +56,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -93,6 +93,9 @@ initialization-interop: ## Signed initialization tickets: real Go issuer against
 	trap 'rm -f -- "$$initialization_vectors_file"' EXIT; \
 	FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(GO) test ./pkg/captoken -run '^TestInitializationInteropVectors$$' -count=1; \
 	cd $(DATAPLANE) && FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(CARGO) test -p flaminio-net --test initialization go_issued_initialization_credentials -- --exact --ignored
+
+csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops (#79); not in test/CI, never on lab VMs
+	bash scripts/dev/csi-mount-test.sh
 
 lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellcheck, actionlint
 	cd $(DATAPLANE) && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) fmt --check
@@ -403,7 +406,7 @@ kubectl: ## kubectl on fl-w, no tunnel needed: make kubectl ARGS='get pods -A'
 	$(LAB) kubectl $(ARGS)
 
 .PHONY: csi-deploy csi-status csi-logs csi-test csi-failover csi-undeploy
-csi-deploy: ## Build the CSI driver's image, import it on fl-a and fl-b, apply deploy/csi (needs node-up)
+csi-deploy: ## Build the CSI driver's image, import it on fl-a and fl-b, apply rbac.yaml and driver.yaml (needs node-up; its node plugin refuses the lab's k3s, #79)
 	$(LAB) csi deploy
 
 csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
@@ -412,7 +415,7 @@ csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
 csi-logs: ## Recent logs of the CSI controller and node plugins
 	$(LAB) csi logs
 
-csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it)
+csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it; fails on the lab's k3s, #79)
 	KEEP=$(KEEP) $(LAB) csi test
 
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate

@@ -21,7 +21,17 @@ the policy's own installation. It rejects:
 - a pre-existing tenant Pod or workload the policy would deny (privileged, hostPID,
   SYS_ADMIN/SYS_PTRACE/ALL, hostPath, Bidirectional), in any container class. Only a Pod
   annotated kubernetes.io/config.mirror with a controller owner reference to its own Node is a
-  mirror Pod, exempt from these.
+  mirror Pod, exempt from these;
+- a node DaemonSet whose flaminio-csi container does not pass exactly one --kubelet-root, or
+  passes one other than the parameter ConfigMap's kubeletRoot (79-U7a-R1-6). Each node's
+  inventory (/etc/flaminio/kubelet-inventory.json) is on the host, out of this check's reach:
+  the node plugin refuses to start unless its inventory names that same --kubelet-root
+  (79-U7a-1), so the two checks together bind all three.
+
+Before the first install, check the planned objects against the live workloads: the policy,
+binding and ConfigMap of admission.yaml (with your exemptions) and the node DaemonSet of the
+rendered driver.yaml, as `kubectl apply --dry-run=client -o json -f FILE` prints them, in
+place of the installed ones. Then check the live installation.
 
 Usage (read-only):
   kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings -o json >policy.json
@@ -40,6 +50,7 @@ import sys
 POLICY = "flaminio-csi-node-paths"
 NAMESPACE = "flaminio-system"
 NODE_SA = "flaminio-csi-node"
+NODE_CONTAINER = "flaminio-csi"
 PARAMS = "flaminio-csi-admission"
 CAPS = {"SYS_ADMIN", "CAP_SYS_ADMIN", "SYS_PTRACE", "CAP_SYS_PTRACE", "ALL", "CAP_ALL"}
 LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
@@ -209,6 +220,23 @@ def node_plugin(item, ds_uid=None):
     return False
 
 
+def kubelet_root_args(daemonset):
+    """Every --kubelet-root value the node DaemonSet's flaminio-csi container passes, in any
+    form Go's flag package parses (-kubelet-root or --kubelet-root, with = or as the next
+    argument), or None without that container."""
+    spec = next(pod_specs(daemonset))[0]
+    containers = [c for c in spec.get("containers") or [] if c.get("name") == NODE_CONTAINER]
+    if len(containers) != 1:
+        return None
+    words = [str(w) for w in (containers[0].get("command") or []) + (containers[0].get("args") or [])]
+    values = []
+    for i, w in enumerate(words):
+        name, eq, value = w.partition("=")
+        if name in ("-kubelet-root", "--kubelet-root"):
+            values.append(value if eq else (words[i + 1] if i + 1 < len(words) else None))
+    return values
+
+
 def match_constraints_errors(spec):
     """The policy must match exactly the shipped scope: CREATE and UPDATE of pods and
     pods/ephemeralcontainers in the core group, every namespace and object, and no match
@@ -329,6 +357,14 @@ def check(items, shipped):
         errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} does not run as its service account")
     else:
         ds_uid = (daemonsets[0].get("metadata") or {}).get("uid")
+    if len(daemonsets) == 1:
+        roots = kubelet_root_args(daemonsets[0])
+        if roots is None:
+            errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} has no single {NODE_CONTAINER} container")
+        elif len(roots) != 1:
+            errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} does not pass exactly one --kubelet-root")
+        elif root and roots[0] != root:
+            errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} --kubelet-root {roots[0]!r} differs from the ConfigMap's kubeletRoot {root!r}")
 
     for item in items:
         meta = item.get("metadata") or {}

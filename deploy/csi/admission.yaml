@@ -31,8 +31,10 @@
 # 1. Inventory the cluster's privileged or hostPath system workloads (CNI, kube-proxy, storage
 #    provisioners and their helper Pods, k3s helpers such as svclb) and list each one's
 #    "namespace/serviceaccount" in exemptions below; any not listed can no longer start Pods.
-# 2. Run scripts/csi-install-check.py against the live cluster with this file's ConfigMap and
-#    fix what it reports.
+# 2. Run scripts/csi-install-check.py on this file's objects and the rendered driver.yaml's (as
+#    `kubectl apply --dry-run=client -o json` prints them) with the live cluster's workloads,
+#    and fix what it reports; after applying, run it on the installed objects
+#    (docs/upgrade/79-csi-mount-ownership.md).
 # Deleting or breaking the parameter ConfigMap denies all Pod creation in the cluster
 # (parameterNotFoundAction Deny), including the system workloads above.
 apiVersion: admissionregistration.k8s.io/v1

@@ -2,7 +2,8 @@
 # Checks issue #79's CSI node path ownership deployment: the shipped admission policy and node
 # RBAC (deploy/csi/), and scripts/csi-install-check.py on disposable fixtures: a good
 # installation passes; a competing writer exemption, an overlapping hostPath manager, another
-# user of the node identity, a pre-existing tenant violation and a weakened policy fail.
+# user of the node identity, a pre-existing tenant violation, a weakened policy and a node
+# DaemonSet whose --kubelet-root differs from the policy's kubeletRoot fail.
 # Standard library only: the validator reads the shipped YAML itself, cross-checked here with
 # PyYAML when it is installed (the run says which).
 # Run by `make lint`.
@@ -102,7 +103,8 @@ params() {
 ds_uid=11111111-2222-4333-8444-555555555555
 node_ds='{"kind": "DaemonSet", "metadata": {"name": "flaminio-csi-node", "namespace": "flaminio-system", "uid": "'"$ds_uid"'"},
   "spec": {"template": {"spec": {"serviceAccountName": "flaminio-csi-node", "volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}],
-    "containers": [{"name": "c", "securityContext": {"privileged": true}, "volumeMounts": [{"name": "k", "mountPath": "/var/lib/kubelet", "mountPropagation": "Bidirectional"}]}]}}}}'
+    "containers": [{"name": "flaminio-csi", "command": ["/usr/local/bin/flaminio-csi", "node"], "args": ["--node-id=$(NODE_NAME)", "--kubelet-root=/var/lib/kubelet"],
+      "securityContext": {"privileged": true}, "volumeMounts": [{"name": "k", "mountPath": "/var/lib/kubelet", "mountPropagation": "Bidirectional"}]}]}}}}'
 node_pod='{"kind": "Pod", "metadata": {"name": "flaminio-csi-node-x", "namespace": "flaminio-system",
   "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "flaminio-csi-node", "uid": "'"$ds_uid"'", "controller": true}]},
   "spec": {"serviceAccountName": "flaminio-csi-node", "hostPID": true, "volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}], "containers": [{"name": "c"}]}}'
@@ -397,5 +399,30 @@ rc=0
 python3 "$CHECK" "$work/policy.json" "$work/params.json" "$work/workloads.json" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 2 ]; then ok "malformed match constraints are a usage error"; else fail "malformed match constraints exit $rc"; fi
 cp "$work/policy.good" "$work/policy.json"
+
+# The node DaemonSet's --kubelet-root equals the ConfigMap's kubeletRoot (79-U7a-R1-6): once,
+# in any form Go's flag package reads, on the flaminio-csi container.
+params "kube-system/kube-proxy"
+for form in '"--kubelet-root", "/var/lib/kubelet"' '"-kubelet-root=/var/lib/kubelet"'; do
+    workloads "${node_ds/'"--kubelet-root=/var/lib/kubelet"'/$form}" "$node_pod"
+    expect PASS "node DaemonSet passes --kubelet-root as $form"
+done
+for tc in '"--kubelet-root=/srv/kubelet":differs from the ConfigMap' \
+    '"--kubelet-root=/var/lib/kubelet/":differs from the ConfigMap' \
+    '"--kubelet-root=/var/lib/kubelet", "--kubelet-root=/srv/kubelet":exactly one --kubelet-root' \
+    '"--kubelet-root":differs from the ConfigMap' \
+    '"--kubelet-roots=/var/lib/kubelet":exactly one --kubelet-root'; do
+    workloads "${node_ds/'"--kubelet-root=/var/lib/kubelet"'/${tc%%:*}}" "$node_pod"
+    expect FAIL "node DaemonSet with ${tc%%:*}" "${tc#*:}"
+done
+workloads "${node_ds/'"name": "flaminio-csi"'/'"name": "plugin"'}" "$node_pod"
+expect FAIL "node DaemonSet without its flaminio-csi container" "has no single flaminio-csi container"
+printf '{"kind": "ConfigMap", "metadata": {"name": "flaminio-csi-admission", "namespace": "flaminio-system"}, "data": {"kubeletRoot": "/srv/kubelet", "exemptions": ""}}\n' >"$work/params.json"
+workloads "$node_ds" "$node_pod"
+expect FAIL "ConfigMap kubeletRoot other than the DaemonSet's" "differs from the ConfigMap's kubeletRoot '/srv/kubelet'"
+workloads "${node_ds/'"--kubelet-root=/var/lib/kubelet"'/'"--kubelet-root=/srv/kubelet"'}" "$node_pod"
+expect PASS "ConfigMap and DaemonSet agree on another kubelet root"
+params "kube-system/kube-proxy"
+workloads "$node_ds" "$node_pod"
 
 exit "$failed"

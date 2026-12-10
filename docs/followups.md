@@ -25,6 +25,9 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | With the node agent (step 6) | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
 | 14 | Tombstones on nodes outside Kubernetes | Only the CSI node plugin sweeps tombstones; for a data node without one (fl-c), an operator confirms by hand (`lab.sh vol-confirm`) | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
 | 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
+| 16 | Raw-block readonly | A readonly raw-block publication (and a reader-only block stage) is refused: no per-publication write-prevention mechanism is chosen, and a VFS readonly bit is not one | A later plan of #79; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
+| 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab's k3s nodes are refused, so `make csi-deploy`, `make csi-test` and `make bench-pod` fail closed there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
+| 18 | CSI mount ownership checks not yet run | The admission policy on a real API server, `make csi-mount-test` in the shipped image, and a deployment on qualified nodes | Before release of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 
 ## Correctness audit (2026-11-12)
 
@@ -361,3 +364,52 @@ dropped or overwritten.
    for profiles. Not chosen yet.
 2. *Done when:* a node that has seen more incarnations than the bound still stages new volumes,
    and no profile is dropped while reconciliation of its incarnation may still need it.
+
+## 16. Raw-block readonly
+
+#79 enforces readonly for filesystem publications on the detached mount before exposure, but a
+VFS readonly bit on a bound block node does not stop writes to the device, and a global
+`BLKROSET` on the shared ublk device would change every other publication. Until a mechanism is
+chosen, a readonly raw-block NodePublish and a reader-only raw-block NodeStage return
+`FailedPrecondition` before the device is exposed (decisions 79-U6b-3, 79-U5c-5; the user's
+instruction of 2026-11-13).
+
+**Steps:**
+1. **Choose** a per-publication device mechanism with its own proof (an ADR if it needs one), or
+   an explicit restriction, in a later plan of #79.
+2. *Done when:* a readonly raw-block publication succeeds only when writes through it fail, shown
+   by the shipped-image test writing to it, while other publications of the device stay writable.
+
+## 17. Another kubelet profile, and the lab
+
+The node plugin's unmount relies on the pinned kubelet's serialization and path templates
+([cleanup contract](issues/79/kubelet-cleanup-contract.md)); only `kubernetes-v1.35.0`, upstream
+kubelet exactly v1.35.0, is qualified. The lab runs k3s (`K3S_VERSION`, `v1.36.5+k3s1`), which
+reports another version and is a vendor build: the node plugin refuses to start there, so
+`make csi-deploy` waits for a DaemonSet that never becomes ready, and `make csi-test`,
+`make bench-pod` and `make lab-test`'s CSI step fail. The lab also has no per-node kubelet
+inventory and does not apply `deploy/csi/admission.yaml` (decision 79-U7b-8).
+
+**Steps:**
+1. **Either** run the lab's storage nodes on upstream kubelet v1.35.0, **or** qualify another
+   profile (k3s at a pinned version): its pinned sources, ordering tests and path templates, as
+   the cleanup contract did for v1.35.0.
+2. **Lab install:** write each node's inventory, record the cluster's privileged and hostPath
+   system workloads as exemptions, run `scripts/csi-install-check.py` on the planned objects and
+   apply `admission.yaml` in `make csi-deploy` only when it passes
+   ([upgrade notes](upgrade/79-csi-mount-ownership.md)).
+3. *Done when:* `make csi-deploy` and `make csi-test` pass on the lab with the policy applied.
+
+## 18. CSI mount ownership checks not yet run
+
+#79's runtime checks need privileges or a cluster that the implementation runs did not have:
+
+- the admission integration test on a real API server (decision 79-U7a-R1-8; units.md): each
+  denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt
+  agents near and under the kubelet root, missing parameters, and the policy type-checking
+  against the Pod schema with no cost-estimate rejection;
+- `make csi-mount-test`: the root-gated primitives in the shipped image on disposable loops;
+- a deployment on nodes with the qualified profile (§17).
+
+*Done when:* each has run and its result is recorded in the
+[#79 report](issues/79/report.md).

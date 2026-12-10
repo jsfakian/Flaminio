@@ -243,7 +243,7 @@ queues and wake; a stopping entry retains its slot and held device fd until fina
 Root-only `list`, `status VOLUME` and `device-info VOLUME` inspect the entries. Device-info
 includes verified FirstEpoch, host boot UUID, process instance, attachment generation,
 device rdev and diskseq. `detach-device` compares the complete expected lifetime atomically;
-its conditional CSI cleanup client is #79's later work.
+the CSI node plugin's unstage uses it, never the name-only `detach` (#79).
 
 Direct-mode records live under root-owned mode-0700 `/run/flaminio/ublk`, protected by an
 exclusive flock. `node.sh down` refuses mounted recorded devices, stops the unit, then runs
@@ -466,9 +466,17 @@ kubectl get nodes
 
 ### CSI driver
 
+**Refused on the lab's k3s nodes (#79).** The node plugin serves only the kubelet profile
+`kubernetes-v1.35.0`, upstream kubelet exactly v1.35.0; the lab runs k3s (`K3S_VERSION`,
+`v1.36.5+k3s1`), a vendor build, and has no per-node kubelet inventory. So `make csi-deploy`
+ends waiting for a node DaemonSet that never becomes ready, and `make csi-test`,
+`make bench-pod` and the CSI step of `make lab-test` fail closed, until the storage nodes run
+upstream kubelet v1.35.0 or another profile is qualified ([follow-ups](followups.md) §17). The
+commands below and their results describe the driver before #79.
+
 ```bash
 make node-up                      # the data plane on fl-a and fl-b (outside Kubernetes, for now)
-make csi-deploy                   # build the image, import it on every VM, apply deploy/csi
+make csi-deploy                   # build the image, import it on every VM, apply rbac.yaml and driver.yaml
 make csi-status                   # pods, StorageClass, PVs, VolumeAttachments
 make csi-test                     # a PVC is written on one node, then verified on the other
 make csi-failover                 # refused on lab VMs (issue #82): no supported shutdown authority
@@ -483,12 +491,26 @@ The driver is one binary, `flaminio-csi` ([`control/csi`](../control/csi),
   - Publishing makes the pod's node the volume's target; publishing again to the current
     target changes nothing.
   - Unpublishing does nothing: the next attach fences the old target.
-- **Node plugin** (a DaemonSet on fl-a and fl-b). For NodeStage it:
-  1. obtains or reuses the current daemon-bound handoff through its own agent identity;
-  2. obtains authoritative device-info, opens no-follow and checks rdev/sysfs/diskseq,
-     then repeats the complete lifetime query;
-  3. retains the checked fd through probing and ext4 formatting (only with no signature);
-  4. mounts and verifies the mounted device, leaving foreign existing mounts untouched.
+- **Node plugin** (a DaemonSet on fl-a and fl-b). Before it listens it pins `--kubelet-root`
+  and its private `--node-state-dir`, reads the node's kubelet inventory
+  (`--kubelet-inventory`, `/etc/flaminio/kubelet-inventory.json`), checks its Node's kubelet
+  version and its own identity against `--kubelet-profile=kubernetes-v1.35.0`, and opens its
+  owner records; any refusal stops it. Each RPC records its intent before an effect and checks
+  the kernel's mounts and the daemon's device lifetime before a retry or cleanup:
+  1. an operation-bound attach (`attach-operation`), recovered by `attachment-status` after a
+     lost reply, never by volume name;
+  2. authoritative device-info, a no-follow open checking rdev/sysfs/diskseq, then the complete
+     lifetime query again; the checked fd is kept through every effect;
+  3. ext4 formatting only with the metadata service's one-shot grant for a new filesystem
+     volume, through that fd;
+  4. mounts through pinned descriptors, refusing another volume's or an unrecorded mount;
+     unpublish and unstage unmount only their own recorded mount, and unstage detaches only
+     the recorded lifetime (`detach-device`).
+
+  The [#79 upgrade notes](upgrade/79-csi-mount-ownership.md) give the flags, the inventory's
+  format, the admission policy (`deploy/csi/admission.yaml`, applied after `rbac.yaml` and
+  checked with `scripts/csi-install-check.py`; `make csi-deploy` does not apply it) and the
+  requests now refused.
 
   `MaxVolumesPerNode` is the daemon's reported limit (default 8); genuine legacy discovery
   reports 1. Restart the plugin after changing the daemon's limit. An unavailable or malformed
@@ -557,6 +579,7 @@ driver.
 | `make test` | workstation | 2 min | Rust and Go unit and integration tests |
 | `make sim` | workstation | 5 min | 20,000 simulated runs of the replication protocol (`SEEDS`), then every injected bug must be caught |
 | `make meta-interop` | workstation | 1 min | the Rust metadata client against the Go service, over mutual TLS |
+| `make csi-mount-test` | workstation, root (sudo) | not yet run | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test` or CI; never on lab VMs |
 | `make check` | workstation | 10 min | all of the above, plus `make lint` |
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
@@ -570,7 +593,7 @@ driver.
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
-| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified |
+| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (before #79; now refused on the lab's k3s nodes) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

@@ -23,7 +23,8 @@ and you restore from an encrypted, immutable backup.
 > ([protocol](docs/replication-protocol.md)). The metadata service (Go, on a dedicated etcd)
 > runs in the lab on a 3-member etcd cluster with a witness node. In the lab:
 > - a partitioned target serves no read after its lease and loses no acknowledged write;
-> - Kubernetes (k3s) uses Flaminio volumes through its CSI driver;
+> - Kubernetes (k3s) uses Flaminio volumes through its CSI driver (before #79: the CSI node
+>   plugin now serves only upstream kubelet v1.35.0, so it refuses the lab's k3s nodes);
 > - when a node is powered off, its pod comes back on the other node with its data in about
 >   two minutes;
 > - a node can be drained while it serves I/O: its replicas move to another node, verified
@@ -157,7 +158,12 @@ publish it anywhere.
 
 ## Requirements (target)
 
-- Kubernetes ≥ 1.29
+- Kubernetes ≥ 1.29; the CSI node plugin needs the upstream kubelet exactly v1.35.0 on every
+  storage node (vendor builds such as k3s are refused), a root-owned kubelet inventory per node
+  and the fail-closed admission policy `deploy/csi/admission.yaml`. Upgrading an existing
+  installation is quiesced: drain volumes, upgrade the metadata service and nodes, then the
+  driver. See the [#79 upgrade notes](docs/upgrade/79-csi-mount-ownership.md) and
+  [ADR 0021](docs/adr/0021-csi-mount-ownership-is-durable-and-kernel-corroborated.md).
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
   - Meets the baseline: Ubuntu 24.04 (6.8), Ubuntu 22.04 with the HWE kernel, RHEL / Rocky /
     Alma 10 (6.12), Debian 13 (6.12)

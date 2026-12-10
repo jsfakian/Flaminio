@@ -1052,6 +1052,183 @@ func TestRootNativeMountLifecycleOnLoops(t *testing.T) {
 	}
 }
 
+// The refusals and injected failures of the real primitives on owned loops, for
+// `make csi-mount-test` in the shipped image (design "Tests" S1-S8): a cancelled
+// format and a failed mount tool leave no effect, a partition table or an existing
+// ext4 is never formatted, a writable publication writes through to the stage, and
+// a stacked mount or a child mount refuses the normal unmount until this test
+// removes its own extra mount. Needs FLAMINIO_CSI_ROOT_LOOP_TEST=1 and
+// FLAMINIO_CSI_PATH_ROOT_TEST=1.
+func TestRootNativeMountRefusalsAndInjectedFailuresOnLoops(t *testing.T) {
+	if os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") != "1" {
+		t.Skip("set FLAMINIO_CSI_ROOT_LOOP_TEST=1 and FLAMINIO_CSI_PATH_ROOT_TEST=1 on an authorized scratch host")
+	}
+	dir, root, state := rootPathFixture(t)
+	s := rootPathSession(t, root, state)
+	blankLoop, foreignLoop, fsLoop := rootWritableLoop(t, dir, "blank", 32<<20), rootWritableLoop(t, dir, "foreign", 8<<20), rootWritableLoop(t, dir, "ext4", 32<<20)
+	stageOf := func(volume string) string {
+		return filepath.Join(root, "plugins/kubernetes.io/csi", DriverName, fmt.Sprintf("%x", sha256.Sum256([]byte(volume))), "globalmount")
+	}
+	blankStage, stagePath := stageOf("u"), stageOf("w")
+	pubPath := filepath.Join(root, "pods/pod-w/volumes/kubernetes.io~csi/pv-w/mount")
+	child := filepath.Join(stagePath, "child")
+	s.profile.mappings[blankStage] = volumePathMapping{volume: "u", kind: volumeStagePath}
+	s.profile.mappings[stagePath] = volumePathMapping{volume: "w", kind: volumeStagePath}
+	s.profile.mappings[pubPath] = volumePathMapping{volume: "w", pv: "pv-w", pod: "pod-w", kind: volumePublishPath}
+	t.Cleanup(func() {
+		// Registered last, so it runs before loop detach and scratch removal: a
+		// failed test must not leave its own mounts. Normal unmount only.
+		for _, p := range []string{child, pubPath, stagePath, blankStage} {
+			for i := 0; i < 4 && unix.Unmount(p, unix.UMOUNT_NOFOLLOW) == nil; i++ {
+				t.Logf("cleanup unmounted own %s", p)
+			}
+		}
+	})
+	ctx, h := context.Background(), HostMounter{}
+	pinPath := func(path, volume string, kind volumePathKind, create bool) *pinnedPath {
+		t.Helper()
+		p, err := s.pinVolumePath(path, volume, kind, create)
+		if err != nil {
+			t.Fatalf("pin %s: %v", path, err)
+		}
+		return p
+	}
+	mountsAt := func(path string) []MountEntry {
+		t.Helper()
+		table, err := h.MountTable(s.bootstrap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return table.at(path)
+	}
+	rw := fsCapability("nodev", "nosuid")
+
+	// Injected tool failures on a blank device: a cancelled format never runs mkfs,
+	// and a failed mount tool (no ext4 to mount) leaves nothing mounted.
+	pin, expected := rootHeldLoop(t, blankLoop, "u")
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := h.formatHeldExt4(cancelled, s, pin, expected); !errors.Is(err, errFormatRefused) || errors.Is(err, errFormatUnverified) {
+		t.Fatalf("cancelled format: %v", err)
+	}
+	if class, err := h.probeHeldDevice(ctx, s, pin, expected); err != nil || class != probeBlank {
+		t.Fatalf("blank after a cancelled format: %v %v", class, err)
+	}
+	stage := pinPath(blankStage, "u", volumeStagePath, true)
+	ev, err := h.mountStage(ctx, s, stage, pin, expected, rw, false)
+	if closeErr := stage.Close(); err == nil || errors.Is(err, errUnverifiedMount) || closeErr != nil {
+		t.Fatalf("mount of a blank device: %+v %v %v", ev, err, closeErr)
+	}
+	if m := mountsAt(blankStage); len(m) != 0 {
+		t.Fatalf("failed mount tool left mounts: %+v", m)
+	}
+
+	// A partition table is not blank: the format is refused before mkfs runs.
+	dev, err := os.OpenFile(foreignLoop.path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mbr := make([]byte, 512)
+	mbr[446+4] = 0x83                      // Linux partition
+	copy(mbr[446+8:], []byte{0, 8, 0, 0})  // starting at sector 2048
+	copy(mbr[446+12:], []byte{0, 8, 0, 0}) // for 2048 sectors
+	mbr[510], mbr[511] = 0x55, 0xaa
+	_, err = dev.WriteAt(mbr, 0)
+	if err = errors.Join(err, dev.Sync(), dev.Close()); err != nil {
+		t.Fatal(err)
+	}
+	fpin, fexpected := rootHeldLoop(t, foreignLoop, "f")
+	if class, err := h.probeHeldDevice(ctx, s, fpin, fexpected); err == nil && (class == probeBlank || class == probeExt4) {
+		t.Fatalf("partition table probed as %v", class)
+	}
+	if err := h.formatHeldExt4(ctx, s, fpin, fexpected); !errors.Is(err, errFormatRefused) || errors.Is(err, errFormatUnverified) {
+		t.Fatalf("format over a partition table: %v", err)
+	}
+
+	// An existing ext4 is never formatted again.
+	pin, expected = rootHeldLoop(t, fsLoop, "w")
+	if err := h.formatHeldExt4(ctx, s, pin, expected); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.formatHeldExt4(ctx, s, pin, expected); !errors.Is(err, errFormatRefused) || errors.Is(err, errFormatUnverified) {
+		t.Fatalf("second format: %v", err)
+	}
+	if class, err := h.probeHeldDevice(ctx, s, pin, expected); err != nil || class != probeExt4 {
+		t.Fatalf("ext4 after a refused format: %v %v", class, err)
+	}
+
+	// A writable publication writes through to the stage.
+	stage = pinPath(stagePath, "w", volumeStagePath, true)
+	stageEv, err := h.mountStage(ctx, s, stage, pin, expected, rw, false)
+	if closeErr := stage.Close(); err != nil || closeErr != nil {
+		t.Fatalf("stage: %+v %v %v", stageEv, err, closeErr)
+	}
+	target, src := pinPath(pubPath, "w", volumePublishPath, true), pinPath(stagePath, "w", volumeStagePath, false)
+	pubEv, err := h.bindFilesystemPublication(s, target, src, stageEv, pin, expected, rw, false)
+	if closeErr := errors.Join(target.Close(), src.Close()); err != nil || closeErr != nil {
+		t.Fatalf("writable publish: %+v %v %v", pubEv, err, closeErr)
+	}
+	if err := os.WriteFile(filepath.Join(pubPath, "written"), []byte("through"), 0o600); err != nil {
+		t.Fatalf("writable publication write: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(stagePath, "written")); err != nil || string(data) != "through" {
+		t.Fatalf("stage does not see the publication's write: %q %v", data, err)
+	}
+
+	// A mount stacked on the publication refuses its normal unmount; removing this
+	// test's own top mount leaves the recorded publication, which then unmounts.
+	if err := unix.Mount("flaminio-stack", pubPath, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.pinVolumePath(pubPath, "w", volumePublishPath, false); err == nil {
+		err = h.unmountOwned(s, p, "w", volumePublishPath, pubEv)
+		if closeErr := p.Close(); err == nil || closeErr != nil {
+			t.Fatalf("stacked unmount: %v %v", err, closeErr)
+		}
+	}
+	if m := mountsAt(pubPath); len(m) != 2 {
+		t.Fatalf("a refused stacked unmount changed the mounts: %+v", m)
+	}
+	if err := unix.Unmount(pubPath, unix.UMOUNT_NOFOLLOW); err != nil {
+		t.Fatal(err)
+	}
+	if m := mountsAt(pubPath); len(m) != 1 || m[0].ID != pubEv.Entry.ID {
+		t.Fatalf("after removing the stacked mount: %+v", m)
+	}
+	p := pinPath(pubPath, "w", volumePublishPath, false)
+	if err := errors.Join(h.unmountOwned(s, p, "w", volumePublishPath, pubEv), p.Close()); err != nil {
+		t.Fatalf("unpublish: %v", err)
+	}
+
+	// A child mount below the stage refuses the unstage until it is gone.
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount("flaminio-child", child, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
+		t.Fatal(err)
+	}
+	p = pinPath(stagePath, "w", volumeStagePath, false)
+	err = h.unmountOwned(s, p, "w", volumeStagePath, stageEv)
+	if closeErr := p.Close(); err == nil || closeErr != nil {
+		t.Fatalf("unstage with a child mount: %v %v", err, closeErr)
+	}
+	if m := mountsAt(stagePath); len(m) != 1 || m[0].ID != stageEv.Entry.ID || len(mountsAt(child)) != 1 {
+		t.Fatalf("a refused unstage changed the mounts: %+v", m)
+	}
+	if err := errors.Join(unix.Unmount(child, unix.UMOUNT_NOFOLLOW), os.Remove(child)); err != nil {
+		t.Fatal(err)
+	}
+	p = pinPath(stagePath, "w", volumeStagePath, false)
+	if err := errors.Join(h.unmountOwned(s, p, "w", volumeStagePath, stageEv), p.Close()); err != nil {
+		t.Fatalf("unstage: %v", err)
+	}
+	for _, path := range []string{pubPath, stagePath, blankStage} {
+		if m := mountsAt(path); len(m) != 0 {
+			t.Fatalf("%s still mounted: %+v", path, m)
+		}
+	}
+}
+
 // writeAt sets bytes of the held fixture through its path (the same inode).
 func writeAt(t *testing.T, path string, off int64, b []byte) {
 	t.Helper()
