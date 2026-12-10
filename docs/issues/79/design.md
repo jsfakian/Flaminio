@@ -1,7 +1,7 @@
 # Issue #79: CSI mount retries accept the wrong source or incompatible read-only state — design
 
 How the [spec](spec.md) is built. Settled choices: [decisions](decisions.md), if created.
-Approved 2026-11-13; not implemented. [Proposal](adr-proposal.md), [initialization](initialization-contract.md), [cleanup](kubelet-cleanup-contract.md).
+Approved 2026-11-13; implemented on branch issue/79-csi-mount-ownership ([report](report.md)); lab checks pending. [Proposal](adr-proposal.md), [initialization](initialization-contract.md), [cleanup](kubelet-cleanup-contract.md).
 
 - `node.go:81–127,159–203` treats mount existence as success; `:130–156,206–217` cleans up
   without ownership. `mount.go:17–24,88–103` cannot inspect identity/flags; its fake loses them too.

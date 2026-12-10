@@ -88,6 +88,16 @@ Changes/resolution: Both fresh reviewers confirmed all three R3 findings resolve
 
 Status: clear. Approval remains separate; no approval is inferred.
 
+### Implementation code and security loops — final state
+
+Every unit's code and security loop ended clear; per-round detail and checkpoints are under
+"Implementation progress". U5a 4 rounds, U5b 2, U5c 2, U6a 2, U6b 5 rounds plus one
+record-only round the user approved past the limit, U7a 3, U7b 2. No finding Low or worse is
+open. Accepted, recorded: 79-U5c-1 (a FreshFs volume with nonzero first or last MiB is refused,
+not formatted), 79-U7b-R1-7 and R1-8 (Nits), and the design deviation 79-U7b-4 (node-state
+directory under the Bidirectional kubelet-root mount, not a separate hostPath), which awaits the
+human's sign-off.
+
 ## Implementation progress
 
 The approved plan is being implemented in the ordered units in [units.md](units.md).
@@ -1201,3 +1211,68 @@ taken. **Clear.**
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U7b | code+security | `2504fea` | `9ef9ba455b32513076e5d42a92a9198897eaa6fa` | all U7b files | **clear** |
+
+## Tests
+
+Run at `2056871` on Linux 6.8.0-138 (no root):
+
+- `make lint`, `make test`, `make race`, `make contracts`: pass.
+- `make sim`: pass (20,000 seeds, 0 failed; 207 flaminio-repl tests including ignored).
+- `make hygiene`: fails only on three RustSec advisories against serde_json in
+  `dataplane/Cargo.lock` (RUSTSEC-2026-0649, -0650, -0659); the lock file is unchanged from
+  `main`, which fails the same way. A separate dependency bump, not part of #79.
+- `go test ./control/csi -v`: every non-root test passes; only the `TestRoot*` tests skip.
+
+Per rule (evidence in the conformance table below): S1–S8 and the invariant pass on the
+unit tests with fake mount and device seams, the metadata/model tests, the simulator's
+initialization checks and the Rust daemon tests. Their real-kernel and cluster halves are
+pending: `make csi-mount-test` and every `TestRoot*` suite (need root), the admission
+integration test on a real API server, and a deployment on upstream kubelet v1.35.0 nodes.
+The startup root tests ran only inside an unprivileged user namespace.
+
+## Conformance
+
+PASS (with PASS-pending-lab rows; no rule is unimplemented and no rule lacks a test).
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| Invariant (no mutation of another volume's or ambiguous objects) | yes | yes | Fake-seam lifecycle suite. Real-kernel half is PASS-pending-lab: `TestRootNativeMountLifecycleOnLoops` and `make csi-mount-test`. |
+| S1 validation before effects | yes | yes | `TestOwnedValidationRefusalsCallNoSeam`, `TestOwnedValidationBeforeEffects`, `TestOwnedPathFailureCodes`, `TestOwnedSymlinkLeafIsInvalidArgument`; `paths*.go`, `capability.go`, `dataplane.go`, `dataplane_operation_test.go`, Rust `control.rs`/`text.rs` with shared `control-text-vectors.json` and fuzz seeds. Real openat2 behaviour is PASS-pending-lab: `TestRootPaths*`. |
+| S2 durable ownership/crash boundaries | yes | yes | Crash-at-every-boundary, lost-reply, fsync-failure, unlink-crash, restart/boot and unbound-cleanup tests in `node_ownership_test.go`/`node_lifecycle_linux_test.go`; metadata authority in `meta/service/initialization*_test.go`, `meta/domain/use_authority*_test.go`, `flaminio-repl/src/sim/initialization_tests.rs`, `tests/initialization.rs`. |
+| S3 stage compatibility / one-shot format | yes | yes | `TestOwnedNeverFormatsWithoutFreshBlankAuthority`, `TestOwnedErasedLocalHistoryNeverRegrantsFormatting`, `TestOwnedRawStageThenFilesystemStageAlreadyExists`, `TestOwnedInitializationUncertainStartNeverFormats`, `TestOwnedStageDeviceLifetimeChangeRefused`. |
+| S4 publish compatibility | yes | yes | `TestOwnedPublicationTable`, `TestOwnedLifecycleRawBlock`, `TestOwnedFailedPublishBlocksNothing`. Real native bind/move is PASS-pending-lab: `TestRootNativeMountLifecycleOnLoops`. |
+| S5 effective access / raw-block readonly | partial, by the settled decision | yes | Effective readonly (request OR reader-only) enforced: `node_lifecycle.go`, `mount_native.go`, `TestOwnedEffectiveReadonlyMatrix`, `TestNativeAccessMatrixAgreesWithAnIndependentKernelModel`. Readonly raw-block returns `FailedPrecondition` before exposure (`errReadonlyBlockUnsupported`; `TestOwnedReadonlyRawBlockRefusedBeforeAnyEffect`), matching the human-settled deferral. Real write attempts are PASS-pending-lab. The raw-block mechanism remains an open release gate by decision. |
+| S6 unpublish only its owner | yes | yes | `TestOwnedUnpublishPreservesForeignAndPreexisting`, `TestOwnedUnpublishBusyRetainsState`, `TestOwnedUnlinkCrashPreservesRecreatedLeaf`, `TestOwnedUnboundRecordNeverUnlinksItsCreatedLeaf`; profile checks in `kubelet_profile*_test.go`. Real umount2 with mount-root FDs closed is PASS-pending-lab. |
+| S7 unstage only when unused | yes | yes | `TestOwnedUnstageConditionalDetach`, `TestOwnedUnstageConditionalDetachLostReplyAndReplacement`, `TestOwnedUnstageRefusesUnattributedHolder`, `TestOwnedFilesystemUnstageRefusesForeignUseBeforeUnmount`; daemon side `flaminio-node/src/engine.rs`, `runtime.rs`, `flaminio-io/src/ublk/native_handoff_tests.rs`. |
+| S8 upgrade / unsupported state | yes | yes | `docs/upgrade/79-csi-mount-ownership.md`, `TestOwnedLegacyMountsWithoutRecordsAreNeverTouched`, previous-boot tests, `TestNewNodeRefusesBeforeAnyEffect`, `scripts/tools/csi-install-check-test.sh`. The deployed cluster check and the real-API-server admission test are PASS-pending-lab. |
+
+Contract drift: none (meta.proto additive, mirrored in `api/gen/go` and `pb.rs`; socket lines
+validated in Rust and Go against shared vectors; full lifetime tuple on conditional detach;
+flag defaults match the design; status codes match). Deviation: 79-U7b-4, recorded, awaiting
+the human's sign-off. Scope beyond the design's file list is recorded in decisions or this
+report. Cosmetic: the spec and design status lines were updated to "implemented".
+
+## Lab
+
+All pending; none was run.
+
+- `make csi-mount-test` (opt-in, root, local): shipped image, disposable ext4 loops, native
+  umount2, write attempts, leak checks; and every `TestRoot*` suite.
+- The admission integration test on a real API server (79-U7a-R1-8): each denial per container
+  class, the node exemption and its forgery cases, mirror Pods, exempt agents, missing params,
+  type-checking with no cost-estimate rejection.
+- A deployment on nodes running upstream kubelet v1.35.0 with the kubelet inventory, the
+  pre-install and live `scripts/csi-install-check.py` runs, and the DaemonSet-controller
+  identity confirmation (79-U7a-R2-3). The lab's k3s nodes (`v1.36.5+k3s1`) are refused by the
+  single accepted profile, so `make csi-deploy`, `csi-test`, `bench-pod` and the CSI step of
+  `lab-test` fail closed there until the nodes qualify (follow-up §17).
+- Authorized post-implementation `make csi-test` recording PVC deletion and restoration
+  (design "Lab").
+
+## ADRs
+
+- Relied on: 0001–0006 (languages, etcd, Linux baseline, replication) unchanged; 0020
+  (physical-clock admission) still governs shared deployment.
+- Proposed by the design and accepted with the plan on 2026-11-13: ADR 0021, "CSI mount
+  ownership is durable and kernel-corroborated", added as Accepted with its index row. It keeps
+  the raw-block readonly gate open with the interim refusal.
