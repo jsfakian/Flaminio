@@ -891,7 +891,15 @@ stays unset and `qualifyKubeletProfile` has no production caller until U7b's sta
   Applying the policy is U7b's deployment change.
 - **79-U7a-8 (install validator):** `scripts/csi-install-check.py` reads `kubectl get -o json`
   output, read-only. It rejects a missing or weakened policy or binding (not Fail, not exactly
-  Deny, narrowed, other paramRef, no parameters); a competing writer exemption (malformed,
+  Deny, narrowed, other paramRef, no parameters); the policy is narrowed when its
+  matchConstraints are not exactly the shipped scope (CREATE and UPDATE of core v1 pods and
+  pods/ephemeralcontainers, no or empty namespace and object selectors, no
+  excludeResourceRules, matchPolicy absent or Equivalent: the API server's defaults are
+  accepted) or it has any matchConditions (the shipped policy has none), and the binding when
+  it has matchResources. The node plugin's Pods are recognised as the policy's nodePod does:
+  flaminio-system, service account flaminio-csi-node and a controller owner reference to
+  DaemonSet flaminio-csi-node; a DaemonSet-owned Pod with another service account is checked as
+  a tenant and as a hostPath manager. It also rejects a competing writer exemption (malformed,
   wildcard, duplicate, in flaminio-system, or an exempt identity with an overlapping hostPath);
   an overlapping hostPath manager (any Pod or workload template other than the node
   DaemonSet's, exempt or not, with a non-canonical hostPath or one at, above or below the kubelet

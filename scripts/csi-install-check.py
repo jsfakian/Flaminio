@@ -6,8 +6,9 @@ The kubelet must be the only external writer of the CSI volume paths
 this check also covers what admission does not see (objects created before the policy) and
 the policy's own installation. It rejects:
 
-- a missing or weakened policy: failurePolicy other than Fail, a binding that does not Deny
-  in every namespace, or a missing parameter ConfigMap;
+- a missing or weakened policy: failurePolicy other than Fail, match constraints other than
+  the shipped scope or any match condition, a binding that does not Deny in every namespace,
+  or a missing parameter ConfigMap;
 - a competing writer exemption: a malformed, duplicate or wildcard entry, one in
   flaminio-system, or one naming the node plugin's own identity;
 - an overlapping hostPath manager: any Pod or workload, exempt or not, with a hostPath at,
@@ -61,16 +62,50 @@ def pod_specs(item):
 
 
 def node_plugin(item):
-    """The node DaemonSet itself, or one of its Pods."""
+    """The node DaemonSet itself, or one of its Pods: the node service account in NAMESPACE with
+    a controller owner reference to the DaemonSet, as the policy's nodePod requires."""
     meta = item.get("metadata") or {}
     if meta.get("namespace") != NAMESPACE:
         return False
     if item.get("kind") == "DaemonSet":
         return meta.get("name") == NODE_SA
     if item.get("kind") == "Pod":
+        if (item.get("spec") or {}).get("serviceAccountName") != NODE_SA:
+            return False
         return any(r.get("apiVersion") == "apps/v1" and r.get("kind") == "DaemonSet" and r.get("name") == NODE_SA
                    and r.get("controller") is True for r in meta.get("ownerReferences") or [])
     return False
+
+
+def match_constraints_errors(spec):
+    """The policy must match exactly the shipped scope: CREATE and UPDATE of pods and
+    pods/ephemeralcontainers in the core group, every namespace and object, and no match
+    conditions. Fields the API server defaults may be absent or at their default."""
+    errors = []
+    mc = spec.get("matchConstraints")
+    if not isinstance(mc, dict):
+        return ["policy has no matchConstraints"]
+    unknown = set(mc) - {"resourceRules", "namespaceSelector", "objectSelector", "excludeResourceRules", "matchPolicy"}
+    if unknown:
+        errors.append(f"policy matchConstraints has unexpected fields {sorted(unknown)}")
+    if mc.get("namespaceSelector") or mc.get("objectSelector"):
+        errors.append("policy matchConstraints narrows the namespaces or objects it covers")
+    if mc.get("excludeResourceRules"):
+        errors.append("policy matchConstraints excludes resources")
+    if mc.get("matchPolicy", "Equivalent") != "Equivalent":
+        errors.append("policy matchConstraints matchPolicy is not Equivalent")
+    rules = mc.get("resourceRules")
+    rule = rules[0] if isinstance(rules, list) and len(rules) == 1 and isinstance(rules[0], dict) else None
+    if (rule is None
+            or set(rule) - {"apiGroups", "apiVersions", "operations", "resources", "scope", "resourceNames"}
+            or rule.get("apiGroups") != [""] or rule.get("apiVersions") != ["v1"]
+            or sorted(rule.get("operations") or []) != ["CREATE", "UPDATE"]
+            or sorted(rule.get("resources") or []) != ["pods", "pods/ephemeralcontainers"]
+            or rule.get("scope", "*") != "*" or rule.get("resourceNames")):
+        errors.append("policy matchConstraints is not CREATE and UPDATE of pods and pods/ephemeralcontainers")
+    if spec.get("matchConditions"):
+        errors.append("policy has matchConditions, which the shipped policy does not")
+    return errors
 
 
 def tenant_violations(spec):
@@ -108,6 +143,7 @@ def check(items):
             errors.append("policy paramKind is not a v1 ConfigMap")
         if not spec.get("validations"):
             errors.append("policy has no validations")
+        errors.extend(match_constraints_errors(spec))
     bindings = [b for b in by_kind.get("ValidatingAdmissionPolicyBinding", [])
                 if (b.get("spec") or {}).get("policyName") == POLICY]
     if len(bindings) != 1:

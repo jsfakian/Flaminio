@@ -57,7 +57,10 @@ if [ "$role" = "$expected" ]; then ok "node ClusterRole is the minimal read-only
 cat >"$work/policy.json" <<'EOF'
 {"kind": "List", "items": [
  {"kind": "ValidatingAdmissionPolicy", "metadata": {"name": "flaminio-csi-node-paths"},
-  "spec": {"failurePolicy": "Fail", "paramKind": {"apiVersion": "v1", "kind": "ConfigMap"}, "validations": [{"expression": "true"}]}},
+  "spec": {"failurePolicy": "Fail", "paramKind": {"apiVersion": "v1", "kind": "ConfigMap"}, "validations": [{"expression": "true"}],
+           "matchConstraints": {"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {},
+             "resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
+                                "resources": ["pods", "pods/ephemeralcontainers"], "scope": "*"}]}}},
  {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "flaminio-csi-node-paths"},
   "spec": {"policyName": "flaminio-csi-node-paths", "validationActions": ["Deny"],
            "paramRef": {"name": "flaminio-csi-admission", "namespace": "flaminio-system", "parameterNotFoundAction": "Deny"}}}]}
@@ -153,5 +156,154 @@ echo 'not json' >"$work/params.json"
 rc=0
 python3 "$CHECK" "$work/policy.json" "$work/params.json" "$work/workloads.json" >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 2 ]; then ok "malformed input is a usage error"; else fail "malformed input exit $rc"; fi
+
+# Independent cases (issue #79, 79-U7a-7/8): every container class, case-insensitive
+# capabilities, workload templates, impostors of the node identity, narrowed or doubled
+# bindings and policies, and exempt agents near the kubelet root.
+cp "$work/policy.good" "$work/policy.json"
+params "kube-system/kube-proxy"
+for spec in '"containers": [{"name": "c"}], "ephemeralContainers": [{"name": "e", "securityContext": {"privileged": true}}]' \
+    '"containers": [{"name": "c"}], "ephemeralContainers": [{"name": "e", "volumeMounts": [{"name": "v", "mountPath": "/v", "mountPropagation": "Bidirectional"}]}]' \
+    '"volumes": [{"name": "h", "hostPath": {"path": "/srv"}}], "containers": [{"name": "c"}], "ephemeralContainers": [{"name": "e", "volumeMounts": [{"name": "h", "mountPath": "/h"}]}]' \
+    '"containers": [{"name": "c"}], "initContainers": [{"name": "i", "securityContext": {"privileged": true}}]' \
+    '"containers": [{"name": "c"}], "initContainers": [{"name": "i", "volumeMounts": [{"name": "v", "mountPath": "/v", "mountPropagation": "Bidirectional"}]}]' \
+    '"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["sys_admin"]}}}]' \
+    '"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["Sys_Ptrace"]}}}]' \
+    '"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["cap_sys_admin"]}}}]' \
+    '"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["all"]}}}]' \
+    '"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["CAP_ALL"]}}}]' \
+    '"containers": [{"name": "c"}, {"name": "d", "securityContext": {"capabilities": {"add": ["NET_ADMIN", "SYS_ADMIN"]}}}]'; do
+    bad='{"kind": "Pod", "metadata": {"name": "p", "namespace": "app"}, "spec": {'"$spec"'}}'
+    workloads "$node_ds" "$node_pod" "$bad"
+    expect FAIL "pre-existing tenant violation: $spec" "Pod app/p"
+done
+priv='{"name": "c", "securityContext": {"privileged": true}}'
+for kind in StatefulSet ReplicaSet ReplicationController Job; do
+    w='{"kind": "'"$kind"'", "metadata": {"name": "w", "namespace": "app"}, "spec": {"template": {"spec": {"containers": ['"$priv"']}}}}'
+    workloads "$node_ds" "$node_pod" "$w"
+    expect FAIL "pre-existing $kind template violation" "$kind app/w: privileged"
+done
+w='{"kind": "CronJob", "metadata": {"name": "w", "namespace": "app"}, "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": ['"$priv"']}}}}}}'
+workloads "$node_ds" "$node_pod" "$w"
+expect FAIL "pre-existing CronJob template violation" "CronJob app/w: privileged"
+# The node DaemonSet's name in another namespace is a tenant like any other.
+w='{"kind": "DaemonSet", "metadata": {"name": "flaminio-csi-node", "namespace": "app"}, "spec": {"template": {"spec": {"serviceAccountName": "flaminio-csi-node", "containers": ['"$priv"']}}}}'
+workloads "$node_ds" "$node_pod" "$w"
+expect FAIL "node DaemonSet name in another namespace" "DaemonSet app/flaminio-csi-node: privileged"
+# A service account of the same name in another namespace is another identity.
+w='{"kind": "Pod", "metadata": {"name": "p", "namespace": "app"}, "spec": {"serviceAccountName": "flaminio-csi-node", "containers": [{"name": "c"}]}}'
+workloads "$node_ds" "$node_pod" "$w"
+expect PASS "the node service account name in another namespace"
+
+# Other users of the node identity: a Pod without the DaemonSet's controller reference, or
+# with a reference to another owner, and a workload in flaminio-system.
+for refs in '[]' \
+    '[{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "flaminio-csi-node", "controller": false}]' \
+    '[{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "flaminio-csi-node"}]' \
+    '[{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "flaminio-csi-node-x", "controller": true}]' \
+    '[{"apiVersion": "apps/v1", "kind": "Deployment", "name": "flaminio-csi-node", "controller": true}]' \
+    '[{"apiVersion": "apps/v1beta2", "kind": "DaemonSet", "name": "flaminio-csi-node", "controller": true}]'; do
+    w='{"kind": "Pod", "metadata": {"name": "debug", "namespace": "flaminio-system", "ownerReferences": '"$refs"'}, "spec": {"serviceAccountName": "flaminio-csi-node", "containers": [{"name": "c"}]}}'
+    workloads "$node_ds" "$node_pod" "$w"
+    expect FAIL "node identity with owner references $refs" "Pod flaminio-system/debug uses the node plugin's service account"
+done
+w='{"kind": "Deployment", "metadata": {"name": "helper", "namespace": "flaminio-system"}, "spec": {"template": {"spec": {"serviceAccountName": "flaminio-csi-node", "containers": [{"name": "c"}]}}}}'
+workloads "$node_ds" "$node_pod" "$w"
+expect FAIL "a Deployment with the node identity" "Deployment flaminio-system/helper uses the node plugin's service account"
+ds_other_sa=${node_ds/'"serviceAccountName": "flaminio-csi-node"'/'"serviceAccountName": "default"'}
+workloads "$ds_other_sa" "$node_pod"
+expect FAIL "node DaemonSet with another service account" "does not run as its service account"
+# A Pod carrying the DaemonSet's controller reference but another service account is not
+# the node plugin to the policy (nodePod needs the identity too): it is a tenant, and its
+# pre-existing violations count.
+w='{"kind": "Pod", "metadata": {"name": "forged", "namespace": "flaminio-system", "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "flaminio-csi-node", "controller": true}]},
+  "spec": {"serviceAccountName": "default", "volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}], "containers": [{"name": "c", "securityContext": {"privileged": true}}]}}'
+workloads "$node_ds" "$node_pod" "$w"
+expect FAIL "DaemonSet-owned Pod without the node identity is a tenant" "Pod flaminio-system/forged"
+
+# Mirror Pods are exempt from the tenant rules, not from the hostPath overlap.
+mirror='{"kind": "Pod", "metadata": {"name": "static-a", "namespace": "kube-system", "annotations": {"kubernetes.io/config.mirror": "x"}},
+  "spec": {"hostPID": true, "volumes": [{"name": "e", "hostPath": {"path": "/etc/kubernetes"}}], "containers": [{"name": "c", "securityContext": {"privileged": true}}]}}'
+workloads "$node_ds" "$node_pod" "$mirror"
+expect PASS "mirror Pod with a hostPath away from the kubelet root"
+workloads "$node_ds" "$node_pod" "${mirror/\/etc\/kubernetes/\/var\/lib\/kubelet\/pods}"
+expect FAIL "mirror Pod with a hostPath below the kubelet root" "overlapping hostPath manager: Pod kube-system/static-a"
+
+# An exempt agent near, but not at, above or below, the kubelet root passes; a
+# non-canonical hostPath is refused.
+for path in /var/lib/kubelet2 /var/lib/kubelet-plugins /var/lib/kube /run/xtables.lock; do
+    w='{"kind": "DaemonSet", "metadata": {"name": "kube-proxy", "namespace": "kube-system"}, "spec": {"template": {"spec": {"serviceAccountName": "kube-proxy", "volumes": [{"name": "x", "hostPath": {"path": "'"$path"'"}}], "containers": [{"name": "c"}]}}}}'
+    workloads "$node_ds" "$node_pod" "$w"
+    expect PASS "exempt agent hostPath $path"
+done
+for path in /run//xtables.lock /run/./x /run/x/ /var/lib/kubelet/. /var/lib/kubelet/../kubelet; do
+    w='{"kind": "DaemonSet", "metadata": {"name": "kube-proxy", "namespace": "kube-system"}, "spec": {"template": {"spec": {"serviceAccountName": "kube-proxy", "volumes": [{"name": "x", "hostPath": {"path": "'"$path"'"}}], "containers": [{"name": "c"}]}}}}'
+    workloads "$node_ds" "$node_pod" "$w"
+    expect FAIL "exempt agent with non-canonical hostPath $path" "competing writer exemption: DaemonSet kube-system/kube-proxy mounts hostPath"
+done
+workloads "$node_ds" "$node_pod"
+
+# Exemption entries: malformed shapes and the node plugin's own identity.
+for e in " kube-system/kube-proxy" "kube-system/kube-proxy " "kube-system/" "/kube-proxy" "kube-system/kube-proxy/x" "Kube-System/kube-proxy" "kube-system:kube-proxy" "*/*" "kube-system/kube_proxy"; do
+    params "kube-system/kube-proxy,$e"
+    expect FAIL "malformed exemption '$e'" "competing writer exemption: malformed entry"
+done
+params "flaminio-system/flaminio-csi-node"
+expect FAIL "exemption of the node identity" "competing writer exemption: flaminio-system/flaminio-csi-node"
+params "kube-system/kube-proxy"
+
+# A second binding of the policy, even one that only narrows or warns, is refused; so are
+# a binding that adds actions to Deny, a paramRef by selector, and a policy that is not
+# parameterised by the ConfigMap or has no validations.
+python3 - "$work/policy.good" "$work" <<'PY'
+import json, sys
+good = json.load(open(sys.argv[1]))
+out = sys.argv[2]
+def write(name, items):
+    json.dump({"kind": "List", "items": items}, open(f"{out}/{name}", "w"))
+pol, bind = good["items"]
+narrow = json.loads(json.dumps(bind))
+narrow["metadata"]["name"] = "narrow"
+narrow["spec"]["matchResources"] = {"namespaceSelector": {"matchLabels": {"tenant": "none"}}}
+write("policy.second-narrow", [pol, bind, narrow])
+second = json.loads(json.dumps(bind))
+second["metadata"]["name"] = "second"
+second["spec"]["validationActions"] = ["Warn"]
+write("policy.second-warn", [pol, bind, second])
+b = json.loads(json.dumps(bind)); b["spec"]["validationActions"] = ["Warn", "Deny"]
+write("policy.warn-deny", [pol, b])
+b = json.loads(json.dumps(bind)); b["spec"]["paramRef"] = {"selector": {}, "namespace": "flaminio-system", "parameterNotFoundAction": "Deny"}
+write("policy.selector", [pol, b])
+b = json.loads(json.dumps(bind)); b["spec"]["paramRef"]["namespace"] = "default"
+write("policy.other-namespace", [pol, b])
+p = json.loads(json.dumps(pol)); p["spec"]["paramKind"] = {"apiVersion": "v1", "kind": "Secret"}
+write("policy.paramkind", [p, bind])
+p = json.loads(json.dumps(pol)); p["spec"]["validations"] = []
+write("policy.novalidations", [p, bind])
+p = json.loads(json.dumps(pol)); del p["spec"]["failurePolicy"]
+write("policy.nofailure", [p, bind])
+# A policy narrowed by its own match constraints or conditions.
+p = json.loads(json.dumps(pol)); p["spec"]["matchConstraints"] = {"resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"]}]}
+write("policy.create-only", [p, bind])
+p = json.loads(json.dumps(pol)); p["spec"]["matchConstraints"] = {"namespaceSelector": {"matchLabels": {"tenant": "none"}},
+    "resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["pods", "pods/ephemeralcontainers"]}]}
+write("policy.namespace-selector", [p, bind])
+p = json.loads(json.dumps(pol)); p["spec"]["matchConditions"] = [{"name": "never", "expression": "false"}]
+write("policy.match-never", [p, bind])
+PY
+for tc in "second-narrow:needs exactly one binding" "second-warn:needs exactly one binding" "warn-deny:validationActions is not exactly [Deny]" \
+    "selector:paramRef" "other-namespace:paramRef" "paramkind:paramKind is not a v1 ConfigMap" "novalidations:has no validations" \
+    "nofailure:failurePolicy is not Fail"; do
+    cp "$work/policy.${tc%%:*}" "$work/policy.json"
+    expect FAIL "policy or binding: ${tc%%:*}" "${tc#*:}"
+done
+# The shipped policy matches CREATE and UPDATE of pods and pods/ephemeralcontainers; an
+# installed policy narrowed by its match constraints or conditions is weakened (79-U7a-8:
+# "a missing or weakened policy or binding (... narrowed ...)").
+for tc in create-only namespace-selector match-never; do
+    cp "$work/policy.$tc" "$work/policy.json"
+    expect FAIL "policy narrowed by its own match: $tc" "policy"
+done
+cp "$work/policy.good" "$work/policy.json"
 
 exit "$failed"
