@@ -19,7 +19,7 @@ Completed coverage carries forward through later integration; no aggregate re-re
 | U5b | Durable owner/incarnation-profile store, strict schemas, fsync/flock and original leaf-witness bookkeeping | S2/S3/S6/S7; exact path phases and monotonic corroborating init progress; no cached grant | complete: independent tests; R1 fixed; code/security R2 clear; root-gated tests not yet run |
 | U5c | Native detached mount/attributes/move, held-FD tool execution, private pinned probe error contract and normal unmount primitives | S3–S7; qualified session, verified sources, complete error-distinguishing probe, close mount-root references, no lazy/force | complete: independent tests; R1 fixed; code/security R2 clear; root-gated tests not yet run |
 | U6a | Capability normalization and controller create/profile/prepare integration | S1/S3–S5; immutable profile identity, supported single-node mode table and target placement | complete: independent tests; R1 records; code/security R2 clear; controller flag off until U7b |
-| U6b | Complete coherent node stage/publish/unpublish/unstage recovery and consumed Go operation clients | S1–S8; every crash boundary, one-shot format, exact retry/cleanup and readonly-block interim refusal | pending; activate all four lifecycle RPCs together |
+| U6b | Complete coherent node stage/publish/unpublish/unstage recovery and consumed Go operation clients | S1–S8; every crash boundary, one-shot format, exact retry/cleanup and readonly-block interim refusal | complete: independent tests; code/security loop 5 rounds + one user-approved record round, clear; lifecycle unset until U7b, which activates all four RPCs together |
 | U7a | Production kubelet-profile/inventory/live API validation, exact mapping and admission/RBAC policy | Accepted cleanup appendix; qualified v1.35.0, protected identities, minimum read-only API scope | pending |
 | U7b | CLI/startup/deployment activation, shipped CSI image/owned-loop conformance harness and release documentation | Complete profile and lifecycle wiring before activation; image/admission evidence, upgrade/lab/help/ADR records | pending |
 
@@ -64,8 +64,8 @@ Completed coverage carries forward through later integration; no aggregate re-re
 - U7b's operator and release notes name the way out of the other-namespace refusal
   (79-U6b-10, R2-1, R3-1, R4-1): when NodeUnpublish or NodeUnstage keeps returning
   FailedPrecondition "quiesced reconciliation is required" for a current-boot record from
-  another mount namespace whose device lifetime is still live: first unmount the volume in that
-  other mount namespace and confirm nothing else uses the device, then end the device lifetime
+  another mount namespace whose device lifetime is still live: first unmount every mount of the
+  volume (publications and stage) in that other mount namespace and confirm nothing else uses the device, then end the device lifetime
   (detach the exact recorded operation through the daemon), then retry. Unmounting alone is not
   enough: while the lifetime is live the record stays and the call keeps refusing. Detaching
   before the unmount pulls the device from under a live mount, the harm R3-1 refuses, and no

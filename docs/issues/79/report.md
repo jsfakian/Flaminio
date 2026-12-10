@@ -1037,3 +1037,16 @@ whether it needs another round.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6b | code+security | `1756cb7` | `7f258cb856e77523360e99ebd9c477ddd2625f3a` | all U6b files, tests and records | complete; R5-1 reworded after the last round, unreviewed |
+
+### U6b review round 6 — record only, after the user's go-ahead
+
+The user chose to continue past the round-5 limit with one short round on the reworded R5-1
+bullet. Range `7f258cb..ac1e000` (units.md only). Sonnet, medium. R5-1 closed: the order
+(unmount every mount in the other namespace and confirm no other use, then detach the exact
+operation, then retry) matches `hiddenLive`/`verifiedStatus` (status none only), and the retry
+retires publications and then the stage without calling `DetachDevice` for an ended operation.
+Nit R6-1 (name publications and stage in "unmount") taken. **Clear.**
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6b | code+security | `1756cb7` | `ac1e000` | all U6b files, tests and records | **clear** |
