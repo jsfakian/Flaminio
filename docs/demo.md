@@ -9,6 +9,14 @@ k3s is Linux-only, so the “Mac CP” is a **Lima** guest (`flaminio-cp`) on th
 to the lab WireGuard mesh as `10.77.0.10`. From the audience’s seat: the laptop is the control
 plane.
 
+The demo stays on k3s, while the lab runs upstream Kubernetes v1.35.0 through kubeadm
+([lab guide](lab.md)): since #79 the CSI node plugin serves only the upstream v1.35.0 kubelet and
+refuses k3s, so volumes cannot be staged or published on the demo. Run
+`CONFIRM=yes make k8s-uninstall` before `make demo-up` (k3s and the lab's kubelet cannot share
+fl-a and fl-b), and afterwards `make demo-down`, `CONFIRM=yes make k8s-uninstall` and
+`make k8s-up` to return to the lab. `RESTORE_LAB_K8S=1` restores the old k3s layout on fl-w,
+not the kubeadm lab.
+
 ## Prerequisites
 
 On this Mac:
@@ -55,7 +63,7 @@ Tear down:
 
 ```bash
 make demo-down
-# restore previous lab k3s on fl-w:
+# restore the old k3s layout on fl-w (not the kubeadm lab: see above):
 RESTORE_LAB_K8S=1 make demo-down
 # also delete Lima:
 DESTROY_LIMA=1 RESTORE_LAB_K8S=1 make demo-down

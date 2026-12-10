@@ -115,6 +115,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/node-scripts-test.sh
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
+	@bash scripts/tools/lab-kubernetes-test.sh
 	@bash scripts/tools/failover-policy-test.sh
 	@bash scripts/tools/csi-install-check-test.sh
 	@bash scripts/tools/csi-mount-test-guards-test.sh
@@ -383,22 +384,25 @@ meta-status: ## Metadata service state
 meta-smoke: ## End-to-end metadata check, including the loss of one and two etcd members
 	$(LAB) meta-smoke
 
-##@ Lab: Kubernetes (k3s server on fl-w, agents on fl-a and fl-b, over the overlay)
+##@ Lab: Kubernetes (upstream v1.35.0 through kubeadm: control plane on fl-w, workers fl-a and fl-b, over the overlay)
 
-.PHONY: k8s-up k8s-down k8s-status k8s-smoke k8s-uninstall kubeconfig k8s-tunnel kubectl
-k8s-up: ## Install and start k3s (K3S_VERSION in lab.conf); writes .lab/kubeconfig
+.PHONY: k8s-up k8s-down k8s-status k8s-smoke k8s-uninstall k8s-inventory kubeconfig k8s-tunnel kubectl
+k8s-up: ## Install containerd and kubeadm/kubelet/kubectl v1.35.0 (pins in lab.conf), init, flannel, join; kubelet inventories; writes .lab/kubeconfig
 	$(LAB) k8s up
 
-k8s-down: ## Stop k3s and its pods on every VM (keeps its state)
+k8s-down: ## Stop the kubelet, its pods and containerd on every VM (keeps the cluster's state)
 	$(LAB) k8s down
 
-k8s-status: ## k3s on each VM, nodes and pods
+k8s-status: ## containerd and kubelet on each VM, nodes and pods
 	$(LAB) k8s status
+
+k8s-inventory: ## Verify fl-a's and fl-b's kubelet (exactly upstream v1.35.0) and write /etc/flaminio/kubelet-inventory.json
+	$(LAB) k8s inventory
 
 k8s-smoke: ## Pods on fl-a and fl-b through a service over the overlay; Pod Security enforced; the witness takes no pods
 	$(LAB) k8s smoke
 
-k8s-uninstall: ## Remove k3s and its state from every VM (CONFIRM=yes)
+k8s-uninstall: ## kubeadm reset and remove Kubernetes (and any k3s) and their state from every VM (CONFIRM=yes)
 	CONFIRM=$(CONFIRM) $(LAB) k8s uninstall
 
 kubeconfig: ## (Re)write .lab/kubeconfig for kubectl on this workstation, through k8s-tunnel
@@ -411,7 +415,7 @@ kubectl: ## kubectl on fl-w, no tunnel needed: make kubectl ARGS='get pods -A'
 	$(LAB) kubectl $(ARGS)
 
 .PHONY: csi-deploy csi-status csi-logs csi-test csi-failover csi-undeploy
-csi-deploy: ## Build the CSI driver's image, import it on fl-a and fl-b, apply rbac.yaml and driver.yaml (needs node-up; its node plugin refuses the lab's k3s, #79)
+csi-deploy: ## Inventories, image, rbac.yaml, install check, admission.yaml, driver.yaml, live install check (needs node-up)
 	$(LAB) csi deploy
 
 csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
@@ -420,22 +424,22 @@ csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
 csi-logs: ## Recent logs of the CSI controller and node plugins
 	$(LAB) csi logs
 
-csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it; fails on the lab's k3s, #79)
+csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it)
 	KEEP=$(KEEP) $(LAB) csi test
 
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate
 	KEEP=$(KEEP) $(LAB) csi failover
 
-csi-undeploy: ## Remove the CSI driver (and the test namespace)
+csi-undeploy: ## Remove the test namespace, the CSI driver and its admission policy
 	$(LAB) csi undeploy
 
 ##@ Demo (Mac control plane + fl-a/fl-b workers; see docs/demo.md)
 
 .PHONY: demo-up demo-down demo demo-obs demo-longhorn demo-compare
-demo-up: ## Lima k3s CP on this Mac + join fl-a/fl-b (requires DEMO_CP_SRC_IP=…)
+demo-up: ## Lima k3s CP on this Mac + join fl-a/fl-b (requires DEMO_CP_SRC_IP=…; k8s-uninstall first; the CSI node plugin refuses k3s)
 	DEMO_CP_SRC_IP=$(DEMO_CP_SRC_IP) DEMO_CP_ENDPOINT=$(DEMO_CP_ENDPOINT) scripts/demo/demo-up.sh
 
-demo-down: ## Tear down demo namespaces; RESTORE_LAB_K8S=1 restores fl-w k3s; DESTROY_LIMA=1 deletes Lima
+demo-down: ## Tear down demo namespaces; RESTORE_LAB_K8S=1 restores the old k3s lab layout, not kubeadm (docs/lab.md); DESTROY_LIMA=1 deletes Lima
 	RESTORE_LAB_K8S=$(RESTORE_LAB_K8S) DESTROY_LIMA=$(DESTROY_LIMA) KEEP_MONITORING=$(KEEP_MONITORING) scripts/demo/reset.sh
 
 demo-obs: ## Prometheus + Grafana + status exporter + scoreboard (needs demo-up + helm)

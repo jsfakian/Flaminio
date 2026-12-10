@@ -18,7 +18,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 6 | Fuzzing actually running | `make fuzz` runs every target; the 10-minute run each is open (weekly in CI) | Now: small | [#4](https://github.com/jsfakian/Flaminio/issues/4) |
 | 7 | Short-lived certificates, rotated | Lab certificates last 30 days and are issued by hand | With the operator (phase 1 step 7+) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
 | 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
-| 9 | The data plane in Kubernetes | `flaminio-io node` runs as a systemd unit beside k3s; the CSI node plugin drives it through its control socket | With the node agent (step 6) | [#12](https://github.com/jsfakian/Flaminio/issues/12) |
+| 9 | The data plane in Kubernetes | `flaminio-io node` runs as a systemd unit beside the kubelet; the CSI node plugin drives it through its control socket | With the node agent (step 6) | [#12](https://github.com/jsfakian/Flaminio/issues/12) |
 | 10 | A faster first attach after a restart | Attach limits sized for what an attach does now (docs/issues/6); partition scanning goes off once libublk accepts the flag (ublk-org/libublk-rs#72) | With item 2 | [#6](https://github.com/jsfakian/Flaminio/issues/6) |
 | 11 | Draining volumes that are not attached | A drain moves only attached volumes: their target carries the moves out | With the operator | [#17](https://github.com/jsfakian/Flaminio/issues/17) |
 | 12 | Zero-copy local reads after an attach | With `--zero-copy`, local reads that waited for reconciliation fail with EINVAL, and the target drops the local replica for 3 s each time | Before the chaos run (step 8) | [#5](https://github.com/jsfakian/Flaminio/issues/5) |
@@ -26,7 +26,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 14 | Tombstones on nodes outside Kubernetes | Only the CSI node plugin sweeps tombstones; for a data node without one (fl-c), an operator confirms by hand (`lab.sh vol-confirm`) | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
 | 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 16 | Raw-block readonly | A readonly raw-block publication (and a reader-only block stage) is refused: no per-publication write-prevention mechanism is chosen, and a VFS readonly bit is not one | A later plan of #79; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
-| 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab's k3s nodes are refused, so `make csi-deploy`, `make csi-test` and `make bench-pod` fail closed there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
+| 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab now runs it through kubeadm with the install the plan requires, not yet run there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 18 | CSI mount ownership checks not yet run | The admission policy on a real API server, `make csi-mount-test` in the shipped image, and a deployment on qualified nodes | Before release of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 
 ## Correctness audit (2026-11-12)
@@ -384,20 +384,19 @@ instruction of 2026-11-13).
 
 The node plugin's unmount relies on the pinned kubelet's serialization and path templates
 ([cleanup contract](issues/79/kubelet-cleanup-contract.md)); only `kubernetes-v1.35.0`, upstream
-kubelet exactly v1.35.0, is qualified. The lab runs k3s (`K3S_VERSION`, `v1.36.5+k3s1`), which
-reports another version and is a vendor build: the node plugin refuses to start there, so
-`make csi-deploy` waits for a DaemonSet that never becomes ready, and `make csi-test`,
-`make bench-pod` and `make lab-test`'s CSI step fail. The lab also has no per-node kubelet
-inventory and does not apply `deploy/csi/admission.yaml` (decision 79-U7b-8).
+kubelet exactly v1.35.0, is qualified. The lab now runs upstream Kubernetes v1.35.0 through
+kubeadm ([lab guide](lab.md), decisions 79-U7b-K-*): `make k8s-up` writes each storage node's
+kubelet inventory after verifying its kubelet, and `make csi-deploy` records the system
+workloads, runs `scripts/csi-install-check.py` on the planned objects, applies
+`deploy/csi/admission.yaml` (exempting kube-proxy and flannel) only when it passes, then the
+driver, then the live check. The demo (`make demo-up`) stays on k3s, which the node plugin
+refuses.
 
 **Steps:**
-1. **Either** run the lab's storage nodes on upstream kubelet v1.35.0, **or** qualify another
-   profile (k3s at a pinned version): its pinned sources, ordering tests and path templates, as
-   the cleanup contract did for v1.35.0.
-2. **Lab install:** write each node's inventory, record the cluster's privileged and hostPath
-   system workloads as exemptions, run `scripts/csi-install-check.py` on the planned objects and
-   apply `admission.yaml` in `make csi-deploy` only when it passes
-   ([upgrade notes](upgrade/79-csi-mount-ownership.md)).
+1. Run the lab install: `CONFIRM=yes make k8s-uninstall` (the old k3s), `make k8s-up`,
+   `make k8s-smoke`, `make csi-deploy`.
+2. Another profile (k3s at a pinned version, for the demo or other users) needs its own pinned
+   sources, ordering tests and path templates, as the cleanup contract did for v1.35.0.
 3. *Done when:* `make csi-deploy` and `make csi-test` pass on the lab with the policy applied.
 
 ## 18. CSI mount ownership checks not yet run

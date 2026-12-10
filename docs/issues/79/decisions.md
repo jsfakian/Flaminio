@@ -1066,7 +1066,7 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
   the policy; applying a cluster-wide Deny policy to the lab would only deny its other
   privileged or hostPath workloads (the Longhorn comparison demo among them). The plan's lab
   install (units.md: inventory, exemptions, the validator before the policy) waits for
-  qualified lab nodes, follow-up 17; the procedure is in docs/upgrade/79-csi-mount-ownership.md.
+  qualified lab nodes, follow-up 17; the procedure is in docs/upgrade/79-csi-mount-ownership.md. *Superseded by 79-U7b-K-7* once the lab moved to upstream v1.35.0.
 - **79-U7b-9 (install check, kubelet root):** `scripts/csi-install-check.py` requires the node
   DaemonSet's `flaminio-csi` container to pass exactly one `--kubelet-root` (in `command` or
   `args`, any form Go's flag package reads: one or two dashes, `=` or the next word) equal to
@@ -1251,3 +1251,148 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
   with "failed to configure binding: no params found for policy binding with `Deny`
   parameterNotFoundAction", for tenants, the node plugin, mirror Pods and exempt agents alike;
   re-applying admission.yaml and the exemption restores them.
+
+## Lab on upstream Kubernetes v1.35.0 (lab enablement, follow-up 17)
+
+At the user's choice ("Rebuild lab Kubernetes") the lab's Kubernetes moves from k3s to upstream
+v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.0` profile.
+`scripts/guest/kubeadm.sh` replaces `k3s.sh` for the lab; `k3s.sh` stays for the demo.
+
+- **79-U7b-K-1 (packages and pins):** kubeadm, kubelet and kubectl come from pkgs.k8s.io's
+  `core:/stable:/v1.35` apt repository, pinned by apt preferences at `1.35.0-*` and held;
+  cri-tools (`1.35.0-*`) and kubernetes-cni (`KUBERNETES_CNI_VERSION`, 1.8.0) are pinned and
+  held too, since kubeadm and kubelet pull them. apt checks each package against the
+  repository's signed index; the downloaded `Release.key` must have the pinned fingerprint
+  `KUBERNETES_APT_KEY_FPR` (DE15B144…9A296436). The key expires 2026-12-29 unless the project
+  extends it (same fingerprint); a new key needs a new pin. Verified on 2026-12-10: the deb's
+  `/usr/bin/kubelet` is byte-identical to `dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubelet`,
+  whose published SHA-256 is `KUBELET_SHA256`.
+- **79-U7b-K-2 (runtime):** containerd 2.3.8 (the 2.3 LTS line, which containerd recommends for
+  Kubernetes 1.35) and runc v1.5.3 (containerd 2.3.8's tested runc), from their GitHub releases,
+  checked against SHA-256 sums pinned in `lab.conf` (cross-checked with the releases' published
+  sums), not against sums fetched with them. containerd's configuration sets only the runc
+  runtime's `SystemdCgroup = true`, matching kubeadm's systemd cgroup driver; its unit is the
+  release's `containerd.service`, inlined. Tools are called by path (`/usr/bin/kubectl`,
+  `/usr/local/bin/ctr`), never a k3s symlink, and `kubeadm.sh` refuses a VM where k3s is installed.
+- **79-U7b-K-3 (control plane and etcd):** `kubeadm init` on fl-w with the API server advertised
+  and bound on its overlay address, `127.0.0.1` and that address as certificate SANs (for the
+  tunnel), Secrets encrypted with a `secretbox` key made on fl-w, the default control-plane
+  taint and the label `flaminio.io/witness=true`. kubeadm's stacked etcd would bind the overlay
+  address's 2379/2380, where the metadata etcd listens: its client and peer URLs are overridden
+  to 127.0.0.1 only (`etcd.local.extraArgs`, which replace kubeadm's defaults by name) with data
+  in `/var/lib/etcd`, and preflight's `Port-2379` and `Port-2380` checks, which bind every
+  address, are ignored. The API server keeps kubeadm's `--etcd-servers=https://127.0.0.1:2379`.
+  The etcd Pod's `kubeadm.kubernetes.io/etcd.advertise-client-urls` annotation still names the
+  overlay address; only control-plane joins, `kubeadm upgrade` and reset's `remove-etcd-member`
+  read it. The lab does none of the first two, and `uninstall` skips that phase and removes
+  `/var/lib/etcd` itself, so nothing kubeadm runs connects to the metadata etcd.
+  kube-controller-manager keeps kubeadm's `--use-service-account-credentials=true` (verified in
+  kubeadm v1.35.0's source); `k8s-up` and `csi-deploy` check it on the live mirror Pod before
+  the policy is applied (79-U7a-R2-3).
+- **79-U7b-K-4 (workers and names):** fl-a and fl-b join with a bootstrap token valid one hour
+  (made at each `k8s-up`) and the CA hash, given to `kubeadm join` in a root-only configuration
+  file that is removed afterwards, not on a command line. Each Node's name is its VM's name, set
+  explicitly: the Flaminio node id, the CSI `--node-id` (`spec.nodeName`) and the inventory's
+  `node` are the same string. The token and hash are validated in lab.sh before they reach a
+  remote shell.
+- **79-U7b-K-5 (CNI):** flannel v0.28.11, the release's `kube-flannel.yml` checked against a
+  pinned SHA-256, with one checked edit (`--iface=wg0` after `--kube-subnet-mgr`), and the pod
+  CIDR 10.244.0.0/16, its default, so no other edit. Chosen over kube-router and others as the
+  smallest change from the k3s lab, whose flannel VXLAN already ran over `wg0`; it needs one
+  exemption (hostPaths `/run/flannel`, `/opt/cni/bin`, `/etc/cni/net.d`, `/run/xtables.lock`, all
+  allowed for an exempt agent).
+- **79-U7b-K-6 (kubelet inventory):** `scripts/guest/kubelet-inventory.sh write` writes
+  `/etc/flaminio/kubelet-inventory.json` only after checking: the Node name's DNS-1123 grammar;
+  the binary `/usr/bin/kubelet` is root-owned, not group/world-writable, prints exactly
+  `Kubernetes v1.35.0` and has SHA-256 `KUBELET_SHA256`; the kubelet unit's main process is the
+  only `kubelet` process and runs that binary, with exactly one `--config=/var/lib/kubelet/config.yaml`
+  and no `--root-dir` other than `/var/lib/kubelet`; its client certificate's subject is
+  `system:node:NODE`; the configuration file is a root-owned regular file. The digests are
+  those of that binary and that file (79-U7a-1: the administrator's record). The file is the
+  canonical JSON plus one newline, root-owned, 0644, one link, replaced by an atomic rename and
+  left alone when unchanged. lab.sh first requires the Node's `status.nodeInfo.kubeletVersion`
+  to be exactly `KUBERNETES_VERSION`. It runs at `k8s-up`, `k8s inventory` and each
+  `csi-deploy`, for the storage nodes only.
+- **79-U7b-K-7 (lab admission, supersedes 79-U7b-8):** with qualified nodes the lab applies the
+  policy. `csi-deploy` (lab, not demo) runs the plan's install: inventories; rbac; the
+  controller-manager identity check; the live workloads recorded; `csi-install-check.py` on the
+  planned `admission.yaml` (exemptions filled in) and rendered `driver.yaml`, as client dry runs
+  print them, against those workloads; only if it passes, `admission.yaml`, then `driver.yaml`;
+  then the live check on the installed objects. On a redeploy the installed node DaemonSet and
+  the Pods it controls (by uid) are left out of the pre-install workloads, since the planned
+  DaemonSet replaces them and the check takes exactly one; any other Pod with the node identity
+  stays and is refused. `csi-undeploy` removes the binding, the policy and then the ConfigMap,
+  in that order, after the driver.
+- **79-U7b-K-8 (exemptions and what cannot coexist):** `CSI_ADMISSION_EXEMPTIONS` is a fixed,
+  audited list in `lab.conf`, not derived from the cluster: `kube-system/kube-proxy`
+  (privileged; `/run/xtables.lock`, `/lib/modules`) and `kube-flannel/flannel`. lab.sh refuses a
+  malformed entry, one in flaminio-system or a duplicate before it goes into the manifest.
+  Static control-plane Pods are mirror Pods; their hostPaths (`/etc/kubernetes/*`,
+  `/etc/ssl/certs`, CA directories, `/var/lib/etcd`, the flexvolume directory) neither overlap
+  `/var/lib/kubelet` nor are denied trees. CoreDNS and every lab workload pass as tenants.
+  Cannot coexist (79-U7a-R2-4): the Longhorn comparison (privileged, hostPaths under
+  `/var/lib/kubelet`, `/dev`, `/proc`), which runs only on the demo's k3s where the policy is
+  not applied; the failover's `manual-lockout-v1` hostPaths (79-U7b-5), unused in the lab
+  (#82). The data plane stays a systemd unit, so ADR 0012's privileged Pod is not in the lab.
+- **79-U7b-K-9 (uninstall):** `k8s-uninstall` (CONFIRM=yes) refuses while a Flaminio device
+  (filesystem or raw-block bind) is mounted under `/var/lib/kubelet`; runs k3s's own
+  uninstallers if present (the old lab's cluster, the demo's agents); `kubeadm reset -f`
+  without `remove-etcd-member` (79-U7b-K-3); refuses if any mount remains under the kubelet
+  root; then purges the packages, the apt source, key and pin, containerd, runc, their
+  configuration and state, `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd`, the CNI
+  configuration and flannel's binary, interfaces and namespaces, the `KUBE-`/`CNI-`/flannel
+  iptables rules (as k3s-killall does), and the kubelet inventory, with `rm --one-file-system`.
+  The data disk, the metadata etcd (`/var/lib/flaminio-etcd`), `flaminio-meta`, the node units
+  and the rest of `/etc/flaminio` are never touched.
+- **79-U7b-K-10 (demo and confirmations):** the demo (`scripts/demo/*`, Lima k3s) is unchanged
+  and stays on k3s, which the node plugin refuses; it needs `k8s-uninstall` first, and its
+  `RESTORE_LAB_K8S=1` restores the old k3s layout, not the kubeadm lab (docs/lab.md, demo.md).
+  `confirm.sh`'s "nothing can sweep" check now also requires the `kubelet` unit to be absent or
+  inactive and disabled, as for k3s.
+
+### Admission harness review fixes
+
+- **79-U7b-L-11 (derived policy):** the harness builds, from `kubectl apply --dry-run=client -o
+  json` of the shipped admission.yaml, a throwaway policy, binding and ConfigMap named
+  `flaminio-admission-test-derived`, with empty exemptions and without exactly the privileged
+  validation (it refuses to build otherwise). Its Pods run as the exempt agent
+  `agents/node-agent` without a hostPath, which the shipped policy allows, so only the copy
+  denies them: privileged + Bidirectional in containers, initContainers and
+  ephemeralContainers must get "Bidirectional mount propagation is not allowed" under the copy's
+  names and without the shipped policy's. The copy is then deleted and the same Pod is allowed
+  again. Removing the Bidirectional validation from admission.yaml fails those three cases
+  (checked). Amends L-6: on v1.35.0 the API refuses Bidirectional in an unprivileged container
+  before admission, and the privileged validation denies a privileged one first, so the shipped
+  cases are named "privileged + Bidirectional denied (privileged message)".
+- **79-U7b-L-12 (exempt agents and Bidirectional):** the shipped policy holds an exempt system
+  mount agent to its hostPath rules only, not to the privileged, capability or Bidirectional
+  rules. The orchestrator reads the cleanup appendix ("forbidding tenant Pods with privileged …
+  and forbidding mountPropagation Bidirectional"; "trusted system mount agents must have
+  explicit audited exemptions and must not access these allocated CSI paths") as forbidding
+  Bidirectional for tenants: the node plugin itself needs it, and an exempt agent is trusted
+  under the path rules. The harness asserts a privileged agent with a Bidirectional hostPath
+  mount is allowed at `/run/flannel` and denied with the agent path message at
+  `/var/lib/kubelet`.
+- **79-U7b-L-13 (type-checking control and versions):** an unbound copy of the policy
+  (`flaminio-admission-test-typeerror`) with one more validation comparing the boolean hostPID
+  with a string must get `expressionWarnings` from the type checker; it is then deleted. The
+  harness asserts `serverVersion.gitVersion` is v1.35.0 and the controller manager logs
+  `"Starting" version="v1.35.0"`.
+- **79-U7b-L-14 (clauses):** every non-canonical kubeletRoot form is tested (relative, `/`,
+  `//`, `/./`, `/../`, trailing `/`, `/.`, `/..`); a hostPath ending `/.` or relative is denied
+  with the agent path message, and one with a `..` component is refused by the API itself
+  ("must not contain '..'"), which the harness asserts; a ConfigMap without `exemptions`
+  exempts no one; an agent listed but running in flaminio-system is a tenant; the node-plugin
+  controller reference is denied with a wrong apiVersion, kind or name; capability spellings
+  include CAP_ALL, CAP_SYS_PTRACE and sys_ptrace. Each parameter case starts from a state where
+  its probe is allowed and returns there afterwards; parameters are restored in one event and
+  every follow-up check retries.
+- **79-U7b-L-15 (host isolation):** kubectl runs with `HOME` and `--cache-dir` in the scratch
+  directory; a `DOCKER_HOST` or current docker context that is not a local unix socket is
+  refused before any docker call; the EXIT trap is set before the scratch directory exists and
+  HUP, INT and TERM go through it; etcd and kube-controller-manager run as the invoking user
+  with all capabilities dropped and no-new-privileges; kube-apiserver runs as the invoking user
+  with all capabilities dropped except NET_BIND_SERVICE and without no-new-privileges (its
+  binary carries that file capability; the exec fails otherwise); the guard test whitelists the
+  harness's docker subcommands and checks each call names only the run's objects or the pinned
+  images. Run: 124 cases, 124 ok.

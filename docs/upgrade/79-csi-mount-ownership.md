@@ -17,7 +17,7 @@ turn the new one off. Read the whole page before starting.
   node plugin runs the upstream Kubernetes kubelet exactly v1.35.0
   (`status.nodeInfo.kubeletVersion` is `v1.35.0`), one kubelet per host and kubelet root.
   Vendor builds of the same version are another profile and are refused: k3s (for example
-  `v1.35.0+k3s1`, and the lab's `v1.36.5+k3s1`), RKE2, distribution-patched kubelets. Another
+  `v1.35.0+k3s1`), RKE2, distribution-patched kubelets. Another
   version or distribution needs its own pinned-source qualification (a later plan; see
   [follow-ups](../followups.md) §17).
 - **Linux 6.6 or later** ([ADR 0003](../adr/0003-kernel-baseline.md)) with `open_tree`,
@@ -329,6 +329,7 @@ only local intent for a quiesced manual recovery.
 ## What was not verified
 
 The shipped-image loop test (`make csi-mount-test`), an admission test on a real API server and
-a deployment on upstream kubelet v1.35.0 have not run for this change; the lab's k3s nodes are
-refused by the profile. See [follow-ups](../followups.md) §16–§18 and the
+a deployment on upstream kubelet v1.35.0 have not run for this change. The lab now runs upstream
+Kubernetes v1.35.0 through kubeadm and installs as above (`make k8s-up`, `make csi-deploy`;
+[lab guide](../lab.md)), not yet run there. See [follow-ups](../followups.md) §16–§18 and the
 [#79 report](../issues/79/report.md).
