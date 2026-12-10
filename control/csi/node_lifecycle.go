@@ -168,7 +168,9 @@ func (l *nodeLifecycle) checkPath(path, volume string, kind volumePathKind) (vol
 // request validates everything before any state, device or metadata effect (S1). The
 // effective readonly is the request OR reader-only access (S5). Raw-block readonly is
 // refused before exposure until a device mechanism is approved (decisions.md, Settled at
-// the user's instruction of 2026-11-13; 79-U6b-3).
+// the user's instruction of 2026-11-13; 79-U6b-3). It reads the session's path mappings
+// before Node.mu is taken, so they must stay immutable while RPCs run, or U7a, which
+// supplies them, must lock them.
 func (l *nodeLifecycle) request(volume, path, stage string, kind volumePathKind, vc *csi.VolumeCapability, readonly bool) (lifecycleRequest, error) {
 	if !domain.ValidID(volume) {
 		return lifecycleRequest{}, status.Error(codes.InvalidArgument, "invalid volume id")
@@ -272,14 +274,28 @@ func (l *nodeLifecycle) stage(ctx context.Context, q lifecycleRequest) error {
 		return l.stateError(err)
 	}
 	if found {
-		if rec.Kind != volumeStagePath || rec.Volume != q.volume || !q.sameRequest(rec) {
-			return status.Error(codes.AlreadyExists, "stage path is owned by another volume or an incompatible capability")
+		if rec.Kind != volumeStagePath || rec.Volume != q.volume {
+			return status.Error(codes.AlreadyExists, "stage path is owned by another volume")
 		}
-		if rec.BootID != l.bootstrap().bootID {
-			if err := l.retireStaleStage(ctx, rec); err != nil {
+		// kubelet sends no NodeUnstageVolume after a final NodeStageVolume error, so the
+		// stage's own retry retires what cannot own a live object, as unstage would: a
+		// previous boot's record (79-U6b-9, 79-U6b-R1-A5) and a ready filesystem record
+		// whose mount is gone (79-U6b-I1, 79-U6b-R1-A3). Then the path is unrecorded.
+		retire := rec.BootID != l.bootstrap().bootID
+		if !retire && rec.Phase == phaseReady && !rec.block() {
+			insp, err := l.ops.Inspect(l.bootstrap(), rec.Path)
+			if err != nil {
+				return pathStatus("inspect stage path", err)
+			}
+			retire = !mounted(insp)
+		}
+		if retire {
+			if err := l.removeStage(ctx, rec); err != nil {
 				return err
 			}
 			found = false
+		} else if !q.sameRequest(rec) {
+			return status.Error(codes.AlreadyExists, "stage path is owned with an incompatible capability")
 		} else if rec.Phase == phaseRemoving {
 			return status.Error(codes.FailedPrecondition, "stage is being removed; NodeUnstageVolume must complete first")
 		}
@@ -384,8 +400,11 @@ func useAdmits(v *metav1.Volume, profile domain.UseProfile, node string, rec *ow
 		}
 		return rec != nil && rec.Purpose == purposeInitialization, nil
 	case metav1.InitializationPhase_INITIALIZATION_PHASE_FRESH_FS:
-		if profile != domain.UseProfileExt4 || rec != nil && rec.Purpose != purposeInitialization {
+		if profile != domain.UseProfileExt4 {
 			return false, status.Error(codes.FailedPrecondition, "a fresh filesystem volume can only be initialized as ext4")
+		}
+		if rec != nil && rec.Purpose != purposeInitialization {
+			return false, status.Error(codes.FailedPrecondition, "a fresh filesystem volume's record is not its initialization operation")
 		}
 		return true, nil
 	case metav1.InitializationPhase_INITIALIZATION_PHASE_RESERVED, metav1.InitializationPhase_INITIALIZATION_PHASE_STARTED:
@@ -562,7 +581,7 @@ func (l *nodeLifecycle) prepareStage(ctx context.Context, q lifecycleRequest, re
 		return rec, err
 	}
 	if !rec.block() {
-		if err := l.allClear(pin, id); err != nil {
+		if err := l.allClear(pin, id, 0); err != nil {
 			return rec, err
 		}
 		class, err := l.ops.probeHeldDevice(ctx, l.session, pin, id)
@@ -640,52 +659,50 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 	if err != nil {
 		return l.stateError(err)
 	}
+	// The target's leaf type and mounts are checked before any write (S1, 79-U6b-R1-A2).
+	insp, err := l.inspect(q.path, q.kind, q.block())
+	if err != nil {
+		return err
+	}
 	if found {
-		if rec.Kind != volumePublishPath || rec.Volume != q.volume || !q.sameRequest(rec) {
-			return status.Error(codes.AlreadyExists, "target path is owned by another volume, source, capability or readonly request")
+		if rec.Kind != volumePublishPath || rec.Volume != q.volume {
+			return status.Error(codes.AlreadyExists, "target path is owned by another volume")
 		}
-		if rec.BootID != l.bootstrap().bootID {
+		if !mounted(insp) || rec.BootID != l.bootstrap().bootID {
+			// kubelet sends no NodeUnpublishVolume after a final NodePublishVolume
+			// error: a record with nothing mounted at its path, or a previous boot's
+			// (refused if anything is mounted), is retired as unpublish would, and the
+			// path is unrecorded (79-U6b-9, 79-U6b-R1-A1, 79-U6b-R1-A5).
 			if err := l.removePath(ctx, rec); err != nil {
 				return err
 			}
 			found = false
+		} else if !q.sameRequest(rec) {
+			return status.Error(codes.AlreadyExists, "target path is owned with another source, capability or readonly request")
 		} else if rec.Phase == phaseRemoving {
 			return status.Error(codes.FailedPrecondition, "publication is being removed; NodeUnpublishVolume must complete first")
+		} else if rec.Operation != stage.Operation {
+			return status.Error(codes.FailedPrecondition, "publication belongs to an earlier stage lifetime; unpublish it first")
 		}
 	}
 	if !found {
-		records, err := l.state.ownerRecords()
+		if mounted(insp) {
+			return status.Error(codes.FailedPrecondition, "target path has a mount no record owns")
+		}
+		others, err := l.livePublications(ctx, q.stage, q.path)
 		if err != nil {
-			return l.stateError(err)
-		}
-		var others []ownerCapability
-		for _, r := range records {
-			if r.Kind == volumePublishPath && r.Stage == q.stage && r.Path != q.path {
-				others = append(others, r.Capability)
-			}
-		}
-		if err := checkPublication(stage.Capability, others, q.capability); err != nil {
 			return err
 		}
-		rec = l.newOwner(q, stage.FirstEpoch, stage.Operation, purposeNormal, stateNonce{})
-		if err := l.state.createOwner(rec); err != nil {
-			return l.stateError(err)
+		caps := make([]ownerCapability, 0, len(others))
+		for _, r := range others {
+			caps = append(caps, r.Capability)
+		}
+		if err := checkPublication(stage.Capability, caps, q.capability); err != nil {
+			return err
 		}
 	}
-	if rec.Operation != stage.Operation {
-		// The stage was reattached under a new operation since: an unmounted
-		// publication record follows it; a mounted one is an older lifetime's.
-		if rec.MountID != 0 || rec.Phase == phaseReady {
-			return status.Error(codes.FailedPrecondition, "publication belongs to an earlier stage lifetime; unpublish it first")
-		}
-		next := rec
-		next.Operation, next.Phase, next.AuthorityEpoch, next.TargetNonce = stage.Operation, phaseReservedUnbound, 0, stateNonce{}
-		next.DaemonInstance, next.AttachGeneration, next.DevicePath, next.DeviceRdev, next.DeviceDiskseq = nil, nil, nil, nil, nil
-		if err := l.state.replaceOwner(rec, next); err != nil {
-			return l.stateError(err)
-		}
-		rec = next
-	}
+	// The stage's lifetime and, for a filesystem, its mount are verified before a new
+	// record is written (79-U6b-R1-A1) and on every retry.
 	pin, id, err := l.liveDevice(ctx, stage)
 	if errors.Is(err, errLifetimeGone) {
 		return status.Error(codes.FailedPrecondition, "the stage's device lifetime changed or ended; unstage it first")
@@ -694,6 +711,18 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 		return err
 	}
 	defer pin.Close()
+	var stageEv mountEvidence
+	if !q.block() {
+		if stage, stageEv, err = l.readyMount(stage); err != nil {
+			return err
+		}
+	}
+	if !found {
+		rec = l.newOwner(q, stage.FirstEpoch, stage.Operation, purposeNormal, stateNonce{})
+		if err := l.state.createOwner(rec); err != nil {
+			return l.stateError(err)
+		}
+	}
 	switch rec.Phase {
 	case phaseReady:
 		if !sameTuple(rec, stage) {
@@ -716,7 +745,7 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 	if err != nil {
 		return err
 	}
-	insp, err := l.inspect(rec.Path, rec.Kind, rec.block())
+	insp, err = l.inspect(rec.Path, rec.Kind, rec.block())
 	if err != nil {
 		return err
 	}
@@ -732,10 +761,6 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 	if q.block() {
 		ev, err = l.ops.bindBlockPublication(l.session, leaf, pin, id, q.capability, q.readonly)
 	} else {
-		_, stageEv, serr := l.readyMount(stage)
-		if serr != nil {
-			return serr
-		}
 		src, serr := l.ops.pinPath(l.session, stage.Path, stage.Volume, volumeStagePath, false)
 		if serr != nil {
 			return pathStatus("pin stage", serr)
@@ -935,8 +960,8 @@ func (l *nodeLifecycle) currentMount(rec ownerRecord, relocate bool) (ownerRecor
 
 // readyMount is currentMount for a ready record, whose mount must be there: its
 // absence (a rolled-back mount whose ready record still became durable, or one removed
-// behind the plugin) is refused, never remounted; the record's own NodeUnpublishVolume or
-// NodeUnstageVolume cleans it up (79-U6b-11, 79-U6b-I1).
+// behind the plugin) is refused, never remounted; the record's own retry, cleanup RPC or
+// stage cleanup retires it (79-U6b-11, 79-U6b-I1 as amended by 79-U6b-R1-A3).
 func (l *nodeLifecycle) readyMount(rec ownerRecord) (ownerRecord, mountEvidence, error) {
 	rec, ev, err := l.currentMount(rec, true)
 	if errors.Is(err, errNotMounted) {
@@ -962,9 +987,10 @@ func (l *nodeLifecycle) unmount(rec ownerRecord, ev mountEvidence) error {
 	return nil
 }
 
-// allClear requires a complete device-use snapshot with no use at all. An exclusive
-// holder no filesystem use explains is "in use", a refusal (79-U5a-R3-2).
-func (l *nodeLifecycle) allClear(pin *devicePin, id DeviceIdentity) error {
+// allClear requires a complete device-use snapshot with no use at all, except the one
+// mount whose ID is allowed (0 allows none). An exclusive holder no filesystem use
+// explains is "in use", a refusal (79-U5a-R3-2).
+func (l *nodeLifecycle) allClear(pin *devicePin, id DeviceIdentity, allowed uint64) error {
 	snap, err := l.ops.SnapshotDeviceUses(l.session, pin, id)
 	if errors.Is(err, errUnattributedHolder) {
 		return status.Error(codes.FailedPrecondition, "device is in use by a holder no recorded mount explains")
@@ -972,8 +998,10 @@ func (l *nodeLifecycle) allClear(pin *devicePin, id DeviceIdentity) error {
 	if err != nil {
 		return status.Errorf(codes.Internal, "device-use snapshot: %v", err)
 	}
-	if len(snap.Uses) != 0 {
-		return status.Error(codes.FailedPrecondition, "device is in use by a mount or bind")
+	for _, u := range snap.Uses {
+		if allowed == 0 || u.Mount.ID != allowed {
+			return status.Error(codes.FailedPrecondition, "device is in use by a mount or bind")
+		}
 	}
 	return nil
 }

@@ -565,7 +565,6 @@ func TestOwnedInitializationCrashAtEveryBoundaryFormatsAtMostOnce(t *testing.T) 
 			}
 			if f.event == "state.replace:ready" && f.after {
 				s.readyWithoutMount(t, v, err)
-				err = s.stage(v)
 			}
 			if n := s.p.count("ops.format"); n > 1 {
 				t.Fatalf("formatted %d times", n)
@@ -635,7 +634,6 @@ func TestOwnedNormalStageCrashAtEveryBoundary(t *testing.T) {
 				}
 				if name == "unknown ext4" && f.event == "state.replace:ready" && f.after {
 					s.readyWithoutMount(t, v, err)
-					err = s.stage(v)
 				}
 				wantCode(t, "eventual stage", err, codes.OK)
 				if s.p.count("ops.format") != 0 || s.p.count("meta.start") != 0 || s.p.count("meta.reserve") != 0 {
@@ -656,17 +654,22 @@ func TestOwnedNormalStageCrashAtEveryBoundary(t *testing.T) {
 	}
 }
 
-// readyWithoutMount checks the one boundary where retries alone cannot finish a stage:
-// the ready record became durable although its write reported failure, so the verified
-// mount was rolled back. The ready record is refused, never remounted, and its unstage
-// cleans it up (79-U6b-11, 79-U6b-I1).
+// readyWithoutMount checks the boundary where the ready record became durable although
+// its write reported failure, so the verified mount was rolled back. kubelet sends no
+// NodeUnstageVolume after that final error: the stage's retry alone retires the mountless
+// ready record as unstage would (conditional detach of its lifetime, retire) and stages
+// again under a new operation, never remounting the old one (79-U6b-I1 as amended by
+// 79-U6b-R1-A3).
 func (s *seamHarness) readyWithoutMount(t *testing.T, v testVolume, err error) {
 	t.Helper()
-	wantCode(t, "ready record without its mount", err, codes.FailedPrecondition)
-	if rec, _ := s.owner(v.stage); rec.Phase != phaseReady {
-		t.Fatalf("record %+v", rec)
+	wantCode(t, "stage retry after a ready record without its mount", err, codes.OK)
+	rec, _ := s.owner(v.stage)
+	if s.p.count("state.retire") != 1 || s.p.count("ops.unmount") != 1 {
+		t.Fatalf("the mountless ready record was not retired by the retry: %v", s.p.events)
 	}
-	wantCode(t, "unstage of the ready record", s.unstage(v), codes.OK)
+	if e := s.daemon.entries[v.id]; e == nil || e.operation != rec.Operation || len(s.daemon.entries) != 1 || s.kernel.mounts[v.stage].Entry.ID != rec.MountID {
+		t.Fatalf("record %+v entries %v mounts %v", rec, s.daemon.entries, s.kernel.mounts)
+	}
 }
 
 // unknownVolume creates a volume with no create profile (as an old CSI controller did),
@@ -912,35 +915,41 @@ func TestOwnedInitializationLostAttachInitReply(t *testing.T) {
 // Starting entries wait (Unavailable), stopping entries and entries of another
 // operation refuse (FailedPrecondition); none is adopted, probed or mounted.
 func TestOwnedDaemonEntryStatesMapToCodes(t *testing.T) {
+	// unstage is the code of the granted unbound intent's unstage under the same entry
+	// state (79-U6b-I4): an absent or replaced entry is left alone and the intent retired;
+	// a stopping one is detached conditionally; anything else keeps the record.
 	for name, c := range map[string]struct {
-		rewrite func(operationStatus, error) (operationStatus, error)
-		want    codes.Code
+		rewrite       func(operationStatus, error) (operationStatus, error)
+		want, unstage codes.Code
 	}{
 		"starting": {func(st operationStatus, err error) (operationStatus, error) {
 			return operationStatus{State: "starting", Epoch: st.Epoch}, err
-		}, codes.Unavailable},
+		}, codes.Unavailable, codes.Unavailable},
 		"stopping": {func(st operationStatus, err error) (operationStatus, error) {
 			st.Identity.State = "stopping"
 			return st, err
-		}, codes.FailedPrecondition},
+		}, codes.FailedPrecondition, codes.OK},
 		"another operation": {func(operationStatus, error) (operationStatus, error) {
 			return operationStatus{}, errStaleOperation
-		}, codes.FailedPrecondition},
+		}, codes.FailedPrecondition, codes.OK},
+		"absent": {func(operationStatus, error) (operationStatus, error) {
+			return operationStatus{State: "none"}, nil
+		}, codes.Unavailable, codes.OK},
 		"another epoch": {func(st operationStatus, err error) (operationStatus, error) {
 			st.Epoch++
 			return st, err
-		}, codes.FailedPrecondition},
+		}, codes.FailedPrecondition, codes.FailedPrecondition},
 		"another incarnation": {func(st operationStatus, err error) (operationStatus, error) {
 			st.Identity.FirstEpoch++
 			return st, err
-		}, codes.FailedPrecondition},
+		}, codes.FailedPrecondition, codes.FailedPrecondition},
 		"another boot": {func(st operationStatus, err error) (operationStatus, error) {
 			st.Identity.BootUUID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 			return st, err
-		}, codes.FailedPrecondition},
+		}, codes.FailedPrecondition, codes.FailedPrecondition},
 		"transport": {func(operationStatus, error) (operationStatus, error) {
 			return operationStatus{}, errors.New("data plane: no answer: EOF")
-		}, codes.Unavailable},
+		}, codes.Unavailable, codes.Unavailable},
 		"changed while opened": {func() func(operationStatus, error) (operationStatus, error) {
 			calls := 0
 			return func(st operationStatus, err error) (operationStatus, error) {
@@ -950,10 +959,10 @@ func TestOwnedDaemonEntryStatesMapToCodes(t *testing.T) {
 				}
 				return st, err
 			}
-		}(), codes.Unavailable},
+		}(), codes.Unavailable, codes.Unavailable},
 		"malformed": {func(operationStatus, error) (operationStatus, error) {
 			return operationStatus{}, deviceError{"/dev/sda", "not a canonical ublk device path"}
-		}, codes.Internal},
+		}, codes.Internal, codes.Internal},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSeamHarness(t)
@@ -965,6 +974,11 @@ func TestOwnedDaemonEntryStatesMapToCodes(t *testing.T) {
 			}
 			if rec, _ := s.owner(v.stage); rec.Phase != phaseReservedUnbound {
 				t.Fatalf("unverified entry bound: %+v", rec)
+			}
+			wantCode(t, "unstage of "+name, s.unstage(v), c.unstage)
+			_, kept := s.owner(v.stage)
+			if detached := s.p.count("dp.detach") != 0; kept != (c.unstage != codes.OK) || detached != (name == "stopping") {
+				t.Fatalf("unstage kept the record %v, detached %v: %v", kept, detached, s.p.events)
 			}
 			s.checkNoLeakedPins()
 		})
@@ -1111,9 +1125,11 @@ func TestOwnedPathFailureCodes(t *testing.T) {
 		if err := os.MkdirAll(b.target, 0o750); err != nil {
 			t.Fatal(err)
 		}
+		// A new target's leaf type is refused before any write (79-U6b-R1-A2).
+		m := s.mark()
 		wantCode(t, "block publication on a directory", s.publish(b), codes.InvalidArgument)
-		if s.p.count("ops.bind") != 0 {
-			t.Fatal("bound a block device on a directory")
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("wrong target leaf type refused only after effects: %v", muts)
 		}
 		v := s.volume("pvc-1", false)
 		if err := os.MkdirAll(filepath.Dir(v.stage), 0o750); err != nil {
@@ -1125,6 +1141,19 @@ func TestOwnedPathFailureCodes(t *testing.T) {
 		wantCode(t, "filesystem stage on a file", s.stage(v), codes.InvalidArgument)
 		if s.kernel.formats != 0 || s.kernel.mountCalls != 0 || s.meta.starts != 0 {
 			t.Fatal("formatted or mounted at a file")
+		}
+		f := s.volume("pvc-f", false)
+		wantCode(t, "filesystem stage", s.stage(f), codes.OK)
+		if err := os.MkdirAll(filepath.Dir(f.target), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m = s.mark()
+		wantCode(t, "filesystem publication on a file", s.publish(f), codes.InvalidArgument)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("wrong target leaf type refused only after effects: %v", muts)
 		}
 	})
 }
@@ -1488,32 +1517,21 @@ func TestOwnedUnstageConditionalDetach(t *testing.T) {
 // A granted, attached but never bound operation (the tuple's fsync failed) binds on a
 // stage retry without a second attach. (Its unstage: TestOwnedUnboundRecordsAreCleanedUp.)
 func TestOwnedTupleFsyncFailure(t *testing.T) {
-	for _, next := range []string{"stage"} {
-		t.Run(next, func(t *testing.T) {
-			s := newSeamHarness(t)
-			v := s.volume("pvc-b", true)
-			s.arm(seamFault{event: "state.replace:bound", nth: 1})
-			wantCode(t, "tuple fsync failure", s.stage(v), codes.Internal)
-			if s.p.count("ops.probe") != 0 || s.p.count("ops.pin") != 0 {
-				t.Fatal("effects before the bound tuple was durable")
-			}
-			rec, _ := s.owner(v.stage)
-			if rec.Phase != phaseReservedUnbound || rec.AuthorityEpoch == 0 || s.daemon.entries[v.id] == nil {
-				t.Fatalf("record %+v", rec)
-			}
-			s.crash()
-			if next == "unstage" {
-				wantCode(t, "unstage", s.unstage(v), codes.OK)
-				if s.daemon.detaches != 1 || len(s.daemon.entries) != 0 {
-					t.Fatalf("detaches %d entries %v", s.daemon.detaches, s.daemon.entries)
-				}
-				return
-			}
-			wantCode(t, "stage", s.stage(v), codes.OK)
-			if s.daemon.attaches != 1 {
-				t.Fatalf("attaches %d", s.daemon.attaches)
-			}
-		})
+	s := newSeamHarness(t)
+	v := s.volume("pvc-b", true)
+	s.arm(seamFault{event: "state.replace:bound", nth: 1})
+	wantCode(t, "tuple fsync failure", s.stage(v), codes.Internal)
+	if s.p.count("ops.probe") != 0 || s.p.count("ops.pin") != 0 {
+		t.Fatal("effects before the bound tuple was durable")
+	}
+	rec, _ := s.owner(v.stage)
+	if rec.Phase != phaseReservedUnbound || rec.AuthorityEpoch == 0 || s.daemon.entries[v.id] == nil {
+		t.Fatalf("record %+v", rec)
+	}
+	s.crash()
+	wantCode(t, "stage", s.stage(v), codes.OK)
+	if s.daemon.attaches != 1 {
+		t.Fatalf("attaches %d", s.daemon.attaches)
 	}
 }
 
@@ -1721,6 +1739,24 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 			t.Fatal("unmounted without a verified lifetime")
 		}
 	})
+	// Nothing mounted needs no relocation: the absent mount is a completed unmount,
+	// whatever the lifetime (79-U6b-R1-B5).
+	t.Run("lifetime ended, nothing mounted", func(t *testing.T) {
+		s, v := setup(t)
+		s.daemon.entries = map[string]*fakeEntry{}
+		s.kernel.mounts = map[string]mountEvidence{}
+		m := s.mark()
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		for _, p := range []string{v.target, v.stage} {
+			if _, found := s.owner(p); found {
+				t.Fatalf("%s not retired", p)
+			}
+		}
+		if got := s.since(m); slices.Contains(got, "ops.unmount") || slices.Contains(got, "dp.detach") {
+			t.Fatalf("effects without a mount or an entry: %v", got)
+		}
+	})
 }
 
 // --- (9) The activation gate ---
@@ -1773,39 +1809,63 @@ func TestNodeLifecycleGateHasNoProductionSetter(t *testing.T) {
 
 // A ready record whose recorded mount is no longer there (the ready record became
 // durable although its write reported failure, so finishEffect rolled the mount back; or
-// the mount vanished) is refused FailedPrecondition by NodeStage and NodePublish, never
-// remounted. Finding 79-U6b-I1: errNotMounted passed through unwrapped, gRPC Unknown.
-func TestOwnedReadyRecordWithoutItsMountIsFailedPrecondition(t *testing.T) {
+// the mount vanished) is never remounted. kubelet sends no NodeUnstageVolume or
+// NodeUnpublishVolume after a final error, so the record's own retry retires it as its
+// cleanup RPC would and starts over under a new record; a publication's stage lookup
+// still refuses a stage whose mount is gone. Findings 79-U6b-I1 (errNotMounted passed
+// through unwrapped, gRPC Unknown) and 79-U6b-R1-A3 (only NodeUnstage recovered it).
+func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
 	t.Run("ready write failed after rename", func(t *testing.T) {
 		s := newSeamHarness(t)
 		v := s.unknownVolume("pvc-u", false)
 		s.kernel.content[v.id] = probeExt4
 		s.arm(seamFault{event: "state.replace:ready", nth: 1, after: true})
 		wantCode(t, "ready fsync reported failure", s.stage(v), codes.Internal)
-		if rec, _ := s.owner(v.stage); rec.Phase != phaseReady {
-			t.Fatalf("record %+v", rec)
+		old, _ := s.owner(v.stage)
+		if old.Phase != phaseReady {
+			t.Fatalf("record %+v", old)
 		}
 		if _, ok := s.kernel.mounts[v.stage]; ok {
 			t.Fatal("rollback did not run")
 		}
 		s.crash()
-		wantCode(t, "stage retry", s.stage(v), codes.FailedPrecondition)
+		wantCode(t, "stage retry", s.stage(v), codes.OK)
+		rec, _ := s.owner(v.stage)
+		if rec.Operation == old.Operation || rec.Phase != phaseReady || s.kernel.mounts[v.stage].Entry.ID != rec.MountID ||
+			s.daemon.detaches != 1 || len(s.daemon.entries) != 1 || s.kernel.formats != 0 {
+			t.Fatalf("record %+v detaches %d entries %v formats %d", rec, s.daemon.detaches, s.daemon.entries, s.kernel.formats)
+		}
 	})
 	t.Run("stage mount vanished", func(t *testing.T) {
 		s := newSeamHarness(t)
 		v := s.volume("pvc-1", false)
 		wantCode(t, "stage", s.stage(v), codes.OK)
+		wantCode(t, "publish", s.publish(v), codes.OK)
 		delete(s.kernel.mounts, v.stage)
-		wantCode(t, "stage retry", s.stage(v), codes.FailedPrecondition)
-		wantCode(t, "first publish", s.publish(v), codes.FailedPrecondition)
+		// The ready publication's retry checks its stage's mount too.
+		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+		// A live publication keeps the mountless stage: nothing is detached under it.
+		m := s.mark()
+		wantCode(t, "stage retry under a live publication", s.stage(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatal("detached under a live publication")
+		}
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "first publish of a mountless stage", s.publish(v), codes.FailedPrecondition)
+		wantCode(t, "stage retry", s.stage(v), codes.OK)
+		wantCode(t, "publish", s.publish(v), codes.OK)
 	})
 	t.Run("publication mount vanished", func(t *testing.T) {
 		s := newSeamHarness(t)
 		v := s.volume("pvc-1", false)
 		wantCode(t, "stage", s.stage(v), codes.OK)
 		wantCode(t, "publish", s.publish(v), codes.OK)
+		old, _ := s.owner(v.target)
 		delete(s.kernel.mounts, v.target)
-		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+		wantCode(t, "publish retry", s.publish(v), codes.OK)
+		if rec, _ := s.owner(v.target); rec.MountID == old.MountID || s.kernel.mounts[v.target].Entry.ID != rec.MountID {
+			t.Fatalf("record %+v", rec)
+		}
 	})
 }
 
@@ -1873,12 +1933,13 @@ func (r realInspect) Inspect(_ *pathBootstrap, target string) (MountInspection, 
 	return HostMounter{}.Inspect(r.b, target)
 }
 
-// A record still reserved_unbound, left by a non-final NodeStage/NodePublish error (a
-// lost reply, a starting entry) after which kubelet calls NodeUnstage/NodeUnpublish, is
-// retired with nothing mounted at its path; a granted stage operation's entry is first
-// conditionally detached by its exact status. Finding 79-U6b-I4: unmountRecorded always
-// persisted removing, which the store refuses without a device tuple, so both RPCs
-// returned Internal on every retry and the unbound detach was unreachable.
+// A record still reserved_unbound, left by a non-final NodeStage error (a lost reply)
+// after which kubelet calls NodeUnstage, is retired with nothing mounted at its path; a
+// granted stage operation's entry is first conditionally detached by its exact status.
+// A publication intent is no longer written before its stage is verified. Finding
+// 79-U6b-I4: unmountRecorded always persisted removing, which the store refuses without a
+// device tuple, so both RPCs returned Internal on every retry and the unbound detach was
+// unreachable.
 func TestOwnedUnboundRecordsAreCleanedUp(t *testing.T) {
 	t.Run("stage intent after a lost metadata Attach reply", func(t *testing.T) {
 		s := newSeamHarness(t)
@@ -1908,10 +1969,12 @@ func TestOwnedUnboundRecordsAreCleanedUp(t *testing.T) {
 		s.sdp.rewrite = func(st operationStatus, err error) (operationStatus, error) {
 			return operationStatus{State: "starting", Epoch: st.Epoch}, err
 		}
+		m := s.mark()
 		wantCode(t, "publish while starting", s.publish(v), codes.Unavailable)
 		s.sdp.rewrite = nil
-		if rec, found := s.owner(v.target); !found || rec.Phase != phaseReservedUnbound {
-			t.Fatalf("publication record %+v", rec)
+		// The stage is verified before any publication intent (79-U6b-R1-A1).
+		if rec, found := s.owner(v.target); found || len(s.mutations(m)) != 0 {
+			t.Fatalf("publication record %+v effects %v", rec, s.mutations(m))
 		}
 		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
 		wantCode(t, "unstage", s.unstage(v), codes.OK)
@@ -2052,5 +2115,330 @@ func TestOwnedRestartWithMountEvidenceIsUnexplained(t *testing.T) {
 	wantCode(t, "retry after the lifetime ended", s.stage(v), codes.FailedPrecondition)
 	if after, _ := s.owner(v.stage); after.Operation != rec.Operation || s.daemon.attaches != attaches {
 		t.Fatal("a stage with mount evidence took a new operation")
+	}
+}
+
+// --- Code review round 1 of U6b ---
+
+// kubelet sends no NodeUnpublishVolume after a final NodePublishVolume error, so a failed
+// publish must leave nothing that blocks its stage's unstage or another pod's publish:
+// the stage is verified before any publication intent, and a publication record with
+// nothing mounted at its path is retired instead of counted. Finding 79-U6b-R1-A1.
+func TestOwnedFailedPublishBlocksNothing(t *testing.T) {
+	t.Run("stage lifetime ended", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		s.daemon.restart()
+		m := s.mark()
+		wantCode(t, "publish", s.publish(v), codes.FailedPrecondition)
+		if _, found := s.owner(v.target); found || len(s.mutations(m)) != 0 {
+			t.Fatalf("failed publish left a record or effects: %v", s.mutations(m))
+		}
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+	})
+	for _, next := range []string{"unstage", "second pod"} {
+		t.Run("failed bind, then "+next, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-1", false)
+			wantCode(t, "stage", s.stage(v), codes.OK)
+			s.p.errs["ops.bind"] = errInjected
+			wantCode(t, "failed bind", s.publish(v), codes.Internal)
+			delete(s.p.errs, "ops.bind")
+			if rec, found := s.owner(v.target); !found || rec.Phase != phasePreparing || !rec.Created {
+				t.Fatalf("publication record %+v", rec)
+			}
+			if next == "second pod" {
+				second := s.target(v.id, "pod-2", false)
+				wantCode(t, "second pod's publish", s.publishAt(v, second, v.capability(), false), codes.OK)
+				wantCode(t, "second pod's unpublish", s.unpublish(v, second), codes.OK)
+			}
+			wantCode(t, "unstage", s.unstage(v), codes.OK)
+			for _, p := range []string{v.target, v.stage} {
+				if _, found := s.owner(p); found {
+					t.Fatalf("%s not retired", p)
+				}
+			}
+			// The failed publication's created leaf went with its witness.
+			if _, err := os.Lstat(v.target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("created leaf kept despite its continuous witness: %v", err)
+			}
+			if len(s.kernel.mounts) != 0 || len(s.daemon.entries) != 0 {
+				t.Fatalf("mounts %v entries %v", s.kernel.mounts, s.daemon.entries)
+			}
+		})
+	}
+}
+
+// Only an ended lifetime (status none) restarts a stage under a new operation; an entry
+// of another operation, or a changed lifetime under this one, is FailedPrecondition with
+// no new grant (79-U6b-6, 79-U6b-8). Finding 79-U6b-R1-A4: both restarted.
+func TestOwnedBoundStageRestartsOnlyOnAnEndedLifetime(t *testing.T) {
+	for name, change := range map[string]func(e *fakeEntry){
+		"another operation": func(e *fakeEntry) { e.operation = testOperation2 },
+		"changed lifetime":  func(e *fakeEntry) { e.id.Generation, e.id.Diskseq = e.id.Generation+1, e.id.Diskseq+1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSeamHarness(t)
+			v := s.volume("pvc-b", true)
+			s.arm(seamFault{event: "state.replace:preparing", nth: 1})
+			wantCode(t, "fails after bind", s.stage(v), codes.Internal)
+			rec, _ := s.owner(v.stage)
+			if rec.Phase != phaseBound {
+				t.Fatalf("record %+v", rec)
+			}
+			change(s.daemon.entries[v.id])
+			m := s.mark()
+			wantCode(t, "stage retry", s.stage(v), codes.FailedPrecondition)
+			if muts := s.mutations(m); len(muts) != 0 {
+				t.Fatalf("restarted on %s: %v", name, muts)
+			}
+			if after, _ := s.owner(v.stage); after.Operation != rec.Operation {
+				t.Fatalf("took a new operation: %+v", after)
+			}
+		})
+	}
+}
+
+// A previous boot's record cannot own a live object, whatever its request: NodeStage and
+// NodePublish retire it before comparing requests (79-U6b-9). Finding 79-U6b-R1-A5: a
+// changed request was AlreadyExists forever.
+func TestOwnedPreviousBootRecordsYieldToChangedRequests(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	wantCode(t, "stage", s.stage(v), codes.OK)
+	wantCode(t, "publish", s.publish(v), codes.OK)
+	s.kernel.mounts = map[string]mountEvidence{}
+	s.reboot()
+	if _, err := s.ctrl.ControllerPublishVolume(s.ctx, &csi.ControllerPublishVolumeRequest{VolumeId: v.id, NodeId: "a", VolumeCapability: mountCap("")}); err != nil {
+		t.Fatal(err)
+	}
+	flags := mountCap("ext4")
+	flags.GetMount().MountFlags = []string{"noatime"}
+	_, err := s.node.NodeStageVolume(s.ctx, &csi.NodeStageVolumeRequest{VolumeId: v.id, StagingTargetPath: v.stage, VolumeCapability: flags})
+	wantCode(t, "restage with other flags", err, codes.OK)
+	wantCode(t, "republish with other flags", s.publishAt(v, v.target, flags, false), codes.OK)
+	for _, p := range []string{v.stage, v.target} {
+		if rec, _ := s.owner(p); rec.BootID != s.session.bootstrap.bootID || !slices.Contains(rec.Capability.Flags, "noatime") {
+			t.Fatalf("%s record %+v", p, rec)
+		}
+	}
+}
+
+// Unstaging a previous boot's stage retires its previous boot's publications, with
+// nothing mounted at their paths, and refuses a mounted one. Finding 79-U6b-R1-B1: any
+// publication refused it, so a reboot without NodeUnpublish blocked it forever.
+func TestOwnedPreviousBootUnstageWithoutUnpublish(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	wantCode(t, "stage", s.stage(v), codes.OK)
+	wantCode(t, "publish", s.publish(v), codes.OK)
+	pub := s.kernel.mounts[v.target]
+	s.kernel.mounts = map[string]mountEvidence{v.target: pub}
+	s.reboot()
+	m := s.mark()
+	wantCode(t, "unstage under a mounted publication", s.unstage(v), codes.FailedPrecondition)
+	if muts := s.mutations(m); len(muts) != 0 {
+		t.Fatalf("refusal had effects: %v", muts)
+	}
+	delete(s.kernel.mounts, v.target)
+	wantCode(t, "unstage", s.unstage(v), codes.OK)
+	for _, p := range []string{v.target, v.stage} {
+		if _, found := s.owner(p); found {
+			t.Fatalf("%s not retired", p)
+		}
+	}
+	if got := s.since(m); slices.Contains(got, "dp.status") || slices.Contains(got, "dp.detach") {
+		t.Fatalf("queried or detached for a previous boot's record: %v", got)
+	}
+}
+
+// The unbound cleanup refusals of 79-U6b-I4 and 79-U6b-5 keep the record: a mount at an
+// unbound record's path or mount evidence on it, a device use the all-clear snapshot
+// sees, and an unfinished initialization. Finding 79-U6b-R1-B3: untested.
+func TestOwnedUnboundCleanupRefusalsKeepTheRecord(t *testing.T) {
+	kept := func(t *testing.T, s *seamHarness, v testVolume, m int) {
+		t.Helper()
+		if _, found := s.owner(v.stage); !found {
+			t.Fatal("record dropped")
+		}
+		for _, e := range s.since(m) {
+			if strings.TrimSuffix(e, "!") == "dp.detach" || strings.TrimSuffix(e, "!") == "ops.unmount" {
+				t.Fatalf("refusal had effects: %v", s.since(m))
+			}
+		}
+	}
+	t.Run("mount at the path", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		s.meta.loseAttach = true
+		wantCode(t, "lost Attach reply", s.stage(v), codes.Unavailable)
+		s.kernel.mounts[v.stage] = mountEvidence{Entry: MountEntry{ID: 9, ParentID: testRootMount, Root: "/", FSType: "tmpfs"}}
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		kept(t, s, v, m)
+	})
+	t.Run("mount evidence", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.unknownVolume("pvc-u", false)
+		s.kernel.content[v.id] = probeExt4
+		wantCode(t, "stage", s.stage(v), codes.OK)
+		rec, _ := s.owner(v.stage)
+		next := rec
+		next.Operation, next.Phase, next.AuthorityEpoch, next.TargetNonce = testOperation2, phaseReservedUnbound, 0, stateNonce{}
+		next.DaemonInstance, next.AttachGeneration, next.DevicePath, next.DeviceRdev, next.DeviceDiskseq = nil, nil, nil, nil, nil
+		if err := s.store.replaceOwner(rec, next); err != nil {
+			t.Fatal(err)
+		}
+		delete(s.kernel.mounts, v.stage)
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		kept(t, s, v, m)
+	})
+	t.Run("device in use", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-b", true)
+		s.arm(seamFault{event: "state.replace:bound", nth: 1})
+		wantCode(t, "tuple fsync failure", s.stage(v), codes.Internal)
+		id := s.daemon.entries[v.id].id
+		stray := filepath.Join(s.root, "stray")
+		s.kernel.mounts[stray] = mountEvidence{Entry: MountEntry{ID: 9, ParentID: testRootMount, Device: deviceNumber{0, 5}, Root: "/ublkb1", FSType: "devtmpfs"},
+			Stat: MountStat{MountID: 9, Device: deviceNumber{0, 5}, Rdev: id.Rdev, Mode: os.ModeDevice | 0o600}}
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		kept(t, s, v, m)
+		delete(s.kernel.mounts, stray)
+		wantCode(t, "unstage retry", s.unstage(v), codes.OK)
+		if s.daemon.detaches != 1 || len(s.daemon.entries) != 0 {
+			t.Fatalf("detaches %d entries %v", s.daemon.detaches, s.daemon.entries)
+		}
+	})
+	t.Run("unfinished initialization", func(t *testing.T) {
+		s := newSeamHarness(t)
+		v := s.volume("pvc-1", false)
+		s.arm(seamFault{event: "dp.attach-init", nth: 1})
+		wantCode(t, "attach-init not sent", s.stage(v), codes.Unavailable)
+		if rec, _ := s.owner(v.stage); rec.Phase != phaseReservedUnbound || rec.Purpose != purposeInitialization {
+			t.Fatalf("record %+v", rec)
+		}
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		kept(t, s, v, m)
+	})
+}
+
+// otherVolumeMeta answers GetVolume with another volume.
+type otherVolumeMeta struct {
+	lifecycleMeta
+	other string
+}
+
+func (o otherVolumeMeta) GetVolume(ctx context.Context, _ string) (*metav1.Volume, error) {
+	return o.lifecycleMeta.GetVolume(ctx, o.other)
+}
+
+// An initialization record's settlement is read from its own volume only: a reply for
+// another volume is Internal and the record is kept. Finding 79-U6b-R1-B4: it counted as
+// settled, and the record and its private entry went.
+func TestOwnedInitializationSettledNeedsItsOwnVolume(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	other := s.volume("pvc-2", false)
+	s.meta.loseStart = true
+	wantCode(t, "lost Start reply", s.stage(v), codes.Unavailable)
+	s.node.lifecycle.meta = otherVolumeMeta{lifecycleMeta: s.smeta, other: other.id}
+	m := s.mark()
+	wantCode(t, "unstage", s.unstage(v), codes.Internal)
+	if _, found := s.owner(v.stage); !found || len(s.mutations(m)) != 0 {
+		t.Fatalf("record dropped or effects: %v", s.mutations(m))
+	}
+}
+
+// Before a filesystem stage is unmounted, its device may have no use but that mount: a
+// foreign bind is refused with no write and no unmount. Finding 79-U6b-R1-B6: the stage
+// was unmounted first, then the detach's all-clear refused.
+func TestOwnedFilesystemUnstageRefusesForeignUseBeforeUnmount(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-1", false)
+	wantCode(t, "stage", s.stage(v), codes.OK)
+	ev := s.kernel.mounts[v.stage]
+	stray := filepath.Join(s.root, "stray")
+	bind := ev
+	bind.Entry.ID, bind.Stat.MountID = 9, 9
+	s.kernel.mounts[stray] = bind
+	m := s.mark()
+	wantCode(t, "unstage beside a foreign bind", s.unstage(v), codes.FailedPrecondition)
+	if muts := s.mutations(m); len(muts) != 0 || s.kernel.mounts[v.stage].Entry.ID != ev.Entry.ID {
+		t.Fatalf("refusal had effects: %v", muts)
+	}
+	if rec, _ := s.owner(v.stage); rec.Phase != phaseReady {
+		t.Fatalf("record %+v", rec)
+	}
+	delete(s.kernel.mounts, stray)
+	wantCode(t, "unstage", s.unstage(v), codes.OK)
+	if len(s.kernel.mounts) != 0 || len(s.daemon.entries) != 0 {
+		t.Fatalf("mounts %v entries %v", s.kernel.mounts, s.daemon.entries)
+	}
+}
+
+// replayMeta replays the last metadata Attach reply once replay is set.
+type replayMeta struct {
+	lifecycleMeta
+	last   *metav1.AttachResponse
+	replay bool
+}
+
+func (r *replayMeta) Attach(ctx context.Context, req *metav1.AttachRequest) (*metav1.AttachResponse, error) {
+	if r.replay && r.last != nil {
+		return r.last, nil
+	}
+	out, err := r.lifecycleMeta.Attach(ctx, req)
+	if err == nil {
+		r.last = out
+	}
+	return out, err
+}
+
+// An unbound epoch only rises (79-U6b-4): a metadata Attach reply whose epoch is not above
+// the one already granted is refused before any daemon attach (review nit of round 1).
+func TestOwnedAttachEpochOnlyRises(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-b", true)
+	rm := &replayMeta{lifecycleMeta: s.smeta}
+	s.node.lifecycle.meta = rm
+	s.arm(seamFault{event: "dp.attach", nth: 1})
+	wantCode(t, "attach not sent", s.stage(v), codes.Unavailable)
+	rm.replay = true
+	m := s.mark()
+	wantCode(t, "replayed grant", s.stage(v), codes.FailedPrecondition)
+	if slices.Contains(s.since(m), "dp.attach") || s.daemon.attaches != 0 {
+		t.Fatalf("attached under a replayed epoch: %v", s.since(m))
+	}
+}
+
+// A created leaf of an unbound record (a stage renewed after its lifetime ended) has no
+// durable removing owner: its witness is released and the leaf kept, with no unlink
+// attempt (79-U6b-I4; review nit of round 1).
+func TestOwnedUnboundRecordNeverUnlinksItsCreatedLeaf(t *testing.T) {
+	s := newSeamHarness(t)
+	v := s.volume("pvc-b", true)
+	s.arm(seamFault{event: "state.replace:ready", nth: 1})
+	wantCode(t, "ready fsync failure", s.stage(v), codes.Internal)
+	if rec, _ := s.owner(v.stage); rec.Phase != phasePreparing || !rec.Created || !s.store.heldWitness(v.stage) {
+		t.Fatalf("record %+v", rec)
+	}
+	s.daemon.restart()
+	s.p.errs["meta.attach"] = errInjected
+	wantCode(t, "renewed, then the grant fails", s.stage(v), codes.Unavailable)
+	delete(s.p.errs, "meta.attach")
+	if rec, _ := s.owner(v.stage); rec.Phase != phaseReservedUnbound || !rec.Created {
+		t.Fatalf("record %+v", rec)
+	}
+	wantCode(t, "unstage", s.unstage(v), codes.OK)
+	if _, found := s.owner(v.stage); found || s.p.count("state.unlink") != 0 || s.store.heldWitness(v.stage) {
+		t.Fatalf("record retired %v, unlink attempts %d", !found, s.p.count("state.unlink"))
+	}
+	if _, err := os.Stat(v.stage); err != nil {
+		t.Fatalf("the created leaf of an unbound record was removed: %v", err)
 	}
 }

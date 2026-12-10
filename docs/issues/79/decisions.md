@@ -669,17 +669,18 @@ on the U5 primitives, the U4 daemon operation commands and the U3b metadata meth
 
 ### U6b independent testing findings
 
-- **79-U6b-I1 (ready record without its mount):** a ready stage or publication whose recorded
-  mount is gone (its ready record became durable although the write reported failure, so the
-  verified mount was rolled back; or the mount was removed behind the plugin) is refused
-  `FailedPrecondition` by NodeStage and NodePublish (the exact retry, and a publication's stage
-  lookup), never remounted (79-U6b-11). Its own NodeUnstageVolume or NodeUnpublishVolume cleans
-  it up: an absent mount is a completed unmount, then the recorded lifetime is conditionally
-  detached and the record retired; a new stage then starts over. This is the narrowest option:
-  remounting the same operation would need a ready record to go back to preparing, which the
-  store's forward-only phases forbid, or a mount effect not preceded by a preparing record
-  (79-U6b-7). The crash tables' `state.replace:ready` after-effect boundary therefore expects
-  this refusal and an unstage before the stage completes, instead of completion by retries alone.
+- **79-U6b-I1 (ready record without its mount; amended by 79-U6b-R1-A3):** a ready stage or
+  publication whose recorded mount is gone (its ready record became durable although the write
+  reported failure, so the verified mount was rolled back; or the mount was removed behind the
+  plugin) is never remounted (79-U6b-11): remounting the same operation would need a ready
+  record to go back to preparing, which the store's forward-only phases forbid, or a mount
+  effect not preceded by a preparing record (79-U6b-7). A publication's stage lookup refuses a
+  stage whose mount is gone `FailedPrecondition`. Its own NodeUnstageVolume or
+  NodeUnpublishVolume cleans it up (an absent mount is a completed unmount; a stage's recorded
+  lifetime is then conditionally detached), and, since kubelet sends no cleanup RPC after a
+  final error, so does the record's own retry, which then starts over with a new record and
+  operation (79-U6b-R1-A3; this replaces the original refusal of the retry). The crash tables'
+  `state.replace:ready` after-effect boundary therefore completes by the stage retry alone.
 - **79-U6b-I2 (stage path before effects):** NodeStage without a record inspects its path
   (no-follow, beneath the pinned root) right after the local records preflight, before any
   metadata read, store write, grant or attach: a wrong leaf type is `InvalidArgument`, any
@@ -700,3 +701,69 @@ on the U5 primitives, the U4 daemon operation commands and the U3b metadata meth
   initialization records stay kept (79-U6b-5). A created leaf of an unbound record (a stage
   renewed after its lifetime ended) is never unlinked, since that needs a durable removing
   owner (79-U5b-5): it stays as residue.
+
+### U6b code review, round 1
+
+The root finding: under the pinned kubelet profile, NodeUnpublishVolume follows only a
+NodePublishVolume that succeeded or ended uncertain (a timeout or `Unavailable`), and
+NodeUnstageVolume likewise; a final error (`InvalidArgument`, `AlreadyExists`,
+`FailedPrecondition`, `Internal`, ...) is retried while a pod needs the volume, never cleaned
+up. The cleanup appendix ([kubelet-cleanup-contract.md](kubelet-cleanup-contract.md)) pins the
+ordering (cleanup RPCs before kubelet removes paths, errors keep paths) but not this rule; it
+comes from the reviewers' reading of v1.35's CSI client and operation generator and is not
+re-verified here. The choices below do not depend on it: they only make a record that owns
+nothing live stop blocking, and retire it through the rules unpublish and unstage already use.
+
+- **79-U6b-R1-A1 (failed publish):** NodePublish verifies, before writing a new publication
+  record, the target (leaf type, nothing mounted), the live publications for the
+  `checkPublication` table, the stage's lifetime (status/open/status) and, for a filesystem, the
+  stage's recorded mount; the design's "Publish reserves before device()" means before any
+  device effect, and these checks are read-only like the preflight. A publication record whose
+  path has nothing mounted owns nothing live: NodePublish at its own path, another
+  publication's NodePublish and NodeUnstage retire it as NodeUnpublish would (`removePath`:
+  removing, then its created leaf removed only with its continuous witness), instead of
+  refusing or counting it. "Nothing mounted" is the rule NodeUnpublish already treats as a
+  completed unmount, so it also covers a ready publication whose mount is gone (79-U6b-I1),
+  not only records without mount evidence. A mounted one still blocks and counts. A found,
+  mounted record of an earlier stage operation is `FailedPrecondition` (the unmounted follower
+  that took the stage's new operation is now retired instead).
+- **79-U6b-R1-A2 (target checks before writes):** a new target's wrong leaf type
+  (`InvalidArgument`) and an unrecorded mount there (`FailedPrecondition`) are refused before
+  `state.create`, by A1's early inspection.
+- **79-U6b-R1-A3 (stage retry cleans up):** NodeStage at a current-boot ready filesystem
+  record with nothing mounted at its path runs unstage's steps itself (`removeStage`: live
+  publications refuse; removing; conditional detach of the recorded lifetime after an all-clear
+  snapshot; retire), then stages again with a new record and operation. No phase goes back.
+  Only the ready phase needs this: a bound or preparing normal stage already resumes forward on
+  its retry (79-U6b-8), and an unfinished initialization record stays kept (79-U6b-5).
+- **79-U6b-R1-A4 (restart only on none):** only an operation status of none ends a lifetime that
+  a new operation may replace (79-U6b-8). An entry of another operation, or a changed lifetime
+  under the recorded operation, is `FailedPrecondition` from the status/open/status check
+  itself, with no new grant (79-U6b-6). Conditional detach keeps 79-U6b-13: there, another
+  operation's entry is a replacement left alone.
+- **79-U6b-R1-A5 (previous boot first):** NodeStage and NodePublish retire a previous boot's
+  record at their path (refused while anything is mounted there) before comparing requests, so
+  a changed capability after a reboot is a new request, not `AlreadyExists`. A record of
+  another kind or volume at the path is still `AlreadyExists`.
+- **79-U6b-R1-B1 (previous-boot unstage):** NodeUnstage and NodeStage share one removal
+  (`removeStage`; the separate previous-boot path is gone): publications with nothing mounted,
+  of any boot, are retired first (A1), and only a mounted one refuses.
+- **79-U6b-R1-B3 (cleanup refusal tests):** tests only; the unbound and conditional-detach
+  refusals each have a regression test.
+- **79-U6b-R1-B4 (own volume):** initialization settlement reads only its own volume: a
+  `GetVolume` reply for another volume is `Internal`, and the record is kept.
+- **79-U6b-R1-B5 (relocation only for a mount):** cleanup inspects the path first. Nothing
+  mounted is a completed unmount and needs no relocation, so another namespace's record whose
+  lifetime ended is retired; the verified lifetime is required only to relocate a present mount.
+- **79-U6b-R1-B6 (filesystem unstage snapshot first):** before a current-boot filesystem stage
+  is unmounted, its operation's entry passes the same checks as the detach and, when running, a
+  device-use snapshot whose only allowed use is the live stage mount; any other use, a starting
+  entry or a mismatch refuses with no write and no unmount. The all-clear snapshot before the
+  detach stays.
+- **79-U6b-R1-N (nits):** a metadata Attach reply must raise an already granted epoch (an
+  unbound epoch only rises, 79-U6b-4); the daemon's attach refusal is added to the status
+  check's error message; a ready filesystem publication retry checks its stage's mount (A1); a
+  created leaf is unlinked only under a removing record, and an unbound record's witness is
+  released with the leaf kept (79-U6b-I4); a failure after the unlink logs the removal as
+  incomplete, not as a preserved leaf; the request's path mappings must stay immutable while
+  RPCs run, or be locked by U7a, which supplies them.

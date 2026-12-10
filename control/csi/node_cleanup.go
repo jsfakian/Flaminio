@@ -100,32 +100,72 @@ func (n *Node) unstageOwned(ctx context.Context, req *csi.NodeUnstageVolumeReque
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
-// removeStage refuses while publications depend on the stage, keeps an unfinished
+// removeStage refuses while live publications depend on the stage, keeps an unfinished
 // initialization's record for recovery, then unmounts, conditionally detaches the
-// recorded lifetime after an all-clear device-use snapshot, and retires the record.
+// recorded lifetime after an all-clear device-use snapshot, and retires the record. A
+// previous boot's stage is only retired, with nothing mounted (79-U6b-9).
 func (l *nodeLifecycle) removeStage(ctx context.Context, rec ownerRecord) error {
-	records, err := l.state.ownerRecords()
+	live, err := l.livePublications(ctx, rec.Path, "")
 	if err != nil {
-		return l.stateError(err)
+		return err
 	}
-	for _, r := range records {
-		if r.Kind == volumePublishPath && r.Stage == rec.Path {
-			return status.Error(codes.FailedPrecondition, "publications still depend on this stage")
-		}
+	if len(live) != 0 {
+		return status.Error(codes.FailedPrecondition, "publications still depend on this stage")
 	}
 	if err := l.initializationSettled(ctx, rec); err != nil {
 		return err
 	}
-	rec, err = l.unmountRecorded(ctx, rec)
+	current := rec.BootID == l.bootstrap().bootID
+	var onlyStage func(ownerRecord, mountEvidence) error
+	if current && !rec.block() {
+		// Refuse any other use of the device before the stage is unmounted, so that a
+		// refusal changes nothing (79-U6b-R1-B6); the detach checks again after.
+		onlyStage = func(r ownerRecord, ev mountEvidence) error {
+			_, _, err := l.recordedEntry(ctx, r, ev.Entry.ID)
+			return err
+		}
+	}
+	rec, err = l.unmountRecorded(ctx, rec, onlyStage)
 	if err != nil {
 		return err
 	}
-	if rec.BootID == l.bootstrap().bootID {
+	if current {
 		if err := l.detachRecorded(ctx, rec); err != nil {
 			return err
 		}
 	}
 	return l.retirePath(rec)
+}
+
+// livePublications returns the publications of a stage, except the one at path except,
+// that may own a live object: something mounted at their path. The others own nothing
+// (kubelet sends no NodeUnpublishVolume after a final NodePublishVolume error, and a
+// previous boot's mounts are gone): each is retired as NodeUnpublishVolume would retire
+// it, so it neither blocks its stage nor counts against a new publication
+// (79-U6b-R1-A1, 79-U6b-R1-B1).
+func (l *nodeLifecycle) livePublications(ctx context.Context, stagePath, except string) ([]ownerRecord, error) {
+	records, err := l.state.ownerRecords()
+	if err != nil {
+		return nil, l.stateError(err)
+	}
+	var live []ownerRecord
+	for _, r := range records {
+		if r.Kind != volumePublishPath || r.Stage != stagePath || r.Path == except {
+			continue
+		}
+		insp, err := l.ops.Inspect(l.bootstrap(), r.Path)
+		if err != nil {
+			return nil, pathStatus("inspect publish path", err)
+		}
+		if mounted(insp) {
+			live = append(live, r)
+			continue
+		}
+		if err := l.removePath(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	return live, nil
 }
 
 // initializationSettled lets a private initialization record go only once its volume
@@ -142,42 +182,21 @@ func (l *nodeLifecycle) initializationSettled(ctx context.Context, rec ownerReco
 	if err != nil {
 		return metaError(err)
 	}
+	if v.GetId() != rec.Volume {
+		return status.Error(codes.Internal, "metadata returned another volume")
+	}
 	init := v.GetInitialization()
-	if v.GetId() == rec.Volume && init.GetFirstEpoch() == rec.FirstEpoch &&
+	if init.GetFirstEpoch() == rec.FirstEpoch &&
 		(init.GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_READY_FS || init.GetOperation() != rec.Operation) {
 		return status.Error(codes.FailedPrecondition, "initialization is unfinished; its record is kept for quiesced manual recovery")
 	}
 	return nil
 }
 
-// retireStaleStage clears a previous boot's stage and its publications, none of which
-// can own a live object now: each must have nothing mounted (design: old-boot records).
-func (l *nodeLifecycle) retireStaleStage(ctx context.Context, rec ownerRecord) error {
-	if err := l.initializationSettled(ctx, rec); err != nil {
-		return err
-	}
-	records, err := l.state.ownerRecords()
-	if err != nil {
-		return l.stateError(err)
-	}
-	for _, r := range records {
-		if r.Kind != volumePublishPath || r.Stage != rec.Path {
-			continue
-		}
-		if r.BootID == l.bootstrap().bootID {
-			return status.Error(codes.FailedPrecondition, "a current publication depends on a previous boot's stage")
-		}
-		if err := l.removePath(ctx, r); err != nil {
-			return err
-		}
-	}
-	return l.removePath(ctx, rec)
-}
-
 // removePath unmounts a record's matching mount and retires it (publications and
 // previous-boot records; a stage also needs its device detached, removeStage).
 func (l *nodeLifecycle) removePath(ctx context.Context, rec ownerRecord) error {
-	rec, err := l.unmountRecorded(ctx, rec)
+	rec, err := l.unmountRecorded(ctx, rec, nil)
 	if err != nil {
 		return err
 	}
@@ -188,8 +207,10 @@ func (l *nodeLifecycle) removePath(ctx context.Context, rec ownerRecord) error {
 // evidence matches it and clears the evidence. Already absent is a completed unmount; an
 // unbound record only needs nothing mounted at its path.
 // A record from another mount namespace of this boot is relocated only after its device
-// lifetime was verified.
-func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord) (ownerRecord, error) {
+// lifetime was verified, and only when something is mounted at its path: nothing mounted
+// needs no relocation (79-U6b-R1-B5). check, if set, runs on the live mount before any
+// write or unmount.
+func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord, check func(ownerRecord, mountEvidence) error) (ownerRecord, error) {
 	if rec.Phase == phaseReservedUnbound {
 		// No tuple, so no removing phase: an unbound intent never mounted anything and
 		// is retired directly, with nothing mounted at its path (79-U6b-I4). A stage's
@@ -200,22 +221,36 @@ func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord) (o
 		return rec, l.absent(rec.Path, rec.Kind)
 	}
 	b := l.bootstrap()
-	relocate := false
-	if rec.MountID != 0 && rec.BootID == b.bootID && rec.MountNamespace != b.namespace {
-		pin, _, err := l.liveDevice(ctx, rec)
-		if errors.Is(err, errLifetimeGone) {
-			return rec, status.Errorf(codes.FailedPrecondition, "%s record is from another mount namespace and its device lifetime ended; quiesced reconciliation is required", rec.Kind)
+	insp, err := l.ops.Inspect(b, rec.Path)
+	if err != nil {
+		return rec, pathStatus("inspect "+string(rec.Kind)+" path", err)
+	}
+	isMounted := mounted(insp)
+	var ev mountEvidence
+	if isMounted {
+		relocate := false
+		if rec.MountID != 0 && rec.BootID == b.bootID && rec.MountNamespace != b.namespace {
+			pin, _, err := l.liveDevice(ctx, rec)
+			if errors.Is(err, errLifetimeGone) {
+				return rec, status.Errorf(codes.FailedPrecondition, "%s record is from another mount namespace and its device lifetime ended; quiesced reconciliation is required", rec.Kind)
+			}
+			if err != nil {
+				return rec, err
+			}
+			_ = pin.Close()
+			relocate = true
 		}
-		if err != nil {
+		rec, ev, err = l.currentMount(rec, relocate)
+		if errors.Is(err, errNotMounted) {
+			isMounted = false
+		} else if err != nil {
 			return rec, err
 		}
-		_ = pin.Close()
-		relocate = true
 	}
-	rec, ev, err := l.currentMount(rec, relocate)
-	isMounted := err == nil
-	if err != nil && !errors.Is(err, errNotMounted) {
-		return rec, err
+	if isMounted && check != nil {
+		if err := check(rec, ev); err != nil {
+			return rec, err
+		}
 	}
 	if rec.Phase != phaseRemoving {
 		next := rec
@@ -245,45 +280,9 @@ func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord) (o
 // A missing entry or a replacement is left alone: absence is success, a replacement is
 // stale and untouched; nothing is ever detached by name (S7).
 func (l *nodeLifecycle) detachRecorded(ctx context.Context, rec ownerRecord) error {
-	want, bound := recordedIdentity(rec)
-	if !bound && rec.AuthorityEpoch == 0 {
-		return nil // no daemon attach was ever sent for this intent
-	}
-	st, err := l.dp.OperationStatus(ctx, rec.Volume, rec.Operation, rec.Purpose)
-	if errors.Is(err, errStaleOperation) {
-		return nil
-	}
-	if err != nil {
-		return statusError(err)
-	}
-	switch st.State {
-	case "none":
-		return nil
-	case "starting":
-		return status.Error(codes.Unavailable, "the operation's device is still starting; retry")
-	}
-	id := st.Identity
-	if st.Epoch != rec.AuthorityEpoch || id.Volume != rec.Volume || id.FirstEpoch != rec.FirstEpoch || id.BootUUID != rec.BootID ||
-		!id.validLifetime() || bound && !sameLifetime(id, want) {
-		return status.Error(codes.FailedPrecondition, "the operation's device lifetime does not match its record")
-	}
-	if id.State == "running" {
-		pin, err := l.ops.pinDevice(id.Device, &id)
-		if err != nil {
-			return status.Error(codes.Internal, err.Error())
-		}
-		again, err := l.dp.OperationStatus(ctx, rec.Volume, rec.Operation, rec.Purpose)
-		if err == nil && again != st {
-			err = status.Error(codes.Unavailable, "data plane attachment changed while it was opened; retry")
-		} else if err != nil {
-			err = statusError(err)
-		} else {
-			err = l.allClear(pin, id)
-		}
-		_ = pin.Close()
-		if err != nil {
-			return err
-		}
+	id, present, err := l.recordedEntry(ctx, rec, 0)
+	if err != nil || !present {
+		return err
 	}
 	if err := l.dp.DetachDevice(ctx, id); err != nil && !errors.Is(err, errStaleDetach) {
 		return status.Errorf(codes.Unavailable, "conditional detach: %v", err)
@@ -291,21 +290,80 @@ func (l *nodeLifecycle) detachRecorded(ctx context.Context, rec ownerRecord) err
 	return nil
 }
 
+// recordedEntry finds the stage operation's daemon entry by its exact status and checks
+// it against the record; a running entry passes the status/open/status check and a
+// device-use snapshot with no use but the mount allowed (0: none). Absent or replaced is
+// not present, and no error (79-U6b-13).
+func (l *nodeLifecycle) recordedEntry(ctx context.Context, rec ownerRecord, allowed uint64) (DeviceIdentity, bool, error) {
+	want, bound := recordedIdentity(rec)
+	if !bound && rec.AuthorityEpoch == 0 {
+		return DeviceIdentity{}, false, nil // no daemon attach was ever sent for this intent
+	}
+	st, err := l.dp.OperationStatus(ctx, rec.Volume, rec.Operation, rec.Purpose)
+	if errors.Is(err, errStaleOperation) {
+		return DeviceIdentity{}, false, nil
+	}
+	if err != nil {
+		return DeviceIdentity{}, false, statusError(err)
+	}
+	switch st.State {
+	case "none":
+		return DeviceIdentity{}, false, nil
+	case "starting":
+		return DeviceIdentity{}, false, status.Error(codes.Unavailable, "the operation's device is still starting; retry")
+	}
+	id := st.Identity
+	if st.Epoch != rec.AuthorityEpoch || id.Volume != rec.Volume || id.FirstEpoch != rec.FirstEpoch || id.BootUUID != rec.BootID ||
+		!id.validLifetime() || bound && !sameLifetime(id, want) {
+		return DeviceIdentity{}, false, status.Error(codes.FailedPrecondition, "the operation's device lifetime does not match its record")
+	}
+	if id.State == "running" {
+		pin, err := l.ops.pinDevice(id.Device, &id)
+		if err != nil {
+			return DeviceIdentity{}, false, status.Error(codes.Internal, err.Error())
+		}
+		again, err := l.dp.OperationStatus(ctx, rec.Volume, rec.Operation, rec.Purpose)
+		if err == nil && again != st {
+			err = status.Error(codes.Unavailable, "data plane attachment changed while it was opened; retry")
+		} else if err != nil {
+			err = statusError(err)
+		} else {
+			err = l.allClear(pin, id, allowed)
+		}
+		_ = pin.Close()
+		if err != nil {
+			return DeviceIdentity{}, false, err
+		}
+	}
+	return id, true, nil
+}
+
 // retirePath removes a plugin-created leaf only with its continuous original witness
-// and a fresh pin (79-U5b-5); otherwise, or if removal is refused, the leaf is kept as
-// residue. Then the record is retired; profiles are history and stay.
+// and a fresh pin, under a durable removing owner (79-U5b-5); otherwise, or if removal
+// is refused, the leaf is kept as residue. Then the record is retired; profiles are
+// history and stay.
 func (l *nodeLifecycle) retirePath(rec ownerRecord) error {
-	if rec.Created && l.state.heldWitness(rec.Path) {
+	held := rec.Created && l.state.heldWitness(rec.Path)
+	if held && rec.Phase == phaseRemoving {
 		p, err := l.ops.pinPath(l.session, rec.Path, rec.Volume, rec.Kind, false)
 		if err == nil {
 			err = l.state.removeWitnessedLeaf(rec, p)
 			_ = p.Close()
 		}
-		if err != nil {
+		if err != nil && !l.state.heldWitness(rec.Path) {
+			// The store gives the witness up only after the unlink.
+			slog.Warn("leaf removal incomplete: the leaf was unlinked, closing its witness or syncing its parent failed", "path", rec.Path, "volume", rec.Volume, "error", err)
+		} else if err != nil {
 			slog.Warn("preserved a created leaf as cleanup residue", "path", rec.Path, "volume", rec.Volume, "error", err)
 			if err := l.state.releaseWitness(rec.Path); err != nil {
 				return l.stateError(err)
 			}
+		}
+	} else if held {
+		// An unbound record has no durable removing owner: never unlinked (79-U6b-I4).
+		slog.Warn("preserved a created leaf of an unbound record as cleanup residue", "path", rec.Path, "volume", rec.Volume)
+		if err := l.state.releaseWitness(rec.Path); err != nil {
+			return l.stateError(err)
 		}
 	} else if rec.Created {
 		slog.Warn("preserved a created leaf without its original witness as cleanup residue", "path", rec.Path, "volume", rec.Volume)

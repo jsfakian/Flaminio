@@ -19,8 +19,10 @@ import (
 // never persisted: the intent keeps the operation, the granted epoch and the process
 // nonce, and a lost reply is recovered through the exact operation's status.
 
-// errLifetimeGone: the operation's daemon entry no longer exists (or another entry
-// replaced it); nothing was adopted or detached.
+// errLifetimeGone: the operation's daemon entry no longer exists (status none); nothing
+// was adopted or detached. Only this ends a lifetime that a new operation may replace: an
+// entry of another operation, or a changed lifetime under this one, is FailedPrecondition
+// (79-U6b-6, 79-U6b-8, 79-U6b-R1-A4).
 var errLifetimeGone = errors.New("operation's device lifetime ended")
 
 func (l *nodeLifecycle) challenge(ctx context.Context) ([]byte, error) {
@@ -45,9 +47,6 @@ func statusError(err error) error {
 // its granted epoch. The verified pin is retained for every effect.
 func (l *nodeLifecycle) verifiedStatus(ctx context.Context, rec ownerRecord, want *DeviceIdentity) (*devicePin, DeviceIdentity, error) {
 	first, err := l.dp.OperationStatus(ctx, rec.Volume, rec.Operation, rec.Purpose)
-	if errors.Is(err, errStaleOperation) && want != nil {
-		return nil, DeviceIdentity{}, errLifetimeGone
-	}
 	if err != nil {
 		return nil, DeviceIdentity{}, statusError(err)
 	}
@@ -62,7 +61,7 @@ func (l *nodeLifecycle) verifiedStatus(ctx context.Context, rec ownerRecord, wan
 	case first.Epoch != rec.AuthorityEpoch || id.Volume != rec.Volume || id.FirstEpoch != rec.FirstEpoch || id.BootUUID != rec.BootID || !id.validLifetime():
 		return nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "the operation's device lifetime does not match its recorded authority")
 	case want != nil && !sameLifetime(id, *want):
-		return nil, DeviceIdentity{}, errLifetimeGone
+		return nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "the operation's device lifetime changed since it was recorded")
 	case id.State == "stopping":
 		return nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "data plane attachment is stopping")
 	}
@@ -155,7 +154,7 @@ func (l *nodeLifecycle) attachNormal(ctx context.Context, rec ownerRecord) (owne
 	}
 	v := r.GetVolume()
 	if v.GetId() != rec.Volume || v.GetTarget() != l.node || v.GetInitialization().GetFirstEpoch() != rec.FirstEpoch ||
-		v.GetEpoch() <= rec.FirstEpoch || v.GetEpoch() < rec.AuthorityEpoch || !validHandoff(r.GetToken(), r.GetTargetHandoff(), nonce, captoken.HandoffNormal) {
+		v.GetEpoch() <= rec.FirstEpoch || rec.AuthorityEpoch != 0 && v.GetEpoch() <= rec.AuthorityEpoch || !validHandoff(r.GetToken(), r.GetTargetHandoff(), nonce, captoken.HandoffNormal) {
 		return rec, nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "metadata server did not return a process-bound target handoff for this incarnation")
 	}
 	if rec, err = l.grant(rec, v.GetEpoch(), nonce); err != nil {
@@ -169,7 +168,16 @@ func (l *nodeLifecycle) attachNormal(ctx context.Context, rec ownerRecord) (owne
 	if errors.Is(err, errLifetimeGone) {
 		return rec, nil, DeviceIdentity{}, status.Error(codes.Unavailable, "data plane reported an attachment it does not hold; retry")
 	}
-	return next, pin, id, err
+	return next, pin, id, withAttachRefusal(err, aerr)
+}
+
+// withAttachRefusal adds a daemon attach refusal to the status check's error, which
+// decides the code.
+func withAttachRefusal(err, aerr error) error {
+	if err == nil || aerr == nil {
+		return err
+	}
+	return status.Errorf(status.Code(err), "%s (daemon attach: %v)", status.Convert(err).Message(), aerr)
 }
 
 // attachInitialization reserves the one-shot initialization for this operation (or
@@ -233,7 +241,7 @@ func (l *nodeLifecycle) attachInitialization(ctx context.Context, rec ownerRecor
 	if errors.Is(err, errLifetimeGone) {
 		return rec, nil, DeviceIdentity{}, status.Error(codes.Unavailable, "data plane reported an attachment it does not hold; retry")
 	}
-	return next, pin, id, err
+	return next, pin, id, withAttachRefusal(err, aerr)
 }
 
 // initialize drives a bound private initialization: all-clear snapshot and blank probe,
@@ -312,7 +320,7 @@ func (l *nodeLifecycle) format(ctx context.Context, q lifecycleRequest, rec owne
 	if mounted(insp) {
 		return rec, status.Error(codes.FailedPrecondition, "stage path has a mount its record does not explain")
 	}
-	if err := l.allClear(pin, id); err != nil {
+	if err := l.allClear(pin, id, 0); err != nil {
 		return rec, err
 	}
 	class, err := l.ops.probeHeldDevice(ctx, l.session, pin, id)

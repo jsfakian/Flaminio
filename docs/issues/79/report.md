@@ -924,3 +924,46 @@ mutations: 24 killed, 2 equivalent. Findings, fixed before commit (decisions 79-
   unstage cleans it up (ready retries never remount, 79-U6b-11).
 
 `make lint test`, CSI race ×2 and Darwin vet pass. Root-gated and kernel tests did not run.
+
+### U6b review round 1 — two parts in parallel, both focuses each
+
+Range `1756cb7..16d4ffd23a66827a0582e7e7fc811bc4d568a688` (5,327 changed lines, split by
+component). Part A: stage, attach, initialization, publish, daemon client
+(`node_lifecycle.go`, `node_attach.go`, `node.go`, `dataplane.go` and their tests). Part B:
+unpublish, unstage, detach, retirement (`node_cleanup.go` and the cleanup parts of
+`node_lifecycle.go`). Built-in code-review at medium on each part plus repo rules; default model.
+
+Clear on both sides: the one-shot format (server Start CAS, durable markers, crash-at-every-
+boundary and erased-history tests), the intent/grant/tuple order, exact-status lost-reply
+recovery, the daemon client vs the Rust grammar, no credential in logs, effective readonly and
+the readonly-block refusal, the gate, and never detaching or unmounting an unrecorded object
+(I4's branch cannot reach a newer operation's entry). Not clear: the findings are cleanup
+liveness — records that kubelet's call pattern never cleans up.
+
+- **A1 (High):** publish creates its record before the stage-device, target and bind checks; a
+  failed publish leaves a record that blocks unstage and further single-writer publishes, and
+  kubelet never sends NodeUnpublish after a final NodePublish error. Reproduced.
+- **A2 (Medium):** publish validates the target's leaf type and mounts only after record writes
+  (S1; I2 fixed stage only); the test asserts no bind, not zero mutations.
+- **A3 (Medium):** I1's recovery relies on NodeUnstage, which kubelet does not send after a final
+  NodeStage error; the stage record and daemon entry leak and the volume cannot restage.
+- **A4 (Low):** a replaced or changed daemon lifetime is treated as ended and takes a fresh
+  metadata epoch over the occupant (79-U6b-6/-8 say FailedPrecondition).
+- **A5 = B2 (Medium):** a previous-boot record is compared (AlreadyExists) before it is retired.
+- **B1 (Medium):** NodeUnstage of a previous-boot stage is refused while previous-boot
+  publication records remain.
+- **B3 (Medium):** I4's unbound-cleanup refusals and detachRecorded's starting/mismatch cases
+  have no failing-without-change tests (three mutants survive).
+- **B4 (Low):** `initializationSettled` treats a GetVolume reply for another volume as settled.
+- **B5 (Low):** another namespace's record with an ended lifetime is refused even when nothing
+  is mounted.
+- **B6 (Low):** filesystem unstage unmounts before the all-clear snapshot can refuse.
+- **Nits:** misleading message at `node_lifecycle.go:387`; epoch `>` on retry; join the daemon's
+  attach refusal; ready filesystem publication retry checks only its own mount; mappings read
+  before `Node.mu`; dead `unstage` branch in a test; log wording on incomplete leaf removal;
+  phase check before trying a witnessed unlink.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6b-A | code+security | `1756cb7` | `16d4ffd23a66827a0582e7e7fc811bc4d568a688` | stage/attach/publish/client files and tests | complete; open A1–A5 |
+| U6b-B | code+security | `1756cb7` | `16d4ffd23a66827a0582e7e7fc811bc4d568a688` | `node_cleanup.go`, cleanup parts and tests | complete; open B1–B6 |
