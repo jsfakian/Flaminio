@@ -61,6 +61,20 @@ Completed coverage carries forward through later integration; no aggregate re-re
   (79-U6a-R1-3): non-allowlisted mount flags such as `discard`, `ro`+`rw`, two atime modes, `rw`
   under readonly, any `volume_mount_group`, mixed block/filesystem requests.
 
+- U7b's admission integration test on a real API server (79-U7a-R1-8) must show, per container
+  class (containers, initContainers, ephemeralContainers), each denial: privileged, hostPID,
+  SYS_ADMIN/SYS_PTRACE/ALL including lowercase and the `CAP_` prefix, hostPath and
+  Bidirectional; the node plugin exemption and its forgery cases (79-U7a-R1-4: a node-identity
+  Pod created by another user, an ephemeral container added to the node Pod); mirror Pods
+  created by a node versus by a tenant; exempt agents near, at and under the kubelet root and
+  the denied host trees; missing parameters denying; and the policy type-checking against the
+  Pod schema with no cost-estimate rejection.
+- U7b's lab install records the inventory of the cluster's privileged and hostPath system
+  workloads and their exemptions, and runs `scripts/csi-install-check.py` against the live
+  cluster before applying the policy (79-U7a-R1-7). That run also compares the ConfigMap's
+  `kubeletRoot` with the node DaemonSet's `--kubelet-root` and each node's inventory
+  (79-U7a-R1-6).
+
 - U7b's operator and release notes name the way out of the other-namespace refusal
   (79-U6b-10, R2-1, R3-1, R4-1): when NodeUnpublish or NodeUnstage keeps returning
   FailedPrecondition "quiesced reconciliation is required" for a current-boot record from

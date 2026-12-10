@@ -1074,3 +1074,33 @@ dependency (the existing in-cluster client is extended). `Node.lifecycle` stays 
   only (cel-go scratch harness, 70 sample Pods), not type-checked by an API server — U7b.
 - Consequence to note in U7b: lab k3s nodes report `v1.35.0+k3s1` and are refused by the single
   accepted profile.
+
+### U7a review round 1 — both focuses, two parts
+
+Range `0e21a0b..8e730ec22a05218c46e15c834a1e6481cab4a3da`. Sonnet, medium. Part A (Go under
+`control/`): 1 Low, 3 Nits. Part B (`deploy/`, `scripts/`, Makefile): 3 Medium, 3 Low, 1 Nit;
+cel-go offline evaluation of the policy against 24 sample Pods behaved as planned; RBAC minimal
+and complete. Not clear.
+
+- **A1 (Low):** a block publish does not tie the stage path's PV to the publish path's PV.
+- **B1 (Medium):** the node-plugin exemption is forgeable (owner reference matched without uid
+  or creator) and lets anyone who can update `pods/ephemeralcontainers` in flaminio-system add a
+  privileged ephemeral container to the real node Pod.
+- **B2 (Medium):** no committed test of the policy's denial semantics (only substring greps).
+  Disposition: registered as a binding U7b gate (the admission integration test must cover each
+  container class and the exemptions); no cel-go dependency is added to go.mod.
+- **B3 (Medium):** the validator honours the mirror annotation on any object and ignores the
+  owner reference's uid.
+- **B4 (Low):** the installed policy's variables and validations are never compared with the
+  shipped ones.
+- **B5 (Low):** rollout order and kube-system hostPath/privileged workloads can stall or brick
+  Pod admission; U7b is not told.
+- **B6 (Low):** textual hostPath overlap (`/proc/1/root`, symlinks) and an unvalidated
+  `kubeletRoot` parameter.
+- **Nits:** A2 (filesystem stage has no API mapping to read), A3 (Node.mu held across API
+  calls), A4 (version refusal wording), B-Nit (`re.match` with `$` accepts a trailing newline).
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U7a-A | code+security | `0e21a0b` | `8e730ec22a05218c46e15c834a1e6481cab4a3da` | `control/` | complete; open A1 |
+| U7a-B | code+security | `0e21a0b` | `8e730ec22a05218c46e15c834a1e6481cab4a3da` | `deploy/`, `scripts/`, Makefile | complete; open B1, B3–B6 (B2 → U7b gate) |

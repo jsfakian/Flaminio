@@ -6,16 +6,22 @@ The kubelet must be the only external writer of the CSI volume paths
 this check also covers what admission does not see (objects created before the policy) and
 the policy's own installation. It rejects:
 
-- a missing or weakened policy: failurePolicy other than Fail, match constraints other than
-  the shipped scope or any match condition, a binding that does not Deny in every namespace,
-  or a missing parameter ConfigMap;
+- a missing or weakened policy: failurePolicy, paramKind, match constraints, variables or
+  validations other than the shipped deploy/csi/admission.yaml's (fields the API server
+  defaults aside), any match condition, a binding that does not Deny in every namespace, or a
+  missing parameter ConfigMap;
 - a competing writer exemption: a malformed, duplicate or wildcard entry, one in
   flaminio-system, or one naming the node plugin's own identity;
 - an overlapping hostPath manager: any Pod or workload, exempt or not, with a hostPath at,
-  above or below the kubelet root, or a non-canonical hostPath;
-- any Pod or workload other than the flaminio-csi-node DaemonSet using its service account;
+  above or below the kubelet root, or a non-canonical hostPath; an exempt agent's hostPath of
+  /proc (or below it), /sys, /run, /var or /var/lib;
+- any Pod or workload other than the flaminio-csi-node DaemonSet using its service account
+  (a Pod is the DaemonSet's only with a controller owner reference carrying its uid), and an
+  ephemeral container in a node plugin Pod;
 - a pre-existing tenant Pod or workload the policy would deny (privileged, hostPID,
-  SYS_ADMIN/SYS_PTRACE/ALL, hostPath, Bidirectional), in any container class.
+  SYS_ADMIN/SYS_PTRACE/ALL, hostPath, Bidirectional), in any container class. Only a Pod
+  annotated kubernetes.io/config.mirror with a controller owner reference to its own Node is a
+  mirror Pod, exempt from these.
 
 Usage (read-only):
   kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings -o json >policy.json
@@ -23,9 +29,11 @@ Usage (read-only):
   kubectl get pods,daemonsets,deployments,statefulsets,replicasets,replicationcontrollers,jobs,cronjobs \\
       -A -o json >workloads.json
   scripts/csi-install-check.py policy.json params.json workloads.json
+It reads the shipped policy from deploy/csi/admission.yaml next to this script.
 Exit status 0: the installation passes; 1: it does not (reasons on stderr); 2: bad input.
 """
 import json
+import os
 import re
 import sys
 
@@ -35,8 +43,131 @@ NODE_SA = "flaminio-csi-node"
 PARAMS = "flaminio-csi-admission"
 CAPS = {"SYS_ADMIN", "CAP_SYS_ADMIN", "SYS_PTRACE", "CAP_SYS_PTRACE", "ALL", "CAP_ALL"}
 LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
-EXEMPTION = re.compile(rf"^{LABEL}/{LABEL}(\.{LABEL})*$")
+EXEMPTION = re.compile(rf"{LABEL}/{LABEL}(\.{LABEL})*")
 CONTAINER_CLASSES = ("containers", "initContainers", "ephemeralContainers")
+# Host trees an exempt agent may not mount even away from the kubelet root (as the policy).
+AGENT_DENIED = {"/proc", "/sys", "/run", "/var", "/var/lib"}
+SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "deploy", "csi", "admission.yaml")
+YAML_KEY = re.compile(r"([A-Za-z][A-Za-z0-9]*):(?: (.+))?")
+YAML_PLAIN_TYPED = re.compile(r"(?i)true|false|yes|no|on|off|null|~|[-+.0-9].*")
+
+
+def read_shipped(path):
+    """The documents of the shipped admission.yaml, read with a strict reader of the YAML
+    subset that file uses (the checks need nothing outside the standard library): block
+    mappings and sequences, flow sequences of scalars, '>-' folded scalars of equally indented
+    lines, quoted and plain string scalars, and whole-line comments. Anything else is a
+    ValueError. A misread can only make the installed policy differ: it fails closed."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    docs, lines = [], []
+    for raw in text.split("\n") + ["---"]:
+        if "\t" in raw:
+            raise ValueError(f"{path}: tab")
+        if raw.rstrip() == "---":
+            if lines:
+                value, i = _yaml_block(lines, 0, lines[0][0])
+                if i != len(lines):
+                    raise ValueError(f"{path}: unsupported line {lines[i][1]!r}")
+                docs.append(value)
+            lines = []
+        elif raw.strip() and not raw.strip().startswith("#"):
+            lines.append((len(raw) - len(raw.lstrip(" ")), raw.strip()))
+    return docs
+
+
+def _yaml_block(lines, i, indent):
+    if not lines[i][1].startswith("- "):
+        return _yaml_mapping(lines, i, indent)
+    out = []
+    while i < len(lines) and lines[i][0] == indent and lines[i][1].startswith("- "):
+        rest = lines[i][1][2:]
+        if YAML_KEY.fullmatch(rest):
+            lines[i] = (indent + 2, rest)
+            value, i = _yaml_mapping(lines, i, indent + 2)
+        else:
+            value, i = _yaml_scalar(rest), i + 1
+        out.append(value)
+    return out, i
+
+
+def _yaml_mapping(lines, i, indent):
+    out = {}
+    while i < len(lines) and lines[i][0] == indent and not lines[i][1].startswith("- "):
+        m = YAML_KEY.fullmatch(lines[i][1])
+        if not m or m.group(1) in out:
+            raise ValueError(f"unsupported or duplicate line {lines[i][1]!r}")
+        key, rest = m.group(1), m.group(2)
+        i += 1
+        if rest is None:
+            if i == len(lines) or lines[i][0] <= indent:
+                raise ValueError(f"{key} has no value")
+            out[key], i = _yaml_block(lines, i, lines[i][0])
+        elif rest == ">-":
+            start = i
+            while i < len(lines) and lines[i][0] > indent:
+                i += 1
+            if i == start or len({n for n, _ in lines[start:i]}) != 1:
+                raise ValueError(f"{key}: unsupported folded scalar")
+            out[key] = " ".join(t for _, t in lines[start:i])
+        else:
+            out[key] = _yaml_scalar(rest)
+    if i < len(lines) and lines[i][0] > indent:
+        raise ValueError(f"unexpected indentation at {lines[i][1]!r}")
+    return out, i
+
+
+def _yaml_scalar(s):
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1]
+        if "[" in inner or "]" in inner or "{" in inner:
+            raise ValueError(f"unsupported flow sequence {s!r}")
+        return [_yaml_scalar(x.strip()) for x in inner.split(",")] if inner.strip() else []
+    if s[0] in "\"'":
+        if len(s) < 2 or s[-1] != s[0] or s[0] in s[1:-1] or "\\" in s:
+            raise ValueError(f"unsupported quoted scalar {s!r}")
+        return s[1:-1]
+    if s[0] in "[]{}&*!|>%@`#,?:-" or " #" in s or ": " in s or s.endswith(":") or YAML_PLAIN_TYPED.fullmatch(s):
+        raise ValueError(f"unsupported plain scalar {s!r}")
+    return s
+
+
+def shipped_policy(path=SHIPPED):
+    """The shipped ValidatingAdmissionPolicy's spec."""
+    found = [d for d in read_shipped(path) if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy"
+             and (d.get("metadata") or {}).get("name") == POLICY]
+    if len(found) != 1:
+        raise ValueError(f"{path}: no single policy {POLICY}")
+    return found[0]["spec"]
+
+
+def match_normalized(mc):
+    """Match constraints with the API server's defaults filled in and rule lists as sets."""
+    mc = dict(mc or {})
+    mc.setdefault("matchPolicy", "Equivalent")
+    for k in ("namespaceSelector", "objectSelector", "excludeResourceRules"):
+        if not mc.get(k):
+            mc.pop(k, None)
+    rules = []
+    for r in mc.get("resourceRules") or []:
+        r = dict(r)
+        r.setdefault("scope", "*")
+        if not r.get("resourceNames"):
+            r.pop("resourceNames", None)
+        for k in ("apiGroups", "apiVersions", "operations", "resources"):
+            r[k] = sorted(r.get(k) or [])
+        rules.append(r)
+    mc["resourceRules"] = sorted(rules, key=lambda r: json.dumps(r, sort_keys=True))
+    return mc
+
+
+def shipped_errors(spec, shipped):
+    """The installed policy must enforce exactly the shipped rules."""
+    errors = [f"policy {k} differs from the shipped deploy/csi/admission.yaml"
+              for k in ("failurePolicy", "paramKind", "variables", "validations") if spec.get(k) != shipped.get(k)]
+    if match_normalized(spec.get("matchConstraints")) != match_normalized(shipped.get("matchConstraints")):
+        errors.append("policy matchConstraints differs from the shipped deploy/csi/admission.yaml")
+    return errors
 
 
 def canonical(path):
@@ -61,9 +192,10 @@ def pod_specs(item):
         yield t.get("spec") or {}, t.get("metadata") or {}
 
 
-def node_plugin(item):
+def node_plugin(item, ds_uid=None):
     """The node DaemonSet itself, or one of its Pods: the node service account in NAMESPACE with
-    a controller owner reference to the DaemonSet, as the policy's nodePod requires."""
+    a controller owner reference to the DaemonSet, as the policy's nodePod requires, carrying
+    the DaemonSet's uid ds_uid."""
     meta = item.get("metadata") or {}
     if meta.get("namespace") != NAMESPACE:
         return False
@@ -72,8 +204,8 @@ def node_plugin(item):
     if item.get("kind") == "Pod":
         if (item.get("spec") or {}).get("serviceAccountName") != NODE_SA:
             return False
-        return any(r.get("apiVersion") == "apps/v1" and r.get("kind") == "DaemonSet" and r.get("name") == NODE_SA
-                   and r.get("controller") is True for r in meta.get("ownerReferences") or [])
+        return bool(ds_uid) and any(r.get("apiVersion") == "apps/v1" and r.get("kind") == "DaemonSet" and r.get("name") == NODE_SA
+                                    and r.get("uid") == ds_uid and r.get("controller") is True for r in meta.get("ownerReferences") or [])
     return False
 
 
@@ -108,6 +240,16 @@ def match_constraints_errors(spec):
     return errors
 
 
+def mirror_pod(item, spec, pod_meta):
+    """A mirror Pod: a Pod (never a workload template) annotated kubernetes.io/config.mirror
+    with a controller owner reference to the Node it runs on, as the kubelet creates it."""
+    if item.get("kind") != "Pod" or "kubernetes.io/config.mirror" not in (pod_meta.get("annotations") or {}):
+        return False
+    node = spec.get("nodeName")
+    return bool(node) and any(r.get("apiVersion") == "v1" and r.get("kind") == "Node" and r.get("name") == node
+                              and r.get("controller") is True for r in pod_meta.get("ownerReferences") or [])
+
+
 def tenant_violations(spec):
     out = []
     if spec.get("hostPID"):
@@ -126,7 +268,7 @@ def tenant_violations(spec):
     return out
 
 
-def check(items):
+def check(items, shipped):
     errors = []
     by_kind = {}
     for item in items:
@@ -144,6 +286,7 @@ def check(items):
         if not spec.get("validations"):
             errors.append("policy has no validations")
         errors.extend(match_constraints_errors(spec))
+        errors.extend(shipped_errors(spec, shipped))
     bindings = [b for b in by_kind.get("ValidatingAdmissionPolicyBinding", [])
                 if (b.get("spec") or {}).get("policyName") == POLICY]
     if len(bindings) != 1:
@@ -170,7 +313,7 @@ def check(items):
             root = None
         entries = [e for e in (data.get("exemptions") or "").split(",") if e != ""]
         for e in entries:
-            if not EXEMPTION.match(e):
+            if not EXEMPTION.fullmatch(e):
                 errors.append(f"competing writer exemption: malformed entry {e!r}")
             elif e.split("/")[0] == NAMESPACE:
                 errors.append(f"competing writer exemption: {e} is in the controlled namespace {NAMESPACE}")
@@ -179,18 +322,23 @@ def check(items):
             exempt.add(e)
 
     daemonsets = [d for d in by_kind.get("DaemonSet", []) if node_plugin(d)]
+    ds_uid = None
     if len(daemonsets) != 1:
         errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} is missing")
     elif next(pod_specs(daemonsets[0]))[0].get("serviceAccountName") != NODE_SA:
         errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} does not run as its service account")
+    else:
+        ds_uid = (daemonsets[0].get("metadata") or {}).get("uid")
 
     for item in items:
-        if node_plugin(item):
-            continue
         meta = item.get("metadata") or {}
         what = f"{item.get('kind')} {meta.get('namespace')}/{meta.get('name')}"
+        if node_plugin(item, ds_uid):
+            if (item.get("spec") or {}).get("ephemeralContainers"):
+                errors.append(f"{what}: an ephemeral container in the node plugin's Pod")
+            continue
         for spec, pod_meta in pod_specs(item):
-            mirror = "kubernetes.io/config.mirror" in (pod_meta.get("annotations") or {})
+            mirror = mirror_pod(item, spec, pod_meta)
             identity = f"{meta.get('namespace')}/{spec.get('serviceAccountName') or 'default'}"
             if identity == f"{NAMESPACE}/{NODE_SA}":
                 errors.append(f"{what} uses the node plugin's service account")
@@ -201,6 +349,8 @@ def check(items):
                 if not canonical(path) or (root and overlaps(path, root)):
                     kind = "competing writer exemption" if identity in exempt else "overlapping hostPath manager"
                     errors.append(f"{kind}: {what} mounts hostPath {path!r}")
+                elif identity in exempt and (path in AGENT_DENIED or path.startswith("/proc/")):
+                    errors.append(f"competing writer exemption: {what} mounts host tree {path!r}")
             if not mirror and identity not in exempt:
                 for v in tenant_violations(spec):
                     errors.append(f"{what}: {v} outside the node plugin and audited exemptions")
@@ -219,12 +369,13 @@ def main(argv):
             items.extend(doc.get("items", []) if doc.get("kind", "").endswith("List") else [doc])
         if not all(isinstance(i, dict) for i in items):
             raise ValueError("every item must be an object")
+        shipped = shipped_policy()
     except (OSError, ValueError, AttributeError) as e:
         print(f"csi-install-check: bad input: {e}", file=sys.stderr)
         return 2
     try:
-        errors = check(items)
-    except (AttributeError, TypeError, KeyError) as e:
+        errors = check(items, shipped)
+    except (AttributeError, TypeError, KeyError, ValueError) as e:
         print(f"csi-install-check: bad input: malformed object: {e}", file=sys.stderr)
         return 2
     for e in errors:

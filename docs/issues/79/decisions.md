@@ -907,3 +907,64 @@ stays unset and `qualifyKubeletProfile` has no production caller until U7b's sta
   violations the policy never saw. It does not compare the installed policy's expressions with
   the shipped file. `scripts/tools/csi-install-check-test.sh` (in `make lint`) runs it on fixtures
   and checks the shipped policy and node ClusterRole.
+
+### U7a code review, round 1
+
+- **79-U7a-R1-1 (a block publish's stage PV):** NodePublish's stage path is never read live; a
+  filesystem stage has no API mapping to read (its path is SHA-256 of the volume handle). A
+  block stage path carries a PV name from its template alone, so `admit` requires every stage
+  path of a request with a block publish to be a block stage naming the publish path's PV,
+  which the live read verified; otherwise errUnmapped and nothing of the request is mapped. A
+  string comparison, no API read. The version refusal says the profile requires exactly
+  v1.35.0.
+- **79-U7a-R1-2 (`Node.mu` across live reads):** `admit` runs under `Node.mu` and makes the
+  live API reads of 79-U7a-2 while holding it, so a slow API server delays every node RPC of
+  this plugin. The wait is bounded by the RPC's context deadline, which the reads honour;
+  holding the lock keeps the read and the mapping it authorizes one decision (79-U6b-2).
+- **79-U7a-R1-3 (installed policy equals the shipped one):** `scripts/csi-install-check.py`
+  now requires the installed policy's failurePolicy, paramKind, variables and validations to
+  equal deploy/csi/admission.yaml's, and its matchConstraints to equal them once the API
+  server's defaults (matchPolicy Equivalent, empty selectors, rule scope `*`) are filled in
+  and each rule's lists are compared as sets. This supersedes 79-U7a-8's "does not compare".
+  The validator keeps to the standard library (the CI runner is self-hosted; PyYAML is not
+  guaranteed): it reads the shipped file, relative to the script, with a strict reader of the
+  YAML subset that file uses and refuses anything else as bad input (exit 2). A misread can
+  only make the installed policy, which the API server returns as JSON, differ: the check
+  fails closed. The script test cross-checks the reader with PyYAML when it is installed.
+- **79-U7a-R1-4 (who creates the node Pod):** supersedes 79-U7a-7's "the creator is not
+  checked". On CREATE, nodePod needs `request.userInfo.username` to be the DaemonSet
+  controller: `system:serviceaccount:kube-system:daemon-set-controller` (kube-controller-manager
+  with `--use-service-account-credentials`, kubeadm's default) or `system:kube-controller-manager`
+  (without it). Both are cluster control-plane identities, trusted per the appendix; no other
+  user, administrators included, can create a Pod that passes as the node plugin. UPDATE keeps
+  the exemption (the service account is immutable, so the identity was gated at CREATE). On
+  the `pods/ephemeralcontainers` subresource no Pod is ever a nodePod, so any ephemeral
+  container on a node-identity Pod is denied by the first validation. The validator cannot see
+  a creator: it requires a node Pod's controller owner reference to carry the node DaemonSet's
+  uid, and refuses an ephemeral container in a node plugin Pod.
+- **79-U7a-R1-5 (mirror Pods in the validator):** the mirror annotation is honoured only on a
+  Pod (never a workload template) with a controller owner reference to Node `spec.nodeName`
+  (apiVersion v1), as the kubelet creates it. The policy's own mirrorPod is unchanged: it
+  needs the creating user in `system:nodes`, and NodeRestriction ties a node's mirror Pods to
+  itself.
+- **79-U7a-R1-6 (exempt agents' host trees):** besides a hostPath that is not canonical or is
+  at, above or below the kubelet root, an exempt agent may not use `/`, `/proc` or anything
+  below it (`/proc/<pid>/root` is the host root), `/sys`, `/run`, `/var` or `/var/lib`, in the
+  policy and the validator. The policy also denies a system agent when the parameter
+  `kubeletRoot` is not canonical (absolute, not `/`, no trailing slash, no empty, `.` or `..`
+  component), the only requests that use it; the validator refuses such a ConfigMap. The
+  checks are textual: a symlinked kubelet root or hostPath, a bind mount of the kubelet root
+  elsewhere, or a hostPath below `/run` or `/sys` that reaches it another way are residual
+  trust in the host root and the administrator who audits each exemption (appendix). The
+  node's profile check does not compare its `--kubelet-root` with the ConfigMap: the node
+  ClusterRole has no ConfigMap access (79-U7a-6) and stays minimal. Its inventory already binds
+  the root per node (79-U7a-1); U7b's install run of the validator compares the ConfigMap's
+  `kubeletRoot` with the node DaemonSet's `--kubelet-root` argument and every node's inventory.
+- **79-U7a-R1-7 (apply order and blast radius):** admission.yaml defines the parameter
+  ConfigMap before the binding and is applied after rbac.yaml, which creates the namespace. Its
+  header says to inventory the cluster's privileged and hostPath system workloads and list them
+  in `exemptions`, and to run the validator against the live cluster, before applying; and
+  that deleting the ConfigMap denies all Pod creation. Exemption entries must match whole
+  (`re.fullmatch`), so a trailing newline is malformed.
+- **79-U7a-R1-8 (CEL type-checking stays a U7b gate):** no cel-go dependency is added. U7b's
+  admission integration test on a real API server is the binding check (units.md).

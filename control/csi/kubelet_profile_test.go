@@ -1012,3 +1012,40 @@ func TestSessionAdmitConcurrentWithMapping(t *testing.T) {
 	}
 	<-done
 }
+
+// A block publish's stage path carries a PV name from its template alone, never read live:
+// it must name the live-verified publish path's PV, or the request maps nothing
+// (79-U7a-R1-1).
+func TestSessionAdmitBlockStageNamesThePublishPV(t *testing.T) {
+	ctx := context.Background()
+	root := "/var/lib/kubelet"
+	s := fixturePathSession(root)
+	api := mappedKube("Block")
+	s.profile.mapper = &kubeMapper{api: api, node: "a"}
+	target := root + "/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-1/" + testPodUID
+	fsStage := filepath.Join(root, "plugins/kubernetes.io/csi", DriverName, fmt.Sprintf("%x", sha256.Sum256([]byte("pvc-1"))), "globalmount")
+	for name, stage := range map[string]string{
+		"another PV's block stage": root + "/plugins/kubernetes.io/csi/volumeDevices/staging/pvc-2",
+		"a filesystem stage":       fsStage,
+	} {
+		err := s.admit(ctx, nil, "pvc-1", pathAdmission{path: target, kind: volumePublishPath, live: true}, pathAdmission{path: stage, kind: volumeStagePath})
+		if !errors.Is(err, errUnmapped) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, p := range []string{target, stage} {
+			if _, ok := s.profile.mappings[p]; ok {
+				t.Fatalf("%s: %s mapped", name, p)
+			}
+		}
+	}
+	stage := root + "/plugins/kubernetes.io/csi/volumeDevices/staging/pvc-1"
+	if err := s.admit(ctx, nil, "pvc-1", pathAdmission{path: target, kind: volumePublishPath, live: true}, pathAdmission{path: stage, kind: volumeStagePath}); err != nil {
+		t.Fatal(err)
+	}
+	// The version refusal says that only the exact version qualifies.
+	f := newProfileFixture()
+	f.api.objects["/api/v1/nodes/a"] = strings.Replace(f.api.objects["/api/v1/nodes/a"], "v1.35.0", "v1.35.1", 1)
+	if _, err := f.qualify(); err == nil || !strings.Contains(err.Error(), "requires exactly v1.35.0") {
+		t.Fatalf("version refusal: %v", err)
+	}
+}

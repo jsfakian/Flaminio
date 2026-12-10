@@ -138,7 +138,7 @@ func qualifyKubeletProfileWith(ctx context.Context, b *pathBootstrap, cfg kubele
 		return nil, fmt.Errorf("read this node: %w", err)
 	}
 	if node.Metadata.Name != cfg.Node || node.Status.NodeInfo.KubeletVersion != kubeletVersion135 {
-		return nil, fmt.Errorf("node %q reports kubelet %q, not the profile's %s", cfg.Node, node.Status.NodeInfo.KubeletVersion, kubeletVersion135)
+		return nil, fmt.Errorf("node %q reports kubelet %q; the profile requires exactly %s", cfg.Node, node.Status.NodeInfo.KubeletVersion, kubeletVersion135)
 	}
 	user, err := api.SelfSubject(ctx)
 	if err != nil {
@@ -268,7 +268,10 @@ type pathAdmission struct {
 // objects are gone, then the request's paths, which win over a record of another volume
 // so the lifecycle refuses that record itself. A path to adopt is read live first; a path
 // that is not one template with the Kubernetes UID and PV name grammar is errUnmapped. A
-// fixture profile (no mapper) keeps its static mappings (79-U7a-3).
+// publish's stage path is not read: a filesystem stage has no API mapping to read (its
+// path is SHA-256 of the volume handle), and a block stage's PV name must equal the live
+// verified publish path's (79-U7a-R1-1). A fixture profile (no mapper) keeps its static
+// mappings (79-U7a-3).
 func (s *qualifiedSession) admit(ctx context.Context, records []ownerRecord, volume string, paths ...pathAdmission) error {
 	if err := s.qualified(); err != nil {
 		return err
@@ -298,6 +301,9 @@ func (s *qualifiedSession) admit(ctx context.Context, records []ownerRecord, vol
 		}
 		table[a.path] = m
 	}
+	if err == nil {
+		err = samePersistentVolume(table, paths)
+	}
 	if err != nil {
 		for _, a := range paths {
 			delete(table, a.path)
@@ -307,6 +313,23 @@ func (s *qualifiedSession) admit(ctx context.Context, records []ownerRecord, vol
 	p.mappings = table
 	p.mu.Unlock()
 	return err
+}
+
+// samePersistentVolume: a block publish's stage path names the publish path's PV, which
+// verify read live; the stage path's PV comes from the template alone (79-U7a-R1-1).
+func samePersistentVolume(table map[string]volumePathMapping, paths []pathAdmission) error {
+	for _, a := range paths {
+		pub := table[a.path]
+		if a.kind != volumePublishPath || !pub.block {
+			continue
+		}
+		for _, b := range paths {
+			if st := table[b.path]; b.kind == volumeStagePath && (!st.block || st.pv != pub.pv) {
+				return fmt.Errorf("%w: block stage path does not name the publish path's persistent volume %q", errUnmapped, pub.pv)
+			}
+		}
+	}
+	return nil
 }
 
 // grammatical: a mapping's PV and pod components have the Kubernetes grammar.
