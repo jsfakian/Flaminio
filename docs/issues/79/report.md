@@ -1022,3 +1022,18 @@ query is harmless); Nit R3-2 closed. New: 1 Low, 1 Nit.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6b | code+security | `1756cb7` | `99dd885d230c12c3a5a1414fbaabb2c19b98f509` | all U6b files and tests | complete; R4-1 fixed in units.md, pending round 5 |
+
+### U6b review round 5 — both focuses, incremental: stopped with one finding, fixed after
+
+Range `99dd885..7f258cb856e77523360e99ebd9c477ddd2625f3a` (the R4-1 record). Sonnet, medium.
+R4-1 partly closed. **R5-1 (Medium):** the recorded procedure said "unmount … or end the device
+lifetime"; unmounting alone never clears the refusal (`hiddenLive` is false only on status
+none), and detaching before the unmount would pull the device from under a live mount. Round 5
+is the code loop's last round, so the loop stopped with R5-1 open. The orchestrator then
+reworded the units.md bullet as the reviewer proposed (unmount and confirm no other use, then
+detach the exact operation, then retry). That rewording has not been reviewed; the user decides
+whether it needs another round.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6b | code+security | `1756cb7` | `7f258cb856e77523360e99ebd9c477ddd2625f3a` | all U6b files, tests and records | complete; R5-1 reworded after the last round, unreviewed |

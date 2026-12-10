@@ -64,8 +64,12 @@ Completed coverage carries forward through later integration; no aggregate re-re
 - U7b's operator and release notes name the way out of the other-namespace refusal
   (79-U6b-10, R2-1, R3-1, R4-1): when NodeUnpublish or NodeUnstage keeps returning
   FailedPrecondition "quiesced reconciliation is required" for a current-boot record from
-  another mount namespace whose device lifetime is still live, unmount the volume in that
-  namespace or end the device lifetime (detach it through the daemon), then retry; the next
-  call retires the record because nothing is mounted and the lifetime has ended.
+  another mount namespace whose device lifetime is still live: first unmount the volume in that
+  other mount namespace and confirm nothing else uses the device, then end the device lifetime
+  (detach the exact recorded operation through the daemon), then retry. Unmounting alone is not
+  enough: while the lifetime is live the record stays and the call keeps refusing. Detaching
+  before the unmount pulls the device from under a live mount, the harm R3-1 refuses, and no
+  check guards a manual detach. Once the operation's status is none, the next NodeUnpublish or
+  NodeUnstage retires the record (79-U6b-R5-1). U7b names the exact daemon command.
 
 Progress, test evidence, findings and exact review checkpoints are recorded in `report.md`.
