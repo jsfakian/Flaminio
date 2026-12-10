@@ -651,7 +651,10 @@ on the U5 primitives, the U4 daemon operation commands and the U3b metadata meth
   mount namespace is relocated only after its device lifetime passed the status/open/status
   check and the live mount matches all recorded evidence (unique, childless, parent the kubelet
   root mount, root, filesystem, VFS and super options, source inode and device); the new mount
-  ID and namespace are persisted. A rollback never relocates.
+  ID and namespace are persisted. A rollback never relocates. One with nothing mounted at its
+  path here whose lifetime is not shown ended (its exact status is not none) may still own a
+  mount in its own namespace: it waits for quiesced reconciliation, with no automatic retirement
+  while its lifetime verifies (79-U6b-R2-1, 79-U6b-R3-1).
 - **79-U6b-11 (exact retries):** a ready stage or publication is checked locally (daemon
   status/open/status of the recorded lifetime, and the recorded mount) without a metadata
   read, and nothing is remounted. NodeStage's effective readonly comes from reader-only mode or
@@ -779,8 +782,8 @@ nothing live stop blocking, and retire it through the rules unpublish and unstag
   `checkPublication` for a new publication, and its own NodePublish retry is
   `FailedPrecondition` instead of retiring it. Any other status error refuses (fail closed).
   Ended lifetime and nothing mounted is retired as before (79-U6b-R1-B5); a previous boot's
-  record is unchanged (79-U6b-9). NodeUnpublish's own cleanup (`unmountRecorded`) is not
-  changed by this finding.
+  record is unchanged (79-U6b-9). NodeUnpublish's own cleanup refuses such a record too
+  (79-U6b-R3-1).
 - **79-U6b-R2-2 (restage never reformats, test):** the ready-write-fault retry test stages a
   blank FreshFs volume to completion first (one format, one Start, ReadyFs), so its
   no-reformat assertions (formats and starts stay 1, no new Reserve, ext4, the stage mounted
@@ -792,3 +795,18 @@ nothing live stop blocking, and retire it through the rules unpublish and unstag
 - **79-U6b-R2-4 (B6 wording):** 79-U6b-R1-B6 now says what the pre-unmount check covers: other
   mount uses refuse before any write or unmount; a non-mount exclusive holder is caught only by
   the pre-detach snapshot.
+
+### U6b code review, round 3
+
+- **79-U6b-R3-1 (hidden mount on cleanup):** `unmountRecorded`, the cleanup of NodeUnpublish,
+  NodeUnstage and the ready-record retries, applies 79-U6b-R2-1 itself: a current-boot record
+  with mount evidence from another mount namespace, nothing mounted at its path here and its
+  lifetime not shown ended (`hiddenLive`) is `FailedPrecondition` (quiesced reconciliation)
+  with nothing written; a status error other than none refuses too. Otherwise NodeUnpublish,
+  kubelet's normal order, would retire the publication and the following NodeUnstage would
+  detach under the other namespace's mount. The same holds for a stage: the device-use
+  snapshot sees only this namespace's mounts, so a hidden stage mount is not caught before the
+  detach (a block stage's bind holds no exclusive claim). An ended lifetime (status none) and a
+  previous boot's record are retired as before (79-U6b-R1-B5, 79-U6b-9); a mount that
+  reappears at the path is relocated as before (79-U6b-10).
+- **79-U6b-R3-2 (nit):** the ready-write-fault subtest is named for its scenario (restage).

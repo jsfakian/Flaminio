@@ -1759,7 +1759,7 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 	})
 	// A publication whose mount this namespace cannot see, under a live lifetime, may own
 	// a mount in its own namespace: it blocks unstage, counts against a new publication
-	// and is not retired by its own retry (79-U6b-R2-1).
+	// and is not retired by its own retry or its unpublish (79-U6b-R2-1, 79-U6b-R3-1).
 	t.Run("publication invisible here, lifetime live", func(t *testing.T) {
 		s, v := setup(t)
 		delete(s.kernel.mounts, v.target)
@@ -1768,6 +1768,8 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 		second := s.target(v.id, "pod-2", false)
 		wantCode(t, "second single-writer publication", s.publishAt(v, second, v.capability(), false), codes.FailedPrecondition)
 		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.FailedPrecondition)
+		wantCode(t, "unstage after unpublish", s.unstage(v), codes.FailedPrecondition)
 		if muts := s.mutations(m); len(muts) != 0 {
 			t.Fatalf("hidden publication's dependants mutated: %v", muts)
 		}
@@ -1776,6 +1778,24 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 		}
 		if _, ok := s.kernel.mounts[v.stage]; !ok {
 			t.Fatal("stage unmounted under a hidden publication")
+		}
+		s.checkNoLeakedPins()
+	})
+	// A stage whose mount this namespace cannot see, under a live lifetime, is neither
+	// retired nor detached by unstage or its own retry (79-U6b-R3-1).
+	t.Run("stage invisible here, lifetime live", func(t *testing.T) {
+		s, v := setup(t)
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		delete(s.kernel.mounts, v.stage)
+		before, _ := s.owner(v.stage)
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		wantCode(t, "stage retry", s.stage(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("hidden stage mutated: %v", muts)
+		}
+		if after, found := s.owner(v.stage); !found || after.Phase != before.Phase || after.MountID != before.MountID {
+			t.Fatalf("stage record %+v changed or retired on invisibility alone", after)
 		}
 		s.checkNoLeakedPins()
 	})
@@ -1850,7 +1870,7 @@ func TestNodeLifecycleGateHasNoProductionSetter(t *testing.T) {
 // still refuses a stage whose mount is gone. Findings 79-U6b-I1 (errNotMounted passed
 // through unwrapped, gRPC Unknown) and 79-U6b-R1-A3 (only NodeUnstage recovered it).
 func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
-	t.Run("ready write failed after rename", func(t *testing.T) {
+	t.Run("restage ready write failed after rename", func(t *testing.T) {
 		// A blank FreshFs volume is initialized once (79-U6b-R2-2: the retry must not
 		// format or start it again).
 		s := newSeamHarness(t)

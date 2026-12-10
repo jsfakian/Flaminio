@@ -988,3 +988,20 @@ Not clear.
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6b | code+security | `1756cb7` | `49a73e53fb75c31e8b87a36067731840ff39fa4c` | all U6b files and tests | complete; open R2-1, R2-2 |
+
+### U6b review round 3 — both focuses, incremental
+
+Range `49a73e5..0c0242b351cd612bf17449de60c7ec06bc665481` (round-2 fix). Sonnet, medium. R2-2
+closed (the rewritten test proves at most one format and one Start across retire-and-restage);
+R2 Nits closed; R2-1 closed for NodeUnstage, NodeStage's cleanup, the access table and the
+publish retry, but open through NodeUnpublish. New: 1 Medium, 1 Nit. Not clear.
+
+- **R3-1 (Medium):** NodeUnpublish's `unmountRecorded` retires a current-boot other-namespace
+  publication with a live lifetime because nothing is visible here, so the following NodeUnstage
+  proceeds while the other namespace may still hold the mount; inconsistent with R2-1 and
+  79-U6b-10 (an other-namespace record is acted on only after its lifetime verifies).
+- **Nit R3-2:** the rewritten R2-2 subtest's name no longer describes its scenario.
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6b | code+security | `1756cb7` | `0c0242b351cd612bf17449de60c7ec06bc665481` | all U6b files and tests | complete; open R3-1 |

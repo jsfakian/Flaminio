@@ -234,9 +234,12 @@ func (l *nodeLifecycle) removePath(ctx context.Context, rec ownerRecord) error {
 // evidence matches it and clears the evidence. Already absent is a completed unmount; an
 // unbound record only needs nothing mounted at its path.
 // A record from another mount namespace of this boot is relocated only after its device
-// lifetime was verified, and only when something is mounted at its path: nothing mounted
-// needs no relocation (79-U6b-R1-B5). check, if set, runs on the live mount before any
-// write or unmount.
+// lifetime was verified, and only when something is mounted at its path. With nothing
+// mounted here it may still own a mount in its own namespace: while its lifetime is not
+// shown ended (hiddenLive) it is refused with nothing written, for quiesced
+// reconciliation; once ended, nothing mounted is a completed unmount (79-U6b-R1-B5,
+// 79-U6b-R3-1). Stages and publications alike. check, if set, runs on the live mount
+// before any write or unmount.
 func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord, check func(ownerRecord, mountEvidence) error) (ownerRecord, error) {
 	if rec.Phase == phaseReservedUnbound {
 		// No tuple, so no removing phase: an unbound intent never mounted anything and
@@ -272,6 +275,13 @@ func (l *nodeLifecycle) unmountRecorded(ctx context.Context, rec ownerRecord, ch
 			isMounted = false
 		} else if err != nil {
 			return rec, err
+		}
+	}
+	if !isMounted {
+		if hidden, err := l.hiddenLive(ctx, rec); err != nil {
+			return rec, err
+		} else if hidden {
+			return rec, status.Errorf(codes.FailedPrecondition, "%s record's mount is in another mount namespace and its device lifetime is live; quiesced reconciliation is required", rec.Kind)
 		}
 	}
 	if isMounted && check != nil {
