@@ -404,10 +404,10 @@ inventory and does not apply `deploy/csi/admission.yaml` (decision 79-U7b-8).
 
 #79's runtime checks need privileges or a cluster that the implementation runs did not have:
 
-- the admission integration test on a real API server (decision 79-U7a-R1-8; units.md): each
-  denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt
-  agents near and under the kubelet root, missing parameters, and the policy type-checking
-  against the Pod schema with no cost-estimate rejection;
+- the admission integration test on a real API server (`make csi-admission-test`; decision
+  79-U7a-R1-8; units.md): each denial per container class, the node plugin's exemption and its
+  forgeries, mirror Pods, exempt agents near and under the kubelet root, missing parameters,
+  and the policy type-checking against the Pod schema with no cost-estimate rejection;
 - `make csi-mount-test`: the root-gated primitives in the shipped image on disposable loops;
 - a deployment on nodes with the qualified profile (§17).
 

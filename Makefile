@@ -56,7 +56,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -97,6 +97,9 @@ initialization-interop: ## Signed initialization tickets: real Go issuer against
 csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops (#79); not in test/CI, never on lab VMs
 	bash scripts/dev/csi-mount-test.sh
 
+csi-admission-test: ## Opt-in, local Docker: the CSI admission policy on a real kube-apiserver v1.35.0 (#79); not in test/CI, never the lab
+	bash scripts/dev/csi-admission-test.sh
+
 lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellcheck, actionlint
 	cd $(DATAPLANE) && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) fmt --check
 	cd $(DATAPLANE)/fuzz && $(CARGO) clippy --all-targets --all-features -- -D warnings && $(CARGO) fmt --check
@@ -115,6 +118,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/failover-policy-test.sh
 	@bash scripts/tools/csi-install-check-test.sh
 	@bash scripts/tools/csi-mount-test-guards-test.sh
+	@bash scripts/tools/csi-admission-test-guards-test.sh
 	$(ACTIONLINT)
 
 fmt: ## Format Rust and Go code

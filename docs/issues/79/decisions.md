@@ -1170,3 +1170,84 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
 - **79-U7b-R1-8 (B7 accepted):** the install check's flag reader accepting flag names Go's flag
   package rejects is kept: such a container fails closed at start (`flag provided but not
   defined`), so the check can only pass a DaemonSet whose Pods never serve.
+
+## Admission integration harness (U7b, lab gate 79-U7a-R1-8)
+
+- **79-U7b-L-1 (local Docker harness):** at the user's choice the admission integration test
+  is `scripts/dev/csi-admission-test.sh` (`make csi-admission-test`): opt-in and local, beside
+  `csi-mount-test`, never in `make test`, `make check`, CI or the lab, and never against the
+  lab cluster. It talks only to its own API server: every kubectl call passes the kubeconfig
+  it writes in its scratch directory, which `KUBECONFIG` also names. Its containers and
+  network carry a random run id in their names and a `flaminio.admission-test=<id>` label, and
+  an EXIT trap removes them and the scratch directory whatever happens.
+  `scripts/tools/csi-admission-test-guards-test.sh` (run by `make lint`) checks without Docker
+  the refusals (no docker, openssl or python3; an unreachable daemon, before any other docker
+  call), that cleanup names only the run's objects, the digest pins, the 127.0.0.1-only
+  publish, kubectl's kubeconfig and that only its make target runs it.
+- **79-U7b-L-2 (pinned images and client):** kube-apiserver and kube-controller-manager
+  v1.35.0, etcd 3.6.6-0 (kubeadm's for 1.35) and kubectl v1.35.0, all from registry.k8s.io and
+  pinned by digest; the run logs each reference and image id. kubectl is copied out of the
+  pinned `registry.k8s.io/kubectl:v1.35.0` image rather than taken from the host: a host
+  kubectl may be outside the one-minor skew of a v1.35.0 server (the workstation's is v1.31.9).
+- **79-U7b-L-3 (topology):** a throwaway CA, serving and client certificates and service
+  account key generated with openssl in the scratch directory (valid one day). etcd runs over
+  mutual TLS on the run's own Docker network, on a tmpfs, and is never published; the API
+  server is published only on a random 127.0.0.1 port. Authorization is Node,RBAC with the
+  NodeRestriction plugin, as a kubeadm cluster runs, anonymous authentication off and
+  `--allow-privileged=true` (otherwise the API refuses privileged Pods before admission, and the
+  privileged cases would not reach the policy). ValidatingAdmissionPolicy is GA and on by
+  default. No kubelet or scheduler: admission is all the cases need, and Pods stay Pending.
+- **79-U7b-L-4 (type checking):** `status.typeChecking` is written by the controller manager's
+  `validatingadmissionpolicy-status-controller`, not by the API server (without it the status
+  stays empty). The harness runs kube-controller-manager with only that controller, bound to its
+  bootstrap role, so no DaemonSet controller creates Pods; the case passes once
+  `status.observedGeneration` equals the policy's generation with no `expressionWarnings`. A
+  cost-estimate rejection would refuse the create: the policy case requires `kubectl apply` of
+  admission.yaml to succeed with no warning.
+- **79-U7b-L-5 (identities and denials):** the admin impersonates the DaemonSet controller
+  (`system:serviceaccount:kube-system:daemon-set-controller`), `system:kube-controller-manager`
+  (bound to the daemon-set-controller role, as a controller manager without
+  `--use-service-account-credentials` must be), the node `system:node:n1` in `system:nodes`,
+  a tenant user and the node service account. The tenant may create and update Pods and
+  ephemeral containers in every namespace, flaminio-system included, so that a denial can only
+  be the policy's: each deny case requires the API's text
+  `ValidatingAdmissionPolicy 'flaminio-csi-node-paths' with binding 'flaminio-csi-node-paths'
+  denied request: ` followed by the expected message. The API server reports the first failing
+  validation, so each case carries one violation. Refusals by something else (RBAC,
+  NodeRestriction, the API's validation) are separate expectations that must not carry that
+  text. No controller manager creates the default service accounts, so the harness creates
+  those the Pods use, and a `flaminio-csi-node` service account in the tenant namespace so the
+  other-namespace forgery reaches the policy.
+- **79-U7b-L-6 (Bidirectional):** the API refuses Bidirectional propagation in an
+  unprivileged container before admission ("Bidirectional mount propagation is available only
+  to privileged containers"), and a case shows it. A Bidirectional case is therefore a
+  privileged container with a Bidirectional mount, denied with the privileged message, which
+  precedes the Bidirectional validation; that validation cannot fire first for a tenant Pod on
+  this API version and stays as defence in depth.
+- **79-U7b-L-7 (ephemeral containers):** added through the `pods/ephemeralcontainers`
+  subresource (a PUT of the Pod with the container appended, `dryRun=All`). hostPID and
+  hostPath are Pod fields the subresource cannot set; their ephemeral cases add a container to
+  Pods created before the policy (`legacy-hostpid`, `legacy-hostpath`), which the request
+  carries whole, and the policy denies. The same Pods are the pre-existing violations the
+  install check must report (and only them) in both modes; the live check passes once they are
+  deleted. The DaemonSet controller has no RBAC for that subresource, so the ephemeral
+  container on the node plugin's Pod is tried as the admin and as the tenant.
+- **79-U7b-L-8 (node plugin Pods):** built from the applied DaemonSet's template (driver.yaml
+  rendered with a dummy image and metadata endpoint) with the DaemonSet's uid as controller
+  owner reference and the node affinity the controller sets. Allowed as the DaemonSet
+  controller and as `system:kube-controller-manager`; denied as admin, tenant (the node
+  identity message) and node (NodeRestriction), without an owner reference, with a
+  non-controller one, with another service account and in another namespace (both then
+  tenants: the hostPath message). One is created for real, for the ephemeral, UPDATE and live
+  install check cases.
+- **79-U7b-L-9 (mirror Pods):** created as the node in `kube-system`, bound to `n1` with a
+  controller owner reference to Node `n1` (what NodeRestriction lets a node create and what the
+  install check recognises as a mirror Pod), privileged with a hostPath at `/etc/ssl/certs`;
+  the same object from the tenant is denied (hostPath).
+- **79-U7b-L-10 (parameters):** the exempt agent is `agents/node-agent`, patched into the
+  shipped ConfigMap after applying admission.yaml as shipped. Parameter changes reach the policy
+  through an informer, so those cases retry for up to 60 s; their probes use names no object
+  has, since an allowed dry run of an existing name is AlreadyExists. A deleted ConfigMap denies
+  with "failed to configure binding: no params found for policy binding with `Deny`
+  parameterNotFoundAction", for tenants, the node plugin, mirror Pods and exempt agents alike;
+  re-applying admission.yaml and the exemption restores them.
