@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 )
 
@@ -359,4 +360,252 @@ func TestOwnedCleanupNeedsNoAPI(t *testing.T) {
 		t.Fatalf("records left %v %v", recs, err)
 	}
 	h.checkNoLeakedPins()
+}
+
+// --- Independent U7b checks of the production startup (79-U7b-1) ---
+
+// startupKube is the live API of a qualifying node "a", counting every call.
+type startupKube struct {
+	fakeKube
+	selfCalls int
+}
+
+func (k *startupKube) SelfSubject(ctx context.Context) (string, error) {
+	k.selfCalls++
+	return k.fakeKube.SelfSubject(ctx)
+}
+
+func qualifyingKube() *startupKube {
+	return &startupKube{fakeKube: fakeKube{user: nodeServiceAccount, objects: map[string]string{
+		"/api/v1/nodes/a": `{"metadata":{"name":"a"},"status":{"nodeInfo":{"kubeletVersion":"v1.35.0"}}}`,
+	}}}
+}
+
+// startupFixture is an owned kubelet root, its state directory and a root-owned
+// inventory naming them, for newNode with the production bootstrap, qualification and store.
+type startupFixture struct {
+	t                     *testing.T
+	dir, root, state, inv string
+	cfg                   NodeConfig
+}
+
+func newStartupFixture(t *testing.T) *startupFixture {
+	dir, root, state := rootPathFixture(t)
+	f := &startupFixture{t: t, dir: dir, root: root, state: state, inv: filepath.Join(dir, "kubelet-inventory.json")}
+	f.inventory("a", root)
+	f.cfg = NodeConfig{NodeID: "a", KubeletRoot: root, NodeStateDir: state, KubeletProfile: kubeletProfile135,
+		KubeletInventory: f.inv, Meta: &Meta{}, Dataplane: ControlSocket{Path: filepath.Join(dir, "node.sock")}}
+	return f
+}
+
+func (f *startupFixture) inventory(node, root string) {
+	f.t.Helper()
+	digest := strings.Repeat("a", 64)
+	body := `{"schema":1,"profile":"kubernetes-v1.35.0","node":"` + node + `","kubelet_root":"` + root +
+		`","kubelet_binary_sha256":"` + digest + `","kubelet_config_sha256":"` + digest + `"}` + "\n"
+	if err := os.WriteFile(f.inv, []byte(body), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// released requires the lifetime lock to be free again (a new bootstrap gets it) and the
+// owner store never to have been opened (it creates "profiles" when it opens).
+func (f *startupFixture) released(what string) {
+	f.t.Helper()
+	b, err := acquirePathBootstrap(f.root, f.state)
+	if err != nil {
+		f.t.Fatalf("%s: the refused startup kept its bootstrap: %v", what, err)
+	}
+	if err := b.Close(); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.state, stateProfilesDir)); !errors.Is(err, os.ErrNotExist) {
+		f.t.Fatalf("%s: a refused startup opened the owner store: %v", what, err)
+	}
+}
+
+// Each refusal before the API (profile, node name, inventory) and each live-API refusal
+// stops newNode with no Node, releases the bootstrap's lock, never opens the store, and
+// reaches the API only where its step needs it. Needs FLAMINIO_CSI_PATH_ROOT_TEST=1; the
+// live-API cases also FLAMINIO_CSI_ROOT_LOOP_TEST=1 (a shared bind of the owned root).
+func TestRootNewNodeRefusalsReleaseTheBootstrap(t *testing.T) {
+	f := newStartupFixture(t)
+	ctx := context.Background()
+	// Each refusal names its own step: a private root mount (this fixture's) is refused
+	// later, so a removed check would still be refused, for another reason.
+	for _, x := range []struct {
+		name, want string
+		setup      func(*NodeConfig)
+	}{
+		{"no profile", "unsupported kubelet profile", func(c *NodeConfig) { c.KubeletProfile = "" }},
+		{"another profile", "unsupported kubelet profile", func(c *NodeConfig) { c.KubeletProfile = "kubernetes-v1.34.0" }},
+		{"invalid node name", "invalid node name", func(c *NodeConfig) { c.NodeID = "A_1" }},
+		{"no inventory", "kubelet inventory", func(c *NodeConfig) { c.KubeletInventory = filepath.Join(f.dir, "missing.json") }},
+		{"inventory of another node", "kubelet inventory names another profile, node or kubelet root", func(*NodeConfig) { f.inventory("b", f.root) }},
+		{"inventory of another root", "kubelet inventory names another profile, node or kubelet root", func(*NodeConfig) { f.inventory("a", "/var/lib/kubelet") }},
+	} {
+		f.inventory("a", f.root)
+		c := f.cfg
+		x.setup(&c)
+		api := qualifyingKube()
+		n, err := newNode(ctx, c, api)
+		closeStartedNode(t, n)
+		if err == nil || n != nil || !strings.Contains(err.Error(), "kubelet profile refused: "+x.want) {
+			t.Fatalf("%s: %v %v", x.name, n, err)
+		}
+		if len(api.gets) != 0 || api.selfCalls != 0 {
+			t.Fatalf("%s: refused before the API but called it: %v %d", x.name, api.gets, api.selfCalls)
+		}
+		f.released(x.name)
+	}
+	f.inventory("a", f.root)
+
+	if os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") != "1" {
+		t.Skip("live-API refusals need a shared bind mount: set FLAMINIO_CSI_ROOT_LOOP_TEST=1 too")
+	}
+	f.sharedRoot()
+	for _, x := range []struct {
+		name, want string
+		setup      func(*startupKube)
+	}{
+		{"node read fails", "read this node", func(k *startupKube) {
+			k.errs = map[string]error{"/api/v1/nodes/a": errors.New("API server unreachable")}
+		}},
+		{"vendor kubelet", "the profile requires exactly v1.35.0", func(k *startupKube) {
+			k.objects["/api/v1/nodes/a"] = `{"metadata":{"name":"a"},"status":{"nodeInfo":{"kubeletVersion":"v1.35.0+k3s1"}}}`
+		}},
+		{"another node object", "the profile requires exactly v1.35.0", func(k *startupKube) {
+			k.objects["/api/v1/nodes/a"] = `{"metadata":{"name":"b"},"status":{"nodeInfo":{"kubeletVersion":"v1.35.0"}}}`
+		}},
+		{"identity read fails", "read this plugin's API identity", func(k *startupKube) { k.userErr = errors.New("API server unreachable") }},
+		{"another identity", "is not the admission policy's exempt", func(k *startupKube) { k.user = "system:serviceaccount:flaminio-system:flaminio-csi-controller" }},
+	} {
+		api := qualifyingKube()
+		x.setup(api)
+		n, err := newNode(ctx, f.cfg, api)
+		closeStartedNode(t, n)
+		if err == nil || n != nil || !strings.Contains(err.Error(), "kubelet profile refused: ") || !strings.Contains(err.Error(), x.want) {
+			t.Fatalf("%s: %v %v", x.name, n, err)
+		}
+		if len(api.gets) == 0 {
+			t.Fatalf("%s: refused without reading the API: the refusal is not the API's", x.name)
+		}
+		f.released(x.name)
+	}
+}
+
+// closeStartedNode releases what a started Node holds (its store and bootstrap), so a
+// failing check never leaves a descriptor that keeps the shared bind busy.
+func closeStartedNode(t *testing.T, n *Node) {
+	if n == nil || n.lifecycle == nil || n.lifecycle.session == nil {
+		return
+	}
+	var err error
+	if st, ok := n.lifecycle.state.(*stateStore); ok {
+		err = st.Close()
+	}
+	if err = errors.Join(err, n.lifecycle.session.bootstrap.Close()); err != nil {
+		t.Error(err)
+	}
+}
+
+// sharedRoot bind-mounts the owned kubelet root on itself in a shared peer group, as the
+// Bidirectional kubelet-root mount is; the profile refuses a private root mount.
+func (f *startupFixture) sharedRoot() {
+	f.t.Helper()
+	if err := unix.Mount(f.root, f.root, "", unix.MS_BIND, ""); err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() {
+		if err := unix.Unmount(f.root, unix.UMOUNT_NOFOLLOW); err != nil {
+			f.t.Errorf("unmount own shared root %s: %v", f.root, err)
+		}
+	})
+	if err := unix.Mount("", f.root, "", unix.MS_SHARED, ""); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A qualified startup builds the one lifecycle with the host primitives, the control socket
+// and the metadata client, holds the lifetime lock and the open store for as long as the
+// Node lives (a second startup on the same state is refused and leaves the first intact),
+// and a store that cannot open (a corrupt owner record) stops startup and releases the
+// bootstrap without touching the record. Needs FLAMINIO_CSI_PATH_ROOT_TEST=1 and
+// FLAMINIO_CSI_ROOT_LOOP_TEST=1.
+func TestRootNewNodeQualifiedStartupHoldsItsLockAndStore(t *testing.T) {
+	f := newStartupFixture(t)
+	if os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") != "1" {
+		t.Skip("needs a shared bind mount: set FLAMINIO_CSI_ROOT_LOOP_TEST=1 too")
+	}
+	f.sharedRoot()
+	ctx := context.Background()
+
+	// The bootstrap creates the private state directory; a record in it is corrupt.
+	b, err := acquirePathBootstrap(f.root, f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := filepath.Join(f.state, strings.Repeat("0", 64))
+	if err := os.WriteFile(corrupt, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := newNode(ctx, f.cfg, qualifyingKube())
+	closeStartedNode(t, n)
+	if err == nil || n != nil || !strings.Contains(err.Error(), "node state: ") {
+		t.Fatalf("corrupt store: %v %v", n, err)
+	}
+	if b, err := os.ReadFile(corrupt); err != nil || string(b) != "{" {
+		t.Fatalf("a refused startup changed the corrupt record: %q %v", b, err)
+	}
+	b, err = acquirePathBootstrap(f.root, f.state)
+	if err != nil {
+		t.Fatalf("a store refusal kept the bootstrap: %v", err)
+	}
+	if err := errors.Join(b.Close(), os.Remove(corrupt)); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err = newNode(ctx, f.cfg, qualifyingKube())
+	t.Cleanup(func() { closeStartedNode(t, n) })
+	if err != nil || n == nil || n.lifecycle == nil {
+		t.Fatalf("qualified startup: %v %v", n, err)
+	}
+	l := n.lifecycle
+	dp, ok := l.dp.(ControlSocket)
+	st, isStore := l.state.(*stateStore)
+	if n.NodeID != "a" || l.node != "a" || n.Dataplane != f.cfg.Dataplane || !ok || dp != f.cfg.Dataplane ||
+		l.meta != lifecycleMeta(f.cfg.Meta) || l.ops != lifecycleOps(hostLifecycleOps{}) || !isStore ||
+		l.session == nil || l.session.bootstrap == nil || l.session.profile == nil || l.session.profile.root != f.root {
+		t.Fatalf("lifecycle wiring: %+v", l)
+	}
+	if err := l.session.qualified(); err != nil {
+		t.Fatalf("session not qualified: %v", err)
+	}
+	// One plugin per state directory: the second startup is refused at the lock and
+	// leaves the first's lock and store as they were.
+	again, err := newNode(ctx, f.cfg, qualifyingKube())
+	closeStartedNode(t, again)
+	if err == nil || again != nil || !strings.Contains(err.Error(), "lifetime lock") {
+		t.Fatalf("second startup on the same state: %v %v", again, err)
+	}
+	if b, err := acquirePathBootstrap(f.root, f.state); err == nil {
+		_ = b.Close()
+		t.Fatal("the first Node's lifetime lock was released")
+	}
+	if _, err := openStateStore(l.session); err == nil {
+		t.Fatal("the first Node's store is no longer open")
+	}
+	if err := errors.Join(st.Close(), l.session.bootstrap.Close()); err != nil {
+		t.Fatal(err)
+	}
+	b, err = acquirePathBootstrap(f.root, f.state)
+	if err != nil {
+		t.Fatalf("closing the Node did not release its lock: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

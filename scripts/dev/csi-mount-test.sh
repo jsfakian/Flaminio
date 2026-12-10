@@ -9,9 +9,14 @@
 # 1. As the invoking user: builds the CSI image exactly as `make csi-deploy` does
 #    (scripts/dev/csi-image.sh, into a scratch tarball; never imported or pushed), exports its
 #    root filesystem, and builds the control/csi tests as one static binary.
-# 2. As root, in a private mount namespace: unpacks the image onto its own tmpfs, binds /dev
-#    and /sys, mounts /proc, and chroots there, so every tool the plugin runs is the image's
-#    own /usr/sbin/blkid, /usr/sbin/mkfs.ext4 and /usr/bin/mount (79-U5c-2). There it
+# 2. As root, in a private mount namespace (its internal entry point refuses to run in PID
+#    1's): unpacks the image onto its own tmpfs, binds /dev, binds /sys read-only, mounts
+#    /proc, and chroots there, so every tool the plugin runs is the image's own
+#    /usr/sbin/blkid, /usr/sbin/mkfs.ext4 and /usr/bin/mount (79-U5c-2). /dev and /proc in
+#    the chroot are the host's: its loop devices (losetup, /dev/loop-control) and its
+#    processes, with a writable /proc/sys. The tests need them for loop devices and mount
+#    operations; none touches a host device node other than the loops it attaches, nor a
+#    sysctl (79-U7b-13). There it
 #    - logs the image digest, the kernel and the tools' versions;
 #    - mounts a tmpfs through an inherited fd 4 with LIBMOUNT_FORCE_MOUNT2=always, the
 #      operands the plugin passes, and checks that it lands on the directory fd 4 names;
@@ -71,6 +76,11 @@ in_image() { chroot "$ROOTFS" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin
 inside() {
     local status=0 fd4=/run/flaminio-csi-fd4 out tool name
     [[ $EUID -eq 0 && -d $ROOTFS && -f $WORK/rootfs.tar && -x $WORK/csi.test ]] || die "inside: bad scratch $WORK"
+    # Every mount below must stay in a private mount namespace, never PID 1's (79-U7b-12).
+    local ns init_ns
+    ns=$(readlink /proc/self/ns/mnt) || die "inside: cannot read this mount namespace"
+    init_ns=$(readlink /proc/1/ns/mnt) || die "inside: cannot read PID 1's mount namespace"
+    [[ -n $ns && $ns != "$init_ns" ]] || die "inside: refused: not in a private mount namespace (run make csi-mount-test)"
     trap teardown EXIT
     mount -t tmpfs -o mode=0755,nosuid flaminio-csi-mount-test "$ROOTFS"
     tar -xpf "$WORK/rootfs.tar" -C "$ROOTFS" --numeric-owner
@@ -148,7 +158,9 @@ fi
 
 [[ $(uname -s) == Linux ]] || die "needs Linux (loop devices, mount namespaces)"
 [[ ! -e /etc/flaminio ]] || die "refused: /etc/flaminio exists, this looks like a Flaminio node (never run on lab VMs)"
-if pgrep -x kubelet >/dev/null || pgrep -x k3s >/dev/null || pgrep -x flaminio-io >/dev/null; then
+# Any kubelet build (kubelet-prefixed names, MicroK8s' kubelite), k3s's or k0s's processes, or
+# the Flaminio daemon (79-U7b-12). pgrep -x anchors the pattern to the whole process name.
+if pgrep -x 'kubelet.*|kubelite|k3s.*|k0s.*|flaminio-io' >/dev/null; then
     die "refused: a kubelet, k3s or Flaminio node runs here (never run on lab VMs)"
 fi
 for cmd in go python3 unshare chroot tar losetup mountpoint sudo; do

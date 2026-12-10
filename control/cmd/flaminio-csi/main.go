@@ -75,6 +75,9 @@ func run(args []string) error {
 	interval := fs.Duration("interval", 5*time.Second, "failover: how often to look")
 	authConfig := fs.String("failover-authority-config", "", "failover: authority config path (unset = observe-only)")
 	_ = fs.Parse(args[1:])
+	if err := noUnreadArgs(fs); err != nil {
+		return err
+	}
 
 	if *metaAddrs == "" || files.Cert == "" || files.Key == "" || files.CA == "" {
 		return fmt.Errorf("--meta, --cert, --key and --ca are required")
@@ -115,6 +118,16 @@ func run(args []string) error {
 	go csi.SyncTopologyLabels(ctx, meta, kube, *nodeID)
 	go csi.SweepTombstones(ctx, meta, dataplane, *nodeID)
 	return csi.Serve(ctx, *endpoint, csi.Identity{}, nil, node)
+}
+
+// noUnreadArgs refuses what the flag package left unread: it stops at "--" and at the first
+// non-flag word, so a flag after either would be silently ignored (79-U7b-9).
+func noUnreadArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%s: unexpected argument %q: flags end at \"--\" or the first non-flag word, so %q would be ignored",
+			fs.Name(), fs.Arg(0), fs.Args())
+	}
+	return nil
 }
 
 func runFailover(ctx context.Context, meta *csi.Meta, grace, interval time.Duration, authConfig string) error {
@@ -170,6 +183,9 @@ func runFenceSign(args []string) error {
 	output := fs.String("output", "", "output proof path")
 	assert := fs.Bool("assert-physical-lockout", false, "required: assert the machine is physically isolated")
 	_ = fs.Parse(args)
+	if err := noUnreadArgs(fs); err != nil {
+		return err
+	}
 	if *config == "" || *node == "" || *nodeUID == "" || *machineID == "" || *operationID == "" ||
 		*lockedAt == "" || *keyID == "" || *signingKey == "" || *output == "" {
 		return fmt.Errorf("fence-sign requires --config --node --node-uid --machine-id --operation-id --locked-at --key-id --signing-key --output")

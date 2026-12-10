@@ -1104,7 +1104,8 @@ func TestRootNativeMountRefusalsAndInjectedFailuresOnLoops(t *testing.T) {
 	rw := fsCapability("nodev", "nosuid")
 
 	// Injected tool failures on a blank device: a cancelled format never runs mkfs,
-	// and a failed mount tool (no ext4 to mount) leaves nothing mounted.
+	// and a failed mount tool (no ext4 to mount) leaves nothing mounted. The mount
+	// failure must be the tool's own exit, not a refusal before it ran.
 	pin, expected := rootHeldLoop(t, blankLoop, "u")
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -1116,7 +1117,7 @@ func TestRootNativeMountRefusalsAndInjectedFailuresOnLoops(t *testing.T) {
 	}
 	stage := pinPath(blankStage, "u", volumeStagePath, true)
 	ev, err := h.mountStage(ctx, s, stage, pin, expected, rw, false)
-	if closeErr := stage.Close(); err == nil || errors.Is(err, errUnverifiedMount) || closeErr != nil {
+	if closeErr := stage.Close(); err == nil || errors.Is(err, errUnverifiedMount) || !strings.Contains(err.Error(), "mount exit ") || closeErr != nil {
 		t.Fatalf("mount of a blank device: %+v %v %v", ev, err, closeErr)
 	}
 	if m := mountsAt(blankStage); len(m) != 0 {
@@ -1176,15 +1177,17 @@ func TestRootNativeMountRefusalsAndInjectedFailuresOnLoops(t *testing.T) {
 	}
 
 	// A mount stacked on the publication refuses its normal unmount; removing this
-	// test's own top mount leaves the recorded publication, which then unmounts.
+	// test's own top mount leaves the recorded publication, which then unmounts. The
+	// path pins (mounts at the path itself are not children); the refusal is the
+	// plugin's own (two mounts at the path), before umount2, never the kernel's EBUSY.
 	if err := unix.Mount("flaminio-stack", pubPath, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := s.pinVolumePath(pubPath, "w", volumePublishPath, false); err == nil {
-		err = h.unmountOwned(s, p, "w", volumePublishPath, pubEv)
-		if closeErr := p.Close(); err == nil || closeErr != nil {
-			t.Fatalf("stacked unmount: %v %v", err, closeErr)
-		}
+	p := pinPath(pubPath, "w", volumePublishPath, false)
+	err = h.unmountOwned(s, p, "w", volumePublishPath, pubEv)
+	if closeErr := p.Close(); err == nil || errors.Is(err, errMountBusy) ||
+		!strings.Contains(err.Error(), "not the unique recorded mount without children") || closeErr != nil {
+		t.Fatalf("stacked unmount: %v %v", err, closeErr)
 	}
 	if m := mountsAt(pubPath); len(m) != 2 {
 		t.Fatalf("a refused stacked unmount changed the mounts: %+v", m)
@@ -1195,22 +1198,33 @@ func TestRootNativeMountRefusalsAndInjectedFailuresOnLoops(t *testing.T) {
 	if m := mountsAt(pubPath); len(m) != 1 || m[0].ID != pubEv.Entry.ID {
 		t.Fatalf("after removing the stacked mount: %+v", m)
 	}
-	p := pinPath(pubPath, "w", volumePublishPath, false)
+	p = pinPath(pubPath, "w", volumePublishPath, false)
 	if err := errors.Join(h.unmountOwned(s, p, "w", volumePublishPath, pubEv), p.Close()); err != nil {
 		t.Fatalf("unpublish: %v", err)
 	}
 
-	// A child mount below the stage refuses the unstage until it is gone.
+	// A child mount below the stage refuses the unstage until it is gone. Both
+	// refusals are the plugin's own, before umount2 (whose EBUSY, errMountBusy, would
+	// mean the checks let a busy mount through): a pin taken before the child appeared
+	// is refused by unmountOwned, and a fresh pin is refused outright.
 	if err := os.Mkdir(child, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	p = pinPath(stagePath, "w", volumeStagePath, false)
 	if err := unix.Mount("flaminio-child", child, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
+		_ = p.Close()
 		t.Fatal(err)
 	}
-	p = pinPath(stagePath, "w", volumeStagePath, false)
 	err = h.unmountOwned(s, p, "w", volumeStagePath, stageEv)
-	if closeErr := p.Close(); err == nil || closeErr != nil {
+	if closeErr := p.Close(); err == nil || errors.Is(err, errMountBusy) ||
+		!strings.Contains(err.Error(), "not the unique recorded mount without children") || closeErr != nil {
 		t.Fatalf("unstage with a child mount: %v %v", err, closeErr)
+	}
+	if p, err := s.pinVolumePath(stagePath, "w", volumeStagePath, false); err == nil || !strings.Contains(err.Error(), "volume path has a child mount") {
+		if p != nil {
+			_ = p.Close()
+		}
+		t.Fatalf("pin of a stage with a child mount: %v", err)
 	}
 	if m := mountsAt(stagePath); len(m) != 1 || m[0].ID != stageEv.Entry.ID || len(mountsAt(child)) != 1 {
 		t.Fatalf("a refused unstage changed the mounts: %+v", m)

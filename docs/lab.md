@@ -579,8 +579,8 @@ driver.
 | `make test` | workstation | 2 min | Rust and Go unit and integration tests |
 | `make sim` | workstation | 5 min | 20,000 simulated runs of the replication protocol (`SEEDS`), then every injected bug must be caught |
 | `make meta-interop` | workstation | 1 min | the Rust metadata client against the Go service, over mutual TLS |
-| `make csi-mount-test` | workstation, root (sudo) | not yet run | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test` or CI; never on lab VMs |
 | `make check` | workstation | 10 min | all of the above, plus `make lint` |
+| `make csi-mount-test` | workstation, root (sudo) | not yet run | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
 | `make node-fault` | lab | 5–10 min | verified writes through a replica restart; ISR restored; failover |

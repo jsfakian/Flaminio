@@ -425,4 +425,191 @@ expect PASS "ConfigMap and DaemonSet agree on another kubelet root"
 params "kube-system/kube-proxy"
 workloads "$node_ds" "$node_pod"
 
+# Independent U7b cases (79-U7b-9): the flag forms Go's flag package reads, where the flag
+# may be (command or args), and other containers' flags, which are not the plugin's.
+params_root() {
+    printf '{"kind": "ConfigMap", "metadata": {"name": "flaminio-csi-admission", "namespace": "flaminio-system"}, "data": {"kubeletRoot": "%s", "exemptions": "kube-system/kube-proxy"}}\n' "$1" >"$work/params.json"
+}
+flag_ds() { node_ds_form=${node_ds/'"--kubelet-root=/var/lib/kubelet"'/$1}; }
+sidecar='{"name": "node-driver-registrar", "args": ["--kubelet-root=/srv/kubelet"]}'
+params "kube-system/kube-proxy"
+flag_ds '"-kubelet-root", "/var/lib/kubelet"'
+workloads "$node_ds_form" "$node_pod"
+expect PASS "node DaemonSet passes -kubelet-root as the next word"
+workloads "${node_ds/'"node"], "args": ["--node-id=$(NODE_NAME)", "--kubelet-root=/var/lib/kubelet"]'/'"node", "--kubelet-root=/var/lib/kubelet"], "args": ["--node-id=$(NODE_NAME)"]'}" "$node_pod"
+expect PASS "node DaemonSet passes --kubelet-root in its command"
+workloads "${node_ds/'"containers": [{"name": "flaminio-csi"'/'"containers": ['"$sidecar"', {"name": "flaminio-csi"'}" "$node_pod"
+expect PASS "another container's --kubelet-root is not the plugin's"
+workloads "${node_ds/'"containers": [{"name": "flaminio-csi"'/'"initContainers": [{"name": "flaminio-csi", "args": ["--kubelet-root=/srv/kubelet"]}], "containers": [{"name": "flaminio-csi"'}" "$node_pod"
+expect PASS "an init container named flaminio-csi is not the plugin"
+flag_ds '"--node-id=x"'
+workloads "${node_ds_form/'"containers": [{"name": "flaminio-csi"'/'"containers": [{"name": "node-driver-registrar", "args": ["--kubelet-root=/var/lib/kubelet"]}, {"name": "flaminio-csi"'}" "$node_pod"
+expect FAIL "the flag only on another container" "does not pass exactly one --kubelet-root"
+workloads "${node_ds/'"containers": [{"name": "flaminio-csi"'/'"containers": [{"name": "flaminio-csi", "args": ["--kubelet-root=/var/lib/kubelet"]}, {"name": "flaminio-csi"'}" "$node_pod"
+expect FAIL "two flaminio-csi containers" "has no single flaminio-csi container"
+for tc in '"--kubelet-root=":differs from the ConfigMap' \
+    '"-kubelet-root=/srv/kubelet":differs from the ConfigMap' \
+    '"--kubelet-root", "/srv/kubelet":differs from the ConfigMap' \
+    '"--kubelet-root=/var/lib/kubelet", "-kubelet-root", "/var/lib/kubelet":exactly one --kubelet-root' \
+    '"--kubelet-root=$(KUBELET_ROOT)":differs from the ConfigMap' \
+    '"--kubelet_root=/var/lib/kubelet":exactly one --kubelet-root'; do
+    flag_ds "${tc%%:*}"
+    workloads "$node_ds_form" "$node_pod"
+    expect FAIL "node DaemonSet with ${tc%%:*}" "${tc#*:}"
+done
+params_root /var/lib/kubelet/
+flag_ds '"--kubelet-root=/var/lib/kubelet/"'
+workloads "$node_ds_form" "$node_pod"
+expect FAIL "ConfigMap and DaemonSet agree on a trailing slash" "kubeletRoot is not a canonical"
+# Go's flag package stops at "--" and at the first non-flag word: a --kubelet-root after
+# either is not read (the plugin runs with the default /var/lib/kubelet), so it cannot
+# match the ConfigMap's /srv/kubelet.
+params_root /srv/kubelet
+for tc in '"--", "--kubelet-root=/srv/kubelet"' '"extra", "--kubelet-root=/srv/kubelet"'; do
+    flag_ds "$tc"
+    workloads "$node_ds_form" "$node_pod"
+    expect FAIL "a --kubelet-root Go does not read: $tc" "--kubelet-root"
+done
+# Anything Go leaves unread is refused, as the plugin refuses it at start; a trailing "--"
+# leaves nothing (79-U7b-9).
+flag_ds '"--kubelet-root=/srv/kubelet", "extra"'
+workloads "$node_ds_form" "$node_pod"
+expect FAIL "a word after the flags" "leaves ['extra'] unread"
+flag_ds '"--kubelet-root=/srv/kubelet", "--"'
+workloads "$node_ds_form" "$node_pod"
+expect PASS "a trailing -- leaves nothing unread"
+params "kube-system/kube-proxy"
+workloads "${node_ds/'"command": ["/usr/local/bin/flaminio-csi", "node"], "args": ["--node-id'/'"command": ["/usr/local/bin/flaminio-csi"], "args": ["node", "--node-id'}" "$node_pod"
+expect PASS "the mode word in args after a command"
+workloads "${node_ds/'"command": ["/usr/local/bin/flaminio-csi", "node"], '/}" "$node_pod"
+expect FAIL "no command: the image's entrypoint is unknown" "is not '<program> node' and flags only"
+workloads "${node_ds/'"node"], "args"'/'"controller"], "args"'}" "$node_pod"
+expect FAIL "the flaminio-csi container in another mode" "is not '<program> node' and flags only"
+workloads "$node_ds" "$node_pod"
+
+# The shipped manifests (79-U7b-3/4/5/9): the node DaemonSet, rbac.yaml, admission.yaml and
+# the command's flags agree, and the install check's pre-install mode passes on the planned
+# objects (admission.yaml and the rendered driver.yaml, read as `kubectl apply
+# --dry-run=client -o json` would print them; no API server defaults) with a live cluster
+# of plain workloads. Needs PyYAML for driver.yaml (flow mappings, anchors).
+if python3 -c 'import yaml' 2>/dev/null; then
+    python3 -B - "$ROOT" "$work" <<'PY' || failed=1
+import copy, json, os, re, subprocess, sys
+import yaml
+root, work = sys.argv[1], sys.argv[2]
+bad = 0
+def ok(m): print(f"ok: {m}")
+def fail(m):
+    global bad
+    print(f"FAIL: {m}"); bad = 1
+def load(name, render=False):
+    text = open(os.path.join(root, "deploy/csi", name), encoding="utf-8").read()
+    if render:
+        text = text.replace("{{CSI_IMAGE}}", "docker.io/flaminio/csi:dev-test").replace("{{META_ENDPOINTS}}", "10.99.0.1:7400,10.99.0.2:7400")
+    return [d for d in yaml.safe_load_all(text) if d is not None]
+adm, drv, rbac = load("admission.yaml"), load("driver.yaml", True), load("rbac.yaml")
+def find(docs, kind, name, ns=None):
+    got = [d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name and d["metadata"].get("namespace") == ns]
+    return got[0] if len(got) == 1 else None
+ds = find(drv, "DaemonSet", "flaminio-csi-node", "flaminio-system")
+cm = find(adm, "ConfigMap", "flaminio-csi-admission", "flaminio-system")
+if ds is None or cm is None:
+    print("FAIL: no node DaemonSet or admission ConfigMap"); sys.exit(1)
+pod = ds["spec"]["template"]["spec"]
+plugin = [c for c in pod["containers"] if c["name"] == "flaminio-csi"]
+c = plugin[0] if len(plugin) == 1 else {}
+args = {}
+for a in c.get("args", []):
+    m = re.fullmatch(r"--([a-z-]+)=(.*)", a)
+    if not m or m.group(1) in args:
+        fail(f"node plugin argument {a!r} is not one --flag=value"); continue
+    args[m.group(1)] = m.group(2)
+main = open(os.path.join(root, "control/cmd/flaminio-csi/main.go"), encoding="utf-8").read()
+flags = dict(re.findall(r'fs\.(?:String|Duration|Bool)\("([a-z-]+)", ("[^"]*"|[^,]+),', main))
+flags.update({n: '""' for n in re.findall(r'fs\.StringVar\(&[\w.]+, "([a-z-]+)"', main)})
+unknown = sorted(set(args) - set(flags))
+(fail if unknown else ok)(f"every node plugin flag in driver.yaml is defined by the command (unknown: {unknown})")
+want_defaults = {"kubelet-root": '"/var/lib/kubelet"', "node-state-dir": '"/var/lib/kubelet/plugins/csi.flaminio.io/node-state"',
+                 "kubelet-profile": '""', "kubelet-inventory": '""'}
+for k, v in want_defaults.items():
+    (ok if flags.get(k) == v else fail)(f"main.go --{k} default {flags.get(k)} (79-U7b-3: {v})")
+kroot = args.get("kubelet-root")
+(ok if c.get("command") == ["/usr/local/bin/flaminio-csi", "node"] else fail)("node DaemonSet runs flaminio-csi node")
+(ok if kroot == cm["data"]["kubeletRoot"] == json.loads(flags["kubelet-root"]) else fail)(
+    f"--kubelet-root {kroot!r} equals admission kubeletRoot {cm['data']['kubeletRoot']!r} and the command default")
+sd = args.get("node-state-dir", "")
+(ok if sd == json.loads(flags["node-state-dir"]) and kroot and sd.startswith(kroot + "/plugins/csi.flaminio.io/") else fail)(
+    f"--node-state-dir {sd!r} is the default, under the plugin directory")
+profile_go = open(os.path.join(root, "control/csi/paths.go"), encoding="utf-8").read() + open(os.path.join(root, "control/csi/kubelet_profile.go"), encoding="utf-8").read()
+m = re.search(r'kubeletProfile135\s*=\s*"([^"]+)"', profile_go)
+(ok if m and args.get("kubelet-profile") == m.group(1) == "kubernetes-v1.35.0" else fail)(f"--kubelet-profile {args.get('kubelet-profile')!r} is the qualified profile")
+(ok if args.get("node-id") == "$(NODE_NAME)" and any(e.get("name") == "NODE_NAME" and e.get("valueFrom") == {"fieldRef": {"fieldPath": "spec.nodeName"}}
+     for e in c.get("env", [])) else fail)("--node-id is the Pod's spec.nodeName")
+vols = {v["name"]: v for v in pod["volumes"]}
+mounts = {m["mountPath"]: m for m in c.get("volumeMounts", [])}
+inv = args.get("kubelet-inventory", "")
+im = mounts.get(inv, {})
+iv = vols.get(im.get("name"), {}).get("hostPath", {})
+(ok if inv and im.get("readOnly") is True and iv == {"path": inv, "type": "File"} else fail)(f"inventory {inv!r} is a read-only File hostPath at its own path")
+km = mounts.get(kroot or "", {})
+kv = vols.get(km.get("name"), {}).get("hostPath", {})
+(ok if km.get("mountPropagation") == "Bidirectional" and kv.get("path") == kroot and kv.get("type") == "Directory" else fail)(
+    "the kubelet root is a Bidirectional hostPath at its host path")
+nested = [p for p in mounts if kroot and p.startswith(kroot + "/")]
+(fail if nested else ok)(f"no mount nested in the Bidirectional kubelet root (79-U7b-4): {nested}")
+(ok if (c.get("securityContext") or {}).get("privileged") is True else fail)("the node plugin is privileged")
+(ok if pod.get("serviceAccountName") == "flaminio-csi-node" else fail)("node DaemonSet runs as flaminio-csi-node")
+sa = find(rbac, "ServiceAccount", "flaminio-csi-node", "flaminio-system")
+crb = find(rbac, "ClusterRoleBinding", "flaminio-csi-node")
+(ok if sa and crb and crb["subjects"] == [{"kind": "ServiceAccount", "name": "flaminio-csi-node", "namespace": "flaminio-system"}]
+     and crb["roleRef"]["name"] == "flaminio-csi-node" else fail)("rbac.yaml defines and binds the node service account the DaemonSet uses")
+reg = [x for x in pod["containers"] if x["name"] == "node-driver-registrar"]
+pd = vols.get("plugin-dir", {}).get("hostPath", {}).get("path")
+(ok if reg and f"--kubelet-registration-path={pd}/csi.sock" in reg[0]["args"] and pd == f"{kroot}/plugins/csi.flaminio.io" else fail)(
+    "the registrar registers the plugin directory's socket under the kubelet root")
+
+def check(name, admission, driver, live, want_rc, want=""):
+    for f, docs in (("admission.json", admission), ("driver.json", driver), ("live.json", live)):
+        json.dump({"kind": "List", "items": docs}, open(os.path.join(work, f), "w"))
+    r = subprocess.run([sys.executable, os.path.join(root, "scripts/csi-install-check.py")] + [os.path.join(work, f) for f in ("admission.json", "driver.json", "live.json")],
+                       capture_output=True, text=True)
+    if r.returncode == want_rc and want in r.stderr + r.stdout:
+        ok(name)
+    else:
+        fail(f"{name} (exit {r.returncode}): {r.stderr.strip()}")
+live = [
+    {"kind": "Deployment", "metadata": {"name": "coredns", "namespace": "kube-system"},
+     "spec": {"template": {"spec": {"serviceAccountName": "coredns", "containers": [{"name": "coredns"}]}}}},
+    {"kind": "Pod", "metadata": {"name": "web", "namespace": "app"}, "spec": {"containers": [{"name": "c"}]}},
+]
+check("pre-install check passes on the shipped admission.yaml and driver.yaml", adm, drv + rbac, live, 0)
+# The controller and failover Deployments are tenants; enabling the failover's commented
+# manual-lockout hostPaths is denied (79-U7b-5).
+d2 = copy.deepcopy(drv)
+fo = find(d2, "Deployment", "flaminio-failover", "flaminio-system")
+fo["spec"]["template"]["spec"].setdefault("volumes", []).append({"name": "failover-config", "hostPath": {"path": "/etc/flaminio/failover", "type": "Directory"}})
+check("pre-install check refuses the failover's manual-lockout hostPath", adm, d2, live, 1, "Deployment flaminio-system/flaminio-failover: hostPath")
+d3 = copy.deepcopy(drv)
+ctl = find(d3, "Deployment", "flaminio-csi-controller", "flaminio-system")
+ctl["spec"]["template"]["spec"]["containers"][0]["securityContext"] = {"privileged": True}
+check("pre-install check refuses a privileged controller", adm, d3, live, 1, "Deployment flaminio-system/flaminio-csi-controller: privileged")
+d4 = copy.deepcopy(drv)
+n4 = find(d4, "DaemonSet", "flaminio-csi-node", "flaminio-system")
+n4["spec"]["template"]["spec"]["containers"][0]["args"] = [a if not a.startswith("--kubelet-root=") else "--kubelet-root=/srv/kubelet"
+                                                           for a in n4["spec"]["template"]["spec"]["containers"][0]["args"]]
+check("pre-install check refuses a rendered driver whose --kubelet-root differs", adm, d4, live, 1, "differs from the ConfigMap's kubeletRoot")
+# Upgrade order: with the old driver still installed (its DaemonSet and Pods live), the
+# check fails until step 3 removes it.
+old_ds = copy.deepcopy(ds)
+old_ds["metadata"]["uid"] = "11111111-2222-4333-8444-555555555555"
+old_pod = {"kind": "Pod", "metadata": {"name": "flaminio-csi-node-x", "namespace": "flaminio-system",
+           "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "flaminio-csi-node", "uid": old_ds["metadata"]["uid"], "controller": True}]},
+           "spec": copy.deepcopy(pod)}
+check("pre-install check refuses while the old node DaemonSet is live", adm, drv, live + [old_ds, old_pod], 1)
+sys.exit(bad)
+PY
+else
+    echo "skip: PyYAML not installed; shipped driver.yaml not cross-checked"
+fi
+
 exit "$failed"

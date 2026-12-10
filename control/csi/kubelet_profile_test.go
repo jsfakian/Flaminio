@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -1047,5 +1048,115 @@ func TestSessionAdmitBlockStageNamesThePublishPV(t *testing.T) {
 	f.api.objects["/api/v1/nodes/a"] = strings.Replace(f.api.objects["/api/v1/nodes/a"], "v1.35.0", "v1.35.1", 1)
 	if _, err := f.qualify(); err == nil || !strings.Contains(err.Error(), "requires exactly v1.35.0") {
 		t.Fatalf("version refusal: %v", err)
+	}
+}
+
+// Independent U7b docs check (79-U7b-10): the upgrade notes' canonical inventory example
+// and their printf command produce what parseKubeletInventory accepts, with the install
+// mode readKubeletInventory accepts; the flag table's defaults are the command's; and each
+// control socket line the notes give is one the daemon dispatches, with the arity it takes.
+func TestUpgradeNotesInventoryFlagsAndSocketLines(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/upgrade/79-csi-mount-ownership.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+	digest := strings.Repeat("ab", 32)
+
+	// The ```json example, with its placeholders filled in.
+	_, rest, ok := strings.Cut(doc, "```json\n")
+	example, _, ok2 := strings.Cut(rest, "\n```")
+	if !ok || !ok2 {
+		t.Fatal("no json inventory example")
+	}
+	filled := strings.NewReplacer(`"NODE"`, `"fl-a"`, `"HEX"`, `"`+digest+`"`).Replace(example)
+	inv, err := parseKubeletInventory([]byte(filled + "\n"))
+	if err != nil || inv.Node != "fl-a" || inv.Profile != kubeletProfile135 || inv.KubeletRoot != "/var/lib/kubelet" || inv.KubeletBinarySHA256 != digest {
+		t.Fatalf("the notes' inventory example: %+v %v", inv, err)
+	}
+	if _, err := parseKubeletInventory([]byte(filled + "\n\n")); err == nil {
+		t.Fatal("two trailing newlines accepted: the notes allow at most one")
+	}
+
+	// The printf line: its single-quoted format with %s for the node and the two digests.
+	i := strings.Index(doc, "printf '{")
+	if i < 0 {
+		t.Fatal("no printf inventory command")
+	}
+	format, after, ok := strings.Cut(doc[i+len("printf '"):], "' \\\n")
+	if !ok || strings.Count(format, "%s") != 3 || !strings.HasSuffix(format, `}\n`) {
+		t.Fatalf("printf format %q", format)
+	}
+	body := fmt.Sprintf(strings.TrimSuffix(format, `\n`)+"\n", "fl-a", digest, digest)
+	if inv, err := parseKubeletInventory([]byte(body)); err != nil || inv.Node != "fl-a" || inv.KubeletConfigSHA256 != digest {
+		t.Fatalf("the notes' printf output %q: %+v %v", body, inv, err)
+	}
+	m := regexp.MustCompile(`install -D -o root -g root -m (0[0-7]{3}) /dev/stdin (\S+)`).FindStringSubmatch(after)
+	if m == nil {
+		t.Fatal("no install command for the inventory")
+	}
+	if mode, err := strconv.ParseUint(m[1], 8, 32); err != nil || mode&0o022 != 0 || m[2] != "/etc/flaminio/kubelet-inventory.json" {
+		t.Fatalf("install mode %s path %s: readKubeletInventory refuses group- or other-writable files", m[1], m[2])
+	}
+
+	// The flag table's defaults are main.go's.
+	mainSrc, err := os.ReadFile("../cmd/flaminio-csi/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := map[string]string{}
+	for _, d := range regexp.MustCompile(`fs\.String\("([a-z-]+)", "([^"]*)"`).FindAllStringSubmatch(string(mainSrc), -1) {
+		defaults[d[1]] = d[2]
+	}
+	rows := regexp.MustCompile("(?m)^\\| `--([a-z-]+)` \\| ([^|]+) \\|").FindAllStringSubmatch(doc, -1)
+	if len(rows) != 4 {
+		t.Fatalf("flag table rows %v", rows)
+	}
+	for _, r := range rows {
+		want, ok := defaults[r[1]]
+		got := strings.TrimSpace(r[2])
+		if !ok || (want == "" && got != "none, required") || (want != "" && got != "`"+want+"`") {
+			t.Errorf("--%s: the notes say %q, main.go %q", r[1], got, want)
+		}
+	}
+
+	// Socket lines: the daemon's dispatch has each command with exactly these operands.
+	control, err := os.ReadFile("../../dataplane/crates/flaminio-io/src/control.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []struct{ line, arm string }{
+		{"attachment-status VOLUME OPERATION", `["attachment-status", volume, operation] =>`},
+		{"detach-device VOLUME BOOT_ID INSTANCE GENERATION FIRST_EPOCH MAJ:MIN DISKSEQ", `["detach-device", volume, identity @ ..] =>`},
+	} {
+		if !strings.Contains(doc, `ctl "`+x.line+`"`) || !strings.Contains(string(control), x.arm) {
+			t.Errorf("socket line %q: notes or daemon dispatch differ", x.line)
+		}
+	}
+	// detach-device's identity is the six fields the client sends (dataplane.go's format).
+	dp, err := os.ReadFile("dataplane.go")
+	if err != nil || !strings.Contains(string(dp), `"detach-device %s %s %d %d %d %s %d"`) {
+		t.Fatalf("the client's detach-device line is not volume plus six identity fields: %v", err)
+	}
+	// Each reply the notes interpret is one the daemon gives.
+	runtime, err := os.ReadFile("../../dataplane/crates/flaminio-io/src/runtime.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []struct{ doc, daemon string }{
+		{"`ok none`", `"ok none"`}, {"`ok detached`", `"ok detached"`}, {"`ok absent`", `"ok absent"`},
+		{"`error: VOLUME: identity: stale attachment`", `"error: {volume}: identity: stale attachment"`},
+		{"stale attachment operation or purpose", `"error: {volume}: stale attachment operation or purpose"`},
+		{"`ok starting …`", `"ok starting {operation} {epoch}"`},
+		{"`ok bound OPERATION EPOCH VOLUME STATE BOOT_ID INSTANCE GENERATION FIRST_EPOCH\n   /dev/ublkbN MAJ:MIN DISKSEQ`", `"ok bound {operation} {epoch} {fields}"`},
+	} {
+		if !strings.Contains(doc, x.doc) || !strings.Contains(string(runtime), x.daemon) {
+			t.Errorf("reply %s: notes or daemon differ", x.doc)
+		}
+	}
+	for _, s := range []string{`["initialization-status", volume, operation] =>`} {
+		if !strings.Contains(string(control), s) {
+			t.Errorf("daemon dispatch lacks %s", s)
+		}
 	}
 }

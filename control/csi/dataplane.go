@@ -373,53 +373,6 @@ func parseDeviceInfo(volume, answer string) (DeviceIdentity, error) {
 	return r, nil
 }
 
-// VolumeStatus parses the additive per-volume status without accepting extra fields.
-// The lifecycle uses the exact operation status, whose FirstEpoch and diskseq are authoritative.
-func (s ControlSocket) VolumeStatus(ctx context.Context, volume string) (DeviceIdentity, error) {
-	if !domain.ValidID(volume) {
-		return DeviceIdentity{}, errors.New("data plane: invalid volume id")
-	}
-	answer, err := s.command(ctx, "status "+volume)
-	if err != nil {
-		return DeviceIdentity{}, err
-	}
-	return parseVolumeStatus(volume, answer)
-}
-
-func parseVolumeStatus(volume, answer string) (DeviceIdentity, error) {
-	if len(answer) > 4095 || !domain.ValidID(volume) {
-		return DeviceIdentity{}, errors.New("data plane: invalid volume status")
-	}
-	if answer == "none" {
-		return DeviceIdentity{}, nil
-	}
-	f := strings.Split(answer, " ")
-	bad := func() (DeviceIdentity, error) {
-		return DeviceIdentity{}, fmt.Errorf("data plane: invalid volume status %q", answer)
-	}
-	if len(f) != 2 && len(f) != 6 || f[0] != volume || !validState(f[1]) || f[1] == "running" && len(f) != 6 || f[1] == "starting" && len(f) != 2 {
-		return bad()
-	}
-	r := DeviceIdentity{Volume: volume, State: f[1]}
-	if len(f) == 6 {
-		r.Device = f[2]
-		var err error
-		if !validUblkPath(r.Device) {
-			return bad()
-		}
-		if r.Rdev, err = parseDeviceNumber(f[3]); err != nil {
-			return bad()
-		}
-		if r.Instance, err = decimal(f[4], 64); err != nil || r.Instance == 0 {
-			return bad()
-		}
-		if r.Generation, err = decimal(f[5], 64); err != nil || r.Generation == 0 {
-			return bad()
-		}
-	}
-	return r, nil
-}
-
 func decimal(s string, bits int) (uint64, error) {
 	if s == "" {
 		return 0, errors.New("empty decimal")

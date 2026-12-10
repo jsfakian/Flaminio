@@ -22,11 +22,13 @@ the policy's own installation. It rejects:
   SYS_ADMIN/SYS_PTRACE/ALL, hostPath, Bidirectional), in any container class. Only a Pod
   annotated kubernetes.io/config.mirror with a controller owner reference to its own Node is a
   mirror Pod, exempt from these;
-- a node DaemonSet whose flaminio-csi container does not pass exactly one --kubelet-root, or
-  passes one other than the parameter ConfigMap's kubeletRoot (79-U7a-R1-6). Each node's
-  inventory (/etc/flaminio/kubelet-inventory.json) is on the host, out of this check's reach:
-  the node plugin refuses to start unless its inventory names that same --kubelet-root
-  (79-U7a-1), so the two checks together bind all three.
+- a node DaemonSet whose flaminio-csi container does not run `<program> node` with flags only
+  (Go's flag package stops at "--" and at the first non-flag word, and the plugin refuses to
+  start with anything left), does not pass exactly one --kubelet-root among those flags, or
+  passes one other than the parameter ConfigMap's kubeletRoot (79-U7a-R1-6, 79-U7b-9).
+  Each node's inventory (/etc/flaminio/kubelet-inventory.json) is on the host, out of this
+  check's reach: the node plugin refuses to start unless its inventory names that same
+  --kubelet-root (79-U7a-1), so the two checks together bind all three.
 
 Before the first install, check the planned objects against the live workloads: the policy,
 binding and ConfigMap of admission.yaml (with your exemptions) and the node DaemonSet of the
@@ -221,20 +223,36 @@ def node_plugin(item, ds_uid=None):
 
 
 def kubelet_root_args(daemonset):
-    """Every --kubelet-root value the node DaemonSet's flaminio-csi container passes, in any
-    form Go's flag package parses (-kubelet-root or --kubelet-root, with = or as the next
-    argument), or None without that container."""
+    """The --kubelet-root values the node DaemonSet's flaminio-csi container passes and the
+    words Go's flag package would leave unread, or None without that container. The argv is
+    command + args: the program, the mode, then the flags, read exactly as Go's flag package
+    reads them (-name or --name, with = or as the next word, since every node flag takes a
+    value), stopping at "--" (consumed) and at the first non-flag word. Without a command the
+    program and mode come from the image, so nothing is read and everything is left over."""
     spec = next(pod_specs(daemonset))[0]
     containers = [c for c in spec.get("containers") or [] if c.get("name") == NODE_CONTAINER]
     if len(containers) != 1:
         return None
-    words = [str(w) for w in (containers[0].get("command") or []) + (containers[0].get("args") or [])]
-    values = []
-    for i, w in enumerate(words):
-        name, eq, value = w.partition("=")
-        if name in ("-kubelet-root", "--kubelet-root"):
-            values.append(value if eq else (words[i + 1] if i + 1 < len(words) else None))
-    return values
+    command = [str(w) for w in containers[0].get("command") or []]
+    words = command + [str(w) for w in containers[0].get("args") or []]
+    if not command or len(words) < 2 or words[1] != "node":
+        return [], words
+    values, i = [], 2
+    while i < len(words):
+        w = words[i]
+        if len(w) < 2 or w[0] != "-":
+            break
+        if w == "--":
+            i += 1
+            break
+        name, eq, value = w[2:].partition("=") if w[1] == "-" else w[1:].partition("=")
+        if not eq:
+            value = words[i + 1] if i + 1 < len(words) else None
+            i += 1
+        i += 1
+        if name == "kubelet-root":
+            values.append(value)
+    return values, words[i:]
 
 
 def match_constraints_errors(spec):
@@ -359,6 +377,11 @@ def check(items, shipped):
         ds_uid = (daemonsets[0].get("metadata") or {}).get("uid")
     if len(daemonsets) == 1:
         roots = kubelet_root_args(daemonsets[0])
+        if roots is not None:
+            roots, unread = roots
+            if unread:
+                errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} {NODE_CONTAINER} container is not '<program> node' and flags only: "
+                              f"Go's flag package leaves {unread!r} unread, and the node plugin refuses to start")
         if roots is None:
             errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} has no single {NODE_CONTAINER} container")
         elif len(roots) != 1:

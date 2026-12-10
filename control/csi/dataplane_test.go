@@ -263,7 +263,6 @@ func TestControlSocketRejectsIDsBeforeSendingCommands(t *testing.T) {
 	for _, volume := range []string{"", "-v", "_v", ".v", "v\nstatus", "v w", "v/../w", strings.Repeat("v", 129), "é", "v\x00"} {
 		for _, call := range []func() error{
 			func() error { return s.Delete(context.Background(), volume) },
-			func() error { _, e := s.VolumeStatus(context.Background(), volume); return e },
 		} {
 			if err := call(); err == nil || !strings.Contains(err.Error(), "volume") || strings.Contains(err.Error(), "connect") {
 				t.Fatalf("%q reached the socket: %v", volume, err)
@@ -318,19 +317,6 @@ func TestControlSocketStrictIdentityAndStatus(t *testing.T) {
 	} {
 		if _, err := parseDeviceInfo("v", answer); err == nil {
 			t.Fatalf("accepted %q", answer)
-		}
-	}
-	for _, tc := range []struct {
-		answer string
-		valid  bool
-	}{
-		{"ok v running /dev/ublkb3 240:1 7 3", true}, {"ok v starting", true}, {"ok none", true},
-		{"ok v running /dev/ublkb3 240:1 7 3 suffix", false}, {"ok v running /dev/ublkb3 240:1 0 3", false}, {"ok v running", false},
-	} {
-		s := ControlSocket{Path: controlServer(t, 0, tc.answer, nil)}
-		_, err := s.VolumeStatus(context.Background(), "v")
-		if (err == nil) != tc.valid {
-			t.Fatalf("%q: %v", tc.answer, err)
 		}
 	}
 }
@@ -457,14 +443,6 @@ func FuzzControlReplies(f *testing.F) {
 					t.Fatal("invalid or duplicate list entry")
 				}
 				seen[entry.Volume] = true
-			}
-		}
-		if status, err := parseVolumeStatus("v", answer); err == nil && status.State != "" {
-			if status.Volume != "v" || !validState(status.State) {
-				t.Fatal("invalid status admitted")
-			}
-			if status.Device != "" && (!validUblkPath(status.Device) || status.Instance == 0 || status.Generation == 0) {
-				t.Fatal("invalid status lifetime")
 			}
 		}
 		id, err := parseDeviceInfo("v", answer)

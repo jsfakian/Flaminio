@@ -1070,7 +1070,15 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
 - **79-U7b-9 (install check, kubelet root):** `scripts/csi-install-check.py` requires the node
   DaemonSet's `flaminio-csi` container to pass exactly one `--kubelet-root` (in `command` or
   `args`, any form Go's flag package reads: one or two dashes, `=` or the next word) equal to
-  the ConfigMap's `kubeletRoot`; no such container, none or two are refused. The inventories
+  the ConfigMap's `kubeletRoot`; no such container, none or two are refused. *Amended (U7b
+  test fixes):* Go's flag package stops at `--` (consumed) and at the first non-flag word,
+  and every `flaminio-csi` mode now refuses to start when parsing leaves any argument
+  (`fs.NArg() > 0`) instead of silently running with the defaults of the flags it never read.
+  The validator reads the container's argv (`command` + `args`, which must name the program
+  and the mode `node`; without a `command` the image's entrypoint is unknown and nothing is
+  read) exactly where Go does, takes the next word as the value of a flag without `=` (every
+  node flag takes a value), and refuses anything left after that point; only the
+  `--kubelet-root` values read before it count. A trailing `--` leaves nothing and passes. The inventories
   are on the hosts: the node compares its inventory's `kubelet_root` with `--kubelet-root` at
   start (79-U7a-1), which closes the chain. Before the first install the validator runs on the
   planned objects (`kubectl apply --dry-run=client -o json` of admission.yaml and the rendered
@@ -1084,3 +1092,37 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
 - **79-U7b-11 (ADR):** the accepted proposal is ADR 0021, status Accepted, dated 2026-11-13
   (plan approval), with #15 and #83 named as the merged contracts they now are (units.md).
   `adr-proposal.md` stays as the plan's record.
+
+## U7b test fixes
+
+- **79-U7b-12 (harness guards):** `scripts/dev/csi-mount-test.sh __inside` refuses to run
+  unless its `/proc/self/ns/mnt` differs from PID 1's (it cannot read either: refused too), so
+  its mounts can never land in the host's namespace even if called directly. The running-node
+  guard is one `pgrep -x 'kubelet.*|kubelite|k3s.*|k0s.*|flaminio-io'`: any kubelet-prefixed
+  process name, MicroK8s' `kubelite`, k3s's (`k3s-server`, `k3s-agent`) and k0s's processes.
+  `scripts/tools/csi-mount-test-guards-test.sh` checks both without root: the namespace guard
+  in an unprivileged user + PID + mount namespace, where PID 1 shares the harness's mount
+  namespace (refused) and one more `unshare -m` below it passes to its first, stubbed, mount.
+- **79-U7b-13 (host /dev and /proc in the chroot):** `/dev` is a bind of the host's (loop
+  devices and `/dev/loop-control` are host-wide) and `/proc` a new proc mount of the host's
+  PID namespace, writable, so `/proc/sys` is the host's; `/sys` is bound read-only. The tests
+  need `/dev` for their loops and `/proc` for `mountinfo`, `/proc/self/fd` mount targets and
+  the namespace checks; none touches a host device node other than the loops it attaches, nor
+  writes a sysctl (`control/csi` only reads `/proc`). A read-only `/proc` (a bind remount, as
+  `/sys`) looks feasible from that reading but is not adopted: the root harness has not been
+  run with it, and an unverified change to an unrun harness could break it. Documented in the
+  harness header; follow-up 18 keeps the harness's other gaps.
+- **79-U7b-14 (refusal assertions on loops):** in
+  `TestRootNativeMountRefusalsAndInjectedFailuresOnLoops` the failed mount on a blank device
+  must be the mount tool's own exit (`mount exit` in the error). A stacked mount at the
+  publication pins (mounts at the path itself are not children, `validateVolumePath`), and a
+  pin failure now fails the test; `unmountOwned` must refuse with its own "not the unique
+  recorded mount without children", never `errMountBusy` (the kernel's EBUSY after umount2).
+  A child mount below the stage is refused by the plugin, before umount2, at both layers: a
+  pin taken before the child appeared is refused by `unmountOwned` (same message, not
+  `errMountBusy`), and a fresh pin by `validateVolumePath` ("volume path has a child mount").
+  The old test pinned after mounting the child, so the harness would have failed there.
+- **79-U7b-15 (unused per-volume status):** `ControlSocket.VolumeStatus` and
+  `parseVolumeStatus` (added by #15) had no production caller and no use in the plan: the
+  lifecycle reads the exact operation status and `device-info`. Deleted with their tests;
+  the data plane's `status [VOLUME]` command is unchanged.

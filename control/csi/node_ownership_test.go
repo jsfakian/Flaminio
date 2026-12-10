@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/control/failover"
 )
 
 // Independent regression tests of the owned node lifecycle (#79 U6b; design "Files
@@ -1918,6 +1919,162 @@ func TestNodeLifecycleOnlyFromQualifiedStartup(t *testing.T) {
 	wantCode(t, "unpublish", err, codes.FailedPrecondition)
 	_, err = n.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: "v", StagingTargetPath: "/s"})
 	wantCode(t, "unstage", err, codes.FailedPrecondition)
+}
+
+// 79-U7b-2 and 79-U7b-1, structurally (independent U7b tests): no production code of this
+// package or the command builds a CreateVolumeRequest without an explicit create profile or
+// an AttachRequest that is not the node's operation-bound OnlyIfTarget attach; the
+// Controller reaches the metadata service only through GetVolume, CreateVolume,
+// CheckCreateVolume, DeleteVolume and PrepareVolumeUse; and no production code sends the
+// daemon's name-only attach, detach or device-info line. The wire tests check the requests
+// the existing paths send; this catches a new path that bypasses them.
+func TestNoUnprofiledCreateOrNameOnlyAttachInProduction(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files = append(files, "../cmd/flaminio-csi/main.go")
+	allowed := map[string]bool{"GetVolume": true, "CreateVolume": true, "CheckCreateVolume": true, "DeleteVolume": true, "PrepareVolumeUse": true}
+	fset := token.NewFileSet()
+	creates, attaches, prepares := 0, 0, 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			controller := false
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && len(fn.Recv.List) == 1 {
+				if star, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
+					id, ok := star.X.(*ast.Ident)
+					controller = ok && id.Name == "Controller"
+				}
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CompositeLit:
+					sel, ok := n.Type.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					pkg, ok := sel.X.(*ast.Ident)
+					if !ok || pkg.Name != "metav1" {
+						return true
+					}
+					keys := map[string]ast.Expr{}
+					for _, e := range n.Elts {
+						if kv, ok := e.(*ast.KeyValueExpr); ok {
+							if id, ok := kv.Key.(*ast.Ident); ok {
+								keys[id.Name] = kv.Value
+							}
+						}
+					}
+					at := fset.Position(n.Pos())
+					switch sel.Sel.Name {
+					case "CreateVolumeRequest":
+						creates++
+						v, ok := keys["UseProfile"]
+						if !ok {
+							t.Errorf("%s: CreateVolumeRequest without a create profile", at)
+						} else if s, ok := v.(*ast.SelectorExpr); ok && strings.HasSuffix(s.Sel.Name, "UNKNOWN") {
+							t.Errorf("%s: CreateVolumeRequest with the Unknown create profile", at)
+						}
+					case "AttachRequest":
+						attaches++
+						if v, ok := keys["OnlyIfTarget"].(*ast.Ident); !ok || v.Name != "true" {
+							t.Errorf("%s: AttachRequest that is not OnlyIfTarget", at)
+						}
+						for _, k := range []string{"UseProfile", "TargetNonce"} {
+							if _, ok := keys[k]; !ok {
+								t.Errorf("%s: AttachRequest without %s", at, k)
+							}
+						}
+						if _, ok := keys["UnlessTarget"]; ok {
+							t.Errorf("%s: AttachRequest with UnlessTarget", at)
+						}
+					}
+				case *ast.CallExpr:
+					call, ok := n.Fun.(*ast.SelectorExpr)
+					if !ok || !controller {
+						return true
+					}
+					if recv, ok := call.X.(*ast.SelectorExpr); ok && recv.Sel.Name == "Meta" {
+						if !allowed[call.Sel.Name] {
+							t.Errorf("%s: the controller calls Meta.%s", fset.Position(n.Pos()), call.Sel.Name)
+						}
+						if call.Sel.Name == "PrepareVolumeUse" {
+							prepares++
+						}
+					}
+				case *ast.BasicLit:
+					if n.Kind != token.STRING {
+						return true
+					}
+					s := strings.Trim(n.Value, "`\"")
+					// A command word alone, followed by a space for a concatenated operand, or
+					// by a format verb; prose such as "detach the ..." is an error message.
+					for _, line := range []string{"attach", "detach", "device-info"} {
+						if s == line || s == line+" " || strings.HasPrefix(s, line+" %") {
+							t.Errorf("%s: production code sends the name-only %q line", fset.Position(n.Pos()), s)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	// The scan must see what it guards: the controller's one create request, the node's
+	// one operation-bound attach and the controller's one PrepareVolumeUse.
+	if creates != 1 || attaches != 1 || prepares != 1 {
+		t.Fatalf("scan found %d CreateVolumeRequest, %d AttachRequest, %d PrepareVolumeUse", creates, attaches, prepares)
+	}
+}
+
+// 79-U7b-1 (independent U7b tests): NewNode refuses without either the metadata client or
+// the Kubernetes API, and a startup refused at the path bootstrap reaches neither the API
+// nor the state directory: no inventory read, no API call, no state created.
+func TestNewNodeRefusesBeforeAnyEffect(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	state := filepath.Join(root, "plugins/csi.flaminio.io/node-state")
+	cfg := NodeConfig{NodeID: "a", KubeletRoot: root, NodeStateDir: state, KubeletProfile: kubeletProfile135,
+		KubeletInventory: filepath.Join(root, "inventory.json")}
+	for name, c := range map[string]NodeConfig{
+		"no metadata client": func() NodeConfig { c := cfg; c.Kube = &failover.APIClient{}; return c }(),
+		"no Kubernetes API":  func() NodeConfig { c := cfg; c.Meta = &Meta{}; return c }(),
+	} {
+		n, err := NewNode(ctx, c)
+		if err == nil || n != nil || !strings.Contains(err.Error(), "requires the metadata service and the Kubernetes API") {
+			t.Fatalf("%s: %v %v", name, n, err)
+		}
+	}
+	// A kubelet root this (unprivileged or test) process does not trust as root-owned, a
+	// relative root, a state directory outside the plugin directory: refused at the
+	// bootstrap, before the profile.
+	for name, c := range map[string]NodeConfig{
+		"untrusted root":   cfg,
+		"relative root":    func() NodeConfig { c := cfg; c.KubeletRoot = "var/lib/kubelet"; return c }(),
+		"state is root":    func() NodeConfig { c := cfg; c.NodeStateDir = root; return c }(),
+		"noncanonical dir": func() NodeConfig { c := cfg; c.NodeStateDir = state + "/"; return c }(),
+	} {
+		if os.Geteuid() == 0 && name == "untrusted root" {
+			continue
+		}
+		api := &fakeKube{user: nodeServiceAccount}
+		n, err := newNode(ctx, c, api)
+		if err == nil || n != nil || !strings.HasPrefix(err.Error(), "node paths: ") {
+			t.Fatalf("%s: %v %v", name, n, err)
+		}
+		if len(api.gets) != 0 {
+			t.Fatalf("%s: a refused bootstrap read the API: %v", name, api.gets)
+		}
+	}
+	if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused startup created its state directory: %v", err)
+	}
 }
 
 func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
