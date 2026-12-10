@@ -138,11 +138,11 @@ func (l *nodeLifecycle) removeStage(ctx context.Context, rec ownerRecord) error 
 }
 
 // livePublications returns the publications of a stage, except the one at path except,
-// that may own a live object: something mounted at their path. The others own nothing
-// (kubelet sends no NodeUnpublishVolume after a final NodePublishVolume error, and a
-// previous boot's mounts are gone): each is retired as NodeUnpublishVolume would retire
-// it, so it neither blocks its stage nor counts against a new publication
-// (79-U6b-R1-A1, 79-U6b-R1-B1).
+// that may own a live object: something mounted at their path, or a mount this mount
+// namespace cannot see (hiddenLive). The others own nothing (kubelet sends no
+// NodeUnpublishVolume after a final NodePublishVolume error, and a previous boot's mounts
+// are gone): each is retired as NodeUnpublishVolume would retire it, so it neither blocks
+// its stage nor counts against a new publication (79-U6b-R1-A1, 79-U6b-R1-B1).
 func (l *nodeLifecycle) livePublications(ctx context.Context, stagePath, except string) ([]ownerRecord, error) {
 	records, err := l.state.ownerRecords()
 	if err != nil {
@@ -157,7 +157,13 @@ func (l *nodeLifecycle) livePublications(ctx context.Context, stagePath, except 
 		if err != nil {
 			return nil, pathStatus("inspect publish path", err)
 		}
-		if mounted(insp) {
+		keep := mounted(insp)
+		if !keep {
+			if keep, err = l.hiddenLive(ctx, r); err != nil {
+				return nil, err
+			}
+		}
+		if keep {
 			live = append(live, r)
 			continue
 		}
@@ -166,6 +172,27 @@ func (l *nodeLifecycle) livePublications(ctx context.Context, stagePath, except 
 		}
 	}
 	return live, nil
+}
+
+// hiddenLive reports whether a record with nothing mounted at its path here may still
+// own a mount in another mount namespace of this boot: it has mount evidence from that
+// namespace and its recorded device lifetime is not shown ended (status none). Such a
+// record is never retired on invisibility alone (79-U6b-R2-1); any other status error
+// refuses.
+func (l *nodeLifecycle) hiddenLive(ctx context.Context, rec ownerRecord) (bool, error) {
+	b := l.bootstrap()
+	if rec.MountID == 0 || rec.BootID != b.bootID || rec.MountNamespace == b.namespace {
+		return false, nil
+	}
+	pin, _, err := l.liveDevice(ctx, rec)
+	if errors.Is(err, errLifetimeGone) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_ = pin.Close()
+	return true, nil
 }
 
 // initializationSettled lets a private initialization record go only once its volume

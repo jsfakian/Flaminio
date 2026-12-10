@@ -1757,6 +1757,41 @@ func TestOwnedMountNamespaceRestart(t *testing.T) {
 			t.Fatalf("effects without a mount or an entry: %v", got)
 		}
 	})
+	// A publication whose mount this namespace cannot see, under a live lifetime, may own
+	// a mount in its own namespace: it blocks unstage, counts against a new publication
+	// and is not retired by its own retry (79-U6b-R2-1).
+	t.Run("publication invisible here, lifetime live", func(t *testing.T) {
+		s, v := setup(t)
+		delete(s.kernel.mounts, v.target)
+		m := s.mark()
+		wantCode(t, "unstage", s.unstage(v), codes.FailedPrecondition)
+		second := s.target(v.id, "pod-2", false)
+		wantCode(t, "second single-writer publication", s.publishAt(v, second, v.capability(), false), codes.FailedPrecondition)
+		wantCode(t, "publish retry", s.publish(v), codes.FailedPrecondition)
+		if muts := s.mutations(m); len(muts) != 0 {
+			t.Fatalf("hidden publication's dependants mutated: %v", muts)
+		}
+		if _, found := s.owner(v.target); !found {
+			t.Fatal("publication retired on invisibility alone")
+		}
+		if _, ok := s.kernel.mounts[v.stage]; !ok {
+			t.Fatal("stage unmounted under a hidden publication")
+		}
+		s.checkNoLeakedPins()
+	})
+	// Its lifetime shown ended and nothing mounted here, it owns nothing: unstage retires
+	// it (79-U6b-R1-B5).
+	t.Run("publication invisible here, lifetime ended", func(t *testing.T) {
+		s, v := setup(t)
+		s.daemon.entries = map[string]*fakeEntry{}
+		s.kernel.mounts = map[string]mountEvidence{}
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		for _, p := range []string{v.target, v.stage} {
+			if _, found := s.owner(p); found {
+				t.Fatalf("%s not retired", p)
+			}
+		}
+	})
 }
 
 // --- (9) The activation gate ---
@@ -1816,9 +1851,16 @@ func TestNodeLifecycleGateHasNoProductionSetter(t *testing.T) {
 // through unwrapped, gRPC Unknown) and 79-U6b-R1-A3 (only NodeUnstage recovered it).
 func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
 	t.Run("ready write failed after rename", func(t *testing.T) {
+		// A blank FreshFs volume is initialized once (79-U6b-R2-2: the retry must not
+		// format or start it again).
 		s := newSeamHarness(t)
-		v := s.unknownVolume("pvc-u", false)
-		s.kernel.content[v.id] = probeExt4
+		v := s.volume("pvc-1", false)
+		wantCode(t, "initial stage", s.stage(v), codes.OK)
+		if s.kernel.formats != 1 || s.meta.starts != 1 || s.init(v.id).GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_READY_FS {
+			t.Fatalf("initial stage: formats %d starts %d init %v", s.kernel.formats, s.meta.starts, s.init(v.id))
+		}
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		reserves, detaches := s.meta.reserves, s.daemon.detaches
 		s.arm(seamFault{event: "state.replace:ready", nth: 1, after: true})
 		wantCode(t, "ready fsync reported failure", s.stage(v), codes.Internal)
 		old, _ := s.owner(v.stage)
@@ -1832,8 +1874,13 @@ func TestOwnedReadyRecordWithoutItsMountIsRetiredByItsRetry(t *testing.T) {
 		wantCode(t, "stage retry", s.stage(v), codes.OK)
 		rec, _ := s.owner(v.stage)
 		if rec.Operation == old.Operation || rec.Phase != phaseReady || s.kernel.mounts[v.stage].Entry.ID != rec.MountID ||
-			s.daemon.detaches != 1 || len(s.daemon.entries) != 1 || s.kernel.formats != 0 {
-			t.Fatalf("record %+v detaches %d entries %v formats %d", rec, s.daemon.detaches, s.daemon.entries, s.kernel.formats)
+			s.daemon.detaches != detaches+1 || len(s.daemon.entries) != 1 {
+			t.Fatalf("record %+v detaches %d entries %v", rec, s.daemon.detaches-detaches, s.daemon.entries)
+		}
+		if s.kernel.formats != 1 || s.meta.starts != 1 || s.meta.reserves != reserves || s.kernel.content[v.id] != probeExt4 ||
+			s.init(v.id).GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_READY_FS {
+			t.Fatalf("retry reinitialized: formats %d starts %d reserves %d->%d content %v init %v",
+				s.kernel.formats, s.meta.starts, reserves, s.meta.reserves, s.kernel.content[v.id], s.init(v.id))
 		}
 	})
 	t.Run("stage mount vanished", func(t *testing.T) {

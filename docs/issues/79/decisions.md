@@ -757,9 +757,10 @@ nothing live stop blocking, and retire it through the rules unpublish and unstag
   lifetime ended is retired; the verified lifetime is required only to relocate a present mount.
 - **79-U6b-R1-B6 (filesystem unstage snapshot first):** before a current-boot filesystem stage
   is unmounted, its operation's entry passes the same checks as the detach and, when running, a
-  device-use snapshot whose only allowed use is the live stage mount; any other use, a starting
-  entry or a mismatch refuses with no write and no unmount. The all-clear snapshot before the
-  detach stays.
+  device-use snapshot whose only allowed use is the live stage mount; another mount use, a
+  starting entry or a mismatch refuses with no write and no unmount. A non-mount exclusive
+  holder of the device is caught only by the all-clear snapshot before the detach, after the
+  unmount and the removing write (wording softened by 79-U6b-R2-4).
 - **79-U6b-R1-N (nits):** a metadata Attach reply must raise an already granted epoch (an
   unbound epoch only rises, 79-U6b-4); the daemon's attach refusal is added to the status
   check's error message; a ready filesystem publication retry checks its stage's mount (A1); a
@@ -767,3 +768,27 @@ nothing live stop blocking, and retire it through the rules unpublish and unstag
   released with the leaf kept (79-U6b-I4); a failure after the unlink logs the removal as
   incomplete, not as a preserved leaf; the request's path mappings must stay immutable while
   RPCs run, or be locked by U7a, which supplies them.
+
+### U6b code review, round 2
+
+- **79-U6b-R2-1 (invisible mount, live lifetime):** inspection and the mount checks see only the
+  plugin's current mount namespace. A current-boot publication record with mount evidence
+  (`MountID` set) from another mount namespace, and nothing mounted at its path here, is kept
+  as live (`hiddenLive`) unless the exact status of its recorded operation is none (its lifetime
+  shown ended): it then blocks NodeUnstage (and NodeStage's ready-record cleanup), counts in
+  `checkPublication` for a new publication, and its own NodePublish retry is
+  `FailedPrecondition` instead of retiring it. Any other status error refuses (fail closed).
+  Ended lifetime and nothing mounted is retired as before (79-U6b-R1-B5); a previous boot's
+  record is unchanged (79-U6b-9). NodeUnpublish's own cleanup (`unmountRecorded`) is not
+  changed by this finding.
+- **79-U6b-R2-2 (restage never reformats, test):** the ready-write-fault retry test stages a
+  blank FreshFs volume to completion first (one format, one Start, ReadyFs), so its
+  no-reformat assertions (formats and starts stay 1, no new Reserve, ext4, the stage mounted
+  again under a new operation) check a really initialized volume.
+- **79-U6b-R2-3 (publication retry needs the stage mount):** a ready filesystem publication's
+  exact retry also requires its stage's recorded mount (79-U6b-R1-A1, R1-N). This is stricter
+  than CSI idempotency and intended: kubelet does not retry a NodePublishVolume that completed,
+  and a publication over a lost stage mount is not served. No code change.
+- **79-U6b-R2-4 (B6 wording):** 79-U6b-R1-B6 now says what the pre-unmount check covers: other
+  mount uses refuse before any write or unmount; a non-mount exclusive holder is caught only by
+  the pre-detach snapshot.

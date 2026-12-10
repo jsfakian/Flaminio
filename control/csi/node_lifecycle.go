@@ -668,6 +668,15 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 		if rec.Kind != volumePublishPath || rec.Volume != q.volume {
 			return status.Error(codes.AlreadyExists, "target path is owned by another volume")
 		}
+		// A mount this namespace cannot see, under a live lifetime, is never retired on
+		// invisibility alone (79-U6b-R2-1).
+		if !mounted(insp) {
+			if hidden, err := l.hiddenLive(ctx, rec); err != nil {
+				return err
+			} else if hidden {
+				return status.Error(codes.FailedPrecondition, "publication's recorded mount is in another mount namespace and its device lifetime is live; quiesced reconciliation is required")
+			}
+		}
 		if !mounted(insp) || rec.BootID != l.bootstrap().bootID {
 			// kubelet sends no NodeUnpublishVolume after a final NodePublishVolume
 			// error: a record with nothing mounted at its path, or a previous boot's

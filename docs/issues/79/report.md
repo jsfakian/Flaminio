@@ -967,3 +967,24 @@ liveness — records that kubelet's call pattern never cleans up.
 |---|---|---|---|---|---|
 | U6b-A | code+security | `1756cb7` | `16d4ffd23a66827a0582e7e7fc811bc4d568a688` | stage/attach/publish/client files and tests | complete; open A1–A5 |
 | U6b-B | code+security | `1756cb7` | `16d4ffd23a66827a0582e7e7fc811bc4d568a688` | `node_cleanup.go`, cleanup parts and tests | complete; open B1–B6 |
+
+### U6b review round 2 — both focuses, both parts, incremental
+
+Range `16d4ffd..49a73e53fb75c31e8b87a36067731840ff39fa4c` (round-1 fix, ~800 lines). Sonnet,
+medium. All 11 round-1 findings closed; reverting each fix in a scratch copy fails its tests.
+The new retirement paths retire only crash leftovers (Node.mu in all four RPCs; Inspect
+errors are not treated as absent; stacked mounts count), never detach an old-boot tuple, and a
+restage after A3's cleanup takes a normal ext4 path that cannot format. New: 2 Low, 2 Nits.
+Not clear.
+
+- **R2-1 (Low):** a current-boot publication recorded in another mount namespace is retired
+  when nothing is visible at its path here; its live mount loses its record and the stage is
+  left unmounted in removing (nothing detached).
+- **R2-2 (Low):** the A3 "restage never formats" test preloads ext4, so `formats == 0` is
+  vacuous.
+- **Nits:** a ready filesystem publication retry now also requires the stage mount; R1-B6's
+  wording overstates (a non-mount exclusive holder is caught only before detach).
+
+| Part | Focus | Base | Completed head | Paths | State/open findings |
+|---|---|---|---|---|---|
+| U6b | code+security | `1756cb7` | `49a73e53fb75c31e8b87a36067731840ff39fa4c` | all U6b files and tests | complete; open R2-1, R2-2 |
