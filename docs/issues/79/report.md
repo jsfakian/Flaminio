@@ -1050,3 +1050,27 @@ Nit R6-1 (name publications and stage in "unmount") taken. **Clear.**
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | U6b | code+security | `1756cb7` | `ac1e000` | all U6b files, tests and records | **clear** |
+
+### U7a — kubelet profile, live mapping, admission and RBAC
+
+Implemented in `f0e4494`; independent tests and two validator fixes in `8e730ec`. Production
+diff about 900 lines (`kubelet_profile.go`, `paths*.go`, the admit hook in `node_lifecycle.go`
+and `node_cleanup.go`, `failover/kube.go` Get/SelfSubject/ErrNotFound, `deploy/csi/admission.yaml`,
+`deploy/csi/rbac.yaml`, `scripts/csi-install-check.py`); decisions 79-U7a-1…8. No new Go
+dependency (the existing in-cluster client is extended). `Node.lifecycle` stays unset and
+`Controller.UseAuthority` off; `qualifyKubeletProfile` has no production caller (U7b wires it).
+
+- Independent tests: exact profile, kubeletVersion (17 near misses incl. `v1.35.0+k3s1`) and SA
+  identity; refusals close all bootstrap descriptors; templates rebuilt from the appendix text
+  with an independent SHA256; grammar; 30+ live-mapping near misses; re-read on every
+  NodeStage/NodePublish adoption; an API failure writes nothing; cleanup after the API objects
+  vanish makes zero API reads; validator fixtures (104 cases). Mutations caught that the
+  implementer's tests missed: descriptors not closed on refusal, `found != 1` → `found == 0`,
+  a refused second path leaving the first mapped.
+- **I1, I2 (fixed in `8e730ec`):** the install validator accepted a policy narrowed by its own
+  `matchConstraints`/`matchConditions`, and recognised a node plugin Pod by its DaemonSet owner
+  alone, without the service account.
+- Not run here: the root-gated inventory and shared-root tests; the CEL was evaluated offline
+  only (cel-go scratch harness, 70 sample Pods), not type-checked by an API server — U7b.
+- Consequence to note in U7b: lab k3s nodes report `v1.35.0+k3s1` and are refused by the single
+  accepted profile.
