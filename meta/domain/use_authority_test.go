@@ -39,7 +39,7 @@ type initRequestDTO struct {
 }
 
 func (r initRequestDTO) input() InitializationInput {
-	return InitializationInput{Volume: r.Volume, FirstEpoch: r.FirstEpoch, Operation: r.Operation, Node: r.Node, ExpectedEpoch: r.ExpectedEpoch, TargetNonce: r.TargetNonce}
+	return InitializationInput(r)
 }
 
 type initVector struct {
