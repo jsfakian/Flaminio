@@ -1,0 +1,132 @@
+# Flaminio CSI node: the fail-closed admission policy that keeps the kubelet the only external
+# writer of the CSI volume paths (docs/issues/79/kubelet-cleanup-contract.md, "Paths and
+# deployment enforcement"). In every namespace it denies tenant Pods with a privileged
+# container, hostPID, the SYS_ADMIN or SYS_PTRACE capability (or ALL), any hostPath volume or a
+# Bidirectional mount, in containers, init containers and ephemeral containers alike.
+#
+# Exempt are only:
+# - Pods of the DaemonSet flaminio-system/flaminio-csi-node with its service account; any other
+#   Pod using that identity is denied, whatever it asks for. Only cluster administrators may
+#   create or update Pods, workloads, service accounts or policies in flaminio-system.
+# - mirror Pods, which the kubelet creates for its static Pods (a reflection; nothing runs).
+# - trusted system mount agents, each an explicit audited "namespace/serviceaccount" entry in
+#   the ConfigMap below (never in flaminio-system). They still may not use a hostPath at, above
+#   or below the kubelet root.
+#
+# The node plugin refuses to serve unless the API server authenticates it as exactly that
+# service account. Check an installation with scripts/csi-install-check.py: it rejects a
+# competing writer exemption, an overlapping hostPath manager and pre-existing violations,
+# which the policy, applied only to new and updated Pods, does not see.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: flaminio-csi-node-paths
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  variables:
+    - name: nodeIdentity
+      expression: >-
+        request.namespace == 'flaminio-system' && has(object.spec.serviceAccountName) &&
+        object.spec.serviceAccountName == 'flaminio-csi-node'
+    - name: nodePod
+      expression: >-
+        variables.nodeIdentity && has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(r, r.apiVersion == 'apps/v1' && r.kind == 'DaemonSet' &&
+        r.name == 'flaminio-csi-node' && has(r.controller) && r.controller)
+    - name: mirrorPod
+      expression: >-
+        has(object.metadata.annotations) && 'kubernetes.io/config.mirror' in object.metadata.annotations &&
+        has(request.userInfo.groups) && 'system:nodes' in request.userInfo.groups
+    - name: systemAgent
+      expression: >-
+        request.namespace != 'flaminio-system' && has(object.spec.serviceAccountName) &&
+        has(params.data) && 'exemptions' in params.data &&
+        (request.namespace + '/' + object.spec.serviceAccountName) in params.data.exemptions.split(',')
+    - name: tenant
+      expression: "!variables.nodePod && !variables.mirrorPod && !variables.systemAgent"
+    - name: kubeletRoot
+      expression: "params.data.kubeletRoot"
+    - name: privileged
+      expression: >-
+        object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.privileged) && c.securityContext.privileged)) ||
+        (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.privileged) && c.securityContext.privileged))
+    - name: capabilities
+      expression: >-
+        object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.capabilities) &&
+        has(c.securityContext.capabilities.add) && c.securityContext.capabilities.add.exists(a,
+        a.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN', 'SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL'])) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
+        c.securityContext.capabilities.add.exists(a,
+        a.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN', 'SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL']))) ||
+        (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
+        c.securityContext.capabilities.add.exists(a,
+        a.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN', 'SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL'])))
+    - name: bidirectional
+      expression: >-
+        object.spec.containers.exists(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, has(m.mountPropagation) && m.mountPropagation == 'Bidirectional')) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, has(m.mountPropagation) && m.mountPropagation == 'Bidirectional'))) ||
+        (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, has(m.mountPropagation) && m.mountPropagation == 'Bidirectional')))
+  validations:
+    - expression: "!variables.nodeIdentity || variables.nodePod"
+      message: only the flaminio-csi-node DaemonSet may run as the Flaminio CSI node service account
+    - expression: "!variables.tenant || !(has(object.spec.hostPID) && object.spec.hostPID)"
+      message: hostPID is not allowed
+    - expression: "!variables.tenant || !has(object.spec.volumes) || !object.spec.volumes.exists(v, has(v.hostPath))"
+      message: hostPath volumes are not allowed
+    - expression: "!variables.tenant || !variables.privileged"
+      message: privileged containers are not allowed
+    - expression: "!variables.tenant || !variables.capabilities"
+      message: the SYS_ADMIN, SYS_PTRACE and ALL capabilities are not allowed
+    - expression: "!variables.tenant || !variables.bidirectional"
+      message: Bidirectional mount propagation is not allowed
+    # A system agent's hostPath must be canonical and neither at, above nor below the kubelet
+    # root, which holds the CSI volume paths.
+    - expression: >-
+        !variables.systemAgent || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) ||
+        (v.hostPath.path.startsWith('/') && v.hostPath.path != '/' && !v.hostPath.path.endsWith('/') &&
+        !v.hostPath.path.contains('//') && !v.hostPath.path.contains('/./') && !v.hostPath.path.contains('/../') &&
+        !v.hostPath.path.endsWith('/.') && !v.hostPath.path.endsWith('/..') && v.hostPath.path != variables.kubeletRoot &&
+        !variables.kubeletRoot.startsWith(v.hostPath.path + '/') && !v.hostPath.path.startsWith(variables.kubeletRoot + '/')))
+      message: a system mount agent may not use a hostPath at, above or below the kubelet root
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: flaminio-csi-node-paths
+spec:
+  policyName: flaminio-csi-node-paths
+  validationActions: [Deny]
+  # No matchResources: every namespace.
+  paramRef:
+    name: flaminio-csi-admission
+    namespace: flaminio-system
+    parameterNotFoundAction: Deny
+---
+# The policy's parameters. kubeletRoot is the node plugin's --kubelet-root. exemptions is a
+# comma-separated list of audited "namespace/serviceaccount" system mount agents; empty
+# exempts none. Changing it is an administrator's audited action.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flaminio-csi-admission
+  namespace: flaminio-system
+data:
+  kubeletRoot: /var/lib/kubelet
+  exemptions: ""

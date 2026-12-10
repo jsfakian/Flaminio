@@ -35,10 +35,10 @@ type pathBootstrap struct {
 	stateOpen             bool // At most one durable state store per lifetime lock.
 }
 
-// qualifiedSession deliberately has no production constructor in these
-// foundations. The pinned-profile validator must retain the bootstrap's same
-// resources and finish live API/inventory/admission checks before issuing one.
-// Neither a boolean nor caller-provided path components establish qualification.
+// qualifiedSession's only production constructor is qualifyKubeletProfile
+// (kubelet_profile.go): it retains the bootstrap's same resources and finishes the
+// live API, inventory and admission-identity checks before issuing one. Neither a
+// boolean nor caller-provided path components establish qualification.
 type qualifiedSession struct {
 	bootstrap *pathBootstrap
 	profile   *validatedKubeletProfile
@@ -48,7 +48,13 @@ type validatedKubeletProfile struct {
 	name      string
 	root      string
 	namespace mountNamespace
-	mappings  map[string]volumePathMapping
+	// mapper is the live Kubernetes API mapping of the production profile; with it,
+	// admit rebuilds mappings under Node.mu for each RPC (79-U7a-3). Without it (test
+	// fixtures only) mappings is a static table.
+	mapper *kubeMapper
+	// mu guards mappings, which RPCs read before Node.mu is taken.
+	mu       sync.Mutex
+	mappings map[string]volumePathMapping
 }
 
 type volumePathKind string
@@ -58,8 +64,10 @@ const (
 	volumePublishPath volumePathKind = "publish"
 )
 
-// The profile validator supplies exact, live-validated PV/Pod mappings. Safe path
-// components below do not claim to implement Kubernetes UID/PV name validation.
+// The profile supplies exact mappings: live-validated PV/Pod mappings for a new path,
+// and the durable owner records' own for recorded paths (79-U7a-3). Safe path
+// components are the template's structure; admission adds the Kubernetes UID and PV
+// name grammar (kubernetesUID, persistentVolumeName).
 type volumePathMapping struct {
 	volume, pv, pod string
 	kind            volumePathKind
@@ -121,26 +129,72 @@ func (s *qualifiedSession) mapping(path, volume string, kind volumePathKind) (vo
 	if err := canonicalCSIPath(path); err != nil {
 		return volumePathMapping{}, err
 	}
+	s.profile.mu.Lock()
 	m, ok := s.profile.mappings[path]
+	s.profile.mu.Unlock()
 	if !ok || m.volume != volume || m.kind != kind {
 		return volumePathMapping{}, errors.New("path has no exact qualified volume mapping")
 	}
-	var expected string
-	root := s.bootstrap.rootPath
-	switch {
-	case kind == volumeStagePath && !m.block:
-		expected = filepath.Join(root, "plugins/kubernetes.io/csi", DriverName, fmt.Sprintf("%x", sha256.Sum256([]byte(volume))), "globalmount")
-	case kind == volumeStagePath && m.block && safePathComponent(m.pv):
-		expected = filepath.Join(root, "plugins/kubernetes.io/csi/volumeDevices/staging", m.pv)
-	case kind == volumePublishPath && m.block && safePathComponent(m.pv) && safePathComponent(m.pod):
-		expected = filepath.Join(root, "plugins/kubernetes.io/csi/volumeDevices/publish", m.pv, m.pod)
-	case kind == volumePublishPath && !m.block && safePathComponent(m.pv) && safePathComponent(m.pod):
-		expected = filepath.Join(root, "pods", m.pod, "volumes/kubernetes.io~csi", m.pv, "mount")
-	}
-	if expected != path {
+	if templatePath(s.bootstrap.rootPath, m) != path {
 		return volumePathMapping{}, errors.New("path does not match the pinned kubelet template")
 	}
 	return m, nil
+}
+
+// template derives the mapping a request path names from the pinned kubelet templates
+// alone: its structure, not yet an admitted mapping (79-U7a-3).
+func (s *qualifiedSession) template(path, volume string, kind volumePathKind) (volumePathMapping, error) {
+	if err := s.qualified(); err != nil {
+		return volumePathMapping{}, err
+	}
+	if err := canonicalCSIPath(path); err != nil {
+		return volumePathMapping{}, err
+	}
+	m, ok := parseTemplate(s.bootstrap.rootPath, path, volume, kind)
+	if !ok {
+		return volumePathMapping{}, errors.New("path does not match the pinned kubelet template")
+	}
+	return m, nil
+}
+
+// templatePath is the kubernetes-v1.35.0 kubelet path of a mapping under root (the
+// cleanup appendix's templates), or "" when a component is unsafe. The filesystem stage
+// hashes the volume handle as kubelet's makeDeviceMountPath does; the driver is ours.
+func templatePath(root string, m volumePathMapping) string {
+	switch {
+	case m.kind == volumeStagePath && !m.block:
+		return filepath.Join(root, "plugins/kubernetes.io/csi", DriverName, fmt.Sprintf("%x", sha256.Sum256([]byte(m.volume))), "globalmount")
+	case m.kind == volumeStagePath && m.block && safePathComponent(m.pv):
+		return filepath.Join(root, "plugins/kubernetes.io/csi/volumeDevices/staging", m.pv)
+	case m.kind == volumePublishPath && m.block && safePathComponent(m.pv) && safePathComponent(m.pod):
+		return filepath.Join(root, "plugins/kubernetes.io/csi/volumeDevices/publish", m.pv, m.pod)
+	case m.kind == volumePublishPath && !m.block && safePathComponent(m.pv) && safePathComponent(m.pod):
+		return filepath.Join(root, "pods", m.pod, "volumes/kubernetes.io~csi", m.pv, "mount")
+	}
+	return ""
+}
+
+// parseTemplate returns the mapping of volume that path names, if path is exactly one
+// template under root for this kind.
+func parseTemplate(root, path, volume string, kind volumePathKind) (volumePathMapping, bool) {
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	if !strings.HasPrefix(path, prefix) {
+		return volumePathMapping{}, false
+	}
+	parts := strings.Split(strings.TrimPrefix(path, prefix), "/")
+	m := volumePathMapping{volume: volume, kind: kind}
+	switch {
+	case kind == volumeStagePath && len(parts) == 6 && parts[3] == "volumeDevices":
+		m.block, m.pv = true, parts[5]
+	case kind == volumeStagePath && len(parts) == 6:
+	case kind == volumePublishPath && len(parts) == 7 && parts[0] == "plugins":
+		m.block, m.pv, m.pod = true, parts[5], parts[6]
+	case kind == volumePublishPath && len(parts) == 6 && parts[0] == "pods":
+		m.pv, m.pod = parts[4], parts[1]
+	default:
+		return volumePathMapping{}, false
+	}
+	return m, templatePath(root, m) == path
 }
 
 func (p *pinnedPath) closeRoot() error {

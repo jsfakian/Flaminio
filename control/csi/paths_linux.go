@@ -3,7 +3,9 @@ package csi
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -181,6 +183,88 @@ func acquirePathBootstrap(root, state string) (_ *pathBootstrap, err error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// readKubeletInventory reads the administrator's kubelet inventory without following
+// links, beneath trusted root-owned ancestors: a root-owned single-link regular file that
+// group and others cannot write, of at most maxKubeletInventory bytes (79-U7a-1).
+func readKubeletInventory(path string) ([]byte, error) {
+	if err := canonicalCSIPath(path); err != nil || path == "/" {
+		return nil, errors.New("kubelet inventory path must be a canonical absolute file path")
+	}
+	dir, err := openTrustedDirectory(filepath.Dir(path), false)
+	if err != nil {
+		return nil, fmt.Errorf("kubelet inventory directory: %w", err)
+	}
+	defer dir.Close()
+	f, err := openBeneath(dir, filepath.Base(path), unix.O_RDONLY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("kubelet inventory: %w", err)
+	}
+	defer f.Close()
+	var st unix.Stat_t
+	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+		return nil, fmt.Errorf("stat kubelet inventory: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Mode&0022 != 0 || st.Nlink != 1 || st.Size > maxKubeletInventory {
+		return nil, errors.New("kubelet inventory must be a small root-owned single-link file that only root can write")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxKubeletInventory+1))
+	if err != nil {
+		return nil, fmt.Errorf("read kubelet inventory: %w", err)
+	}
+	if len(b) > maxKubeletInventory {
+		return nil, errors.New("kubelet inventory exceeds its bound")
+	}
+	return b, nil
+}
+
+// checkProfileResources re-checks what the bootstrap pinned before a profile is issued:
+// the lifetime flock is still held (the bootstrap is open), the mount namespace is the
+// pinned one, the kubelet root is still a trusted directory on its pinned mount, and that
+// mount is in a shared peer group, so mounts made here propagate to the kubelet's
+// namespace (Bidirectional propagation; 79-U7a-5).
+func (b *pathBootstrap) checkProfileResources() error {
+	return b.checkProfileResourcesWith(readMountTable)
+}
+
+func (b *pathBootstrap) checkProfileResourcesWith(read func(*pathBootstrap) (MountTable, error)) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if b.closed || b.lock == nil || b.state == nil {
+		return errors.New("bootstrap no longer holds its lifetime lock")
+	}
+	if err := b.checkNamespaceLocked(); err != nil {
+		return err
+	}
+	if err := trustedDirectory(b.root, false); err != nil {
+		return fmt.Errorf("kubelet root: %w", err)
+	}
+	st, err := statMountFile(b.root)
+	if err != nil {
+		return fmt.Errorf("inspect kubelet root: %w", err)
+	}
+	if st.MountID != b.rootMountID {
+		return errors.New("kubelet root moved to another mount")
+	}
+	table, err := read(b)
+	if err != nil {
+		return err
+	}
+	for _, e := range table.Entries {
+		if e.ID != b.rootMountID {
+			continue
+		}
+		for _, o := range e.Optional {
+			if strings.HasPrefix(o, "shared:") {
+				return nil
+			}
+		}
+		return errors.New("kubelet root mount does not propagate to the kubelet (no shared peer group)")
+	}
+	return errors.New("kubelet root mount is missing from the mount table")
 }
 
 func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKind, create bool) (*pinnedPath, error) {

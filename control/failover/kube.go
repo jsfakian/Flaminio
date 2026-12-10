@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -79,6 +80,9 @@ func (c *APIClient) do(ctx context.Context, method, path, contentType string, bo
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%s %s: %w: %s", method, path, ErrNotFound, bytes.TrimSpace(b))
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(b))
 	}
@@ -86,6 +90,32 @@ func (c *APIClient) do(ctx context.Context, method, path, contentType string, bo
 		return json.Unmarshal(b, out)
 	}
 	return nil
+}
+
+// ErrNotFound is the API server's 404: the object does not exist.
+var ErrNotFound = errors.New("not found")
+
+// Get is a live read of one object or list (no resourceVersion, so never a cached read).
+func (c *APIClient) Get(ctx context.Context, path string, out any) error {
+	return c.do(ctx, http.MethodGet, path, "", nil, out)
+}
+
+// SelfSubject returns the user name the API server authenticates this client as, from a
+// SelfSubjectReview (authentication.k8s.io/v1): it persists nothing and every
+// authenticated user may create one, so it needs no RBAC grant.
+func (c *APIClient) SelfSubject(ctx context.Context) (string, error) {
+	var r struct {
+		Status struct {
+			UserInfo struct {
+				Username string `json:"username"`
+			} `json:"userInfo"`
+		} `json:"status"`
+	}
+	body := []byte(`{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}`)
+	if err := c.do(ctx, http.MethodPost, "/apis/authentication.k8s.io/v1/selfsubjectreviews", "application/json", body, &r); err != nil {
+		return "", err
+	}
+	return r.Status.UserInfo.Username, nil
 }
 
 type apiNode struct {

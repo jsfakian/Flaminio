@@ -110,6 +110,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
 	@bash scripts/tools/failover-policy-test.sh
+	@bash scripts/tools/csi-install-check-test.sh
 	$(ACTIONLINT)
 
 fmt: ## Format Rust and Go code

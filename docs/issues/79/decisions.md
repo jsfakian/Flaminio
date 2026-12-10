@@ -810,3 +810,92 @@ nothing live stop blocking, and retire it through the rules unpublish and unstag
   previous boot's record are retired as before (79-U6b-R1-B5, 79-U6b-9); a mount that
   reappears at the path is relocated as before (79-U6b-10).
 - **79-U6b-R3-2 (nit):** the ready-write-fault subtest is named for its scenario (restage).
+
+## Kubelet profile, live mapping and admission (U7a)
+
+Where the cleanup appendix and the bullets above are silent, U7a takes the narrowest fail-closed
+option. `control/csi/kubelet_profile.go` qualifies the profile and maps paths;
+`deploy/csi/admission.yaml` and `rbac.yaml` are the policy and the node's API scope;
+`scripts/csi-install-check.py` checks an installation. Nothing is activated: `Node.lifecycle`
+stays unset and `qualifyKubeletProfile` has no production caller until U7b's startup.
+
+- **79-U7a-1 (kubelet inventory):** the administrator-verified inventory is one root-owned file
+  per node, its exact canonical JSON (like the state records, 79-U5b-2): `schema` 1, `profile`,
+  `node`, `kubelet_root`, `kubelet_binary_sha256`, `kubelet_config_sha256`. The node reads it
+  without following links beneath trusted root-owned ancestors (a single-link regular file
+  only root can write, at most 4 KiB) and requires its profile, node and kubelet root to equal
+  `--kubelet-profile`, this node and `--kubelet-root`: that is the "root path config" check, since
+  no API exposes the kubelet's root directory. The two digests are the administrator's record of
+  the verified upstream binary and config; the node checks their form, not the host's files (host
+  root is trusted). One inventory per node naming one root is the one-kubelet-per-host/root
+  attestation. U7b chooses the file's path flag and mounts it.
+- **79-U7a-2 (live mapping):** a PV_NAME maps when a live GET of that PV shows this driver, the
+  request's volume handle, the path's volume mode (`Block` for block templates; absent or
+  `Filesystem` otherwise), phase `Bound` and a claimRef. A POD_UID maps when exactly one Pod
+  with that UID is in a live list of the claim's namespace filtered by `spec.nodeName` = this
+  node, and one of its volumes uses the claim: a `persistentVolumeClaim` of that name, or a
+  generic ephemeral volume, whose claim is named `<pod>-<volume>`. The claimRef supplies the claim, so
+  the node needs no PVC access. Reads carry no resourceVersion, so the API server answers from
+  current state, never an informer cache. The filesystem stage template has no PV name: its
+  path is SHA-256 of the volume handle under this driver, so it maps by the template alone.
+- **79-U7a-3 (when mappings are admitted):** request validation before `Node.mu` checks only the
+  templates' structure. Under `Node.mu`, after the store's recovery, each RPC rebuilds the
+  session's mappings: every durable owner record's own (its path, volume, kind and access type,
+  the mapping stored for deletion retries), then the request's paths. A NodeStage or
+  NodePublish target is adopted only after the live read of 79-U7a-2, even when a record is
+  there, so a retired-and-renewed record never inherits a mapping from an earlier read.
+  NodeUnpublish, NodeUnstage and a publish's staging path use the template alone: with a
+  record, the record is the stored mapping; without one, the RPC can only report absence or
+  refuse an unrecorded mount, so a cleanup retry after the API objects are gone is not refused
+  forever. The request's path wins over another volume's record there, so the lifecycle's own
+  refusal (AlreadyExists, FailedPrecondition) stands. A mapping from an earlier RPC never
+  survives the rebuild, and a refused path is left unmapped. Not a template with the 79-U7a-4
+  grammar, or not mapped by the API, is InvalidArgument (79-U6b-6); an API failure is
+  Unavailable. A test fixture profile (no API mapper) keeps its static table.
+- **79-U7a-4 (grammar):** POD_UID is the API server's canonical lowercase UUID. Static Pods'
+  kubelet-local UIDs are not, and their mirror Pods have other UIDs, so they are not supported.
+  PV_NAME, and the node name, are DNS-1123 subdomains (at most 253 bytes); kubelet's escaping
+  (`/` to `~`) leaves a valid PV name unchanged, so the escaped path component equals it.
+- **79-U7a-5 (qualification):** the session is issued only after, in order: the profile is exactly
+  `kubernetes-v1.35.0`; the inventory matches (79-U7a-1); the bootstrap is still open (its
+  lifetime flock held), the mount namespace is the pinned one, the kubelet root is still a
+  trusted root-owned directory on its pinned mount, and that mount is in a shared peer group
+  (`shared:N`: the Bidirectional propagation that carries effects to the kubelet's
+  namespace); the live Node reports `status.nodeInfo.kubeletVersion` exactly `v1.35.0` (a
+  vendor build such as `v1.35.0+k3s1` is another profile); and a SelfSubjectReview shows the API
+  server authenticates the plugin as `system:serviceaccount:flaminio-system:flaminio-csi-node`,
+  the only identity the admission policy exempts ("admission-policy identity"). Any refusal
+  closes the bootstrap, before a listener exists. The checks run at startup; a kubelet upgrade
+  first drains volumes and restarts the plugin (appendix), which then requalifies.
+- **79-U7a-6 (RBAC):** the node ClusterRole is get nodes and get/list/watch persistent volumes
+  and pods, nothing else. RBAC cannot limit a DaemonSet's shared service account to each Pod's
+  own Node; the plugin reads only its own. A SelfSubjectReview persists nothing and is allowed to
+  every authenticated user by the default `system:basic-user` role, so it needs no grant.
+  Kubernetes API access reuses `failover.APIClient` (new `Get`, `SelfSubject`, `ErrNotFound`),
+  with no client-go dependency.
+- **79-U7a-7 (admission policy):** one ValidatingAdmissionPolicy over Pod CREATE/UPDATE and the
+  `pods/ephemeralcontainers` subresource, failurePolicy Fail, and one binding with Deny, no
+  matchResources (every namespace) and a parameter ConfigMap
+  `flaminio-system/flaminio-csi-admission` with parameterNotFoundAction Deny. Tenants are denied a
+  privileged container, hostPID, a SYS_ADMIN, SYS_PTRACE or ALL capability (any case, with or
+  without `CAP_`), any hostPath volume and a Bidirectional mount, in containers, init and
+  ephemeral containers. The node DaemonSet's Pods (the node service account in flaminio-system
+  with a controller owner reference to DaemonSet flaminio-csi-node) are exempt; any other Pod
+  with that identity is denied. The creator is not checked: only administrators may create Pods
+  there (appendix). Mirror Pods created by a node (`system:nodes`) are exempt (a static Pod
+  runs from host root's manifest; the mirror is a reflection). Trusted system mount agents are
+  the parameter's comma-separated `namespace/serviceaccount` entries, never in flaminio-system;
+  they still may not use a hostPath that is non-canonical or at, above or below the kubelet root
+  (the parameter's `kubeletRoot`). The CEL was compiled and evaluated offline with cel-go on
+  untyped sample Pods; type-checking against the API server's schema is U7b's admission check.
+  Applying the policy is U7b's deployment change.
+- **79-U7a-8 (install validator):** `scripts/csi-install-check.py` reads `kubectl get -o json`
+  output, read-only. It rejects a missing or weakened policy or binding (not Fail, not exactly
+  Deny, narrowed, other paramRef, no parameters); a competing writer exemption (malformed,
+  wildcard, duplicate, in flaminio-system, or an exempt identity with an overlapping hostPath);
+  an overlapping hostPath manager (any Pod or workload template other than the node
+  DaemonSet's, exempt or not, with a non-canonical hostPath or one at, above or below the kubelet
+  root); any other user of the node identity; a missing node DaemonSet; and pre-existing tenant
+  violations the policy never saw. It does not compare the installed policy's expressions with
+  the shipped file. `scripts/tools/csi-install-check-test.sh` (in `make lint`) runs it on fixtures
+  and checks the shipped policy and node ClusterRole.

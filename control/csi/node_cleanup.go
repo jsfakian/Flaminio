@@ -51,6 +51,9 @@ func (n *Node) unpublishOwned(ctx context.Context, req *csi.NodeUnpublishVolumeR
 	if err := l.begin(); err != nil {
 		return nil, err
 	}
+	if err := l.admit(ctx, volume, pathAdmission{path: path, kind: volumePublishPath}); err != nil {
+		return nil, err
+	}
 	rec, found, err := l.state.owner(path)
 	if err != nil {
 		return nil, l.stateError(err)
@@ -79,6 +82,9 @@ func (n *Node) unstageOwned(ctx context.Context, req *csi.NodeUnstageVolumeReque
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := l.begin(); err != nil {
+		return nil, err
+	}
+	if err := l.admit(ctx, volume, pathAdmission{path: path, kind: volumeStagePath}); err != nil {
 		return nil, err
 	}
 	rec, found, err := l.state.owner(path)

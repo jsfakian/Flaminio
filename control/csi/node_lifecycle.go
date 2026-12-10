@@ -149,28 +149,59 @@ func (l *nodeLifecycle) stateError(err error) error {
 
 func (l *nodeLifecycle) bootstrap() *pathBootstrap { return l.session.bootstrap }
 
-// checkPath validates a canonical request path against the session's exact pinned
-// kubelet mapping for this volume and kind (S1).
+// checkPath validates a canonical request path against the pinned kubelet templates for
+// this volume and kind (S1), before Node.mu; admit then makes it the session's exact
+// mapping.
 func (l *nodeLifecycle) checkPath(path, volume string, kind volumePathKind) (volumePathMapping, error) {
 	if err := canonicalCSIPath(path); err != nil {
 		return volumePathMapping{}, status.Errorf(codes.InvalidArgument, "%s path: %v", kind, err)
 	}
-	m, err := l.session.mapping(path, volume, kind)
-	if errors.Is(err, errUnqualifiedPaths) {
-		return volumePathMapping{}, status.Error(codes.FailedPrecondition, err.Error())
+	m, err := l.session.template(path, volume, kind)
+	return m, mappingStatus(kind, err)
+}
+
+func mappingStatus(kind volumePathKind, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errUnqualifiedPaths):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	default:
+		return status.Errorf(codes.InvalidArgument, "%s path: %v", kind, err)
 	}
-	if err != nil {
-		return volumePathMapping{}, status.Errorf(codes.InvalidArgument, "%s path: %v", kind, err)
+}
+
+// admit, under Node.mu after begin, makes the request's paths the session's exact
+// mappings (a live API read for a path to adopt, 79-U7a-3) and requires each of them: a
+// path without one is InvalidArgument in all four RPCs (79-U6b-6); an API failure is
+// Unavailable.
+func (l *nodeLifecycle) admit(ctx context.Context, volume string, paths ...pathAdmission) error {
+	if l.session.qualified() == nil && l.session.profile.mapper != nil {
+		records, err := l.state.ownerRecords()
+		if err != nil {
+			return l.stateError(err)
+		}
+		err = l.session.admit(ctx, records, volume, paths...)
+		if errors.Is(err, errUnmapped) {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		if err != nil {
+			return status.Errorf(codes.Unavailable, "kubelet path mapping: %v", err)
+		}
 	}
-	return m, nil
+	for _, p := range paths {
+		if _, err := l.session.mapping(p.path, volume, p.kind); err != nil {
+			return mappingStatus(p.kind, err)
+		}
+	}
+	return nil
 }
 
 // request validates everything before any state, device or metadata effect (S1). The
 // effective readonly is the request OR reader-only access (S5). Raw-block readonly is
 // refused before exposure until a device mechanism is approved (decisions.md, Settled at
-// the user's instruction of 2026-11-13; 79-U6b-3). It reads the session's path mappings
-// before Node.mu is taken, so they must stay immutable while RPCs run, or U7a, which
-// supplies them, must lock them.
+// the user's instruction of 2026-11-13; 79-U6b-3). It checks the paths' templates only:
+// admit, under Node.mu, supplies their exact mappings (79-U7a-3).
 func (l *nodeLifecycle) request(volume, path, stage string, kind volumePathKind, vc *csi.VolumeCapability, readonly bool) (lifecycleRequest, error) {
 	if !domain.ValidID(volume) {
 		return lifecycleRequest{}, status.Error(codes.InvalidArgument, "invalid volume id")
@@ -260,6 +291,9 @@ func (n *Node) stageOwned(ctx context.Context, req *csi.NodeStageVolumeRequest) 
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := l.begin(); err != nil {
+		return nil, err
+	}
+	if err := l.admit(ctx, q.volume, pathAdmission{path: q.path, kind: q.kind, live: true}); err != nil {
 		return nil, err
 	}
 	if err := l.stage(ctx, q); err != nil {
@@ -638,6 +672,9 @@ func (n *Node) publishOwned(ctx context.Context, req *csi.NodePublishVolumeReque
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := l.begin(); err != nil {
+		return nil, err
+	}
+	if err := l.admit(ctx, q.volume, pathAdmission{path: q.path, kind: q.kind, live: true}, pathAdmission{path: q.stage, kind: volumeStagePath}); err != nil {
 		return nil, err
 	}
 	if err := l.publish(ctx, q); err != nil {
