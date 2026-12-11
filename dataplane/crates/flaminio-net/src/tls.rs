@@ -11,6 +11,14 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::identity::{self, IdError, Identity};
 
+/// The *ring* crypto provider. rustls 0.23.48 deprecates it because it has no post-quantum key
+/// exchange; moving to another provider is a separate decision, so the deprecation is allowed
+/// here, in one place.
+#[allow(deprecated)]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A certificate chain, its key, and the CA bundle that verifies peers.
 #[derive(Debug, Clone)]
 pub struct Files {
@@ -67,7 +75,7 @@ impl Files {
     /// Server side: TLS 1.3 only, client certificates required and verified.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>, TlsError> {
         let l = self.load()?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(provider());
         let verifier = WebPkiClientVerifier::builder_with_provider(l.roots, provider.clone())
             .build()
             .map_err(|e| TlsError::Verifier(e.to_string()))?;
@@ -81,7 +89,7 @@ impl Files {
     /// Client side: TLS 1.3 only, presenting our certificate.
     pub fn client_config(&self) -> Result<Arc<ClientConfig>, TlsError> {
         let l = self.load()?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(provider());
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(l.roots)
