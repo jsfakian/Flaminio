@@ -27,6 +27,9 @@ admin=/etc/kubernetes/admin.conf
 keyring=/etc/apt/keyrings/flaminio-kubernetes.gpg
 apt_list=/etc/apt/sources.list.d/flaminio-kubernetes.list
 apt_pin=/etc/apt/preferences.d/flaminio-kubernetes
+# apt waits for the dpkg lock (unattended-upgrades holds it after a VM boots) instead of
+# failing.
+apt_wait=DPkg::Lock::Timeout=600
 packages=(kubeadm kubelet kubectl cri-tools kubernetes-cni)
 containerd_bins=(containerd containerd-shim-runc-v2 containerd-stress ctr)
 kubeadm_bin=/usr/bin/kubeadm
@@ -85,8 +88,8 @@ host_prereqs() {
     # forwarding and its warnings. pkgs.k8s.io's source, if an older run left it, is not
     # refreshed with the system's: its key expires (install_kubernetes).
     sudo rm -f "$apt_list"
-    sudo apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl gpg socat ethtool conntrack iptables >/dev/null
+    sudo apt-get update -qq -o "$apt_wait"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl gpg socat ethtool conntrack iptables -o "$apt_wait" >/dev/null
 }
 
 # containerd and runc from their releases, checked against the pinned sums; a minimal
@@ -181,12 +184,12 @@ EOF
         trap 'sudo rm -f "$apt_list"' EXIT
         trap 'exit 1' HUP INT TERM
         echo "deb [signed-by=$keyring] https://pkgs.k8s.io/core:/stable:/$minor/deb/ /" | sudo tee "$apt_list" >/dev/null
-        sudo apt-get update -qq -o Dir::Etc::sourcelist="$apt_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 &&
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" >/dev/null &&
+        sudo apt-get update -qq -o Dir::Etc::sourcelist="$apt_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o "$apt_wait" &&
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" -o "$apt_wait" >/dev/null &&
             sudo apt-mark hold "${packages[@]}" >/dev/null || ok=0
         sudo rm -f "$apt_list"
         trap - EXIT HUP INT TERM
-        ((ok)) || die "installing ${packages[*]} from pkgs.k8s.io failed (an expired signing key? docs/lab.md)"
+        ((ok)) || die "installing ${packages[*]} from pkgs.k8s.io failed (apt's error above; if pkgs.k8s.io's signing key expired, docs/lab.md)"
     fi
     kubernetes_held ||
         die "not every package is installed and held at its pin: $(dpkg-query -W -f '${Package} ${db:Status-Abbrev}${Version}; ' "${packages[@]}" 2>&1)"
@@ -441,7 +444,7 @@ uninstall() {
     mapfile -t pkgs < <(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' "${packages[@]}" 2>/dev/null | awk '$1 !~ /^u/ {print $2}')
     if ((${#pkgs[@]})); then
         sudo apt-mark unhold "${pkgs[@]}" >/dev/null
-        sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${pkgs[@]}" >/dev/null
+        sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${pkgs[@]}" -o "$apt_wait" >/dev/null
     fi
     sudo rm -f "$apt_list" "$apt_pin" "$keyring" /etc/systemd/system/containerd.service /usr/local/sbin/runc /etc/crictl.yaml \
         /etc/modules-load.d/flaminio-k8s.conf /etc/sysctl.d/90-flaminio-k8s.conf /opt/cni/bin/flannel \

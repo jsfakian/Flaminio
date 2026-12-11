@@ -441,7 +441,7 @@ apt_case() {
         }
         swapon() { :; }
         # shellcheck disable=SC2034 # read by the extracted functions
-        apt_list=/etc/apt/sources.list.d/flaminio-kubernetes.list apt_pin=/etc/apt/preferences.d/flaminio-kubernetes
+        apt_list=/etc/apt/sources.list.d/flaminio-kubernetes.list apt_pin=/etc/apt/preferences.d/flaminio-kubernetes apt_wait=DPkg::Lock::Timeout=600
         # shellcheck disable=SC2034
         keyring=/etc/apt/keyrings/flaminio-kubernetes.gpg packages=(kubeadm kubelet kubectl cri-tools kubernetes-cni)
         # shellcheck disable=SC2034
@@ -454,6 +454,11 @@ apt_at() { grep -nF -- "$1" "$a/calls" | head -1 | cut -d: -f1 | grep . || echo 
 list=/etc/apt/sources.list.d/flaminio-kubernetes.list
 apt_case install_kubernetes
 ((rc == 0)) || fail "install_kubernetes: exit $rc ($(tail -1 "$a/err"))"
+# Every apt-get call waits for the dpkg lock instead of failing on it.
+while IFS= read -r l; do
+    [[ $l == *'-o "$apt_wait"'* ]] || fail "kubeadm.sh: apt-get without the dpkg lock wait: $l"
+done < <(grep -E '^[^#]*apt-get (update|install|purge)' "$guest/kubeadm.sh")
+grep -qx 'apt_wait=DPkg::Lock::Timeout=600' "$guest/kubeadm.sh" || fail "kubeadm.sh: apt_wait changed"
 update=$(apt_at "sudo apt-get update -qq -o Dir::Etc::sourcelist=$list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0")
 ((update > 0)) || fail "install_kubernetes: pkgs.k8s.io not refreshed alone ($(grep 'apt-get update' "$a/calls"))"
 [[ $(grep -c 'apt-get update' "$a/calls") == 1 ]] || fail "install_kubernetes: another apt-get update"
