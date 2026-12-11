@@ -552,7 +552,8 @@ only system workloads that the policy would otherwise deny are kube-proxy
 (`kube-system/kube-proxy`: privileged, hostPaths `/run/xtables.lock` and `/lib/modules`) and
 flannel (`kube-flannel/flannel`: hostPaths `/run/flannel`, `/opt/cni/bin`, `/etc/cni/net.d`,
 `/run/xtables.lock`). The control plane's static Pods are mirror Pods, exempt as such, and none
-of their hostPaths is at, above or below `/var/lib/kubelet`. CoreDNS and every lab workload
+of their hostPaths is at, above or below `/var/lib/kubelet`. None of these uses a Bidirectional
+mount, and none may: only the Flaminio node plugin is allowed one (79-U7b-F-2). CoreDNS and every lab workload
 (`k8s-smoke`, `csi-test`, `bench-pod`, the CSI controller and failover controller) pass as
 tenants: no privilege, hostPath or Bidirectional mount. What cannot coexist with the policy
 (79-U7a-R2-4):

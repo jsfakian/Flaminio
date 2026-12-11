@@ -15,7 +15,9 @@ Approved 2026-11-13; implemented on branch issue/79-csi-mount-ownership ([report
 - Add `Node.Paths` and `Node.Owners`, required at startup. Node flags: `--kubelet-root`
   (default `/var/lib/kubelet`) and `--node-state-dir`
   (default `/var/lib/kubelet/plugins/csi.flaminio.io/node-state`). Mount the plugin directory
-  separately at that host path; `/csi` stays the socket mount. Require trusted root-owned/non-writable
+  separately at that host path; `/csi` stays the socket mount. (As built, 79-U7b-F-1: `/csi` is
+  the socket's own directory, `<plugin dir>/socket`, and the state is reached only through the
+  kubelet root's mount, so the sidecars cannot reach it.) Require trusted root-owned/non-writable
   roots/parents and the intended mount namespace; reject symlinks and state inside a publication.
 - Permit staging below `<root>/plugins/kubernetes.io/csi/`; permit publications below that
   subtree (block) or `<root>/pods/` (filesystem), restricted to appendix templates/mappings. Reject
