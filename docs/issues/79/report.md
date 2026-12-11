@@ -1254,20 +1254,41 @@ report. Cosmetic: the spec and design status lines were updated to "implemented"
 
 ## Lab
 
-All pending; none was run.
+Run 2026-12-10/11 at the user's request (`/ship-spec 79 lab`), with the user's approval to replace
+the lab's k3s with upstream kubeadm v1.35.0.
 
-- `make csi-mount-test` (opt-in, root, local): shipped image, disposable ext4 loops, native
-  umount2, write attempts, leak checks; and every `TestRoot*` suite.
-- The admission integration test on a real API server (79-U7a-R1-8): each denial per container
-  class, the node exemption and its forgery cases, mirror Pods, exempt agents, missing params,
-  type-checking with no cost-estimate rejection.
-- A deployment on nodes running upstream kubelet v1.35.0 with the kubelet inventory, the
-  pre-install and live `scripts/csi-install-check.py` runs, and the DaemonSet-controller
-  identity confirmation (79-U7a-R2-3). The lab's k3s nodes (`v1.36.5+k3s1`) are refused by the
-  single accepted profile, so `make csi-deploy`, `csi-test`, `bench-pod` and the CSI step of
-  `lab-test` fail closed there until the nodes qualify (follow-up §17).
-- Authorized post-implementation `make csi-test` recording PVC deletion and restoration
-  (design "Lab").
+- **`make csi-mount-test`** (local root, at b47152c): pass, 8 required tests, in
+  `flaminio/csi:mount-test-20261211080715@sha256:fea971b3…` (Ubuntu 26.04.1, util-linux 2.41.3,
+  e2fsprogs 1.47.2) on Linux 6.8.0-138; every `TestRoot*` suite passed (the ublk evidence test
+  skips: it needs an authorized scratch host); no mount or loop device left. An earlier run at
+  3e3def7 passed its 7 required tests.
+- **`make csi-admission-test`** (local, disposable kube-apiserver and kube-controller-manager
+  v1.35.0 with etcd 3.6.6, pinned by digest): 126 cases, 126 ok at 9ec66cf, including each
+  denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt
+  agents, Bidirectional outside the node plugin (79-U7b-F-2), missing parameters, type-checking
+  with no warning and a negative control, and the install check before and after.
+- **Lab Kubernetes** (79-U7b-K-*): `CONFIRM=yes make k8s-uninstall` removed k3s (and the Longhorn
+  demo) from fl-a, fl-b and fl-w; `make k8s-up` built kubeadm v1.35.0 (kubelet v1.35.0,
+  containerd 2.3.8, flannel over wg0), deleted the bootstrap tokens and wrote fl-a's and fl-b's
+  kubelet inventories (`kubernetes-v1.35.0`); `make k8s-smoke` passed. The metadata service
+  stayed active throughout. Two lab findings, fixed: unattended-upgrades holding the dpkg lock
+  after boot (e9dc64e), and upstream's kubelet package shipping `/var/lib/kubelet` 0775, which
+  the node plugin refused (79-U7b-K-19, 7e74f51; the plugin's rule is unchanged).
+- **`make csi-deploy`** at 7e74f51: pass. Pre-install `csi-install-check: ok` against 25 live
+  system workloads (exempt kube-system/kube-proxy and kube-flannel/flannel); the controller
+  identity confirmed; `flaminio-csi-node-paths` applied; the controller, failover controller and
+  node DaemonSet rolled out (node plugin 3/3 on fl-a and fl-b, qualified against the real
+  kubelet); live `csi-install-check: ok`. Live probe: a tenant Pod with a hostPath at
+  `/var/lib/kubelet` is denied by the policy on the real API server. The kubelet-created socket
+  directory is `root:root 0755` holding only `csi.sock`; `node-state` is `0700` (79-U7b-F-1).
+- **`make csi-test`: not run; it cannot run on this lab.** `make node-up` refuses the data plane
+  on the lab VMs ("clock profile refused; qualified physical host and operator clock contract
+  required"): since #83 (ADR 0020) the storage node starts only on a qualified physical host, and
+  the lab guide forbids a false attestation or a bypass. Without a data plane the node plugin's
+  NodeGetInfo is Unavailable on fl-a, so the kubelet does not register the driver there. (fl-b's
+  registration comes from a `flaminio-node` started 2026-12-10, before this run, which was not
+  used.) The PVC movement check (design "Lab") therefore needs a qualified physical host
+  (followups §18).
 
 ## ADRs
 

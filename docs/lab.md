@@ -676,7 +676,7 @@ driver.
 | `make sim` | workstation | 5 min | 20,000 simulated runs of the replication protocol (`SEEDS`), then every injected bug must be caught |
 | `make meta-interop` | workstation | 1 min | the Rust metadata client against the Go service, over mutual TLS |
 | `make check` | workstation | 10 min | all of the above, plus `make lint` |
-| `make csi-mount-test` | workstation, root (sudo) | not yet run | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
+| `make csi-mount-test` | workstation, root (sudo) | a few minutes | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
 | `make csi-admission-test` | workstation, Docker | 1 min (after the first image pull) | the CSI node plugin's admission policy (`deploy/csi/admission.yaml`) on a real kube-apiserver v1.35.0 in Docker: each denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt agents, missing and non-canonical parameters, type checking, and `scripts/csi-install-check.py` before and after the install. Opt-in, not in `make test`, `make check` or CI; never the lab |
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
@@ -690,7 +690,7 @@ driver.
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
-| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (not yet run on the kubeadm lab) |
+| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

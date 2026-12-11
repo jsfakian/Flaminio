@@ -364,8 +364,9 @@ only local intent for a quiesced manual recovery.
 
 ## What was not verified
 
-The shipped-image loop test (`make csi-mount-test`), an admission test on a real API server and
-a deployment on upstream kubelet v1.35.0 have not run for this change. The lab now runs upstream
-Kubernetes v1.35.0 through kubeadm and installs as above (`make k8s-up`, `make csi-deploy`;
-[lab guide](../lab.md)), not yet run there. See [follow-ups](../followups.md) §16–§18 and the
+The shipped-image loop test (`make csi-mount-test`), the admission test on a real API server
+(`make csi-admission-test`) and a deployment on the lab's upstream kubelet v1.35.0 nodes
+(`make k8s-up`, `make csi-deploy`; [lab guide](../lab.md)) passed on 2026-12-11. The volume test
+(`make csi-test`) needs nodes qualified for the physical clock profile (#83), which the lab VMs
+are not. See [follow-ups](../followups.md) §16–§18 and the
 [#79 report](../issues/79/report.md).

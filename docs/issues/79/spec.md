@@ -1,7 +1,7 @@
 # Issue #79: CSI mount retries accept the wrong source or incompatible read-only state — specification
 
 Why: [intent](intent.md). Settled choices: [decisions](decisions.md), if created.
-How: [design](design.md). Approved 2026-11-13; implemented on branch issue/79-csi-mount-ownership ([report](report.md)); lab checks pending.
+How: [design](design.md). Approved 2026-11-13; implemented on branch issue/79-csi-mount-ownership ([report](report.md)); lab checks run 2026-12-11 except `make csi-test`, which needs a qualified physical host (followups §18).
 
 ## Terms
 

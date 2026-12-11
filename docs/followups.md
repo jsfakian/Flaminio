@@ -398,17 +398,16 @@ refuses.
 2. Another profile (k3s at a pinned version, for the demo or other users) needs its own pinned
    sources, ordering tests and path templates, as the cleanup contract did for v1.35.0.
 3. *Done when:* `make csi-deploy` and `make csi-test` pass on the lab with the policy applied.
+   `make csi-deploy` passed on 2026-12-11; `make csi-test` waits on a qualified physical host
+   (§18).
 
-## 18. CSI mount ownership checks not yet run
+## 18. CSI mount ownership: the volume check on a qualified host
 
-#79's runtime checks need privileges or a cluster that the implementation runs did not have:
+#79's local and lab checks have run ([report](issues/79/report.md#lab)): `make csi-mount-test`,
+`make csi-admission-test` (126 cases), and `make csi-deploy` on the lab's kubeadm v1.35.0 nodes
+with the policy applied. `make csi-test` (a Pod writes to a Flaminio PVC, moves to the other node
+and verifies its data; PVC deletion and restoration recorded) has not: the data plane refuses
+the lab VMs, which are not qualified for the physical clock profile (#83, ADR 0020).
 
-- the admission integration test on a real API server (`make csi-admission-test`; decision
-  79-U7a-R1-8; units.md): each denial per container class, the node plugin's exemption and its
-  forgeries, mirror Pods, exempt agents near and under the kubelet root, missing parameters,
-  and the policy type-checking against the Pod schema with no cost-estimate rejection;
-- `make csi-mount-test`: the root-gated primitives in the shipped image on disposable loops;
-- a deployment on nodes with the qualified profile (§17).
-
-*Done when:* each has run and its result is recorded in the
-[#79 report](issues/79/report.md).
+*Done when:* `make csi-test` passes on nodes qualified for both `physical-boottime-v1` and
+`kubernetes-v1.35.0`, and its result is recorded in the #79 report.

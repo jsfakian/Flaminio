@@ -25,7 +25,8 @@ and you restore from an encrypted, immutable backup.
 > - a partitioned target serves no read after its lease and loses no acknowledged write;
 > - Kubernetes uses Flaminio volumes through its CSI driver (shown on k3s before #79; the lab
 >   now runs upstream Kubernetes v1.35.0 through kubeadm, the CSI node plugin's only kubelet
->   profile, not yet run there);
+>   profile, where the driver deploys; the volume test needs a host qualified for the physical
+>   clock profile);
 > - when a node is powered off, its pod comes back on the other node with its data in about
 >   two minutes;
 > - a node can be drained while it serves I/O: its replicas move to another node, verified
