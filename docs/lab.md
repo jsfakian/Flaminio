@@ -442,7 +442,7 @@ demo's k3s agents) and then `make k8s-up`, restoring the kubeadm lab.
 make k8s-up                       # control plane on fl-w, workers fl-a and fl-b; kubelet inventories (pins in lab.conf)
 make k8s-status                   # containerd and kubelet per VM, nodes, pods
 make k8s-smoke                    # cross-node pod traffic, DNS, services, Pod Security, witness taint
-make k8s-inventory                # re-verify fl-a's and fl-b's kubelet and rewrite their inventories
+make k8s-inventory                # tighten fl-a's and fl-b's kubelet root, re-verify their kubelet, rewrite their inventories
 make kubectl ARGS='get nodes -o wide'
 make k8s-down                     # stop the kubelet, its pods and containerd (state kept; k8s-up starts them again)
 CONFIRM=yes make k8s-uninstall    # kubeadm reset; remove Kubernetes, and any k3s, and their state
@@ -466,6 +466,16 @@ the overlay (`make mesh-up`). Layout:
 - **Kubelet:** kubeadm's defaults: root `/var/lib/kubelet`, configuration
   `/var/lib/kubelet/config.yaml`, the systemd cgroup driver. kube-controller-manager keeps
   `--use-service-account-credentials=true` (checked by `k8s-up` and `csi-deploy`).
+- **The kubelet root is root-owned and writable by root only**, as the CSI node plugin requires
+  of it and of `/`, `/var` and `/var/lib` (it refuses to start otherwise: `trusted ancestor
+  "kubelet": directory must be root-owned and non-writable by group/others`). pkgs.k8s.io's
+  `kubelet_1.35.0-1.1` ships `/var/lib/kubelet` mode 0775, and each install or upgrade of the
+  package applies that again, so `scripts/guest/kubeadm.sh kubelet-root` runs `chown root:root`
+  and `chmod go-w` on it (refusing a symbolic link) on every `k8s-up`, held packages included,
+  before `kubeadm init` or `join`, and on fl-a and fl-b before each kubelet inventory. It checks
+  the parents and refuses, changing nothing, if one is not root-owned or is group- or
+  other-writable: fix that by hand. After upgrading the kubelet package by hand, run `make
+  k8s-inventory`.
 - **Secrets** are encrypted at rest (`secretbox`, a key made on fl-w in
   `/etc/kubernetes/enc`). The admin kubeconfig, `/etc/kubernetes/admin.conf`, is readable by
   root only.
@@ -487,10 +497,11 @@ the overlay (`make mesh-up`). Layout:
   key, check its fingerprint against [the Kubernetes documentation](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/)
   and set `KUBERNETES_APT_KEY_FPR` in `scripts/lab.conf` (a decision in docs/issues/79).
 - **Kubelet inventory:** `k8s-up` (and `make k8s-inventory`, and every `csi-deploy`) checks that
-  fl-a's and fl-b's Nodes report kubelet `v1.35.0`, then runs `scripts/guest/kubelet-inventory.sh`
-  on each. It writes `/etc/flaminio/kubelet-inventory.json` (root, 0644; the
+  fl-a's and fl-b's Nodes report kubelet `v1.35.0`, then runs `kubeadm.sh kubelet-root` (above)
+  and `scripts/guest/kubelet-inventory.sh` on each. It writes `/etc/flaminio/kubelet-inventory.json` (root, 0644; the
   [upgrade notes'](upgrade/79-csi-mount-ownership.md) canonical JSON) only when the kubelet
-  binary is exactly the upstream release's (`KUBELET_SHA256`, the SHA-256 dl.k8s.io publishes,
+  root and its parents are root-owned directories that only root may write (it names the path,
+  owner and mode otherwise), the kubelet binary is exactly the upstream release's (`KUBELET_SHA256`, the SHA-256 dl.k8s.io publishes,
   equal to the binary in `kubelet_1.35.0-1.1`), prints `Kubernetes v1.35.0`, is the kubelet
   unit's only process, runs with `--config=/var/lib/kubelet/config.yaml` and no other kubelet
   root, and its client certificate is `system:node:<VM>`. A copy of each is kept in

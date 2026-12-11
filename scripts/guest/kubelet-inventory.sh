@@ -5,7 +5,9 @@
 # Usage: kubelet-inventory.sh write
 #   NODE_NAME       this node's Kubernetes Node name (the CSI node plugin's --node-id)
 #   KUBELET_SHA256  the SHA-256 of the upstream v1.35.0 release's kubelet (scripts/lab.conf)
-# It checks, in order: the node name's grammar; the kubelet binary (root-owned, `--version`
+# It checks, in order: the node name's grammar; the kubelet root and its parents (root-owned
+# directories, not links, writable by root only, as the CSI node plugin requires: decision
+# 79-U7b-K-19); the kubelet binary (root-owned, `--version`
 # exactly "Kubernetes v1.35.0", exactly KUBELET_SHA256); the running kubelet (the kubelet
 # unit's main process, the only kubelet, that binary, with --config the configuration file
 # below and no --root-dir other than /var/lib/kubelet); its client certificate's subject
@@ -13,8 +15,9 @@
 # /etc/flaminio/kubelet-inventory.json, root-owned, mode 0644, one link, by an atomic rename
 # (nothing when the file already holds exactly that), and prints it. Its JSON is the canonical
 # form control/csi/kubelet_profile.go parses: one line, these fields in this order, no spaces.
-# KUBELET_BIN, KUBELET_CONFIG, KUBELET_CERT, INVENTORY, PROC and ROOT_UID override the paths and
-# the owner only under FLAMINIO_SCRIPT_TEST=1 (scripts/tools/kubelet-inventory-test.sh).
+# KUBELET_BIN, KUBELET_CONFIG, KUBELET_CERT, INVENTORY, PROC, HOST_ROOT (the directory the
+# kubelet root and its parents are under) and ROOT_UID override the paths and the owner only
+# under FLAMINIO_SCRIPT_TEST=1 (scripts/tools/lab-kubernetes-test.sh).
 
 profile=kubernetes-v1.35.0
 version="Kubernetes v1.35.0"
@@ -24,10 +27,12 @@ config=$root/config.yaml
 cert=$root/pki/kubelet-client-current.pem
 inventory=/etc/flaminio/kubelet-inventory.json
 proc=/proc
+host_root=
 root_uid=0
 if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
     bin=${KUBELET_BIN:-$bin} config=${KUBELET_CONFIG:-$config} cert=${KUBELET_CERT:-$cert}
     inventory=${INVENTORY:-$inventory} proc=${PROC:-$proc} root_uid=${ROOT_UID:-$root_uid}
+    host_root=${HOST_ROOT:-}
 fi
 
 [[ ${1:-} == write ]] || die "usage: kubelet-inventory.sh write"
@@ -44,6 +49,19 @@ root_file() {
     [[ $(sudo stat -c %u "$1") == "$root_uid" ]] || die "$1 is not owned by root"
     ((($(sudo stat -c '0%a' "$1") & 022) == 0)) || die "$1 is writable by others than root"
 }
+
+# The kubelet root and each parent: a directory (no link) owned by root that only root may
+# write, or the CSI node plugin refuses to start. Upstream's kubelet v1.35.0 package ships the
+# root 0775: `kubeadm.sh kubelet-root` tightens it (lab.sh runs it first); a parent is never
+# changed here or there.
+for d in / /var /var/lib "$root"; do
+    d=$host_root$d
+    if ! sudo test -d "$d" || sudo test -L "$d"; then die "$d is not a directory, or is a symbolic link"; fi
+    st=$(sudo stat -c '%u %a' -- "$d") || die "cannot stat $d"
+    if [[ ${st% *} != "$root_uid" ]] || (((8#${st#* } & 8#022) != 0)); then
+        die "$d is owned by uid ${st% *}, mode $(printf '%04o' "$((8#${st#* }))"): the kubelet root and its parents must be root-owned and not writable by group or others, or the CSI node plugin refuses to start (docs/upgrade/79-csi-mount-ownership.md)"
+    fi
+done
 
 root_file "$bin"
 [[ $("$bin" --version) == "$version" ]] || die "$bin --version prints '$("$bin" --version)', not '$version'"

@@ -32,6 +32,21 @@ turn the new one off. Read the whole page before starting.
   cluster (decision 79-U7a-R2-3).
 - **The kubelet root is shared.** The plugin mounts `--kubelet-root` with Bidirectional
   propagation and refuses to serve unless that mount is in a shared peer group.
+- **The kubelet root and its parents are root-owned and writable by root only.**
+  `--kubelet-root` and each directory above it (`/`, `/var`, `/var/lib` for the default) must be
+  a directory, not a symbolic link, owned by root, without group or other write permission. The
+  plugin refuses to start otherwise, before it listens, with `node paths: pin kubelet root:
+  trusted ancestor "kubelet": directory must be root-owned and non-writable by group/others`
+  (the name is the offending component). Upstream's kubelet v1.35.0 deb from pkgs.k8s.io
+  (`kubelet_1.35.0-1.1`) ships `/var/lib/kubelet` as `root:root` mode 0775, and installing or
+  upgrading that package applies that mode again. After installing it, and after every
+  reinstall or upgrade of it, tighten the root, and check its parents (never loosen them):
+
+  ```bash
+  test -d /var/lib/kubelet && ! test -L /var/lib/kubelet &&
+      sudo chown root:root /var/lib/kubelet && sudo chmod go-w /var/lib/kubelet
+  stat -c '%n %U:%G %a' / /var /var/lib /var/lib/kubelet   # each root:root, no group/other w
+  ```
 - **The metadata service and every data-plane node (`flaminio-io node`) are upgraded first**,
   to the same release: the node plugin uses their operation-bound attach, status and
   conditional-detach commands and the initialization methods.
@@ -101,9 +116,10 @@ its inventory's `kubelet_root` with its `--kubelet-root` at every start, so the 
 together bind all three.
 
 **A kubelet change** (upgrade, reinstall, configuration or root change) on a node with Flaminio
-volumes: drain the node's volumes first (below), change the kubelet, update the inventory, and
-restart the node plugin's Pod on that node, which requalifies at start. Only v1.35.0 is
-qualified, so a kubelet upgrade leaves that node without a CSI node plugin.
+volumes: drain the node's volumes first (below), change the kubelet, tighten the kubelet root
+again (a package install or upgrade resets it to 0775; Requirements, above), update the
+inventory, and restart the node plugin's Pod on that node, which requalifies at start. Only
+v1.35.0 is qualified, so a kubelet upgrade leaves that node without a CSI node plugin.
 
 ## Requests now refused
 
@@ -178,7 +194,8 @@ for i in json.load(sys.stdin)["items"]:
    `make deploy`, `make meta-up`, `make node-up`). A filesystem volume published while the
    metadata service is new but the CSI driver is old is sealed Raw for good (79-U6a-R1-1): never
    run the new metadata service with the old driver serving.
-5. **Qualify each node:** upstream kubelet v1.35.0 and its inventory (above).
+5. **Qualify each node:** upstream kubelet v1.35.0, its kubelet root and that root's parents
+   root-owned and writable by root only (Requirements, above), and its inventory (above).
 6. **RBAC:** `kubectl apply -f deploy/csi/rbac.yaml` (it creates `flaminio-system` and the
    node plugin's read-only ClusterRole).
 7. **Admission policy**, after `rbac.yaml` and before the driver:
@@ -239,7 +256,8 @@ for i in json.load(sys.stdin)["items"]:
    `ContainerCreating` whose events show the hostPath type check failing for
    `/etc/flaminio/kubelet-inventory.json` has no inventory: write it (above). A node plugin
    that starts and exits names its refusal in its log (paths, socket directory, profile,
-   inventory, kubelet version, identity, propagation).
+   inventory, kubelet version, identity, propagation); `trusted ancestor "kubelet"` is the
+   package's 0775 kubelet root (Requirements, above).
 9. **Check the live installation:** rerun step 7.3's commands with the installed objects in
    place of the planned ones:
 

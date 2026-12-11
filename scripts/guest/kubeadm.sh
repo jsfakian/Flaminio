@@ -2,7 +2,8 @@
 # Upstream Kubernetes in a lab VM, over the overlay (#79, decisions 79-U7b-K-*): kubeadm's
 # control plane on the witness, workers on the data VMs. Every Kubernetes address is an overlay
 # address, and flannel's VXLAN runs over wg0, so pod traffic between the servers is encrypted.
-# Usage: kubeadm.sh server | token | token-delete | agent | cni | down | mounts | uninstall | status
+# Usage: kubeadm.sh server | token | token-delete | agent | cni | kubelet-root | down | mounts |
+#        uninstall | status
 #   server        NODE_NAME, NODE_IP and the pins: install, then kubeadm init (once)
 #   token         prints "TOKEN CA_HASH": a bootstrap token valid one hour, for agent
 #   token-delete  on the server, after the joins: deletes every bootstrap token, init's included
@@ -10,6 +11,8 @@
 #                 root-only /run/flaminio-kubeadm-join (lab.sh writes it over stdin, never on a
 #                 command line; read once and removed): install, then join (once)
 #   cni           FLANNEL_VERSION, FLANNEL_SHA256, on the server: flannel, over wg0
+#   kubelet-root  the kubelet root root-owned and writable by root only (tighten_kubelet_root),
+#                 as server and agent leave it too; lab.sh runs it before each kubelet inventory
 #   down          stops the kubelet, every pod and containerd (the cluster's state is kept)
 #   mounts        read-only: refuses while a Flaminio device is mounted under the kubelet root
 #   uninstall     kubeadm reset, then everything this script installed; also a k3s left by an
@@ -35,10 +38,14 @@ containerd_bins=(containerd containerd-shim-runc-v2 containerd-stress ctr)
 kubeadm_bin=/usr/bin/kubeadm
 k3s_bin=/usr/local/bin
 join_file=/run/flaminio-kubeadm-join
-# KUBEADM_BIN, K3S_BIN_DIR and JOIN_FILE override these only under FLAMINIO_SCRIPT_TEST=1
-# (scripts/tools/lab-kubernetes-test.sh).
+# The directory /var/lib/kubelet and its parents are under, and root's uid.
+host_root=
+root_uid=0
+# KUBEADM_BIN, K3S_BIN_DIR, JOIN_FILE, HOST_ROOT and ROOT_UID override these only under
+# FLAMINIO_SCRIPT_TEST=1 (scripts/tools/lab-kubernetes-test.sh).
 if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
     kubeadm_bin=${KUBEADM_BIN:-$kubeadm_bin} k3s_bin=${K3S_BIN_DIR:-$k3s_bin} join_file=${JOIN_FILE:-$join_file}
+    host_root=${HOST_ROOT:-} root_uid=${ROOT_UID:-$root_uid}
 fi
 warn() { printf '\033[1;33m[%s] WARNING:\033[0m %s\n' "$(hostname)" "$*" >&2; }
 k() { sudo "$kubectl" --kubeconfig "$admin" "$@"; }
@@ -194,7 +201,36 @@ EOF
     kubernetes_held ||
         die "not every package is installed and held at its pin: $(dpkg-query -W -f '${Package} ${db:Status-Abbrev}${Version}; ' "${packages[@]}" 2>&1)"
     [[ $(/usr/bin/kubelet --version) == "Kubernetes $KUBERNETES_VERSION" ]] || die "kubelet reports '$(/usr/bin/kubelet --version)'"
+    # Held or just installed: each install or upgrade of the package sets its mode again.
+    tighten_kubelet_root
     sudo systemctl enable --quiet kubelet
+}
+
+# Refuses unless DIR is a directory, not a link, owned by root and writable by root only, as the
+# CSI node plugin requires of the kubelet root and of each of its parents.
+trusted_dir() {
+    local st
+    if ! sudo test -d "$1" || sudo test -L "$1"; then die "$1 is not a directory, or is a symbolic link"; fi
+    st=$(sudo stat -c '%u %a' -- "$1") || die "cannot stat $1"
+    if [[ ${st% *} != "$root_uid" ]] || (((8#${st#* } & 8#022) != 0)); then
+        die "$1 is owned by uid ${st% *}, mode $(printf '%04o' "$((8#${st#* }))"): the kubelet root and its parents must be root-owned and not writable by group or others, or the CSI node plugin refuses to start (docs/upgrade/79-csi-mount-ownership.md)"
+    fi
+}
+
+# The kubelet root root-owned and writable by root only (decision 79-U7b-K-19): upstream's
+# kubelet v1.35.0 package ships /var/lib/kubelet 0775, and each install or upgrade of it applies
+# that again. Its parents are checked first, never changed: once they are root-owned and only
+# root may write them, nobody but root can replace the root between its link check and the
+# chown and chmod.
+tighten_kubelet_root() {
+    local d
+    for d in "$host_root/" "$host_root/var" "$host_root/var/lib"; do trusted_dir "$d"; done
+    d=$host_root/var/lib/kubelet
+    if ! sudo test -d "$d" || sudo test -L "$d"; then die "$d is not a directory, or is a symbolic link"; fi
+    sudo chown root:root -- "$d" || die "cannot chown $d"
+    sudo chmod go-w -- "$d" || die "cannot chmod $d"
+    trusted_dir "$d"
+    log "kubelet root $d: root-owned, writable by root only"
 }
 
 # Whether every package is installed and held at its pinned version.
@@ -488,9 +524,10 @@ case "${1:-status}" in
     token-delete) token_delete ;;
     agent) agent ;;
     cni) cni ;;
+    kubelet-root) tighten_kubelet_root ;;
     down) down ;;
     mounts) mounts ;;
     uninstall) uninstall ;;
     status) status ;;
-    *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|down|mounts|uninstall|status" ;;
+    *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|kubelet-root|down|mounts|uninstall|status" ;;
 esac

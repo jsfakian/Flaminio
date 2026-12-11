@@ -1417,6 +1417,40 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   pins. Each catches its mutation (awk `{print $1}`, the `hi ` prefix dropped, the
   kubernetes-cni clause replaced by `true`), as do the KR2-2 and nit cases theirs (checked).
 
+### Lab finding: the kubelet package's root mode
+
+- **79-U7b-K-19 (the kubelet root tightened at install; the plugin's rule unchanged):** on the
+  lab (kubeadm v1.35.0 from pkgs.k8s.io) the CSI node plugin refused to start on fl-a and fl-b
+  with `node paths: pin kubelet root: trusted ancestor "kubelet": directory must be root-owned
+  and non-writable by group/others`. Upstream's `kubelet_1.35.0-1.1_amd64.deb` ships
+  `./var/lib/kubelet/` as `drwxrwxr-x root/root` (`dpkg-deb -c`), so the lab's kubelet root was
+  0775. The plugin's rule (spec and design S1: the kubelet root and its parents trusted,
+  root-owned, writable by root only) is right and stays as it is; the install side is fixed.
+  `kubeadm.sh`'s `install_kubernetes` ends, whether it installed the packages or found them held
+  (a rerun, or an upgrade that applied the package's mode again), with `tighten_kubelet_root`,
+  so `server` and `agent` run it before `kubeadm init` and `join`: it checks `/`, `/var` and
+  `/var/lib` (directories, not links, root-owned, no group or other write) and refuses,
+  changing nothing, otherwise; it refuses a kubelet root that is a link or not a directory; then
+  `chown root:root` and `chmod go-w` it, and checks it as its parents. Only root may write the
+  checked parents, so nobody else can swap the root between the link check and the chown and
+  chmod. The same is the idempotent `kubeadm.sh kubelet-root` action, which `lab.sh k8s
+  inventory` (run by `k8s-up` and `csi-deploy`) runs on fl-a and fl-b before each inventory.
+  `kubelet-inventory.sh` refuses, before its other checks and writing nothing, a kubelet root or
+  parent that is not a root-owned directory (no link) without group or other write, naming the
+  path, owner uid and mode, so a node fails qualification rather than at the plugin's start.
+  The upgrade notes' Requirements and docs/lab.md tell operators to keep the root and its
+  parents so, and to tighten the root after installing or upgrading the package. Tests
+  (`lab-kubernetes-test.sh`): the tightening after a fresh install and with the packages held,
+  before `kubeadm init` and `join` in both cases; `kubelet-root` on a 0775 non-root-owned root,
+  again (unchanged), and its refusals (each parent at 0775, 0757 or not root-owned; a linked or
+  missing root; a chown that does not take), changing nothing; `k8s up` and `k8s inventory`
+  run it on each data node before its inventory, and its refusal writes none; the inventory
+  refuses a 0775 or non-root-owned root, a group- or other-writable or non-root-owned parent,
+  and a linked root. Each of 20 mutations (the chmod, the chown, the parents, `/`, the link
+  check, the check after the chmod, the owner or group-write test in either script, the call
+  moved into the not-held branch or after init and join, the action removed, lab.sh's call
+  removed, ignored or moved after the inventory) fails the test (checked).
+
 ### Admission harness review fixes
 
 - **79-U7b-L-11 (derived policy; superseded by 79-U7b-F-2, which removes it):** the harness builds, from `kubectl apply --dry-run=client -o

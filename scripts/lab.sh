@@ -1046,10 +1046,12 @@ cmd_k8s() {
         inventory)
             # Each data node's kubelet inventory, once its Node reports exactly the qualified
             # kubelet; kubelet-inventory.sh refuses any other binary, configuration or identity.
+            # The kubelet root tightened first: the package ships it 0775 (79-U7b-K-19).
             mkdir -p "$LOCAL_STATE_DIR/csi-install"
             for vm in $(vms_of all); do
                 v=$(kubectl_w get node "$vm" -o jsonpath='{.status.nodeInfo.kubeletVersion}') || die "no Node $vm"
                 [[ $v == "$KUBERNETES_VERSION" ]] || die "Node $vm reports kubelet '$v', not $KUBERNETES_VERSION"
+                run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" kubelet-root || die "$vm: the kubelet root refused (above)"
                 line=$(ENV_VARS=$(guest_env "NODE_NAME=$vm" "KUBELET_SHA256=$KUBELET_SHA256") \
                     run_on_vm "$vm" "$SCRIPTS/guest/kubelet-inventory.sh" write) || die "$vm: kubelet inventory refused"
                 printf '%s\n' "$line" >"$LOCAL_STATE_DIR/csi-install/inventory-$vm.json"

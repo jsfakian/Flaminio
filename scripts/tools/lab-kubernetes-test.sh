@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Checks the lab's upstream Kubernetes scripts offline (#79, decisions 79-U7b-K-*):
 # - guest/kubelet-inventory.sh, as run_on_vm runs it (common.sh first), against a fake kubelet,
-#   unit, /proc and client certificate: its canonical JSON, and a refusal, with nothing
-#   written, for every mismatch;
+#   unit, /proc, client certificate and kubelet root: its canonical JSON, and a refusal, with
+#   nothing written, for every mismatch (a kubelet root or parent not root-owned, or writable by
+#   group or others, included);
 # - guest/kubeadm.sh's refusals before any privileged step (sudo is a stub that fails the case);
 #   its uninstall, with sudo recording instead of running: what it removes, the mount guards
 #   failing closed, the output of a failing kubeadm reset or k3s uninstaller; its iptables
 #   filter and its kubeadm init configuration; its token-delete against a fake kubeadm; its
-#   pkgs.k8s.io install against a fake dpkg;
+#   pkgs.k8s.io install against a fake dpkg; its kubelet-root (the root tightened, its parents
+#   only checked), also in server and agent before kubeadm init and join, held or not;
 # - guest/k3s.sh's refusal on a VM with the lab's kubeadm;
 # - lab.sh's k8s and CSI install helpers, extracted from lab.sh, against fake VMs: argument
-#   validation, the join token's form and path, the kubelet version gate, the uninstall's mount
-#   check, the admission exemptions, the planned-workload filter, the install's order and the
-#   undeploy's;
+#   validation, the join token's form and path, the kubelet version gate, the kubelet root
+#   tightened before each inventory, the uninstall's mount check, the admission exemptions, the
+#   planned-workload filter, the install's order and the undeploy's;
 # - demo/reset.sh's RESTORE_LAB_K8S=1, in a copy of scripts/ with a fake lab.sh: refused
 #   without an active demo.
 # Run by `make lint`.
@@ -96,6 +98,25 @@ cat >"$t/bin/sync" <<'STUB'
 [[ $1 != -- ]] || shift
 if [[ -f $1 ]]; then echo "file ${1##*/}"; elif [[ -d $1 ]]; then echo "dir $1"; else echo "missing $1"; fi >>"$STATE/sync.log"
 STUB
+# stat is the real one, except that a path listed in $STATE/not-root reports uid 4711 to
+# '%u %a'; chown records, and chown root:root drops its path from that list (unless
+# $STATE/chown-noop).
+cat >"$t/bin/stat" <<'STUB'
+#!/usr/bin/env bash
+out=$(/usr/bin/stat "$@") || exit
+if [[ $1 == -c && $2 == '%u %a' && -e $STATE/not-root ]] && grep -qxF -- "${*: -1}" "$STATE/not-root"; then
+    out="4711 ${out#* }"
+fi
+printf '%s\n' "$out"
+STUB
+cat >"$t/bin/chown" <<'STUB'
+#!/usr/bin/env bash
+echo "chown $*" >>"$STATE/chown.log"
+if [[ $1 == root:root && -e $STATE/not-root && ! -e $STATE/chown-noop ]]; then
+    grep -vxF -- "${*: -1}" "$STATE/not-root" >"$STATE/not-root.new"
+    mv "$STATE/not-root.new" "$STATE/not-root"
+fi
+STUB
 # No package and no interface on the fake VM.
 printf '#!/bin/sh
 exit 0
@@ -111,12 +132,14 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -ke
     -subj "/O=system:nodes/CN=system:node:fl-b" 2>/dev/null
 
 # A new case: a kubelet that prints exactly v1.35.0, run by its unit as pid 4242 with kubeadm's
-# arguments, its certificate fl-a's, and no inventory yet.
+# arguments, its certificate fl-a's, its root and that root's parents (under $s/host) the
+# test's and 0755, and no inventory yet.
 n=0
 fresh() {
     n=$((n + 1))
     s=$t/inv.$n
-    mkdir -p "$s/proc/4242" "$s/root/etc" "$s/kubelet"
+    mkdir -p "$s/proc/4242" "$s/root/etc" "$s/kubelet" "$s/host/var/lib/kubelet"
+    chmod 755 "$s/host" "$s/host/var" "$s/host/var/lib" "$s/host/var/lib/kubelet"
     printf '#!/bin/sh\necho "Kubernetes v1.35.0"\n' >"$s/kubelet/kubelet"
     chmod 755 "$s/kubelet/kubelet"
     echo "kind: KubeletConfiguration" >"$s/kubelet/config.yaml"
@@ -139,7 +162,7 @@ inventory() {
     # The config path the script expects is the kubelet root's: the fake config stands in for it.
     out=$(env PATH="$t/bin:$PATH" STATE="$s" FLAMINIO_SCRIPT_TEST=1 NODE_NAME="$node" KUBELET_SHA256="$sha" \
         KUBELET_BIN="$s/kubelet/kubelet" KUBELET_CONFIG="$s/kubelet/config.yaml" KUBELET_CERT="$s/cert.pem" \
-        INVENTORY="$s/root/etc/flaminio/kubelet-inventory.json" PROC="$s/proc" ROOT_UID="$(id -u)" \
+        INVENTORY="$s/root/etc/flaminio/kubelet-inventory.json" PROC="$s/proc" ROOT_UID="$(id -u)" HOST_ROOT="$s/host" \
         bash "$t/script" "${@-write}" 2>"$t/err") || rc=$?
 }
 
@@ -222,6 +245,18 @@ case_; cp "$t/other.pem" "$s/cert.pem"; inventory; refused "another node's certi
 case_; node=fl-b; inventory; refused "another node name than the certificate's" "not system:node:fl-b"
 case_; chmod 664 "$s/kubelet/config.yaml"; inventory; refused "group-writable configuration" "writable by others"
 case_; mkdir -p "$s/root/etc/flaminio"; chmod 775 "$s/root/etc/flaminio"; inventory; refused "group-writable /etc/flaminio" "only root may write"
+# The kubelet root and each parent root-owned and writable by root only, as the CSI node plugin
+# requires (79-U7b-K-19); the message names the path, its owner and its mode.
+rule="the kubelet root and its parents must be root-owned and not writable by group or others"
+case_; chmod 775 "$s/host/var/lib/kubelet"; inventory
+refused "the kubelet root 0775 (upstream's package)" "$s/host/var/lib/kubelet is owned by uid [0-9]+, mode 0775: $rule"
+case_; echo "$s/host/var/lib/kubelet" >"$s/not-root"; inventory
+refused "the kubelet root not root-owned" "$s/host/var/lib/kubelet is owned by uid 4711, mode 0755: $rule"
+case_; chmod 777 "$s/host/var"; inventory; refused "/var writable by others" "$s/host/var is owned by uid [0-9]+, mode 0777: $rule"
+case_; echo "$s/host/var/lib" >"$s/not-root"; inventory; refused "/var/lib not root-owned" "$s/host/var/lib is owned by uid 4711"
+case_; chmod 775 "$s/host"; inventory; refused "/ group-writable" "$s/host/ is owned by uid [0-9]+, mode 0775"
+case_; rmdir "$s/host/var/lib/kubelet"; mkdir -m 755 "$s/kr"; ln -s "$s/kr" "$s/host/var/lib/kubelet"; inventory
+refused "the kubelet root a link" "$s/host/var/lib/kubelet is not a directory, or is a symbolic link"
 
 # kubelet-inventory.sh accepts --root-dir=/var/lib/kubelet itself.
 case_; args /usr/bin/kubelet "--config=$s/kubelet/config.yaml" --root-dir=/var/lib/kubelet; inventory
@@ -294,6 +329,69 @@ touch "$s/findmnt-fail"
 kubeadm mounts; kubeadm_refused "mounts when findmnt fails" "findmnt failed"
 kubeadm uninstall; kubeadm_refused "uninstall when findmnt fails" "findmnt failed"
 rm "$s/findmnt-fail"
+
+# --- kubeadm.sh kubelet-root: the root tightened, its parents only checked (79-U7b-K-19) ---
+
+# kubelet-root on the case's fake host, sudo running each command (chown a recording stub).
+kroot() {
+    cat "$guest/common.sh" "$guest/kubeadm.sh" >"$t/script"
+    rc=0
+    rm -f "$s/chown.log" "$s/no-sudo" "$s/sudo-record"
+    env PATH="$t/bin:$PATH" STATE="$s" FLAMINIO_SCRIPT_TEST=1 HOST_ROOT="$s/host" ROOT_UID="$(id -u)" \
+        bash "$t/script" kubelet-root >/dev/null 2>"$t/err" || rc=$?
+}
+# A fresh host whose kubelet root is as upstream's package ships it: 0775, and here not
+# root-owned either.
+kroot_case() {
+    fresh
+    kr=$s/host/var/lib/kubelet
+    chmod 775 "$kr"
+    echo "$kr" >"$s/not-root"
+}
+# kroot_refused WHAT PATTERN [DIR]: the last kubelet-root refused, saying PATTERN, and changed
+# nothing: no chown, and DIR (the root unless given; none if empty) still 0775.
+kroot_refused() {
+    local d=${3-$kr}
+    if ((rc == 0)) || ! grep -qE -- "$2" "$t/err"; then
+        fail "kubelet-root: $1: exit $rc, said '$(tail -1 "$t/err")'; want a refusal matching '$2'"
+    elif [[ -e $s/chown.log || (-n $d && $(stat -c %a "$d") != 775) ]]; then
+        fail "kubelet-root: $1: refused, but changed something: $(cat "$s/chown.log" 2>/dev/null) ${d:+$d mode $(stat -c %a "$d")}"
+    fi
+}
+kroot_case
+kroot
+if ((rc != 0)); then
+    fail "kubelet-root: exit $rc ($(tail -1 "$t/err"))"
+else
+    [[ $(stat -c %a "$kr") == 755 ]] || fail "kubelet-root: the root left $(stat -c %a "$kr"), want 755"
+    [[ $(cat "$s/chown.log" 2>/dev/null) == "chown root:root -- $kr" ]] || fail "kubelet-root: chown $(cat "$s/chown.log" 2>/dev/null)"
+    # Again: nothing to change, still accepted.
+    kroot
+    if ((rc != 0)) || [[ $(stat -c %a "$kr") != 755 ]]; then
+        fail "kubelet-root, rerun: exit $rc, mode $(stat -c %a "$kr") ($(tail -1 "$t/err"))"
+    fi
+fi
+# A parent group- or other-writable, or not root-owned: refused, and neither it nor the root
+# changed.
+for p in / /var /var/lib; do
+    for mode in 775 757; do
+        kroot_case; chmod "$mode" "$s/host$p"; kroot
+        kroot_refused "$p mode $mode" "$s/host$p is owned by uid [0-9]+, mode 0$mode: $rule"
+        [[ $(stat -c %a "$s/host$p") == "$mode" ]] || fail "kubelet-root: $p changed to $(stat -c %a "$s/host$p")"
+    done
+    kroot_case; echo "$s/host$p" >>"$s/not-root"; chmod 2755 "$s/host$p"; kroot
+    kroot_refused "$p not root-owned" "$s/host$p is owned by uid 4711, mode 2755: $rule"
+done
+# A chown that does not take: refused after it.
+kroot_case; touch "$s/chown-noop"; kroot
+if ((rc == 0)) || ! grep -qE -- "$kr is owned by uid 4711, mode 0755: $rule" "$t/err"; then
+    fail "kubelet-root: a chown that does not take: exit $rc, said '$(tail -1 "$t/err")'"
+fi
+# The root a link or not there: refused, and the link's target not changed.
+kroot_case; rmdir "$kr"; mkdir -m 775 "$s/kr"; ln -s "$s/kr" "$kr"; kroot
+kroot_refused "the root a link" "$kr is not a directory, or is a symbolic link" "$s/kr"
+kroot_case; rmdir "$kr"; kroot
+kroot_refused "no root" "$kr is not a directory, or is a symbolic link" ""
 
 # --- kubeadm.sh uninstall, with sudo recording instead of running ---
 
@@ -405,20 +503,36 @@ extract_from() {
 # The pkgs.k8s.io source: refreshed alone, removed once the packages are held (or the install
 # fails), and nothing fetched when they already are; host_prereqs drops a leftover one before
 # the system's refresh, and applies only its own sysctls.
+# The fake host's kubelet root ($a/host/var/lib/kubelet) is as upstream's package ships it, 0775.
 apt_case() {
     a=$t/apt.$((n += 1))
-    mkdir -p "$a"
+    mkdir -p "$a" "$a/host/var/lib/kubelet"
+    chmod 755 "$a/host" "$a/host/var" "$a/host/var/lib"
+    chmod 775 "$a/host/var/lib/kubelet"
     printf '#!/bin/sh\necho "Kubernetes v1.35.0"\n' >"$a/kubelet"
     chmod +x "$a/kubelet"
     rc=0
     (
         # shellcheck source=/dev/null
-        source <(for f in install_kubernetes kubernetes_held host_prereqs; do extract_from "$guest/kubeadm.sh" "$f"; done |
-            sed "s#/usr/bin/kubelet#$a/kubelet#g")
+        source <(for f in install_kubernetes kubernetes_held host_prereqs trusted_dir tighten_kubelet_root install_all server agent; do
+            extract_from "$guest/kubeadm.sh" "$f"
+        done | sed "s#/usr/bin/kubelet#$a/kubelet#g")
         log() { :; }
         die() { echo "$*" >&2; exit 1; }
         sudo() {
             echo "sudo $*" >>"$a/calls"
+            # test, stat and chmod run on the fake host; any other path tests false. The join
+            # file holds a token.
+            case $1 in
+                test | stat | chmod)
+                    if [[ ${*: -1} == "$a"/* ]]; then
+                        "$@"
+                        return
+                    fi
+                    [[ $1 != test ]] || return 1
+                    ;;
+                cat) [[ $2 != "$join_file" ]] || { echo "abcdef.0123456789abcdef sha256:$(printf '%064d' 3)"; return; } ;;
+            esac
             [[ ! -e $a/update-fails || $* != *"apt-get update"* ]] || return 100
             # A kill while the packages install.
             [[ ! -e $a/install-killed || $* != *"apt-get install"* ]] || kill -TERM "$BASHPID"
@@ -446,6 +560,9 @@ apt_case() {
         keyring=/etc/apt/keyrings/flaminio-kubernetes.gpg packages=(kubeadm kubelet kubectl cri-tools kubernetes-cni)
         # shellcheck disable=SC2034
         KUBERNETES_VERSION=v1.35.0 KUBERNETES_CNI_VERSION=1.8.0 KUBERNETES_APT_KEY_FPR=DE15B14486CD377B9E876E1A234654DA9A296436
+        # shellcheck disable=SC2034
+        host_root=$a/host root_uid=$(id -u) admin=/etc/kubernetes/admin.conf join_file=/run/flaminio-kubeadm-join \
+            cri=unix:///run/containerd/containerd.sock ip4='^[0-9.]+$'
         eval "$1"
     ) 2>"$a/err" || rc=$?
 }
@@ -499,6 +616,34 @@ apt_case host_prereqs
 if ! grep -qx 'sudo sysctl --quiet -p /etc/sysctl.d/90-flaminio-k8s.conf' "$a/calls" || grep -q 'sysctl.*--system' "$a/calls"; then
     fail "host_prereqs: sysctl $(grep sysctl "$a/calls")"
 fi
+
+# The kubelet root tightened on every install: after a fresh one (the package sets its mode)
+# and when the packages are already held (a rerun, or an upgrade done by hand); and in server
+# and agent before kubeadm init and join (79-U7b-K-19).
+kr_chmod() { apt_at "sudo chmod go-w -- $a/host/var/lib/kubelet"; }
+for pre in true installed; do
+    held=$([[ $pre == installed ]] && echo "held" || echo "not held")
+    apt_case "$pre; install_kubernetes"
+    if ((rc != 0)); then
+        fail "install_kubernetes, $held: exit $rc ($(tail -1 "$a/err"))"
+    elif (($(kr_chmod) == 0 || $(kr_chmod) < $(apt_at "sudo apt-mark hold"))) ||
+        (($(apt_at "sudo chown root:root -- $a/host/var/lib/kubelet") == 0)) ||
+        [[ $(stat -c %a "$a/host/var/lib/kubelet") != 755 ]]; then
+        fail "install_kubernetes, $held: the kubelet root not tightened after the install ($(grep -E 'chmod|chown' "$a/calls" | tr '\n' ';'))"
+    fi
+    for role in server:init agent:join; do
+        apt_case "valid_pins() { :; }; no_k3s() { :; }; install_containerd() { :; }; valid_node() { :; }; init_config() { :; }
+            k() { [[ \$* != *jsonpath* ]] || echo '[\"--use-service-account-credentials=true\"]'; }
+            NODE_NAME=fl-a NODE_IP=10.77.0.1 SERVER_IP=10.77.0.3 CONTAINERD_VERSION=2.3.8 RUNC_VERSION=v1.5.3
+            $pre; ${role%:*}"
+        kadm=$(apt_at "sudo kubeadm ${role#*:}")
+        if ((rc != 0)); then
+            fail "kubeadm.sh ${role%:*}, $held: exit $rc ($(tail -1 "$a/err"))"
+        elif ((kadm == 0 || $(kr_chmod) == 0 || $(kr_chmod) > kadm)); then
+            fail "kubeadm.sh ${role%:*}, $held: the kubelet root not tightened before kubeadm ${role#*:} ($(tr '\n' ';' <"$a/calls"))"
+        fi
+    done
+done
 
 # The iptables filter: Kubernetes', the CNI plugins' and flannel's rules go; wg0's and
 # partition.sh's stay.
@@ -624,6 +769,7 @@ run_on_vm() {
         "kubeadm.sh token") cat "$w/token" ;;
         "kubeadm.sh agent") [[ ! -e $w/agent-fails-$vm ]] ;;
         "kubeadm.sh mounts") [[ ! -e $w/mounted-$vm ]] ;;
+        "kubeadm.sh kubelet-root") [[ ! -e $w/kubelet-root-fails-$vm ]] ;;
         "kubelet-inventory.sh write") echo "{}" ;;
     esac
 }
@@ -736,6 +882,20 @@ for v in v1.35.0+k3s1 v1.35.1 v1.36.5+k3s1 ""; do
     run "k8s inventory: Node reports '$v'" 1 'echo "$v" >"$w/version"; cmd_k8s inventory'
     called "kubelet-inventory.sh" no
 done
+# Each data node's kubelet root tightened before its inventory is written, by k8s up and by
+# k8s inventory (79-U7b-K-19); a refusal there writes no inventory for that node.
+for c in up inventory; do
+    run "k8s $c" 0 'cmd_k8s $c'
+    for vm in fl-a fl-b; do
+        root_=$(at "run_on_vm $vm kubeadm.sh kubelet-root")
+        ((root_ > 0 && root_ < $(at "run_on_vm $vm kubelet-inventory.sh write"))) ||
+            fail "k8s $c: $vm's kubelet root not tightened before its inventory"
+    done
+done
+rm -f "$LOCAL_STATE_DIR"/csi-install/inventory-*.json
+run "k8s inventory: fl-b's kubelet root refused" 1 'touch "$w/kubelet-root-fails-fl-b"; cmd_k8s inventory'
+called "kubelet-inventory.sh write ENV NODE_NAME=fl-b" no
+[[ ! -e $LOCAL_STATE_DIR/csi-install/inventory-fl-b.json ]] || fail "k8s inventory: fl-b's kubelet root refused, but its inventory written"
 
 # The install: the check passes before anything is applied, then the policy, then the driver.
 run "csi install" 0 'python3() { rec "check $*"; }; csi_install docker.io/flaminio/csi:dev-1'

@@ -396,7 +396,7 @@ k8s-down: ## Stop the kubelet, its pods and containerd on every VM (keeps the cl
 k8s-status: ## containerd and kubelet on each VM, nodes and pods
 	$(LAB) k8s status
 
-k8s-inventory: ## Verify fl-a's and fl-b's kubelet (exactly upstream v1.35.0) and write /etc/flaminio/kubelet-inventory.json
+k8s-inventory: ## Tighten fl-a's and fl-b's kubelet root (root:root, go-w), verify their kubelet (exactly upstream v1.35.0) and write /etc/flaminio/kubelet-inventory.json
 	$(LAB) k8s inventory
 
 k8s-smoke: ## Pods on fl-a and fl-b through a service over the overlay; Pod Security enforced; the witness takes no pods
