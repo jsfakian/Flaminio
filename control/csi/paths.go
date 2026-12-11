@@ -111,6 +111,24 @@ func stateOverlapsVolumes(root, state string) bool {
 	return false
 }
 
+// socketPathConflict refuses a CSI socket path that is not canonical, or whose directory is
+// at, above or below the private state, or at or above the kubelet root (so "/"), or overlaps
+// a volume path subtree. The sidecars share that directory, so it must never reach the state
+// (79-U7b-F-1); checkSocketDir checks the opened directory.
+func socketPathConflict(root, state, socket string) error {
+	if err := canonicalCSIPath(socket); err != nil {
+		return fmt.Errorf("socket: %w", err)
+	}
+	dir := filepath.Dir(socket)
+	if beneath(dir, state) || beneath(state, dir) {
+		return errors.New("socket directory is at, above or below the private state")
+	}
+	if stateOverlapsVolumes(root, dir) {
+		return errors.New("socket directory overlaps the kubelet root or a volume path subtree")
+	}
+	return nil
+}
+
 func safePathComponent(s string) bool {
 	return s != "" && s != "." && s != ".." && len(s) <= 255 && !strings.ContainsAny(s, "/\\") && strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) < 0
 }

@@ -16,3 +16,4 @@ func (*qualifiedSession) pinVolumePath(string, string, volumePathKind, bool) (*p
 func duplicateFile(*os.File) (*os.File, error)      { return nil, errLinuxPaths }
 func readKubeletInventory(string) ([]byte, error)   { return nil, errLinuxPaths }
 func (*pathBootstrap) checkProfileResources() error { return errLinuxPaths }
+func (*pathBootstrap) checkSocketDir(string) error  { return errLinuxPaths }

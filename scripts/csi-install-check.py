@@ -11,7 +11,8 @@ the policy's own installation. It rejects:
   defaults aside), any match condition, a binding that does not Deny in every namespace, or a
   missing parameter ConfigMap;
 - a competing writer exemption: a malformed, duplicate or wildcard entry, one in
-  flaminio-system, or one naming the node plugin's own identity;
+  flaminio-system, one naming the node plugin's own identity, or an exempt agent's Pod or
+  workload with a Bidirectional mount;
 - an overlapping hostPath manager: any Pod or workload, exempt or not, with a hostPath at,
   above or below the kubelet root, or a non-canonical hostPath; an exempt agent's hostPath of
   /proc (or below it), /sys, /run, /var/run, /var or /var/lib;
@@ -21,7 +22,12 @@ the policy's own installation. It rejects:
 - a pre-existing tenant Pod or workload the policy would deny (privileged, hostPID,
   SYS_ADMIN/SYS_PTRACE/ALL, hostPath, Bidirectional), in any container class. Only a Pod
   annotated kubernetes.io/config.mirror with a controller owner reference to its own Node is a
-  mirror Pod, exempt from these;
+  mirror Pod, exempt from these but Bidirectional, which only the node plugin may use;
+- a node DaemonSet or node plugin Pod through which anything but the node plugin's kubelet
+  root mount reaches the node state (its --node-state-dir, by default
+  /var/lib/kubelet/plugins/csi.flaminio.io/node-state): a sidecar or other container with a
+  hostPath at, above or below it, or the node plugin with such a hostPath beside its kubelet
+  root (79-U7b-F-1);
 - a node DaemonSet whose flaminio-csi container does not run `<program> node` with flags only
   (Go's flag package stops at "--" and at the first non-flag word, and the plugin refuses to
   start with anything left), does not pass exactly one --kubelet-root among those flags, or
@@ -54,6 +60,9 @@ POLICY = "flaminio-csi-node-paths"
 NAMESPACE = "flaminio-system"
 NODE_SA = "flaminio-csi-node"
 NODE_CONTAINER = "flaminio-csi"
+# The node plugin's defaults (control/cmd/flaminio-csi/main.go).
+DEFAULT_KUBELET_ROOT = "/var/lib/kubelet"
+DEFAULT_NODE_STATE = "/var/lib/kubelet/plugins/csi.flaminio.io/node-state"
 PARAMS = "flaminio-csi-admission"
 CAPS = {"SYS_ADMIN", "CAP_SYS_ADMIN", "SYS_PTRACE", "CAP_SYS_PTRACE", "ALL", "CAP_ALL"}
 LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
@@ -223,22 +232,22 @@ def node_plugin(item, ds_uid=None):
     return False
 
 
-def kubelet_root_args(daemonset):
-    """The --kubelet-root values the node DaemonSet's flaminio-csi container passes and the
-    words Go's flag package would leave unread, or None without that container. The argv is
-    command + args: the program, the mode, then the flags, read exactly as Go's flag package
-    reads them (-name or --name, with = or as the next word, since every node flag takes a
-    value), stopping at "--" (consumed) and at the first non-flag word. Without a command the
-    program and mode come from the image, so nothing is read and everything is left over."""
-    spec = next(pod_specs(daemonset))[0]
+def node_flags(spec):
+    """The flags the node plugin's flaminio-csi container in a Pod spec passes, as a dict of
+    each flag's values in order, and the words Go's flag package would leave unread; None
+    without that container. The argv is command + args: the program, the mode, then the flags,
+    read exactly as Go's flag package reads them (-name or --name, with = or as the next word,
+    since every node flag takes a value), stopping at "--" (consumed) and at the first non-flag
+    word. Without a command the program and mode come from the image, so nothing is read and
+    everything is left over."""
     containers = [c for c in spec.get("containers") or [] if c.get("name") == NODE_CONTAINER]
     if len(containers) != 1:
         return None
     command = [str(w) for w in containers[0].get("command") or []]
     words = command + [str(w) for w in containers[0].get("args") or []]
     if not command or len(words) < 2 or words[1] != "node":
-        return [], words
-    values, i = [], 2
+        return {}, words
+    values, i = {}, 2
     while i < len(words):
         w = words[i]
         if len(w) < 2 or w[0] != "-":
@@ -251,9 +260,41 @@ def kubelet_root_args(daemonset):
             value = words[i + 1] if i + 1 < len(words) else None
             i += 1
         i += 1
-        if name == "kubelet-root":
-            values.append(value)
+        values.setdefault(name, []).append(value)
     return values, words[i:]
+
+
+def node_state_errors(spec, what):
+    """79-U7b-F-1: the node state (the last --node-state-dir, as Go's flag package keeps it,
+    or its default, also without a single flaminio-csi container) is reached only through a hostPath above it in the flaminio-csi container
+    (the kubelet root's). No other container in any class mounts a hostPath at, above or below
+    it (the sidecars mount only the socket directory beside it), and flaminio-csi mounts no
+    hostPath at or below it, a separate mount of the state. A hostPath that is not canonical
+    counts as overlapping."""
+    flags = node_flags(spec) or ({}, [])
+    state = (flags[0].get("node-state-dir") or [DEFAULT_NODE_STATE])[-1]
+    if not isinstance(state, str) or not canonical(state):
+        return [f"{what}: --node-state-dir {state!r} is not a canonical absolute path"]
+    paths = {v.get("name"): (v.get("hostPath") or {}).get("path") for v in spec.get("volumes") or [] if "hostPath" in v}
+    errors = []
+    for cls in CONTAINER_CLASSES:
+        for c in spec.get(cls) or []:
+            plugin = cls == "containers" and c.get("name") == NODE_CONTAINER
+            for m in c.get("volumeMounts") or []:
+                path = paths.get(m.get("name"))
+                if path is None:
+                    continue
+                if not isinstance(path, str) or not canonical(path):
+                    bad = True
+                elif plugin:
+                    bad = path == state or path.startswith(state + "/")
+                else:
+                    bad = overlaps(path, state)
+                if bad:
+                    who = "the node plugin" if plugin else f"{cls} {c.get('name')!r}"
+                    where = "at or below" if plugin else "at, above or below"
+                    errors.append(f"{what}: {who} mounts hostPath {path!r}, {where} the node state {state!r}")
+    return errors
 
 
 def match_constraints_errors(spec):
@@ -310,9 +351,13 @@ def tenant_violations(spec):
                 out.append(f"privileged {cls}")
             if any(str(a).upper() in CAPS for a in (sc.get("capabilities") or {}).get("add") or []):
                 out.append(f"SYS_ADMIN/SYS_PTRACE/ALL in {cls}")
-            if any(m.get("mountPropagation") == "Bidirectional" for m in c.get("volumeMounts") or []):
-                out.append(f"Bidirectional mount in {cls}")
     return out
+
+
+def bidirectional_classes(spec):
+    """The container classes of a Pod spec with a Bidirectional mount, each once."""
+    return [cls for cls in CONTAINER_CLASSES
+            if any(m.get("mountPropagation") == "Bidirectional" for c in spec.get(cls) or [] for m in c.get("volumeMounts") or [])]
 
 
 def check(items, shipped):
@@ -377,9 +422,10 @@ def check(items, shipped):
     else:
         ds_uid = (daemonsets[0].get("metadata") or {}).get("uid")
     if len(daemonsets) == 1:
-        roots = kubelet_root_args(daemonsets[0])
+        roots = node_flags(next(pod_specs(daemonsets[0]))[0])
         if roots is not None:
-            roots, unread = roots
+            flags, unread = roots
+            roots = flags.get("kubelet-root", [])
             if unread:
                 errors.append(f"DaemonSet {NAMESPACE}/{NODE_SA} {NODE_CONTAINER} container is not '<program> node' and flags only: "
                               f"Go's flag package leaves {unread!r} unread, and the node plugin refuses to start")
@@ -396,10 +442,17 @@ def check(items, shipped):
         if node_plugin(item, ds_uid):
             if (item.get("spec") or {}).get("ephemeralContainers"):
                 errors.append(f"{what}: an ephemeral container in the node plugin's Pod")
+            for spec, _ in pod_specs(item):
+                errors.extend(node_state_errors(spec, what))
             continue
         for spec, pod_meta in pod_specs(item):
             mirror = mirror_pod(item, spec, pod_meta)
             identity = f"{meta.get('namespace')}/{spec.get('serviceAccountName') or 'default'}"
+            # Only the node plugin may use Bidirectional propagation: not a mirror Pod, not an
+            # exempt agent (79-U7b-F-2).
+            for cls in bidirectional_classes(spec):
+                kind = "competing writer exemption: " if identity in exempt else ""
+                errors.append(f"{kind}{what}: Bidirectional mount in {cls} outside the node plugin")
             if identity == f"{NAMESPACE}/{NODE_SA}":
                 errors.append(f"{what} uses the node plugin's service account")
             for v in spec.get("volumes") or []:

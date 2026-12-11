@@ -49,6 +49,19 @@ The node plugin also needs the in-cluster API (its service account reads its Nod
 `deploy/csi/rbac.yaml`). `--node-id` must be the Kubernetes Node's name; the DaemonSet passes
 `spec.nodeName`.
 
+**The CSI socket moves** from `/var/lib/kubelet/plugins/csi.flaminio.io/csi.sock` to its own
+directory, `/var/lib/kubelet/plugins/csi.flaminio.io/socket/csi.sock` (decision 79-U7b-F-1). Only
+that directory is mounted, as `/csi`, in the node plugin and in its registrar and liveness-probe
+sidecars; `--node-state-dir` beside it is reached only through the plugin's kubelet-root
+mount, so the sidecars cannot reach the state. The plugin refuses to start unless the socket's
+directory is root-owned, writable only by root, neither at, above nor below `--node-state-dir`,
+and holds nothing but its socket. The registrar registers the new path when the DaemonSet's
+Pods are recreated, and the kubelet re-registers the driver there; nothing else changes for
+the kubelet. The old socket file in the plugin directory is left over and unused: once the
+rollout is done, remove it on each node with `sudo rm
+/var/lib/kubelet/plugins/csi.flaminio.io/csi.sock` (that one socket file only, never the
+directory).
+
 ## The kubelet inventory
 
 Each node has one file, `/etc/flaminio/kubelet-inventory.json`, written by an administrator
@@ -198,14 +211,19 @@ for i in json.load(sys.stdin)["items"]:
       Each file may hold one object, a `List`, or several objects printed back to back, as
       `kubectl` prints them; the check reads any of these. Fix everything it reports. It rejects a competing writer exemption, a hostPath manager
       at, above or below the kubelet root, other users of the node identity, pre-existing
-      tenant violations and a node DaemonSet whose `--kubelet-root` differs from `kubeletRoot`.
+      tenant violations, a Bidirectional mount anywhere but in the node plugin (exempt agents
+      and mirror Pods included), a node DaemonSet whose `--kubelet-root` differs from
+      `kubeletRoot`, and one whose sidecars mount a hostPath at, above or below
+      `--node-state-dir` or whose plugin mounts the state through a separate hostPath.
    4. `kubectl apply -f deploy/csi/admission.yaml`.
 
    **What cannot coexist with the policy:** an exemption never permits a hostPath at `/`,
    `/proc` or below it, `/sys`, `/run`, `/var/run`, `/var`, `/var/lib`, or at, above or below the
-   kubelet root (79-U7a-R2-4). Workloads that need those, such as other CSI node plugins and
-   node-exporter-style agents, cannot run on a cluster with this policy. Tenants can no longer
-   run privileged containers, hostPID, `SYS_ADMIN`/`SYS_PTRACE`/`ALL`, hostPath volumes or
+   kubelet root (79-U7a-R2-4), nor Bidirectional mount propagation, which only the Flaminio
+   node plugin may use (79-U7b-F-2; mirror Pods neither). Workloads that need those, such as
+   other CSI node plugins, node-exporter-style agents and mount agents that propagate mounts
+   back to the host, cannot run on a cluster with this policy. Tenants can no longer run
+   privileged containers, hostPID, `SYS_ADMIN`/`SYS_PTRACE`/`ALL`, hostPath volumes or
    Bidirectional mounts, in any container class.
 
    **Deleting or breaking the ConfigMap `flaminio-system/flaminio-csi-admission` denies all Pod
@@ -220,8 +238,8 @@ for i in json.load(sys.stdin)["items"]:
    remove the policy as above and do not use it there. A node's Pod stuck in
    `ContainerCreating` whose events show the hostPath type check failing for
    `/etc/flaminio/kubelet-inventory.json` has no inventory: write it (above). A node plugin
-   that starts and exits names its refusal in its log (profile, inventory, kubelet version,
-   identity, propagation).
+   that starts and exits names its refusal in its log (paths, socket directory, profile,
+   inventory, kubelet version, identity, propagation).
 9. **Check the live installation:** rerun step 7.3's commands with the installed objects in
    place of the planned ones:
 

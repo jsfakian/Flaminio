@@ -1020,7 +1020,7 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
   bootstrap). The deployment's inventory is `/etc/flaminio/kubelet-inventory.json`, a read-only
   hostPath file at the same path. `--node-id` stays the one node name: the metadata node, the
   inventory's `node` and the Kubernetes Node (the DaemonSet passes `spec.nodeName`).
-- **79-U7b-4 (state directory mount):** the design's "mount the plugin directory separately at
+- **79-U7b-4 (state directory mount; superseded by 79-U7b-F-1):** the design's "mount the plugin directory separately at
   that host path" is met through the kubelet root's mount, which already shows
   `/var/lib/kubelet/plugins/csi.flaminio.io/node-state` at its host path; no second hostPath is
   added. A hostPath mounted inside the Bidirectional kubelet root mount would be created under a
@@ -1218,7 +1218,7 @@ Where the design and the bullets above are silent, U7b takes the narrowest fail-
   text. No controller manager creates the default service accounts, so the harness creates
   those the Pods use, and a `flaminio-csi-node` service account in the tenant namespace so the
   other-namespace forgery reaches the policy.
-- **79-U7b-L-6 (Bidirectional):** the API refuses Bidirectional propagation in an
+- **79-U7b-L-6 (Bidirectional; amended by 79-U7b-F-2):** the API refuses Bidirectional propagation in an
   unprivileged container before admission ("Bidirectional mount propagation is available only
   to privileged containers"), and a case shows it. A Bidirectional case is therefore a
   privileged container with a Bidirectional mount, denied with the privileged message, which
@@ -1419,7 +1419,7 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
 
 ### Admission harness review fixes
 
-- **79-U7b-L-11 (derived policy):** the harness builds, from `kubectl apply --dry-run=client -o
+- **79-U7b-L-11 (derived policy; superseded by 79-U7b-F-2, which removes it):** the harness builds, from `kubectl apply --dry-run=client -o
   json` of the shipped admission.yaml, a throwaway policy, binding and ConfigMap named
   `flaminio-admission-test-derived`, with empty exemptions and without exactly the privileged
   validation (it refuses to build otherwise). Its Pods run as the exempt agent
@@ -1431,7 +1431,7 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   (checked). Amends L-6: on v1.35.0 the API refuses Bidirectional in an unprivileged container
   before admission, and the privileged validation denies a privileged one first, so the shipped
   cases are named "privileged + Bidirectional denied (privileged message)".
-- **79-U7b-L-12 (exempt agents and Bidirectional):** the shipped policy holds an exempt system
+- **79-U7b-L-12 (exempt agents and Bidirectional; superseded by 79-U7b-F-2):** the shipped policy holds an exempt system
   mount agent to its hostPath rules only, not to the privileged, capability or Bidirectional
   rules. The orchestrator reads the cleanup appendix ("forbidding tenant Pods with privileged …
   and forbidding mountPropagation Bidirectional"; "trusted system mount agents must have
@@ -1463,3 +1463,61 @@ v1.35.0 through kubeadm, so its storage nodes qualify for the `kubernetes-v1.35.
   binary carries that file capability; the exec fails otherwise); the guard test whitelists the
   harness's docker subcommands and checks each call names only the run's objects or the pinned
   images. Run: 124 cases, 124 ok.
+
+## Socket directory and Bidirectional fixes (U7b, at the user's instruction)
+
+The user asked for proper fixes of the two residuals 79-U7b-4 and 79-U7b-L-12 left open.
+
+- **79-U7b-F-1 (socket directory beside the state; supersedes 79-U7b-4):** the node
+  DaemonSet's `/csi` is now the hostPath `/var/lib/kubelet/plugins/csi.flaminio.io/socket`
+  (volume `socket-dir`, `DirectoryOrCreate`), mounted at `/csi` in the node plugin, the
+  registrar and the liveness probe; the registrar's `--kubelet-registration-path` is
+  `/var/lib/kubelet/plugins/csi.flaminio.io/socket/csi.sock`, and every `--csi-address` and
+  `--endpoint` stays `/csi/csi.sock`. `--node-state-dir` keeps the design's default,
+  `/var/lib/kubelet/plugins/csi.flaminio.io/node-state`, reached only through the kubelet
+  root's Bidirectional mount (no hostPath nested in it, for 79-U7b-4's reason), so the sidecars
+  no longer reach the state. In Go, `newNode` checks the socket right after the bootstrap,
+  before the profile and the API, and refuses (`node socket: …`, releasing the bootstrap): an
+  endpoint other than `unix:///path`; by path (`socketPathConflict`) a socket that is not
+  canonical or whose directory is at, above or below the state, at or above the kubelet root
+  (so `/`) or overlaps a volume subtree; and on the opened directory (`checkSocketDir`, which
+  reaches it as `openTrustedDirectory` does: root-owned, not writable by group or others, no
+  links) anything not disjoint from the state. The directory is a separate mount at another
+  path in the plugin's namespace, so paths alone cannot show that: `socketDirDisjoint`
+  refuses a directory with the state's or its `profiles` directory's device and inode (the
+  store admits no other directory below the state, `scanState`) and one holding anything but
+  its socket (a socket left by a previous start), since every directory above the state holds
+  an entry on the way to it. The install check (`scripts/csi-install-check.py`) reads the last
+  `--node-state-dir` (as Go's flag package keeps it; the default without one or without a
+  single flaminio-csi container) and refuses, on the node DaemonSet and its Pods, any other
+  container in any class mounting a hostPath at, above or below it, the node plugin mounting a
+  hostPath at or below it, and a non-canonical hostPath in either. The upgrade notes say the
+  socket moves, the registrar and kubelet re-register it when the Pods are recreated, and the
+  old `csi.sock` in the plugin directory may be removed by hand. Tests: `TestSocketPathConflict`
+  and `TestSocketDirDisjoint` (unprivileged), `TestRootPathsSocketDirTrustAndPlace` and the
+  socket refusals of `TestRootNewNodeRefusalsReleaseTheBootstrap` (root, `make csi-mount-test`),
+  the install-check cases (sidecars at the plugin directory, the state, `profiles`, the kubelet
+  root, `/var`, `/`, a non-canonical path, an init container, a moved and a repeated
+  `--node-state-dir`, the plugin's separate state hostPath at its host path and elsewhere) and
+  the shipped driver.yaml's layout (`TestRootPathsSocketDirTrustAndPlace` joins
+  `csi-mount-test`'s required tests). Each rule's test fails with the rule removed (checked; the
+  root tests in an unprivileged user-namespace chroot, `make csi-mount-test` runs them as
+  root).
+- **79-U7b-F-2 (Bidirectional for the node plugin only; supersedes 79-U7b-L-12 and L-11,
+  amends L-6):** the contract's "forbidding mountPropagation Bidirectional" is read as general,
+  not only for tenants. The policy's validation is `variables.nodePod ||
+  !variables.bidirectional`: every Pod but the node plugin's, exempt system mount agents and
+  mirror Pods included, in containers, init containers and ephemeral containers, is denied with
+  "Bidirectional mount propagation is not allowed". The validation keeps its place after the
+  privileged one and before the agent path rules, so a tenant still reports the privileged
+  message (L-6) and an exempt agent with a Bidirectional hostPath at `/var/lib/kubelet` reports
+  the Bidirectional one. The install check refuses a Bidirectional mount in any Pod or workload
+  but the node plugin's: an exempt agent's as a competing writer exemption, a mirror Pod's and
+  a tenant's as a violation. The admission harness drops the derived policy (L-11), since the
+  shipped validation is now directly reachable: an exempt agent's privileged + Bidirectional
+  hostPath at `/run/flannel` and at `/var/lib/kubelet`, and its privileged + Bidirectional
+  container, init container and ephemeral container, are denied with the Bidirectional
+  message; a privileged agent container and ephemeral container without it are allowed; a
+  mirror Pod with a Bidirectional mount is denied from its node. Run: 126 cases, 126 ok; with
+  the old tenant-only expression the six Bidirectional denials fail (checked), as does the
+  install-check test's check of the shipped expression.

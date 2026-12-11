@@ -126,3 +126,25 @@ func TestBeneathAndStatePlacement(t *testing.T) {
 		t.Error("kubelet root / accepted")
 	}
 }
+
+// 79-U7b-F-1: the socket is an entry of a directory that is neither "/" nor at, above or
+// below the private state, nor overlapping the kubelet root or a volume path subtree.
+func TestSocketPathConflict(t *testing.T) {
+	root := "/var/lib/kubelet"
+	state := root + "/plugins/csi.flaminio.io/node-state"
+	for _, socket := range []string{"/csi/csi.sock", root + "/plugins/csi.flaminio.io/socket/csi.sock", "/run/flaminio-csi/csi.sock"} {
+		if err := socketPathConflict(root, state, socket); err != nil {
+			t.Errorf("socket %q refused: %v", socket, err)
+		}
+	}
+	for _, socket := range []string{
+		root + "/plugins/csi.flaminio.io/csi.sock", // The plugin directory: the state's parent.
+		state + "/csi.sock", state + "/profiles/csi.sock", root + "/plugins/csi.sock", root + "/csi.sock", "/var/lib/csi.sock",
+		root + "/pods/x/csi.sock", root + "/plugins/kubernetes.io/csi/csi.sock", "/csi.sock", "/", "",
+		"csi/csi.sock", "/csi/./csi.sock", "/csi/csi.sock/", "/csi//csi.sock", "/csi/csi\n.sock",
+	} {
+		if err := socketPathConflict(root, state, socket); err == nil {
+			t.Errorf("socket %q accepted", socket)
+		}
+	}
+}

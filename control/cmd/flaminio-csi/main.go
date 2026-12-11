@@ -105,7 +105,7 @@ func run(args []string) error {
 	}
 	dataplane := csi.ControlSocket{Path: *control}
 	node, err := csi.NewNode(ctx, csi.NodeConfig{
-		NodeID: *nodeID, KubeletRoot: *kubeletRoot, NodeStateDir: *stateDir,
+		NodeID: *nodeID, KubeletRoot: *kubeletRoot, NodeStateDir: *stateDir, Endpoint: *endpoint,
 		KubeletProfile: *kubeletProfile, KubeletInventory: *inventory,
 		Meta: meta, Dataplane: dataplane, Kube: kube,
 	})

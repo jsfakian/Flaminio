@@ -154,6 +154,72 @@ func TestUnqualifiedPathMutationAndBootstrapRefusal(t *testing.T) {
 	}
 }
 
+// 79-U7b-F-1: the socket directory the sidecars share is neither the state nor below or
+// above it: not the state or its profiles directory (by identity: an empty profiles
+// directory passes the contents rule), and holding nothing but a socket left by a previous
+// start, so no directory above the state (which holds the way to it) passes.
+func TestSocketDirDisjoint(t *testing.T) {
+	dir := t.TempDir()
+	plugin := filepath.Join(dir, "csi.flaminio.io")
+	state := filepath.Join(plugin, "node-state")
+	sockets := filepath.Join(plugin, "socket")
+	for _, d := range []string{filepath.Join(state, stateProfilesDir), sockets} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(path string) *os.File {
+		t.Helper()
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	st := open(state)
+	check := func(path string) error {
+		t.Helper()
+		return socketDirDisjoint(open(path), st, "csi.sock")
+	}
+	if err := check(sockets); err != nil {
+		t.Fatalf("empty socket directory refused: %v", err)
+	}
+	if err := unix.Mknod(filepath.Join(sockets, "csi.sock"), unix.S_IFSOCK|0o600, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(sockets); err != nil {
+		t.Fatalf("socket directory with a previous start's socket refused: %v", err)
+	}
+	for name, path := range map[string]string{
+		"the state": state, "the empty profiles directory": filepath.Join(state, stateProfilesDir),
+		"the plugin directory (the state's parent)": plugin, "the state's grandparent": dir,
+	} {
+		if err := check(path); err == nil {
+			t.Errorf("%s accepted as the socket directory", name)
+		}
+	}
+	other := filepath.Join(dir, "other")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, setup := range map[string]func(string) error{
+		"a regular file named csi.sock": func(p string) error { return os.WriteFile(filepath.Join(p, "csi.sock"), nil, 0o600) },
+		"a directory named csi.sock":    func(p string) error { return os.Mkdir(filepath.Join(p, "csi.sock"), 0o700) },
+		"another entry":                 func(p string) error { return os.WriteFile(filepath.Join(p, "lock"), nil, 0o600) },
+		"the socket and another entry": func(p string) error {
+			return errors.Join(unix.Mknod(filepath.Join(p, "csi.sock"), unix.S_IFSOCK|0o600, 0), os.Mkdir(filepath.Join(p, "node-state"), 0o700))
+		},
+	} {
+		if err := errors.Join(os.RemoveAll(other), os.Mkdir(other, 0o700), setup(other)); err != nil {
+			t.Fatal(err)
+		}
+		if err := check(other); err == nil {
+			t.Errorf("socket directory holding %s accepted", name)
+		}
+	}
+}
+
 // These root-only components use ordinary files/FDs/flock, never mounts, loops or
 // existing kubelet paths. Qualification is synthetic; bootstrap trust checks run.
 func rootPathFixture(t *testing.T) (string, string, string) {
@@ -483,6 +549,68 @@ func TestRootPathsRefuseSymlinksTypesAndWritableAncestors(t *testing.T) {
 				t.Fatalf("effect followed ancestor link %v", err)
 			}
 		})
+	}
+}
+
+// 79-U7b-F-1: checkSocketDir pins a trusted socket directory beside the state: the plugin
+// directory (the pre-F-1 layout), a directory writable by group or others, one reached
+// through a link and a closed bootstrap are refused; with FLAMINIO_CSI_ROOT_LOOP_TEST=1 also
+// the empty profiles directory bound elsewhere, which only its identity gives away.
+func TestRootPathsSocketDirTrustAndPlace(t *testing.T) {
+	dir, root, state := rootPathFixture(t)
+	b, err := acquirePathBootstrap(root, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	sockets := filepath.Join(dir, "socket")
+	writable := filepath.Join(dir, "writable")
+	for _, d := range []string{sockets, writable, filepath.Join(state, stateProfilesDir)} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(writable, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sockets, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.checkSocketDir(filepath.Join(sockets, "csi.sock")); err != nil {
+		t.Fatalf("trusted socket directory refused: %v", err)
+	}
+	for name, socket := range map[string]string{
+		"the plugin directory":   filepath.Join(filepath.Dir(state), "csi.sock"),
+		"a writable directory":   filepath.Join(writable, "csi.sock"),
+		"a link to a directory":  filepath.Join(dir, "link", "csi.sock"),
+		"the profiles directory": filepath.Join(state, stateProfilesDir, "csi.sock"),
+	} {
+		if err := b.checkSocketDir(socket); err == nil {
+			t.Errorf("%s accepted as the socket directory", name)
+		}
+	}
+	if os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") == "1" {
+		bound := filepath.Join(dir, "bound")
+		if err := os.Mkdir(bound, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mount(filepath.Join(state, stateProfilesDir), bound, "", unix.MS_BIND, ""); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := unix.Unmount(bound, unix.UMOUNT_NOFOLLOW); err != nil {
+				t.Errorf("unmount own bind %s: %v", bound, err)
+			}
+		})
+		if err := b.checkSocketDir(filepath.Join(bound, "csi.sock")); err == nil {
+			t.Error("the empty profiles directory bound elsewhere accepted as the socket directory")
+		}
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.checkSocketDir(filepath.Join(sockets, "csi.sock")); err == nil {
+		t.Error("closed bootstrap checked a socket directory")
 	}
 }
 

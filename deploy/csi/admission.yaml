@@ -1,10 +1,12 @@
 # Flaminio CSI node: the fail-closed admission policy that keeps the kubelet the only external
 # writer of the CSI volume paths (docs/issues/79/kubelet-cleanup-contract.md, "Paths and
 # deployment enforcement"). In every namespace it denies tenant Pods with a privileged
-# container, hostPID, the SYS_ADMIN or SYS_PTRACE capability (or ALL), any hostPath volume or a
-# Bidirectional mount, in containers, init containers and ephemeral containers alike.
+# container, hostPID, the SYS_ADMIN or SYS_PTRACE capability (or ALL) or any hostPath volume,
+# and every Pod but the node plugin's (below) with a Bidirectional mount, in containers, init
+# containers and ephemeral containers alike: mirror Pods and exempt agents may not use it
+# either.
 #
-# Exempt are only:
+# Exempt from the tenant rules are only:
 # - Pods of the DaemonSet flaminio-system/flaminio-csi-node with its service account, created
 #   by the DaemonSet controller (kube-controller-manager's daemon-set-controller service
 #   account, or kube-controller-manager itself without --use-service-account-credentials);
@@ -14,8 +16,9 @@
 # - mirror Pods, which the kubelet creates for its static Pods (a reflection; nothing runs).
 # - trusted system mount agents, each an explicit audited "namespace/serviceaccount" entry in
 #   the ConfigMap below (never in flaminio-system). They still may not use a hostPath at, above
-#   or below the kubelet root, nor /, /proc (or below it), /sys, /run, /var/run, /var or /var/lib.
-#   So workloads that need those (other CSI node plugins, node-exporter-style agents) cannot
+#   or below the kubelet root, nor /, /proc (or below it), /sys, /run, /var/run, /var or /var/lib,
+#   nor Bidirectional propagation. So workloads that need those (other CSI node plugins,
+#   node-exporter-style agents, mount agents that propagate mounts back to the host) cannot
 #   coexist with this policy.
 #
 # The DaemonSet controller's identities above are fixed in the policy, not parameters. On a
@@ -121,7 +124,8 @@ spec:
       message: privileged containers are not allowed
     - expression: "!variables.tenant || !variables.capabilities"
       message: the SYS_ADMIN, SYS_PTRACE and ALL capabilities are not allowed
-    - expression: "!variables.tenant || !variables.bidirectional"
+    # Not only tenants: every Pod but the node plugin's, mirror Pods and exempt agents too.
+    - expression: "variables.nodePod || !variables.bidirectional"
       message: Bidirectional mount propagation is not allowed
     # The kubelet root a system agent is checked against must itself be canonical: absolute,
     # not /, no trailing slash, no empty, . or .. component.

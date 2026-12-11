@@ -393,8 +393,13 @@ func newStartupFixture(t *testing.T) *startupFixture {
 	dir, root, state := rootPathFixture(t)
 	f := &startupFixture{t: t, dir: dir, root: root, state: state, inv: filepath.Join(dir, "kubelet-inventory.json")}
 	f.inventory("a", root)
+	// The socket directory the sidecars share, beside the state (79-U7b-F-1).
+	if err := os.Mkdir(filepath.Join(dir, "socket"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	f.cfg = NodeConfig{NodeID: "a", KubeletRoot: root, NodeStateDir: state, KubeletProfile: kubeletProfile135,
-		KubeletInventory: f.inv, Meta: &Meta{}, Dataplane: ControlSocket{Path: filepath.Join(dir, "node.sock")}}
+		KubeletInventory: f.inv, Meta: &Meta{}, Dataplane: ControlSocket{Path: filepath.Join(dir, "node.sock")},
+		Endpoint: "unix://" + filepath.Join(dir, "socket", "csi.sock")}
 	return f
 }
 
@@ -459,6 +464,33 @@ func TestRootNewNodeRefusalsReleaseTheBootstrap(t *testing.T) {
 		f.released(x.name)
 	}
 	f.inventory("a", f.root)
+
+	// 79-U7b-F-1: a socket directory the sidecars would share with the state is refused
+	// after the bootstrap, before the profile and the API: the plugin directory (the
+	// pre-F-1 layout), one holding something other than the socket, and an endpoint that is
+	// not unix:///path.
+	extra := filepath.Join(f.dir, "socket-extra")
+	if err := errors.Join(os.Mkdir(extra, 0o755), os.WriteFile(filepath.Join(extra, "lock"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	for name, endpoint := range map[string]string{
+		"the plugin directory":        "unix://" + filepath.Join(filepath.Dir(f.state), "csi.sock"),
+		"a directory holding a file":  "unix://" + filepath.Join(extra, "csi.sock"),
+		"an endpoint other than unix": "tcp://127.0.0.1:10000",
+	} {
+		c := f.cfg
+		c.Endpoint = endpoint
+		api := qualifyingKube()
+		n, err := newNode(ctx, c, api)
+		closeStartedNode(t, n)
+		if err == nil || n != nil || !strings.HasPrefix(err.Error(), "node socket: ") {
+			t.Fatalf("%s: %v %v", name, n, err)
+		}
+		if len(api.gets) != 0 || api.selfCalls != 0 {
+			t.Fatalf("%s: refused before the API but called it: %v %d", name, api.gets, api.selfCalls)
+		}
+		f.released(name)
+	}
 
 	if os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") != "1" {
 		t.Skip("live-API refusals need a shared bind mount: set FLAMINIO_CSI_ROOT_LOOP_TEST=1 too")

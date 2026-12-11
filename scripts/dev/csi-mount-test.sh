@@ -47,6 +47,7 @@ REQUIRED_TESTS=(
     TestHostMounterRootLoopIdentityComparisons
     TestRootPathsCreatePinAndOriginalWitness
     TestRootPathsRefuseSymlinksTypesAndWritableAncestors
+    TestRootPathsSocketDirTrustAndPlace
     TestRootStateStoreUsesBootstrapLockAndRefusesAfterClose
 )
 RUN='^(TestRoot|TestHostMounterRoot)'

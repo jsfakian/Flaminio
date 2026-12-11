@@ -38,6 +38,10 @@ type NodeConfig struct {
 	NodeID                           string
 	KubeletRoot, NodeStateDir        string
 	KubeletProfile, KubeletInventory string
+	// Endpoint is the CSI endpoint (unix:///path) Serve listens on. The registrar and
+	// liveness-probe sidecars share its directory, which must be disjoint from the private
+	// state (79-U7b-F-1).
+	Endpoint string
 	// Meta authenticates as the node's agent (.../node/<node>/agent).
 	Meta      *Meta
 	Dataplane ControlSocket
@@ -47,10 +51,11 @@ type NodeConfig struct {
 
 // NewNode is the node plugin's only production constructor. Before any listener exists it
 // acquires the path bootstrap (the pinned kubelet root, the private state directory and its
-// lifetime flock), qualifies the kubelet profile against the inventory and the live API,
-// opens the durable owner state store and builds the lifecycle. Any refusal releases what it
-// acquired and is an error: there is no legacy lifecycle to fall back to. The bootstrap and
-// the store stay open for the life of the process.
+// lifetime flock), checks the socket directory against that state, qualifies the kubelet
+// profile against the inventory and the live API, opens the durable owner state store and
+// builds the lifecycle. Any refusal releases what it acquired and is an error: there is no
+// legacy lifecycle to fall back to. The bootstrap and the store stay open for the life of
+// the process.
 func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	if cfg.Meta == nil || cfg.Kube == nil {
 		return nil, errors.New("node plugin requires the metadata service and the Kubernetes API")
@@ -62,6 +67,13 @@ func newNode(ctx context.Context, cfg NodeConfig, api kubeAPI) (*Node, error) {
 	b, err := acquirePathBootstrap(cfg.KubeletRoot, cfg.NodeStateDir)
 	if err != nil {
 		return nil, fmt.Errorf("node paths: %w", err)
+	}
+	socket, err := endpointPath(cfg.Endpoint)
+	if err == nil {
+		err = b.checkSocketDir(socket)
+	}
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("node socket: %w", err), b.Close())
 	}
 	// qualifyKubeletProfile closes the bootstrap on any refusal.
 	s, err := qualifyKubeletProfile(ctx, b, kubeletProfileConfig{Profile: cfg.KubeletProfile, Node: cfg.NodeID, Inventory: cfg.KubeletInventory}, api)

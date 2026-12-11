@@ -2,8 +2,10 @@
 # Checks issue #79's CSI node path ownership deployment: the shipped admission policy and node
 # RBAC (deploy/csi/), and scripts/csi-install-check.py on disposable fixtures: a good
 # installation passes; a competing writer exemption, an overlapping hostPath manager, another
-# user of the node identity, a pre-existing tenant violation, a weakened policy and a node
-# DaemonSet whose --kubelet-root differs from the policy's kubeletRoot fail.
+# user of the node identity, a pre-existing tenant violation, a Bidirectional mount outside the
+# node plugin, a weakened policy, a node DaemonSet whose --kubelet-root differs from the
+# policy's kubeletRoot and one through which anything but the node plugin's kubelet root mount
+# reaches the node state fail.
 # Standard library only: the validator reads the shipped YAML itself, cross-checked here with
 # PyYAML when it is installed (the run says which).
 # Run by `make lint`.
@@ -28,10 +30,12 @@ for want in 'failurePolicy: Fail' 'validationActions: [Deny]' 'parameterNotFound
     if grep -qF -- "$want" "$adm"; then ok "admission.yaml has $want"; else fail "admission.yaml lacks $want"; fi
 done
 # The node plugin's Pods are exempt only as the DaemonSet controller creates them, and never
-# for an ephemeral container; exempt agents keep off host trees that reach the kubelet root,
-# and the kubelet root they are checked against is canonical (79-U7a-R1).
+# for an ephemeral container; only they may use Bidirectional propagation (79-U7b-F-2);
+# exempt agents keep off host trees that reach the kubelet root, and the kubelet root they are
+# checked against is canonical (79-U7a-R1).
 for want in "request.operation != 'CREATE'" "'system:serviceaccount:kube-system:daemon-set-controller', 'system:kube-controller-manager']" \
     "!(has(request.subResource) && request.subResource == 'ephemeralcontainers')" \
+    'expression: "variables.nodePod || !variables.bidirectional"' \
     "!(v.hostPath.path in ['/proc', '/sys', '/run', '/var/run', '/var', '/var/lib']) && !v.hostPath.path.startsWith('/proc/')" \
     "!variables.systemAgent || (variables.kubeletRoot.startsWith('/') && variables.kubeletRoot != '/'"; do
     if grep -qF -- "$want" "$adm"; then ok "admission.yaml has $want"; else fail "admission.yaml lacks $want"; fi
@@ -320,6 +324,60 @@ for path in /proc /proc/1/root /sys /run /var/run /var /var/lib; do
     workloads "$node_ds" "$node_pod" "$w"
     expect FAIL "exempt agent with host tree $path" "competing writer exemption: DaemonSet kube-system/kube-proxy mounts"
 done
+# Only the node plugin may use Bidirectional propagation (79-U7b-F-2): not an exempt agent, in
+# any container class, and not a mirror Pod.
+bidir='"volumeMounts": [{"name": "x", "mountPath": "/x", "mountPropagation": "Bidirectional"}]'
+for cls in containers initContainers ephemeralContainers; do
+    spec='"containers": [{"name": "c"}], "'"$cls"'": [{"name": "b", "securityContext": {"privileged": true}, '"$bidir"'}]'
+    [ "$cls" != containers ] || spec='"containers": [{"name": "b", "securityContext": {"privileged": true}, '"$bidir"'}]'
+    w='{"kind": "Pod", "metadata": {"name": "proxy", "namespace": "kube-system"}, "spec": {"serviceAccountName": "kube-proxy",
+      "volumes": [{"name": "x", "hostPath": {"path": "/run/xtables.lock"}}], '"$spec"'}}'
+    workloads "$node_ds" "$node_pod" "$w"
+    expect FAIL "exempt agent with a Bidirectional mount in $cls" "competing writer exemption: Pod kube-system/proxy: Bidirectional mount in $cls"
+done
+w=${mirror/'"securityContext": {"privileged": true}}'/'"securityContext": {"privileged": true}, "volumeMounts": [{"name": "e", "mountPath": "/e", "mountPropagation": "Bidirectional"}]}'}
+workloads "$node_ds" "$node_pod" "$w"
+expect FAIL "mirror Pod with a Bidirectional mount" "Pod kube-system/static-a: Bidirectional mount in containers outside the node plugin"
+workloads "$node_ds" "$node_pod"
+
+# The node state is reached only through the node plugin's kubelet root mount (79-U7b-F-1):
+# no sidecar of the node DaemonSet or its Pods mounts a hostPath at, above or below it, and the
+# node plugin mounts none at or below it. --node-state-dir defaults as the plugin's does.
+sidecar_ds() { # sidecar_ds HOSTPATH [CLASS]: the node DaemonSet with a sidecar mounting HOSTPATH
+    local vol='{"name": "s", "hostPath": {"path": "'"$1"'"}}' side='{"name": "registrar", "volumeMounts": [{"name": "s", "mountPath": "/csi"}]}'
+    node_ds_side=${node_ds/'"volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}]'/'"volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}, '"$vol"']'}
+    if [ "${2:-containers}" = containers ]; then
+        node_ds_side=${node_ds_side/'"containers": [{"name": "flaminio-csi"'/'"containers": ['"$side"', {"name": "flaminio-csi"'}
+    else
+        node_ds_side=${node_ds_side/'"containers": [{"name": "flaminio-csi"'/'"'"$2"'": ['"$side"'], "containers": [{"name": "flaminio-csi"'}
+    fi
+}
+sidecar_ds /var/lib/kubelet/plugins/csi.flaminio.io/socket
+workloads "$node_ds_side" "$node_pod"
+expect PASS "a sidecar mounting the socket directory beside the state"
+for path in /var/lib/kubelet/plugins/csi.flaminio.io /var/lib/kubelet/plugins/csi.flaminio.io/node-state \
+    /var/lib/kubelet/plugins/csi.flaminio.io/node-state/profiles /var/lib/kubelet /var / /var/lib/kubelet/./plugins; do
+    sidecar_ds "$path"
+    workloads "$node_ds_side" "$node_pod"
+    expect FAIL "a sidecar mounting hostPath $path" "DaemonSet flaminio-system/flaminio-csi-node: containers 'registrar' mounts hostPath '$path'"
+done
+sidecar_ds /var/lib/kubelet/plugins/csi.flaminio.io initContainers
+workloads "$node_ds_side" "$node_pod"
+expect FAIL "an init container mounting the plugin directory" "initContainers 'registrar' mounts hostPath"
+sidecar_ds /var/lib/kubelet/plugins/csi.flaminio.io
+workloads "${node_ds_side/'"--kubelet-root=/var/lib/kubelet"'/'"--kubelet-root=/var/lib/kubelet", "--node-state-dir=/var/lib/flaminio/state"'}" "$node_pod"
+expect PASS "a sidecar beside a --node-state-dir elsewhere"
+workloads "${node_ds_side/'"--kubelet-root=/var/lib/kubelet"'/'"--kubelet-root=/var/lib/kubelet", "--node-state-dir=/var/lib/flaminio/state", "--node-state-dir=/var/lib/kubelet/plugins/csi.flaminio.io/s"'}" "$node_pod"
+expect FAIL "the last --node-state-dir is the one Go keeps" "mounts hostPath '/var/lib/kubelet/plugins/csi.flaminio.io', at, above or below the node state '/var/lib/kubelet/plugins/csi.flaminio.io/s'"
+w=${node_pod/'"containers": [{"name": "c"}]'/'"containers": [{"name": "c", "volumeMounts": [{"name": "k", "mountPath": "/k"}]}]'}
+workloads "$node_ds" "$w"
+expect FAIL "a node plugin Pod whose other container mounts the kubelet root" "Pod flaminio-system/flaminio-csi-node-x: containers 'c' mounts hostPath '/var/lib/kubelet'"
+for path in /var/lib/kubelet/plugins/csi.flaminio.io/node-state /var/lib/kubelet/plugins/csi.flaminio.io/node-state/profiles; do
+    w=${node_ds/'"volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}]'/'"volumes": [{"name": "k", "hostPath": {"path": "/var/lib/kubelet"}}, {"name": "s", "hostPath": {"path": "'"$path"'"}}]'}
+    w=${w/'"mountPropagation": "Bidirectional"}]'/'"mountPropagation": "Bidirectional"}, {"name": "s", "mountPath": "/state"}]'}
+    workloads "$w" "$node_pod"
+    expect FAIL "the node plugin mounting $path as a separate hostPath" "the node plugin mounts hostPath '$path', at or below the node state"
+done
 workloads "$node_ds" "$node_pod"
 
 # Exemption entries: malformed shapes and the node plugin's own identity.
@@ -582,7 +640,7 @@ kv = vols.get(km.get("name"), {}).get("hostPath", {})
 (ok if km.get("mountPropagation") == "Bidirectional" and kv.get("path") == kroot and kv.get("type") == "Directory" else fail)(
     "the kubelet root is a Bidirectional hostPath at its host path")
 nested = [p for p in mounts if kroot and p.startswith(kroot + "/")]
-(fail if nested else ok)(f"no mount nested in the Bidirectional kubelet root (79-U7b-4): {nested}")
+(fail if nested else ok)(f"no mount nested in the Bidirectional kubelet root (79-U7b-F-1): {nested}")
 (ok if (c.get("securityContext") or {}).get("privileged") is True else fail)("the node plugin is privileged")
 (ok if pod.get("serviceAccountName") == "flaminio-csi-node" else fail)("node DaemonSet runs as flaminio-csi-node")
 sa = find(rbac, "ServiceAccount", "flaminio-csi-node", "flaminio-system")
@@ -590,9 +648,17 @@ crb = find(rbac, "ClusterRoleBinding", "flaminio-csi-node")
 (ok if sa and crb and crb["subjects"] == [{"kind": "ServiceAccount", "name": "flaminio-csi-node", "namespace": "flaminio-system"}]
      and crb["roleRef"]["name"] == "flaminio-csi-node" else fail)("rbac.yaml defines and binds the node service account the DaemonSet uses")
 reg = [x for x in pod["containers"] if x["name"] == "node-driver-registrar"]
-pd = vols.get("plugin-dir", {}).get("hostPath", {}).get("path")
-(ok if reg and f"--kubelet-registration-path={pd}/csi.sock" in reg[0]["args"] and pd == f"{kroot}/plugins/csi.flaminio.io" else fail)(
-    "the registrar registers the plugin directory's socket under the kubelet root")
+pd = vols.get("socket-dir", {}).get("hostPath", {}).get("path")
+(ok if reg and f"--kubelet-registration-path={pd}/csi.sock" in reg[0]["args"] and pd == f"{kroot}/plugins/csi.flaminio.io/socket" else fail)(
+    "the registrar registers the socket directory's socket under the kubelet root")
+# 79-U7b-F-1: the plugin and its sidecars share only the socket directory, beside the state.
+shared = {c["name"]: [m for m in c.get("volumeMounts", []) if m["name"] == "socket-dir"] for c in pod["containers"]}
+(ok if all(v == [{"name": "socket-dir", "mountPath": "/csi"}] for v in shared.values()) and len(shared) == 3 else fail)(
+    f"the plugin and both sidecars mount the socket directory at /csi: {shared}")
+(ok if pd and sd and pd != sd and not sd.startswith(pd + "/") and not pd.startswith(sd + "/") else fail)(
+    f"the socket directory {pd!r} and --node-state-dir {sd!r} are disjoint")
+(ok if c.get("args", [None])[0] == "--endpoint=unix:///csi/csi.sock" and all("--csi-address=/csi/csi.sock" in x.get("args", []) for x in pod["containers"][1:]) else fail)(
+    "the plugin serves, and the sidecars reach, /csi/csi.sock")
 
 def check(name, admission, driver, live, want_rc, want="", stream=False):
     for f, docs in (("admission.json", admission), ("driver.json", driver), ("live.json", live)):
@@ -630,6 +696,30 @@ n4["spec"]["template"]["spec"]["containers"][0]["args"] = [a if not a.startswith
                                                            for a in n4["spec"]["template"]["spec"]["containers"][0]["args"]]
 check("pre-install check refuses a rendered driver whose --kubelet-root differs", adm, d4, live, 1, "differs from the ConfigMap's kubeletRoot")
 check("pre-install check refuses it printed back to back", adm, d4, live, 1, "differs from the ConfigMap's kubeletRoot", stream=True)
+# 79-U7b-F-1: the pre-F-1 layout, where the sidecars' /csi is the plugin directory above the
+# state; a sidecar mounting the kubelet root; the node plugin mounting the state through a
+# separate hostPath, at its host path (nested in the Bidirectional kubelet root) or elsewhere.
+def node_variant(change):
+    d = copy.deepcopy(drv)
+    change(find(d, "DaemonSet", "flaminio-csi-node", "flaminio-system")["spec"]["template"]["spec"])
+    return d
+def old_layout(s):
+    next(v for v in s["volumes"] if v["name"] == "socket-dir")["hostPath"]["path"] = "/var/lib/kubelet/plugins/csi.flaminio.io"
+check("pre-install check refuses sidecars sharing the plugin directory above the state", adm, node_variant(old_layout), live, 1,
+      "containers 'node-driver-registrar' mounts hostPath '/var/lib/kubelet/plugins/csi.flaminio.io', at, above or below the node state")
+def probe_root(s):
+    next(x for x in s["containers"] if x["name"] == "liveness-probe")["volumeMounts"].append({"name": "kubelet-dir", "mountPath": "/k"})
+check("pre-install check refuses a sidecar mounting the kubelet root", adm, node_variant(probe_root), live, 1, "containers 'liveness-probe' mounts hostPath '/var/lib/kubelet'")
+for mount_path in ("/var/lib/kubelet/plugins/csi.flaminio.io/node-state", "/state"):
+    def nested(s, mount_path=mount_path):
+        s["volumes"].append({"name": "node-state", "hostPath": {"path": "/var/lib/kubelet/plugins/csi.flaminio.io/node-state", "type": "DirectoryOrCreate"}})
+        s["containers"][0]["volumeMounts"].append({"name": "node-state", "mountPath": mount_path})
+    check(f"pre-install check refuses the node plugin mounting the state as a separate hostPath at {mount_path}", adm, node_variant(nested), live, 1,
+          "the node plugin mounts hostPath '/var/lib/kubelet/plugins/csi.flaminio.io/node-state', at or below the node state")
+def moved_state(s):
+    s["containers"][0]["args"] = [a for a in s["containers"][0]["args"] if not a.startswith("--node-state-dir=")] + ["--node-state-dir=/var/lib/kubelet/plugins_registry/x"]
+check("pre-install check follows --node-state-dir: the registrar then mounts its parent", adm, node_variant(moved_state), live, 1,
+      "containers 'node-driver-registrar' mounts hostPath '/var/lib/kubelet/plugins_registry', at, above or below the node state '/var/lib/kubelet/plugins_registry/x'")
 # Upgrade order: with the old driver still installed (its DaemonSet and Pods live), the
 # check fails until step 3 removes it.
 old_ds = copy.deepcopy(ds)

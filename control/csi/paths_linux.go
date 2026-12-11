@@ -267,6 +267,86 @@ func (b *pathBootstrap) checkProfileResourcesWith(read func(*pathBootstrap) (Mou
 	return errors.New("kubelet root mount is missing from the mount table")
 }
 
+// checkSocketDir refuses the CSI socket's directory unless it is disjoint from the private
+// state (79-U7b-F-1): the registrar and liveness-probe sidecars mount it, and must not reach
+// the state through it. Paths alone cannot show that (the directory is a separate mount, at
+// another path in this namespace), so beyond socketPathConflict the opened directory must be
+// trusted (root-owned, not writable by group or others, reached without links) and
+// socketDirDisjoint must hold.
+func (b *pathBootstrap) checkSocketDir(socket string) error {
+	if err := socketPathConflict(b.rootPath, b.statePath, socket); err != nil {
+		return err
+	}
+	b.mu.Lock() // Against a concurrent Close; a closed bootstrap's state fails its stat.
+	defer b.mu.Unlock()
+	dir, err := openTrustedDirectory(filepath.Dir(socket), false)
+	if err != nil {
+		return fmt.Errorf("socket directory: %w", err)
+	}
+	defer dir.Close()
+	return socketDirDisjoint(dir, b.state, filepath.Base(socket))
+}
+
+// socketDirDisjoint requires dir to be neither the state directory nor below or above it.
+// It is not the state nor its profiles directory (by device and inode; the store admits no
+// other directory below the state, scanState), and it holds nothing but at most the socket
+// itself, a socket left by a previous start: every directory above the state holds an entry
+// on the way to it.
+func socketDirDisjoint(dir, state *os.File, socket string) error {
+	var d unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &d); err != nil {
+		return fmt.Errorf("stat socket directory: %w", err)
+	}
+	same := func(f *os.File) error {
+		var s unix.Stat_t
+		if err := unix.Fstat(int(f.Fd()), &s); err != nil {
+			return fmt.Errorf("stat state directory: %w", err)
+		}
+		if s.Dev == d.Dev && s.Ino == d.Ino {
+			return errors.New("socket directory is the private state or inside it")
+		}
+		return nil
+	}
+	if err := same(state); err != nil {
+		return err
+	}
+	profiles, err := openBeneath(state, stateProfilesDir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	switch {
+	case err == nil:
+		err = same(profiles)
+		if closeErr := profiles.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+	case !errors.Is(err, unix.ENOENT):
+		return err
+	}
+	list, err := openBeneath(dir, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer list.Close()
+	names, err := list.Readdirnames(2)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("list socket directory: %w", err)
+	}
+	if len(names) > 1 || (len(names) == 1 && names[0] != socket) {
+		return fmt.Errorf("socket directory holds %q: it may hold only its socket %q", names, socket)
+	}
+	if len(names) == 1 {
+		var s unix.Stat_t
+		if err := unix.Fstatat(int(dir.Fd()), socket, &s, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return fmt.Errorf("stat socket: %w", err)
+		}
+		if s.Mode&unix.S_IFMT != unix.S_IFSOCK {
+			return fmt.Errorf("socket directory's %q is not a socket", socket)
+		}
+	}
+	return nil
+}
+
 func (s *qualifiedSession) pinVolumePath(path, volume string, kind volumePathKind, create bool) (*pinnedPath, error) {
 	return s.pinVolumePathWith(path, volume, kind, create, readMountTable)
 }

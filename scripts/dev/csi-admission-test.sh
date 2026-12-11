@@ -25,9 +25,9 @@
 # It checks that the policy is accepted with no warning and type-checks with no warning (and
 # that an unbound copy with a type error does not), runs each case as a server dry run or a real
 # create against the expected allow or deny (a denial must be this policy's, with the expected
-# message), shows the Bidirectional validation through a throwaway copy without the privileged
-# one, runs the install check on the live objects, and prints an ok/FAIL table. Any FAIL or
-# setup error exits non-zero.
+# message), shows the Bidirectional validation's own denial on exempt agents and mirror Pods
+# (79-U7b-F-2), runs the install check on the live objects, and prints an ok/FAIL table. Any
+# FAIL or setup error exits non-zero.
 #
 # It refuses a remote Docker daemon (DOCKER_HOST or the current context not a unix socket). It
 # owns only the containers and the network named after its run id and its scratch directory
@@ -42,10 +42,7 @@ KUBECTL_IMAGE=registry.k8s.io/kubectl:v1.35.0@sha256:0bb95b2a450875fc8ceaea2f998
 PAUSE=registry.k8s.io/pause:3.10.1
 POLICY=flaminio-csi-node-paths
 DENIED="ValidatingAdmissionPolicy '$POLICY' with binding '$POLICY' denied request: "
-# A throwaway copy of the policy, its binding and parameters without the privileged validation,
-# and an unbound copy with a type error (the type checking's negative control).
-DERIVED=flaminio-admission-test-derived
-DERIVED_DENIED="ValidatingAdmissionPolicy '$DERIVED' with binding '$DERIVED' denied request: "
+# An unbound copy of the policy with a type error (the type checking's negative control).
 TYPEERROR=flaminio-admission-test-typeerror
 TENANT=flaminio-admission-tenant
 DSC=system:serviceaccount:kube-system:daemon-set-controller
@@ -183,29 +180,6 @@ elif cmd == "planned":
         if i.get("kind") == "ConfigMap":
             i["data"]["exemptions"] = args[1]
     json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)
-elif cmd == "derived":
-    # derived ADMISSION.json NAME: the planned policy, binding and ConfigMap under NAME, with
-    # empty exemptions and the privileged validation removed (exactly one).
-    items = values(open(args[0]).read())
-    name = args[1]
-    for i in items:
-        i["metadata"]["name"] = name
-        if i["kind"] == "ValidatingAdmissionPolicy":
-            vs = i["spec"]["validations"]
-            kept = [v for v in vs if v["message"] != "privileged containers are not allowed"]
-            if len(kept) != len(vs) - 1:
-                sys.exit("derived: not exactly one privileged validation")
-            i["spec"]["validations"] = kept
-        elif i["kind"] == "ValidatingAdmissionPolicyBinding":
-            i["spec"]["policyName"] = name
-            i["spec"]["paramRef"]["name"] = name
-        elif i["kind"] == "ConfigMap":
-            i["data"]["exemptions"] = ""
-        else:
-            sys.exit("derived: unexpected " + i["kind"])
-    if sorted(i["kind"] for i in items) != ["ConfigMap", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"]:
-        sys.exit("derived: not one policy, binding and ConfigMap")
-    json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)
 elif cmd == "typeerror":
     # typeerror ADMISSION.json NAME: the planned policy alone under NAME, with one more validation
     # that compares the boolean hostPID with a string (a type error against the Pod schema).
@@ -247,15 +221,13 @@ record() {
     fi
 }
 # matches WANT RC OUTPUT: WANT is allow, deny:MESSAGE (this policy's denial with exactly the
-# MESSAGE it reports first), derived:MESSAGE (the same of the derived policy, not this one's),
-# refuse:TEXT (refused by something other than the policy, with
+# MESSAGE it reports first), refuse:TEXT (refused by something other than the policy, with
 # TEXT), fail:TEXT (non-zero with TEXT) or ok:TEXT (zero with TEXT).
 matches() {
     local want=$1 rc=$2 out=$3
     case $want in
         allow) [[ $rc -eq 0 ]] ;;
         deny:*) [[ $rc -ne 0 && $out == *"$DENIED${want#deny:}"* ]] ;;
-        derived:*) [[ $rc -ne 0 && $out == *"$DERIVED_DENIED${want#derived:}"* && $out != *"$DENIED"* ]] ;;
         refuse:*) [[ $rc -ne 0 && $out == *"${want#refuse:}"* && $out != *"$DENIED"* ]] ;;
         fail:*) [[ $rc -ne 0 && $out == *"${want#fail:}"* ]] ;;
         ok:*) [[ $rc -eq 0 && $out == *"${want#ok:}"* ]] ;;
@@ -640,31 +612,13 @@ for f in "${features[@]}"; do
     esac
     check "$name" deny:"$(want_of "$f")" ephemeral tenant tenant "$target" "$(container debug "$f")"
 done
-# Why Bidirectional reports the privileged message: the API itself refuses Bidirectional
-# propagation in an unprivileged container, before admission.
+# Why Bidirectional reports the privileged message for a tenant: the API itself refuses
+# Bidirectional propagation in an unprivileged container, before admission, and the privileged
+# validation precedes the Bidirectional one. Exempt agents and mirror Pods reach the latter
+# (below).
 pod bidir-unprivileged tenant containers unprivilegedBidirectional >"$m/bidir-unprivileged.json"
 check "containers: unprivileged Bidirectional refused by the API's own validation" \
     refuse:"Bidirectional mount propagation is available only to privileged containers" dry tenant "$m/bidir-unprivileged.json"
-
-# --- The Bidirectional validation, through a derived policy ---------------------------------
-# A tenant cannot reach the shipped Bidirectional validation (above), so a copy of the shipped
-# policy, binding and parameters under another name, with no exemption and without the
-# privileged validation, shows that validation's own denial. Its Pods run as the exempt agent
-# with no hostPath, which the shipped policy allows (below), so only the copy denies them.
-py derived "$m/admission-planned.json" "$DERIVED" >"$m/derived.json"
-k apply -f "$m/derived.json" >/dev/null
-pod agent-plain agents containers plain node-agent >"$m/agent-plain.json"
-check "exempt agent plain Pod created (derived policy's ephemeral target)" allow k create -f "$m/agent-plain.json"
-for class in containers initContainers; do
-    n=derived-$(name_of "$class" Bidirectional)
-    pod "$n" agents "$class" Bidirectional node-agent >"$m/$n.json"
-    eventually "$class: privileged + Bidirectional denied, Bidirectional message, derived policy (privileged rule removed)" \
-        derived:"$M_BIDIR" dry tenant "$m/$n.json"
-done
-eventually "ephemeralContainers: privileged + Bidirectional denied, Bidirectional message, derived policy (privileged rule removed)" \
-    derived:"$M_BIDIR" ephemeral tenant agents agent-plain "$(container debug Bidirectional)"
-k delete -f "$m/derived.json" >/dev/null
-eventually "derived policy removed: the same Pod allowed again (shipped policy only)" allow dry tenant "$m/derived-container-bidirectional.json"
 
 # --- The node plugin's exemption and its forgeries ----------------------------------------
 py nodepod "$DS" flaminio-csi-node-n1 flaminio-system flaminio-csi-node controller >"$m/node.json"
@@ -706,6 +660,15 @@ EOF
 check "mirror Pod (hostPath /etc/ssl/certs, privileged) allowed from a node" allow dry node "$m/mirror.json"
 check "the same mirror Pod denied from a tenant" deny:"$M_HOSTPATH" dry tenant "$m/mirror.json"
 check "mirror Pod created by the node" allow kas node create -f "$m/mirror.json"
+# Not even a mirror Pod may use Bidirectional propagation (79-U7b-F-2).
+cat >"$m/mirror-bidir.json" <<EOF
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"static-bidir-n1","namespace":"kube-system",
+ "annotations":{"kubernetes.io/config.mirror":"0123456789abcdef","kubernetes.io/config.hash":"0123456789abcdef","kubernetes.io/config.source":"file"},
+ "ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"n1","uid":"$NODE_UID","controller":true}]},
+ "spec":{"nodeName":"n1","volumes":[{"name":"certs","hostPath":{"path":"/etc/ssl/certs"}}],
+ "containers":[{"name":"agent","image":"$PAUSE","securityContext":{"privileged":true},"volumeMounts":[{"name":"certs","mountPath":"/certs","mountPropagation":"Bidirectional"}]}]}}
+EOF
+check "mirror Pod with a Bidirectional mount denied from a node (Bidirectional message)" deny:"$M_BIDIR" dry node "$m/mirror-bidir.json"
 
 # --- Exempt agents ------------------------------------------------------------------------
 agentpod agent-kubelet2 node-agent /var/lib/kubelet2 >"$m/agent-kubelet2.json"
@@ -727,12 +690,27 @@ for p in /var/lib/kubelet2/../kubelet /run/flannel/..; do
     agentpod "agent-denied-$n" node-agent "$p" >"$m/agent-denied-$n.json"
     check "exempt agent at $p refused by the API's own validation" refuse:"must not contain '..'" dry admin "$m/agent-denied-$n.json"
 done
-# An exempt agent is not a tenant: the policy lets it run privileged with a Bidirectional
-# mount, and holds it only to the paths it may use.
+# Only the node plugin may use Bidirectional propagation (79-U7b-F-2). An exempt agent is not
+# a tenant, so it may run privileged, and the Bidirectional validation's own message is the
+# first it fails, in every container class; at /var/lib/kubelet too, since that validation
+# precedes the agent path rule.
+pod agent-privileged agents containers privileged node-agent >"$m/agent-privileged.json"
+check "exempt agent privileged without Bidirectional allowed" allow dry admin "$m/agent-privileged.json"
 agentpod agent-bidir-flannel node-agent /run/flannel agents bidir >"$m/agent-bidir-flannel.json"
 agentpod agent-bidir-kubelet node-agent /var/lib/kubelet agents bidir >"$m/agent-bidir-kubelet.json"
-check "exempt agent privileged + Bidirectional at /run/flannel allowed (agents are held to paths only)" allow dry admin "$m/agent-bidir-flannel.json"
-check "exempt agent privileged + Bidirectional at /var/lib/kubelet denied (agent path rule)" deny:"$M_AGENT" dry admin "$m/agent-bidir-kubelet.json"
+check "exempt agent privileged + Bidirectional hostPath at /run/flannel denied (Bidirectional message)" deny:"$M_BIDIR" dry admin "$m/agent-bidir-flannel.json"
+check "exempt agent privileged + Bidirectional hostPath at /var/lib/kubelet denied (Bidirectional message, before the agent path rule)" \
+    deny:"$M_BIDIR" dry admin "$m/agent-bidir-kubelet.json"
+for class in containers initContainers; do
+    n=agent-$(name_of "$class" Bidirectional)
+    pod "$n" agents "$class" Bidirectional node-agent >"$m/$n.json"
+    check "exempt agent $class: privileged + Bidirectional denied (Bidirectional message)" deny:"$M_BIDIR" dry admin "$m/$n.json"
+done
+pod agent-plain agents containers plain node-agent >"$m/agent-plain.json"
+check "exempt agent plain Pod created (ephemeral target)" allow k create -f "$m/agent-plain.json"
+check "exempt agent ephemeral container privileged allowed" allow ephemeral admin agents agent-plain "$(container debug privileged)"
+check "exempt agent ephemeralContainers: privileged + Bidirectional denied (Bidirectional message)" \
+    deny:"$M_BIDIR" ephemeral admin agents agent-plain "$(container debug Bidirectional)"
 agentpod agent-unlisted unlisted /run/flannel >"$m/agent-unlisted.json"
 check "unlisted service account in the agent's namespace at /run/flannel denied" deny:"$M_HOSTPATH" dry admin "$m/agent-unlisted.json"
 check "exempt agent at /var/lib/kubelet2 created" allow k create -f "$m/agent-kubelet2.json"
