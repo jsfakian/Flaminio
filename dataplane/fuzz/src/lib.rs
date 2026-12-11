@@ -228,6 +228,31 @@ pub fn target_handoff(data: &[u8]) {
     }
 }
 
+/// Verify raw tickets, then sign bounded arbitrary bodies so mutations reach every
+/// authenticated FLCI claim. A valid ticket must never become an I/O capability.
+pub fn initialization_ticket(data: &[u8]) {
+    use flaminio_net::initialization::MAX_LEN;
+
+    let _ = TOKEN_KEY.verify_initialization(data);
+    if data.len() > MAX_LEN - SIGNATURE_LEN {
+        return;
+    }
+    let mut ticket = data.to_vec();
+    ticket.extend_from_slice(TOKEN_SIGNER.sign(data).as_ref());
+    if let Ok(proof) = TOKEN_KEY.verify_initialization(&ticket) {
+        let claims = proof.claims();
+        assert!(proof.matches_operation(
+            &claims.volume,
+            claims.first_epoch,
+            claims.epoch,
+            &claims.node,
+            &claims.operation,
+            claims.profile,
+        ));
+        assert!(TOKEN_KEY.verify(&ticket).is_err());
+    }
+}
+
 /// The exact socket text decoder, including conditional-detach lifetime fields. It performs
 /// no registry access or proof verification and cannot qualify the fuzzing host.
 pub fn control_request(data: &[u8]) {
@@ -235,6 +260,31 @@ pub fn control_request(data: &[u8]) {
     if let Ok(words) = decode_control(data) {
         let canonical = format!("{}\n", words.join(" "));
         assert_eq!(decode_control(canonical.as_bytes()).unwrap(), words);
+        match words.as_slice() {
+            ["attach-operation", volume, operation, token, handoff] => {
+                assert!(flaminio_io::text::valid_volume(volume));
+                assert!(flaminio_io::text::valid_operation(operation));
+                for operand in [token, handoff] {
+                    assert!(flaminio_io::text::decode_base64url(operand).is_some());
+                }
+            }
+            ["attach-init", volume, operation, ticket, token, handoff] => {
+                assert!(flaminio_io::text::valid_volume(volume));
+                assert!(flaminio_io::text::valid_operation(operation));
+                for operand in [ticket, token, handoff] {
+                    assert!(flaminio_io::text::decode_base64url(operand).is_some());
+                }
+            }
+            [
+                "attachment-status" | "initialization-status",
+                volume,
+                operation,
+            ] => {
+                assert!(flaminio_io::text::valid_volume(volume));
+                assert!(flaminio_io::text::valid_operation(operation));
+            }
+            _ => {}
+        }
         if let ["detach-device", _, identity @ ..] = words.as_slice() {
             let decoded = Identity::parse(identity).expect("validated detach identity");
             assert_ne!(decoded.first_epoch, 0);
@@ -294,6 +344,7 @@ mod regressions {
         repl_frame,
         capability_token,
         target_handoff,
+        initialization_ticket,
         clock_contract,
         control_request,
         device_record,
@@ -368,6 +419,88 @@ mod regressions {
             || ["crash-", "timeout-", "oom-", "leak-", "minimized-from-"]
                 .iter()
                 .any(|kind| name.strip_prefix(kind).is_some_and(sha1))
+    }
+
+    #[test]
+    fn operation_control_seed_semantics() {
+        for (name, accepted) in [
+            ("seed-operation-normal", true),
+            ("seed-operation-init", true),
+            ("seed-operation-status", true),
+            ("seed-initialization-status", true),
+            ("seed-operation-bad-version", false),
+            ("seed-operation-bad-variant", false),
+            ("seed-operation-uppercase", false),
+            ("seed-operation-extra", false),
+            ("seed-operation-oversized", false),
+            ("seed-operation-padding", false),
+            ("seed-operation-unused-bits", false),
+            ("seed-operation-standard-base64", false),
+            ("seed-operation-tab", false),
+        ] {
+            let bytes = std::fs::read(path("regressions/control_request").join(name)).unwrap();
+            assert_eq!(
+                flaminio_io::text::decode_control(&bytes).is_ok(),
+                accepted,
+                "{name}"
+            );
+            super::control_request(&bytes);
+        }
+    }
+
+    /// Corpus bodies are unsigned. The same test signer used by the harness makes two
+    /// known positive seeds reach the authenticated FLCI parser; the remaining named
+    /// seeds exercise semantic rejection, rather than merely bad signatures.
+    #[test]
+    fn initialization_ticket_seed_semantics() {
+        let expected: BTreeSet<_> = [
+            "empty",
+            "seed-valid",
+            "seed-max-ids",
+            "seed-bad-id",
+            "seed-bad-profile",
+            "seed-bad-uuid-variant",
+            "seed-bad-uuid-version",
+            "seed-bad-version",
+            "seed-equal-epochs",
+            "seed-trailing",
+            "seed-truncated",
+            "seed-zero-first",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let inputs = entries(&path("regressions/initialization_ticket"));
+        let actual: BTreeSet<_> = inputs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "every committed initialization seed needs a semantic expectation"
+        );
+        for input in inputs {
+            let name = input.file_name().unwrap().to_str().unwrap();
+            let body = std::fs::read(&input).unwrap();
+            assert!(body.len() <= 298, "corpus stores bounded unsigned bodies");
+            let mut ticket = body.clone();
+            ticket.extend_from_slice(super::TOKEN_SIGNER.sign(&body).as_ref());
+            let result = super::TOKEN_KEY.verify_initialization(&ticket);
+            let accepted = matches!(name, "seed-valid" | "seed-max-ids");
+            assert_eq!(result.is_ok(), accepted, "seed {name}");
+            if let Ok(proof) = result {
+                let c = proof.claims();
+                let epoch = if name == "seed-valid" { 3 } else { u64::MAX };
+                assert_eq!((c.first_epoch, c.epoch), (1, epoch));
+                assert_eq!(c.operation, "00000000-0000-4000-8000-000000000000");
+                assert_eq!(c.profile as u8, 2);
+                let length = if name == "seed-valid" { 1 } else { 128 };
+                assert_eq!((c.volume.len(), c.node.len()), (length, length));
+                assert_eq!(ticket.len(), 106 + 2 * length);
+                assert!(super::TOKEN_KEY.verify(&ticket).is_err());
+            }
+            super::initialization_ticket(&body);
+        }
     }
 
     /// The token harness's signed inputs get past the signature check: a well-formed body,

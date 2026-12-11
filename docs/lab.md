@@ -128,6 +128,7 @@ All of it is idempotent, and everything Flaminio-specific is named or tagged `fl
 | `pki-issue` | In the VMs: keys and certificates in `/etc/flaminio/pki` (root only). On the workstation: the two lab CAs and the token key in `.lab/pki` | Delete the directories |
 | `etcd-up` | In the VMs: etcd in `/usr/local/bin`, `flaminio-etcd.service`, data in `/var/lib/flaminio-etcd` | `make etcd-down`; `lab.sh etcd wipe cluster` with `CONFIRM=yes` deletes the data |
 | `meta-up` | In the VMs: `/usr/local/bin/flaminio-meta`, `flaminio-meta.service` | `make meta-down` |
+| `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io keyring and apt pin (its apt source only while the packages install), and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
 
 `net-setup` makes the tagged rules exactly the configured set: it removes every `flaminio-lab`
 rule, then adds them again. The rules are **not persistent**: after a server reboots, run
@@ -243,7 +244,7 @@ queues and wake; a stopping entry retains its slot and held device fd until fina
 Root-only `list`, `status VOLUME` and `device-info VOLUME` inspect the entries. Device-info
 includes verified FirstEpoch, host boot UUID, process instance, attachment generation,
 device rdev and diskseq. `detach-device` compares the complete expected lifetime atomically;
-its conditional CSI cleanup client is #79's later work.
+the CSI node plugin's unstage uses it, never the name-only `detach` (#79).
 
 Direct-mode records live under root-owned mode-0700 `/run/flaminio/ublk`, protected by an
 exclusive flock. `node.sh down` refuses mounted recorded devices, stops the unit, then runs
@@ -369,7 +370,7 @@ fl-c, and `vol-confirm` refuses it.
 only when all of these hold, checked in this order:
 1. NODE is one data node, not a metadata cluster member;
 2. NODE's tombstones list the volume (otherwise there is nothing to do);
-3. nothing on NODE can sweep: no CSI plugin, no node agent, no k3s;
+3. nothing on NODE can sweep: no CSI plugin, no node agent, no kubelet or k3s;
 4. the volume is attached nowhere, and no stopped node's data plane still runs;
 5. NODE's data plane is its `flaminio-node` unit, on the disk the claim policy calls ours; then
    its replicas of the volume are deleted;
@@ -428,35 +429,99 @@ export DEMO_CP_SRC_IP=…           # this Mac as the lab hosts see it
 make demo-up && make csi-deploy && make demo-obs && make demo
 ```
 
-The day-to-day lab control plane remains fl-w (`make k8s-up` below). `make demo-up` moves the
-API to the Mac; `RESTORE_LAB_K8S=1 make demo-down` puts it back.
+The day-to-day lab control plane remains fl-w (`make k8s-up` below). The demo stays on k3s,
+whose kubelet the CSI node plugin refuses (#79): on the demo, Flaminio volumes cannot be
+staged or published. Its agents on fl-a and fl-b cannot share the VMs with the lab's kubeadm
+cluster, so run `CONFIRM=yes make k8s-uninstall` before `make demo-up`; afterwards,
+`RESTORE_LAB_K8S=1 make demo-down`, which runs `CONFIRM=yes make k8s-uninstall` (removing the
+demo's k3s agents) and then `make k8s-up`, restoring the kubeadm lab.
 
-## Kubernetes (k3s)
+## Kubernetes (upstream v1.35.0, kubeadm)
 
 ```bash
-make k8s-up                       # server on fl-w, agents on fl-a and fl-b (K3S_VERSION in lab.conf)
-make k8s-status                   # k3s per VM, nodes, pods
+make k8s-up                       # control plane on fl-w, workers fl-a and fl-b; kubelet inventories (pins in lab.conf)
+make k8s-status                   # containerd and kubelet per VM, nodes, pods
 make k8s-smoke                    # cross-node pod traffic, DNS, services, Pod Security, witness taint
+make k8s-inventory                # tighten fl-a's and fl-b's kubelet root, re-verify their kubelet, rewrite their inventories
 make kubectl ARGS='get nodes -o wide'
-make k8s-down                     # stop k3s and its pods (state kept; k8s-up starts it again)
-CONFIRM=yes make k8s-uninstall    # remove k3s and its state
+make k8s-down                     # stop the kubelet, its pods and containerd (state kept; k8s-up starts them again)
+CONFIRM=yes make k8s-uninstall    # kubeadm reset; remove Kubernetes, and any k3s, and their state
 ```
 
-Requires the overlay (`make mesh-up`). Layout:
-- **Server (control plane) on the witness fl-w.** It is tainted `NoSchedule` and labelled
-  `flaminio.io/witness=true`, so no workload, CSI node plugin included, runs where there is no
-  volume data. It uses k3s's SQLite datastore, which is separate from the metadata etcd.
-- **Agents on fl-a and fl-b**, labelled `flaminio.io/storage=true`.
+The lab runs upstream Kubernetes exactly v1.35.0, so that its storage nodes qualify for the CSI
+node plugin's only kubelet profile, `kubernetes-v1.35.0` (#79; decisions 79-U7b-K-*). Requires
+the overlay (`make mesh-up`). Layout:
+- **Control plane on the witness fl-w** (`kubeadm init`). It keeps kubeadm's `NoSchedule`
+  taint and is labelled `flaminio.io/witness=true`, so no workload, CSI node plugin included,
+  runs where there is no volume data. Its own etcd, the API server's, is a static Pod that
+  listens on 127.0.0.1:2379/2380 only, beside the metadata etcd on 10.77.0.3:2379/2380, and keeps
+  its data in `/var/lib/etcd` (the metadata etcd's is `/var/lib/flaminio-etcd`).
+- **Workers fl-a and fl-b** (`kubeadm join`, with a bootstrap token valid one hour, made for each
+  `k8s-up`, passed to each worker over ssh's stdin into a root-only file, and deleted, with the
+  one `kubeadm init` made, once the workers have joined), labelled `flaminio.io/storage=true`. Each Node's name is its VM's name, which is
+  also its Flaminio node id and the CSI node plugin's `--node-id`.
 - **Addresses:** every node address is its overlay address. The API server listens only on
   10.77.0.3:6443, and flannel's VXLAN runs over `wg0`, so pod traffic between the servers is
-  encrypted.
-- **Disabled:** Traefik, ServiceLB and local-path storage. Storage will be Flaminio's.
-- **Secrets** are encrypted at rest (`secrets-encryption`). The kubeconfig is readable by root
-  only.
-- **Version:** k3s is pinned (`K3S_VERSION`), installed by that release's own install script,
-  which verifies the binary's checksum.
+  encrypted. Pods are in 10.244.0.0/16, services in 10.96.0.0/12.
+- **Kubelet:** kubeadm's defaults: root `/var/lib/kubelet`, configuration
+  `/var/lib/kubelet/config.yaml`, the systemd cgroup driver. kube-controller-manager keeps
+  `--use-service-account-credentials=true` (checked by `k8s-up` and `csi-deploy`).
+- **The kubelet root is root-owned and writable by root only**, as the CSI node plugin requires
+  of it and of `/`, `/var` and `/var/lib` (it refuses to start otherwise: `trusted ancestor
+  "kubelet": directory must be root-owned and non-writable by group/others`). pkgs.k8s.io's
+  `kubelet_1.35.0-1.1` ships `/var/lib/kubelet` mode 0775, and each install or upgrade of the
+  package applies that again, so `scripts/guest/kubeadm.sh kubelet-root` runs `chown root:root`
+  and `chmod go-w` on it (refusing a symbolic link) on every `k8s-up`, held packages included,
+  before `kubeadm init` or `join`, and on fl-a and fl-b before each kubelet inventory. It checks
+  the parents and refuses, changing nothing, if one is not root-owned or is group- or
+  other-writable: fix that by hand. After upgrading the kubelet package by hand, run `make
+  k8s-inventory`.
+- **Secrets** are encrypted at rest (`secretbox`, a key made on fl-w in
+  `/etc/kubernetes/enc`). The admin kubeconfig, `/etc/kubernetes/admin.conf`, is readable by
+  root only.
+- **Versions and pins** (`scripts/lab.conf`): kubeadm, kubelet and kubectl `1.35.0-*` from
+  pkgs.k8s.io's v1.35 repository, held, with cri-tools and kubernetes-cni (apt checks each
+  package against the signed index; the signing key must have `KUBERNETES_APT_KEY_FPR`);
+  containerd and runc from their releases, checked against `CONTAINERD_SHA256` and
+  `RUNC_SHA256`; flannel's `kube-flannel.yml` checked against `FLANNEL_SHA256`, with one
+  checked edit (`--iface=wg0`). The control-plane images (registry.k8s.io, kubeadm's for
+  v1.35.0) and flannel's (`ghcr.io/flannel-io`, as its pinned manifest names them) are pinned
+  by tag, not by digest: the registry decides what a tag pulls.
+- **The apt key expires.** pkgs.k8s.io's signing key (`KUBERNETES_APT_KEY_FPR`) expires on
+  2026-12-29 unless the project extends it. Its source,
+  `/etc/apt/sources.list.d/flaminio-kubernetes.list`, exists only while `k8s-up` installs the
+  packages (it refreshes that source alone, then removes it), so the VMs' other `apt-get update`s
+  never read it, and a `k8s-up` on VMs whose packages are already installed and held fetches
+  nothing. After the expiry, a fresh install fails at that refresh: if the project extended the
+  key (same fingerprint), rerun `make k8s-up`, which downloads it again; if it published a new
+  key, check its fingerprint against [the Kubernetes documentation](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/)
+  and set `KUBERNETES_APT_KEY_FPR` in `scripts/lab.conf` (a decision in docs/issues/79).
+- **Kubelet inventory:** `k8s-up` (and `make k8s-inventory`, and every `csi-deploy`) checks that
+  fl-a's and fl-b's Nodes report kubelet `v1.35.0`, then runs `kubeadm.sh kubelet-root` (above)
+  and `scripts/guest/kubelet-inventory.sh` on each. It writes `/etc/flaminio/kubelet-inventory.json` (root, 0644; the
+  [upgrade notes'](upgrade/79-csi-mount-ownership.md) canonical JSON) only when the kubelet
+  root and its parents are root-owned directories that only root may write (it names the path,
+  owner and mode otherwise), the kubelet binary is exactly the upstream release's (`KUBELET_SHA256`, the SHA-256 dl.k8s.io publishes,
+  equal to the binary in `kubelet_1.35.0-1.1`), prints `Kubernetes v1.35.0`, is the kubelet
+  unit's only process, runs with `--config=/var/lib/kubelet/config.yaml` and no other kubelet
+  root, and its client certificate is `system:node:<VM>`. A copy of each is kept in
+  `.lab/csi-install/`.
+- **k3s:** `k8s-up` refuses a VM where k3s is installed (an older lab's, or the demo's agents):
+  `CONFIRM=yes make k8s-uninstall` removes it, with k3s's own uninstallers.
 
-`make kubectl` runs kubectl on fl-w and needs nothing on the workstation. For a local kubectl:
+`make k8s-uninstall` first checks every VM, read-only, and refuses before touching any while a
+Flaminio device is mounted under `/var/lib/kubelet` on one (`make csi-undeploy` first). A
+Flaminio mount published after that pre-check is caught only by that VM's own re-check, at the
+start of its uninstall. It runs
+`kubeadm reset` (its output is shown if it fails, as is a failing k3s uninstaller's), then removes what `k8s-up` installed and
+what reset leaves: the packages and their apt source, containerd, runc and their configuration,
+`/etc/kubernetes`, `/var/lib/kubelet` (the CSI node plugin's private state with it), the API
+server's `/var/lib/etcd`, containerd's images, the CNI configuration, flannel's interfaces and
+the `KUBE-`, `CNI-` and flannel iptables rules, and the kubelet inventory. It never touches the
+data disks, the metadata etcd, `flaminio-meta`, the node units, or the rest of `/etc/flaminio`.
+
+`make kubectl` runs kubectl on fl-w and needs nothing on the workstation. For a local kubectl
+(within one minor version of v1.35):
 
 ```bash
 make k8s-tunnel                   # in one terminal: 127.0.0.1:16443 -> fl-w's API server
@@ -468,12 +533,51 @@ kubectl get nodes
 
 ```bash
 make node-up                      # the data plane on fl-a and fl-b (outside Kubernetes, for now)
-make csi-deploy                   # build the image, import it on every VM, apply deploy/csi
+make csi-deploy                   # inventories, image, rbac.yaml, install check, admission policy, driver, live check
 make csi-status                   # pods, StorageClass, PVs, VolumeAttachments
 make csi-test                     # a PVC is written on one node, then verified on the other
 make csi-failover                 # refused on lab VMs (issue #82): no supported shutdown authority
 make csi-logs
+make csi-undeploy                 # the test namespace, the driver, then the admission policy
 ```
+
+**`make csi-deploy`** follows the [upgrade notes](upgrade/79-csi-mount-ownership.md)' install,
+steps 5 to 9; it stops at the first refusal, and keeps every file it checked in
+`.lab/csi-install/`:
+1. the kubelet inventories of fl-a and fl-b (`k8s inventory`, above);
+2. the identities, `rbac.yaml`, the controller's Secret, and the image imported into each node's
+   containerd (`ctr -n k8s.io images import`);
+3. kube-controller-manager runs with `--use-service-account-credentials=true` (the DaemonSet
+   controller identity the policy exempts);
+4. the system workloads recorded (`workloads-live.json`: every Pod and workload), then
+   `scripts/csi-install-check.py` on the planned `admission.yaml` (with the exemptions below) and
+   the rendered `driver.yaml`, as `kubectl apply --dry-run=client -o json` prints them, against
+   them. On a redeploy, the installed node DaemonSet and the Pods it controls are left out: the
+   planned DaemonSet replaces them;
+5. only if that passes, `admission.yaml`, then `driver.yaml`, and the rollouts;
+6. the live check: `csi-install-check.py` on the installed policy, binding, ConfigMap and
+   workloads.
+
+**Admission exemptions** (`CSI_ADMISSION_EXEMPTIONS` in `scripts/lab.conf`, audited): the lab's
+only system workloads that the policy would otherwise deny are kube-proxy
+(`kube-system/kube-proxy`: privileged, hostPaths `/run/xtables.lock` and `/lib/modules`) and
+flannel (`kube-flannel/flannel`: hostPaths `/run/flannel`, `/opt/cni/bin`, `/etc/cni/net.d`,
+`/run/xtables.lock`). The control plane's static Pods are mirror Pods, exempt as such, and none
+of their hostPaths is at, above or below `/var/lib/kubelet`. None of these uses a Bidirectional
+mount, and none may: only the Flaminio node plugin is allowed one (79-U7b-F-2). CoreDNS and every lab workload
+(`k8s-smoke`, `csi-test`, `bench-pod`, the CSI controller and failover controller) pass as
+tenants: no privilege, hostPath or Bidirectional mount. What cannot coexist with the policy
+(79-U7a-R2-4):
+- **the Longhorn comparison** (`make demo-longhorn`): its manager and CSI plugin need privileged
+  Pods and hostPaths under `/var/lib/kubelet`, `/dev` and `/proc`. It runs only on the demo's k3s
+  cluster, where the policy is not applied (and where the CSI node plugin refuses to serve);
+- **the failover controller's `manual-lockout-v1` hostPaths** (`/etc/flaminio/failover`,
+  `/var/lib/flaminio/failover-proofs`, commented out in `driver.yaml`): denied (79-U7b-5). The
+  lab keeps the default observe-only failover, and `make csi-failover` refuses anyway (#82);
+- **a data-plane Pod** (ADR 0012, proposed): the lab's data plane is the `flaminio-node`
+  systemd unit, outside Kubernetes, so nothing in the lab is affected; such a Pod would need its
+  own exemption, and its hostPaths `/dev` and `/run/flaminio` are allowed, but `/var/lib/kubelet`
+  would not be.
 
 The driver is one binary, `flaminio-csi` ([`control/csi`](../control/csi),
 [`control/failover`](../control/failover)), in three roles:
@@ -483,12 +587,26 @@ The driver is one binary, `flaminio-csi` ([`control/csi`](../control/csi),
   - Publishing makes the pod's node the volume's target; publishing again to the current
     target changes nothing.
   - Unpublishing does nothing: the next attach fences the old target.
-- **Node plugin** (a DaemonSet on fl-a and fl-b). For NodeStage it:
-  1. obtains or reuses the current daemon-bound handoff through its own agent identity;
-  2. obtains authoritative device-info, opens no-follow and checks rdev/sysfs/diskseq,
-     then repeats the complete lifetime query;
-  3. retains the checked fd through probing and ext4 formatting (only with no signature);
-  4. mounts and verifies the mounted device, leaving foreign existing mounts untouched.
+- **Node plugin** (a DaemonSet on fl-a and fl-b). Before it listens it pins `--kubelet-root`
+  and its private `--node-state-dir`, reads the node's kubelet inventory
+  (`--kubelet-inventory`, `/etc/flaminio/kubelet-inventory.json`), checks its Node's kubelet
+  version and its own identity against `--kubelet-profile=kubernetes-v1.35.0`, and opens its
+  owner records; any refusal stops it. Each RPC records its intent before an effect and checks
+  the kernel's mounts and the daemon's device lifetime before a retry or cleanup:
+  1. an operation-bound attach (`attach-operation`), recovered by `attachment-status` after a
+     lost reply, never by volume name;
+  2. authoritative device-info, a no-follow open checking rdev/sysfs/diskseq, then the complete
+     lifetime query again; the checked fd is kept through every effect;
+  3. ext4 formatting only with the metadata service's one-shot grant for a new filesystem
+     volume, through that fd;
+  4. mounts through pinned descriptors, refusing another volume's or an unrecorded mount;
+     unpublish and unstage unmount only their own recorded mount, and unstage detaches only
+     the recorded lifetime (`detach-device`).
+
+  The [#79 upgrade notes](upgrade/79-csi-mount-ownership.md) give the flags, the inventory's
+  format, the admission policy (`deploy/csi/admission.yaml`, applied after `rbac.yaml` and
+  checked with `scripts/csi-install-check.py`; `make csi-deploy` applies it, above) and the
+  requests now refused.
 
   `MaxVolumesPerNode` is the daemon's reported limit (default 8); genuine legacy discovery
   reports 1. Restart the plugin after changing the daemon's limit. An unavailable or malformed
@@ -558,6 +676,8 @@ driver.
 | `make sim` | workstation | 5 min | 20,000 simulated runs of the replication protocol (`SEEDS`), then every injected bug must be caught |
 | `make meta-interop` | workstation | 1 min | the Rust metadata client against the Go service, over mutual TLS |
 | `make check` | workstation | 10 min | all of the above, plus `make lint` |
+| `make csi-mount-test` | workstation, root (sudo) | a few minutes | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
+| `make csi-admission-test` | workstation, Docker | 1 min (after the first image pull) | the CSI node plugin's admission policy (`deploy/csi/admission.yaml`) on a real kube-apiserver v1.35.0 in Docker: each denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt agents, missing and non-canonical parameters, type checking, and `scripts/csi-install-check.py` before and after the install. Opt-in, not in `make test`, `make check` or CI; never the lab |
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
 | `make node-fault` | lab | 5–10 min | verified writes through a replica restart; ISR restored; failover |
@@ -570,7 +690,7 @@ driver.
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
-| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified |
+| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

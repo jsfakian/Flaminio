@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
 	"github.com/flaminio/flaminio/meta/testdata/geometry-interop/fixture"
@@ -59,13 +60,14 @@ func run() error {
 		return e
 	}
 	for r := 1; r <= 5; r++ {
-		v := fixture.Volume(r)
-		if e := put("/flaminio/v1/volumes/"+v.ID, v.Header); e != nil {
-			return e
-		}
-		for i, c := range v.Chunks {
-			if e := put(fmt.Sprintf("/flaminio/v1/chunks/%s/%08d", v.ID, i), c); e != nil {
+		for _, v := range []*domain.Volume{fixture.Volume(r), fixture.InitializationVolume(r)} {
+			if e := put("/flaminio/v1/volumes/"+v.ID, v.Header); e != nil {
 				return e
+			}
+			for i, c := range v.Chunks {
+				if e := put(fmt.Sprintf("/flaminio/v1/chunks/%s/%08d", v.ID, i), c); e != nil {
+					return e
+				}
 			}
 		}
 	}

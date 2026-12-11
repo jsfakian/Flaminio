@@ -56,7 +56,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -88,6 +88,18 @@ meta-interop: ## The data plane's Rust metadata client against the Go service, o
 clock-interop: ## Signed process handoffs: real Go mTLS issuer against Rust control/engine
 	CARGO=$(CARGO) bash scripts/dev/clock-handoff-interop.sh
 
+initialization-interop: ## Signed initialization tickets: real Go issuer against Rust verifier
+	@initialization_vectors_file=$$(mktemp /tmp/flaminio-initialization.XXXXXX); \
+	trap 'rm -f -- "$$initialization_vectors_file"' EXIT; \
+	FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(GO) test ./pkg/captoken -run '^TestInitializationInteropVectors$$' -count=1; \
+	cd $(DATAPLANE) && FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(CARGO) test -p flaminio-net --test initialization go_issued_initialization_credentials -- --exact --ignored
+
+csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops (#79); not in test/CI, never on lab VMs
+	bash scripts/dev/csi-mount-test.sh
+
+csi-admission-test: ## Opt-in, local Docker: the CSI admission policy on a real kube-apiserver v1.35.0 (#79); not in test/CI, never the lab
+	bash scripts/dev/csi-admission-test.sh
+
 lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellcheck, actionlint
 	cd $(DATAPLANE) && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) fmt --check
 	cd $(DATAPLANE)/fuzz && $(CARGO) clippy --all-targets --all-features -- -D warnings && $(CARGO) fmt --check
@@ -103,7 +115,11 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/node-scripts-test.sh
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
+	@bash scripts/tools/lab-kubernetes-test.sh
 	@bash scripts/tools/failover-policy-test.sh
+	@bash scripts/tools/csi-install-check-test.sh
+	@bash scripts/tools/csi-mount-test-guards-test.sh
+	@bash scripts/tools/csi-admission-test-guards-test.sh
 	$(ACTIONLINT)
 
 fmt: ## Format Rust and Go code
@@ -114,8 +130,9 @@ proto: ## Regenerate Go code from api/proto (buf and plugins run at pinned versi
 	$(BUF) lint
 	$(BUF) generate
 
-meta-vectors: ## Regenerate the metadata transition vectors from the Rust model
+meta-vectors: ## Regenerate metadata transition and initialization vectors from the Rust model
 	cd $(DATAPLANE) && $(CARGO) run -q -p flaminio-repl --example meta_vectors > ../meta/testdata/isr-vectors.jsonl
+	cd $(DATAPLANE) && $(CARGO) run -q -p flaminio-repl --example initialization_vectors > ../meta/testdata/initialization-v1.json
 
 geometry-vectors: ## Check shared volume-geometry admission vectors in Go and Rust
 	$(GO) test ./pkg/geometry -count=1
@@ -138,11 +155,11 @@ hygiene: ## Advisories/licenses, vendored source integrity, unused crates, rustd
 race: ## Go tests under the race detector, in random order, with goroutine-leak checks (COUNT=1)
 	$(GO) test -race -shuffle=on -count=$(COUNT) -timeout=$(RACE_TIMEOUT) ./...
 
-contracts: ## Generated code, metadata/geometry vectors, fuzz lockfile and Rust/Go interop
+contracts: ## Generated code, shared vectors, fuzz lockfile and Rust/Go interop
 	$(MAKE) --no-print-directory proto meta-vectors geometry-vectors
 	git diff --exit-code -- api/gen meta/testdata
 	cd $(DATAPLANE)/fuzz && $(CARGO) metadata --locked --format-version 1 >/dev/null
-	$(MAKE) --no-print-directory meta-interop clock-interop
+	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop
 
 miri: ## Miri (nightly) on the data plane's unsafe code that runs without system calls
 	cd $(DATAPLANE) && MIRIFLAGS=-Zmiri-strict-provenance $(CARGO) +$(NIGHTLY) miri test -p flaminio-uring --lib aligned::tests::
@@ -367,22 +384,25 @@ meta-status: ## Metadata service state
 meta-smoke: ## End-to-end metadata check, including the loss of one and two etcd members
 	$(LAB) meta-smoke
 
-##@ Lab: Kubernetes (k3s server on fl-w, agents on fl-a and fl-b, over the overlay)
+##@ Lab: Kubernetes (upstream v1.35.0 through kubeadm: control plane on fl-w, workers fl-a and fl-b, over the overlay)
 
-.PHONY: k8s-up k8s-down k8s-status k8s-smoke k8s-uninstall kubeconfig k8s-tunnel kubectl
-k8s-up: ## Install and start k3s (K3S_VERSION in lab.conf); writes .lab/kubeconfig
+.PHONY: k8s-up k8s-down k8s-status k8s-smoke k8s-uninstall k8s-inventory kubeconfig k8s-tunnel kubectl
+k8s-up: ## Install containerd and kubeadm/kubelet/kubectl v1.35.0 (pins in lab.conf), init, flannel, join; kubelet inventories; writes .lab/kubeconfig
 	$(LAB) k8s up
 
-k8s-down: ## Stop k3s and its pods on every VM (keeps its state)
+k8s-down: ## Stop the kubelet, its pods and containerd on every VM (keeps the cluster's state)
 	$(LAB) k8s down
 
-k8s-status: ## k3s on each VM, nodes and pods
+k8s-status: ## containerd and kubelet on each VM, nodes and pods
 	$(LAB) k8s status
+
+k8s-inventory: ## Tighten fl-a's and fl-b's kubelet root (root:root, go-w), verify their kubelet (exactly upstream v1.35.0) and write /etc/flaminio/kubelet-inventory.json
+	$(LAB) k8s inventory
 
 k8s-smoke: ## Pods on fl-a and fl-b through a service over the overlay; Pod Security enforced; the witness takes no pods
 	$(LAB) k8s smoke
 
-k8s-uninstall: ## Remove k3s and its state from every VM (CONFIRM=yes)
+k8s-uninstall: ## kubeadm reset and remove Kubernetes (and any k3s) and their state from every VM (CONFIRM=yes)
 	CONFIRM=$(CONFIRM) $(LAB) k8s uninstall
 
 kubeconfig: ## (Re)write .lab/kubeconfig for kubectl on this workstation, through k8s-tunnel
@@ -395,7 +415,7 @@ kubectl: ## kubectl on fl-w, no tunnel needed: make kubectl ARGS='get pods -A'
 	$(LAB) kubectl $(ARGS)
 
 .PHONY: csi-deploy csi-status csi-logs csi-test csi-failover csi-undeploy
-csi-deploy: ## Build the CSI driver's image, import it on fl-a and fl-b, apply deploy/csi (needs node-up)
+csi-deploy: ## Inventories, image, rbac.yaml, install check, admission.yaml, driver.yaml, live install check (needs node-up)
 	$(LAB) csi deploy
 
 csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
@@ -410,16 +430,16 @@ csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies i
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate
 	KEEP=$(KEEP) $(LAB) csi failover
 
-csi-undeploy: ## Remove the CSI driver (and the test namespace)
+csi-undeploy: ## Remove the test namespace, the CSI driver and its admission policy
 	$(LAB) csi undeploy
 
 ##@ Demo (Mac control plane + fl-a/fl-b workers; see docs/demo.md)
 
 .PHONY: demo-up demo-down demo demo-obs demo-longhorn demo-compare
-demo-up: ## Lima k3s CP on this Mac + join fl-a/fl-b (requires DEMO_CP_SRC_IP=…)
+demo-up: ## Lima k3s CP on this Mac + join fl-a/fl-b (requires DEMO_CP_SRC_IP=…; k8s-uninstall first; the CSI node plugin refuses k3s)
 	DEMO_CP_SRC_IP=$(DEMO_CP_SRC_IP) DEMO_CP_ENDPOINT=$(DEMO_CP_ENDPOINT) scripts/demo/demo-up.sh
 
-demo-down: ## Tear down demo namespaces; RESTORE_LAB_K8S=1 restores fl-w k3s; DESTROY_LIMA=1 deletes Lima
+demo-down: ## Tear down demo namespaces; RESTORE_LAB_K8S=1 then runs k8s-uninstall and k8s-up (the kubeadm lab); DESTROY_LIMA=1 deletes Lima
 	RESTORE_LAB_K8S=$(RESTORE_LAB_K8S) DESTROY_LIMA=$(DESTROY_LIMA) KEEP_MONITORING=$(KEEP_MONITORING) scripts/demo/reset.sh
 
 demo-obs: ## Prometheus + Grafana + status exporter + scoreboard (needs demo-up + helm)

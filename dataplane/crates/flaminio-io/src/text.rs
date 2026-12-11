@@ -1,6 +1,8 @@
 //! Bounded, inert control/identity/persistence decoders shared with fuzzing. Decoded values
 //! carry no verified handoff, device ownership, clock qualification or admission authority.
 
+pub use flaminio_repl::initialization::valid_operation;
+
 pub fn valid_volume(volume: &str) -> bool {
     let b = volume.as_bytes();
     (1..=128).contains(&b.len())
@@ -169,6 +171,34 @@ pub fn decode_epoch(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
+/// Canonical unpadded base64url for new operation credentials. This is bounded inert
+/// decoding only: accepting bytes supplies no signature, process or attachment authority.
+pub fn decode_base64url(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() > 4096 || text.len() % 4 == 1 {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    };
+    let mut decoded = Vec::with_capacity(text.len() * 3 / 4);
+    for group in text.as_bytes().chunks(4) {
+        let mut bits = 0u32;
+        for (index, &byte) in group.iter().enumerate() {
+            bits |= u32::from(digit(byte)?) << (18 - index * 6);
+        }
+        if (group.len() == 2 && bits & 0xffff != 0) || (group.len() == 3 && bits & 0xff != 0) {
+            return None;
+        }
+        decoded.extend_from_slice(&bits.to_be_bytes()[1..group.len()]);
+    }
+    Some(decoded)
+}
+
 /// Decode one bounded socket command. This validates text and arity only; attach proof
 /// verification, fresh clock observations and registry admission remain with the caller.
 pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
@@ -178,17 +208,43 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
     let line = std::str::from_utf8(bytes).map_err(|_| "non-UTF8 command")?;
     let words: Vec<_> = line.split_whitespace().collect();
     let command = words.first().copied().unwrap_or_default();
-    let names_volume = ["attach", "detach", "detach-device", "delete", "device-info"]
-        .contains(&command)
+    let operation_command = [
+        "attach-operation",
+        "attachment-status",
+        "attach-init",
+        "initialization-status",
+    ]
+    .contains(&command);
+    let names_volume = [
+        "attach",
+        "attach-operation",
+        "attachment-status",
+        "attach-init",
+        "initialization-status",
+        "detach",
+        "detach-device",
+        "delete",
+        "device-info",
+    ]
+    .contains(&command)
         || (command == "status" && words.len() > 1);
+    // Malformed operation operands may contain credentials in shifted positions. Never
+    // echo an unverified operand or an unknown command when reporting parser errors.
     let error = |message: &str| match words.get(1) {
-        Some(volume) if names_volume => format!("{volume}: {message}"),
+        Some(volume) if names_volume && !operation_command && valid_volume(volume) => {
+            format!("{volume}: {message}")
+        }
         _ => message.to_string(),
     };
     if !bytes.ends_with(b"\n") {
         return Err(error("unterminated or oversized command"));
     }
-    if line[..line.len() - 1].contains(['\n', '\r', '\0']) {
+    if line[..line.len() - 1].contains(['\n', '\r', '\0'])
+        || (operation_command
+            && !bytes[..bytes.len() - 1]
+                .iter()
+                .all(|byte| (b' '..=b'~').contains(byte)))
+    {
         return Err(error("invalid command bytes"));
     }
     if command.is_empty() {
@@ -200,6 +256,19 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
     let valid = match words.as_slice() {
         ["clock-status" | "attach-challenge" | "list" | "status"] => true,
         ["detach" | "delete" | "device-info" | "status", _] => true,
+        ["attachment-status" | "initialization-status", _, operation] => valid_operation(operation),
+        ["attach-operation", _, operation, token, handoff] => {
+            valid_operation(operation)
+                && [token, handoff]
+                    .iter()
+                    .all(|text| decode_base64url(text).is_some())
+        }
+        ["attach-init", _, operation, ticket, token, handoff] => {
+            valid_operation(operation)
+                && [ticket, token, handoff]
+                    .iter()
+                    .all(|text| decode_base64url(text).is_some())
+        }
         ["detach-device", _, identity @ ..] => Identity::parse(identity).is_some(),
         ["attach", _, token, handoff, within @ ..] if within.len() <= 1 => {
             token.len() <= 4096
@@ -218,10 +287,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         {
             return Err(format!("{volume}: identity: invalid attachment identity"));
         }
-        return Err(match words.get(1) {
-            Some(volume) if names_volume => format!("{volume}: invalid {command} arguments"),
-            _ => format!("usage: invalid {command} arguments"),
-        });
+        return Err(error("invalid command arguments"));
     }
     Ok(words)
 }
@@ -245,6 +311,9 @@ mod tests {
         ids: Vec<Case>,
         ublk_ids: Vec<Case>,
         lifetimes: Vec<Lifetime>,
+        operations: Vec<Case>,
+        credentials: Vec<Case>,
+        operation_commands: Vec<Case>,
     }
 
     #[test]
@@ -272,6 +341,71 @@ mod tests {
                 "{:?}",
                 case.words
             );
+        }
+        for case in vectors.operations {
+            assert_eq!(
+                valid_operation(&case.value),
+                case.valid,
+                "operation {:?}",
+                case.value
+            );
+        }
+        for case in vectors.credentials {
+            assert_eq!(
+                decode_base64url(&case.value).is_some(),
+                case.valid,
+                "rawurl length {}",
+                case.value.len()
+            );
+        }
+        for case in vectors.operation_commands {
+            assert_eq!(
+                decode_control(case.value.as_bytes()).is_ok(),
+                case.valid,
+                "{:?}",
+                case.value
+            );
+        }
+    }
+
+    #[test]
+    fn operation_text_framing_and_each_credential_boundary_are_strict() {
+        let op = "00112233-4455-4677-8899-aabbccddeeff";
+        let valid = format!("attach-init v {op} AA AAA AAAA\n");
+        for bytes in [
+            valid.replace(' ', "\t").into_bytes(),
+            valid.replace(' ', "\u{a0}").into_bytes(),
+            valid.replace("AA AAA", "AA\0 AAA").into_bytes(),
+            valid.replace("AA AAA", "AA\r AAA").into_bytes(),
+            valid.replace("AA AAA", "AA\n AAA").into_bytes(),
+            valid.trim_end().as_bytes().to_vec(),
+            vec![255, b'\n'],
+            vec![b'A'; (64 << 10) + 1],
+        ] {
+            assert!(decode_control(&bytes).is_err());
+        }
+        for command in ["attach-operation", "attach-init"] {
+            let count = if command == "attach-init" { 3 } else { 2 };
+            for position in 0..count {
+                for (operand, valid) in [
+                    ("A".repeat(4096), true),
+                    ("A".repeat(4097), false),
+                    ("AB".into(), false),
+                    ("AAB".into(), false),
+                    ("AA=".into(), false),
+                    ("AA+".into(), false),
+                    ("AA/".into(), false),
+                ] {
+                    let mut operands = vec!["AA".to_string(); count];
+                    operands[position] = operand;
+                    let line = format!("{command} v {op} {}\n", operands.join(" "));
+                    assert_eq!(
+                        decode_control(line.as_bytes()).is_ok(),
+                        valid,
+                        "{command} position{position}"
+                    );
+                }
+            }
         }
     }
 }

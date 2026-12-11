@@ -100,8 +100,8 @@ fresh() {
     ln -sf "$t/dev/vdb" "$t/dev/by-id"
     echo "{ path=/x/flaminio-io ; argv[]=/x/flaminio-io node --device $t/dev/vdb --node fl-c --id 1 ; ignore_errors=no }" >"$s/execstart"
     printf '%s ours       100.0 GiB  serial "flaminio-data" \n/dev/vda refused 20.0 GiB  serial "" mounted\n' "$t/dev/vdb" >"$s/disks"
-    # k3s and k3s-agent are not installed.
-    for u in k3s k3s-agent; do
+    # kubelet, k3s and k3s-agent are not installed.
+    for u in kubelet k3s k3s-agent; do
         echo not-found >"$s/$u.LoadState"
         echo inactive >"$s/$u.ActiveState"
         : >"$s/$u.UnitFileState"
@@ -183,6 +183,9 @@ fresh && echo 4343 >"$s/pgrep.flaminio-agent" && guest confirm.sh check && want 
 fresh && installed k3s active enabled && guest confirm.sh check && want "check, k3s active" 1 ""
 fresh && installed k3s-agent failed disabled && guest confirm.sh check && want "check, k3s-agent failed" 1 ""
 fresh && installed k3s-agent inactive enabled && guest confirm.sh check && want "check, k3s-agent enabled" 1 ""
+fresh && installed kubelet active enabled && guest confirm.sh check && want "check, kubelet active" 1 ""
+fresh && installed kubelet inactive enabled && guest confirm.sh check && want "check, kubelet enabled" 1 ""
+fresh && installed kubelet inactive disabled && guest confirm.sh check && want "check, kubelet installed, disabled" 0 listed
 fresh && echo 1 >"$s/agent.rc" && guest confirm.sh delete && want "delete, listing the disks fails" 1 ""
 grep -q "listing fl-c's disks failed" "$t/err" || {
     echo "FAIL: delete, listing the disks fails: $(tail -1 "$t/err")"

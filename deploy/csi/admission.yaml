@@ -1,0 +1,172 @@
+# Flaminio CSI node: the fail-closed admission policy that keeps the kubelet the only external
+# writer of the CSI volume paths (docs/issues/79/kubelet-cleanup-contract.md, "Paths and
+# deployment enforcement"). In every namespace it denies tenant Pods with a privileged
+# container, hostPID, the SYS_ADMIN or SYS_PTRACE capability (or ALL) or any hostPath volume,
+# and every Pod but the node plugin's (below) with a Bidirectional mount, in containers, init
+# containers and ephemeral containers alike: mirror Pods and exempt agents may not use it
+# either.
+#
+# Exempt from the tenant rules are only:
+# - Pods of the DaemonSet flaminio-system/flaminio-csi-node with its service account, created
+#   by the DaemonSet controller (kube-controller-manager's daemon-set-controller service
+#   account, or kube-controller-manager itself without --use-service-account-credentials);
+#   any other Pod using that identity is denied, whatever it asks for, and so is any ephemeral
+#   container added to it. Only cluster administrators may create or update Pods, workloads,
+#   service accounts or policies in flaminio-system.
+# - mirror Pods, which the kubelet creates for its static Pods (a reflection; nothing runs).
+# - trusted system mount agents, each an explicit audited "namespace/serviceaccount" entry in
+#   the ConfigMap below (never in flaminio-system). They still may not use a hostPath at, above
+#   or below the kubelet root, nor /, /proc (or below it), /sys, /run, /var/run, /var or /var/lib,
+#   nor Bidirectional propagation. So workloads that need those (other CSI node plugins,
+#   node-exporter-style agents, mount agents that propagate mounts back to the host) cannot
+#   coexist with this policy.
+#
+# The DaemonSet controller's identities above are fixed in the policy, not parameters. On a
+# cluster whose controller manager uses another identity, the node plugin's Pods are refused
+# (fail closed): do not use this policy there until a superseding plan change.
+#
+# The node plugin refuses to serve unless the API server authenticates it as exactly that
+# service account. Check an installation with scripts/csi-install-check.py: it rejects a
+# competing writer exemption, an overlapping hostPath manager and pre-existing violations,
+# which the policy, applied only to new and updated Pods, does not see.
+#
+# Before applying (after rbac.yaml, which creates the flaminio-system namespace):
+# 1. Inventory the cluster's privileged or hostPath system workloads (CNI, kube-proxy, storage
+#    provisioners and their helper Pods, k3s helpers such as svclb) and list each one's
+#    "namespace/serviceaccount" in exemptions below; any not listed can no longer start Pods.
+# 2. Run scripts/csi-install-check.py on this file's objects and the rendered driver.yaml's (as
+#    `kubectl apply --dry-run=client -o json` prints them) with the live cluster's workloads,
+#    and fix what it reports; after applying, run it on the installed objects
+#    (docs/upgrade/79-csi-mount-ownership.md).
+# Deleting or breaking the parameter ConfigMap denies all Pod creation in the cluster
+# (parameterNotFoundAction Deny), including the system workloads above.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: flaminio-csi-node-paths
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  variables:
+    - name: nodeIdentity
+      expression: >-
+        request.namespace == 'flaminio-system' && has(object.spec.serviceAccountName) &&
+        object.spec.serviceAccountName == 'flaminio-csi-node'
+    # The node plugin's Pod as its DaemonSet controller creates it. No ephemeral container is
+    # ever exempt on it: that subresource leaves it a node identity that is not a nodePod.
+    - name: nodePod
+      expression: >-
+        variables.nodeIdentity && !(has(request.subResource) && request.subResource == 'ephemeralcontainers') &&
+        (request.operation != 'CREATE' || (has(request.userInfo.username) && request.userInfo.username in
+        ['system:serviceaccount:kube-system:daemon-set-controller', 'system:kube-controller-manager'])) &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(r, r.apiVersion == 'apps/v1' && r.kind == 'DaemonSet' &&
+        r.name == 'flaminio-csi-node' && has(r.controller) && r.controller)
+    - name: mirrorPod
+      expression: >-
+        has(object.metadata.annotations) && 'kubernetes.io/config.mirror' in object.metadata.annotations &&
+        has(request.userInfo.groups) && 'system:nodes' in request.userInfo.groups
+    - name: systemAgent
+      expression: >-
+        request.namespace != 'flaminio-system' && has(object.spec.serviceAccountName) &&
+        has(params.data) && 'exemptions' in params.data &&
+        (request.namespace + '/' + object.spec.serviceAccountName) in params.data.exemptions.split(',')
+    - name: tenant
+      expression: "!variables.nodePod && !variables.mirrorPod && !variables.systemAgent"
+    - name: kubeletRoot
+      expression: "params.data.kubeletRoot"
+    - name: privileged
+      expression: >-
+        object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.privileged) && c.securityContext.privileged)) ||
+        (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.privileged) && c.securityContext.privileged))
+    - name: capabilities
+      expression: >-
+        object.spec.containers.exists(c, has(c.securityContext) && has(c.securityContext.capabilities) &&
+        has(c.securityContext.capabilities.add) && c.securityContext.capabilities.add.exists(a,
+        a.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN', 'SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL'])) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
+        c.securityContext.capabilities.add.exists(a,
+        a.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN', 'SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL']))) ||
+        (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(c, has(c.securityContext) &&
+        has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
+        c.securityContext.capabilities.add.exists(a,
+        a.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN', 'SYS_PTRACE', 'CAP_SYS_PTRACE', 'ALL', 'CAP_ALL'])))
+    - name: bidirectional
+      expression: >-
+        object.spec.containers.exists(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, has(m.mountPropagation) && m.mountPropagation == 'Bidirectional')) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, has(m.mountPropagation) && m.mountPropagation == 'Bidirectional'))) ||
+        (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, has(m.mountPropagation) && m.mountPropagation == 'Bidirectional')))
+  validations:
+    - expression: "!variables.nodeIdentity || variables.nodePod"
+      message: >-
+        only the flaminio-csi-node DaemonSet controller may create a Pod with the Flaminio CSI node
+        service account, and no ephemeral container may be added to one
+    - expression: "!variables.tenant || !(has(object.spec.hostPID) && object.spec.hostPID)"
+      message: hostPID is not allowed
+    - expression: "!variables.tenant || !has(object.spec.volumes) || !object.spec.volumes.exists(v, has(v.hostPath))"
+      message: hostPath volumes are not allowed
+    - expression: "!variables.tenant || !variables.privileged"
+      message: privileged containers are not allowed
+    - expression: "!variables.tenant || !variables.capabilities"
+      message: the SYS_ADMIN, SYS_PTRACE and ALL capabilities are not allowed
+    # Not only tenants: every Pod but the node plugin's, mirror Pods and exempt agents too.
+    - expression: "variables.nodePod || !variables.bidirectional"
+      message: Bidirectional mount propagation is not allowed
+    # The kubelet root a system agent is checked against must itself be canonical: absolute,
+    # not /, no trailing slash, no empty, . or .. component.
+    - expression: >-
+        !variables.systemAgent || (variables.kubeletRoot.startsWith('/') && variables.kubeletRoot != '/' &&
+        !variables.kubeletRoot.endsWith('/') && !variables.kubeletRoot.contains('//') &&
+        !variables.kubeletRoot.contains('/./') && !variables.kubeletRoot.contains('/../') &&
+        !variables.kubeletRoot.endsWith('/.') && !variables.kubeletRoot.endsWith('/..'))
+      message: the admission parameters' kubeletRoot is not a canonical absolute path
+    # A system agent's hostPath must be canonical, neither at, above nor below the kubelet root,
+    # which holds the CSI volume paths, nor a host tree that reaches it another way.
+    - expression: >-
+        !variables.systemAgent || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) ||
+        (v.hostPath.path.startsWith('/') && v.hostPath.path != '/' && !v.hostPath.path.endsWith('/') &&
+        !v.hostPath.path.contains('//') && !v.hostPath.path.contains('/./') && !v.hostPath.path.contains('/../') &&
+        !v.hostPath.path.endsWith('/.') && !v.hostPath.path.endsWith('/..') && v.hostPath.path != variables.kubeletRoot &&
+        !variables.kubeletRoot.startsWith(v.hostPath.path + '/') && !v.hostPath.path.startsWith(variables.kubeletRoot + '/') &&
+        !(v.hostPath.path in ['/proc', '/sys', '/run', '/var/run', '/var', '/var/lib']) && !v.hostPath.path.startsWith('/proc/')))
+      message: a system mount agent may not use a hostPath at, above or below the kubelet root, nor /proc, /sys, /run, /var/run, /var or /var/lib
+---
+# The policy's parameters. kubeletRoot is the node plugin's --kubelet-root. exemptions is a
+# comma-separated list of audited "namespace/serviceaccount" system mount agents; empty
+# exempts none. Changing it is an administrator's audited action.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flaminio-csi-admission
+  namespace: flaminio-system
+data:
+  kubeletRoot: /var/lib/kubelet
+  exemptions: ""
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: flaminio-csi-node-paths
+spec:
+  policyName: flaminio-csi-node-paths
+  validationActions: [Deny]
+  # No matchResources: every namespace.
+  paramRef:
+    name: flaminio-csi-admission
+    namespace: flaminio-system
+    parameterNotFoundAction: Deny

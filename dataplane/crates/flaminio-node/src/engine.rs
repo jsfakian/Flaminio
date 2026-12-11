@@ -33,10 +33,12 @@ use flaminio_metaclient::{Answer, Call, MetaClient, pb};
 use flaminio_net::BLOCK;
 use flaminio_net::frame::Frame;
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
+use flaminio_net::initialization::VerifiedInitialization;
 use flaminio_net::session::Accepted;
 use flaminio_net::token::Claims;
 use flaminio_repl::extent::Extent;
 use flaminio_repl::geometry::{self, Geometry};
+use flaminio_repl::initialization::{Profile, valid_operation};
 use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
 use flaminio_repl::target::{FastRead, Op, OpResult, Output as TOut, Target};
@@ -301,6 +303,124 @@ impl Drop for DeleteReply {
     }
 }
 
+/// Immutable local attachment authority. Initializer proof is never ordinary exposure authority.
+#[derive(Clone, Debug)]
+pub enum AttachmentAuthority {
+    Normal,
+    Operation(String),
+    Initialization(VerifiedInitialization),
+}
+
+impl AttachmentAuthority {
+    pub fn operation(&self) -> Option<&str> {
+        match self {
+            Self::Normal => None,
+            Self::Operation(operation) => Some(operation),
+            Self::Initialization(proof) => Some(&proof.claims().operation),
+        }
+    }
+
+    pub fn purpose(&self) -> Purpose {
+        match self {
+            Self::Normal | Self::Operation(_) => Purpose::Normal,
+            Self::Initialization(_) => Purpose::Initialization,
+        }
+    }
+
+    pub fn same_operation(&self, other: &Self) -> bool {
+        self.purpose() == other.purpose() && self.operation() == other.operation()
+    }
+
+    /// Check operation syntax and the separate FLCI proof against the exact FLCT claims.
+    /// Process freshness and authoritative metadata are checked independently by the engine.
+    pub fn matches_proof(&self, proof: &VerifiedHandoff) -> bool {
+        if self.operation().is_some_and(|op| !valid_operation(op)) {
+            return false;
+        }
+        match self {
+            Self::Initialization(initializer) => {
+                let c = proof.claims();
+                initializer.matches_operation(
+                    &c.volume,
+                    c.first_epoch,
+                    c.epoch,
+                    &c.node,
+                    &initializer.claims().operation,
+                    Profile::Ext4,
+                )
+            }
+            _ => true,
+        }
+    }
+
+    fn admit(&self, volume: &pb::Volume, first_epoch: u64) -> Result<(), String> {
+        let state = validate_use(volume, first_epoch)?;
+        let allowed = match self {
+            Self::Normal | Self::Operation(_) => matches!(
+                pb::InitializationPhase::try_from(state.state),
+                Ok(pb::InitializationPhase::SealedRaw | pb::InitializationPhase::ReadyFs)
+            ),
+            Self::Initialization(initializer) => {
+                matches!(
+                    pb::InitializationPhase::try_from(state.state),
+                    Ok(pb::InitializationPhase::Reserved | pb::InitializationPhase::Started)
+                ) && initializer.matches_operation(
+                    &volume.id,
+                    state.first_epoch,
+                    volume.epoch,
+                    &volume.target,
+                    &state.operation,
+                    Profile::Ext4,
+                )
+            }
+        };
+        if !allowed {
+            return Err("incompatible or private initialization use authority".into());
+        }
+        Ok(())
+    }
+}
+
+/// Validate only the authority disclosed by GetVolume. Its public protobuf deliberately has
+/// no persisted schema/nonce/revision; the separate signed proofs bind private process authority.
+fn validate_use(volume: &pb::Volume, first_epoch: u64) -> Result<&pb::InitializationState, String> {
+    use pb::{InitializationPhase as Phase, UseProfile as Profile};
+    let invalid = || "missing or inconsistent metadata use authority".to_string();
+    let desired = Profile::try_from(volume.use_profile).map_err(|_| invalid())?;
+    let state = volume.initialization.as_ref().ok_or_else(invalid)?;
+    let effective = Profile::try_from(state.effective_profile).map_err(|_| invalid())?;
+    let phase = Phase::try_from(state.state).map_err(|_| invalid())?;
+    if first_epoch == 0 || state.first_epoch != first_epoch || first_epoch > volume.epoch {
+        return Err(invalid());
+    }
+    let history = !state.operation.is_empty() || !state.node.is_empty() || state.epoch != 0;
+    let valid_history = valid_operation(&state.operation)
+        && valid_node_name(&state.node)
+        && state.epoch > first_epoch
+        && state.epoch <= volume.epoch;
+    let valid = match phase {
+        Phase::Unknown => effective == Profile::Unknown && !history,
+        Phase::SealedRaw => effective == Profile::Raw && !history,
+        Phase::FreshFs => effective == Profile::Ext4 && desired == Profile::Ext4 && !history,
+        Phase::Reserved | Phase::Started => {
+            effective == Profile::Ext4
+                && desired == Profile::Ext4
+                && valid_history
+                && state.node == volume.target
+                && state.epoch == volume.epoch
+        }
+        // Completed initialization history belongs to its original node/epoch, including
+        // after normal cross-node remounts. History-free ReadyFs is recognized, nonfresh use.
+        Phase::ReadyFs => {
+            effective == Profile::Ext4 && (!history || (desired == Profile::Ext4 && valid_history))
+        }
+    };
+    if !valid {
+        return Err(invalid());
+    }
+    Ok(state)
+}
+
 pub enum Input {
     Net(NetEvent),
     Meta {
@@ -312,6 +432,14 @@ pub enum Input {
         volume: String,
         proof: VerifiedHandoff,
         generation: u64,
+    },
+    /// Operation-bound normal attachment or private initialization, using separately verified
+    /// FLCI authority for the latter. No mutation RPC or agent credential is used by this engine.
+    AttachOperation {
+        volume: String,
+        proof: VerifiedHandoff,
+        generation: u64,
+        authority: AttachmentAuthority,
     },
     /// The driver has made this attach's run mark durable. No Hello is sent before this.
     Marked {
@@ -547,6 +675,7 @@ struct TargetRt {
     /// The attach attempt that owns this target, including its metadata requests.
     generation: u64,
     token: Vec<u8>,
+    authority: AttachmentAuthority,
     /// The volume's first epoch, from the token: the local replica's session carries it, as a
     /// remote one's token does (docs/issues/30, S6).
     first_epoch: u64,
@@ -714,6 +843,7 @@ struct Attaching {
     attempt: u64,
     generation: u64,
     proof: VerifiedHandoff,
+    authority: AttachmentAuthority,
     volume: Option<pb::Volume>,
     nodes: Option<Vec<pb::Node>>,
 }
@@ -983,13 +1113,26 @@ impl<D: BlockDevice> Engine<D> {
         volume: &str,
         proof: &VerifiedHandoff,
     ) -> Option<SuccessPermit> {
+        self.attachment_permit_with_authority(volume, proof, &AttachmentAuthority::Normal)
+    }
+
+    pub fn attachment_permit_with_authority(
+        &mut self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<SuccessPermit> {
         let sample = self.sample()?;
         self.fail_store_targets();
         let rt = self.targets.get(volume)?;
         if rt.sm.is_deposed()
-            || !proof.is_current(&self.nonce, Purpose::Normal)
+            || !rt.authority.same_operation(authority)
+            || !authority.matches_proof(proof)
+            || !proof.is_current(&self.nonce, authority.purpose())
             || !proof.matches_target(volume, &self.cfg.node, rt.view.epoch)
-            || rt.token != proof.capability()
+            || proof.claims().first_epoch != rt.first_epoch
+            // An operation retry authorizes only this live lifetime, never a new session.
+            || (authority.operation().is_none() && rt.token != proof.capability())
         {
             return None;
         }
@@ -1148,6 +1291,9 @@ impl<D: BlockDevice> Engine<D> {
             }),
             Input::Attach {
                 volume, generation, ..
+            }
+            | Input::AttachOperation {
+                volume, generation, ..
             } => self.out.push(Output::AttachFailed {
                 volume,
                 generation,
@@ -1203,6 +1349,101 @@ impl<D: BlockDevice> Engine<D> {
         t
     }
 
+    fn begin_attach(
+        &mut self,
+        volume: String,
+        proof: VerifiedHandoff,
+        generation: u64,
+        authority: AttachmentAuthority,
+    ) {
+        if self.service.store().is_poisoned() {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: IoError::StoreFailed.to_string(),
+            });
+            return;
+        }
+        if self.pending_delete.contains(&volume) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: "volume is pending deletion".into(),
+            });
+            return;
+        }
+        if generation == 0
+            || !proof.is_current(&self.nonce, authority.purpose())
+            || !authority.matches_proof(&proof)
+            || !proof.matches_target(&volume, &self.cfg.node, proof.claims().epoch)
+        {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: "a current-process agent/admin Attach handoff is required".into(),
+            });
+            return;
+        }
+        if self.targets.contains_key(&volume) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: "already attached".into(),
+            });
+            return;
+        }
+        // Each attach gets an answer: a second one would silently replace the first.
+        if self.attaching.contains_key(&volume) || self.prepared.contains_key(&volume) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: "already attaching".into(),
+            });
+            return;
+        }
+        if !flaminio_repl::admission::target_epoch_allowed(
+            proof.claims().epoch,
+            self.run_marks.get(&volume).copied().unwrap_or(0),
+            self.service.volume_fence(&volume),
+        ) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: "epoch: at or below the volume's run mark or local fence".into(),
+            });
+            return;
+        }
+        let attempt = self.next_attempt;
+        self.next_attempt += 1;
+        self.attaching.insert(
+            volume.clone(),
+            Attaching {
+                attempt,
+                generation,
+                proof,
+                authority,
+                volume: None,
+                nodes: None,
+            },
+        );
+        self.meta_call(
+            Call::GetVolume(pb::GetVolumeRequest { id: volume.clone() }),
+            MetaWait::Attach {
+                volume: volume.clone(),
+                part: 0,
+                attempt,
+            },
+        );
+        self.meta_call(
+            Call::ListNodes(pb::ListNodesRequest {}),
+            MetaWait::Attach {
+                volume,
+                part: 1,
+                attempt,
+            },
+        );
+    }
+
     /// Handles one input. Returns false on [`Input::Stop`].
     pub fn handle(&mut self, input: Input) -> bool {
         let now = Instant::now();
@@ -1217,91 +1458,22 @@ impl<D: BlockDevice> Engine<D> {
                 volume,
                 proof,
                 generation,
+            } => self.begin_attach(volume, proof, generation, AttachmentAuthority::Normal),
+            Input::AttachOperation {
+                volume,
+                proof,
+                generation,
+                authority,
             } => {
-                if self.service.store().is_poisoned() {
+                if authority.operation().is_none() {
                     self.out.push(Output::AttachFailed {
                         volume,
                         generation,
-                        why: IoError::StoreFailed.to_string(),
+                        why: "operation-bound attachment requires an operation".into(),
                     });
-                    return true;
+                } else {
+                    self.begin_attach(volume, proof, generation, authority);
                 }
-                if self.pending_delete.contains(&volume) {
-                    self.out.push(Output::AttachFailed {
-                        volume,
-                        generation,
-                        why: "volume is pending deletion".into(),
-                    });
-                    return true;
-                }
-                if generation == 0
-                    || !proof.is_current(&self.nonce, Purpose::Normal)
-                    || !proof.matches_target(&volume, &self.cfg.node, proof.claims().epoch)
-                {
-                    self.out.push(Output::AttachFailed {
-                        volume,
-                        generation,
-                        why: "a current-process agent/admin Attach handoff is required".into(),
-                    });
-                    return true;
-                }
-                if self.targets.contains_key(&volume) {
-                    self.out.push(Output::AttachFailed {
-                        volume,
-                        generation,
-                        why: "already attached".into(),
-                    });
-                    return true;
-                }
-                // Each attach gets an answer: a second one would silently replace the first.
-                if self.attaching.contains_key(&volume) || self.prepared.contains_key(&volume) {
-                    self.out.push(Output::AttachFailed {
-                        volume,
-                        generation,
-                        why: "already attaching".into(),
-                    });
-                    return true;
-                }
-                if !flaminio_repl::admission::target_epoch_allowed(
-                    proof.claims().epoch,
-                    self.run_marks.get(&volume).copied().unwrap_or(0),
-                    self.service.volume_fence(&volume),
-                ) {
-                    self.out.push(Output::AttachFailed {
-                        volume,
-                        generation,
-                        why: "epoch: at or below the volume's run mark or local fence".into(),
-                    });
-                    return true;
-                }
-                let attempt = self.next_attempt;
-                self.next_attempt += 1;
-                self.attaching.insert(
-                    volume.clone(),
-                    Attaching {
-                        attempt,
-                        generation,
-                        proof,
-                        volume: None,
-                        nodes: None,
-                    },
-                );
-                self.meta_call(
-                    Call::GetVolume(pb::GetVolumeRequest { id: volume.clone() }),
-                    MetaWait::Attach {
-                        volume: volume.clone(),
-                        part: 0,
-                        attempt,
-                    },
-                );
-                self.meta_call(
-                    Call::ListNodes(pb::ListNodesRequest {}),
-                    MetaWait::Attach {
-                        volume,
-                        part: 1,
-                        attempt,
-                    },
-                );
             }
             Input::Marked { volume, generation } => {
                 if self
@@ -2475,7 +2647,8 @@ impl<D: BlockDevice> Engine<D> {
         // The local replica takes the volume's first epoch from the token, so the token must be
         // this attach's: epochs of different volumes of a name never overlap, so the epoch fixes
         // the volume (docs/issues/30, S6). The opaque proof verified both signatures.
-        if !a.proof.is_current(&self.nonce, Purpose::Normal)
+        if !a.proof.is_current(&self.nonce, a.authority.purpose())
+            || !a.authority.matches_proof(&a.proof)
             || !a.proof.matches_target(volume, &self.cfg.node, v.epoch)
         {
             return Err(format!(
@@ -2486,6 +2659,7 @@ impl<D: BlockDevice> Engine<D> {
             ));
         }
         let claims = a.proof.claims();
+        a.authority.admit(&v, claims.first_epoch)?;
         if !flaminio_repl::admission::target_epoch_allowed(
             v.epoch,
             self.run_marks.get(volume).copied().unwrap_or(0),
@@ -2552,6 +2726,7 @@ impl<D: BlockDevice> Engine<D> {
             view,
             generation: a.generation,
             token: a.proof.capability().to_vec(),
+            authority: a.authority,
             first_epoch: claims.first_epoch,
             size: v.size_bytes,
             chunk_size: v.chunk_bytes,
@@ -3722,6 +3897,7 @@ mod metadata_tests {
                     view,
                     generation,
                     token: vec![],
+                    authority: AttachmentAuthority::Normal,
                     first_epoch: 7,
                     size: 2 << 20,
                     chunk_size: 1 << 20,
@@ -3754,6 +3930,13 @@ mod metadata_tests {
                 },
             );
             let volume = pb::Volume {
+                use_profile: pb::UseProfile::Unknown as i32,
+                initialization: Some(pb::InitializationState {
+                    state: pb::InitializationPhase::SealedRaw as i32,
+                    effective_profile: pb::UseProfile::Raw as i32,
+                    first_epoch: 1,
+                    ..Default::default()
+                }),
                 id: "v".into(),
                 size_bytes: 2 << 20,
                 chunk_bytes: 1 << 20,
@@ -4163,6 +4346,7 @@ mod metadata_tests {
                         generation: 1,
                         attempt: 1,
                         proof: proof(),
+                        authority: AttachmentAuthority::Normal,
                         volume: Some(initial.clone()),
                         nodes: Some(vec![]),
                     },
@@ -4233,6 +4417,7 @@ mod metadata_tests {
                     generation: 1,
                     attempt: 1,
                     proof: proof(),
+                    authority: AttachmentAuthority::Normal,
                     volume: Some(v),
                     nodes: Some(vec![]),
                 },
@@ -4373,7 +4558,7 @@ mod metadata_tests {
 
     #[test]
     fn valid_concentrated_and_moving_views_at_every_rf_cap() {
-        for (rf, count) in (1..=5).zip([5137, 3881, 3119, 2607, 2239]) {
+        for (rf, count) in (1..=5).zip([5136, 3880, 3118, 2606, 2238]) {
             let mut v = Fixture::new(7).volume;
             v.size_bytes = count * (1 << 30);
             v.chunk_bytes = 1 << 30;
@@ -4839,13 +5024,30 @@ mod metadata_tests {
     }
 
     fn attach_metadata_without_mark(f: &mut Fixture, generation: u64, fail_metadata: bool) {
+        attach_authorized_metadata_without_mark(f, generation, fail_metadata, None);
+    }
+
+    fn attach_authorized_metadata_without_mark(
+        f: &mut Fixture,
+        generation: u64,
+        fail_metadata: bool,
+        authorized: Option<(VerifiedHandoff, AttachmentAuthority)>,
+    ) {
         f.engine.targets.clear();
         f.engine.meta_waits.clear();
         f.engine.out.clear();
-        f.engine.handle(Input::Attach {
-            volume: "v".into(),
-            generation,
-            proof: proof(),
+        f.engine.handle(match authorized {
+            Some((proof, authority)) => Input::AttachOperation {
+                volume: "v".into(),
+                generation,
+                proof,
+                authority,
+            },
+            None => Input::Attach {
+                volume: "v".into(),
+                generation,
+                proof: proof(),
+            },
         });
         let waits: Vec<_> = f
             .engine
@@ -4856,6 +5058,9 @@ mod metadata_tests {
                 _ => None,
             })
             .collect();
+        if waits.is_empty() {
+            return; // A malformed proof is refused synchronously before metadata calls.
+        }
         assert_eq!(waits.len(), 2);
         for (id, part) in waits {
             let answer = if fail_metadata && part == 0 {
@@ -4880,6 +5085,332 @@ mod metadata_tests {
                 })
             };
             f.engine.handle(Input::Meta { id, answer });
+        }
+    }
+
+    const INITIALIZATION_OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+
+    fn private_proof(
+        operation: &str,
+        first_epoch: u64,
+        nonce: [u8; 32],
+    ) -> (VerifiedHandoff, AttachmentAuthority) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+        let key = flaminio_net::token::TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+        let token = proof().capability().to_vec();
+        let mut ticket = b"FLCI\x01\x00\x01v".to_vec();
+        ticket.extend_from_slice(&first_epoch.to_be_bytes());
+        ticket.extend_from_slice(&7u64.to_be_bytes());
+        ticket.extend_from_slice(b"\x00\x04fl-a");
+        let hex = operation.replace('-', "");
+        for pair in hex.as_bytes().chunks_exact(2) {
+            ticket.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        ticket.push(2);
+        ticket.extend_from_slice(signer.sign(&ticket).as_ref());
+        let mut handoff = b"FLCH\x01\x02".to_vec();
+        handoff.extend_from_slice(&nonce);
+        handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+        handoff.extend_from_slice(signer.sign(&handoff).as_ref());
+        (
+            key.verify_handoff(&token, &handoff, &nonce, Purpose::Initialization)
+                .unwrap(),
+            AttachmentAuthority::Initialization(key.verify_initialization(&ticket).unwrap()),
+        )
+    }
+
+    #[test]
+    fn operation_public_admission_requires_positive_current_authority_before_any_target_effect() {
+        let base = Fixture::new(1).volume;
+        let mut cases = vec![];
+        let mut push = |name: &str, change: fn(&mut pb::Volume)| {
+            let mut v = base.clone();
+            change(&mut v);
+            cases.push((name.to_owned(), v));
+        };
+        push("missing", |v| v.initialization = None);
+        push("unknown desired enum", |v| v.use_profile = 99);
+        push("unknown effective enum", |v| {
+            v.initialization.as_mut().unwrap().effective_profile = 99
+        });
+        push("unknown phase enum", |v| {
+            v.initialization.as_mut().unwrap().state = 99
+        });
+        push("zero incarnation", |v| {
+            v.initialization.as_mut().unwrap().first_epoch = 0
+        });
+        push("wrong incarnation", |v| {
+            v.initialization.as_mut().unwrap().first_epoch = 2
+        });
+        push("raw with history", |v| {
+            v.initialization.as_mut().unwrap().operation = INITIALIZATION_OP.into()
+        });
+        push("raw wrong mode", |v| {
+            v.initialization.as_mut().unwrap().effective_profile = pb::UseProfile::Ext4 as i32
+        });
+        for phase in [
+            pb::InitializationPhase::Unknown,
+            pb::InitializationPhase::FreshFs,
+            pb::InitializationPhase::Reserved,
+            pb::InitializationPhase::Started,
+        ] {
+            let mut v = base.clone();
+            v.use_profile = pb::UseProfile::Ext4 as i32;
+            let u = v.initialization.as_mut().unwrap();
+            u.state = phase as i32;
+            u.effective_profile = if phase == pb::InitializationPhase::Unknown {
+                0
+            } else {
+                2
+            };
+            if matches!(
+                phase,
+                pb::InitializationPhase::Reserved | pb::InitializationPhase::Started
+            ) {
+                u.operation = INITIALIZATION_OP.into();
+                u.node = "fl-a".into();
+                u.epoch = 7;
+            }
+            cases.push((format!("private or unknown {phase:?}"), v));
+        }
+        for (name, v) in cases {
+            for operation_bound in [false, true] {
+                let mut f = Fixture::new(1);
+                f.volume = v.clone();
+                let authority = operation_bound.then(|| {
+                    (
+                        proof(),
+                        AttachmentAuthority::Operation(INITIALIZATION_OP.into()),
+                    )
+                });
+                attach_authorized_metadata_without_mark(&mut f, 15, false, authority);
+                let out = f.engine.take_output();
+                assert!(
+                    matches!(&out[..], [Output::AttachFailed { generation: 15, .. }]),
+                    "{name}: {out:?}"
+                );
+                assert!(
+                    f.engine.targets.is_empty() && f.engine.prepared.is_empty(),
+                    "{name}"
+                );
+                assert!(
+                    f.engine.keys.is_empty() && f.engine.run_marks.is_empty(),
+                    "{name}"
+                );
+                assert!(
+                    f.engine.service.store().chunks().is_empty(),
+                    "{name}: Hello reached store"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn operation_normal_admission_accepts_nonfresh_profile_seals_and_historical_cross_node_ready() {
+        for desired in [0, 1, 2] {
+            for ready in [false, true] {
+                let mut f = Fixture::new(1);
+                f.volume.use_profile = desired;
+                let u = f.volume.initialization.as_mut().unwrap();
+                u.state = if ready { 5 } else { 1 };
+                u.effective_profile = if ready { 2 } else { 1 };
+                attach_authorized_metadata_without_mark(
+                    &mut f,
+                    15,
+                    false,
+                    Some((
+                        proof(),
+                        AttachmentAuthority::Operation(INITIALIZATION_OP.into()),
+                    )),
+                );
+                assert!(matches!(
+                    &f.engine.take_output()[..],
+                    [Output::MarkEpoch {
+                        generation: 15,
+                        epoch: 7,
+                        ..
+                    }]
+                ));
+                assert!(f.engine.targets.is_empty() && f.engine.keys.is_empty());
+                f.engine.handle(Input::Marked {
+                    volume: "v".into(),
+                    generation: 15,
+                });
+                assert_eq!(f.engine.attachment_generation("v"), Some(15));
+                assert!(!f.engine.keys.is_empty());
+            }
+        }
+        let mut f = Fixture::new(1);
+        f.volume.use_profile = 2;
+        let u = f.volume.initialization.as_mut().unwrap();
+        u.state = 5;
+        u.effective_profile = 2;
+        u.operation = INITIALIZATION_OP.into();
+        u.node = "fl-b".into();
+        u.epoch = 6;
+        attach_metadata_without_mark(&mut f, 15, false);
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::MarkEpoch {
+                generation: 15,
+                epoch: 7,
+                ..
+            }]
+        ));
+        f.engine.handle(Input::Marked {
+            volume: "v".into(),
+            generation: 15,
+        });
+        assert_eq!(f.engine.attachment_generation("v"), Some(15));
+    }
+
+    #[test]
+    fn operation_live_permit_matches_immutable_authority_instead_of_issue_time() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+        let key = flaminio_net::token::TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+        let reissued = |first: u64| {
+            let mut token = proof().capability().to_vec();
+            token.truncate(token.len() - 80);
+            token.extend_from_slice(&60i64.to_be_bytes());
+            token.extend_from_slice(&first.to_be_bytes());
+            token.extend_from_slice(signer.sign(&token).as_ref());
+            let mut handoff = b"FLCH\x01\x01".to_vec();
+            handoff.extend_from_slice(&[83; 32]);
+            handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+            handoff.extend_from_slice(signer.sign(&handoff).as_ref());
+            key.verify_handoff(&token, &handoff, &[83; 32], Purpose::Normal)
+                .unwrap()
+        };
+        let mut f = Fixture::new(1);
+        let authority = AttachmentAuthority::Operation(INITIALIZATION_OP.into());
+        attach_authorized_metadata_without_mark(
+            &mut f,
+            15,
+            false,
+            Some((proof(), authority.clone())),
+        );
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::MarkEpoch { .. }]
+        ));
+        f.engine.handle(Input::Marked {
+            volume: "v".into(),
+            generation: 15,
+        });
+        f.engine.take_output();
+        let keys = f.engine.keys.clone();
+        let marks = f.engine.run_marks.clone();
+        let sessions = |f: &Fixture| {
+            f.engine.targets["v"]
+                .sessions
+                .iter()
+                .map(|(node, sess)| {
+                    let session = match sess {
+                        Sess::Local { session, .. } | Sess::Remote { session, .. } => *session,
+                    };
+                    (*node, session)
+                })
+                .collect::<Vec<_>>()
+        };
+        let original_sessions = sessions(&f);
+        assert_eq!(proof().claims().issued_at, 0);
+        assert_eq!(reissued(1).claims().issued_at, 60);
+        f.engine
+            .attachment_permit_with_authority("v", &reissued(1), &authority)
+            .unwrap()
+            .consume();
+        assert!(
+            f.engine
+                .attachment_permit_with_authority("v", &reissued(2), &authority)
+                .is_none()
+        );
+        assert_eq!(f.engine.attachment_generation("v"), Some(15));
+        assert_eq!(f.engine.keys, keys);
+        assert_eq!(f.engine.run_marks, marks);
+        assert_eq!(sessions(&f), original_sessions);
+        assert!(f.engine.targets["v"].token == proof().capability());
+        assert!(f.engine.take_output().is_empty());
+    }
+
+    #[test]
+    fn operation_initializer_requires_exact_proofs_and_current_public_shape_and_consumes_epoch_once()
+     {
+        for phase in [
+            pb::InitializationPhase::Reserved,
+            pb::InitializationPhase::Started,
+        ] {
+            for wrong in 0..7 {
+                let mut f = Fixture::new(1);
+                f.volume.use_profile = 2;
+                let u = f.volume.initialization.as_mut().unwrap();
+                u.state = phase as i32;
+                u.effective_profile = 2;
+                u.operation = INITIALIZATION_OP.into();
+                u.node = "fl-a".into();
+                u.epoch = 7;
+                let (mut p, mut a) = private_proof(INITIALIZATION_OP, 1, [83; 32]);
+                match wrong {
+                    1 => u.operation = "10112233-4455-4677-8899-aabbccddeeff".into(),
+                    2 => u.first_epoch = 2,
+                    3 => u.node = "fl-b".into(),
+                    4 => (p, a) = private_proof(INITIALIZATION_OP, 2, [83; 32]),
+                    5 => (p, a) = private_proof(INITIALIZATION_OP, 1, [84; 32]),
+                    6 => p = proof(),
+                    _ => {}
+                }
+                attach_authorized_metadata_without_mark(
+                    &mut f,
+                    15,
+                    false,
+                    Some((p.clone(), a.clone())),
+                );
+                let out = f.engine.take_output();
+                if wrong != 0 {
+                    assert!(
+                        matches!(&out[..], [Output::AttachFailed { .. }]),
+                        "{phase:?}/{wrong}: {out:?}"
+                    );
+                    assert!(
+                        f.engine.targets.is_empty()
+                            && f.engine.prepared.is_empty()
+                            && f.engine.keys.is_empty()
+                    );
+                    assert!(
+                        f.engine.run_marks.is_empty()
+                            && f.engine.service.store().chunks().is_empty()
+                    );
+                } else {
+                    assert!(matches!(&out[..], [Output::MarkEpoch { .. }]));
+                    f.engine.handle(Input::Marked {
+                        volume: "v".into(),
+                        generation: 15,
+                    });
+                    assert!(
+                        f.engine
+                            .attachment_permit_with_authority("v", &p, &a)
+                            .is_some()
+                    );
+                    assert!(f.engine.attachment_permit("v", &p).is_none());
+                    f.engine.handle(Input::Detach {
+                        volume: "v".into(),
+                        generation: 15,
+                    });
+                    f.engine.take_output();
+                    f.engine.handle(Input::AttachOperation {
+                        volume: "v".into(),
+                        generation: 16,
+                        proof: p,
+                        authority: a,
+                    });
+                    assert!(matches!(
+                        &f.engine.take_output()[..],
+                        [Output::AttachFailed { generation: 16, .. }]
+                    ));
+                    assert!(f.engine.targets.is_empty() && f.engine.prepared.is_empty());
+                }
+            }
         }
     }
 

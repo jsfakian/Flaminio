@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -40,11 +41,13 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/pkg/captoken"
+	"github.com/flaminio/flaminio/pkg/geometry"
 )
 
 const (
@@ -156,8 +159,10 @@ func errStatus(err error) error {
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, domain.ErrExists):
 		return status.Error(codes.AlreadyExists, err.Error())
-	case errors.Is(err, domain.ErrPlacement), errors.Is(err, domain.ErrNotTarget):
+	case errors.Is(err, domain.ErrPlacement), errors.Is(err, domain.ErrNotTarget), errors.Is(err, domain.ErrUseConflict):
 		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, domain.ErrUseChanged):
+		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, kv.ErrOversized):
 		return status.Error(codes.DataLoss, err.Error())
 	case errors.Is(err, kv.ErrWorkBudget):
@@ -322,12 +327,13 @@ func decodeHeader(id string, e kv.Entry, ok bool) (domain.Header, int64, error) 
 	if ok {
 		var err error
 		if h, err = decodeHeaderBounded(e.Value); err != nil {
-			if len(e.Value) <= domain.MaxCreateRecordBytes {
+			if len(e.Value) <= domain.MaxCreateRecordBytes && !hasUseField(e.Value) {
 				parseErr := json.Unmarshal(e.Value, &h)
 				var syntaxErr *json.SyntaxError
 				var typeErr *json.UnmarshalTypeError
 				if errors.As(parseErr, &syntaxErr) || errors.As(parseErr, &typeErr) &&
-					typeErr.Field != "create_spec" && !strings.HasPrefix(typeErr.Field, "create_spec.") {
+					typeErr.Field != "create_spec" && !strings.HasPrefix(typeErr.Field, "create_spec.") &&
+					typeErr.Field != "use" && !strings.HasPrefix(typeErr.Field, "use.") {
 					err = parseErr
 				}
 			}
@@ -414,6 +420,12 @@ func (s *Service) readVolumeView(ctx context.Context, id string, expectedRevisio
 				return nil, 0, status.Errorf(codes.Internal, "volume %q: chunk %d: %v", id, i, err)
 			}
 		}
+		if v.ID != id || !domain.ValidID(v.ID) || v.Target != "" && !domain.ValidID(v.Target) {
+			return nil, 0, status.Error(codes.DataLoss, "volume header identity disagrees with its key or grammar")
+		}
+		if err := fullVolumeBounds(v); err != nil {
+			return nil, 0, err
+		}
 		return v, rev, nil
 	}
 	return nil, 0, status.Error(codes.Aborted, "too much contention")
@@ -428,9 +440,20 @@ func chunkPB(c domain.Chunk) *metav1.ChunkMeta {
 }
 
 func volumePB(v *domain.Volume) *metav1.Volume {
+	u := domain.UseAuthority{Schema: 1}
+	if v.Use != nil {
+		u = *v.Use
+	}
 	out := &metav1.Volume{
 		Id: v.ID, SizeBytes: v.SizeBytes, ChunkBytes: v.ChunkBytes, Replicas: v.Replicas,
 		MinIsr: v.MinISR, Epoch: v.Epoch, Target: v.Target,
+		Initialization: &metav1.InitializationState{
+			State: metav1.InitializationPhase(u.State), Operation: u.Operation, Node: u.Node,
+			Epoch: u.Epoch, FirstEpoch: v.FirstEpoch, EffectiveProfile: metav1.UseProfile(u.Profile),
+		},
+	}
+	if v.CreateSpec != nil {
+		out.UseProfile = metav1.UseProfile(v.CreateSpec.UseProfile)
 	}
 	for _, c := range v.Chunks {
 		out.Chunks = append(out.Chunks, chunkPB(c))
@@ -438,7 +461,38 @@ func volumePB(v *domain.Volume) *metav1.Volume {
 	return out
 }
 
+// Every full-volume wrapper fits below this maximum credential-bearing wrapper. Checking
+// actual encoding also refuses corrupt chunk shapes that exceed the geometry accounting.
+func fullVolumeBounds(v *domain.Volume) error {
+	b, err := geometry.MetadataBound(uint64(len(v.Chunks)), v.Replicas)
+	if err != nil || b > geometry.MetadataBytes {
+		return status.Error(codes.FailedPrecondition, "unsupported full-volume reply geometry")
+	}
+	worst := &metav1.InitializationResponse{
+		Volume: volumePB(v), Operation: strings.Repeat("x", 36), Epoch: ^uint64(0),
+		Credentials: &metav1.InitializationCredentials{
+			ReplicaToken: make([]byte, captoken.MaxLen), InitializerTicket: make([]byte, captoken.InitializationMaxLen),
+			TargetHandoff: make([]byte, captoken.HandoffLen),
+		},
+	}
+	if size := uint64(proto.Size(worst)); size > b || size > geometry.MetadataBytes {
+		return status.Error(codes.DataLoss, "full-volume reply exceeds its metadata bound")
+	}
+	return nil
+}
+
+func requestedUseProfile(profile metav1.UseProfile) (domain.UseProfile, error) {
+	if profile < metav1.UseProfile_USE_PROFILE_UNKNOWN || profile > metav1.UseProfile_USE_PROFILE_EXT4 {
+		return 0, fmt.Errorf("%w: use profile", domain.ErrInvalid)
+	}
+	return domain.UseProfile(profile), nil
+}
+
 func requestedCreateSpec(r *metav1.CreateVolumeRequest) (domain.Spec, error) {
+	profile, err := requestedUseProfile(r.GetUseProfile())
+	if err != nil {
+		return domain.Spec{}, err
+	}
 	fd, err := domain.ParseFailureDomain(r.GetFailureDomain())
 	if err != nil {
 		return domain.Spec{}, err
@@ -450,7 +504,7 @@ func requestedCreateSpec(r *metav1.CreateVolumeRequest) (domain.Spec, error) {
 	spec := domain.Spec{
 		ID: r.GetId(), SizeBytes: r.GetSizeBytes(), ChunkBytes: r.GetChunkBytes(),
 		Replicas: r.GetReplicas(), MinISR: r.GetMinIsr(), PreferNode: r.GetPreferNode(),
-		Domain: fd, Policy: pol,
+		Domain: fd, Policy: pol, UseProfile: profile,
 	}
 	if err := spec.Validate(); err != nil {
 		return domain.Spec{}, err
@@ -702,6 +756,13 @@ func logConfirmation(ctx context.Context, volume, node string, pending []string,
 }
 
 func (s *Service) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error) {
+	profile, err := requestedUseProfile(r.GetUseProfile())
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	if !domain.ValidID(r.GetVolume()) {
+		return nil, errStatus(fmt.Errorf("%w: volume id %q", domain.ErrInvalid, r.GetVolume()))
+	}
 	if nonce := r.GetTargetNonce(); len(nonce) != 0 {
 		if !captoken.ValidTargetNonce(nonce) {
 			return nil, errStatus(fmt.Errorf("%w: target_nonce must be 32 bytes and not all zero", domain.ErrInvalid))
@@ -729,22 +790,47 @@ func (s *Service) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.
 		if _, err := h.ChunkCount(); err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
 		}
-		switch {
-		case r.GetOnlyIfTarget() && h.Target != r.GetNode():
+		if h.ID != r.GetVolume() {
+			return nil, status.Error(codes.DataLoss, "volume header id disagrees with its key")
+		}
+		_, tombstoned, err := s.kv.Get(ctx, tombstoneKey(h.ID))
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		snapshot := useSnapshot(h, rev, tombstoned)
+		if r.GetOnlyIfTarget() && h.Target != r.GetNode() {
 			return nil, errStatus(fmt.Errorf("%w: %s's target is %q, not %s", domain.ErrNotTarget, h.ID, h.Target, r.GetNode()))
-		case r.GetUnlessTarget() && h.Target == r.GetNode():
-			v, err := s.readVolume(ctx, h.ID)
+		}
+		if r.GetUnlessTarget() && h.Target == r.GetNode() {
+			// The ordinary-only model gate runs even on this credential-free shortcut.
+			// It can seal Unknown without deposing an admitted target at maximum epoch.
+			p, err := domain.PlanOrdinaryAdmission(snapshot, snapshot, r.GetNode(), profile)
 			if err != nil {
 				return nil, errStatus(err)
 			}
+			committed, revision, err := s.commitUsePlan(ctx, h, p)
+			if errors.Is(err, domain.ErrUseChanged) {
+				continue
+			}
+			if err != nil {
+				return nil, errStatus(err)
+			}
+			v, err := s.pinnedUseVolume(ctx, committed, revision)
+			if err != nil {
+				return nil, useResponseError(committed, revision, p.Changed, err)
+			}
 			return &metav1.AttachResponse{Volume: volumePB(v)}, nil
 		}
-		if h.Epoch == ^uint64(0) {
-			return nil, status.Error(codes.FailedPrecondition, "volume epoch exhausted; operator action is required")
+		p, err := domain.PlanOrdinaryUse(snapshot, snapshot, r.GetNode(), profile)
+		if err != nil {
+			return nil, errStatus(err)
 		}
-		h.Attach(r.GetNode())
-		b, _ := json.Marshal(h)
-		attachRev, ok, err := s.kv.TxnRev(ctx, []kv.Cmp{{Key: volumeKey(h.ID), Rev: rev}}, []kv.Op{{Key: volumeKey(h.ID), Value: b}})
+		h.Epoch, h.Target, h.Use = p.After.Epoch, p.After.Target, p.After.Use
+		b, err := encodeRecord(h)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		attachRev, ok, err := s.kv.TxnRev(ctx, useComparisons(p), []kv.Op{{Key: volumeKey(h.ID), Value: b}})
 		if err != nil {
 			return nil, errStatus(err)
 		}
@@ -762,7 +848,7 @@ func (s *Service) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.
 		if err != nil {
 			return nil, committedError(err)
 		}
-		if v.ID != h.ID || v.Epoch != h.Epoch || v.FirstEpoch != h.FirstEpoch || v.Target != h.Target {
+		if !reflect.DeepEqual(v.Header, h) {
 			return nil, committedError(status.Error(codes.Internal, "pinned header does not match committed attach"))
 		}
 		if err := ctx.Err(); err != nil {

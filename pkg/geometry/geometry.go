@@ -48,8 +48,8 @@ func Scalar(sizeBytes, chunkBytes uint64) (uint64, error) {
 	return n, nil
 }
 
-// MetadataBound is the conservative encoded full-volume reply bound. Validate count and RF
-// first so every operation is bounded independently of request-controlled integer widths.
+// MetadataBound includes the bounded permanent use authority in the full-volume reply.
+// Validate count and RF first so every operation is bounded independently of request widths.
 func MetadataBound(chunks uint64, replicas uint32) (uint64, error) {
 	if chunks == 0 || chunks > MaxChunks {
 		return 0, fmt.Errorf("chunk count must be 1 to %d", MaxChunks)
@@ -57,7 +57,7 @@ func MetadataBound(chunks uint64, replicas uint32) (uint64, error) {
 	if replicas < 1 || replicas > 5 {
 		return 0, fmt.Errorf("replicas must be 1 to 5")
 	}
-	return 2048 + chunks*(288+264*(uint64(replicas)+1)), nil
+	return 3072 + chunks*(288+264*(uint64(replicas)+1)), nil
 }
 
 // Admit validates the full geometry and the normal 4 MiB metadata reply budget.

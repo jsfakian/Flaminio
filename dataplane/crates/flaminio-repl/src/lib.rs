@@ -20,6 +20,7 @@ pub mod admission;
 pub mod clock;
 pub mod extent;
 pub mod geometry;
+pub mod initialization;
 pub mod meta;
 pub mod msg;
 pub mod replica;

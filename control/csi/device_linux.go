@@ -32,15 +32,6 @@ func (hostDeviceFS) lstat(path string) (deviceStat, error) {
 	return deviceFileStat(st), nil
 }
 
-func (hostDeviceFS) stat(path string) (deviceStat, error) {
-	var st unix.Stat_t
-	err := unix.Stat(path, &st)
-	if err != nil {
-		return deviceStat{}, err
-	}
-	return deviceFileStat(st), nil
-}
-
 func (hostDeviceFS) readFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
 func (hostDeviceFS) open(path string) (openDevice, error) {
@@ -52,6 +43,8 @@ func (hostDeviceFS) open(path string) (openDevice, error) {
 }
 
 type hostOpenDevice struct{ *os.File }
+
+func (f hostOpenDevice) duplicateFile() (*os.File, error) { return duplicateFile(f.File) }
 
 func (f hostOpenDevice) stat() (deviceStat, error) {
 	var st unix.Stat_t

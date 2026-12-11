@@ -14,6 +14,46 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 pub const NONCE: [u8; 32] = [83; 32];
+pub const OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+pub const OTHER_OP: &str = "10112233-4455-4677-8899-aabbccddeeff";
+
+pub fn rawurl(bytes: &[u8]) -> String {
+    b64(bytes)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+/// Independent signed fixture construction; only the production verifiers create proofs.
+pub fn initialization_credentials(
+    volume: &str,
+    node: &str,
+    epoch: u64,
+    first: u64,
+    operation: &str,
+    nonce: &[u8; 32],
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let key = signer();
+    let (token, _) = credentials(volume, node, epoch, first, nonce);
+    let mut ticket = b"FLCI\x01".to_vec();
+    ticket.extend_from_slice(&(volume.len() as u16).to_be_bytes());
+    ticket.extend_from_slice(volume.as_bytes());
+    ticket.extend_from_slice(&first.to_be_bytes());
+    ticket.extend_from_slice(&epoch.to_be_bytes());
+    ticket.extend_from_slice(&(node.len() as u16).to_be_bytes());
+    ticket.extend_from_slice(node.as_bytes());
+    let hex = operation.replace('-', "");
+    for pair in hex.as_bytes().chunks_exact(2) {
+        ticket.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+    }
+    ticket.push(2);
+    ticket.extend_from_slice(key.sign(&ticket).as_ref());
+    let mut handoff = b"FLCH\x01\x02".to_vec();
+    handoff.extend_from_slice(nonce);
+    handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+    handoff.extend_from_slice(key.sign(&handoff).as_ref());
+    (ticket, token, handoff)
+}
 #[derive(Default)]
 pub struct Clock {
     pub ns: AtomicU64,
@@ -217,6 +257,13 @@ impl Fixture {
         let (tx, rx) = mpsc::channel();
         let volume = Arc::new(Mutex::new(volume.unwrap_or_else(|| {
             pb::Volume {
+                use_profile: pb::UseProfile::Unknown as i32,
+                initialization: Some(pb::InitializationState {
+                    state: pb::InitializationPhase::SealedRaw as i32,
+                    effective_profile: pb::UseProfile::Raw as i32,
+                    first_epoch: 1,
+                    ..Default::default()
+                }),
                 id: "v".into(),
                 size_bytes: 2 << 20,
                 chunk_bytes: 1 << 20,

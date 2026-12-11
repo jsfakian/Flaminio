@@ -956,9 +956,11 @@ cmd_partition() {
     log "OK: the cut-off target stopped reading at its lease and never acknowledged a write; $VM_B took over with every acknowledged write"
 }
 
-# --- Phase 1 step 7: Kubernetes (k3s) over the overlay ---
+# --- Phase 1 step 7: Kubernetes (kubeadm, upstream v1.35.0) over the overlay ---
 
-kubectl_w() { vssh "$VM_W" "sudo k3s kubectl $(printf '%q ' "$@")"; }
+# kubectl on fl-w with the cluster's admin kubeconfig; /usr/bin's, never a k3s symlink.
+KUBECTL_W="sudo /usr/bin/kubectl --kubeconfig=/etc/kubernetes/admin.conf"
+kubectl_w() { vssh "$VM_W" "$KUBECTL_W $(printf '%q ' "$@")"; }
 
 # Demo mode (make demo-up): API on the Mac Lima CP; kubeconfig at .lab/kubeconfig.
 demo_active() { [[ -f $LOCAL_STATE_DIR/demo/active ]]; }
@@ -976,55 +978,107 @@ kubectl_apply() {
     if demo_active; then
         kubectl_lab apply -f -
     else
-        vssh "$VM_W" "sudo k3s kubectl apply -f -"
+        vssh "$VM_W" "$KUBECTL_W apply -f -"
     fi
 }
 
 # Create a generic secret from files already on this workstation (demo) or on fl-w (lab).
 kubectl_create_tls_secret() {
     local name=$1 ns=$2 crt=$3 key=$4 ca=$5
-    if demo_active; then
-        kubectl_lab create secret generic -n "$ns" "$name" \
-            --from-file=tls.crt="$crt" --from-file=tls.key="$key" --from-file=ca.crt="$ca"
-    else
-        vssh "$VM_W" "sudo k3s kubectl create secret generic -n $ns $name \
-            --from-file=tls.crt=$crt --from-file=tls.key=$key --from-file=ca.crt=$ca"
-    fi
+    kubectl_lab create secret generic -n "$ns" "$name" \
+        --from-file=tls.crt="$crt" --from-file=tls.key="$key" --from-file=ca.crt="$ca"
 }
 
-# k8s up|down|status|uninstall|smoke|kubeconfig|tunnel: the k3s server (control plane) on the
-# witness, agents on the data VMs.
+# containerd's client on a node, for images imported without a registry (namespace k8s.io,
+# where the kubelet looks): the lab's containerd, or the demo's k3s agents.
+ctr_cmd() { if demo_active; then echo "sudo k3s ctr"; else echo "sudo /usr/local/bin/ctr"; fi; }
+
+# The pins kubeadm.sh installs from (lab.conf), and VAR=value pairs, as remote env words.
+k8s_env() {
+    guest_env "KUBERNETES_VERSION=$KUBERNETES_VERSION" "KUBERNETES_CNI_VERSION=$KUBERNETES_CNI_VERSION" \
+        "KUBERNETES_APT_KEY_FPR=$KUBERNETES_APT_KEY_FPR" "CONTAINERD_VERSION=$CONTAINERD_VERSION" \
+        "CONTAINERD_SHA256=$CONTAINERD_SHA256" "RUNC_VERSION=$RUNC_VERSION" "RUNC_SHA256=$RUNC_SHA256" "$@"
+}
+
+# k8s_join_abort VM MESSAGE: k8s up's joins failed (on VM, if not empty). No join file stays on
+# VM and no bootstrap token on the server, then dies with MESSAGE.
+k8s_join_abort() {
+    [[ -z $1 ]] || vssh "$1" "sudo rm -f /run/flaminio-kubeadm-join" || warn "$1: cannot remove /run/flaminio-kubeadm-join"
+    run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete ||
+        warn "$VM_W: deleting the bootstrap tokens failed (above): they expire within the hour"
+    die "$2"
+}
+
+# k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory: kubeadm's control plane on the
+# witness, workers on the data VMs (scripts/guest/kubeadm.sh).
 cmd_k8s() {
-    local action=${1:-status} vm token
+    local action=${1:-status} vm join token ca v line
+    (($# <= 1)) || die "usage: k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory (no other arguments)"
     case "$action" in
         up)
             vssh "$VM_A" "ping -c 1 -W 2 -q $VM_W_WG >/dev/null" || die "no overlay (make mesh-up)"
-            ENV_VARS="K3S_VERSION=$K3S_VERSION NODE_IP=$VM_W_WG" run_on_vm "$VM_W" "$SCRIPTS/guest/k3s.sh" server
-            token=$(run_on_vm "$VM_W" "$SCRIPTS/guest/k3s.sh" token)
+            ENV_VARS=$(k8s_env "NODE_NAME=$VM_W" "NODE_IP=$VM_W_WG") run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" server
+            ENV_VARS=$(guest_env "FLANNEL_VERSION=$FLANNEL_VERSION" "FLANNEL_SHA256=$FLANNEL_SHA256") \
+                run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" cni
+            join=$(run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token) || k8s_join_abort "" "kubeadm token failed on $VM_W"
+            [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || k8s_join_abort "" "unexpected join token from $VM_W"
+            token=${BASH_REMATCH[1]} ca=${BASH_REMATCH[2]}
             for vm in $(vms_of all); do
-                ENV_VARS="K3S_VERSION=$K3S_VERSION NODE_IP=$(vmvar "$vm" WG) SERVER_IP=$VM_W_WG TOKEN=$token" \
-                    run_on_vm "$vm" "$SCRIPTS/guest/k3s.sh" agent
+                # The token over stdin into a root-only file, never on a command line.
+                printf '%s %s\n' "$token" "$ca" |
+                    vssh "$vm" "sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join" ||
+                    k8s_join_abort "$vm" "$vm: cannot pass the join token"
+                ENV_VARS=$(k8s_env "NODE_NAME=$vm" "NODE_IP=$(vmvar "$vm" WG)" "SERVER_IP=$VM_W_WG") \
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" agent || k8s_join_abort "$vm" "$vm: kubeadm join failed (above)"
             done
+            # The workers have joined: no bootstrap token is left to join with. The Ready wait
+            # below comes after, so no exit from here on leaves one.
+            run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete || die "$VM_W: deleting the bootstrap tokens failed (above)"
             local start=$SECONDS
             until [[ $(kubectl_w get nodes --no-headers 2>/dev/null | awk '$2 == "Ready"' | wc -l) -eq 3 ]]; do
                 ((SECONDS - start < 300)) || die "not every node Ready after 300 s: $(kubectl_w get nodes 2>&1)"
                 sleep 5
             done
+            cmd_k8s inventory
             cmd_k8s kubeconfig
             cmd_k8s status
             ;;
+        inventory)
+            # Each data node's kubelet inventory, once its Node reports exactly the qualified
+            # kubelet; kubelet-inventory.sh refuses any other binary, configuration or identity.
+            # The kubelet root tightened first: the package ships it 0775 (79-U7b-K-19).
+            mkdir -p "$LOCAL_STATE_DIR/csi-install"
+            for vm in $(vms_of all); do
+                v=$(kubectl_w get node "$vm" -o jsonpath='{.status.nodeInfo.kubeletVersion}') || die "no Node $vm"
+                [[ $v == "$KUBERNETES_VERSION" ]] || die "Node $vm reports kubelet '$v', not $KUBERNETES_VERSION"
+                run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" kubelet-root || die "$vm: the kubelet root refused (above)"
+                line=$(ENV_VARS=$(guest_env "NODE_NAME=$vm" "KUBELET_SHA256=$KUBELET_SHA256") \
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubelet-inventory.sh" write) || die "$vm: kubelet inventory refused"
+                printf '%s\n' "$line" >"$LOCAL_STATE_DIR/csi-install/inventory-$vm.json"
+                log "$vm: $line"
+            done
+            ;;
         down | uninstall)
-            [[ $action == uninstall && ${CONFIRM:-} != yes ]] && die "this removes k3s and its state; rerun with CONFIRM=yes"
-            for vm in $(vms_of all) "$VM_W"; do run_on_vm "$vm" "$SCRIPTS/guest/k3s.sh" "$action"; done
+            [[ $action == uninstall && ${CONFIRM:-} != yes ]] &&
+                die "this removes Kubernetes (and any k3s left here) and their state from every VM; rerun with CONFIRM=yes"
+            # Every VM checked (read-only) before any is touched.
+            if [[ $action == uninstall ]]; then
+                for vm in $(vms_of all) "$VM_W"; do
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" mounts || die "$vm: the mount check refused (above): nothing removed"
+                done
+            fi
+            for vm in $(vms_of all) "$VM_W"; do run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" "$action"; done
+            # The demo's kubeconfig (its Lima API server) stays while the demo is active.
+            [[ $action == down ]] || demo_active || rm -f "$LOCAL_STATE_DIR/kubeconfig"
             ;;
         status)
-            for vm in $(vms_of cluster); do log "$vm"; run_on_vm "$vm" "$SCRIPTS/guest/k3s.sh" status; done
+            for vm in $(vms_of cluster); do log "$vm"; run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" status; done
             kubectl_w get nodes -o wide 2>/dev/null || warn "the API server does not answer"
             kubectl_w get pods -A 2>/dev/null || true
             ;;
         smoke)
             kubectl_w delete namespace flaminio-smoke --ignore-not-found --wait=true >/dev/null
-            vssh "$VM_W" "sudo k3s kubectl apply -f -" <"$REPO_ROOT/deploy/lab/k8s-smoke.yaml" >/dev/null
+            vssh "$VM_W" "$KUBECTL_W apply -f -" <"$REPO_ROOT/deploy/lab/k8s-smoke.yaml" >/dev/null
             log "waiting for the client on $VM_B to reach the server on $VM_A"
             if ! kubectl_w wait -n flaminio-smoke --for=jsonpath='{.status.phase}'=Succeeded pod/client --timeout=180s >/dev/null; then
                 kubectl_w get pods -n flaminio-smoke -o wide || true
@@ -1032,8 +1086,8 @@ cmd_k8s() {
                 die "the client pod did not succeed"
             fi
             log "client: $(kubectl_w logs -n flaminio-smoke client | tail -1)"
-            if vssh "$VM_W" "sudo k3s kubectl run -n flaminio-smoke privileged --image=busybox:1.37 --restart=Never \
-                    --overrides='{\"spec\":{\"containers\":[{\"name\":\"p\",\"image\":\"busybox:1.37\",\"securityContext\":{\"privileged\":true}}]}}'" >/dev/null 2>&1; then
+            if kubectl_w run -n flaminio-smoke privileged --image=busybox:1.37 --restart=Never \
+                --overrides='{"spec":{"containers":[{"name":"p","image":"busybox:1.37","securityContext":{"privileged":true}}]}}' >/dev/null 2>&1; then
                 die "a privileged pod was admitted in a restricted namespace"
             fi
             log "a privileged pod in the restricted namespace: refused"
@@ -1045,7 +1099,7 @@ cmd_k8s() {
             ;;
         kubeconfig)
             # For kubectl on this workstation, through `make k8s-tunnel`.
-            vssh "$VM_W" "sudo cat /etc/rancher/k3s/k3s.yaml" |
+            vssh "$VM_W" "sudo cat /etc/kubernetes/admin.conf" |
                 sed "s#server: https://.*:6443#server: https://127.0.0.1:$K8S_TUNNEL_PORT#" >"$LOCAL_STATE_DIR/kubeconfig"
             chmod 600 "$LOCAL_STATE_DIR/kubeconfig"
             log "wrote $LOCAL_STATE_DIR/kubeconfig (API at 127.0.0.1:$K8S_TUNNEL_PORT while make k8s-tunnel runs)"
@@ -1054,7 +1108,7 @@ cmd_k8s() {
             log "API server of $VM_W at 127.0.0.1:$K8S_TUNNEL_PORT; export KUBECONFIG=$LOCAL_STATE_DIR/kubeconfig. Ctrl-C ends it."
             ssh "${VM_SSH_OPTS[@]}" -N -J "$(vm_jump "$VM_W")" -L "$K8S_TUNNEL_PORT:$VM_W_WG:6443" "$VM_USER@$VM_W_IP"
             ;;
-        *) die "usage: k8s up|down|status|uninstall|smoke|kubeconfig|tunnel" ;;
+        *) die "usage: k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory" ;;
     esac
 }
 
@@ -1066,6 +1120,11 @@ cmd_csi() {
     case "${1:-status}" in
         deploy)
             kubectl_lab get nodes >/dev/null 2>&1 || die "no Kubernetes (make k8s-up or make demo-up)"
+            if ! demo_active; then
+                csi_admission_manifest >/dev/null
+                # Each storage node qualified for the kubelet profile, before anything is applied.
+                cmd_k8s inventory
+            fi
             # Identities: each data node's agent (node plugin), and the controller's, made on
             # fl-w and kept in a Secret (Kubernetes encrypts Secrets at rest).
             for vm in $(vms_of all); do
@@ -1099,24 +1158,26 @@ cmd_csi() {
             "$SCRIPTS/dev/csi-image.sh" "$LOCAL_STATE_DIR/csi-image.tar" "$tag"
             if demo_active; then
                 for vm in $(vms_of all); do
-                    vssh "$vm" "sudo k3s ctr -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
+                    vssh "$vm" "$(ctr_cmd) -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
                     log "$vm: imported $tag (amd64)"
                 done
                 GOARCH=arm64 "$SCRIPTS/dev/csi-image.sh" "$LOCAL_STATE_DIR/csi-image-arm64.tar" "$tag"
                 limactl shell "$DEMO_CP_LIMA" -- sudo k3s ctr -n k8s.io images import - \
                     <"$LOCAL_STATE_DIR/csi-image-arm64.tar" >/dev/null
                 log "$DEMO_CP_LIMA: imported $tag (arm64)"
+                CSI_IMAGE=$tag META_ENDPOINTS=$(meta_endpoints) render "$REPO_ROOT/deploy/csi/driver.yaml" |
+                    kubectl_apply
             else
                 for vm in $(vms_of cluster); do
-                    vssh "$vm" "sudo k3s ctr -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
+                    vssh "$vm" "$(ctr_cmd) -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
                     log "$vm: imported $tag"
                 done
+                csi_install "$tag"
             fi
-            CSI_IMAGE=$tag META_ENDPOINTS=$(meta_endpoints) render "$REPO_ROOT/deploy/csi/driver.yaml" |
-                kubectl_apply
             kubectl_lab rollout status -n flaminio-system deploy/flaminio-csi-controller --timeout=180s
             kubectl_lab rollout status -n flaminio-system deploy/flaminio-failover --timeout=180s
             kubectl_lab rollout status -n flaminio-system ds/flaminio-csi-node --timeout=180s
+            demo_active || csi_live_check
             ;;
         status)
             kubectl_lab get pods -n flaminio-system -o wide
@@ -1140,11 +1201,91 @@ cmd_csi() {
             if demo_active; then
                 render_csi_placeholder | kubectl_lab delete --ignore-not-found -f -
             else
-                render_csi_placeholder | vssh "$VM_W" "sudo k3s kubectl delete --ignore-not-found -f -"
+                render_csi_placeholder | vssh "$VM_W" "$KUBECTL_W delete --ignore-not-found -f -"
+                # The admission policy, binding first: without its ConfigMap, the binding denies
+                # every Pod in the cluster.
+                kubectl_w delete validatingadmissionpolicybinding flaminio-csi-node-paths --ignore-not-found
+                kubectl_w delete validatingadmissionpolicy flaminio-csi-node-paths --ignore-not-found
+                kubectl_w delete configmap -n flaminio-system flaminio-csi-admission --ignore-not-found
             fi
             ;;
         *) die "usage: csi deploy|status|logs|test|failover|undeploy" ;;
     esac
+}
+
+# The lab's install (docs/upgrade/79-csi-mount-ownership.md, steps 6 to 9; 79-U7a-R1-7,
+# 79-U7b-K-*), after rbac.yaml: the system workloads recorded, then the admission policy with the
+# lab's audited exemptions applied only once scripts/csi-install-check.py passes on the planned
+# policy and driver against them, then the driver. Every file stays in .lab/csi-install/.
+csi_install() {
+    local tag=$1 d="$LOCAL_STATE_DIR/csi-install"
+    mkdir -p "$d"
+    # The policy exempts the node plugin's Pods only as the DaemonSet controller's service
+    # account creates them (79-U7a-R2-3).
+    kubectl_w get pod -n kube-system "kube-controller-manager-$VM_W" -o jsonpath='{.spec.containers[0].command}' |
+        grep -q '"--use-service-account-credentials=true"' ||
+        die "kube-controller-manager on $VM_W runs without --use-service-account-credentials=true: the admission policy would refuse the node plugin"
+    CSI_IMAGE=$1 META_ENDPOINTS=$(meta_endpoints) render "$REPO_ROOT/deploy/csi/driver.yaml" >"$d/driver.yaml"
+    csi_admission_manifest >"$d/admission.yaml"
+    csi_workloads >"$d/workloads-live.json"
+    # The node DaemonSet the planned one replaces, and its Pods, are left out of the check.
+    csi_planned_workloads <"$d/workloads-live.json" >"$d/workloads.json"
+    log "system workloads recorded: $d/workloads-live.json ($(jq '.items | length' "$d/workloads-live.json") objects); exempt: ${CSI_ADMISSION_EXEMPTIONS:-none}"
+    kubectl_w apply --dry-run=client -o json -f - <"$d/admission.yaml" >"$d/admission.json"
+    kubectl_w apply --dry-run=client -o json -f - <"$d/driver.yaml" >"$d/driver.json"
+    python3 "$SCRIPTS/csi-install-check.py" "$d/admission.json" "$d/driver.json" "$d/workloads.json" ||
+        die "the install check refuses the planned admission policy and driver (above): nothing applied; workloads in $d/workloads-live.json"
+    kubectl_apply <"$d/admission.yaml" >/dev/null
+    log "admission policy flaminio-csi-node-paths applied"
+    kubectl_apply <"$d/driver.yaml" >/dev/null
+    log "driver applied ($tag)"
+}
+
+# The live check of the installation (the upgrade notes' step 9).
+csi_live_check() {
+    local d="$LOCAL_STATE_DIR/csi-install"
+    kubectl_w get validatingadmissionpolicies,validatingadmissionpolicybindings -o json >"$d/policy.json"
+    kubectl_w get configmap -n flaminio-system flaminio-csi-admission -o json >"$d/params.json"
+    csi_workloads >"$d/workloads-installed.json"
+    python3 "$SCRIPTS/csi-install-check.py" "$d/policy.json" "$d/params.json" "$d/workloads-installed.json" ||
+        die "the live install check fails (above); to remove the policy: make csi-undeploy (docs/upgrade/79-csi-mount-ownership.md)"
+}
+
+# Every Pod and workload of the cluster, as one List.
+csi_workloads() {
+    kubectl_w get pods,daemonsets,deployments,statefulsets,replicasets,replicationcontrollers,jobs,cronjobs -A -o json
+}
+
+# The workloads (stdin) less the installed node DaemonSet flaminio-system/flaminio-csi-node and
+# the Pods it controls (by its uid): on a redeploy the planned DaemonSet replaces them, and
+# csi-install-check.py takes the planned one as the only one. Anything else using the node's
+# identity stays and is refused.
+csi_planned_workloads() {
+    jq '(.items | map(select(.kind == "DaemonSet" and .metadata.namespace == "flaminio-system" and
+            .metadata.name == "flaminio-csi-node") | .metadata.uid)) as $ds
+        | .items |= map(select(((.kind == "DaemonSet" and .metadata.namespace == "flaminio-system" and
+            .metadata.name == "flaminio-csi-node") or (.kind == "Pod" and .metadata.namespace == "flaminio-system" and
+            any(.metadata.ownerReferences[]?; .apiVersion == "apps/v1" and .kind == "DaemonSet" and
+                .name == "flaminio-csi-node" and .controller == true and (.uid as $u | any($ds[]; . == $u))))) | not))'
+}
+
+# deploy/csi/admission.yaml with the lab's exemptions (CSI_ADMISSION_EXEMPTIONS): each entry a
+# "namespace/serviceaccount" outside flaminio-system, once. The install check refuses the same;
+# checked here first, since the list goes into the manifest.
+csi_admission_manifest() {
+    local f="$REPO_ROOT/deploy/csi/admission.yaml" e seen=, list=()
+    local label='[a-z0-9]([-a-z0-9]*[a-z0-9])?'
+    if [[ -n $CSI_ADMISSION_EXEMPTIONS ]]; then
+        IFS=, read -ra list <<<"$CSI_ADMISSION_EXEMPTIONS"
+        for e in "${list[@]}"; do
+            [[ $e =~ ^$label/$label(\.$label)*$ && ${e%%/*} != flaminio-system && $seen != *",$e,"* ]] ||
+                die "CSI_ADMISSION_EXEMPTIONS: '$e' is not a namespace/serviceaccount outside flaminio-system, once"
+            seen+="$e,"
+        done
+        [[ $seen == ",$CSI_ADMISSION_EXEMPTIONS," ]] || die "CSI_ADMISSION_EXEMPTIONS: an empty entry in '$CSI_ADMISSION_EXEMPTIONS'"
+    fi
+    [[ $(grep -c '^  exemptions: ""$' "$f") == 1 ]] || die "$f has no single empty exemptions entry"
+    sed "s|^  exemptions: \"\"\$|  exemptions: \"$CSI_ADMISSION_EXEMPTIONS\"|" "$f"
 }
 
 # The driver manifest with dummy values, for deleting what it created.
@@ -1332,13 +1473,13 @@ cmd_drain_test() {
 # The fio image: fio built statically in fl-a, on the pinned base, imported on every node.
 fio_image() {
     local bin tag="docker.io/flaminio/fio:$FIO_VERSION"
-    if ! vssh "$VM_A" "sudo k3s ctr -n k8s.io images ls -q | grep -qx $tag" 2>/dev/null; then
+    if ! vssh "$VM_A" "$(ctr_cmd) -n k8s.io images ls -q | grep -qx $tag" 2>/dev/null; then
         bin=$(ENV_VARS="FIO_VERSION=$FIO_VERSION" run_on_vm "$VM_A" "$SCRIPTS/guest/fio-static.sh" | tail -1)
         vssh "$VM_A" "cat $bin" >"$LOCAL_STATE_DIR/bin/fio"
         "$SCRIPTS/dev/image.sh" "$LOCAL_STATE_DIR/fio-image.tar" "$tag" "$LOCAL_STATE_DIR/bin/fio" >&2
         local vm
         for vm in $(vms_of all); do
-            vssh "$vm" "sudo k3s ctr -n k8s.io images import -" <"$LOCAL_STATE_DIR/fio-image.tar" >/dev/null
+            vssh "$vm" "$(ctr_cmd) -n k8s.io images import -" <"$LOCAL_STATE_DIR/fio-image.tar" >/dev/null
         done
     fi
     echo "$tag"
@@ -2275,9 +2416,11 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   node-fault-both  node-fault twice, swapping VOL and VOL2 (vol2)
   multi-vol    VOL + VOL2 (vol2), distinct verified data for >=600 measured seconds; SIZE (4G)
   bench-ab     A=revision B=revision: pinned archive builds, reads then guarded writes on $VM_B
-  k8s ACTION   k3s: up (server on $VM_W, agents on a and b) | down | status | smoke | kubeconfig | tunnel | uninstall
+  k8s ACTION   Kubernetes $KUBERNETES_VERSION (kubeadm): up (control plane on $VM_W, workers a and b) | down | status |
+               smoke | kubeconfig | tunnel | inventory (the data nodes' kubelet inventories) | uninstall (CONFIRM=yes)
   kubectl ARGS kubectl on $VM_W
-  csi ACTION   CSI driver: deploy (build, import, apply) | status | logs | test | undeploy
+  csi ACTION   CSI driver: deploy (inventories, build, import, install check, admission policy, driver) | status |
+               logs | test | undeploy
   agent ACTION [VM]  node agent: disks (the claim policy's verdict on each device) | claim (default VM c)
   data-node-up fl-c, a third data node: VM, overlay, identities, build, disk claimed by the agent, node
   drain-test   verified writes while $VM_B is drained into $VM_C; $VM_C alone then serves every byte
