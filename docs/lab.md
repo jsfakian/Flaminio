@@ -701,15 +701,20 @@ metadata service (`make cluster-up`); the lab user's passwordless sudo on the se
 
 **`make phys-up`** starts with read-only checks on both servers, so nothing is touched if one
 refuses: the attestation; physical, clock source `tsc`, `ublk_drv` available; no `wg0` or
-Kubernetes it did not make, and no k3s; every container running; the VMs reaching each other
-over `virbr0`. It records the containers, the host-wide settings and the published ports, and
+Kubernetes it did not make, none of the five Kubernetes packages installed by anyone else
+(k8s-install would change and hold it), and no k3s; every container running; the VMs reaching
+each other over `virbr0`. It records the containers, the host-wide settings and the published ports, and
 logs the ports published on 127.0.0.1. Then come the cluster's kube-proxy configuration (below)
 and the build; per server the data device, containerd, the Kubernetes packages, flaminio-io, the
 identities and the clock contract; the overlay; per server `kubeadm join`, the wait for the Node
 and its kube-proxy and flannel Pods, and the checks against that record; then the kubelet
 inventories, the nodes (formatting a data device only if both of its 4 KiB ends are zero and
 `blkid` finds nothing), and the checks again. It can run again after a failure: what is already
-in place is neither rewritten nor restarted.
+in place is not rewritten, and a restart follows what is on the server (flaminio-containerd
+restarts if it started before its files last changed; kube-proxy's Pods if their annotation is
+not the configuration's hash), so a run interrupted between a write and its restart completes
+it on the next. If a run stops early, the containers are compared with the run's baseline on
+the way out, and a change is reported.
 
 **The clock contract** is written only with `CLOCK_ATTESTATION=user-2026-12-11` (the user's
 attestation of 2026-12-11): `/etc/flaminio/clock-contract.json`, root-owned, mode 0600, with
@@ -772,8 +777,13 @@ kube-proxy changes no host-wide sysctl: its configuration
 (`scripts/lab.sh k8s kube-proxy`, which `phys-up` runs before a server joins; `k8s-up` sets it
 on a new cluster) turns NodePorts on localhost off, so it leaves `route_localnet` alone (on, it
 could open the ports published on 127.0.0.1 to the network), and leaves the conntrack limit and
-timeouts at the kernel's values. `phys-up` compares all four with the preflight's, and if one
-changed it stops and prints the `sysctl -w` that restores it. NodePorts are served on the
+its TCP and UDP timeouts at the kernel's values. `phys-up` compares all six with the
+preflight's, and if one changed it stops and prints the `sysctl -w` that restores it. To give
+the VM cluster kubeadm's own kube-proxy configuration back, replace the ConfigMap's
+`config.conf` with `sudo kubeadm config print init-defaults --component-configs
+KubeProxyConfiguration`'s KubeProxyConfiguration document, with `clusterCIDR: 10.244.0.0/16`
+(`kubectl -n kube-system edit configmap kube-proxy` on fl-w), then `kubectl -n kube-system
+rollout restart daemonset kube-proxy`. NodePorts are served on the
 overlay (10.77.0.0/24) only, also on the VMs; kube-proxy's health and metrics endpoints are on
 127.0.0.1, and the server's kubelet listens on its overlay address. kube-proxy adds its `KUBE-*`
 chains; flannel adds `FLANNEL-*` chains and the `cni0` and `flannel.1` links.

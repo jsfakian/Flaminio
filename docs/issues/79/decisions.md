@@ -1716,3 +1716,26 @@ Review round 1 (PR1; P-15 to P-24 amend the entries they name):
 - **79-U7b-P-25 (phys-down fails closed):** found while testing the replica check: a volume
   whose record could not be read counted as one without replicas on the node. It now refuses.
 
+Review round 2 (PR2):
+
+- **79-U7b-P-26 (restarts follow the server's state; amends P-23, PR2-1):** a run interrupted
+  between a write and its restart left the restart undone: the next run saw nothing to write.
+  Now flaminio-containerd restarts when it runs and started (`ActiveEnterTimestamp`) before the
+  last change of its configuration, unit, containerd, shim or runc. systemd reloads when the
+  unit was written or `NeedDaemonReload` is not `no`; the loop unit likewise. kube-proxy's Pods
+  carry the annotation `flaminio.io/kube-proxy-config`, the SHA-256 of the lab's configuration;
+  the ConfigMap and the annotation are compared and patched separately, so the roll follows the
+  next run too. The temporary files of the patch are gone: it is passed as an argument (not a
+  secret).
+- **79-U7b-P-27 (no foreign Kubernetes package; amends P-18, PR2-2):** the preflight refuses
+  if any of the five packages is installed and the marker does not name it: `k8s-install` would
+  change its version and hold it, and the uninstall would leave it so. Recording the earlier
+  version and hold, to restore them, was the alternative; refusing keeps the uninstall simple,
+  and a server with such a package needs a person's look anyway.
+- **79-U7b-P-28 (UDP timeouts, and the abort path; amends P-16, P-15; PR2-3 and the nits):**
+  kube-proxy's `conntrack.udpTimeout` and `udpStreamTimeout` are 0s too, and the preflight's
+  record and the checks include `nf_conntrack_udp_timeout` and `_stream`. When `phys-up` or
+  `phys-down` stops early, an EXIT trap compares each recorded server's containers with the
+  run's baseline and reports a change; it does not change the exit status. docs/lab.md gives the
+  way back to kubeadm's kube-proxy configuration on the VM cluster.
+

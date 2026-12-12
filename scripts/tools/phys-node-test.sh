@@ -51,9 +51,13 @@ stub modinfo ':'
 stub ip '[[ $1 != link || $2 != show ]] || [[ -e $STATE/link-$3 ]]'
 stub docker ':'
 stub losetup 'if [[ $* == "--list --noheadings --output NAME --associated "* ]]; then cat "$STATE/loops" 2>/dev/null; fi; :'
+# systemctl: active-UNIT, started-UNIT (ActiveEnterTimestamp) and reload-UNIT (NeedDaemonReload,
+# "no" without it) in the case's state.
 stub systemctl 'case "$*" in
     "is-active --quiet "*) [[ -e $STATE/active-$3 ]] ;;
     "show -p LoadState --value "*) echo not-found ;;
+    "show -p ActiveEnterTimestamp --value "*) cat "$STATE/started-$5" 2>/dev/null ;;
+    "show -p NeedDaemonReload --value "*) cat "$STATE/reload-$5" 2>/dev/null || echo no ;;
 esac'
 stub fallocate 'truncate -s "$2" "$3"'
 stub df 'printf "Avail\n%s\n" "$(cat "$STATE/avail")"'
@@ -501,8 +505,12 @@ printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd v
 printf '#!/usr/bin/env bash\necho "runc version 1.5.3"\n' >"$S/root/opt/flaminio-k8s/bin/runc"
 printf '#!/usr/bin/env bash\necho "ctr $*" >>"$STATE/calls"\n' >"$S/root/opt/flaminio-k8s/bin/ctr"
 chmod +x "$S/root/opt/flaminio-k8s/bin"/*
+# Not running yet: started (not restarted); its new unit loaded.
 phys containerd
 ok "containerd"
+called "containerd" '^systemctl daemon-reload$'
+called "containerd" '^systemctl start flaminio-containerd.service$'
+not_called "containerd" '^systemctl restart'
 cfg=$S/root/etc/flaminio-containerd/config.toml
 for line in "root = \"$S/root/var/lib/flaminio-containerd\"" "state = \"$S/root/run/flaminio-containerd\"" \
     "  address = \"$S/root/run/flaminio-containerd/containerd.sock\"" "  BinaryName = \"$S/root/opt/flaminio-k8s/bin/runc\"" \
@@ -512,23 +520,48 @@ for line in "root = \"$S/root/var/lib/flaminio-containerd\"" "state = \"$S/root/
 done
 grep -qxF "ExecStart=$S/root/opt/flaminio-k8s/bin/containerd --config $cfg" "$S/root/etc/systemd/system/flaminio-containerd.service" ||
     fail "containerd's unit: ExecStart"
-called "containerd" '^systemctl restart flaminio-containerd.service$'
 # No path of Docker's containerd in its configuration or unit: /run/containerd's only use is the
 # shims' sockets containerd itself places in /run/containerd/s (79-U7b-P-5), never named here.
 grep -nE '/(etc|run|var/lib)/containerd([/"]|$)|/usr/bin/containerd' "$cfg" "$S/root/etc/systemd/system/flaminio-containerd.service" &&
     fail "containerd's configuration or unit names Docker's containerd (above)"
-# Again, nothing changed: not restarted, only started if it is not.
+# Running since after its files last changed, systemd's copy current: neither restarted nor
+# reloaded.
+touch "$S/active-flaminio-containerd.service"
+# As systemctl prints it: English day names, whatever the locale.
+since() { LC_ALL=C date -d "@$(($(date +%s) + $1))" '+%a %Y-%m-%d %H:%M:%S %Z' >"$S/started-flaminio-containerd.service"; }
+since 3600
 : >"$S/calls"
 phys containerd
 ok "containerd again"
 not_called "containerd again" '^systemctl (restart|daemon-reload)'
-called "containerd again" '^systemctl enable --now --quiet flaminio-containerd.service$'
-# Only its configuration changed: restarted.
+called "containerd again" '^systemctl start flaminio-containerd.service$'
+# Only its configuration changed: restarted (every other file is older than its start).
+old() { touch -d "@$(($(date +%s) - 7200))" "$S/root/etc/systemd/system/flaminio-containerd.service" "$S/root/opt/flaminio-k8s/bin"/*; }
+old
 echo '# an older one' >"$cfg"
+since -3600
 : >"$S/calls"
 phys containerd
 ok "containerd, another configuration"
 called "containerd, another configuration" '^systemctl restart flaminio-containerd.service$'
+# A run stopped after writing, before the restart (79-U7b-P-26): the next run writes nothing,
+# and restarts it all the same, its configuration being newer than it.
+old
+since -3600
+: >"$S/calls"
+phys containerd
+ok "containerd, interrupted before the restart"
+not_called "containerd, interrupted before the restart" '^install .*config\.toml'
+called "containerd, interrupted before the restart" '^systemctl restart flaminio-containerd.service$'
+# Stopped after writing the unit, before reloading systemd: reloaded.
+since 3600
+echo yes >"$S/reload-flaminio-containerd.service"
+: >"$S/calls"
+phys containerd
+ok "containerd, systemd's copy older"
+called "containerd, systemd's copy older" '^systemctl daemon-reload$'
+not_called "containerd, systemd's copy older" '^systemctl restart'
+rm -f "$S/reload-flaminio-containerd.service" "$S/active-flaminio-containerd.service"
 # A configuration that cannot be written stops the step; it is not taken for an unchanged one.
 rm -f "$cfg"
 echo "$cfg" >"$S/install-fails"
@@ -691,6 +724,21 @@ fresh
 echo kvm >"$S/virt"
 phys preflight
 refused "preflight on a VM" "only a physical host"
+# A Kubernetes package installed before phys-up (79-U7b-P-27): refused, whichever of the five;
+# one phys-up installed (its marker names it) passes.
+for p in kubeadm kubelet kubectl cri-tools kubernetes-cni; do
+    fresh
+    stub dpkg-query "[[ \$4 != $p ]] || { echo 'hi '; exit 0; }; exit 1"
+    phys preflight
+    refused "preflight with $p installed" "the package $p is installed here, not by phys-up"
+done
+fresh
+mkdir -p "$S/root/var/lib/flaminio-lab"
+printf 'package kubectl\n' >"$S/root/var/lib/flaminio-lab/k8s"
+stub dpkg-query '[[ $4 != kubectl ]] || { echo "ii "; exit 0; }; exit 1'
+phys preflight
+ok "preflight with phys-up's kubectl"
+stub dpkg-query 'exit 1'
 
 # --- io-install: only the binary lab.sh built ---
 
@@ -758,6 +806,8 @@ ok "host-facts"
 net/netfilter/nf_conntrack_max=262144
 net/netfilter/nf_conntrack_tcp_timeout_established=absent
 net/netfilter/nf_conntrack_tcp_timeout_close_wait=absent
+net/netfilter/nf_conntrack_udp_timeout=absent
+net/netfilter/nf_conntrack_udp_timeout_stream=absent
 net/bridge/bridge-nf-call-iptables=absent
 net/bridge/bridge-nf-call-ip6tables=absent
 br_netfilter=absent" ]] || fail "host-facts: $(tr '\n' ';' <"$S/out")"
@@ -953,6 +1003,7 @@ labrun() {
     for n in rhythm rhythm-backup; do
         printf '%s\n' net/ipv4/conf/all/route_localnet=0 net/netfilter/nf_conntrack_max=262144 \
             net/netfilter/nf_conntrack_tcp_timeout_established=432000 net/netfilter/nf_conntrack_tcp_timeout_close_wait=60 \
+            net/netfilter/nf_conntrack_udp_timeout=30 net/netfilter/nf_conntrack_udp_timeout_stream=120 \
             net/bridge/bridge-nf-call-iptables=absent net/bridge/bridge-nf-call-ip6tables=absent br_netfilter=absent >"$w/facts.$n"
         printf '%s\n' "app-1 127.0.0.1:5432 open" "app-1 0.0.0.0:80 open" "app-2 0.0.0.0:81 closed" >"$w/ports.$n"
     done
@@ -1126,6 +1177,20 @@ after_ready "a conntrack timeout changed" "timeout_established: was 432000, now 
     'sed "s/=432000/=86400/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
 after_ready "the conntrack limit changed" "nf_conntrack_max: was 262144, now 1572864" \
     'sed "s/=262144/=1572864/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
+after_ready "the UDP timeout changed" "nf_conntrack_udp_timeout: was 30, now 60" \
+    'sed "s/udp_timeout=30/udp_timeout=60/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
+after_ready "the UDP stream timeout changed" "nf_conntrack_udp_timeout_stream: was 120, now 180" \
+    'sed "s/stream=120/stream=180/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
+# A restart in a window no step guards, then a failure: reported on the way out (79-U7b-P-28).
+labrun "$att"'; sed "s/ 0$/ 1/" "$w/snap.rhythm" >"$w/after.snap.rhythm"; echo "[] vssh fl-a ping" >"$w/switch"
+    touch "$w/fails.disk.rhythm"' phys_up rhythm rhythm-backup
+lab_refused "phys up, a restart then a failure" "the data device failed"
+grep -q 'rhythm: stopped early, and a Docker container that ran when this run began has stopped or restarted' "$w/err" ||
+    fail "phys up, a restart then a failure: not reported: $(tail -1 "$w/err")"
+grep -q 'rhythm-backup: stopped early; its containers are as when this run began' "$w/err" ||
+    fail "phys up, a restart then a failure: rhythm-backup not compared"
+labrun "$att" phys_up rhythm
+grep -q 'stopped early' "$w/err" && fail "phys up: an abort report after a run that ended well"
 after_ready "a loopback port silent" "app-1 127.0.0.1:5432: answered before, not now" \
     'sed "s/5432 open/5432 closed/" "$w/ports.rhythm" >"$w/after.ports.rhythm"'
 # The bridge settings change on purpose, and a port closed before may stay closed.

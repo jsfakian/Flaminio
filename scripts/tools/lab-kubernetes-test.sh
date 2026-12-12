@@ -721,15 +721,17 @@ grep -E 'https?://' "$t/init.yaml" | grep -v '127\.0\.0\.1' && fail "init config
 # kube-proxy (79-U7b-P-16): no host-wide sysctl changed, NodePorts on the overlay only, its
 # endpoints on loopback.
 for l in "kind: KubeProxyConfiguration" "  localhostNodePorts: false" "  maxPerCore: 0" "  tcpEstablishedTimeout: 0s" \
-    "  tcpCloseWaitTimeout: 0s" "nodePortAddresses: [10.77.0.0/24]" "healthzBindAddress: 127.0.0.1:10256" \
+    "  tcpCloseWaitTimeout: 0s" "  udpTimeout: 0s" "  udpStreamTimeout: 0s" "nodePortAddresses: [10.77.0.0/24]" "healthzBindAddress: 127.0.0.1:10256" \
     "metricsBindAddress: 127.0.0.1:10249" "clusterCIDR: 10.244.0.0/16"; do
     want_line "$l"
 done
 [[ $(grep -c '^---$' "$t/init.yaml") == 2 ]] || fail "init config: not three documents"
 # kubeadm.sh kube-proxy on a running cluster: the ConfigMap replaced and the DaemonSet restarted
 # only when it differs, then checked. kp CURRENT [patch-ignored]: exit status; calls in $t/kp.calls.
+# kp CURRENT [ANNOTATION]: the DaemonSet's Pods annotated with ANNOTATION (none by default).
 kp() {
     printf '%s\n' "$1" >"$t/kp.cm"
+    printf '%s' "${2:-}" >"$t/kp.ds"
     : >"$t/kp.calls"
     (
         # shellcheck source=/dev/null
@@ -742,9 +744,14 @@ kp() {
             echo "k $*" >>"$t/kp.calls"
             case "$*" in
                 *"get configmap kube-proxy"*) cat "$t/kp.cm" ;;
-                *"patch configmap kube-proxy --type merge --patch-file "*)
+                *"get daemonset kube-proxy"*) cat "$t/kp.ds" ;;
+                *"patch configmap kube-proxy --type merge -p "*)
                     [[ -z ${KP_IGNORE:-} ]] || return 0
-                    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["data"]["config.conf"], end="")' "${*: -1}" >"$t/kp.cm" ;;
+                    python3 -c 'import json, sys; print(json.loads(sys.argv[1])["data"]["config.conf"], end="")' "${*: -1}" >"$t/kp.cm" ;;
+                *"patch daemonset kube-proxy --type merge -p "*)
+                    [[ -z ${KP_IGNORE_DS:-} ]] || return 0
+                    python3 -c 'import json, sys; print(json.loads(sys.argv[1])["spec"]["template"]["metadata"]["annotations"]["flaminio.io/kube-proxy-config"], end="")' \
+                        "${*: -1}" >"$t/kp.ds" ;;
             esac
         }
         kube_proxy
@@ -752,12 +759,23 @@ kp() {
 }
 # shellcheck source=/dev/null
 kp_want=$(source <(extract_from "$guest/kubeadm.sh" kube_proxy_config) && kube_proxy_config)
+kp_sum=$(printf '%s\n' "$kp_want" | sha256sum | cut -d' ' -f1)
 kp "mode: \"\"" || fail "kube-proxy: a differing configuration not replaced"
-grep -q 'rollout restart daemonset kube-proxy' "$t/kp.calls" || fail "kube-proxy: not restarted after the change"
-[[ $(cat "$t/kp.cm") == "$kp_want" ]] || fail "kube-proxy: the ConfigMap is not the lab's configuration"
-kp "$kp_want" || fail "kube-proxy: the lab's configuration refused"
-grep -qE 'patch|rollout restart' "$t/kp.calls" && fail "kube-proxy: patched or restarted though unchanged"
+grep -q 'patch daemonset kube-proxy' "$t/kp.calls" || fail "kube-proxy: not restarted after the change"
+[[ $(cat "$t/kp.cm") == "$kp_want" && $(cat "$t/kp.ds") == "$kp_sum" ]] || fail "kube-proxy: the ConfigMap or the Pods' annotation is not the lab's"
+kp "$kp_want" "$kp_sum" || fail "kube-proxy: the lab's configuration refused"
+grep -q 'patch' "$t/kp.calls" && fail "kube-proxy: patched or restarted though unchanged"
 KP_IGNORE=1 kp "mode: \"\"" && fail "kube-proxy: a patch that did not take passed"
+KP_IGNORE_DS=1 kp "$kp_want" && fail "kube-proxy: a restart that did not take passed"
+# Interrupted after the ConfigMap's patch, before the restart: the next run restarts.
+kp "$kp_want" || fail "kube-proxy, interrupted before the restart: refused"
+grep -q 'patch configmap' "$t/kp.calls" && fail "kube-proxy, interrupted before the restart: patched again"
+grep -q 'patch daemonset kube-proxy' "$t/kp.calls" || fail "kube-proxy, interrupted before the restart: not restarted"
+# Restarted on another configuration earlier: restarted again.
+kp "$kp_want" "$(printf '%064d' 1)" || fail "kube-proxy, another configuration's Pods: refused"
+grep -q 'patch daemonset kube-proxy' "$t/kp.calls" || fail "kube-proxy, another configuration's Pods: not restarted"
+awk '/^kube_proxy\(\) \{/ {on = 1} on && /mktemp/ {found = 1} /^}/ {on = 0} END {exit !found}' "$guest/kubeadm.sh" &&
+    fail "kube-proxy: a temporary file (left behind on a refusal)"
 
 # --- k3s.sh: refuses where the lab's kubeadm is ---
 

@@ -95,6 +95,15 @@ preflight() {
     if sudo test -e "$R/etc/kubernetes" || [[ -e $R/usr/bin/kubelet ]]; then
         sudo test -e "$state/k8s" || die "Kubernetes is installed here, not by phys-up: refused"
     fi
+    # A Kubernetes package installed before phys-up (none recorded in its marker): k8s-install
+    # would change its version and hold it, and the uninstall would leave it so (79-U7b-P-27).
+    local p mark
+    mark=$(sudo cat "$state/k8s" 2>/dev/null) || mark=
+    for p in "${packages[@]}"; do
+        if [[ $(dpkg-query -W -f '${db:Status-Abbrev}' "$p" 2>/dev/null) == [hi]i* ]] && ! grep -qxF "package $p" <<<"$mark"; then
+            die "the package $p is installed here, not by phys-up: refused (k8s-install would change and hold it)"
+        fi
+    done
     no_k3s
     log "$NODE_NAME: physical host, clock source tsc, ublk_drv available; nothing foreign in the way"
     log "$NODE_NAME: $(bridge_facts)"
@@ -134,6 +143,7 @@ host_facts() {
     local k
     for k in net/ipv4/conf/all/route_localnet net/netfilter/nf_conntrack_max \
         net/netfilter/nf_conntrack_tcp_timeout_established net/netfilter/nf_conntrack_tcp_timeout_close_wait \
+        net/netfilter/nf_conntrack_udp_timeout net/netfilter/nf_conntrack_udp_timeout_stream \
         net/bridge/bridge-nf-call-iptables net/bridge/bridge-nf-call-ip6tables; do
         printf '%s=%s\n' "$k" "$(sysctl_value "$k")"
     done
@@ -244,7 +254,9 @@ disk_file() {
         file_mark "$f" | sudo install -o root -g root -m 600 /dev/stdin "$mark"
         log "$DATA_FILE: $DATA_GIB GiB preallocated"
     fi
-    if put "$loop_unit" 644 < <(loop_unit_text "$DATA_FILE"); then sudo systemctl daemon-reload; fi
+    if put "$loop_unit" 644 < <(loop_unit_text "$DATA_FILE") || need_reload flaminio-data-loop.service; then
+        sudo systemctl daemon-reload
+    fi
     sudo systemctl enable --now --quiet flaminio-data-loop.service ||
         die "flaminio-data-loop.service failed: systemctl status flaminio-data-loop"
     mapfile -t loops < <(file_loops "$f")
@@ -496,9 +508,26 @@ WantedBy=multi-user.target
 EOF
 }
 
+# Whether systemd's copy of UNIT is older than its file (or it cannot tell).
+need_reload() { [[ $(systemctl show -p NeedDaemonReload --value "$1" 2>/dev/null) != no ]]; }
+
+# Whether the running flaminio-containerd started before its binaries, configuration or unit
+# last changed (not running: not stale; it is started).
+ctd_stale() {
+    local since started newest=0 f m
+    systemctl is-active --quiet flaminio-containerd.service || return 1
+    since=$(systemctl show -p ActiveEnterTimestamp --value flaminio-containerd.service) || return 0
+    started=$(LC_ALL=C date -d "$since" +%s 2>/dev/null) || return 0
+    for f in "$ctd_conf" "$ctd_unit" "$k8s_prefix/bin/containerd" "$k8s_prefix/bin/containerd-shim-runc-v2" "$k8s_prefix/bin/runc"; do
+        m=$(sudo stat -c %Y -- "$f" 2>/dev/null) || continue
+        ((m <= newest)) || newest=$m
+    done
+    ((started < newest))
+}
+
 containerd_install() {
     valid_pins
-    local tmp tarball bin=$k8s_prefix/bin changed=0
+    local tmp tarball bin=$k8s_prefix/bin
     sudo install -d -o root -g root -m 755 "$k8s_prefix" "$bin"
     if [[ $("$bin/containerd" --version 2>/dev/null | awk '{print $3}') != "v$CONTAINERD_VERSION" ]]; then
         tmp=$(mktemp -d)
@@ -508,7 +537,6 @@ containerd_install() {
         echo "$CONTAINERD_SHA256  $tmp/$tarball" | sha256sum -c --quiet || die "checksum mismatch for $tarball"
         sudo tar -xzf "$tmp/$tarball" -C "$k8s_prefix" --no-same-owner
         rm -rf "$tmp"
-        changed=1
         log "containerd $CONTAINERD_VERSION in $bin"
     fi
     if [[ $("$bin/runc" --version 2>/dev/null | awk 'NR==1 {print "v" $3}') != "$RUNC_VERSION" ]]; then
@@ -517,21 +545,21 @@ containerd_install() {
         echo "$RUNC_SHA256  $tmp/runc.amd64" | sha256sum -c --quiet || die "checksum mismatch for runc $RUNC_VERSION"
         sudo install -o root -g root -m 755 "$tmp/runc.amd64" "$bin/runc"
         rm -rf "$tmp"
-        changed=1
         log "runc $RUNC_VERSION in $bin"
     fi
     sudo install -d -o root -g root -m 755 "${ctd_conf%/*}"
-    if put "$ctd_conf" 644 < <(containerd_config); then changed=1; fi
-    if put "$ctd_unit" 644 < <(containerd_unit); then
-        changed=1
+    put "$ctd_conf" 644 < <(containerd_config) || true
+    # The restart and reload follow what is on disk, not what this run changed: a run
+    # interrupted after a write still reloads and restarts on the next (79-U7b-P-26).
+    if put "$ctd_unit" 644 < <(containerd_unit) || need_reload flaminio-containerd.service; then
         sudo systemctl daemon-reload
     fi
-    # Restarted only on a change (79-U7b-P-23).
-    if ((changed)); then
-        sudo systemctl enable --quiet flaminio-containerd.service
+    sudo systemctl enable --quiet flaminio-containerd.service
+    if ctd_stale; then
         sudo systemctl restart flaminio-containerd.service
+        log "flaminio-containerd restarted: its binaries, configuration or unit are newer than it"
     else
-        sudo systemctl enable --now --quiet flaminio-containerd.service
+        sudo systemctl start flaminio-containerd.service
     fi
     local _
     for _ in $(seq 1 30); do

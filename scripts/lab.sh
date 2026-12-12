@@ -1594,6 +1594,7 @@ phys_record() {
     phys_guard_ready "$p" "$snap"
     printf '%s\n' "$snap" >"$d/docker.baseline"
     printf '%s baseline\n%s\n' "$(date -u +%FT%TZ)" "$snap" >>"$d/docker.log"
+    PHYS_RECORDED+=("$p")
     phys_sh "$p" host-facts </dev/null >"$d/facts.before" || die "$p: cannot read its host settings: nothing done"
     phys_sh "$p" docker-ports </dev/null >"$d/ports.before" || die "$p: cannot list its containers' ports: nothing done"
     log "$p: host settings: $(tr '\n' ' ' <"$d/facts.before")"
@@ -1603,13 +1604,31 @@ phys_record() {
     phys_vms_check "$p"
 }
 
+# The EXIT trap of phys up and down: when the run stops early, each server phys_record recorded
+# in it has its containers compared with the run's baseline, so a restart in a window no step
+# guarded is reported too (79-U7b-P-28). Reports only: the exit status stays the run's.
+PHYS_RECORDED=()
+phys_abort_check() {
+    local rc=$? p now
+    ((rc != 0)) || return 0
+    for p in "${PHYS_RECORDED[@]}"; do
+        if now=$(phys_snapshot "$p" 2>/dev/null) &&
+            phys_guard_check "$(cat "$LOCAL_STATE_DIR/phys/$p/docker.baseline")" "$now" >&2; then
+            log "$p: stopped early; its containers are as when this run began"
+        else
+            warn "$p: stopped early, and a Docker container that ran when this run began has stopped or restarted, or they cannot be listed (above): check the server's services now"
+        fi
+    done
+}
+
 # phys_facts_check BEFORE AFTER (host-facts files): route_localnet and the conntrack limit and
-# timeouts as they were (a setting absent before may appear with its kernel default). Prints
-# each change, and fails.
+# TCP and UDP timeouts as they were (a setting absent before may appear with its kernel
+# default). Prints each change, and fails.
 phys_facts_check() {
     local k before after bad=0
     for k in net/ipv4/conf/all/route_localnet net/netfilter/nf_conntrack_max \
-        net/netfilter/nf_conntrack_tcp_timeout_established net/netfilter/nf_conntrack_tcp_timeout_close_wait; do
+        net/netfilter/nf_conntrack_tcp_timeout_established net/netfilter/nf_conntrack_tcp_timeout_close_wait \
+        net/netfilter/nf_conntrack_udp_timeout net/netfilter/nf_conntrack_udp_timeout_stream; do
         before=$(sed -n "s#^$k=##p" "$1") after=$(sed -n "s#^$k=##p" "$2")
         [[ -n $before && -n $after ]] || {
             printf '  %s: not recorded\n' "$k"
@@ -1701,6 +1720,8 @@ phys_up() {
     # attestation is checked here too, before any change (79-U7b-P-19).
     [[ ${CLOCK_ATTESTATION:-} == user-2026-12-11 ]] ||
         die "phys up writes the clock contract the user attested: CLOCK_ATTESTATION=user-2026-12-11 (docs/lab.md); nothing done"
+    PHYS_RECORDED=()
+    trap phys_abort_check EXIT
     for p; do
         phys_sh "$p" preflight "CLOCK_ATTESTATION=$CLOCK_ATTESTATION" </dev/null || die "$p: preflight refused (above): nothing done"
         phys_record "$p"
@@ -1734,6 +1755,7 @@ phys_up() {
     cmd_k8s inventory
     for p; do phys_node_up "$p"; done
     for p; do phys_final_check "$p"; done
+    trap - EXIT
     log "OK: $* serve as data nodes and Kubernetes workers; then make csi-deploy and CSI_TEST_NODES=\"$PHYS_A $PHYS_B\" make csi-test"
 }
 
@@ -1741,6 +1763,8 @@ phys_up() {
 phys_down() {
     local p
     # Read-only first, on every selected server: nothing is removed if one refuses.
+    PHYS_RECORDED=()
+    trap phys_abort_check EXIT
     for p; do
         phys_sh "$p" mounts </dev/null || die "$p: a Flaminio volume is mounted (above): nothing removed"
         phys_data_free "$p"
@@ -1756,6 +1780,7 @@ phys_down() {
     # The overlay without them.
     phys_guarded_all "the overlay" cmd_mesh up
     for p; do phys_final_check "$p"; done
+    trap - EXIT
 }
 
 # phys up|down|status|firewall|node-up|node-down [a|b|all, or a node name; default all]

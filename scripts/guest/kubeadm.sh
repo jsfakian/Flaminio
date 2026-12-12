@@ -308,7 +308,7 @@ EOF
 
 # kube-proxy's configuration, the same on every node (79-U7b-P-16): it changes no host-wide
 # sysctl (no NodePorts on localhost, so route_localnet stays; the kernel's conntrack limit and
-# timeouts kept), serves NodePorts on the overlay only, and its health and metrics endpoints on
+# TCP and UDP timeouts kept), serves NodePorts on the overlay only, and its health and metrics endpoints on
 # loopback. k8s up applies it with kubeadm init; kube_proxy below, to a running cluster.
 kube_proxy_config() {
     cat <<EOF
@@ -326,32 +326,43 @@ conntrack:
   min: 0
   tcpEstablishedTimeout: 0s
   tcpCloseWaitTimeout: 0s
+  udpTimeout: 0s
+  udpStreamTimeout: 0s
 nodePortAddresses: [10.77.0.0/24]
 healthzBindAddress: 127.0.0.1:10256
 metricsBindAddress: 127.0.0.1:10249
 EOF
 }
 
-# The running cluster's kube-proxy on kube_proxy_config: the ConfigMap's config.conf replaced
-# and the DaemonSet restarted only if it differs; then rolled out and checked.
+# The running cluster's kube-proxy on kube_proxy_config: the ConfigMap's config.conf replaced if
+# it differs, and the DaemonSet's Pods annotated with that configuration's SHA-256, which rolls
+# them only when it changes. The two are compared separately, so a run interrupted between the
+# patch and the roll rolls them on the next (79-U7b-P-26). Then rolled out and checked.
 kube_proxy() {
-    local want got tmp
+    local want got sum patch
     want=$(kube_proxy_config)
+    sum=$(printf '%s\n' "$want" | sha256sum | cut -d' ' -f1)
     got=$(k -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}') || die "no kube-proxy ConfigMap"
     if [[ $got != "$want" ]]; then
-        tmp=$(mktemp -d)
-        printf '%s\n' "$want" >"$tmp/config.conf"
-        python3 -c 'import json, sys; print(json.dumps({"data": {"config.conf": open(sys.argv[1]).read()}}))' \
-            "$tmp/config.conf" >"$tmp/patch.json"
-        k -n kube-system patch configmap kube-proxy --type merge --patch-file "$tmp/patch.json" >/dev/null ||
-            die "patching the kube-proxy ConfigMap failed"
-        rm -rf "$tmp"
-        k -n kube-system rollout restart daemonset kube-proxy >/dev/null || die "restarting kube-proxy failed"
-        log "kube-proxy: configuration replaced, DaemonSet restarted"
+        patch=$(printf '%s\n' "$want" | python3 -c 'import json, sys; print(json.dumps({"data": {"config.conf": sys.stdin.read()}}))') ||
+            die "cannot encode kube-proxy's configuration"
+        k -n kube-system patch configmap kube-proxy --type merge -p "$patch" >/dev/null || die "patching the kube-proxy ConfigMap failed"
+        log "kube-proxy: configuration replaced"
+    fi
+    got=$(k -n kube-system get daemonset kube-proxy -o jsonpath='{.spec.template.metadata.annotations.flaminio\.io/kube-proxy-config}') ||
+        die "no kube-proxy DaemonSet"
+    if [[ $got != "$sum" ]]; then
+        k -n kube-system patch daemonset kube-proxy --type merge \
+            -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"flaminio.io/kube-proxy-config\":\"$sum\"}}}}}" >/dev/null ||
+            die "restarting kube-proxy failed"
+        log "kube-proxy: DaemonSet restarted on configuration ${sum:0:12}"
     fi
     k -n kube-system rollout status daemonset kube-proxy --timeout=180s >/dev/null || die "kube-proxy did not roll out"
     got=$(k -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}') || die "no kube-proxy ConfigMap"
     [[ $got == "$want" ]] || die "kube-proxy's ConfigMap is not the lab's configuration"
+    got=$(k -n kube-system get daemonset kube-proxy -o jsonpath='{.spec.template.metadata.annotations.flaminio\.io/kube-proxy-config}') ||
+        die "no kube-proxy DaemonSet"
+    [[ $got == "$sum" ]] || die "kube-proxy's Pods were not restarted on the lab's configuration"
     log "kube-proxy: the lab's configuration (no host-wide sysctl; NodePorts on the overlay)"
 }
 
