@@ -10,7 +10,8 @@ bypass. Replicated-node campaigns below document earlier results/procedures and 
 qualified host/profile before they can run against this revision. Offline disk/store tools and
 injected-clock tests do not grant replicated-node admission. Metadata and injected-clock
 unit/loopback tests do not qualify a hypervisor. No shared host suspend, VM pause or rollback
-campaign is authorized by the issue's implementation/testing workflow.
+campaign is authorized by the issue's implementation/testing workflow. The servers themselves
+can serve as qualified data nodes: [Physical nodes](#physical-nodes-qualified-clock).
 
 The legacy MVP `ublk.sh up` / `replica.sh up` paths have no authorized metadata handoff and
 now refuse before prepare, format or systemd-run, including on physical hosts. Their down/status
@@ -668,6 +669,107 @@ driver.
 3. Once every ISR is full again, the target's node is killed with SIGKILL, like a crash. The
    volume fails over to the other node, and fio verifies every byte there.
 
+## Physical nodes (qualified clock)
+
+The lab VMs cannot run the data plane (#83). The two servers can: both are physical, with the
+`tsc` clock source, and the user attested their clock contract on 2026-12-11 (decisions
+79-U7b-P-*). `make phys-up` makes them Flaminio data nodes and Kubernetes workers of the lab's
+kubeadm cluster (control plane fl-w), beside what already runs there, for `make csi-test` (#79,
+follow-ups §18):
+
+| Node | Server | Overlay | Data device |
+|---|---|---|---|
+| `rhythm` | rhythm | 10.77.0.5 | the file `/var/lib/flaminio-lab/data.img` (100 GiB, preallocated), on a loop device with direct I/O (`flaminio-data-loop.service`) |
+| `rhythm-backup` | rhythm-backup | 10.77.0.6 | the logical volume `ssd/flaminio-data` (100 GiB), on a new RAID1 `/dev/md/ssd` over the two Micron 5400 SSDs `PHYS_B_MD_DISKS` names (`scripts/lab.conf`); the rest of the volume group stays free |
+
+Neither server's HDDs is ever named: the array's disks are the two by-id paths of the
+allowlist, and each is checked unused (whole, non-rotational, fixed; no partition, holder, mount,
+swap, md or LVM use; `wipefs --no-act` and `blkid -p` find nothing) just before `mdadm --create`.
+
+```bash
+make phys-firewall                                       # only where ufw is active: see below
+CLOCK_ATTESTATION=user-2026-12-11 make phys-up            # both servers (PHYS=a|b|all)
+make csi-deploy                                          # inventories and image for the servers too
+CSI_TEST_NODES="rhythm rhythm-backup" make csi-test      # the test Pod on the two servers only
+make phys-status
+CONFIRM=yes make phys-down                               # everything below, but the md array and VG
+```
+
+Needs the lab's overlay among the VMs (`make mesh-up`), Kubernetes (`make k8s-up`) and the
+metadata service (`make cluster-up`); the lab user's passwordless sudo on the servers, as
+`host-prep` does.
+
+**`make phys-up`**, per server: a read-only preflight first on both (physical, clock source
+`tsc`, `ublk_drv` available; refuses a `wg0` or Kubernetes it did not make, and k3s), so nothing
+is touched if one refuses; then the build, the data device, containerd, the Kubernetes packages,
+flaminio-io, the identities, the clock contract, the overlay, `kubeadm join`, the kubelet
+inventory, and the node (formatting the data device only if both of its 4 KiB ends are zero and
+`blkid` finds nothing).
+
+**The clock contract** is written only with `CLOCK_ATTESTATION=user-2026-12-11` (the user's
+attestation of 2026-12-11): `/etc/flaminio/clock-contract.json`, root-owned, mode 0600, with
+`clocksource` `tsc`, the node's id, `host_kind` `physical` and the values of
+[Qualified physical clock admission](#qualified-physical-clock-admission-and-restart). Without
+it, `phys-up` stops there and writes nothing. An existing contract that differs is never
+replaced. `flaminio-io clock-check` must accept it; if it refuses, a contract written in that
+run is removed again.
+
+**Docker is never touched.** Kubernetes runs on its own containerd 2.3.8 and runc v1.5.3 under
+`/opt/flaminio-k8s` (`flaminio-containerd.service`, `/etc/flaminio-containerd`,
+`/var/lib/flaminio-containerd`, socket `/run/flaminio-containerd/containerd.sock`, NRI off):
+Docker's `/etc/containerd`, `/run/containerd`, `/var/lib/containerd`, `containerd.service` and
+`/usr/bin/containerd` are never written. One exception the scripts cannot avoid: containerd's
+runc shims put their sockets in `/run/containerd/s/` (fixed in containerd, hashed by socket
+address, so they never collide with Docker's; each shim removes its own). Every mutating step
+runs between two snapshots of `docker inspect` (name, id, state, start time, restart count of
+every container): before it, every container must be running, and on rhythm-backup one must
+match `gymreel` (`PHYS_B_GUARD`); after it, if a container that ran before stopped, restarted or
+was recreated, `phys-up` stops at once and says so. The snapshots are logged in
+`.lab/phys/NODE/docker.log`. The build of flaminio-io runs once, on rhythm, in the pinned
+`rust:1.99.0-slim-bookworm` image (`PHYS_BUILD_IMAGE`, by digest); nothing is built on
+rhythm-backup.
+
+**Swap stays on.** The kubelet runs with `failSwapOn: false` and `memorySwap.swapBehavior:
+NoSwap` (a kubeadm patch), and `kubeadm join` ignores only its `Swap` preflight check. Nothing
+runs `swapoff`.
+
+**The firewall** is the separate step `make phys-firewall`, run only where ufw is active
+(`sudo ufw status`). Its only changes: `ufw allow in on wg0`, and the overlay's port
+(UDP 51830) from the other server's address. The VMs on the same server reach it through
+`virbr0`, which `host-prep` already allows. If you prefer to run it yourself, on each server:
+
+```bash
+sudo ufw allow in on wg0 comment 'flaminio-lab overlay'
+sudo ufw allow proto udp from OTHER_SERVER_IP to any port 51830 comment 'flaminio-lab overlay'
+```
+
+**What else changes on the hosts.** Kubernetes needs `br_netfilter` (flannel's pod traffic
+crosses the `cni0` bridge): with it loaded, the bridges of Docker and libvirt (`docker0`,
+`br-*`, `virbr0`) send their traffic through iptables too, where Docker's and `host-prep`'s
+rules accept it. kube-proxy sets host-wide sysctls (`net.netfilter.nf_conntrack_max` and
+related, `net.ipv4.conf.all.route_localnet`) and adds its `KUBE-*` chains; flannel adds
+`FLANNEL-*` chains and the `cni0` and `flannel.1` links.
+
+| Step | Change | Undo |
+|---|---|---|
+| `phys-firewall` | ufw: in on `wg0`; UDP 51830 from the other server | `sudo ufw status numbered`, then delete the two `flaminio-lab overlay` rules |
+| `phys-up` (rhythm) | `/var/lib/flaminio-lab/data.img` and its marker `data.img.flaminio`, `flaminio-data-loop.service` | `phys-down` |
+| `phys-up` (rhythm-backup) | `mdadm`, `lvm2` if missing; `/dev/md/ssd` (RAID1 over the two SSDs, in `/etc/mdadm/mdadm.conf` and the initramfs); the PV and VG `ssd`; the LV `ssd/flaminio-data` | `phys-down` removes the LV only. The array and VG stay (the user's decision of 2026-12-11); to remove them by hand: `sudo vgremove ssd && sudo pvremove /dev/md/ssd && sudo mdadm --stop /dev/md/ssd && sudo mdadm --zero-superblock DISK…`, the line out of `mdadm.conf`, `sudo update-initramfs -u` |
+| `phys-up` | containerd, runc and ctr in `/opt/flaminio-k8s`; `/etc/flaminio-containerd`; `flaminio-containerd.service`; `/var/lib/flaminio-containerd`, `/run/flaminio-containerd` | `phys-down` |
+| `phys-up` | the pkgs.k8s.io keyring and apt pin, the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni (as `k8s-up`); missing `curl gpg socat ethtool conntrack iptables`; `/etc/modules-load.d/flaminio-k8s.conf` (br_netfilter), `/etc/sysctl.d/90-flaminio-k8s.conf` (bridge-nf-call); `/etc/kubernetes` (and `flaminio-patches`), `/var/lib/kubelet`, `/etc/cni/net.d`, `/opt/cni/bin/flannel`, `/etc/flaminio/kubelet-inventory.json`; `/var/lib/flaminio-lab/k8s` (the marker) | `phys-down` (br_netfilter stays loaded until a reboot or `sudo modprobe -r br_netfilter`; the installed apt tools stay) |
+| `phys-up` | `/opt/flaminio/bin/flaminio-io`; `/etc/flaminio/pki`; `/etc/flaminio/clock-contract.json`; the `flaminio-node` unit (as `node-up`), `/var/lib/flaminio`; `wireguard-tools`, `/etc/wireguard/wg0.{key,conf}`, `wg-quick@wg0` | `phys-down` (`wireguard-tools` stays) |
+| `phys-up` | on fl-w: the Nodes `rhythm`, `rhythm-backup`; on fl-a, fl-b, fl-c, fl-w: the overlay's two new peers | `phys-down` |
+
+**`CONFIRM=yes make phys-down`** checks first, read-only, on every selected server: no
+`/dev/ublkb*` mounted, no volume with a replica on the node and no tombstone of it in the
+metadata. Then it stops the node, runs `kubeadm reset` against the separate containerd, removes
+everything of the table above but the array, its volume group, the ufw rules, `wireguard-tools`
+and the apt tools, deletes the Nodes and the overlay's peers. Of iptables it removes only
+Kubernetes' and flannel's rules and chains (`KUBE-*`, `CNI-*`, `FLANNEL*`), never a whole table:
+Docker's, ufw's and libvirt's rules stay. It refuses a logical volume that is open, an image
+file without its marker, and leaves a `wg0.conf` that is not the lab's.
+`CONFIRM=yes make k8s-uninstall` refuses while a server is joined.
+
 ## Running the tests yourself
 
 | Command | Where | Duration | What it checks |
@@ -690,7 +792,7 @@ driver.
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
-| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; follow-ups §18) |
+| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

@@ -14,6 +14,8 @@ BUF       := $(GO) run github.com/bufbuild/buf/cmd/buf@v1.73.0
 DATAPLANE := dataplane
 LAB       := scripts/lab.sh
 VM        ?= all
+# Physical lab nodes (make phys-*): a, b or all.
+PHYS      ?= all
 CASES     ?= 50000
 SEEDS     ?= 20000
 RUNTIME   ?= 30
@@ -116,6 +118,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
+	@bash scripts/tools/phys-node-test.sh
 	@bash scripts/tools/failover-policy-test.sh
 	@bash scripts/tools/csi-install-check-test.sh
 	@bash scripts/tools/csi-mount-test-guards-test.sh
@@ -424,14 +427,29 @@ csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
 csi-logs: ## Recent logs of the CSI controller and node plugins
 	$(LAB) csi logs
 
-csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it)
-	KEEP=$(KEEP) $(LAB) csi test
+csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it; CSI_TEST_NODES="rhythm rhythm-backup": on those two Nodes)
+	KEEP=$(KEEP) CSI_TEST_NODES="$(CSI_TEST_NODES)" $(LAB) csi test
 
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate
 	KEEP=$(KEEP) $(LAB) csi failover
 
 csi-undeploy: ## Remove the test namespace, the CSI driver and its admission policy
 	$(LAB) csi undeploy
+
+##@ Lab: physical nodes (rhythm and rhythm-backup as qualified data nodes and Kubernetes workers; docs/lab.md; PHYS=a|b|all)
+
+.PHONY: phys-up phys-down phys-status phys-firewall
+phys-up: ## Data device, separate containerd, Kubernetes join, overlay, identities, flaminio-io and its node on the servers (CLOCK_ATTESTATION=user-2026-12-11 writes the clock contract)
+	CLOCK_ATTESTATION=$(CLOCK_ATTESTATION) $(LAB) phys up $(PHYS)
+
+phys-down: ## Remove all of it from the servers; keeps rhythm-backup's md array and volume group (CONFIRM=yes)
+	CONFIRM=$(CONFIRM) $(LAB) phys down $(PHYS)
+
+phys-status: ## The servers' containerd, kubelet, data plane, overlay and data device
+	$(LAB) phys status $(PHYS)
+
+phys-firewall: ## ufw on the servers: in on wg0, and the overlay port from the other server only
+	$(LAB) phys firewall $(PHYS)
 
 ##@ Demo (Mac control plane + fl-a/fl-b workers; see docs/demo.md)
 

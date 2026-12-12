@@ -12,6 +12,8 @@
 # detach and delete stop with exit 1 on anything else; their log goes to stderr.
 bin="$HOME/flaminio/dataplane/target/release/flaminio-io"
 [[ -z ${FLAMINIO_IO:-} ]] || bin=$(bench_binary "$FLAMINIO_IO")
+# On a physical node (lab.sh phys): the root-owned install of scripts/host/phys-node.sh.
+[[ ${PHYS_NODE:-0} != 1 ]] || bin=$(phys_io_bin)
 id=1
 dev=/dev/ublkb$id
 unit=flaminio-node

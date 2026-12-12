@@ -518,16 +518,20 @@ status() {
     [[ ! -e $k3s_bin/k3s ]] || echo "  k3s: installed (remove it: CONFIRM=yes make k8s-uninstall)"
 }
 
-case "${1:-status}" in
-    server) server ;;
-    token) token ;;
-    token-delete) token_delete ;;
-    agent) agent ;;
-    cni) cni ;;
-    kubelet-root) tighten_kubelet_root ;;
-    down) down ;;
-    mounts) mounts ;;
-    uninstall) uninstall ;;
-    status) status ;;
-    *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|kubelet-root|down|mounts|uninstall|status" ;;
-esac
+# run_on_phys sets kubeadm_functions_only=1 before this script and runs scripts/host/
+# phys-node.sh after it, which uses these functions with its own commands.
+if [[ ${kubeadm_functions_only:-0} != 1 ]]; then
+    case "${1:-status}" in
+        server) server ;;
+        token) token ;;
+        token-delete) token_delete ;;
+        agent) agent ;;
+        cni) cni ;;
+        kubelet-root) tighten_kubelet_root ;;
+        down) down ;;
+        mounts) mounts ;;
+        uninstall) uninstall ;;
+        status) status ;;
+        *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|kubelet-root|down|mounts|uninstall|status" ;;
+    esac
+fi

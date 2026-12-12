@@ -1555,3 +1555,107 @@ The user asked for proper fixes of the two residuals 79-U7b-4 and 79-U7b-L-12 le
   mirror Pod with a Bidirectional mount is denied from its node. Run: 126 cases, 126 ok; with
   the old tenant-only expression the six Bidirectional denials fail (checked), as does the
   install-check test's check of the shipped expression.
+
+## Physical lab nodes
+
+`make csi-test` cannot run on the lab VMs (#83, follow-ups §18). The two servers, rhythm and
+rhythm-backup, are physical with the `tsc` clock source; `make phys-up`
+(`scripts/host/phys-node.sh`, `lab.sh phys`) makes them data nodes and workers of the lab's
+kubeadm v1.35.0 cluster beside what runs there. The user decided on 2026-12-11: the data
+devices (P-2), going ahead on rhythm-backup beside its production Docker app, and the clock
+contract's attestation (P-9). The HDDs of both servers are reserved to the user and never
+named.
+
+- **79-U7b-P-1 (names and addresses):** node ids, Node names and certificate names `rhythm`
+  and `rhythm-backup` (`PHYS_A`, `PHYS_B`), overlay addresses 10.77.0.5 and 10.77.0.6. The
+  workstation records progress in `.lab/phys/NODE/member` (installed, in the overlay) and
+  `joined` (a Kubernetes Node), so `mesh up`, `k8s inventory`, `csi deploy` and `csi logs`
+  include the servers only once they are there.
+- **79-U7b-P-2 (data devices, the user's decision):** rhythm: the preallocated 100 GiB file
+  `/var/lib/flaminio-lab/data.img`, on a loop device with direct I/O that
+  `flaminio-data-loop.service` attaches at boot (`losetup --find --nooverlap --direct-io=on`);
+  the loop device is looked up at node start (`losetup --associated`), not named by udev; its
+  `loop/dio` must read 1. The file is used or removed only if its marker
+  `data.img.flaminio` names its inode and size, so a file the scripts did not make is never
+  taken; the filesystem must keep 20 GiB free beside it. rhythm-backup: a new RAID1
+  `/dev/md/ssd` over the two Micron 5400 SSDs, named by `/dev/disk/by-id` paths in the
+  allowlist `PHYS_B_MD_DISKS` (exactly two, distinct); LVM on it (PV and VG `ssd`), and one
+  100 GiB LV `ssd/flaminio-data`, the rest of the VG free. Each disk is re-checked unused just
+  before `mdadm --create`: a whole SATA or NVMe disk, non-rotational, not removable, without
+  partitions, holders or mounts, not swap, not in `/proc/mdstat`, not a PV, and `wipefs
+  --no-act` and `blkid -p` find nothing. An existing array is used only if it is RAID1 over
+  exactly the two disks; an existing VG only if it is on the array alone; an existing LV only
+  at exactly 100 GiB. The array goes into `mdadm.conf` and the initramfs once.
+- **79-U7b-P-3 (format only a blank device):** `phys-up` formats the data device
+  (`FORMAT=1`) only if both 4 KiB ends, where the superblock's two copies live, are zero and
+  `blkid -p` finds nothing; otherwise the node starts on what is there. An LV the run has just
+  created gets its first and last MiB zeroed (an LV can reuse old extents).
+- **79-U7b-P-4 (`br_netfilter`):** needed: flannel's pod traffic crosses the `cni0` bridge,
+  and kube-proxy's service rules must see it. With it loaded, the host's other bridges
+  (`docker0`, `br-*`, `virbr0`) go through iptables as well, where Docker's own FORWARD rules
+  and `host-prep`'s ufw route rules accept their traffic. It stays loaded after `phys-down`
+  (unloading it under Docker is the user's call; documented). kube-proxy's host-wide sysctls
+  (conntrack, `route_localnet`) are documented too.
+- **79-U7b-P-5 (a separate containerd):** Kubernetes runs on containerd 2.3.8 and runc v1.5.3
+  (the lab's pins and checksums) under `/opt/flaminio-k8s`, with its own configuration, unit,
+  root, state and socket (`/run/flaminio-containerd/containerd.sock`), NRI disabled (its
+  default socket would be shared) and the opt plugin's path moved; `ctr` is called with
+  `--address`, and no `/etc/crictl.yaml` is written. Docker's containerd, its files and units
+  are never named. One unavoidable deviation from "never touch `/run/containerd`": containerd
+  2.x places its shims' sockets in `/run/containerd/s/` whatever its state directory
+  (hard-coded in containerd); they are named by a hash of the socket address, so they cannot
+  collide with Docker's, and each shim removes its own. The scripts never write or delete
+  there.
+- **79-U7b-P-6 (the Docker guard):** every mutating step on a server runs between two
+  snapshots of every container (`docker inspect`: name, id, state, start time, restart count;
+  read-only). Before it: every container running, and on rhythm-backup one matching `gymreel`
+  (`PHYS_B_GUARD`), or nothing is done. After it: a container that ran before and is gone,
+  stopped, restarted or recreated stops the run at once with that message, whatever the step
+  did. The snapshots are logged in `.lab/phys/NODE/docker.log`.
+- **79-U7b-P-7 (the build):** flaminio-io is built once, on rhythm, in
+  `rust:1.99.0-slim-bookworm` pinned by digest (`PHYS_BUILD_IMAGE`; its release must equal
+  `dataplane/rust-toolchain.toml`'s channel), from the tracked sources (`git ls-files`), with
+  `cargo build --release --locked`; no Rust is installed on either server, and nothing is
+  built on rhythm-backup. bookworm's glibc 2.36 runs on both servers' newer glibc. Each server
+  installs the binary root-owned in `/opt/flaminio/bin` only at the SHA-256 the workstation
+  computed; the node script and the clock check use that fixed path only if it, its directory
+  and `/opt/flaminio` are root-owned and not group- or world-writable.
+- **79-U7b-P-8 (swap):** the servers' swap stays on (shared hosts). The kubelet gets
+  `failSwapOn: false` and `memorySwap.swapBehavior: NoSwap` (Kubernetes workloads do not use
+  swap) through a kubeadm patch, and `kubeadm join` ignores the `Swap` preflight check alone.
+  Nothing calls `swapoff`.
+- **79-U7b-P-9 (the clock contract, the user's attestation):** written only with
+  `CLOCK_ATTESTATION=user-2026-12-11` and only on a physical host (`systemd-detect-virt`
+  none) whose clock source is `tsc`: `/etc/flaminio/clock-contract.json`, root-owned, 0600,
+  with `clocksource` `tsc`, the node's id, `host_kind` `physical`, `lease_us` 5000000,
+  `drift_ppm` 100000, `rate_bound_attested` true, `observation_error_ns` 1000,
+  `no_live_rollback` true. An existing contract must be exactly that, or the run refuses and
+  replaces nothing. `flaminio-io clock-check` must accept it; if it refuses, a contract written
+  in that run is removed.
+- **79-U7b-P-10 (the overlay and the firewall):** the servers are WireGuard peers of the lab
+  overlay on port 51830. A peer on the same server reaches a server through `virbr0`'s address
+  (192.168.122.1); a peer on the other server through the server's public address, as the
+  VMs' forwarded ports. `wg0.conf`'s first line marks it as the lab's; `phys-up` refuses a
+  `wg0` without it, and `phys-down` removes only a marked one. The firewall is the separate
+  step `phys-firewall`: `ufw allow in on wg0` and the overlay port from the other server's
+  address, nothing broader; the user may run the two commands instead (docs/lab.md).
+- **79-U7b-P-11 (`phys-down`'s scope):** first, read-only on every selected server: no
+  `/dev/ublkb*` mounted, no volume with a replica on the node and no tombstone naming it
+  (metactl). Then the node stops; `kubeadm reset` against the separate containerd; the
+  packages, kubeadm's and flannel's files, the separate containerd, the marked overlay, the data
+  device (the file if its marker matches; the LV if not open or mounted), flaminio-io, the
+  identities, the contract and the state go. The md array, its VG, the ufw rules,
+  `wireguard-tools` and the apt tools stay. Of iptables only rules that jump to or mention
+  `KUBE-`, `CNI-` or flannel, and those chains, are deleted, one by one; never a table restore,
+  so Docker's, ufw's and libvirt's rules stay.
+- **79-U7b-P-12 (csi-test on the servers):** `CSI_TEST_NODES="rhythm rhythm-backup"` adds a
+  required node affinity on `metadata.name` (matchFields) to the test Pod, and the test checks
+  that both of its placements are among the two. Placement of the volume's replicas needs no
+  change: the metadata service places only on live (heartbeating) nodes, and the lab VMs'
+  data planes are refused (#83), so only the servers are alive. Without `CSI_TEST_NODES` the
+  manifest is unchanged.
+- **79-U7b-P-13 (the VM cluster's commands):** `k8s up`'s Ready wait counts the three VMs by
+  name (a joined server does not count), and `k8s uninstall` refuses while a server is joined
+  (`phys-down` first).
+- **79-U7b-P-14 (kubelet and Docker's containerd):** the kubelet's cAdvisor may read Docker's
+  containerd socket for container stats (read-only); the scripts configure nothing for it.

@@ -558,7 +558,8 @@ apt_case() {
         apt_list=/etc/apt/sources.list.d/flaminio-kubernetes.list apt_pin=/etc/apt/preferences.d/flaminio-kubernetes apt_wait=DPkg::Lock::Timeout=600
         # shellcheck disable=SC2034
         keyring=/etc/apt/keyrings/flaminio-kubernetes.gpg packages=(kubeadm kubelet kubectl cri-tools kubernetes-cni)
-        # shellcheck disable=SC2034
+        # lib.sh's phys_env reads them too: set in this subshell only, on purpose.
+        # shellcheck disable=SC2034,SC2030
         KUBERNETES_VERSION=v1.35.0 KUBERNETES_CNI_VERSION=1.8.0 KUBERNETES_APT_KEY_FPR=DE15B14486CD377B9E876E1A234654DA9A296436
         # shellcheck disable=SC2034
         host_root=$a/host root_uid=$(id -u) admin=/etc/kubernetes/admin.conf join_file=/run/flaminio-kubeadm-join \
