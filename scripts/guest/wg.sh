@@ -7,8 +7,9 @@
 case "${1:-status}" in
     key)
         if ! command -v wg >/dev/null; then
-            sudo apt-get update -qq
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+            # No service restarted by needrestart (the physical servers run Docker; 79-U7b-P-22).
+            sudo NEEDRESTART_SUSPEND=1 apt-get update -qq
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
         fi
         if ! sudo test -s /etc/wireguard/wg0.key; then
             (umask 077 && wg genkey | sudo tee /etc/wireguard/wg0.key >/dev/null)

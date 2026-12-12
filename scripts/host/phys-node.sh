@@ -5,11 +5,16 @@
 # production app), which this script never changes. lab.sh runs it with run_on_phys: common.sh
 # first, then kubeadm.sh's functions (kubeadm_functions_only=1), whose pins and checks it reuses.
 # Usage: phys-node.sh COMMAND
-#   preflight        read-only: a physical host on the attested clock source, ublk_drv, and no
-#                    overlay interface or Kubernetes this script did not install
+#   preflight        read-only: the user's attestation (CLOCK_ATTESTATION), a physical host on the
+#                    attested clock source, ublk_drv, and no overlay interface or Kubernetes this
+#                    script did not install
 #   docker-snapshot  read-only: one line per running Docker container, "/NAME ID STATUS STARTED
 #                    RESTARTS" (lab.sh compares the lines before and after each step); `docker
 #                    ps` on stderr
+#   docker-ports     read-only: "NAME HOST:PORT open|closed" per TCP port a running container
+#                    publishes on loopback or every address, tried on loopback
+#   host-facts       read-only: "KEY=VALUE" lines: the host-wide sysctls Kubernetes could change
+#                    (route_localnet, conntrack, bridge-nf-call) and whether br_netfilter is loaded
 #   disk             the data device, made once (DATA_MODE file or lvm, below); then disk-path
 #   disk-path        read-only: "PATH blank" (no Flaminio superblock at either end, no
 #                    signature) or "PATH used"
@@ -64,6 +69,10 @@ mdadm_conf=$R/etc/mdadm/mdadm.conf
 wg_mark="# flaminio-lab overlay (scripts/lab.sh mesh up)"
 # The user's attestation of 2026-12-11 (79-U7b-P-9): the only value that writes a clock contract.
 attestation=user-2026-12-11
+# The tag of the logical volume phys-up made or adopted (79-U7b-P-17): lvremove needs it.
+lv_tag=flaminio-lab-phys
+# flannel's CNI configuration, the only file this script removes from /etc/cni/net.d.
+flannel_conf=$R/etc/cni/net.d/10-flannel.conflist
 
 # The node's name and address (kubeadm.sh's valid_node), and the server it runs on.
 physical_host() {
@@ -76,6 +85,7 @@ physical_host() {
 
 preflight() {
     valid_node
+    attested
     physical_host
     modinfo ublk_drv >/dev/null 2>&1 || die "no ublk_drv module for kernel $(uname -r)"
     if ip link show wg0 >/dev/null 2>&1 || sudo test -e "$wg_conf"; then
@@ -87,6 +97,53 @@ preflight() {
     fi
     no_k3s
     log "$NODE_NAME: physical host, clock source tsc, ublk_drv available; nothing foreign in the way"
+    log "$NODE_NAME: $(bridge_facts)"
+}
+
+# The user's attestation of the clock contract (79-U7b-P-9), checked before anything changes.
+attested() {
+    [[ ${CLOCK_ATTESTATION:-} == "$attestation" ]] ||
+        die "a clock contract needs the user's attestation: CLOCK_ATTESTATION=$attestation (docs/lab.md); nothing done"
+}
+
+# put DEST MODE: stdin into DEST, root-owned with MODE, unless DEST already is exactly that.
+# Succeeds only when it wrote, so a caller reloads or restarts only on a change. Never the end
+# of a pipeline (`put F M < <(text)`): its die must end the script, not a subshell.
+put() {
+    local dest=$1 mode=$2 new
+    new=$(
+        cat
+        printf x
+    )
+    if sudo test -f "$dest" && ! sudo test -L "$dest" && [[ $(sudo stat -c '%u %a' -- "$dest") == "$root_uid $mode" ]] &&
+        [[ "$(
+            sudo cat -- "$dest"
+            printf x
+        )" == "$new" ]]; then
+        return 1
+    fi
+    printf '%s' "${new%x}" | sudo install -o root -g root -m "$mode" /dev/stdin "$dest" || die "writing $dest failed"
+}
+
+# --- Host-wide settings (read-only) ---
+
+sysctl_value() { cat "$proc/sys/$1" 2>/dev/null || echo absent; }
+
+# The host-wide sysctls Kubernetes could change, and br_netfilter (79-U7b-P-16, P-21).
+host_facts() {
+    local k
+    for k in net/ipv4/conf/all/route_localnet net/netfilter/nf_conntrack_max \
+        net/netfilter/nf_conntrack_tcp_timeout_established net/netfilter/nf_conntrack_tcp_timeout_close_wait \
+        net/bridge/bridge-nf-call-iptables net/bridge/bridge-nf-call-ip6tables; do
+        printf '%s=%s\n' "$k" "$(sysctl_value "$k")"
+    done
+    if [[ -d $sysfs/module/br_netfilter ]]; then echo br_netfilter=loaded; else echo br_netfilter=absent; fi
+}
+
+bridge_facts() {
+    local m=absent
+    [[ ! -d $sysfs/module/br_netfilter ]] || m=loaded
+    echo "br_netfilter $m, bridge-nf-call-iptables $(sysctl_value net/bridge/bridge-nf-call-iptables), bridge-nf-call-ip6tables $(sysctl_value net/bridge/bridge-nf-call-ip6tables)"
 }
 
 # --- Docker: read only ---
@@ -101,6 +158,34 @@ docker_snapshot() {
     # shellcheck disable=SC2086
     sudo docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}}' $ids ||
         die "docker inspect failed"
+}
+
+# A TCP connection to HOST PORT, opened and closed at once.
+port_open() { timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null; }
+
+# "NAME HOST:PORT open|closed" per TCP port a running container publishes on 127.0.0.1, 0.0.0.0
+# or ::, each tried on loopback: lab.sh records them before any change, and checks after that
+# each one open then still is (79-U7b-P-16, P-21).
+docker_ports() {
+    command -v docker >/dev/null || return 0
+    local out name ports list e host port last lo verdict
+    out=$(sudo docker ps --format '{{.Names}}\t{{.Ports}}') || die "docker ps failed"
+    while IFS=$'\t' read -r name ports; do
+        [[ -n $name ]] || continue
+        IFS=',' read -r -a list <<<"$ports"
+        for e in "${list[@]}"; do
+            e=${e# }
+            # Docker prints consecutive ports as one range: 0.0.0.0:8000-8002->8000-8002/tcp.
+            [[ $e =~ ^(127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|::1?):([0-9]+)(-([0-9]+))?-\>[0-9-]+/tcp$ ]] || continue
+            host=${BASH_REMATCH[1]} port=${BASH_REMATCH[2]} last=${BASH_REMATCH[4]:-${BASH_REMATCH[2]}} lo=127.0.0.1
+            [[ $host == 127.0.0.1 || $host == 0.0.0.0 ]] || lo=::1
+            for ((; port <= last; port++)); do
+                verdict=closed
+                if port_open "$lo" "$port"; then verdict=open; fi
+                printf '%s %s:%s %s\n' "$name" "$host" "$port" "$verdict"
+            done
+        done
+    done <<<"$out"
 }
 
 # --- The data device ---
@@ -159,10 +244,9 @@ disk_file() {
         file_mark "$f" | sudo install -o root -g root -m 600 /dev/stdin "$mark"
         log "$DATA_FILE: $DATA_GIB GiB preallocated"
     fi
-    loop_unit_text "$DATA_FILE" | sudo install -o root -g root -m 644 /dev/stdin "$loop_unit"
-    sudo systemctl daemon-reload
-    sudo systemctl enable --quiet flaminio-data-loop.service
-    sudo systemctl start flaminio-data-loop.service || die "flaminio-data-loop.service failed: systemctl status flaminio-data-loop"
+    if put "$loop_unit" 644 < <(loop_unit_text "$DATA_FILE"); then sudo systemctl daemon-reload; fi
+    sudo systemctl enable --now --quiet flaminio-data-loop.service ||
+        die "flaminio-data-loop.service failed: systemctl status flaminio-data-loop"
     mapfile -t loops < <(file_loops "$f")
     ((${#loops[@]} == 1)) || die "$DATA_FILE is attached to ${#loops[@]} loop devices (${loops[*]}), not one"
     [[ ${loops[0]} =~ ^/dev/loop[0-9]+$ ]] || die "unexpected loop device '${loops[0]}'"
@@ -204,6 +288,8 @@ allowed_disks() {
         [[ $d == "$byid"/* && ${d#"$byid"/} =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] ||
             die "'$d' is not a $byid path: refused"
     done
+    # Two names of one disk are one disk.
+    [[ $(readlink -f -- "$1") != "$(readlink -f -- "$2")" ]] || die "MD_DISKS names the same disk twice ($1 and $2)"
 }
 
 # A disk of the allowlist, re-checked unused just before the array is created: a whole,
@@ -251,8 +337,8 @@ disk_lvm() {
     command -v mdadm >/dev/null || tools+=(mdadm)
     command -v pvcreate >/dev/null || tools+=(lvm2)
     if ((${#tools[@]})); then
-        sudo apt-get update -qq -o "$apt_wait"
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${tools[@]}" -o "$apt_wait" >/dev/null
+        sudo NEEDRESTART_SUSPEND=1 apt-get update -qq -o "$apt_wait"
+        sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${tools[@]}" -o "$apt_wait" >/dev/null
     fi
     if sudo test -e "$md"; then
         md_is_ours "$md" "${disks[@]}"
@@ -288,15 +374,24 @@ disk_lvm() {
         log "volume group $VG on $md"
     fi
     lvpath=$R/dev/$VG/$LV
+    # The volume: phys-up's (tagged), or an untagged one adopted only if blank (79-U7b-P-17).
     if sudo lvs "$VG/$LV" >/dev/null 2>&1; then
         [[ $(sudo lvs --noheadings --units b --nosuffix -o lv_size "$VG/$LV" | tr -d ' ') == "$size" ]] ||
             die "$VG/$LV exists with another size than $DATA_GIB GiB: refused"
-        log "$VG/$LV: made earlier"
+        if lv_tagged; then
+            log "$VG/$LV: made earlier"
+        else
+            sudo test -b "$lvpath" || die "$lvpath is not a block device"
+            dev_blank "$lvpath" "$size" || die "$VG/$LV exists, is not phys-up's (no tag $lv_tag) and is not blank: refused"
+            sudo lvchange --addtag "$lv_tag" "$VG/$LV" || die "lvchange --addtag failed"
+            log "$VG/$LV: blank, untagged: adopted (tag $lv_tag)"
+        fi
     else
-        sudo lvcreate -y --wipesignatures y -L "${size}b" -n "$LV" "$VG" || die "lvcreate failed"
+        sudo lvcreate -y --wipesignatures y --addtag "$lv_tag" -L "${size}b" -n "$LV" "$VG" || die "lvcreate failed"
         created=1
     fi
     if ((created)); then
+        sudo test -b "$lvpath" || die "$lvpath is not a block device"
         # Both ends zeroed: no Flaminio superblock of an earlier volume on the same extents.
         sudo dd if=/dev/zero of="$lvpath" bs=1M count=1 oflag=direct conv=notrunc status=none ||
             die "zeroing the start of $lvpath failed"
@@ -325,18 +420,29 @@ disk_path() {
     esac
     size=$(sudo blockdev --getsize64 "$dev") || die "blockdev $dev failed"
     [[ $size == $((DATA_GIB << 30)) ]] || die "$dev has $size bytes, not $DATA_GIB GiB"
-    if sudo cmp -s -n 4096 "$dev" /dev/zero &&
-        sudo dd if="$dev" bs=4096 skip=$((size / 4096 - 1)) count=1 status=none | cmp -s -n 4096 - /dev/zero &&
-        ! sudo blkid -p -- "$dev" >/dev/null 2>&1; then
-        verdict=blank
-    fi
+    if dev_blank "$dev" "$size"; then verdict=blank; fi
     printf '%s %s\n' "$dev" "$verdict"
+}
+
+# dev_blank DEV SIZE: zeros where either superblock copy goes, and no signature blkid knows.
+dev_blank() {
+    sudo cmp -s -n 4096 "$1" /dev/zero &&
+        sudo dd if="$1" bs=4096 skip=$(($2 / 4096 - 1)) count=1 status=none | cmp -s -n 4096 - /dev/zero &&
+        ! sudo blkid -p -- "$1" >/dev/null 2>&1
+}
+
+# Whether VG/LV carries phys-up's tag.
+lv_tagged() {
+    local tags
+    tags=$(sudo lvs --noheadings -o lv_tags "$VG/$LV" | tr -d ' ') || die "lvs $VG/$LV failed"
+    [[ ,$tags, == *",$lv_tag,"* ]]
 }
 
 # --- Kubernetes beside Docker ---
 
 # containerd's configuration: its own root, state and sockets, the systemd cgroup driver, this
-# runc, and neither NRI's socket nor the opt directory Docker's containerd uses.
+# runc with its state under ours (runc's default, /run/containerd/runc, is Docker's
+# containerd's), and neither NRI's socket nor the opt directory Docker's containerd uses.
 containerd_config() {
     cat <<EOF
 version = 3
@@ -355,6 +461,7 @@ state = "$ctd_state"
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
   SystemdCgroup = true
   BinaryName = "$k8s_prefix/bin/runc"
+  Root = "$ctd_state/runc"
 
 [plugins.'io.containerd.nri.v1.nri']
   disable = true
@@ -391,7 +498,7 @@ EOF
 
 containerd_install() {
     valid_pins
-    local tmp tarball bin=$k8s_prefix/bin
+    local tmp tarball bin=$k8s_prefix/bin changed=0
     sudo install -d -o root -g root -m 755 "$k8s_prefix" "$bin"
     if [[ $("$bin/containerd" --version 2>/dev/null | awk '{print $3}') != "v$CONTAINERD_VERSION" ]]; then
         tmp=$(mktemp -d)
@@ -401,6 +508,7 @@ containerd_install() {
         echo "$CONTAINERD_SHA256  $tmp/$tarball" | sha256sum -c --quiet || die "checksum mismatch for $tarball"
         sudo tar -xzf "$tmp/$tarball" -C "$k8s_prefix" --no-same-owner
         rm -rf "$tmp"
+        changed=1
         log "containerd $CONTAINERD_VERSION in $bin"
     fi
     if [[ $("$bin/runc" --version 2>/dev/null | awk 'NR==1 {print "v" $3}') != "$RUNC_VERSION" ]]; then
@@ -409,14 +517,22 @@ containerd_install() {
         echo "$RUNC_SHA256  $tmp/runc.amd64" | sha256sum -c --quiet || die "checksum mismatch for runc $RUNC_VERSION"
         sudo install -o root -g root -m 755 "$tmp/runc.amd64" "$bin/runc"
         rm -rf "$tmp"
+        changed=1
         log "runc $RUNC_VERSION in $bin"
     fi
     sudo install -d -o root -g root -m 755 "${ctd_conf%/*}"
-    containerd_config | sudo install -o root -g root -m 644 /dev/stdin "$ctd_conf"
-    containerd_unit | sudo install -o root -g root -m 644 /dev/stdin "$ctd_unit"
-    sudo systemctl daemon-reload
-    sudo systemctl enable --quiet flaminio-containerd.service
-    sudo systemctl restart flaminio-containerd.service
+    if put "$ctd_conf" 644 < <(containerd_config); then changed=1; fi
+    if put "$ctd_unit" 644 < <(containerd_unit); then
+        changed=1
+        sudo systemctl daemon-reload
+    fi
+    # Restarted only on a change (79-U7b-P-23).
+    if ((changed)); then
+        sudo systemctl enable --quiet flaminio-containerd.service
+        sudo systemctl restart flaminio-containerd.service
+    else
+        sudo systemctl enable --now --quiet flaminio-containerd.service
+    fi
     local _
     for _ in $(seq 1 30); do
         sudo "$bin/ctr" --address "$ctd_sock" version >/dev/null 2>&1 && break
@@ -431,25 +547,40 @@ k8s_install() {
     no_k3s
     # Docker keeps IP forwarding on; kubeadm's preflight requires it. Not changed here.
     [[ $(cat "$proc/sys/net/ipv4/ip_forward") == 1 ]] || die "net.ipv4.ip_forward is 0: refused (Docker normally keeps it on)"
+    local p missing=() mark ours=()
+    # The marker first: from here on Kubernetes here is this script's (preflight, uninstall). It
+    # names the Kubernetes packages this script installs, the only ones the uninstall purges
+    # (79-U7b-P-18).
+    sudo install -d -o root -g root -m 700 "$state"
+    mark=$(sudo cat "$state/k8s" 2>/dev/null) || mark=
+    for p in "${packages[@]}"; do
+        if grep -qxF "package $p" <<<"$mark" || [[ $(dpkg-query -W -f '${db:Status-Abbrev}' "$p" 2>/dev/null) != [hi]i* ]]; then
+            ours+=("package $p")
+        fi
+    done
+    if put "$state/k8s" 600 < <(if ((${#ours[@]})); then printf '%s\n' "${ours[@]}"; fi); then
+        log "$state/k8s: ${ours[*]:-no package}"
+    fi
     # flannel needs br_netfilter, and kube-proxy's Services bridged traffic seen by iptables:
-    # Docker's and libvirt's bridges too, from now on (79-U7b-P-4). Swap is left on.
-    printf 'br_netfilter\n' | sudo install -o root -g root -m 644 /dev/stdin "$modules_conf"
-    sudo modprobe br_netfilter
-    printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\n' |
-        sudo install -o root -g root -m 644 /dev/stdin "$sysctl_conf"
-    sudo sysctl --quiet -p "$sysctl_conf"
-    local p missing=()
+    # Docker's and libvirt's bridges too, from now on (79-U7b-P-4). Each changed only if it
+    # differs; swap is left on.
+    log "before: $(bridge_facts)"
+    if put "$modules_conf" 644 < <(echo br_netfilter) || [[ ! -d $sysfs/module/br_netfilter ]]; then
+        sudo modprobe br_netfilter || die "modprobe br_netfilter failed"
+    fi
+    if put "$sysctl_conf" 644 < <(printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\n') ||
+        [[ $(sysctl_value net/bridge/bridge-nf-call-iptables) != 1 || $(sysctl_value net/bridge/bridge-nf-call-ip6tables) != 1 ]]; then
+        sudo sysctl --quiet -p "$sysctl_conf" || die "sysctl -p $sysctl_conf failed"
+    fi
+    log "after: $(bridge_facts)"
     for p in curl gpg socat ethtool conntrack iptables; do
         [[ $(dpkg-query -W -f '${db:Status-Abbrev}' "$p" 2>/dev/null) == ii* ]] || missing+=("$p")
     done
     if ((${#missing[@]})); then
         sudo rm -f "$apt_list"
-        sudo apt-get update -qq -o "$apt_wait"
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" -o "$apt_wait" >/dev/null
+        sudo NEEDRESTART_SUSPEND=1 apt-get update -qq -o "$apt_wait"
+        sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" -o "$apt_wait" >/dev/null
     fi
-    # From here on Kubernetes here is this script's (preflight and uninstall).
-    sudo install -d -o root -g root -m 700 "$state"
-    sudo touch "$state/k8s"
     install_kubernetes
 }
 
@@ -476,9 +607,10 @@ patches:
 EOF
 }
 
-# The kubelet runs with the server's swap on, using none of it (a JSON merge patch of the
-# KubeletConfiguration kubeadm downloads at join).
-kubelet_patch() { printf '%s\n' '{"failSwapOn":false,"memorySwap":{"swapBehavior":"NoSwap"}}'; }
+# The kubelet serves on the overlay address only (not on every address of a shared server;
+# 79-U7b-P-24), and runs with the server's swap on, using none of it: a JSON merge patch of the
+# KubeletConfiguration kubeadm downloads at join.
+kubelet_patch() { printf '{"address":"%s","failSwapOn":false,"memorySwap":{"swapBehavior":"NoSwap"}}\n' "$NODE_IP"; }
 
 join() {
     local join TOKEN CA_HASH f=$R/etc/kubernetes/flaminio-join.yaml
@@ -498,7 +630,7 @@ join() {
         return
     fi
     sudo install -d -o root -g root -m 755 "$R/etc/kubernetes" "$patches"
-    kubelet_patch | sudo install -o root -g root -m 644 /dev/stdin "$patches/kubeletconfiguration+merge.json"
+    put "$patches/kubeletconfiguration+merge.json" 644 < <(kubelet_patch) || true
     join_config | sudo install -o root -g root -m 600 /dev/stdin "$f"
     sudo "$kubeadm_bin" join --config "$f" >&2 || {
         sudo rm -f "$f"
@@ -515,12 +647,16 @@ io_install() {
     [[ $IO_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "invalid IO_SHA256"
     local src=$HOME/.flaminio-lab/flaminio-io dst=$io_dir/bin/flaminio-io
     [[ -f $src && ! -L $src ]] || die "no $src (lab.sh copies it first)"
-    [[ $(sha256sum "$src" | cut -d' ' -f1) == "$IO_SHA256" ]] || die "$src is not the binary lab.sh built"
+    # Copied first into a root-owned file beside the destination, hashed there, then moved: the
+    # user-writable copy is never what is checked.
     sudo install -d -o root -g root -m 755 "$io_dir" "$io_dir/bin"
     sudo install -o root -g root -m 755 "$src" "$dst.new"
-    sudo mv -f -T "$dst.new" "$dst"
     rm -f "$src"
-    [[ $(sudo sha256sum "$dst" | cut -d' ' -f1) == "$IO_SHA256" ]] || die "$dst is not the binary lab.sh built"
+    if [[ $(sudo sha256sum "$dst.new" | cut -d' ' -f1) != "$IO_SHA256" ]]; then
+        sudo rm -f "$dst.new"
+        die "$src is not the binary lab.sh built"
+    fi
+    sudo mv -f -T "$dst.new" "$dst"
     log "flaminio-io in $dst"
 }
 
@@ -545,8 +681,7 @@ EOF
 # exists is never replaced. clock-check must pass, or the file written here goes again.
 clock_contract() {
     valid_node
-    [[ ${CLOCK_ATTESTATION:-} == "$attestation" ]] ||
-        die "writing a clock contract needs the user's attestation: CLOCK_ATTESTATION=$attestation (docs/lab.md); nothing written"
+    attested
     physical_host
     local want made=0 io
     io=$(phys_io_bin) || exit 1
@@ -588,12 +723,13 @@ kube_iptables_remove() {
     for tool in iptables ip6tables; do
         command -v "$tool" >/dev/null || continue
         for t in filter nat mangle raw; do
-            sudo "$tool" -t "$t" -S >/dev/null 2>&1 || continue
+            # -w: wait for the xtables lock Docker, ufw and kube-proxy share, never fail on it.
+            sudo "$tool" -w -t "$t" -S >/dev/null 2>&1 || continue
             python3 - "$tool" "$t" <<'PY' || die "removing the Kubernetes $tool rules of table $t failed"
 import re, shlex, subprocess, sys
 tool, table = sys.argv[1], sys.argv[2]
 ours, chain = re.compile(r"KUBE-|CNI-|FLANNEL|flannel"), re.compile(r"^(KUBE-|CNI-|FLANNEL)")
-dump = subprocess.run(["sudo", tool, "-t", table, "-S"], check=True, capture_output=True, text=True).stdout
+dump = subprocess.run(["sudo", tool, "-w", "-t", table, "-S"], check=True, capture_output=True, text=True).stdout
 chains, rules = [], []
 for line in dump.splitlines():
     w = shlex.split(line)
@@ -602,7 +738,7 @@ for line in dump.splitlines():
     elif len(w) >= 2 and w[0] == "-A" and not chain.match(w[1]) and any(ours.search(x) for x in w[2:]):
         rules.append(w[1:])
 def run(*a):
-    subprocess.run(["sudo", tool, "-t", table, *a], check=True)
+    subprocess.run(["sudo", tool, "-w", "-t", table, *a], check=True)
 for r in rules:
     run("-D", *r)
 for c in chains:
@@ -640,6 +776,7 @@ disk_remove() {
                 attr=$(sudo lvs --noheadings -o lv_attr "$lv" | tr -d ' ') || die "lvs $lv failed"
                 [[ ${attr:5:1} != o ]] || die "$lv is open: in use?"
                 [[ -z $(findmnt -rn -S "$R/dev/$lv" -o TARGET 2>/dev/null) ]] || die "$lv is mounted"
+                lv_tagged || die "$lv has no tag $lv_tag: not phys-up's, left in place"
                 sudo lvremove -y "$lv" || die "lvremove $lv failed"
                 log "$lv removed; /dev/md/$MD_NAME and the volume group $VG stay"
             fi
@@ -648,11 +785,12 @@ disk_remove() {
     esac
 }
 
-uninstall() {
-    local m pkgs s
-    valid_node
-    phys_mounts
-    ! systemctl is-active --quiet flaminio-node || die "flaminio-node runs: stop it first (lab.sh phys down does)"
+# k8s_remove PACKAGE...: kubeadm reset against this containerd, then what k8s-install, the join
+# and flannel left: the packages named (those this script installed), kubeadm's and the
+# kubelet's directories, flannel's CNI files alone, the CNI links and namespaces, Kubernetes'
+# iptables rules.
+k8s_remove() {
+    local m s pkgs=()
     if [[ -x $kubeadm_bin ]] && { sudo test -e "$R/etc/kubernetes" || sudo test -e "$R/var/lib/kubelet"; }; then
         [[ ! -e $ctd_unit ]] || sudo systemctl start flaminio-containerd.service 2>/dev/null || true
         noisy sudo "$kubeadm_bin" reset -f --cri-socket "unix://$ctd_sock" || die "kubeadm reset failed (its output's last lines above)"
@@ -661,18 +799,40 @@ uninstall() {
     m=$(grep -E "^$R/var/lib/kubelet(/|$)" <<<"$m" || true)
     [[ -z $m ]] || die "mounts remain under /var/lib/kubelet after kubeadm reset: $(tr '\n' ' ' <<<"$m")"
     sudo systemctl disable --now kubelet >/dev/null 2>&1 || true
-    mapfile -t pkgs < <(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' "${packages[@]}" 2>/dev/null | awk '$1 !~ /^u/ {print $2}')
+    if (($#)); then
+        mapfile -t pkgs < <(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' "$@" 2>/dev/null | awk '$1 !~ /^u/ {print $2}')
+    fi
     if ((${#pkgs[@]})); then
         sudo apt-mark unhold "${pkgs[@]}" >/dev/null
-        sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${pkgs[@]}" -o "$apt_wait" >/dev/null
+        sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${pkgs[@]}" -o "$apt_wait" >/dev/null
     fi
     sudo rm -f "$apt_list" "$apt_pin" "$keyring" "$modules_conf" "$sysctl_conf" "$R/opt/cni/bin/flannel" \
-        "$R/etc/flaminio/kubelet-inventory.json"
-    sudo rm -rf --one-file-system "$R/etc/kubernetes" "$R/var/lib/kubelet" "$R/etc/cni/net.d" "$R/var/lib/cni" "$R/run/flannel"
-    sudo rmdir "$R/opt/cni/bin" "$R/opt/cni" 2>/dev/null || true
+        "$R/etc/flaminio/kubelet-inventory.json" "$flannel_conf"
+    sudo rm -rf --one-file-system "$R/etc/kubernetes" "$R/var/lib/kubelet" "$R/var/lib/cni/flannel" \
+        "$R/var/lib/cni/networks/cbr0" "$R/run/flannel"
+    if sudo test -d "$R/var/lib/cni/results"; then
+        sudo find "$R/var/lib/cni/results" -maxdepth 1 -type f -name 'cbr0-*' -delete
+    fi
+    sudo rmdir "$R/var/lib/cni/results" "$R/var/lib/cni/networks" "$R/var/lib/cni" "$R/etc/cni/net.d" "$R/etc/cni" \
+        "$R/opt/cni/bin" "$R/opt/cni" 2>/dev/null || true
     for s in cni0 flannel.1; do ! ip link show "$s" >/dev/null 2>&1 || sudo ip link delete "$s"; done
     sudo ip netns list 2>/dev/null | awk '/^cni-/ {print $1}' | while read -r s; do sudo ip netns delete "$s"; done
     kube_iptables_remove
+}
+
+uninstall() {
+    local ours=()
+    valid_node
+    phys_mounts
+    ! systemctl is-active --quiet flaminio-node || die "flaminio-node runs: stop it first (lab.sh phys down does)"
+    # Kubernetes, its packages, kubelet, CNI and iptables state only if this script installed
+    # them ($state/k8s, 79-U7b-P-18); Kubernetes without the marker is refused.
+    if sudo test -f "$state/k8s"; then
+        mapfile -t ours < <(sudo sed -n 's/^package \([a-z0-9-]*\)$/\1/p' "$state/k8s")
+        k8s_remove "${ours[@]}"
+    elif sudo test -e "$R/etc/kubernetes" || sudo test -e "$R/var/lib/kubelet" || [[ -e $R/usr/bin/kubelet ]]; then
+        die "Kubernetes is installed here, but not by phys-up (no $state/k8s): refused, nothing removed"
+    fi
     # This containerd only: Docker's (/etc/containerd, /run/containerd, /var/lib/containerd,
     # containerd.service) is never named here.
     sudo systemctl disable --now --quiet flaminio-containerd.service 2>/dev/null || true
@@ -722,6 +882,8 @@ status() {
 case "${1:-status}" in
     preflight) preflight ;;
     docker-snapshot) docker_snapshot ;;
+    docker-ports) docker_ports ;;
+    host-facts) host_facts ;;
     disk) valid_node && disk ;;
     disk-path) valid_gib && disk_path ;;
     containerd) containerd_install ;;
@@ -733,5 +895,5 @@ case "${1:-status}" in
     uninstall) valid_gib && uninstall ;;
     firewall) firewall ;;
     status) valid_gib && status ;;
-    *) die "usage: phys-node.sh preflight|docker-snapshot|disk|disk-path|containerd|k8s-install|join|io-install|clock-contract|mounts|uninstall|firewall|status" ;;
+    *) die "usage: phys-node.sh preflight|docker-snapshot|docker-ports|host-facts|disk|disk-path|containerd|k8s-install|join|io-install|clock-contract|mounts|uninstall|firewall|status" ;;
 esac

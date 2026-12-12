@@ -577,7 +577,7 @@ while IFS= read -r l; do
     [[ $l == *'-o "$apt_wait"'* ]] || fail "kubeadm.sh: apt-get without the dpkg lock wait: $l"
 done < <(grep -E '^[^#]*apt-get (update|install|purge)' "$guest/kubeadm.sh")
 grep -qx 'apt_wait=DPkg::Lock::Timeout=600' "$guest/kubeadm.sh" || fail "kubeadm.sh: apt_wait changed"
-update=$(apt_at "sudo apt-get update -qq -o Dir::Etc::sourcelist=$list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0")
+update=$(apt_at "sudo NEEDRESTART_SUSPEND=1 apt-get update -qq -o Dir::Etc::sourcelist=$list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0")
 ((update > 0)) || fail "install_kubernetes: pkgs.k8s.io not refreshed alone ($(grep 'apt-get update' "$a/calls"))"
 [[ $(grep -c 'apt-get update' "$a/calls") == 1 ]] || fail "install_kubernetes: another apt-get update"
 ((update > $(apt_at "sudo tee $list") && $(apt_at "sudo apt-mark hold") > 0 &&
@@ -699,6 +699,8 @@ diff "$t/iptables.want" "$t/iptables.out" >/dev/null || fail "iptables filter: $
 (
     # shellcheck source=/dev/null
     source <(extract_from "$guest/kubeadm.sh" init_config)
+    # shellcheck source=/dev/null
+    source <(extract_from "$guest/kubeadm.sh" kube_proxy_config)
     NODE_IP=10.77.0.3 NODE_NAME=fl-w KUBERNETES_VERSION=v1.35.0 cri=unix:///run/containerd/containerd.sock init_config
 ) >"$t/init.yaml"
 want_line() { grep -qxF -- "$1" "$t/init.yaml" || fail "init config: no line '$1'"; }
@@ -716,6 +718,46 @@ for k in listen-client-urls advertise-client-urls listen-peer-urls initial-adver
     grep -qE "^      - \{name: $k, value: \"[^\"]*https://127\.0\.0\.1:23(79|80)\"\}$" "$t/init.yaml" || fail "init config: etcd's $k not on 127.0.0.1"
 done
 grep -E 'https?://' "$t/init.yaml" | grep -v '127\.0\.0\.1' && fail "init config: a URL off 127.0.0.1 (above)"
+# kube-proxy (79-U7b-P-16): no host-wide sysctl changed, NodePorts on the overlay only, its
+# endpoints on loopback.
+for l in "kind: KubeProxyConfiguration" "  localhostNodePorts: false" "  maxPerCore: 0" "  tcpEstablishedTimeout: 0s" \
+    "  tcpCloseWaitTimeout: 0s" "nodePortAddresses: [10.77.0.0/24]" "healthzBindAddress: 127.0.0.1:10256" \
+    "metricsBindAddress: 127.0.0.1:10249" "clusterCIDR: 10.244.0.0/16"; do
+    want_line "$l"
+done
+[[ $(grep -c '^---$' "$t/init.yaml") == 2 ]] || fail "init config: not three documents"
+# kubeadm.sh kube-proxy on a running cluster: the ConfigMap replaced and the DaemonSet restarted
+# only when it differs, then checked. kp CURRENT [patch-ignored]: exit status; calls in $t/kp.calls.
+kp() {
+    printf '%s\n' "$1" >"$t/kp.cm"
+    : >"$t/kp.calls"
+    (
+        # shellcheck source=/dev/null
+        source <(extract_from "$guest/kubeadm.sh" kube_proxy_config)
+        # shellcheck source=/dev/null
+        source <(extract_from "$guest/kubeadm.sh" kube_proxy)
+        log() { :; }
+        die() { echo "$*" >&2; exit 1; }
+        k() {
+            echo "k $*" >>"$t/kp.calls"
+            case "$*" in
+                *"get configmap kube-proxy"*) cat "$t/kp.cm" ;;
+                *"patch configmap kube-proxy --type merge --patch-file "*)
+                    [[ -z ${KP_IGNORE:-} ]] || return 0
+                    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["data"]["config.conf"], end="")' "${*: -1}" >"$t/kp.cm" ;;
+            esac
+        }
+        kube_proxy
+    ) 2>/dev/null
+}
+# shellcheck source=/dev/null
+kp_want=$(source <(extract_from "$guest/kubeadm.sh" kube_proxy_config) && kube_proxy_config)
+kp "mode: \"\"" || fail "kube-proxy: a differing configuration not replaced"
+grep -q 'rollout restart daemonset kube-proxy' "$t/kp.calls" || fail "kube-proxy: not restarted after the change"
+[[ $(cat "$t/kp.cm") == "$kp_want" ]] || fail "kube-proxy: the ConfigMap is not the lab's configuration"
+kp "$kp_want" || fail "kube-proxy: the lab's configuration refused"
+grep -qE 'patch|rollout restart' "$t/kp.calls" && fail "kube-proxy: patched or restarted though unchanged"
+KP_IGNORE=1 kp "mode: \"\"" && fail "kube-proxy: a patch that did not take passed"
 
 # --- k3s.sh: refuses where the lab's kubeadm is ---
 

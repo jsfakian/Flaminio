@@ -1592,10 +1592,8 @@ named.
   created gets its first and last MiB zeroed (an LV can reuse old extents).
 - **79-U7b-P-4 (`br_netfilter`):** needed: flannel's pod traffic crosses the `cni0` bridge,
   and kube-proxy's service rules must see it. With it loaded, the host's other bridges
-  (`docker0`, `br-*`, `virbr0`) go through iptables as well, where Docker's own FORWARD rules
-  and `host-prep`'s ufw route rules accept their traffic. It stays loaded after `phys-down`
-  (unloading it under Docker is the user's call; documented). kube-proxy's host-wide sysctls
-  (conntrack, `route_localnet`) are documented too.
+  (`docker0`, `br-*`, `virbr0`) go through iptables as well: checked, P-21. It stays loaded
+  after `phys-down` (unloading it under Docker is the user's call; documented).
 - **79-U7b-P-5 (a separate containerd):** Kubernetes runs on containerd 2.3.8 and runc v1.5.3
   (the lab's pins and checksums) under `/opt/flaminio-k8s`, with its own configuration, unit,
   root, state and socket (`/run/flaminio-containerd/containerd.sock`), NRI disabled (its
@@ -1659,3 +1657,62 @@ named.
   (`phys-down` first).
 - **79-U7b-P-14 (kubelet and Docker's containerd):** the kubelet's cAdvisor may read Docker's
   containerd socket for container stats (read-only); the scripts configure nothing for it.
+
+Review round 1 (PR1; P-15 to P-24 amend the entries they name):
+
+- **79-U7b-P-15 (no blind window; amends P-6, PR1-1):** the wait for the Node (Ready, and its
+  kube-proxy and flannel Pods Running) is a guarded step too, and so is the data plane's start.
+  `phys-up` and `phys-down` also keep the snapshot of their read-only checks as the run's
+  baseline, and compare it once the Node's Pods run (before the next server joins) and at the
+  end: a container that restarted between two steps shows there only. `phys_guarded` refuses to
+  run in a condition (`if`, `||`, `!`…), where bash ignores errexit and a failing command would
+  not stop the step. The guard cannot tell why a container ended: a one-shot or cron container
+  that finishes during a step stops the run (documented; run it again).
+- **79-U7b-P-16 (kube-proxy changes no host-wide sysctl; amends P-4, PR1-2):** one
+  KubeProxyConfiguration for the cluster: `iptables.localhostNodePorts: false` (kube-proxy
+  then leaves `route_localnet`, which would open loopback-published ports to the network, as it
+  is), `conntrack.maxPerCore`, `min`, `tcpEstablishedTimeout` and `tcpCloseWaitTimeout` 0 (the
+  kernel's values kept). `kubeadm init` gets it on a new cluster; on the running one `lab.sh k8s
+  kube-proxy`, which `phys-up` runs before a server joins, replaces the ConfigMap's
+  `config.conf` and restarts the DaemonSet, only if it differs. The limit is included beyond the
+  review's two timeouts since kube-proxy would raise it the same way. The preflight records
+  `route_localnet`, the conntrack limit and timeouts and logs the ports published on 127.0.0.1;
+  P-15's two checks refuse any change of the former and print the `sysctl -w` that restores it.
+- **79-U7b-P-17 (the volume's tag; amends P-2, PR1-3):** `lvcreate --addtag
+  flaminio-lab-phys`. An existing `ssd/flaminio-data` is used only with that tag, or adopted
+  (tagged) if it has none and is blank as P-3 defines; `lvremove` needs the tag. The path must
+  be a block device before anything is written to it.
+- **79-U7b-P-18 (Kubernetes removed only where phys-up installed it; amends P-11, PR1-4):**
+  `/var/lib/flaminio-lab/k8s`, written before the first Kubernetes change, names the packages
+  that were not installed before. Without it the uninstall refuses if Kubernetes is there, and
+  otherwise touches nothing of Kubernetes, the CNI, iptables or apt. With it, it purges the
+  packages it names only, and removes flannel's files only: `10-flannel.conflist` of
+  `/etc/cni/net.d`, and `flannel`, `networks/cbr0` and `results/cbr0-*` of `/var/lib/cni`.
+- **79-U7b-P-19 (the attestation first; amends P-9, PR1-5):** `phys-up` checks
+  `CLOCK_ATTESTATION` before it contacts a server, and the server's preflight checks it again.
+- **79-U7b-P-20 (runc's state; amends P-5, PR1-6):** runc's `Root` is
+  `/run/flaminio-containerd/runc`; containerd's default is `/run/containerd/runc`, Docker's. The
+  shims' sockets stay the only use of `/run/containerd`.
+- **79-U7b-P-21 (the bridges, measured; amends P-4, PR1-11):** instead of asserting that the
+  other bridges' traffic is accepted, the run checks it: `br_netfilter` and both
+  `bridge-nf-call` settings are logged before and after, the server's VMs must ping the server
+  and each other over `virbr0`, and every TCP port its containers publish on loopback or on
+  every address that answered a connection on loopback must still answer. The VMs are checked
+  before any change, once `br_netfilter` is loaded, and with P-15's two checks.
+- **79-U7b-P-22 (bounded build, no service restarted by apt; amends P-7, PR1-7):** the build
+  container gets 8 CPUs, 16 GiB without swap and 4096 processes (`PHYS_BUILD_*`), a sixth of
+  rhythm's CPUs. Its image stays in rhythm's Docker, so a later build pulls nothing; docs/lab.md
+  gives the command that removes it. The sources are `git ls-files -c`, never untracked files.
+  Every apt command on a server runs with `NEEDRESTART_SUSPEND=1`, or Ubuntu's needrestart could
+  restart Docker.
+- **79-U7b-P-23 (a rerun changes nothing; PR1-9):** files are written only if they differ;
+  `flaminio-containerd` restarts only if its binaries, configuration or unit changed, and
+  `modprobe`, `sysctl -p`, `daemon-reload` and `update-initramfs` run only when needed.
+- **79-U7b-P-24 (listeners on the overlay; PR1-10):** the server's kubelet listens on its
+  overlay address. kube-proxy's configuration is the cluster's, so no node's address fits in it:
+  `nodePortAddresses` is the overlay's subnet, 10.77.0.0/24, and `healthzBindAddress`
+  127.0.0.1:10256, not 0.0.0.0: only a cloud load balancer uses that endpoint, and kubeadm's
+  DaemonSet has no probe on it.
+- **79-U7b-P-25 (phys-down fails closed):** found while testing the replica check: a volume
+  whose record could not be read counted as one without replicas on the node. It now refuses.
+

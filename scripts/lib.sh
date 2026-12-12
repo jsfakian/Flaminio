@@ -304,11 +304,21 @@ phys_guard_check() {
 # (79-U7b-P-6), in a subshell with errexit (a die in it ends CMD only). Refuses before CMD if
 # the containers are not all running or the guard pattern matches none; dies after CMD if one
 # that ran before has stopped or restarted, whatever CMD did; then dies if CMD failed. The
-# snapshots go to .lab/phys/NODE/docker.log. Call it as a plain command, not in a condition,
-# where bash would ignore errexit in CMD.
+# snapshots go to .lab/phys/NODE/docker.log. A plain command only: in a condition (if, while,
+# ||, &&, !) bash ignores errexit in CMD, so a failing command in it would not stop it; refused
+# there, before anything is done.
 phys_guarded() {
     local p=$1 what=$2 before after rc flags=$- d="$LOCAL_STATE_DIR/phys/$1"
     shift 2
+    set +e
+    (
+        set -e
+        false
+        exit 0
+    )
+    rc=$?
+    [[ $flags != *e* ]] || set -e
+    ((rc != 0)) || die "$p: phys_guarded ($what) runs in a condition, where errexit is ignored: refused, nothing done"
     mkdir -p "$d"
     before=$(phys_snapshot "$p") || die "$p: cannot list its Docker containers: nothing done ($what)"
     phys_guard_ready "$p" "$before"
@@ -327,13 +337,15 @@ phys_guarded() {
     ((rc == 0)) || die "$p: $what failed (above)"
 }
 
-# member_guarded MEMBER WHAT CMD...: phys_guarded on a physical node; CMD as it is on a VM.
+# member_guarded MEMBER WHAT CMD...: phys_guarded on a physical node; CMD as it is on a VM. Dies
+# if CMD fails, as phys_guarded does.
 member_guarded() {
     if is_phys "$1"; then
         phys_guarded "$@"
     else
+        local m=$1 what=$2
         shift 2
-        "$@"
+        "$@" || die "$m: $what refused (above)"
     fi
 }
 

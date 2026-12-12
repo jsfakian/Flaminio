@@ -699,18 +699,23 @@ Needs the lab's overlay among the VMs (`make mesh-up`), Kubernetes (`make k8s-up
 metadata service (`make cluster-up`); the lab user's passwordless sudo on the servers, as
 `host-prep` does.
 
-**`make phys-up`**, per server: a read-only preflight first on both (physical, clock source
-`tsc`, `ublk_drv` available; refuses a `wg0` or Kubernetes it did not make, and k3s), so nothing
-is touched if one refuses; then the build, the data device, containerd, the Kubernetes packages,
-flaminio-io, the identities, the clock contract, the overlay, `kubeadm join`, the kubelet
-inventory, and the node (formatting the data device only if both of its 4 KiB ends are zero and
-`blkid` finds nothing).
+**`make phys-up`** starts with read-only checks on both servers, so nothing is touched if one
+refuses: the attestation; physical, clock source `tsc`, `ublk_drv` available; no `wg0` or
+Kubernetes it did not make, and no k3s; every container running; the VMs reaching each other
+over `virbr0`. It records the containers, the host-wide settings and the published ports, and
+logs the ports published on 127.0.0.1. Then come the cluster's kube-proxy configuration (below)
+and the build; per server the data device, containerd, the Kubernetes packages, flaminio-io, the
+identities and the clock contract; the overlay; per server `kubeadm join`, the wait for the Node
+and its kube-proxy and flannel Pods, and the checks against that record; then the kubelet
+inventories, the nodes (formatting a data device only if both of its 4 KiB ends are zero and
+`blkid` finds nothing), and the checks again. It can run again after a failure: what is already
+in place is neither rewritten nor restarted.
 
 **The clock contract** is written only with `CLOCK_ATTESTATION=user-2026-12-11` (the user's
 attestation of 2026-12-11): `/etc/flaminio/clock-contract.json`, root-owned, mode 0600, with
 `clocksource` `tsc`, the node's id, `host_kind` `physical` and the values of
 [Qualified physical clock admission](#qualified-physical-clock-admission-and-restart). Without
-it, `phys-up` stops there and writes nothing. An existing contract that differs is never
+it, `phys-up` refuses before it contacts a server. An existing contract that differs is never
 replaced. `flaminio-io clock-check` must accept it; if it refuses, a contract written in that
 run is removed again.
 
@@ -720,14 +725,26 @@ run is removed again.
 Docker's `/etc/containerd`, `/run/containerd`, `/var/lib/containerd`, `containerd.service` and
 `/usr/bin/containerd` are never written. One exception the scripts cannot avoid: containerd's
 runc shims put their sockets in `/run/containerd/s/` (fixed in containerd, hashed by socket
-address, so they never collide with Docker's; each shim removes its own). Every mutating step
-runs between two snapshots of `docker inspect` (name, id, state, start time, restart count of
-every container): before it, every container must be running, and on rhythm-backup one must
-match `gymreel` (`PHYS_B_GUARD`); after it, if a container that ran before stopped, restarted or
-was recreated, `phys-up` stops at once and says so. The snapshots are logged in
-`.lab/phys/NODE/docker.log`. The build of flaminio-io runs once, on rhythm, in the pinned
-`rust:1.99.0-slim-bookworm` image (`PHYS_BUILD_IMAGE`, by digest); nothing is built on
-rhythm-backup.
+address, so they never collide with Docker's; each shim removes its own). runc's state is in
+`/run/flaminio-containerd/runc`. Apt runs with `NEEDRESTART_SUSPEND=1`, so Ubuntu's needrestart
+restarts no service.
+
+Every step that changes a server runs between two snapshots of `docker inspect` (name, id,
+state, start time, restart count of every running container): before it, every container must be
+running, and on rhythm-backup one must match `gymreel` (`PHYS_B_GUARD`); after it, if a
+container that ran before stopped, restarted or was recreated, the run stops at once and says
+so. The snapshot of the first checks is the run's baseline: it is compared again once the Node's
+Pods run and at the end, so a restart between two steps shows too. The snapshots are in
+`.lab/phys/NODE/docker.log`. The guard cannot tell why a container ended: **a one-shot or
+scheduled container (a migration, a cron job) that finishes meanwhile stops the run**. Check
+that it was meant to end, then run the command again; better, pick a time when none is due.
+
+The build of flaminio-io runs on rhythm only, in the pinned `rust:1.99.0-slim-bookworm` image
+(`PHYS_BUILD_IMAGE`, by digest), in a container bounded to 8 CPUs, 16 GiB and 4096 processes
+(`PHYS_BUILD_CPUS`, `PHYS_BUILD_MEMORY`, `PHYS_BUILD_PIDS`), from the tracked files
+(`git ls-files -c`: a new file must be at least staged). The container goes when it ends; the
+image stays, also after `phys-down`. On rhythm, `sudo docker image rm IMAGE` with
+`PHYS_BUILD_IMAGE`'s value (`scripts/lab.conf`) removes it.
 
 **Swap stays on.** The kubelet runs with `failSwapOn: false` and `memorySwap.swapBehavior:
 NoSwap` (a kubeadm patch), and `kubeadm join` ignores only its `Swap` preflight check. Nothing
@@ -745,20 +762,33 @@ sudo ufw allow proto udp from OTHER_SERVER_IP to any port 51830 comment 'flamini
 
 **What else changes on the hosts.** Kubernetes needs `br_netfilter` (flannel's pod traffic
 crosses the `cni0` bridge): with it loaded, the bridges of Docker and libvirt (`docker0`,
-`br-*`, `virbr0`) send their traffic through iptables too, where Docker's and `host-prep`'s
-rules accept it. kube-proxy sets host-wide sysctls (`net.netfilter.nf_conntrack_max` and
-related, `net.ipv4.conf.all.route_localnet`) and adds its `KUBE-*` chains; flannel adds
-`FLANNEL-*` chains and the `cni0` and `flannel.1` links.
+`br-*`, `virbr0`) send their traffic through iptables too. Docker's and `host-prep`'s rules are
+expected to accept it, and `phys-up` checks that they do: it logs `br_netfilter` and the
+`bridge-nf-call` settings before and after, the server's VMs must still ping the server and each
+other over `virbr0`, and every published TCP port that answered on loopback before must still
+answer (a connection opened and closed at once).
+
+kube-proxy changes no host-wide sysctl: its configuration
+(`scripts/lab.sh k8s kube-proxy`, which `phys-up` runs before a server joins; `k8s-up` sets it
+on a new cluster) turns NodePorts on localhost off, so it leaves `route_localnet` alone (on, it
+could open the ports published on 127.0.0.1 to the network), and leaves the conntrack limit and
+timeouts at the kernel's values. `phys-up` compares all four with the preflight's, and if one
+changed it stops and prints the `sysctl -w` that restores it. NodePorts are served on the
+overlay (10.77.0.0/24) only, also on the VMs; kube-proxy's health and metrics endpoints are on
+127.0.0.1, and the server's kubelet listens on its overlay address. kube-proxy adds its `KUBE-*`
+chains; flannel adds `FLANNEL-*` chains and the `cni0` and `flannel.1` links.
 
 | Step | Change | Undo |
 |---|---|---|
 | `phys-firewall` | ufw: in on `wg0`; UDP 51830 from the other server | `sudo ufw status numbered`, then delete the two `flaminio-lab overlay` rules |
 | `phys-up` (rhythm) | `/var/lib/flaminio-lab/data.img` and its marker `data.img.flaminio`, `flaminio-data-loop.service` | `phys-down` |
-| `phys-up` (rhythm-backup) | `mdadm`, `lvm2` if missing; `/dev/md/ssd` (RAID1 over the two SSDs, in `/etc/mdadm/mdadm.conf` and the initramfs); the PV and VG `ssd`; the LV `ssd/flaminio-data` | `phys-down` removes the LV only. The array and VG stay (the user's decision of 2026-12-11); to remove them by hand: `sudo vgremove ssd && sudo pvremove /dev/md/ssd && sudo mdadm --stop /dev/md/ssd && sudo mdadm --zero-superblock DISK…`, the line out of `mdadm.conf`, `sudo update-initramfs -u` |
+| `phys-up` (rhythm-backup) | `mdadm`, `lvm2` if missing; `/dev/md/ssd` (RAID1 over the two SSDs, in `/etc/mdadm/mdadm.conf` and the initramfs); the PV and VG `ssd`; the LV `ssd/flaminio-data`, tagged `flaminio-lab-phys` (an LV of that name without the tag is adopted only if blank) | `phys-down` removes the LV only, and only with the tag. The array and VG stay (the user's decision of 2026-12-11); to remove them by hand: `sudo vgremove ssd && sudo pvremove /dev/md/ssd && sudo mdadm --stop /dev/md/ssd && sudo mdadm --zero-superblock DISK…`, the line out of `mdadm.conf`, `sudo update-initramfs -u` |
 | `phys-up` | containerd, runc and ctr in `/opt/flaminio-k8s`; `/etc/flaminio-containerd`; `flaminio-containerd.service`; `/var/lib/flaminio-containerd`, `/run/flaminio-containerd` | `phys-down` |
-| `phys-up` | the pkgs.k8s.io keyring and apt pin, the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni (as `k8s-up`); missing `curl gpg socat ethtool conntrack iptables`; `/etc/modules-load.d/flaminio-k8s.conf` (br_netfilter), `/etc/sysctl.d/90-flaminio-k8s.conf` (bridge-nf-call); `/etc/kubernetes` (and `flaminio-patches`), `/var/lib/kubelet`, `/etc/cni/net.d`, `/opt/cni/bin/flannel`, `/etc/flaminio/kubelet-inventory.json`; `/var/lib/flaminio-lab/k8s` (the marker) | `phys-down` (br_netfilter stays loaded until a reboot or `sudo modprobe -r br_netfilter`; the installed apt tools stay) |
+| `phys-up` | the pkgs.k8s.io keyring and apt pin, the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni (as `k8s-up`); missing `curl gpg socat ethtool conntrack iptables`; `/etc/modules-load.d/flaminio-k8s.conf` (br_netfilter), `/etc/sysctl.d/90-flaminio-k8s.conf` (bridge-nf-call); `/etc/kubernetes` (and `flaminio-patches`), `/var/lib/kubelet`, `/etc/cni/net.d/10-flannel.conflist`, flannel's state in `/var/lib/cni`, `/opt/cni/bin/flannel`, `/etc/flaminio/kubelet-inventory.json`; `/var/lib/flaminio-lab/k8s` (the marker: which of these packages were not there before) | `phys-down` (only the packages the marker names; br_netfilter stays loaded until a reboot or `sudo modprobe -r br_netfilter`; the installed apt tools stay) |
 | `phys-up` | `/opt/flaminio/bin/flaminio-io`; `/etc/flaminio/pki`; `/etc/flaminio/clock-contract.json`; the `flaminio-node` unit (as `node-up`), `/var/lib/flaminio`; `wireguard-tools`, `/etc/wireguard/wg0.{key,conf}`, `wg-quick@wg0` | `phys-down` (`wireguard-tools` stays) |
 | `phys-up` | on fl-w: the Nodes `rhythm`, `rhythm-backup`; on fl-a, fl-b, fl-c, fl-w: the overlay's two new peers | `phys-down` |
+| `phys-up` | the cluster's kube-proxy configuration (its ConfigMap, and a restart of the DaemonSet if it differed) | none needed: the lab's configuration from now on |
+| `phys-up` (rhythm) | the build image in Docker | `sudo docker image rm IMAGE` |
 
 **`CONFIRM=yes make phys-down`** checks first, read-only, on every selected server: no
 `/dev/ublkb*` mounted, no volume with a replica on the node and no tombstone of it in the
@@ -766,8 +796,10 @@ metadata. Then it stops the node, runs `kubeadm reset` against the separate cont
 everything of the table above but the array, its volume group, the ufw rules, `wireguard-tools`
 and the apt tools, deletes the Nodes and the overlay's peers. Of iptables it removes only
 Kubernetes' and flannel's rules and chains (`KUBE-*`, `CNI-*`, `FLANNEL*`), never a whole table:
-Docker's, ufw's and libvirt's rules stay. It refuses a logical volume that is open, an image
-file without its marker, and leaves a `wg0.conf` that is not the lab's.
+Docker's, ufw's and libvirt's rules stay. It ends with the same checks as `phys-up`: the
+containers, host-wide settings, published ports and VMs as before it. It refuses a Kubernetes
+that `phys-up` did not install (no marker), a logical volume that is open or without its tag,
+an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 `CONFIRM=yes make k8s-uninstall` refuses while a server is joined.
 
 ## Running the tests yourself

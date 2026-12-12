@@ -2,8 +2,8 @@
 # Upstream Kubernetes in a lab VM, over the overlay (#79, decisions 79-U7b-K-*): kubeadm's
 # control plane on the witness, workers on the data VMs. Every Kubernetes address is an overlay
 # address, and flannel's VXLAN runs over wg0, so pod traffic between the servers is encrypted.
-# Usage: kubeadm.sh server | token | token-delete | agent | cni | kubelet-root | down | mounts |
-#        uninstall | status
+# Usage: kubeadm.sh server | token | token-delete | agent | cni | kube-proxy | kubelet-root | down |
+#        mounts | uninstall | status
 #   server        NODE_NAME, NODE_IP and the pins: install, then kubeadm init (once)
 #   token         prints "TOKEN CA_HASH": a bootstrap token valid one hour, for agent
 #   token-delete  on the server, after the joins: deletes every bootstrap token, init's included
@@ -11,6 +11,8 @@
 #                 root-only /run/flaminio-kubeadm-join (lab.sh writes it over stdin, never on a
 #                 command line; read once and removed): install, then join (once)
 #   cni           FLANNEL_VERSION, FLANNEL_SHA256, on the server: flannel, over wg0
+#   kube-proxy    on the server: kube-proxy's lab configuration (kube_proxy_config) in a running
+#                 cluster, its DaemonSet restarted if it changed
 #   kubelet-root  the kubelet root root-owned and writable by root only (tighten_kubelet_root),
 #                 as server and agent leave it too; lab.sh runs it before each kubelet inventory
 #   down          stops the kubelet, every pod and containerd (the cluster's state is kept)
@@ -191,8 +193,10 @@ EOF
         trap 'sudo rm -f "$apt_list"' EXIT
         trap 'exit 1' HUP INT TERM
         echo "deb [signed-by=$keyring] https://pkgs.k8s.io/core:/stable:/$minor/deb/ /" | sudo tee "$apt_list" >/dev/null
-        sudo apt-get update -qq -o Dir::Etc::sourcelist="$apt_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o "$apt_wait" &&
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" -o "$apt_wait" >/dev/null &&
+        # NEEDRESTART_SUSPEND: Ubuntu's needrestart restarts no service after the install (on the
+        # physical servers, Docker's and the production app's; 79-U7b-P-22).
+        sudo NEEDRESTART_SUSPEND=1 apt-get update -qq -o Dir::Etc::sourcelist="$apt_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o "$apt_wait" &&
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-change-held-packages "${packages[@]}" -o "$apt_wait" >/dev/null &&
             sudo apt-mark hold "${packages[@]}" >/dev/null || ok=0
         sudo rm -f "$apt_list"
         trap - EXIT HUP INT TERM
@@ -297,7 +301,58 @@ etcd:
       - {name: listen-peer-urls, value: "https://127.0.0.1:2380"}
       - {name: initial-advertise-peer-urls, value: "https://127.0.0.1:2380"}
       - {name: initial-cluster, value: "$NODE_NAME=https://127.0.0.1:2380"}
+---
 EOF
+    kube_proxy_config
+}
+
+# kube-proxy's configuration, the same on every node (79-U7b-P-16): it changes no host-wide
+# sysctl (no NodePorts on localhost, so route_localnet stays; the kernel's conntrack limit and
+# timeouts kept), serves NodePorts on the overlay only, and its health and metrics endpoints on
+# loopback. k8s up applies it with kubeadm init; kube_proxy below, to a running cluster.
+kube_proxy_config() {
+    cat <<EOF
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+kind: KubeProxyConfiguration
+bindAddress: 0.0.0.0
+clientConnection:
+  kubeconfig: /var/lib/kube-proxy/kubeconfig.conf
+clusterCIDR: 10.244.0.0/16
+mode: iptables
+iptables:
+  localhostNodePorts: false
+conntrack:
+  maxPerCore: 0
+  min: 0
+  tcpEstablishedTimeout: 0s
+  tcpCloseWaitTimeout: 0s
+nodePortAddresses: [10.77.0.0/24]
+healthzBindAddress: 127.0.0.1:10256
+metricsBindAddress: 127.0.0.1:10249
+EOF
+}
+
+# The running cluster's kube-proxy on kube_proxy_config: the ConfigMap's config.conf replaced
+# and the DaemonSet restarted only if it differs; then rolled out and checked.
+kube_proxy() {
+    local want got tmp
+    want=$(kube_proxy_config)
+    got=$(k -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}') || die "no kube-proxy ConfigMap"
+    if [[ $got != "$want" ]]; then
+        tmp=$(mktemp -d)
+        printf '%s\n' "$want" >"$tmp/config.conf"
+        python3 -c 'import json, sys; print(json.dumps({"data": {"config.conf": open(sys.argv[1]).read()}}))' \
+            "$tmp/config.conf" >"$tmp/patch.json"
+        k -n kube-system patch configmap kube-proxy --type merge --patch-file "$tmp/patch.json" >/dev/null ||
+            die "patching the kube-proxy ConfigMap failed"
+        rm -rf "$tmp"
+        k -n kube-system rollout restart daemonset kube-proxy >/dev/null || die "restarting kube-proxy failed"
+        log "kube-proxy: configuration replaced, DaemonSet restarted"
+    fi
+    k -n kube-system rollout status daemonset kube-proxy --timeout=180s >/dev/null || die "kube-proxy did not roll out"
+    got=$(k -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}') || die "no kube-proxy ConfigMap"
+    [[ $got == "$want" ]] || die "kube-proxy's ConfigMap is not the lab's configuration"
+    log "kube-proxy: the lab's configuration (no host-wide sysctl; NodePorts on the overlay)"
 }
 
 server() {
@@ -527,11 +582,12 @@ if [[ ${kubeadm_functions_only:-0} != 1 ]]; then
         token-delete) token_delete ;;
         agent) agent ;;
         cni) cni ;;
+        kube-proxy) kube_proxy ;;
         kubelet-root) tighten_kubelet_root ;;
         down) down ;;
         mounts) mounts ;;
         uninstall) uninstall ;;
         status) status ;;
-        *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|kubelet-root|down|mounts|uninstall|status" ;;
+        *) die "usage: kubeadm.sh server|token|token-delete|agent|cni|kube-proxy|kubelet-root|down|mounts|uninstall|status" ;;
     esac
 fi

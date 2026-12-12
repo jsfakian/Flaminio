@@ -40,8 +40,12 @@ stub() {
     printf '#!/usr/bin/env bash\necho "%s $*" >>"$STATE/calls"\n%s\n' "$1" "$2" >"$t/bin/$1"
     chmod +x "$t/bin/$1"
 }
-# sudo runs its command, after any VAR=value words (as sudo takes them).
-stub sudo 'exec env "$@"'
+# sudo runs its command, after any VAR=value words (as sudo takes them). test -b: a file of the
+# case is a block device unless $STATE/not-block exists.
+stub sudo 'if [[ $1 == test && $2 == -b ]]; then [[ -e $3 && ! -e $STATE/not-block ]]; exit; fi
+exec env "$@"'
+# timeout 2 bash -c ... _ HOST PORT (port_open): open if $STATE/open-PORT exists.
+stub timeout '[[ -e $STATE/open-$7 ]]'
 stub systemd-detect-virt 'cat "$STATE/virt"; [[ $(cat "$STATE/virt") != none ]]'
 stub modinfo ':'
 stub ip '[[ $1 != link || $2 != show ]] || [[ -e $STATE/link-$3 ]]'
@@ -53,8 +57,9 @@ stub systemctl 'case "$*" in
 esac'
 stub fallocate 'truncate -s "$2" "$3"'
 stub df 'printf "Avail\n%s\n" "$(cat "$STATE/avail")"'
-# install drops -o and -g: the test is not root.
-stub install 'args=(); while (($#)); do case $1 in -o | -g) shift 2 ;; *) args+=("$1"); shift ;; esac; done
+# install drops -o and -g: the test is not root. It fails for the path in $STATE/install-fails.
+stub install '[[ ! -e $STATE/install-fails || $* != *"$(cat "$STATE/install-fails")" ]] || exit 1
+args=(); while (($#)); do case $1 in -o | -g) shift 2 ;; *) args+=("$1"); shift ;; esac; done
 exec /usr/bin/install "${args[@]}"'
 stub chown ':'
 # rm and rmdir delete only under $STATE: nothing outside the case can go.
@@ -71,8 +76,10 @@ stub vgs '[[ -e $STATE/vg-exists ]]'
 stub lvs 'case "$*" in
     *lv_size*) cat "$STATE/lv-size" ;;
     *lv_attr*) cat "$STATE/lv-attr" 2>/dev/null || echo "-wi-a-----" ;;
+    *lv_tags*) echo "  $(cat "$STATE/lv-tags" 2>/dev/null)" ;;
     *) [[ -e $STATE/lv-exists ]] ;;
 esac'
+stub lvchange '[[ $1 != --addtag ]] || echo "$2" >"$STATE/lv-tags"'
 stub wipefs 'cat "$STATE/sig-${4##*/}" 2>/dev/null; :'
 stub blkid '[[ -e $STATE/blkid-${3##*/} ]] || exit 2'
 stub mdadm 'case $1 in
@@ -89,7 +96,9 @@ esac'
 stub update-initramfs ':'
 stub pvcreate ':'
 stub vgcreate 'echo "$(readlink -f -- "$2") $1" >>"$STATE/pvs"; touch "$STATE/vg-exists"'
-stub lvcreate 'touch "$STATE/lv-exists"; mkdir -p "$HOST_ROOT/dev/$8"; truncate -s "${5%b}" "$HOST_ROOT/dev/$8/$7"; echo "${5%b}" >"$STATE/lv-size"'
+# lvcreate -y --wipesignatures y --addtag TAG -L SIZEb -n LV VG
+stub lvcreate 'touch "$STATE/lv-exists"; mkdir -p "$HOST_ROOT/dev/${10}"; truncate -s "${7%b}" "$HOST_ROOT/dev/${10}/$9"
+echo "${7%b}" >"$STATE/lv-size"; echo "$5" >"$STATE/lv-tags"'
 stub lvremove ':'
 # A loop device (/dev/loopN) reads as the case's file $STATE/loopdev: no real device is opened.
 loopmap='args=(); for a; do case $a in /dev/loop*) a=$STATE/loopdev ;; if=/dev/loop*) a=if=$STATE/loopdev ;; esac; args+=("$a"); done'
@@ -105,7 +114,7 @@ stub ufw ':'
 stub swapoff ':'
 stub swapon ':'
 stub curl 'exit 1'
-stub iptables 'if [[ $3 == -S ]]; then cat "$STATE/ipt-$2" 2>/dev/null; fi; :'
+stub iptables 'if [[ $1 == -w && $4 == -S ]]; then cat "$STATE/ipt-$3" 2>/dev/null; fi; :'
 stub ip6tables ':'
 stub kubeadm 'if [[ $1 == join ]]; then cp "$3" "$STATE/join.yaml"; fi; :'
 
@@ -164,7 +173,7 @@ phys() {
         MD_DISKS="$S/by-id/ata-SSD_A $S/by-id/ata-SSD_B" DATA_FILE=/var/lib/flaminio-lab/data.img \
         KUBERNETES_VERSION=v1.35.0 KUBERNETES_CNI_VERSION=1.8.0 KUBERNETES_APT_KEY_FPR=DE15B14486CD377B9E876E1A234654DA9A296436 \
         CONTAINERD_VERSION=2.3.8 CONTAINERD_SHA256="$(printf '%064d' 1)" RUNC_VERSION=v1.5.3 RUNC_SHA256="$(printf '%064d' 2)" \
-        "$@" bash ${PHYS_TEST_TRACE:+-x} "$t/phys-node" "$action" >"$S/out" 2>"$S/err" || rc=$?
+        CLOCK_ATTESTATION=user-2026-12-11 "$@" bash ${PHYS_TEST_TRACE:+-x} "$t/phys-node" "$action" >"$S/out" 2>"$S/err" || rc=$?
 }
 refused() { # WHAT MESSAGE-PART
     if ((rc == 0)); then
@@ -194,6 +203,11 @@ not_called "one disk" '^mdadm --create'
 fresh
 phys disk MD_DISKS="$S/by-id/ata-SSD_A $S/by-id/ata-SSD_A"
 refused "the same disk twice" "the same disk twice"
+fresh
+ln -s "$S/dev/sda" "$S/by-id/wwn-SSD_A"
+phys disk MD_DISKS="$S/by-id/ata-SSD_A $S/by-id/wwn-SSD_A"
+refused "two names of one disk" "the same disk twice"
+not_called "two names of one disk" '^(mdadm|wipefs|blkid) '
 fresh
 phys disk MD_DISKS="$S/by-id/ata-SSD_A $S/by-id/ata-SSD_B $S/by-id/ata-HDD_C"
 refused "three disks" "exactly two disks"
@@ -235,7 +249,7 @@ called "the data disks" '^wipefs --no-act --noheadings -- .*/dev/sda$'
 called "the data disks" '^wipefs --no-act --noheadings -- .*/dev/sdb$'
 called "the data disks" '^update-initramfs -u$'
 grep -q 'UUID=0a1b2c3d' "$S/root/etc/mdadm/mdadm.conf" 2>/dev/null || fail "the array is not in mdadm.conf"
-called "the data disks" "^lvcreate -y --wipesignatures y -L $((1 << 30))b -n flaminio-data ssd$"
+called "the data disks" "^lvcreate -y --wipesignatures y --addtag flaminio-lab-phys -L $((1 << 30))b -n flaminio-data ssd$"
 called "the data disks" "^dd if=/dev/zero of=$S/root/dev/ssd/flaminio-data bs=1M count=1 oflag=direct conv=notrunc status=none$"
 called "the data disks" "^dd if=/dev/zero of=$S/root/dev/ssd/flaminio-data bs=1M count=1 seek=1023 "
 [[ $(cat "$S/out") == "$S/root/dev/ssd/flaminio-data blank" ]] || fail "the data disks: printed '$(cat "$S/out")'"
@@ -275,6 +289,48 @@ echo "$S/dev/sdc ssd" >"$S/pvs"
 phys disk
 refused "a volume group elsewhere" "is not on"
 not_called "a volume group elsewhere" '^(lvcreate|vgcreate) '
+# An existing volume (79-U7b-P-17): phys-up's (tagged) is used; an untagged one only if blank,
+# then tagged; another size, never.
+lv_case() { # TAGS [DATA-AT-START]
+    fresh
+    mkdir -p "$S/root/dev/md" "$S/root/dev/ssd" && : >"$S/root/dev/md/ssd"
+    printf '%s\n' "$S/dev/sda" "$S/dev/sdb" >"$S/md-members"
+    echo "ARRAY /dev/md/ssd metadata=1.2 name=host:ssd UUID=0a1b2c3d:00000000:00000000:00000001" >"$S/root/etc/mdadm/mdadm.conf"
+    touch "$S/vg-exists" "$S/lv-exists"
+    readlink -f "$S/root/dev/md/ssd" | sed 's/$/ ssd/' >"$S/pvs"
+    echo $((1 << 30)) >"$S/lv-size"
+    truncate -s $((1 << 30)) "$S/root/dev/ssd/flaminio-data"
+    [[ -z $1 ]] || echo "$1" >"$S/lv-tags"
+    [[ -z ${2:-} ]] || printf 'x' | /bin/dd of="$S/root/dev/ssd/flaminio-data" conv=notrunc status=none
+}
+lv_case flaminio-lab-phys
+phys disk
+ok "a tagged volume"
+not_called "a tagged volume" '^(lvchange|lvcreate|dd if=/dev/zero)'
+lv_case ""
+phys disk
+ok "an untagged blank volume"
+called "an untagged blank volume" '^lvchange --addtag flaminio-lab-phys ssd/flaminio-data$'
+not_called "an untagged blank volume" '^(lvcreate|dd if=/dev/zero)'
+lv_case "" used
+phys disk
+refused "an untagged volume with data" "is not phys-up's (no tag flaminio-lab-phys) and is not blank"
+not_called "an untagged volume with data" '^(lvchange|lvcreate|dd if=/dev/zero)'
+lv_case other-tag
+touch "$S/blkid-flaminio-data"
+phys disk
+refused "a volume of another tag with a signature" "is not blank"
+lv_case flaminio-lab-phys
+echo $((2 << 30)) >"$S/lv-size"
+phys disk
+refused "a volume of another size" "exists with another size"
+not_called "a volume of another size" '^(lvchange|lvcreate|dd if=/dev/zero)'
+# Created, but its path is not a block device: never written.
+fresh
+touch "$S/not-block"
+phys disk
+refused "a new volume that is not a block device" "is not a block device"
+not_called "a new volume that is not a block device" '^dd if=/dev/zero'
 
 # --- The image file (file) ---
 
@@ -290,13 +346,14 @@ f=$S/root/var/lib/flaminio-lab/data.img
 [[ $(cat "$f.flaminio" 2>/dev/null) == "inode $(stat -c %i "$f") size $((1 << 30))" ]] || fail "the image file's marker: $(cat "$f.flaminio" 2>&1)"
 grep -qxF "ExecStart=/usr/sbin/losetup --find --nooverlap --direct-io=on /var/lib/flaminio-lab/data.img" \
     "$S/root/etc/systemd/system/flaminio-data-loop.service" 2>/dev/null || fail "the loop unit's ExecStart"
-called "the image file" '^systemctl enable --quiet flaminio-data-loop.service$'
+called "the image file" '^systemctl enable --now --quiet flaminio-data-loop.service$'
+called "the image file" '^systemctl daemon-reload$'
 [[ $(cat "$S/out") == "/dev/loop7 blank" ]] || fail "the image file: printed '$(cat "$S/out")'"
 not_called "the image file" '^(mdadm|wipefs|pvcreate|vgcreate|lvcreate) '
 : >"$S/calls"
 phys disk DATA_MODE=file
 ok "the image file again"
-not_called "the image file again" '^fallocate '
+not_called "the image file again" '^(fallocate|systemctl daemon-reload)'
 # Not ours: no marker, or another file.
 fresh
 mkdir -p "$S/root/var/lib/flaminio-lab"
@@ -342,7 +399,7 @@ EOF
 }
 fresh
 c=$S/root/etc/flaminio/clock-contract.json
-phys clock-contract
+phys clock-contract CLOCK_ATTESTATION=
 refused "no attestation" "CLOCK_ATTESTATION=user-2026-12-11"
 [[ ! -e $c ]] || fail "no attestation: a contract was written"
 not_called "no attestation" '^flaminio-io '
@@ -404,20 +461,39 @@ grep -qxF "    - {name: node-labels, value: flaminio.io/storage=true}" "$j" 2>/d
 if [[ $(grep -c ignorePreflightErrors "$j" 2>/dev/null) != 1 ]] || ! grep -qxF "  ignorePreflightErrors: [Swap]" "$j"; then
     fail "the join: ignorePreflightErrors $(grep ignorePreflightErrors "$j" 2>&1)"
 fi
-[[ $(cat "$S/root/etc/kubernetes/flaminio-patches/kubeletconfiguration+merge.json" 2>/dev/null) == '{"failSwapOn":false,"memorySwap":{"swapBehavior":"NoSwap"}}' ]] ||
-    fail "the join: the kubelet's swap patch"
+[[ $(cat "$S/root/etc/kubernetes/flaminio-patches/kubeletconfiguration+merge.json" 2>/dev/null) == '{"address":"10.77.0.6","failSwapOn":false,"memorySwap":{"swapBehavior":"NoSwap"}}' ]] ||
+    fail "the join: the kubelet's patch (overlay address, swap)"
 grep -qxF "    token: abcdef.0123456789abcdef" "$j" || fail "the join: token"
 grep -q 'abcdef' "$S/calls" && fail "the join: the token on a command line"
 not_called "the join" '^(swapoff|docker) '
 stub dpkg-query 'exit 1'
-# The install: br_netfilter, never swapoff (it stops at the kubelet check, past every host change).
+# The install: br_netfilter, never swapoff (it stops at the kubelet check, past every host
+# change). The marker names the packages it installs (none installed before here).
 fresh
 mkdir -p "$S/root/var/lib/kubelet"
 phys k8s-install
 called "k8s-install" '^modprobe br_netfilter$'
+called "k8s-install" "^sysctl --quiet -p $S/root/etc/sysctl.d/90-flaminio-k8s.conf$"
 not_called "k8s-install" '^swapoff'
 [[ $(cat "$S/root/etc/modules-load.d/flaminio-k8s.conf" 2>/dev/null) == br_netfilter ]] || fail "k8s-install: modules-load file"
-[[ -e $S/root/var/lib/flaminio-lab/k8s ]] || fail "k8s-install: no ownership marker"
+[[ $(cat "$S/root/var/lib/flaminio-lab/k8s" 2>/dev/null) == "$(printf 'package %s\n' kubeadm kubelet kubectl cri-tools kubernetes-cni)" ]] ||
+    fail "k8s-install: the marker: $(cat "$S/root/var/lib/flaminio-lab/k8s" 2>&1)"
+grep -q 'before: br_netfilter absent' "$S/err" || fail "k8s-install: the bridge settings before not logged"
+grep -q 'after: br_netfilter' "$S/err" || fail "k8s-install: the bridge settings after not logged"
+# Again, the module loaded and the settings on: neither loaded nor applied again; packages
+# installed by someone else (kubernetes-cni here) never recorded.
+: >"$S/calls"
+mkdir -p "$S/sys/module/br_netfilter" "$S/proc/sys/net/bridge"
+echo 1 >"$S/proc/sys/net/bridge/bridge-nf-call-iptables"
+echo 1 >"$S/proc/sys/net/bridge/bridge-nf-call-ip6tables"
+phys k8s-install
+not_called "k8s-install again" '^(modprobe|sysctl) '
+fresh
+mkdir -p "$S/root/var/lib/kubelet"
+stub dpkg-query '[[ $4 != kubernetes-cni ]] || { echo "ii "; exit 0; }; exit 1'
+phys k8s-install
+grep -q 'kubernetes-cni' "$S/root/var/lib/flaminio-lab/k8s" && fail "k8s-install: a package installed before recorded as its"
+stub dpkg-query 'exit 1'
 # The separate containerd: its own root, state, socket and runc; NRI off; Docker's untouched.
 fresh
 mkdir -p "$S/root/opt/flaminio-k8s/bin"
@@ -430,12 +506,36 @@ ok "containerd"
 cfg=$S/root/etc/flaminio-containerd/config.toml
 for line in "root = \"$S/root/var/lib/flaminio-containerd\"" "state = \"$S/root/run/flaminio-containerd\"" \
     "  address = \"$S/root/run/flaminio-containerd/containerd.sock\"" "  BinaryName = \"$S/root/opt/flaminio-k8s/bin/runc\"" \
-    "  SystemdCgroup = true" "  disable = true" "  path = \"$S/root/opt/flaminio-k8s/containerd-opt\""; do
+    "  SystemdCgroup = true" "  disable = true" "  path = \"$S/root/opt/flaminio-k8s/containerd-opt\"" \
+    "  Root = \"$S/root/run/flaminio-containerd/runc\""; do
     grep -qxF -- "$line" "$cfg" 2>/dev/null || fail "containerd's configuration: no line '$line'"
 done
 grep -qxF "ExecStart=$S/root/opt/flaminio-k8s/bin/containerd --config $cfg" "$S/root/etc/systemd/system/flaminio-containerd.service" ||
     fail "containerd's unit: ExecStart"
 called "containerd" '^systemctl restart flaminio-containerd.service$'
+# No path of Docker's containerd in its configuration or unit: /run/containerd's only use is the
+# shims' sockets containerd itself places in /run/containerd/s (79-U7b-P-5), never named here.
+grep -nE '/(etc|run|var/lib)/containerd([/"]|$)|/usr/bin/containerd' "$cfg" "$S/root/etc/systemd/system/flaminio-containerd.service" &&
+    fail "containerd's configuration or unit names Docker's containerd (above)"
+# Again, nothing changed: not restarted, only started if it is not.
+: >"$S/calls"
+phys containerd
+ok "containerd again"
+not_called "containerd again" '^systemctl (restart|daemon-reload)'
+called "containerd again" '^systemctl enable --now --quiet flaminio-containerd.service$'
+# Only its configuration changed: restarted.
+echo '# an older one' >"$cfg"
+: >"$S/calls"
+phys containerd
+ok "containerd, another configuration"
+called "containerd, another configuration" '^systemctl restart flaminio-containerd.service$'
+# A configuration that cannot be written stops the step; it is not taken for an unchanged one.
+rm -f "$cfg"
+echo "$cfg" >"$S/install-fails"
+: >"$S/calls"
+phys containerd
+refused "containerd, an unwritable configuration" "writing $cfg failed"
+not_called "containerd, an unwritable configuration" '^systemctl '
 
 # --- The uninstall ---
 
@@ -461,12 +561,22 @@ EOF
 uninstall_case() {
     fresh
     mkdir -p "$S/root/etc/kubernetes" "$S/root/var/lib/kubelet" "$S/root/etc/wireguard" "$S/root/var/lib/flaminio-lab"
+    mkdir -p "$S/root/etc/cni/net.d" "$S/root/var/lib/cni/networks/cbr0" "$S/root/var/lib/cni/networks/other" "$S/root/var/lib/cni/results"
+    mkdir -p "$S/root/opt/flaminio-k8s/bin" "$S/root/etc/flaminio-containerd" "$S/root/var/lib/flaminio-containerd/x"
+    : >"$S/root/etc/cni/net.d/10-flannel.conflist"
+    : >"$S/root/etc/cni/net.d/20-other.conflist"
+    : >"$S/root/var/lib/cni/results/cbr0-abc-eth0"
+    : >"$S/root/var/lib/cni/results/other-abc-eth0"
+    printf 'package kubeadm\npackage kubelet\n' >"$S/root/var/lib/flaminio-lab/k8s"
     printf '%s\n[Interface]\n' "# flaminio-lab overlay (scripts/lab.sh mesh up)" >"$S/root/etc/wireguard/wg0.conf"
     cp "$t/bin/kubeadm" "$S/kubeadm-bin"
     ipt_filter >"$S/ipt-filter"
     touch "$S/lv-exists"
+    echo flaminio-lab-phys >"$S/lv-tags"
     echo $((1 << 30)) >"$S/lv-size"
 }
+# dpkg-query: every package installed.
+stub dpkg-query 'for p in "${@:4}"; do echo "ii $p"; done'
 uninstall_case
 phys uninstall
 ok "the uninstall"
@@ -476,12 +586,47 @@ not_called "the uninstall" '^(mdadm|vgremove|pvremove|wipefs|update-initramfs|sw
 not_called "the uninstall" '(/etc/containerd|/run/containerd([/ ]|$)|/var/lib/containerd|[ /]containerd\.service|/usr/bin/containerd)'
 not_called "the uninstall" '^systemctl .*docker'
 [[ ! -e $S/root/etc/wireguard/wg0.conf ]] || fail "the uninstall: the lab's wg0.conf stays"
-# iptables: Kubernetes' and flannel's rules and chains only.
-dels=$(grep '^iptables -t filter -D ' "$S/calls" | sed 's/^iptables -t filter -D //')
+# The packages it installed only (its marker), with needrestart suspended.
+called "the uninstall" '^apt-get purge -y -qq kubeadm kubelet -o DPkg::Lock::Timeout=600$'
+grep -qE '^sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get purge' "$S/calls" || fail "the uninstall: purge without NEEDRESTART_SUSPEND"
+# flannel's CNI files only.
+[[ ! -e $S/root/etc/cni/net.d/10-flannel.conflist && -e $S/root/etc/cni/net.d/20-other.conflist ]] ||
+    fail "the uninstall: /etc/cni/net.d not flannel's file alone"
+[[ ! -e $S/root/var/lib/cni/networks/cbr0 && -e $S/root/var/lib/cni/networks/other &&
+    ! -e $S/root/var/lib/cni/results/cbr0-abc-eth0 && -e $S/root/var/lib/cni/results/other-abc-eth0 ]] ||
+    fail "the uninstall: /var/lib/cni not flannel's state alone"
+[[ ! -e $S/root/opt/flaminio-k8s && ! -e $S/root/var/lib/flaminio-containerd ]] || fail "the uninstall: the separate containerd stays"
+# Every recursive removal stays on its file system.
+grep -E '^rm -[a-z]*r' "$S/calls" | grep -v -- '--one-file-system' && fail "the uninstall: a recursive rm without --one-file-system (above)"
+# iptables: Kubernetes' and flannel's rules and chains only, waiting for the xtables lock.
+dels=$(grep '^iptables -w -t filter -D ' "$S/calls" | sed 's/^iptables -w -t filter -D //')
 want=$'INPUT -m comment --comment kubernetes health check service ports -j KUBE-NODEPORTS\nFORWARD -m comment --comment kubernetes forwarding rules -j KUBE-FORWARD\nFORWARD -m comment --comment flanneld forward -j FLANNEL-FWD'
 [[ $dels == "$want" ]] || fail "the uninstall's iptables deletions: $(tr '\n' ';' <<<"$dels")"
-[[ $(grep -cE '^iptables -t filter -[FX] (KUBE-FORWARD|KUBE-SERVICES|FLANNEL-FWD)$' "$S/calls") == 6 &&
-    $(grep -cE '^iptables -t filter -[FX] ' "$S/calls") == 6 ]] || fail "the uninstall's iptables chains: $(grep -E '^iptables -t filter -[FX]' "$S/calls" | tr '\n' ';')"
+[[ $(grep -cE '^iptables -w -t filter -[FX] (KUBE-FORWARD|KUBE-SERVICES|FLANNEL-FWD)$' "$S/calls") == 6 &&
+    $(grep -cE '^iptables (-w )?-t filter -[FX] ' "$S/calls") == 6 ]] || fail "the uninstall's iptables chains: $(grep -E '^iptables (-w )?-t filter -[FX]' "$S/calls" | tr '\n' ';')"
+grep -E '^iptables -t ' "$S/calls" && fail "the uninstall: iptables without -w (above)"
+# Kubernetes without the marker: refused, nothing removed.
+uninstall_case
+rm -f "$S/root/var/lib/flaminio-lab/k8s"
+phys uninstall
+refused "the uninstall of a foreign Kubernetes" "not by phys-up"
+not_called "the uninstall of a foreign Kubernetes" '^(kubeadm|apt-get|apt-mark|iptables -w -t [a-z]+ -[DFX]|lvremove|rm|systemctl disable|ip link delete) '
+# No Kubernetes and no marker (a run that stopped before k8s-install): the rest goes, nothing of
+# Kubernetes is touched.
+uninstall_case
+rm -rf "$S/root/var/lib/flaminio-lab/k8s" "$S/root/etc/kubernetes" "$S/root/var/lib/kubelet"
+phys uninstall
+ok "the uninstall without Kubernetes"
+not_called "the uninstall without Kubernetes" '^(kubeadm|apt-get|apt-mark|iptables|ip link delete) '
+[[ -e $S/root/etc/cni/net.d/10-flannel.conflist ]] || fail "the uninstall without Kubernetes: flannel's file removed"
+called "the uninstall without Kubernetes" '^lvremove -y ssd/flaminio-data$'
+stub dpkg-query 'exit 1'
+# A volume without phys-up's tag stays.
+uninstall_case
+rm -f "$S/lv-tags"
+phys uninstall
+refused "the uninstall of an untagged volume" "no tag flaminio-lab-phys"
+not_called "the uninstall of an untagged volume" '^lvremove '
 # Refusals, before anything is removed.
 uninstall_case
 echo "/dev/ublkb3 / $S/root/var/lib/kubelet/pods/x" >"$S/mounts"
@@ -525,6 +670,11 @@ refused "the uninstall of a foreign image file" "left in place"
 fresh
 phys preflight
 ok "preflight"
+grep -q 'br_netfilter absent, bridge-nf-call-iptables absent' "$S/err" || fail "preflight: the bridge settings not logged"
+# The attestation first, before anything (79-U7b-P-19).
+fresh
+phys preflight CLOCK_ATTESTATION=
+refused "preflight without the attestation" "CLOCK_ATTESTATION=user-2026-12-11"
 fresh
 mkdir -p "$S/root/etc/wireguard" && printf '[Interface]\n' >"$S/root/etc/wireguard/wg0.conf"
 phys preflight
@@ -547,13 +697,74 @@ refused "preflight on a VM" "only a physical host"
 fresh
 mkdir -p "$S/home/.flaminio-lab"
 echo binary >"$S/home/.flaminio-lab/flaminio-io"
+rm -f "$S/root/opt/flaminio/bin/flaminio-io"
 phys io-install IO_SHA256="$(printf '%064d' 3)"
 refused "io-install of another binary" "is not the binary lab.sh built"
-not_called "io-install of another binary" '^install .*flaminio-io'
+[[ ! -e $S/root/opt/flaminio/bin/flaminio-io && ! -e $S/root/opt/flaminio/bin/flaminio-io.new ]] ||
+    fail "io-install of another binary: installed, or its copy left"
+not_called "io-install of another binary" '^mv '
+# The hash is the root-owned copy's: a source changed after the copy is not what is checked.
+fresh
+mkdir -p "$S/home/.flaminio-lab"
+echo binary >"$S/home/.flaminio-lab/flaminio-io"
+rm -f "$S/root/opt/flaminio/bin/flaminio-io"
+phys io-install IO_SHA256="$(sha256sum <"$S/home/.flaminio-lab/flaminio-io" | cut -d' ' -f1)"
+ok "io-install"
+[[ $(cat "$S/root/opt/flaminio/bin/flaminio-io" 2>/dev/null) == binary ]] || fail "io-install: not installed"
+called "io-install" "^sudo sha256sum $S/root/opt/flaminio/bin/flaminio-io.new$"
 
-# Docker is only ever read: across every case above, docker ran for nothing, and no command
-# named Docker's containerd, its unit or crictl's system configuration.
-grep -h '^docker ' "$t"/case.*/calls >/dev/null 2>&1 && fail "docker was called outside docker-snapshot"
+# --- firewall: the overlay port from the other server only ---
+
+fresh
+phys firewall OTHER_IP=147.52.71.226 WG_PORT=51830
+ok "firewall"
+[[ $(grep '^ufw ' "$S/calls") == "ufw allow in on wg0 comment flaminio-lab overlay
+ufw allow proto udp from 147.52.71.226 to any port 51830 comment flaminio-lab overlay" ]] || fail "firewall: $(grep '^ufw ' "$S/calls" | tr '\n' ';')"
+for bad in "OTHER_IP=any WG_PORT=51830" "OTHER_IP=0.0.0.0/0 WG_PORT=51830" "OTHER_IP=147.52.71.226 WG_PORT=x"; do
+    fresh
+    # shellcheck disable=SC2086 # two words on purpose
+    phys firewall $bad
+    refused "firewall $bad" "invalid OTHER_IP or WG_PORT"
+    not_called "firewall $bad" '^ufw '
+done
+
+# --- docker-ports and host-facts: read-only ---
+
+fresh
+stub docker 'echo "docker $*" >>"$STATE/docker"; [[ $1 == ps ]] && printf "%s\n" "gymreel-db-1	127.0.0.1:5432->5432/tcp" "gymreel-web-1	0.0.0.0:80->80/tcp, [::]:80->80/tcp, 10.0.0.1:81->81/tcp, 0.0.0.0:53->53/udp" "job-1	"'
+touch "$S/open-5432" "$S/open-80"
+phys docker-ports
+ok "docker-ports"
+[[ $(cat "$S/out") == "gymreel-db-1 127.0.0.1:5432 open
+gymreel-web-1 0.0.0.0:80 open
+gymreel-web-1 [::]:80 open" ]] || fail "docker-ports: $(tr '\n' ';' <"$S/out")"
+called "docker-ports" '^timeout 2 bash -c .* _ 127\.0\.0\.1 5432$'
+called "docker-ports" '^timeout 2 bash -c .* _ ::1 80$'
+[[ $(cut -d' ' -f2 "$S/docker" | sort -u) == ps ]] || fail "docker-ports ran: $(tr '\n' ';' <"$S/docker")"
+rm -f "$S/open-80"
+phys docker-ports
+grep -qx 'gymreel-web-1 0.0.0.0:80 closed' "$S/out" || fail "docker-ports: a closed port: $(tr '\n' ';' <"$S/out")"
+stub docker '[[ $1 == ps ]] && printf "%s\t%s\n" range-1 "0.0.0.0:8000-8002->8000-8002/tcp"'
+phys docker-ports
+[[ $(cat "$S/out") == "$(printf 'range-1 0.0.0.0:%s closed\n' 8000 8001 8002)" ]] || fail "docker-ports: a range: $(tr '\n' ';' <"$S/out")"
+stub docker ':'
+fresh
+mkdir -p "$S/proc/sys/net/netfilter" "$S/proc/sys/net/ipv4/conf/all"
+echo 0 >"$S/proc/sys/net/ipv4/conf/all/route_localnet"
+echo 262144 >"$S/proc/sys/net/netfilter/nf_conntrack_max"
+phys host-facts
+ok "host-facts"
+[[ $(cat "$S/out") == "net/ipv4/conf/all/route_localnet=0
+net/netfilter/nf_conntrack_max=262144
+net/netfilter/nf_conntrack_tcp_timeout_established=absent
+net/netfilter/nf_conntrack_tcp_timeout_close_wait=absent
+net/bridge/bridge-nf-call-iptables=absent
+net/bridge/bridge-nf-call-ip6tables=absent
+br_netfilter=absent" ]] || fail "host-facts: $(tr '\n' ';' <"$S/out")"
+
+# Docker is only ever read: across every case above, docker ran only to list (ps, inspect), and
+# no command named Docker's containerd, its unit or crictl's system configuration.
+grep -hE '^docker ' "$t"/case.*/calls | grep -vE '^docker (ps|inspect) ' && fail "docker was called to change something (above)"
 grep -hE '(/etc/containerd|/run/containerd([/ ]|$)|/var/lib/containerd|[ /]containerd\.service|/usr/bin/containerd|/etc/crictl)' "$t"/case.*/calls &&
     fail "a command named Docker's containerd (above)"
 fresh
@@ -599,28 +810,53 @@ stub docker ':'
         cat "$snaps.$n"
     }
     step() { echo ran >>"$t/step"; }
-    guarded() { # SNAPSHOT-AFTER CMD...
+    # guarded SNAPSHOT-AFTER CMD...: phys_guarded as lab.sh calls it, a plain command (in a
+    # condition it refuses); its status in $grc.
+    grc=0
+    guarded() {
         rm -f "$snaps".* "$t/step"
         printf '%s\n' "$snap_a" >"$snaps.1"
         printf '%s\n' "$1" >"$snaps.2"
         shift
         (phys_guarded "$PHYS_B" "a step" "$@") 2>"$t/guard.err"
+        grc=$?
     }
-    guarded "$snap_a" step || fail "phys_guarded: an unchanged app stopped the step"
+    guarded "$snap_a" step
+    ((grc == 0)) || fail "phys_guarded: an unchanged app stopped the step"
     [[ $(cat "$t/step" 2>/dev/null) == ran ]] || fail "phys_guarded: the step did not run"
     [[ $(cat "$snaps.n") == 2 ]] || fail "phys_guarded: $(cat "$snaps.n") snapshots, not 2"
     guarded "/gymreel-api-1 id1 running 2026-12-11T09:00:00Z 0
-/gymreel-db-1 id2 running 2026-12-01T00:00:00Z 0" step && fail "phys_guarded: a restart passed"
+/gymreel-db-1 id2 running 2026-12-01T00:00:00Z 0" step
+    ((grc != 0)) || fail "phys_guarded: a restart passed"
     grep -q 'stopped or restarted' "$t/guard.err" || fail "phys_guarded: no restart message: $(tail -1 "$t/guard.err")"
-    guarded "$snap_a" false && fail "phys_guarded: a failing step passed"
+    guarded "$snap_a" false
+    ((grc != 0)) || fail "phys_guarded: a failing step passed"
+    # A step whose first command fails stops there (errexit in the step).
+    twostep() {
+        false
+        echo ran >>"$t/step"
+    }
+    guarded "$snap_a" twostep
+    if ((grc == 0)) || [[ -e $t/step ]]; then fail "phys_guarded: a step went on after a failing command"; fi
     rm -f "$snaps".* "$t/step"
     echo "/x-1 id5 running 2026-12-01T00:00:00Z 0" >"$snaps.1"
-    (phys_guarded "$PHYS_B" "a step" step) 2>/dev/null && fail "phys_guarded: ran without rhythm-backup's app"
+    (phys_guarded "$PHYS_B" "a step" step) 2>"$t/guard.err"
+    grc=$?
+    ((grc != 0)) || fail "phys_guarded: ran without rhythm-backup's app"
+    grep -q "no running Docker container matches 'gymreel'" "$t/guard.err" || fail "phys_guarded: no guard message: $(tail -1 "$t/guard.err")"
     [[ ! -e $t/step ]] || fail "phys_guarded: the step ran without rhythm-backup's app"
     # A die in the step ends the step only: the guard still checks afterwards.
     guarded "/gymreel-api-1 id1 running 2026-12-11T09:00:00Z 0
-/gymreel-db-1 id2 running 2026-12-01T00:00:00Z 0" die "the step died" && fail "phys_guarded: a dying step passed"
+/gymreel-db-1 id2 running 2026-12-01T00:00:00Z 0" die "the step died"
+    ((grc != 0)) || fail "phys_guarded: a dying step passed"
     grep -q 'stopped or restarted' "$t/guard.err" || fail "phys_guarded: no check after a dying step"
+    # In a condition, where errexit would be ignored in the step: refused, nothing run.
+    rm -f "$snaps".* "$t/step"
+    printf '%s\n' "$snap_a" >"$snaps.1"
+    printf '%s\n' "$snap_a" >"$snaps.2"
+    if (phys_guarded "$PHYS_B" "a step" step) 2>"$t/guard.err"; then fail "phys_guarded: ran in a condition"; fi
+    [[ ! -e $t/step && ! -e $snaps.n ]] || fail "phys_guarded: in a condition, the step or a snapshot ran"
+    grep -q 'runs in a condition' "$t/guard.err" || fail "phys_guarded: no message in a condition: $(tail -1 "$t/guard.err")"
     # run_on_phys: common.sh, kubeadm.sh's functions, then phys-node.sh; other scripts after
     # common.sh alone.
     phys_ssh() { cat >"$t/sent"; }
@@ -637,7 +873,10 @@ stub docker ':'
     [[ ${#d[@]} == 2 && ${d[0]} == /dev/disk/by-id/* && ${d[1]} == /dev/disk/by-id/* && ${d[0]} != "${d[1]}" ]] ||
         fail "lab.conf's PHYS_B_MD_DISKS: '$PHYS_B_MD_DISKS'"
     exit "$failed"
-) || fail "the lib.sh checks (above)"
+)
+# Plain, not `( ... ) || fail`: errexit must work in it, as in lab.sh.
+rc=$?
+((rc == 0)) || fail "the lib.sh checks (above)"
 
 # --- lab.sh: the overlay mark, the CSI test's nodes ---
 
@@ -691,7 +930,241 @@ EOF
     [[ $(grep -A1 -xF "      terminationGracePeriodSeconds: 5" <<<"$m" | tail -1) == "      affinity:" ]] ||
         fail "csi_test_manifest: the affinity is not in the pod spec"
     exit "$failed"
-) || fail "the lab.sh checks (above)"
+)
+rc=$?
+((rc == 0)) || fail "the lab.sh checks (above)"
+
+# --- lab.sh: phys up and down, whole, with the servers, VMs and cluster stubbed ---
+
+# phys_up, phys_down and everything they call on a server run as they are, the real phys_guarded
+# included; each call that leaves the workstation is recorded as "[GUARDS] CALL", GUARDS being
+# the servers whose phys_guarded it runs in. $w holds the case's state:
+#   snap.NODE, facts.NODE, ports.NODE  what docker-snapshot, host-facts and docker-ports print
+#   after.KIND.NODE                    what they print instead once a call matching switch ran
+#                                      (by default, the last check of the Node's start)
+# labrun SETUP CMD...: exit status in $rc, calls in $w/calls, messages in $w/err.
+command -v jq >/dev/null || fail "needs jq"
+labrun() {
+    w=$(mktemp -d "$t/lab.XXXXXX")
+    : >"$w/calls"
+    printf '%s\n' "/vm-helper id0 running 2026-12-01T00:00:00Z 0" >"$w/snap.rhythm"
+    printf '%s\n' "/gymreel-api-1 id1 running 2026-12-01T00:00:00Z 0" >"$w/snap.rhythm-backup"
+    local n
+    for n in rhythm rhythm-backup; do
+        printf '%s\n' net/ipv4/conf/all/route_localnet=0 net/netfilter/nf_conntrack_max=262144 \
+            net/netfilter/nf_conntrack_tcp_timeout_established=432000 net/netfilter/nf_conntrack_tcp_timeout_close_wait=60 \
+            net/bridge/bridge-nf-call-iptables=absent net/bridge/bridge-nf-call-ip6tables=absent br_netfilter=absent >"$w/facts.$n"
+        printf '%s\n' "app-1 127.0.0.1:5432 open" "app-1 0.0.0.0:80 open" "app-2 0.0.0.0:81 closed" >"$w/ports.$n"
+    done
+    echo '{}' >"$w/tombstones"
+    echo '{}' >"$w/volumes"
+    echo app=flannel >"$w/switch"
+    eval "$1"
+    shift
+    # shellcheck disable=SC2030,SC2031 # this subshell's own state directory
+    (
+        export LOCAL_STATE_DIR=$w/state
+        # shellcheck source=../lib.sh
+        source "$here/lib.sh"
+        for f in $(sed -n 's/^\(phys_[a-z_]*\)() {.*/\1/p' "$SCRIPTS/lab.sh") valid_id sha256; do
+            # shellcheck source=/dev/null
+            source <(awk -v f="$f() {" '
+                index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
+                on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh")
+        done
+        # shellcheck source=/dev/null
+        source <(declare -f phys_guarded | sed '1s/phys_guarded/real_guarded/')
+        GUARDS=
+        phys_guarded() {
+            local GUARDS="${GUARDS:+$GUARDS }$1"
+            real_guarded "$@"
+        }
+        record() {
+            echo "[$GUARDS] $*" >>"$w/calls"
+            [[ "[$GUARDS] $*" != *"$(cat "$w/switch")"* ]] || touch "$w/switched"
+        }
+        # What a read-only command prints: KIND NODE.
+        answer() { if [[ -e $w/switched && -e $w/after.$1.$2 ]]; then cat "$w/after.$1.$2"; else cat "$w/$1.$2"; fi; }
+        phys_sh() {
+            record "phys_sh $*"
+            [[ ! -e $w/fails.$2.$1 ]] || return 1
+            case $2 in
+                docker-snapshot) answer snap "$1" ;;
+                host-facts) answer facts "$1" ;;
+                docker-ports) answer ports "$1" ;;
+                disk-path) echo "/dev/ssd/flaminio-data blank" ;;
+            esac
+        }
+        phys_ssh() {
+            record "phys_ssh $*"
+            [[ $2 != *"docker run"* ]] || { cat >/dev/null; printf '\177ELF'; }
+        }
+        run_on_phys() { record "run_on_phys $1 ${2##*/} ${*:3}"; }
+        run_on_vm() {
+            record "run_on_vm $1 ${2##*/} ${*:3}"
+            [[ $3 != token ]] || echo "abcdef.0123456789abcdef sha256:$(printf '%064d' 7)"
+        }
+        vssh() { record "vssh $*"; [[ ! -e $w/ping-fails || $2 != *"$(cat "$w/ping-fails")"* ]]; }
+        kubectl_w() {
+            record "kubectl_w $*"
+            case "$*" in
+                *conditions*) echo True ;;
+                *"k8s-app=kube-proxy"*) echo Running ;;
+                *"app=flannel"*) echo Running ;;
+            esac
+        }
+        metactl() {
+            record "metactl ${*:3}"
+            case $3 in
+                tombstones | volumes) cat "$w/$3" ;;
+                get) cat "$w/get.$4" ;;
+            esac
+        }
+        cmd_mesh() { record "cmd_mesh $*"; }
+        cmd_k8s() { record "cmd_k8s $*"; }
+        put_file() { record "put_file $1 $2"; }
+        issue() { record "issue $1 $2"; }
+        node_env() { echo "FORMAT=${FORMAT:-}"; }
+        git() { record "git $*"; }
+        tar() { cat >/dev/null; }
+        sleep() { :; }
+        mkdir -p "$LOCAL_STATE_DIR/pki/flaminio"
+        : >"$LOCAL_STATE_DIR/pki/flaminio/ca.crt"
+        : >"$LOCAL_STATE_DIR/pki/token.key.pub"
+        TRUST_DOMAIN=${TRUST_DOMAIN:-lab}
+        set -e
+        "$@"
+    ) >"$w/out" 2>"$w/err"
+    rc=$?
+}
+# Every call that can change a server ran in that server's phys_guarded; the list of what may
+# run outside one is closed (read-only commands).
+all_guarded() { # WHAT
+    local g call n bad=
+    while IFS= read -r call; do
+        g=${call%%]*} g=" ${g#[} " call=${call#*] }
+        read -r -a n <<<"$call"
+        [[ ! $call =~ ^phys_sh\ [a-z-]+\ (preflight|docker-snapshot|docker-ports|host-facts|disk-path|mounts|status)( |$) ]] || continue
+        case $call in
+            "phys_ssh "*" systemctl is-active --quiet flaminio-node") continue ;;
+            "phys_sh "* | "phys_ssh "* | "run_on_phys "* | "put_file "* | "issue "*) ;;
+            "kubectl_w -n kube-"*" spec.nodeName="*) n=(x "${call#*spec.nodeName=}") && n[1]=${n[1]%% *} ;;
+            *) continue ;;
+        esac
+        [[ $g == *" ${n[1]} "* ]] || bad+="$call;"
+    done <"$w/calls"
+    [[ -z $bad ]] || fail "$1: outside its server's phys_guarded: $bad"
+}
+changed_nothing() { # WHAT
+    grep -vE '^\[\] (phys_sh [a-z-]+ (preflight|docker-snapshot|docker-ports|host-facts|mounts)|metactl|vssh [a-z-]+ ping|kubectl_w get )' "$w/calls" | grep . &&
+        fail "$1: changed something (above)"
+}
+lab_refused() { # WHAT MESSAGE-PART
+    ((rc != 0)) || fail "$1: exit 0, want a refusal"
+    grep -qF -- "$2" "$w/err" || fail "$1: no '$2': $(tail -1 "$w/err")"
+}
+line_of() { grep -nE -- "$1" "$w/calls" | head -1 | cut -d: -f1 | grep . || echo 0; }
+att='export CLOCK_ATTESTATION=user-2026-12-11'
+
+labrun "$att" phys_up rhythm rhythm-backup
+((rc == 0)) || fail "phys up: exit $rc: $(tail -2 "$w/err" | tr '\n' ';')"
+all_guarded "phys up"
+for n in rhythm rhythm-backup; do
+    for a in disk containerd k8s-install io-install clock-contract join; do
+        grep -qE "^\[[a-z -]+\] phys_sh $n $a( |$)" "$w/calls" || fail "phys up: no $a on $n"
+    done
+    grep -qE "^\[$n\] run_on_phys $n node.sh up$" "$w/calls" || fail "phys up: no node start on $n"
+    [[ -e $w/state/phys/$n/member && -e $w/state/phys/$n/joined ]] || fail "phys up: $n's markers"
+    grep -q "$n: published on loopback: app-1 127.0.0.1:5432 open" "$w/err" || fail "phys up: $n's loopback ports not logged"
+    grep -q 'final$' "$w/state/phys/$n/docker.log" || fail "phys up: no final snapshot of $n"
+done
+# Both preflights before any change; kube-proxy's configuration before any join; the first
+# server checked whole before the second joins; a final snapshot after the last step.
+first=$(line_of 'cmd_k8s kube-proxy|docker run|phys_sh [a-z-]+ disk ')
+(($(line_of 'phys_sh rhythm-backup preflight') > 0 && $(line_of 'phys_sh rhythm-backup host-facts') < first)) || fail "phys up: a change before every server's read-only checks"
+(($(line_of 'cmd_k8s kube-proxy') > 0 && $(line_of 'cmd_k8s kube-proxy') < $(line_of 'phys_sh rhythm join'))) || fail "phys up: kube-proxy not configured before the first join"
+facts=$(grep -nE '^\[\] phys_sh rhythm host-facts' "$w/calls" | cut -d: -f1 | sed -n 2p)
+((${facts:-999999} < $(line_of 'phys_sh rhythm-backup join'))) || fail "phys up: rhythm not checked before rhythm-backup joins"
+last=$(grep -nE 'run_on_phys rhythm-backup node.sh up' "$w/calls" | tail -1 | cut -d: -f1)
+(($(grep -nE '^\[\] phys_sh rhythm-backup docker-snapshot' "$w/calls" | tail -1 | cut -d: -f1) > last)) || fail "phys up: no snapshot after the last step"
+# The build: bounded, on rhythm alone, from the tracked files only.
+[[ $(grep -c 'docker run' "$w/calls") == 1 ]] || fail "phys up: $(grep -c 'docker run' "$w/calls") docker runs"
+grep -qE '^\[rhythm\] phys_ssh rhythm sudo docker run --rm -i --cpus 8 --memory 16g --memory-swap 16g --pids-limit 4096 ' "$w/calls" ||
+    fail "phys up: the build container is not bounded: $(grep 'docker run' "$w/calls" | cut -c1-200)"
+grep -qE '\] git ls-files -c -z$' "$w/calls" || fail "phys up: the build's files: $(grep 'git ' "$w/calls")"
+# br_netfilter loaded: the server's VMs ping it and each other before its next step.
+pings=$(sed -n "$(line_of 'phys_sh rhythm k8s-install'),$(line_of 'phys_sh rhythm io-install')p" "$w/calls" | grep -c 'vssh fl-[aw] ping')
+[[ $pings == 4 ]] || fail "phys up: $pings pings among rhythm's VMs after br_netfilter, not 4"
+
+# No attestation: refused before the first call.
+labrun 'export CLOCK_ATTESTATION=' phys_up rhythm rhythm-backup
+lab_refused "phys up without the attestation" "nothing done"
+[[ ! -s $w/calls ]] || fail "phys up without the attestation: $(head -2 "$w/calls" | tr '\n' ';')"
+# One server's preflight refuses: nothing on either.
+labrun "$att; touch \"\$w/fails.preflight.rhythm-backup\"" phys_up rhythm rhythm-backup
+lab_refused "phys up, a preflight refuses" "preflight refused"
+changed_nothing "phys up, a preflight refuses"
+# A VM that cannot reach virbr0 before: refused, nothing done.
+labrun "$att; echo 192.168.122.1 >\"\$w/ping-fails\"" phys_up rhythm
+lab_refused "phys up, virbr0 already broken" "does not reach the server's bridge"
+changed_nothing "phys up, virbr0 already broken"
+# What only the run's baseline shows: each change once the Node is Ready stops the run before
+# the next server joins.
+after_ready() { # WHAT MESSAGE SETUP
+    labrun "$att; $3" phys_up rhythm rhythm-backup
+    lab_refused "$1" "$2"
+    grep -qE 'phys_sh rhythm-backup join' "$w/calls" && fail "$1: rhythm-backup joined all the same"
+}
+after_ready "a container restarted as the Node started" "stopped or restarted" \
+    'sed "s/ 0$/ 1/" "$w/snap.rhythm" >"$w/after.snap.rhythm"'
+# Restarted between two steps (each step's own snapshots then agree): the baseline alone shows it.
+after_ready "a container restarted between two steps" "when this run began has stopped or restarted" \
+    'sed "s/ 0$/ 1/" "$w/snap.rhythm" >"$w/after.snap.rhythm"; echo "[] vssh fl-a ping" >"$w/switch"'
+after_ready "route_localnet changed" "route_localnet: was 0, now 1" \
+    'sed "s/route_localnet=0/route_localnet=1/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
+after_ready "a conntrack timeout changed" "timeout_established: was 432000, now 86400" \
+    'sed "s/=432000/=86400/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
+after_ready "the conntrack limit changed" "nf_conntrack_max: was 262144, now 1572864" \
+    'sed "s/=262144/=1572864/" "$w/facts.rhythm" >"$w/after.facts.rhythm"'
+after_ready "a loopback port silent" "app-1 127.0.0.1:5432: answered before, not now" \
+    'sed "s/5432 open/5432 closed/" "$w/ports.rhythm" >"$w/after.ports.rhythm"'
+# The bridge settings change on purpose, and a port closed before may stay closed.
+labrun "$att"'; sed "s/=absent/=1/" "$w/facts.rhythm" >"$w/after.facts.rhythm"' phys_up rhythm
+((rc == 0)) || fail "phys up, bridge settings on: exit $rc: $(tail -1 "$w/err")"
+grep -q 'bridge settings after: .*br_netfilter=1' "$w/err" || fail "phys up: the bridge settings after not logged"
+
+# phys down: refused, with nothing removed, while the node holds anything.
+down_refused() { # WHAT MESSAGE SETUP
+    labrun "$3" phys_down rhythm rhythm-backup
+    lab_refused "$1" "$2"
+    changed_nothing "$1"
+}
+down_refused "phys down with a Flaminio mount" "a Flaminio volume is mounted" 'touch "$w/fails.mounts.rhythm-backup"'
+down_refused "phys down with tombstones" "must still confirm deletions (vol9)" 'echo "{\"tombstones\":[{\"volume\":\"vol9\"}]}" >"$w/tombstones"'
+down_refused "phys down with a replica" "volume vol1 has replicas on rhythm-backup" \
+    'echo "{\"ids\":[\"vol1\"]}" >"$w/volumes"; echo "{\"volume\":{\"chunks\":[{\"replicas\":[\"fl-a\"]},{\"replicas\":[\"rhythm-backup\",\"fl-a\"]}]}}" >"$w/get.vol1"'
+down_refused "phys down, a volume that cannot be read" "cannot read volume vol1" 'echo "{\"ids\":[\"vol1\"]}" >"$w/volumes"'
+down_refused "phys down, an empty answer for a volume" "cannot read volume vol1" 'echo "{\"ids\":[\"vol1\"]}" >"$w/volumes"; echo "{}" >"$w/get.vol1"'
+labrun 'echo "{\"ids\":[\"vol1\"]}" >"$w/volumes"; echo "{\"volume\":{\"chunks\":[{\"replicas\":[\"fl-a\"]}]}}" >"$w/get.vol1"
+    mkdir -p "$w/state/phys/rhythm" "$w/state/phys/rhythm-backup"; touch "$w/state/phys/rhythm/member" "$w/state/phys/rhythm-backup/member" "$w/state/phys/rhythm/joined"' \
+    phys_down rhythm rhythm-backup
+((rc == 0)) || fail "phys down: exit $rc: $(tail -2 "$w/err" | tr '\n' ';')"
+all_guarded "phys down"
+for n in rhythm rhythm-backup; do
+    grep -qE "^\[$n\] phys_sh $n uninstall$" "$w/calls" || fail "phys down: no uninstall of $n"
+    [[ ! -e $w/state/phys/$n/member && ! -e $w/state/phys/$n/joined ]] || fail "phys down: $n's markers stay"
+    grep -q 'final$' "$w/state/phys/$n/docker.log" || fail "phys down: no final snapshot of $n"
+done
+
+# Every apt-get run on a server has needrestart suspended (79-U7b-P-22): all of phys-node.sh's,
+# wg.sh's, and those of kubeadm.sh's install_kubernetes.
+apts=$(
+    cat "$here/host/phys-node.sh" "$here/guest/wg.sh"
+    awk '/^install_kubernetes\(\) \{/ {on = 1} on; /^}/ {on = 0}' "$here/guest/kubeadm.sh"
+)
+apts=$(grep -E '^[^#]*apt-get (update|install|purge|remove|autoremove|upgrade)' <<<"$apts")
+(($(wc -l <<<"$apts") >= 9)) || fail "apt-get calls on the servers: only $(wc -l <<<"$apts") found"
+grep -vE 'sudo NEEDRESTART_SUSPEND=1 (DEBIAN_FRONTEND=noninteractive )?apt-get ' <<<"$apts" && fail "apt-get without NEEDRESTART_SUSPEND=1 (above)"
 
 # The scripts never turn swap off, and phys-node.sh names none of Docker's containerd paths.
 grep -nE '(^|[^-])swapoff' "$here/host/phys-node.sh" "$here/lab.sh" "$here/lib.sh" && fail "a script turns swap off (above)"
