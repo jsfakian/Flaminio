@@ -740,6 +740,8 @@ kp() {
         source <(extract_from "$guest/kubeadm.sh" kube_proxy)
         log() { :; }
         die() { echo "$*" >&2; exit 1; }
+        # KP_BADSUM: sha256sum prints what is no digest.
+        sha256sum() { if [[ -n ${KP_BADSUM:-} ]]; then echo '"}} -'; else command sha256sum "$@"; fi; }
         k() {
             echo "k $*" >>"$t/kp.calls"
             case "$*" in
@@ -767,6 +769,9 @@ kp "$kp_want" "$kp_sum" || fail "kube-proxy: the lab's configuration refused"
 grep -q 'patch' "$t/kp.calls" && fail "kube-proxy: patched or restarted though unchanged"
 KP_IGNORE=1 kp "mode: \"\"" && fail "kube-proxy: a patch that did not take passed"
 KP_IGNORE_DS=1 kp "$kp_want" && fail "kube-proxy: a restart that did not take passed"
+# Only a hex digest goes into the JSON patch.
+KP_BADSUM=1 kp "$kp_want" && fail "kube-proxy: a digest that is none passed"
+grep -q 'patch daemonset' "$t/kp.calls" && fail "kube-proxy: a digest that is none put into the patch"
 # Interrupted after the ConfigMap's patch, before the restart: the next run restarts.
 kp "$kp_want" || fail "kube-proxy, interrupted before the restart: refused"
 grep -q 'patch configmap' "$t/kp.calls" && fail "kube-proxy, interrupted before the restart: patched again"

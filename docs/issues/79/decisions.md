@@ -1739,3 +1739,13 @@ Review round 2 (PR2):
   run's baseline and reports a change; it does not change the exit status. docs/lab.md gives the
   way back to kubeadm's kube-proxy configuration on the VM cluster.
 
+Review round 3 (PR3):
+
+- **79-U7b-P-29 (when containerd is stale; amends P-26, PR3-1 and the nits):** the files'
+  change times (ctime), not their mtimes: `tar` keeps the release archive's old mtimes, so a
+  newer containerd extracted while the old one ran looked older than it and was not restarted.
+  The service's start comes from `systemctl show --timestamp=unix` ("@SECONDS", systemd 248 and
+  later; both servers' are newer); anything else counts as stale, never parsed from local time,
+  whose zone abbreviations `date` may misread. The abort path's snapshots run under
+  `PHYS_SSH_TIMEOUT=60` (`timeout` around ssh), so an unreachable server cannot hold the exit.
+

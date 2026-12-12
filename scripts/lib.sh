@@ -212,17 +212,19 @@ phys_joined() {
 # An overlay member's address: a VM's or a physical node's.
 member_wg() { if is_phys "$1"; then physvar "$1" WG; else vmvar "$1" WG; fi; }
 
-# A command on a physical node's server, with stdin: phys_ssh NODE CMD.
+# A command on a physical node's server, with stdin: phys_ssh NODE CMD. PHYS_SSH_TIMEOUT
+# (seconds), if set, bounds the whole command, connection included.
 phys_ssh() {
-    local host jump
+    local host jump bound=()
     host=$(physvar "$1" HOST)
     shift
+    [[ -z ${PHYS_SSH_TIMEOUT:-} ]] || bound=(timeout -k 5 "$PHYS_SSH_TIMEOUT")
     if on_host "$host"; then
-        bash -c "$*"
+        "${bound[@]}" bash -c "$*"
         return
     fi
     jump=$(host_jump "$host")
-    ssh "${SSH_OPTS[@]}" ${jump:+-J "$jump"} "$host" "$@"
+    "${bound[@]}" ssh "${SSH_OPTS[@]}" ${jump:+-J "$jump"} "$host" "$@"
 }
 
 # Runs a script on a physical node's server, as run_on_vm runs it in a VM: common.sh first, and

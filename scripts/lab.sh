@@ -1612,7 +1612,8 @@ phys_abort_check() {
     local rc=$? p now
     ((rc != 0)) || return 0
     for p in "${PHYS_RECORDED[@]}"; do
-        if now=$(phys_snapshot "$p" 2>/dev/null) &&
+        # Bounded: an unreachable server must not hang the exit, after an interrupt too.
+        if now=$(PHYS_SSH_TIMEOUT=60 phys_snapshot "$p" 2>/dev/null) &&
             phys_guard_check "$(cat "$LOCAL_STATE_DIR/phys/$p/docker.baseline")" "$now" >&2; then
             log "$p: stopped early; its containers are as when this run began"
         else

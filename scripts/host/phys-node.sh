@@ -513,13 +513,18 @@ need_reload() { [[ $(systemctl show -p NeedDaemonReload --value "$1" 2>/dev/null
 
 # Whether the running flaminio-containerd started before its binaries, configuration or unit
 # last changed (not running: not stale; it is started).
+# The start time is systemd's in seconds since the epoch (--timestamp=unix: "@N"), never its
+# local-time text, whose zone abbreviations date may misread; anything else counts as stale. The
+# files' change times (ctime), not their mtimes: tar keeps the archive's old mtimes, so a newer
+# containerd extracted after the service started would look older than it (79-U7b-P-29).
 ctd_stale() {
     local since started newest=0 f m
     systemctl is-active --quiet flaminio-containerd.service || return 1
-    since=$(systemctl show -p ActiveEnterTimestamp --value flaminio-containerd.service) || return 0
-    started=$(LC_ALL=C date -d "$since" +%s 2>/dev/null) || return 0
+    since=$(systemctl show --timestamp=unix -p ActiveEnterTimestamp --value flaminio-containerd.service 2>/dev/null) || return 0
+    [[ $since =~ ^@([0-9]+)$ ]] || return 0
+    started=${BASH_REMATCH[1]}
     for f in "$ctd_conf" "$ctd_unit" "$k8s_prefix/bin/containerd" "$k8s_prefix/bin/containerd-shim-runc-v2" "$k8s_prefix/bin/runc"; do
-        m=$(sudo stat -c %Y -- "$f" 2>/dev/null) || continue
+        m=$(sudo stat -c %Z -- "$f" 2>/dev/null) || continue
         ((m <= newest)) || newest=$m
     done
     ((started < newest))

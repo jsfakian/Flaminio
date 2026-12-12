@@ -341,7 +341,9 @@ EOF
 kube_proxy() {
     local want got sum patch
     want=$(kube_proxy_config)
+    # 64 hex digits (checked): safe to put into the JSON patch below as it is.
     sum=$(printf '%s\n' "$want" | sha256sum | cut -d' ' -f1)
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "sha256sum failed"
     got=$(k -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}') || die "no kube-proxy ConfigMap"
     if [[ $got != "$want" ]]; then
         patch=$(printf '%s\n' "$want" | python3 -c 'import json, sys; print(json.dumps({"data": {"config.conf": sys.stdin.read()}}))') ||

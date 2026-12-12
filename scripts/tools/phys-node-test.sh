@@ -56,9 +56,16 @@ stub losetup 'if [[ $* == "--list --noheadings --output NAME --associated "* ]];
 stub systemctl 'case "$*" in
     "is-active --quiet "*) [[ -e $STATE/active-$3 ]] ;;
     "show -p LoadState --value "*) echo not-found ;;
-    "show -p ActiveEnterTimestamp --value "*) cat "$STATE/started-$5" 2>/dev/null ;;
+    "show --timestamp=unix -p ActiveEnterTimestamp --value "*) cat "$STATE/started-$6" 2>/dev/null ;;
     "show -p NeedDaemonReload --value "*) cat "$STATE/reload-$5" 2>/dev/null || echo no ;;
 esac'
+# stat -c %Y|%Z -- FILE: $STATE/mtime-NAME or ctime-NAME if there (a ctime cannot be set), else
+# the file's own.
+stub stat 'if [[ $1 == -c && ($2 == %Y || $2 == %Z) ]]; then
+    k=mtime; [[ $2 == %Y ]] || k=ctime
+    if [[ -e $STATE/$k-${4##*/} ]]; then cat "$STATE/$k-${4##*/}"; exit; fi
+fi
+exec /usr/bin/stat "$@"'
 stub fallocate 'truncate -s "$2" "$3"'
 stub df 'printf "Avail\n%s\n" "$(cat "$STATE/avail")"'
 # install drops -o and -g: the test is not root. It fails for the path in $STATE/install-fails.
@@ -527,8 +534,8 @@ grep -nE '/(etc|run|var/lib)/containerd([/"]|$)|/usr/bin/containerd' "$cfg" "$S/
 # Running since after its files last changed, systemd's copy current: neither restarted nor
 # reloaded.
 touch "$S/active-flaminio-containerd.service"
-# As systemctl prints it: English day names, whatever the locale.
-since() { LC_ALL=C date -d "@$(($(date +%s) + $1))" '+%a %Y-%m-%d %H:%M:%S %Z' >"$S/started-flaminio-containerd.service"; }
+# As `systemctl show --timestamp=unix` prints it.
+since() { echo "@$(($(date +%s) + $1))" >"$S/started-flaminio-containerd.service"; }
 since 3600
 : >"$S/calls"
 phys containerd
@@ -536,7 +543,11 @@ ok "containerd again"
 not_called "containerd again" '^systemctl (restart|daemon-reload)'
 called "containerd again" '^systemctl start flaminio-containerd.service$'
 # Only its configuration changed: restarted (every other file is older than its start).
-old() { touch -d "@$(($(date +%s) - 7200))" "$S/root/etc/systemd/system/flaminio-containerd.service" "$S/root/opt/flaminio-k8s/bin"/*; }
+old() { # [NAME...]: those files changed two hours ago (default: the unit and the binaries)
+    local n names=("$@")
+    ((${#names[@]})) || names=(flaminio-containerd.service containerd containerd-shim-runc-v2 runc)
+    for n in "${names[@]}"; do echo $(($(date +%s) - 7200)) | tee "$S/mtime-$n" >"$S/ctime-$n"; done
+}
 old
 echo '# an older one' >"$cfg"
 since -3600
@@ -561,7 +572,38 @@ phys containerd
 ok "containerd, systemd's copy older"
 called "containerd, systemd's copy older" '^systemctl daemon-reload$'
 not_called "containerd, systemd's copy older" '^systemctl restart'
-rm -f "$S/reload-flaminio-containerd.service" "$S/active-flaminio-containerd.service"
+rm -f "$S/reload-flaminio-containerd.service"
+# A start time systemd gives as anything but "@SECONDS" is not trusted: restarted.
+old
+old config.toml
+echo "Sat 2026-12-12 10:00:00 IST" >"$S/started-flaminio-containerd.service"
+: >"$S/calls"
+phys containerd
+ok "containerd, a start time in another form"
+called "containerd, a start time in another form" '^systemctl restart flaminio-containerd.service$'
+called "containerd, a start time in another form" '^systemctl show --timestamp=unix -p ActiveEnterTimestamp --value flaminio-containerd.service$'
+since -3600
+: >"$S/calls"
+phys containerd
+not_called "containerd, everything older than its start" '^systemctl restart'
+# A newer containerd (79-U7b-P-29): extracted from its release archive, which keeps the old
+# mtimes; its change time is now. Restarted.
+mkdir -p "$S/release/bin"
+printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd v2.3.9 x"\n' >"$S/release/bin/containerd"
+chmod +x "$S/release/bin/containerd"
+touch -d '2026-01-01' "$S/release/bin/containerd"
+tar -czf "$S/release.tar.gz" -C "$S/release" bin
+stub curl 'cp "$STATE/release.tar.gz" "$5"'
+: >"$S/calls"
+rm -f "$S/ctime-containerd"
+echo $(($(date +%s) - 7200)) >"$S/mtime-containerd"
+phys containerd CONTAINERD_VERSION=2.3.9 CONTAINERD_SHA256="$(sha256sum <"$S/release.tar.gz" | cut -d' ' -f1)"
+ok "containerd, a new version"
+[[ $("$S/root/opt/flaminio-k8s/bin/containerd" --version) == *v2.3.9* ]] || fail "containerd, a new version: not extracted"
+called "containerd, a new version" '^systemctl restart flaminio-containerd.service$'
+stub curl 'exit 1'
+rm -f "$S/active-flaminio-containerd.service"
+printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd v2.3.8 x"\n' >"$S/root/opt/flaminio-k8s/bin/containerd"
 # A configuration that cannot be written stops the step; it is not taken for an unchanged one.
 rm -f "$cfg"
 echo "$cfg" >"$S/install-fails"
@@ -909,6 +951,17 @@ stub docker ':'
     grep -q 'runs in a condition' "$t/guard.err" || fail "phys_guarded: no message in a condition: $(tail -1 "$t/guard.err")"
     # run_on_phys: common.sh, kubeadm.sh's functions, then phys-node.sh; other scripts after
     # common.sh alone.
+    # PHYS_SSH_TIMEOUT bounds a command on a server, its connection included; unset, nothing.
+    mkdir -p "$t/slow"
+    printf '#!/usr/bin/env bash\nexec sleep 30\n' >"$t/slow/ssh"
+    printf '#!/usr/bin/env bash\nsleep 2\necho "$*"\n' >"$t/slow/echo-ssh"
+    chmod +x "$t/slow/ssh" "$t/slow/echo-ssh"
+    start=$SECONDS
+    (PATH="$t/slow:$PATH" PHYS_SSH_TIMEOUT=1 phys_ssh "$PHYS_B" true) </dev/null
+    grc=$?
+    ((grc != 0 && SECONDS - start < 10)) || fail "phys_ssh: PHYS_SSH_TIMEOUT did not bound it (exit $grc after $((SECONDS - start)) s)"
+    ln -sf echo-ssh "$t/slow/ssh"
+    [[ $(PATH="$t/slow:$PATH" phys_ssh "$PHYS_B" true </dev/null) == *" $HOST_B true" ]] || fail "phys_ssh without a bound: cut short"
     phys_ssh() { cat >"$t/sent"; }
     run_on_phys "$PHYS_B" "$SCRIPTS/host/phys-node.sh" status
     cmp -s "$t/sent" "$t/phys-node" || fail "run_on_phys: phys-node.sh is not sent as the test runs it"
@@ -1038,6 +1091,7 @@ labrun() {
         answer() { if [[ -e $w/switched && -e $w/after.$1.$2 ]]; then cat "$w/after.$1.$2"; else cat "$w/$1.$2"; fi; }
         phys_sh() {
             record "phys_sh $*"
+            [[ -z ${PHYS_SSH_TIMEOUT:-} ]] || echo "$* within ${PHYS_SSH_TIMEOUT}s" >>"$w/bounded"
             [[ ! -e $w/fails.$2.$1 ]] || return 1
             case $2 in
                 docker-snapshot) answer snap "$1" ;;
@@ -1189,6 +1243,8 @@ grep -q 'rhythm: stopped early, and a Docker container that ran when this run be
     fail "phys up, a restart then a failure: not reported: $(tail -1 "$w/err")"
 grep -q 'rhythm-backup: stopped early; its containers are as when this run began' "$w/err" ||
     fail "phys up, a restart then a failure: rhythm-backup not compared"
+[[ $(cat "$w/bounded" 2>/dev/null) == "rhythm docker-snapshot within 60s
+rhythm-backup docker-snapshot within 60s" ]] || fail "phys up, stopped early: the snapshots on the way out not bounded: $(tr '\n' ';' <"$w/bounded" 2>&1)"
 labrun "$att" phys_up rhythm
 grep -q 'stopped early' "$w/err" && fail "phys up: an abort report after a run that ended well"
 after_ready "a loopback port silent" "app-1 127.0.0.1:5432: answered before, not now" \
