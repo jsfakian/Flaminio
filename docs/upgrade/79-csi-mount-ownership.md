@@ -330,7 +330,8 @@ continuously since (79-U5b-5). After a plugin restart, a crash or a previous boo
 leaves stay under `ROOT/plugins/kubernetes.io/csi/` or `ROOT/pods/*/volumes/kubernetes.io~csi/`
 (the kubelet removes its own after a successful unpublish or unstage). They are harmless. Remove
 one by hand only when nothing is mounted there (`findmnt`), no Pod on the node uses its volume
-and no record names it (`sudo grep -l PATH /var/lib/kubelet/plugins/csi.flaminio.io/node-state/*`),
+and no record names it (`sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -lF PATH {} +`: root lists the records, so it prints nothing only
+when none names it; any error output means the check did not run),
 and only with `rmdir` or `rm` of that one empty entry, never recursively.
 
 **State directory.** Losing or editing `--node-state-dir` does not reset anything: live mounts
@@ -343,7 +344,8 @@ FailedPrecondition for a record of this boot whose mount was made in another mou
 for example by a plugin container whose mounts did not propagate (79-U6b-10, R2-1, R3-1). The
 way out, in this order (79-U6b-R5-1):
 
-1. Find the record: `sudo grep -l '"volume":"VOLUME"' /var/lib/kubelet/plugins/csi.flaminio.io/node-state/*`.
+1. Find the record: `sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -l '"volume":"VOLUME"' {} +` (root lists
+   the records; any error output means the search did not run).
    Note its `path`, `mount_namespace.inode`, `operation`, `purpose`, `boot_id`,
    `daemon_instance`, `attach_generation`, `first_epoch`, `device_rdev` and `device_diskseq`.
 2. In that mount namespace (`lsns -t mnt` lists namespaces by inode; enter one with
