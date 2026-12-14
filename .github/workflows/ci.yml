@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the A/B benchmark test resolves an older revision
       - uses: ./.github/actions/setup
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep # the script tests use rg
       - run: shellcheck --version >/dev/null # make lint skips shellcheck when it is missing

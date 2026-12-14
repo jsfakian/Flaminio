@@ -44,7 +44,8 @@ What the targets check:
   (`power_loss_anywhere`, `a_power_cut_with_commits_in_flight_keeps_a_prefix_of_them`), where it
   can find nothing: about a minute instead of five. The sanitizers slow the tests down several
   times, so a test that counts commits or device writes must not depend on how fast it runs;
-  the engine tests use `quiet()` timing, with no heartbeat inside a test.
+  the engine tests use `quiet()` timing, with no heartbeat or request
+  timeout inside a test.
 - **`miri`** (nightly toolchain): the unsafe code that runs without system calls, the aligned
   buffers of `flaminio-uring`, under Miri with strict provenance.
 - **Store space:** `chunk_churn_leaves_no_space_behind` (in `cargo test`) creates, writes and
