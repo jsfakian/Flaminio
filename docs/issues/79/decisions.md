@@ -1826,3 +1826,18 @@ and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
 - **79-RB-6 (the key's form; unit RB2):** the readonly device key is exactly 32 lowercase hex
   characters (a UUIDv4's 16 bytes, hex, no dashes; `^[0-9a-f]{32}$`), the design's "bounded
   lowercase hex" made exact. The owner record and `attach-readonly` refuse any other form.
+- **79-RB-7 (busy read-only devices; unit RB1):** a read-only device that is starting or
+  stopping makes `attach-readonly` for its key and `readonly-device-info` reply `error: VOLUME:
+  read-only device is starting` / `is stopping` (the contract's `error: …`) instead of waiting
+  or answering `ok none`: the device may still exist. The plugin fails closed and retries.
+- **79-RB-8 (what a read-only device is served over; unit RB1):** only a normal-purpose,
+  running writable attachment; a private-initialization attachment answers `no writable
+  attachment to serve read-only`. Past 64 read-only devices an attachment answers `limit: 64
+  read-only devices on this attachment`.
+- **79-RB-9 (copy mode; unit RB1):** read-only devices always run in copy mode, where the
+  handler refuses every non-read with `-EPERM`; the zero-copy handler serves writable devices
+  only. Before exposure the daemon requires the kernel's `ublkbN/ro` to read 1.
+- **79-RB-10 (a control route; unit RB1):** the daemon starts read-only requests on their own
+  control thread, so they never wait behind a writable attach's metadata phase; writable
+  attaches still go through the main loop. Lock order: registry, attachment entry, read-only
+  device, engine.

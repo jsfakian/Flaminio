@@ -118,6 +118,11 @@ const LARGE_WINDOW: Duration = Duration::from_millis(2);
 /// (docs/issues/10, S4).
 const ARRIVALS_LIMIT: Duration = Duration::from_millis(8);
 
+/// The most read-only frontends one attachment generation serves at once (issue #79, readonly
+/// raw block): defence in depth against a faulty plugin exhausting the ublk device numbers, not
+/// a tenant limit (the control socket is root-only).
+pub const MAX_READONLY_FRONTENDS: usize = 64;
+
 /// Requests a local commit holds back (docs/issues/10): who sent them, in order; how many are
 /// writes, their payload bytes, and how many of the writes are large ([`flaminio_store::large`]).
 #[derive(Default)]
@@ -943,6 +948,9 @@ pub struct Engine<D: BlockDevice> {
     /// Large writes the frontend is copying in (zero copy) and has not handed over yet
     /// (docs/issues/10, S4).
     arrivals: BTreeMap<u64, Arc<AtomicUsize>>,
+    /// The read-only frontends of each live attachment generation, by readonly device key, each
+    /// with its own stop. Detaching the generation stops them all (issue #79, readonly block).
+    readonly: BTreeMap<u64, BTreeMap<String, mpsc::Sender<()>>>,
     /// The local store's data cluster size, for telling large writes.
     cluster_size: u64,
     /// Inside `settle_local`: every wait for writes is over.
@@ -1027,6 +1035,7 @@ impl<D: BlockDevice> Engine<D> {
             // Through the setter, below, so that the replica service and the store hold too.
             commit_target_bytes: 0,
             arrivals: BTreeMap::new(),
+            readonly: BTreeMap::new(),
             cluster_size: 0,
             settling: false,
             progress: 0,
@@ -1824,6 +1833,59 @@ impl<D: BlockDevice> Engine<D> {
 
     pub fn remove_arrivals(&mut self, generation: u64) {
         self.arrivals.remove(&generation);
+    }
+
+    /// Registers a read-only frontend of `volume`'s live attachment `generation` under `key`,
+    /// stopped by `stop` when the generation detaches. It reads the attached target and changes
+    /// nothing of it: no epoch, no generation. Refused unless that generation is the volume's
+    /// live target, for a key already served, or past [`MAX_READONLY_FRONTENDS`]. Returns the
+    /// volume's size.
+    pub fn add_readonly_frontend(
+        &mut self,
+        volume: &str,
+        generation: u64,
+        key: &str,
+        stop: mpsc::Sender<()>,
+    ) -> Result<u64, String> {
+        let Some(size) = self
+            .targets
+            .get(volume)
+            .filter(|rt| rt.generation == generation && !rt.sm.is_deposed())
+            .map(|rt| rt.size)
+        else {
+            return Err("no writable attachment to serve read-only".into());
+        };
+        let served = self.readonly.get(&generation);
+        if served.is_some_and(|f| f.contains_key(key)) {
+            return Err("read-only device key already served".into());
+        }
+        if served.is_some_and(|f| f.len() >= MAX_READONLY_FRONTENDS) {
+            return Err(format!(
+                "limit: {MAX_READONLY_FRONTENDS} read-only devices on this attachment"
+            ));
+        }
+        self.readonly
+            .entry(generation)
+            .or_default()
+            .insert(key.into(), stop);
+        Ok(size)
+    }
+
+    /// Whether the read-only frontend `key` of `generation` is still registered (not stopped by
+    /// a detach of its generation).
+    pub fn has_readonly_frontend(&self, generation: u64, key: &str) -> bool {
+        self.readonly
+            .get(&generation)
+            .is_some_and(|f| f.contains_key(key))
+    }
+
+    pub fn remove_readonly_frontend(&mut self, generation: u64, key: &str) {
+        if let Some(frontends) = self.readonly.get_mut(&generation) {
+            frontends.remove(key);
+            if frontends.is_empty() {
+                self.readonly.remove(&generation);
+            }
+        }
     }
 
     pub fn arrivals(&self) -> usize {
@@ -3002,6 +3064,15 @@ impl<D: BlockDevice> Engine<D> {
     fn detach(&mut self, volume: &str, generation: u64) {
         // An attach still waiting for the metadata service ends too: its answers are ignored.
         self.remove_target(volume, generation, IoError::NotAttached);
+        // Every read-only frontend of the generation stops with it.
+        for stop in self
+            .readonly
+            .remove(&generation)
+            .into_iter()
+            .flat_map(|f| f.into_values())
+        {
+            let _ = stop.send(());
+        }
         self.out.push(Output::Detached {
             volume: volume.to_string(),
             generation,
