@@ -548,19 +548,22 @@ namespace `flaminio-test-block` (Pod Security `baseline`: its Pods run as root, 
 capabilities). A writer Pod writes a 64 MiB pattern to a Block PVC with `dd oflag=direct` and
 exits; then a static readOnly PV (`flaminio-test-block-ro`, reclaim policy Retain) on the same
 volume handle is bound to a reader Pod whose PVC source is not readOnly, so kubelet grants its
-container write access to the device. The reader reads the pattern with `dd iflag=direct`, and
-an `O_DIRECT` write and a `blkdiscard` must fail on its own read-only ublk device; it then stays
-running. The step deletes the reader Pod, checks that no read-only ublk device remains on that
-Node, and deletes its namespace, PVCs and static PV. It reformats nothing.
+container write access to the device. The reader reads the pattern with `dd iflag=direct`, its
+device must be read-only (`blockdev --getro` prints 1), and an `O_DIRECT` write and a
+`blkdiscard` must fail on that read-only ublk device of its own; it then stays running, and the
+Node must have exactly one read-only ublk device. The step deletes the reader Pod, checks that
+no read-only ublk device remains on that Node, and deletes its namespace, PVCs and static PV.
+It reformats nothing.
 
 **The reboot check, by hand** (#79, readonly raw block R7): `KEEP=1 make csi-test` leaves the
 reader Pod running, holding its readonly publication, with its namespace and static PV. Reboot
 that Node (`sudo reboot` on it). Once it is Ready again, the reader Pod has ended and kubelet
 unpublishes it: the node plugin retires the previous boot's record without asking the data plane
 (its log shows no read-only device request for it), no read-only ublk device is left
-(`cat /sys/block/ublkb*/ro` shows no 1), and
-`sudo grep -l '"readonly_device"' /var/lib/kubelet/plugins/csi.flaminio.io/node-state/*` prints
-nothing. Then `kubectl delete namespace flaminio-test-block` and
+(`cat /sys/block/ublkb*/ro` shows no 1), and no owner record has one: this prints nothing, and
+any error output means the check did not run,
+`sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -l '"readonly_device"' {} +`.
+Then `kubectl delete namespace flaminio-test-block` and
 `kubectl delete pv flaminio-test-block-ro`.
 
 **`make csi-deploy`** follows the [upgrade notes](upgrade/79-csi-mount-ownership.md)' install,

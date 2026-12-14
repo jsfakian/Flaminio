@@ -13,6 +13,7 @@
 | RB1 | security | `fc4f0f5` | `0d1422e` | `dataplane/` (flaminio-io, flaminio-node), `control/csi/testdata/control-text-vectors.json`, design Risks | **clear** (round 2) |
 | RB1 | code | `fc4f0f5` | `0d1422e` | as above | **clear** (round 2) |
 | RB4 | code+security | `0d1422e` | `e5543c1` | `control/csi/` (node_readonly, node_lifecycle, node_cleanup, mount_*, device.go, tests) | **clear** (round 2) |
+| RB5 | code+security | `e5543c1` | `6b0e9ec` | root tests, `scripts/dev/csi-mount-test.sh`, `scripts/lab.sh`, `deploy/lab/csi-block-ro-test.yaml`, script tests, Makefile, docs | complete; open R5-H1, R5-L1–R5-L4 |
 | RB3 | code+security | `95e56cf` | `ec1a6c6` | `control/csi/dataplane.go`, `device.go`, `device_linux.go`, their tests | **clear** (round 2) |
 
 ### RB2 round 1: code and security (one reviewer; control/csi is not a safety path)
@@ -114,3 +115,20 @@ Clear, no Nits. R4-L1 and R4-L2 closed, each test failing with its rule mutated 
 Nits closed. The new `unobserved` path (a created device the daemon does not answer for)
 returns before any state write, never repairs, binds or re-creates, and only changes the code
 (busy → FailedPrecondition, else Unavailable); real mismatches keep the "changed" refusal.
+
+### RB5 round 1: code and security (one reviewer)
+
+Not clear: 1 High, 4 Low, 5 Nits. `make lint test race hygiene contracts` passed at `6b0e9ec`.
+- **R5-H1:** the pre-downgrade check in the upgrade notes (and the lab guide's reboot check),
+  `sudo grep -l … node-state/*`, prints nothing even while records with a read-only device
+  remain: the operator's shell expands the glob in a root-only directory, so grep searches no
+  file. An operator would downgrade and stop every volume on the node.
+- **R5-L1:** the lab step never shows that the reader's device is read-only (a device-cgroup
+  refusal fails the same writes).
+- **R5-L2:** the harness's leak check lists only ublk block disks; a dead leaked device keeps
+  only its char device, and a failed reap does not fail the run.
+- **R5-L3:** the root tests rely on the harness's private `/run` but never check for it.
+- **R5-L4:** a crash test's comment claims the lost reply's device was found again by key, which
+  the test does not show.
+- Nits: the upgrade notes overstate the kernel's refusal; `modprobe` missing from the harness's
+  tool list; a racy test port (not taken); the manifest header's placeholders and line length.

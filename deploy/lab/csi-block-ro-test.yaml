@@ -2,11 +2,13 @@
 # design "Lab"; not a gate). On one Node: the writer Pod writes a 64 MiB pattern to a Block PVC
 # with O_DIRECT and exits. Then a static readOnly PV on the same volume handle is bound to the
 # reader Pod, whose PVC source is not readOnly (kubelet grants its container rw on the device):
-# it reads the pattern with O_DIRECT, and an O_DIRECT write and a discard must fail on its own
-# read-only ublk device; then it stays running (Ready) until deleted, holding the publication.
-# Both run as root without capabilities, so a refusal is the device's, not a permission's. scripts/lab.sh (csi_block_ro_manifest) applies one step at a time, by
-# each object's step label, and fills __NODE__, and for the read step the writer's volume
-# __HANDLE__ and __CAPACITY__. Nothing here formats or wipes a disk.
+# it reads the pattern with O_DIRECT, its device must be read-only (blockdev --getro prints 1),
+# and an O_DIRECT write and a discard must fail on that read-only ublk device of its own; then it
+# stays running (Ready) until deleted, holding the publication. Both run as root without
+# capabilities, so a refusal is the device's, not a permission's. scripts/lab.sh
+# (csi_block_ro_manifest) applies one step at a time, by each object's step label, and fills the
+# NODE placeholder, and for the read step the writer's volume HANDLE and its CAPACITY (each
+# between double underscores below). Nothing here formats or wipes a disk.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -133,6 +135,7 @@ spec:
           sum() { dd if=/dev/flaminio bs=1M count=64 iflag=direct 2>/dev/null | sha256sum | cut -d' ' -f1; }
           want=$(yes flaminio-readonly-block | head -c 67108864 | sha256sum | cut -d' ' -f1)
           [ "$(sum)" = "$want" ] || { echo "PATTERN MISSING on $NODE"; exit 1; }
+          [ "$(blockdev --getro /dev/flaminio)" = 1 ] || { echo "DEVICE NOT READ-ONLY on $NODE"; exit 1; }
           if dd if=/dev/zero of=/dev/flaminio bs=4096 count=1 oflag=direct conv=notrunc 2>/dev/null; then
             echo "O_DIRECT WRITE ACCEPTED on $NODE"; exit 1
           fi

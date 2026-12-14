@@ -1052,6 +1052,12 @@ EOF
         $(grep -cxF '  capacity: {storage: 256Mi}' <<<"$m") == 1 &&
         $(grep -cxF '      persistentVolumeClaim: {claimName: reader}' <<<"$m") == 1 ]] ||
         fail "csi_block_ro_manifest read: $m"
+    # The reader requires its device read-only before it tries the write and the discard.
+    ro=$(grep -nF '[ "$(blockdev --getro /dev/flaminio)" = 1 ] || {' <<<"$m" | cut -d: -f1)
+    wr=$(grep -nF 'of=/dev/flaminio bs=4096' <<<"$m" | cut -d: -f1)
+    if ! [[ $ro =~ ^[0-9]+$ && $wr =~ ^[0-9]+$ ]] || ((ro >= wr)); then
+        fail "csi_block_ro_manifest read: no blockdev --getro check before the write attempt"
+    fi
     for bad in "check|rhythm" "write|Rhythm" "write|a;b" "write|" "read|rhythm|a b|1Gi" "read|rhythm|../v|1Gi" \
         "read|rhythm||1Gi" "read|rhythm|v|0" "read|rhythm|v|1Gi;x" "read|rhythm|v|"; do
         IFS='|' read -r -a args <<<"$bad"

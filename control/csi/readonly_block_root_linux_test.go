@@ -56,6 +56,9 @@ const (
 	rootUblkVolume = "pvc-ro-root"
 	rootUblkSize   = 64 << 20
 	rootUblkBlock  = 4096
+	// rootUblkRunSource is the source of the tmpfs scripts/dev/csi-mount-test.sh unpacks the
+	// image onto: the daemon's /run records and its cleanup stay in it.
+	rootUblkRunSource = "flaminio-csi-mount-test"
 )
 
 type ublkRoot struct {
@@ -80,6 +83,25 @@ type ublkRoot struct {
 	nodeAlive func() bool
 }
 
+// harnessPrivateRun accepts a mount table only if the mount /run is on, the topmost of the
+// deepest mount point at or above it, is the harness's tmpfs (its source, as
+// scripts/dev/csi-mount-test.sh mounts it).
+func harnessPrivateRun(table MountTable) error {
+	var top *MountEntry
+	for i, e := range table.Entries {
+		if beneath("/run", e.Path) && (top == nil || len(e.Path) >= len(top.Path)) {
+			top = &table.Entries[i]
+		}
+	}
+	if top == nil {
+		return errors.New("no mount holds /run")
+	}
+	if top.FSType != "tmpfs" || top.Source != rootUblkRunSource {
+		return fmt.Errorf("/run is on %s %q at %s, not the harness's tmpfs %q", top.FSType, top.Source, top.Path, rootUblkRunSource)
+	}
+	return nil
+}
+
 // newUblkRoot starts the metadata service and the daemon, creates and places the volume
 // (64 MiB, one replica, SINGLE_NODE_MULTI_WRITER block) and maps the pods' targets. It
 // skips unless the root gates and the daemon binary are given.
@@ -88,6 +110,18 @@ func newUblkRoot(t *testing.T, pods ...string) *ublkRoot {
 	bin := os.Getenv(rootUblkEnv)
 	if bin == "" || os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") != "1" {
 		t.Skip("set " + rootUblkEnv + "=<flaminio-io>, FLAMINIO_CSI_ROOT_LOOP_TEST=1 and FLAMINIO_CSI_PATH_ROOT_TEST=1 (make csi-mount-test)")
+	}
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := parseMountTable(f)
+	_ = f.Close()
+	if err == nil {
+		err = harnessPrivateRun(table)
+	}
+	if err != nil {
+		t.Fatalf("refused outside make csi-mount-test's private root (the daemon's /run records and its cleanup are host-wide otherwise): %v", err)
 	}
 	dir, root, state := rootPathFixture(t)
 	r := &ublkRoot{t: t, ctx: context.Background(), bin: bin, root: root, p: &seamLog{hooks: map[string]func(){}, errs: map[string]error{}},
@@ -921,10 +955,11 @@ func TestRootReadonlyBlockTwoDevicesAndCoherence(t *testing.T) {
 
 // TestRootReadonlyBlockCrashAndCleanup (R7, R9, R11): the plugin stops before the key is
 // durable, after the daemon made a device whose reply was lost, and after the bind before
-// ready; each restart from the durable store ends in one ready device per publication
-// (the re-create by the recorded key makes no second device; a created device is found by
-// its recorded identity, never asked for again). A ready device survives a restart. After
-// both unpublishes and the unstage, no mount and no read-only device remain.
+// ready; each restart from the durable store ends in one ready device per publication: a
+// publish that crashed after the daemon made its device is bound, after the restart, to that
+// same disk (with the recorded key resumed, so no second device), and a created device is
+// found by its recorded identity, never asked for again. A ready device survives a restart.
+// After both unpublishes and the unstage, no mount and no read-only device remain.
 func TestRootReadonlyBlockCrashAndCleanup(t *testing.T) {
 	r := newUblkRoot(t, "pod-w", "pod-1", "pod-2")
 	r.must("stage", r.stageVolume())
@@ -935,13 +970,29 @@ func TestRootReadonlyBlockCrashAndCleanup(t *testing.T) {
 			t.Fatalf("read-only ublk devices %v, want %d", got, want)
 		}
 	}
-	// crashAt stops pod's readonly publish at fault, checks what was recorded, restarts
-	// the plugin and publishes again, returning the events since the restart.
+	// crashAt stops pod's readonly publish at fault, checks what was recorded and which
+	// read-only disks the crashed publish made (none before the key is durable, else one),
+	// restarts the plugin and publishes again, bound to that disk if one was made, and
+	// returns the events since the restart.
 	crashAt := func(pod string, fault seamFault, state readonlyDeviceState) []string {
 		t.Helper()
+		before := r.readonlyDevices()
 		r.p.fault, r.p.fired, r.p.seen = fault, false, nil
 		if err := r.publish(pod, true); err == nil || !r.p.fired {
 			t.Fatalf("%s: publish at %v: %v (fired %v)", pod, fault, err, r.p.fired)
+		}
+		var made []string
+		for _, d := range r.readonlyDevices() {
+			if !slices.Contains(before, d) {
+				made = append(made, d)
+			}
+		}
+		want := 1
+		if state == "" {
+			want = 0
+		}
+		if len(made) != want {
+			t.Fatalf("%s: the publish crashed at %v made read-only disks %v, want %d", pod, fault, made, want)
 		}
 		rec, _ := r.record(r.targets[pod])
 		if d := rec.ReadonlyDevice; state == "" && d != nil || state != "" && (d == nil || d.State != state) {
@@ -954,13 +1005,22 @@ func TestRootReadonlyBlockCrashAndCleanup(t *testing.T) {
 		if state != "" && after.Key != rec.ReadonlyDevice.Key {
 			t.Fatalf("%s: the recorded key was not resumed", pod)
 		}
+		for _, d := range made {
+			b, err := os.ReadFile(filepath.Join("/sys/block", d, "dev"))
+			if err != nil {
+				t.Fatalf("%s: the crashed publish's disk %s: %v", pod, d, err)
+			}
+			if got := r.boundRdev(pod); got != strings.TrimSpace(string(b)) || after.Rdev != got {
+				t.Fatalf("%s: bound to %s (recorded %s), not %s (%s), the disk the crashed publish made", pod, got, after.Rdev, d, bytes.TrimSpace(b))
+			}
+		}
 		return r.p.events[m:]
 	}
 
 	crashAt("pod-1", seamFault{event: "state.readonly:intent", nth: 1}, "")
 	devices(1)
 	crashAt("pod-2", seamFault{event: "dp.attach-ro", nth: 1, after: true}, readonlyIntent)
-	devices(2) // the device the lost reply named was found again by its key
+	devices(2) // pod-2 is bound to the disk the lost reply named, its recorded key resumed: no second device
 	r.must("unpublish pod-2", r.unpublish("pod-2"))
 	devices(1)
 	if events := crashAt("pod-2", seamFault{event: "state.replace:ready", nth: 1}, readonlyCreated); slices.Contains(events, "dp.attach-ro") {
@@ -989,4 +1049,31 @@ func TestRootReadonlyBlockCrashAndCleanup(t *testing.T) {
 	r.must("unpublish pod-w", r.unpublish("pod-w"))
 	r.must("unstage", r.unstage())
 	r.checkNothingLeft()
+}
+
+// The root tests refuse to start a data plane unless /run is on the harness's tmpfs: the
+// image root it chroots into, not the host's /run or a tmpfs over it (R5-L3).
+func TestHarnessPrivateRunAcceptsOnlyTheHarnessTmpfs(t *testing.T) {
+	m := func(path, fstype, source string) MountEntry {
+		return MountEntry{Path: path, FSType: fstype, Source: source}
+	}
+	harness := m("/", "tmpfs", rootUblkRunSource)
+	for name, c := range map[string]struct {
+		entries []MountEntry
+		ok      bool
+	}{
+		"the harness's image root":            {[]MountEntry{harness, m("/proc", "proc", "proc"), m("/sys", "sysfs", "sysfs"), m("/dev", "devtmpfs", "udev")}, true},
+		"a host root":                         {[]MountEntry{m("/", "ext4", "/dev/sda1")}, false},
+		"a host /run tmpfs":                   {[]MountEntry{m("/", "ext4", "/dev/sda1"), m("/run", "tmpfs", "tmpfs")}, false},
+		"another mount over /run":             {[]MountEntry{harness, m("/run", "tmpfs", "tmpfs")}, false},
+		"the harness's source on /run itself": {[]MountEntry{m("/", "ext4", "/dev/sda1"), m("/run", "tmpfs", rootUblkRunSource)}, true},
+		"a mount stacked on the harness's":    {[]MountEntry{harness, m("/", "tmpfs", "other")}, false},
+		"a mount beside /run only":            {[]MountEntry{harness, m("/running", "tmpfs", "tmpfs"), m("/run2", "ext4", "/dev/sdb")}, true},
+		"not the harness's fstype":            {[]MountEntry{m("/", "ramfs", rootUblkRunSource)}, false},
+		"no mount at all":                     {nil, false},
+	} {
+		if err := harnessPrivateRun(MountTable{Entries: c.entries}); (err == nil) != c.ok {
+			t.Errorf("%s: %v, want ok %v", name, err, c.ok)
+		}
+	}
 }

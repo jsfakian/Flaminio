@@ -1491,13 +1491,20 @@ csi_block_ro_pod() {
     die "the readonly block test's $pod Pod did not get to $want within 300 s"
 }
 
+# The ublk disks of Node NODE whose ro attribute is 1, one name per line.
+csi_block_ro_disks() {
+    member_ssh "$1" 'for d in /sys/block/ublkb*; do [ -r "$d/ro" ] && [ "$(cat "$d/ro")" = 1 ] && echo "${d##*/}"; done; true' ||
+        die "cannot list $1's ublk devices"
+}
+
 # Readonly raw block (#79, docs/issues/79/readonly-block, design "Lab"; not a gate), on Node
 # NODE: the writer Pod writes 64 MiB to a Block PVC with O_DIRECT; a static readOnly PV on the
 # same volume handle is bound to the reader Pod, whose PVC source is not readOnly (kubelet
-# grants it rw): it reads the pattern with O_DIRECT, and its O_DIRECT write and discard fail.
-# Once both Pods are gone, no read-only ublk device remains on NODE. KEEP=1 keeps the running
-# reader Pod (for the reboot check, docs/lab.md), its namespace, PVCs and the static PV, and so
-# skips that last check. Nothing is reformatted.
+# grants it rw): it reads the pattern with O_DIRECT, its device is read-only (blockdev --getro),
+# and its O_DIRECT write and discard fail. While it runs, NODE has exactly one read-only ublk
+# device. Once both Pods are gone, no read-only ublk device remains on NODE. KEEP=1 keeps the
+# running reader Pod (for the reboot check, docs/lab.md), its namespace, PVCs and the static PV,
+# and so skips that last check. Nothing is reformatted.
 csi_block_ro_test() {
     local node=$1 ns=flaminio-test-block pv handle capacity says left=""
     log "readonly raw block on $node"
@@ -1513,20 +1520,22 @@ csi_block_ro_test() {
     csi_block_ro_manifest read "$node" "$handle" "$capacity" | kubectl_apply >/dev/null
     says=$(csi_block_ro_pod reader Running)
     [[ $says == "readonly ok on $node" ]] || die "readonly block reader: $says"
+    # In the lab only this step makes a read-only device: the reader's is the one.
+    left=$(csi_block_ro_disks "$node")
+    [[ -n $left && $left != *$'\n'* ]] || die "while the reader runs, $node has not exactly one read-only ublk device: ${left:-none}"
     if [[ ${KEEP:-0} == 1 ]]; then
-        log "OK: volume $handle written with O_DIRECT on $node; its readonly publication read it with O_DIRECT and refused an O_DIRECT write and a discard. KEEP=1: the reader Pod still runs (the reboot check, docs/lab.md); the namespace and the PV flaminio-test-block-ro stay"
+        log "OK: volume $handle written with O_DIRECT on $node; its readonly publication, on its read-only device $left, read it with O_DIRECT and refused an O_DIRECT write and a discard. KEEP=1: the reader Pod still runs (the reboot check, docs/lab.md); the namespace and the PV flaminio-test-block-ro stay"
         return
     fi
     kubectl_lab delete pod -n "$ns" reader --wait=true >/dev/null
     # Its unpublish tears the read-only device down (R11); in the lab only this step makes one.
     for _ in $(seq 60); do
-        left=$(member_ssh "$node" 'for d in /sys/block/ublkb*; do [ -r "$d/ro" ] && [ "$(cat "$d/ro")" = 1 ] && echo "${d##*/}"; done; true') ||
-            die "cannot list $node's ublk devices"
+        left=$(csi_block_ro_disks "$node")
         [[ -n $left ]] || break
         sleep 2
     done
     [[ -z $left ]] || die "read-only ublk devices left on $node: ${left//$'\n'/ }"
-    log "OK: volume $handle written with O_DIRECT on $node; its readonly publication read it with O_DIRECT, refused an O_DIRECT write and a discard, and left no read-only device"
+    log "OK: volume $handle written with O_DIRECT on $node; its readonly publication, on a read-only device of its own, read it with O_DIRECT, refused an O_DIRECT write and a discard, and left no read-only device"
     kubectl_lab delete namespace "$ns" --wait=true >/dev/null
     kubectl_lab delete pv flaminio-test-block-ro --ignore-not-found --wait=true >/dev/null
     log "readonly block test namespace, PVCs and static PV deleted"

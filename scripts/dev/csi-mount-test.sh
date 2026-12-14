@@ -39,9 +39,10 @@
 #      raw-block tests start it on an owned loop (a physical host's clock contract, its own
 #      control socket, /run records in the private tmpfs) against an in-process metadata
 #      service. Each listed test must pass; a skip fails the run.
-#    - checks that no mount, no loop device and no ublk device of its own remains: it detaches
-#      any leaked loop of its own (backed inside its private tmpfs) and reaps the daemon's
-#      own recorded ublk devices (flaminio-io cleanup); either leak fails the run.
+#    - checks that no mount, no loop device and no ublk device (disk or char device) of its
+#      own remains: it detaches any leaked loop of its own (backed inside its private tmpfs)
+#      and reaps the daemon's own recorded ublk devices (flaminio-io cleanup); either leak,
+#      or a failed reap at the end, fails the run.
 # It owns only its scratch directory, its tmpfs, the loops backed there, the ublk devices its
 # daemon recorded there and the mounts below it; the namespace ends with the run.
 set -euo pipefail
@@ -81,19 +82,27 @@ sweep_loops() {
         losetup --detach "$loop" || echo "csi-mount-test: could not detach $loop" >&2
     done < <(losetup --list --noheadings --raw --output NAME,BACK-FILE)
 }
-# ublk_disks lists the host's ublk disks; the run's own are those not listed before it.
-ublk_disks() { find /sys/block -mindepth 1 -maxdepth 1 -name 'ublkb*' -printf '%f\n' | sort; }
+# ublk_devices lists the host's ublk disks and ublk char devices (a dead device that lost
+# its disk keeps its char device); the run's own are those not listed before it.
+ublk_devices() {
+    find /sys/block /sys/class/ublk-char -mindepth 1 -maxdepth 1 \( -name 'ublkb*' -o -name 'ublkc*' \) -printf '%f\n' | sort
+}
 # reap_ublk deletes only the dead ublk devices the run's daemons recorded in the private
 # tmpfs (/run/flaminio/ublk in the image root).
 reap_ublk() { [[ ! -x $ROOTFS/usr/local/bin/flaminio-io ]] || in_image /usr/local/bin/flaminio-io cleanup </dev/null; }
+# A failed reap fails the run, whatever its status was.
 teardown() {
-    local m
-    if mountpoint -q "$ROOTFS/proc"; then reap_ublk >/dev/null 2>&1 || echo "csi-mount-test: could not reap ublk devices" >&2; fi
+    local m reap_failed=0
+    if mountpoint -q "$ROOTFS/proc" && ! reap_ublk >/dev/null 2>&1; then
+        echo "csi-mount-test: FAIL: could not reap ublk devices" >&2
+        reap_failed=1
+    fi
     sweep_loops >/dev/null
     for m in dev sys proc; do
         if mountpoint -q "$ROOTFS/$m"; then umount "$ROOTFS/$m" || echo "csi-mount-test: keeping $ROOTFS/$m" >&2; fi
     done
     if mountpoint -q "$ROOTFS"; then umount "$ROOTFS" || echo "csi-mount-test: keeping $ROOTFS" >&2; fi
+    [[ $reap_failed -eq 0 ]] || exit 1
 }
 in_image() { chroot "$ROOTFS" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C "$@"; }
 
@@ -136,7 +145,7 @@ inside() {
     fi
     [[ -c /dev/ublk-control ]] || die "no /dev/ublk-control after loading ublk_drv"
     local ublk_before
-    ublk_before=$(ublk_disks)
+    ublk_before=$(ublk_devices)
 
     # The stage mount's operands with the image's mount: a target named only by inherited fd 4
     # and LIBMOUNT_FORCE_MOUNT2=always (79-U5c-2, R1-2); the mount must land on that directory.
@@ -177,7 +186,7 @@ inside() {
         echo "csi-mount-test: FAIL: leaked loops (now detached): ${out//$'\n'/, }" >&2
         status=1
     fi
-    out=$(comm -13 <(printf '%s\n' "$ublk_before") <(ublk_disks) | tr '\n' ' ')
+    out=$(comm -13 <(printf '%s\n' "$ublk_before") <(ublk_devices) | tr '\n' ' ')
     if [[ -n ${out// /} ]]; then
         reap_ublk || true
         echo "csi-mount-test: FAIL: leaked ublk devices (reaped if recorded and dead): $out" >&2
@@ -206,7 +215,7 @@ if pgrep -x 'kubelet.*|kubelite|k3s.*|k0s.*|flaminio-io' >/dev/null; then
     die "refused: a kubelet, k3s or Flaminio node runs here (never run on lab VMs)"
 fi
 cargo=${CARGO:-cargo}
-needs=(go python3 unshare chroot tar losetup mountpoint "$cargo")
+needs=(go python3 unshare chroot tar losetup mountpoint modprobe "$cargo")
 [[ $EUID -eq 0 ]] || needs+=(sudo)
 for cmd in "${needs[@]}"; do
     command -v "$cmd" >/dev/null || die "needs $cmd"

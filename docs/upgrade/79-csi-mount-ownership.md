@@ -163,10 +163,10 @@ A raw-block publication whose effective readonly is set (the request's `readonly
 `csi.readOnly`, a reader-only access mode or an `ro` flag) is bound to a read-only ublk device
 of its own, which the data plane serves over the volume's live attachment: not to the volume's
 device ([ADR 0022](../adr/0022-read-only-raw-block-publications-use-a-second-read-only-ublk-device.md),
-[plan](../issues/79/readonly-block/)). The kernel refuses every write to it (`set_disk_ro`; a
-root `BLKROSET 0` does not clear it), and the data plane refuses any write that reaches it. The
-volume's own device and its other publications stay writable. Unpublishing tears down only that
-publication's device; while something still holds it open, NodeUnpublish returns
+[plan](../issues/79/readonly-block/)). The kernel refuses every write call to it
+(`set_disk_ro`; a root `BLKROSET 0` does not clear it), and the data plane refuses any write that
+reaches it. The volume's own device and its other publications stay writable. Unpublishing tears
+down only that publication's device; while something still holds it open, NodeUnpublish returns
 FailedPrecondition with its state kept, and a retry finishes once it is closed.
 
 - **The data plane must be this release's.** The node plugin asks it for the device over the
@@ -182,8 +182,15 @@ FailedPrecondition with its state kept, and a retry finishes once it is closed.
 - **Before a downgrade, unpublish every readonly raw-block publication** (delete or evict the Pods
   that use them). A plugin without readonly raw block refuses its whole state while any record has
   a read-only device, so every Flaminio volume on that node stops until those publications are
-  unpublished by a plugin that knows them. On each node this prints nothing once they are gone:
-  `sudo grep -l '"readonly_device"' /var/lib/kubelet/plugins/csi.flaminio.io/node-state/*`.
+  unpublished by a plugin that knows them. On each node this prints nothing once they are gone;
+  it lists the owner records (the files named by 64 hex digits directly in the root-only state
+  directory, not its `profiles`) that still have one. Root expands and searches them; any error
+  output means the check did not run:
+
+  ```bash
+  sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -l '"readonly_device"' {} +
+  ```
+
   The data plane's `/run/flaminio/ublk` records keep their shape: an older daemon reaps a
   leftover read-only device by its kernel identity, as it does any device.
 
