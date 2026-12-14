@@ -8,6 +8,10 @@
 - **Design:** approved by Ioannis Sfakianakis, 2026-11-20, of the same published clear snapshot.
 
 Approved with the recommended answer to each open question (see Settled at approval). The 2026-11-20 approval covers the published clear post-review text (including every plan-review fix recorded after the earlier 2026-11-13 approval, where present). Nothing is implemented yet.
+- **Raw-block readonly spec and design** ([readonly-block](readonly-block/)): approved by Ioannis
+  Sfakianakis, 2026-12-14, as written, with ADR 0022, and with the recommended answer to each open
+  question (Raw-block readonly, below). The ublk revision of 2026-12-12 had no plan review loop of
+  its own before the approval. Nothing of it is implemented yet.
 
 ## Settled at approval
 
@@ -1775,3 +1779,47 @@ Review round 3 (PR3):
   `mesh up`, pairs across the two servers missed `mesh check`'s 3-second window and answered a
   minute later; WireGuard retries a lost handshake only after 5 s. A pair that does not answer
   gets one more try, up to 12 s for its first reply. A pair that stays silent still fails.
+
+## Raw-block readonly: a second read-only ublk device (approved 2026-12-14)
+
+The later plan that the 2026-11-13 decision deferred, in its own pull request (the user's
+instruction of 2026-12-14: #114 ships with the interim refusal). The plan first chose a
+per-publication read-only **loop** device; a review found that a tenant can use the loop
+driver's consumer ioctls on its own loop devices for a node-wide denial of service the plugin
+cannot prevent. On 2026-12-12 the user switched the mechanism to a **second read-only ublk
+device** served by the data plane, which has no consumer-reachable redirect, clear or free
+ioctl. ADR 0022 was revised in place (still superseding 0021). The loop-era residue store, its
+256-record bound and the stacked-loop scan are dropped with the loop mechanism. The user
+approved the ublk [spec](readonly-block/spec.md) and [design](readonly-block/design.md) on
+2026-12-14.
+
+Settled by the user's answers: a reader that must see another publication's writes uses
+`O_DIRECT` reads or an `fsync` writer; buffered reads through a read-only publication may lag,
+and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
+
+- **79-RB-1 (cleanup contract; number reuse under ublk):** the pinned profile
+  `kubernetes-v1.35.0` keeps kubelet's lock loop over each block publication (MapBlockVolume
+  attaches a loop over the published block path, kubelet v1.35.0 `util.go` L447-L452; detached
+  first at unmap, L471-L472), now over the readonly ublk device. It is defence in depth, not
+  load-bearing: a ublk device exposes no consumer-reachable ioctl to free, clear or redirect it,
+  so a tenant cannot free its own publication device's number mid-run. The daemon frees the
+  number only at the plugin's teardown (`detach-readonly` at NodeUnpublish), which runs when the
+  publication is unbound; under this profile the container is terminated and the publication
+  unmapped before NodeUnpublish, so there is no live device-cgroup grant to a reused number, and
+  while any opener holds the device the daemon defers the kernel delete to the last close.
+  Readonly raw block therefore needs no new kubelet-profile qualification beyond #79's accepted
+  cleanup contract.
+- **79-RB-2 (the interim refusal ends):** once the ublk units land, a readonly raw-block
+  publication gets its own read-only ublk device instead of `FailedPrecondition`; this replaces
+  79-U6b-3 and 79-U5c-5.
+- **79-RB-3 (#15 device lifetime, amended):** the data plane serves one writable device plus a
+  set of read-only ublk frontends per live attachment generation, added and torn down through
+  three new root-only control-socket verbs (`attach-readonly`, `readonly-device-info`,
+  `detach-readonly`); this amends issue #15's implemented device-lifetime contract and control
+  grammar. ADR 0015 (node-wide shutdown authority) is untouched and needs no superseding ADR.
+- **79-RB-4 (authorization of `attach-readonly`, the recommended answer):** identity-matched
+  over the root-only socket against the live writable attachment's #15 identity, like
+  `detach-device`; no fresh capability handoff at NodePublish, no token minted or persisted, no
+  publish-time metadata round trip.
+- **79-RB-5 (the ADR form, the recommended answer):** ADR 0022 carries the #15 device-lifetime
+  amendment; #15's contract is not held to be ADR-level, and ADR 0015 needs no superseding ADR.

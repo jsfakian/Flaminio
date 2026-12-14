@@ -374,9 +374,11 @@ chosen, a readonly raw-block NodePublish and a reader-only raw-block NodeStage r
 `FailedPrecondition` before the device is exposed (decisions 79-U6b-3, 79-U5c-5; the user's
 instruction of 2026-11-13).
 
+**Chosen (approved 2026-12-14):** a second read-only ublk device per publication, served by the
+data plane ([plan](issues/79/readonly-block/), ADR 0022); not implemented yet.
+
 **Steps:**
-1. **Choose** a per-publication device mechanism with its own proof (an ADR if it needs one), or
-   an explicit restriction, in a later plan of #79.
+1. Implement the plan's units RB1–RB5 ([units](issues/79/readonly-block/units.md)).
 2. *Done when:* a readonly raw-block publication succeeds only when writes through it fail, shown
    by the shipped-image test writing to it, while other publications of the device stay writable.
 
