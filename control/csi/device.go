@@ -132,6 +132,28 @@ func checkUblkDeviceWith(path, sysfsRoot string, fs deviceFS) (deviceNumber, err
 	return rdev, nil
 }
 
+// blockDevicePath names the /dev node of a ublk block device number from sysfs's
+// /sys/dev/block/MAJ:MIN/uevent (DEVNAME). The name is no authority: pinDevice checks
+// the node's number against sysfs, and the caller checks the held device against its
+// record (issue 79, readonly raw block, R5, R9).
+func (h HostMounter) blockDevicePath(rdev deviceNumber) (string, error) {
+	sys := filepath.Dir(filepath.Dir(h.sysfs())) // /sys/class/block -> /sys
+	data, err := h.deviceFS().readFile(filepath.Join(sys, "dev", "block", rdev.String(), "uevent"))
+	if err != nil {
+		return "", fmt.Errorf("read sysfs uevent: %w", err)
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if name, ok := strings.CutPrefix(line, "DEVNAME="); ok {
+			path := "/dev/" + name
+			if !validUblkPath(path) {
+				return "", errors.New("device number names no ublk block device")
+			}
+			return path, nil
+		}
+	}
+	return "", errors.New("device number has no device name")
+}
+
 func (h HostMounter) pinDevice(path string, expected *DeviceIdentity) (*devicePin, error) {
 	fs := h.deviceFS()
 	bad := func(err error) (*devicePin, error) { return nil, deviceError{path, err.Error()} }

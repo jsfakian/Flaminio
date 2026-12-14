@@ -1845,3 +1845,20 @@ and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
   block size are sampled from the stage's held writable device (`pin.blockState()`); the live
   read-only device must equal both that and its record. A `readonly-device-info` reply with a
   leading zero is refused (the daemon never sends one).
+- **79-RB-12 (finding a recorded device again; unit RB4):** only an `intent` record is resumed by
+  its key (`attach-readonly` again). A `created` record, on resume or ready retry, finds its
+  device by the recorded number (`/sys/dev/block/MAJ:MIN`, then the pinned number and the full
+  R5 check), never by asking the daemon to create by key: that could serve a new device behind
+  an existing bind (R8) and would find the device by key rather than by its recorded identity
+  (R9). A `created` device that vanished while the attachment lives keeps its preparing record
+  refusing until unpublish, or a sibling publication or unstage retires it.
+- **79-RB-13 (resumable, narrowed; unit RB4):** a record resumes only if it is preparing, of this
+  boot, holds a device record, has nothing mounted, and belongs to the stage's operation and the
+  same request; anything else retires as before.
+- **79-RB-14 (check before record; unit RB4):** the R5 check runs on the candidate device before
+  `created` is written, so the record holds exactly what was checked; a failed check leaves
+  `intent`, and the retry is idempotent by key. R5 runs again after the bind; a failure rolls
+  the bind back (FailedPrecondition).
+- **79-RB-15 (codes outside the named messages; unit RB4):** a key collision or a failed key
+  generation is Internal; a teardown whose verification fails is Unavailable with state
+  retained; a busy reply during teardown (79-RB-7) counts as deferred.

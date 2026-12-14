@@ -637,8 +637,9 @@ func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespac
 // checkReadonlyDeviceSuccessor moves a readonly device record only forward: absent, then
 // intent (its key, recorded while preparing), then created (the identity, recorded once
 // while preparing), then clearing (the plugin's own teardown, while removing). The key
-// never changes and the identity is fixed once durable (R9, R10); the record is never
-// dropped, only retired with its owner once the device is gone (R11).
+// never changes and the identity is fixed once durable (R9, R10); the field is never
+// dropped, and the record retires only whole, with its owner. That the device is gone
+// first (R11) is the node lifecycle's rule (clearReadonlyDevice), not the store's.
 func checkReadonlyDeviceSuccessor(prev, next ownerRecord) error {
 	a, b := prev.ReadonlyDevice, next.ReadonlyDevice
 	switch {

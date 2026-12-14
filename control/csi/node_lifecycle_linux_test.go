@@ -36,10 +36,22 @@ type fakeKernel struct {
 	formatErr                                              error
 	unverified, busy, holder                               bool
 	effects                                                []string
+	// blocks are the read-only ublk devices by /dev path (the fake daemon's);
+	// volumeState is every volume device's read-only flag and geometry.
+	blocks      map[string]fakeBlock
+	volumeState blockState
+	devicePaths int // blockDevicePath lookups
+}
+
+type fakeBlock struct {
+	rdev  deviceNumber
+	seq   uint64
+	state blockState
 }
 
 func newFakeKernel() *fakeKernel {
-	return &fakeKernel{nextID: 500, mounts: map[string]mountEvidence{}, content: map[string]probeClass{}}
+	return &fakeKernel{nextID: 500, mounts: map[string]mountEvidence{}, content: map[string]probeClass{}, blocks: map[string]fakeBlock{},
+		volumeState: blockState{size: 1 << 30, logicalBlockSize: 4096}}
 }
 
 func (k *fakeKernel) pinPath(s *qualifiedSession, path, volume string, kind volumePathKind, create bool) (*pinnedPath, error) {
@@ -95,6 +107,7 @@ type fakeDev struct {
 	k      *fakeKernel
 	rdev   deviceNumber
 	seq    uint64
+	state  blockState
 	closed bool
 }
 
@@ -109,14 +122,35 @@ func (d *fakeDev) Close() error {
 func (d *fakeDev) stat() (deviceStat, error) {
 	return deviceStat{mode: os.ModeDevice, rdev: d.rdev}, nil
 }
-func (d *fakeDev) diskseq() (uint64, error) { return d.seq, nil }
+func (d *fakeDev) diskseq() (uint64, error)        { return d.seq, nil }
+func (d *fakeDev) blockState() (blockState, error) { return d.state, nil }
 
+// pinDevice pins a volume device by its expected identity, or a read-only device the
+// fake daemon serves by its path alone.
 func (k *fakeKernel) pinDevice(path string, expected *DeviceIdentity) (*devicePin, error) {
-	if expected == nil || expected.Device != path {
+	if expected == nil {
+		b, ok := k.blocks[path]
+		if !ok {
+			return nil, deviceError{path, "no such block device"}
+		}
+		k.pinsOpen++
+		return &devicePin{path: path, rdev: b.rdev, fd: &fakeDev{k: k, rdev: b.rdev, seq: b.seq, state: b.state}}, nil
+	}
+	if expected.Device != path {
 		return nil, errors.New("strict device identity required")
 	}
 	k.pinsOpen++
-	return &devicePin{path: path, rdev: expected.Rdev, fd: &fakeDev{k: k, rdev: expected.Rdev, seq: expected.Diskseq}}, nil
+	return &devicePin{path: path, rdev: expected.Rdev, fd: &fakeDev{k: k, rdev: expected.Rdev, seq: expected.Diskseq, state: k.volumeState}}, nil
+}
+
+func (k *fakeKernel) blockDevicePath(rdev deviceNumber) (string, error) {
+	k.devicePaths++
+	for path, b := range k.blocks {
+		if b.rdev == rdev {
+			return path, nil
+		}
+	}
+	return "", os.ErrNotExist
 }
 
 func (k *fakeKernel) Inspect(_ *pathBootstrap, target string) (MountInspection, error) {
@@ -205,13 +239,16 @@ func (k *fakeKernel) bindFilesystemPublication(_ *qualifiedSession, target, stag
 	return k.effect(target.path, mountEvidence{Entry: e, Stat: MountStat{MountID: e.ID, Device: id.Rdev, Inode: 2, Mode: os.ModeDir | 0o755}})
 }
 
-func (k *fakeKernel) bindBlockPublication(_ *qualifiedSession, target *pinnedPath, _ *devicePin, id DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+func (k *fakeKernel) bindBlockPublication(_ *qualifiedSession, target *pinnedPath, _ *devicePin, id DeviceIdentity, roPin *devicePin, roID DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+	if readonly != (roPin != nil) {
+		return mountEvidence{}, errReadonlyBlockNeedsDevice
+	}
 	k.binds++
 	if readonly {
-		return mountEvidence{}, errReadonlyBlockUnsupported
+		id = roID // the publication's own read-only device, never the volume's
 	}
 	devtmpfs := deviceNumber{0, 5}
-	e := k.entry(devtmpfs, "/"+filepath.Base(id.Device), "devtmpfs", expectedVFSOptions(c, false, true), []string{"rw"})
+	e := k.entry(devtmpfs, "/"+filepath.Base(id.Device), "devtmpfs", expectedVFSOptions(c, readonly, true), []string{"rw"})
 	return k.effect(target.path, mountEvidence{Entry: e, Stat: MountStat{MountID: e.ID, Device: devtmpfs, Rdev: id.Rdev, Inode: 99, Mode: os.ModeDevice | 0o600}, Diskseq: id.Diskseq})
 }
 
@@ -242,6 +279,19 @@ type fakeDaemon struct {
 	attaches, detaches, statuses     int
 	loseAttachReply, loseDetachReply bool
 	refuse                           error
+	// The read-only devices it serves, keyed by (attachment lifetime, key) like the
+	// daemon's registry; created in kernel's blocks.
+	kernel                                           *fakeKernel
+	readonly                                         map[string]*fakeReadonly
+	roNext, roCreates, roDetaches, roInfos           int
+	roRefuse, roInfoErr                              error
+	loseReadonlyAttachReply, loseReadonlyDetachReply bool
+}
+
+type fakeReadonly struct {
+	key  string
+	id   DeviceIdentity // its own number and disk sequence, its attachment's lifetime
+	held bool           // an opener holds it: its teardown waits for the last close
 }
 
 type fakeEntry struct {
@@ -252,13 +302,111 @@ type fakeEntry struct {
 }
 
 func newFakeDaemon(pub ed25519.PublicKey) *fakeDaemon {
-	return &fakeDaemon{pub: pub, boot: testOwnerBoot, nonce: bytes.Repeat([]byte{7}, 32), instance: 1, entries: map[string]*fakeEntry{}}
+	return &fakeDaemon{pub: pub, boot: testOwnerBoot, nonce: bytes.Repeat([]byte{7}, 32), instance: 1, entries: map[string]*fakeEntry{},
+		readonly: map[string]*fakeReadonly{}}
 }
 
 func (d *fakeDaemon) restart() {
 	d.nonce = bytes.Repeat([]byte{byte(d.instance + 8)}, 32)
 	d.instance++
 	d.entries = map[string]*fakeEntry{}
+	for k := range d.readonly {
+		d.removeReadonly(k)
+	}
+}
+
+func (d *fakeDaemon) removeReadonly(k string) {
+	if d.kernel != nil {
+		delete(d.kernel.blocks, d.readonly[k].id.Device)
+	}
+	delete(d.readonly, k)
+}
+
+// AttachReadonly serves a read-only device over the volume's live normal attachment the
+// identity names, idempotently per (attachment, key) (R4).
+func (d *fakeDaemon) AttachReadonly(_ context.Context, att DeviceIdentity, key string) (string, error) {
+	if d.roRefuse != nil {
+		return "", d.roRefuse
+	}
+	if !att.validLifetime() || !validReadonlyKey(key) {
+		return "", errors.New("data plane: invalid attach-readonly request")
+	}
+	e, ok := d.entries[att.Volume]
+	if !ok || e.purpose != purposeNormal {
+		return "", errNoWritableAttachment
+	}
+	if !sameLifetime(e.id, att) {
+		return "", errStaleAttachment
+	}
+	k := lifetimeWords(att) + " " + key
+	r, ok := d.readonly[k]
+	if !ok {
+		d.roNext++
+		n := uint64(d.roNext)
+		id := DeviceIdentity{Volume: att.Volume, State: "running", BootUUID: d.boot, Device: fmt.Sprintf("/dev/ublkb%d", 100+n),
+			Instance: d.instance, Generation: att.Generation, FirstEpoch: att.FirstEpoch, Diskseq: 900 + n, Rdev: deviceNumber{260, uint32(n)}}
+		r = &fakeReadonly{key: key, id: id}
+		d.readonly[k] = r
+		d.roCreates++
+		vs := d.kernel.volumeState
+		d.kernel.blocks[id.Device] = fakeBlock{rdev: id.Rdev, seq: id.Diskseq, state: blockState{readOnly: 1, size: vs.size, logicalBlockSize: vs.logicalBlockSize}}
+	}
+	if d.loseReadonlyAttachReply {
+		d.loseReadonlyAttachReply = false
+		return "", errors.New("data plane: no answer: EOF")
+	}
+	return r.id.Device, nil
+}
+
+func (d *fakeDaemon) ReadonlyDeviceInfo(_ context.Context, volume string, rdev deviceNumber) (DeviceIdentity, error) {
+	d.roInfos++
+	if d.roInfoErr != nil {
+		return DeviceIdentity{}, d.roInfoErr
+	}
+	for _, r := range d.readonly {
+		if r.id.Volume == volume && r.id.Rdev == rdev {
+			id := r.id
+			id.Device = ""
+			return id, nil
+		}
+	}
+	return DeviceIdentity{}, nil
+}
+
+// DetachReadonly is the conditional teardown of one read-only device by its own
+// identity; a held device is stopped but stays until its last opener closes.
+func (d *fakeDaemon) DetachReadonly(_ context.Context, device DeviceIdentity) error {
+	for k, r := range d.readonly {
+		if r.id.Volume != device.Volume || r.id.Rdev != device.Rdev {
+			continue
+		}
+		own := r.id
+		own.Device = device.Device
+		if !sameLifetime(own, device) {
+			return errStaleDetach
+		}
+		d.roDetaches++
+		if !r.held {
+			d.removeReadonly(k)
+		}
+		break
+	}
+	if d.loseReadonlyDetachReply {
+		d.loseReadonlyDetachReply = false
+		return errors.New("data plane: no answer: EOF")
+	}
+	return nil
+}
+
+// readonlyDevices lists the volume's read-only devices the daemon serves.
+func (d *fakeDaemon) readonlyDevices(volume string) []DeviceIdentity {
+	var out []DeviceIdentity
+	for _, r := range d.readonly {
+		if r.id.Volume == volume {
+			out = append(out, r.id)
+		}
+	}
+	return out
 }
 
 func (d *fakeDaemon) AttachChallenge(context.Context) ([]byte, error) {
@@ -326,6 +474,12 @@ func (d *fakeDaemon) DetachDevice(_ context.Context, expected DeviceIdentity) er
 	}
 	d.detaches++
 	delete(d.entries, expected.Volume)
+	// The attachment's end stops every read-only device served over it (R9).
+	for k, r := range d.readonly {
+		if r.id.Volume == expected.Volume && r.id.Generation == expected.Generation {
+			d.removeReadonly(k)
+		}
+	}
 	if d.loseDetachReply {
 		d.loseDetachReply = false
 		return errors.New("data plane: no answer: EOF")
@@ -438,6 +592,7 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	h := &lifecycleHarness{t: t, ctx: context.Background(), root: root, meta: &testMeta{Meta: m}, ctrl: &Controller{Meta: m},
 		kernel: newFakeKernel(), daemon: newFakeDaemon(key.Public().(ed25519.PublicKey)), store: store, session: s}
+	h.daemon.kernel = h.kernel
 	h.state = &faultState{lifecycleState: store}
 	h.node = &Node{NodeID: "a", lifecycle: &nodeLifecycle{node: "a", session: s, state: h.state, ops: h.kernel, dp: h.daemon, meta: h.meta}}
 	return h
@@ -662,26 +817,6 @@ func TestOwnedLifecycleRawBlock(t *testing.T) {
 		t.Fatalf("leftover entries %v mounts %v", h.daemon.entries, h.kernel.mounts)
 	}
 	h.checkNoLeakedPins()
-}
-
-func TestOwnedReadonlyRawBlockRefusedBeforeAnyEffect(t *testing.T) {
-	h := newLifecycleHarness(t)
-	v := h.volume("pvc-b", true)
-	wantCode(t, "stage", h.stage(v), codes.OK)
-	attaches, statuses := h.daemon.attaches, h.daemon.statuses
-	reader := blockCap()
-	reader.AccessMode.Mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
-	for name, c := range map[string]struct {
-		vc       *csi.VolumeCapability
-		readonly bool
-	}{"readonly request": {blockCap(), true}, "reader-only mode": {reader, false}} {
-		wantCode(t, name, h.publishAt(v, v.target, c.vc, c.readonly), codes.FailedPrecondition)
-	}
-	_, err := h.node.NodeStageVolume(h.ctx, &csi.NodeStageVolumeRequest{VolumeId: v.id, StagingTargetPath: v.stage, VolumeCapability: reader})
-	wantCode(t, "reader-only block stage", err, codes.FailedPrecondition)
-	if _, found := h.owner(v.target); found || h.kernel.binds != 0 || h.daemon.attaches != attaches || h.daemon.statuses != statuses {
-		t.Fatal("readonly raw-block refusal had an effect")
-	}
 }
 
 func TestOwnedValidationBeforeEffects(t *testing.T) {

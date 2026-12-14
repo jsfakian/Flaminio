@@ -128,7 +128,12 @@ func (s *seamState) createOwner(r ownerRecord) error {
 }
 
 func (s *seamState) replaceOwner(prev, next ownerRecord) error {
-	return s.p.do("state.replace:"+string(next.Phase), func() error { return s.lifecycleState.replaceOwner(prev, next) })
+	event := "state.replace:" + string(next.Phase)
+	// A readonly device's own transition is its own event (readonly raw block).
+	if d := next.ReadonlyDevice; d != nil && (prev.ReadonlyDevice == nil || prev.ReadonlyDevice.State != d.State) {
+		event = "state.readonly:" + string(d.State)
+	}
+	return s.p.do(event, func() error { return s.lifecycleState.replaceOwner(prev, next) })
 }
 
 func (s *seamState) retireOwner(prev ownerRecord) error {
@@ -221,6 +226,18 @@ func (d *seamDaemon) DetachDevice(ctx context.Context, expected DeviceIdentity) 
 	return d.p.do("dp.detach", func() error { return d.lifecycleDataplane.DetachDevice(ctx, expected) })
 }
 
+func (d *seamDaemon) AttachReadonly(ctx context.Context, attachment DeviceIdentity, key string) (string, error) {
+	return seamCall(d.p, "dp.attach-ro", func() (string, error) { return d.lifecycleDataplane.AttachReadonly(ctx, attachment, key) })
+}
+
+func (d *seamDaemon) ReadonlyDeviceInfo(ctx context.Context, volume string, rdev deviceNumber) (DeviceIdentity, error) {
+	return seamCall(d.p, "dp.ro-info", func() (DeviceIdentity, error) { return d.lifecycleDataplane.ReadonlyDeviceInfo(ctx, volume, rdev) })
+}
+
+func (d *seamDaemon) DetachReadonly(ctx context.Context, device DeviceIdentity) error {
+	return d.p.do("dp.detach-ro", func() error { return d.lifecycleDataplane.DetachReadonly(ctx, device) })
+}
+
 type seamOps struct {
 	lifecycleOps
 	p *seamLog
@@ -266,11 +283,15 @@ func (o *seamOps) bindFilesystemPublication(s *qualifiedSession, target, stage *
 	})
 }
 
-func (o *seamOps) bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+func (o *seamOps) bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, roPin *devicePin, roExpected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
 	o.readonly = append(o.readonly, readonly)
 	return seamCall(o.p, "ops.bind", func() (mountEvidence, error) {
-		return o.lifecycleOps.bindBlockPublication(s, target, pin, expected, c, readonly)
+		return o.lifecycleOps.bindBlockPublication(s, target, pin, expected, roPin, roExpected, c, readonly)
 	})
+}
+
+func (o *seamOps) blockDevicePath(rdev deviceNumber) (string, error) {
+	return seamCall(o.p, "ops.device-path", func() (string, error) { return o.lifecycleOps.blockDevicePath(rdev) })
 }
 
 func (o *seamOps) unmountOwned(s *qualifiedSession, pp *pinnedPath, volume string, kind volumePathKind, want mountEvidence) error {
@@ -344,7 +365,7 @@ func (s *seamHarness) mutations(mark int) []string {
 		name := strings.TrimSuffix(e, "!")
 		switch {
 		case strings.HasPrefix(name, "state."), name == "meta.attach", name == "meta.reserve", name == "meta.start",
-			name == "meta.finish", name == "dp.attach", name == "dp.attach-init", name == "dp.detach",
+			name == "meta.finish", name == "dp.attach", name == "dp.attach-init", name == "dp.detach", name == "dp.attach-ro", name == "dp.detach-ro",
 			name == "ops.format", name == "ops.mount", name == "ops.bind", name == "ops.unmount", name == "ops.pin":
 			out = append(out, e)
 		}
@@ -1201,9 +1222,9 @@ func TestOwnedMetadataFailureCodes(t *testing.T) {
 // --- (6) Effective readonly (S5) ---
 
 // Block and filesystem x every supported mode x Readonly x {none, ro, rw}: rw under
-// effective readonly is InvalidArgument; raw-block effective readonly is
-// FailedPrecondition before any seam; otherwise the primitive receives exactly
-// request OR reader-only OR ro.
+// effective readonly is InvalidArgument; otherwise the primitive receives exactly
+// request OR reader-only OR ro, and raw-block effective readonly binds its own
+// read-only device (readonly raw block, R13).
 func TestOwnedEffectiveReadonlyMatrix(t *testing.T) {
 	modes := []csi.VolumeCapability_AccessMode_Mode{
 		csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER, csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
@@ -1232,15 +1253,7 @@ func TestOwnedEffectiveReadonlyMatrix(t *testing.T) {
 				}
 				v := s.mapVolume(id, block, "pod-0")
 				reader := mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY
-				m := s.mark()
 				_, err := s.node.NodeStageVolume(s.ctx, &csi.NodeStageVolumeRequest{VolumeId: id, StagingTargetPath: v.stage, VolumeCapability: capOf()})
-				if block && reader {
-					wantCode(t, "reader-only block stage", err, codes.FailedPrecondition)
-					if len(s.since(m)) != 0 {
-						t.Fatalf("reader-only block stage reached seams: %v", s.since(m))
-					}
-					return
-				}
 				wantCode(t, "stage", err, codes.OK)
 				if !block && (len(s.sops.readonly) != 1 || s.sops.readonly[0] != reader) {
 					t.Fatalf("stage mount readonly %v, want %v", s.sops.readonly, reader)
@@ -1260,8 +1273,6 @@ func TestOwnedEffectiveReadonlyMatrix(t *testing.T) {
 						err := s.publishAt(v, target, capOf(flags...), readonly)
 						what := fmt.Sprintf("publish readonly=%v flags=%v", readonly, flags)
 						switch {
-						case block && effective:
-							wantCode(t, what, err, codes.FailedPrecondition)
 						case slices.Contains(flags, "rw") && effective:
 							wantCode(t, what, err, codes.InvalidArgument)
 						default:
@@ -1273,11 +1284,13 @@ func TestOwnedEffectiveReadonlyMatrix(t *testing.T) {
 							if rec.Readonly != effective || slices.Contains(rec.MountOptions, "ro") != effective {
 								t.Fatalf("%s: record readonly %v options %v", what, rec.Readonly, rec.MountOptions)
 							}
+							if ro := block && effective; (rec.ReadonlyDevice != nil) != ro || ro && (rec.ReadonlyDevice.State != readonlyCreated ||
+								s.kernel.mounts[target].Stat.Rdev.String() != rec.ReadonlyDevice.Rdev) {
+								t.Fatalf("%s: readonly device %+v bound %v", what, rec.ReadonlyDevice, s.kernel.mounts[target].Stat.Rdev)
+							}
 							wantCode(t, what+" retry", s.publishAt(v, target, capOf(flags...), readonly), codes.OK)
 							flipped := !readonly || reader || slices.Contains(flags, "ro")
 							switch {
-							case block && flipped:
-								wantCode(t, what+" readonly block", s.publishAt(v, target, capOf(flags...), !readonly), codes.FailedPrecondition)
 							case flipped == effective:
 								wantCode(t, what+" same effective readonly", s.publishAt(v, target, capOf(flags...), !readonly), codes.OK)
 							case slices.Contains(flags, "rw") && flipped:

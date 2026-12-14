@@ -10,8 +10,8 @@
 | Part | Focus | Base | Completed head | Paths | State/open findings |
 |---|---|---|---|---|---|
 | RB2 | code+security | `af67621` | `fc4f0f5` | `control/csi/owners.go`, `owners_test.go` | **clear** (Nits 1–4) |
-| RB1 | security | `fc4f0f5` | `95e56cf` | `dataplane/` (flaminio-io, flaminio-node), `control/csi/testdata/control-text-vectors.json` | complete; open S-M1, S-L1–S-L4 |
-| RB1 | code | `fc4f0f5` | `95e56cf` | as above | complete; open C-M1, C-L1–C-L3 |
+| RB1 | security | `fc4f0f5` | `0d1422e` | `dataplane/` (flaminio-io, flaminio-node), `control/csi/testdata/control-text-vectors.json`, design Risks | **clear** (round 2) |
+| RB1 | code | `fc4f0f5` | `0d1422e` | as above | **clear** (round 2) |
 | RB3 | code+security | `95e56cf` | `99e4c5f` | `control/csi/dataplane.go`, `device.go`, `device_linux.go`, `dataplane_readonly_test.go` | complete; open R3-L1, R3-L2 |
 
 ### RB2 round 1: code and security (one reviewer; control/csi is not a safety path)
@@ -71,3 +71,16 @@ operand is validated before sending; no key is echoed; the ioctl helper is sound
   reply; one test case's comment.
 
 Fix round 1 for RB3 runs after RB4 (the same package).
+
+### RB1 round 2: code and security, incremental (`95e56cf..0d1422e`)
+
+Clear in both focuses. Every round-1 finding is closed with a test that fails without its fix
+(C-M1, S-M1, S-L1, S-L2/C-L1, C-L2, S-L3/C-L3; S-L4 in the design). No regression: kept
+read-only routes are keyed by never-reused op ids and every one ends with a `Done`; the
+completion permit follows the lock order and cannot be bypassed; `readonly_ready` replies `ok`
+only on a verified device and removes the frontend on every error. Nits, not taken: clock
+observers are never pruned (an existing pattern); the writable detach's fixed "30 s"; the ready
+test's fixed temporary directory; the retry's "no longer live" wording under quarantine. On
+record: on an error, `readonly_ready` now forgets the frontend a few milliseconds before the
+device and its `/run` record are deleted; the plugin never learned that device, which refuses
+writes.

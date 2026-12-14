@@ -148,7 +148,9 @@ func (l *nodeLifecycle) removeStage(ctx context.Context, rec ownerRecord) error 
 // namespace cannot see (hiddenLive). The others own nothing (kubelet sends no
 // NodeUnpublishVolume after a final NodePublishVolume error, and a previous boot's mounts
 // are gone): each is retired as NodeUnpublishVolume would retire it, so it neither blocks
-// its stage nor counts against a new publication (79-U6b-R1-A1, 79-U6b-R1-B1).
+// its stage nor counts against a new publication (79-U6b-R1-A1, 79-U6b-R1-B1). That
+// includes a sibling's resumable readonly block publication, whose own read-only device
+// removePath tears down first (R11).
 func (l *nodeLifecycle) livePublications(ctx context.Context, stagePath, except string) ([]ownerRecord, error) {
 	records, err := l.state.ownerRecords()
 	if err != nil {
@@ -227,10 +229,14 @@ func (l *nodeLifecycle) initializationSettled(ctx context.Context, rec ownerReco
 }
 
 // removePath unmounts a record's matching mount and retires it (publications and
-// previous-boot records; a stage also needs its device detached, removeStage).
+// previous-boot records; a stage also needs its device detached, removeStage). A readonly
+// block publication's own read-only device is torn down in between (clearReadonlyDevice).
 func (l *nodeLifecycle) removePath(ctx context.Context, rec ownerRecord) error {
 	rec, err := l.unmountRecorded(ctx, rec, nil)
 	if err != nil {
+		return err
+	}
+	if rec, err = l.clearReadonlyDevice(ctx, rec); err != nil {
 		return err
 	}
 	return l.retirePath(rec)
