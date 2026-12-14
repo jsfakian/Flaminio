@@ -1,10 +1,8 @@
 # Continuous integration
 
-Every check runs on self-hosted runners on centaur, a Linux server on the lab's network, so CI
-uses almost none of the private repository's GitHub Actions minutes: only the Fuzz workflow's
-report job runs on GitHub's runners, for about a minute when a run failed, so that it still runs if
-centaur is down. Every job is a `make` target, so a failure reproduces locally with the same
-command.
+Every check runs on GitHub-hosted runners, which are free for a public repository and start from
+a clean machine each time. Every job is a `make` target, so a failure reproduces locally with the
+same command.
 
 ## What runs when
 
@@ -12,14 +10,13 @@ command.
 |---|---|---|
 | [CI](../.github/workflows/ci.yml) | every pull request and push to `main` | `lint`; Rust tests (`cargo test --locked`, then `fuzz-regressions`); `race`; `hygiene`; `contracts`; `sim`; `sanitize QUICK=1` |
 | [Nightly](../.github/workflows/nightly.yml) | 01:00 UTC, and by hand | simulation of 200 000 seeds starting from a new one each day; `crash-test`; `race COUNT=20`; `sanitize`; `miri`; `hygiene` |
-| [Fuzz](../.github/workflows/fuzz.yml) | Saturdays 02:00 UTC, and by hand | `fuzz`, 10 minutes per target; the corpus carries over between runs; failing inputs are kept and reported (see [Fuzzing](#fuzzing)) |
-| [Lab](../.github/workflows/lab.yml) | by hand only | one lab check on the lab VMs, from the lab runner |
+| [Fuzz](../.github/workflows/fuzz.yml) | Saturdays 02:00 UTC, and by hand | `fuzz`, 10 minutes per target; the corpus carries over between runs as an artifact; failing inputs are kept and reported (see [Fuzzing](#fuzzing)) |
 | [Dependabot](../.github/dependabot.yml) | weekly | one pull request each for Cargo (the data plane, and the fuzz crate's own lockfile), Go modules and GitHub Actions |
 
 What the targets check:
 
 - **`lint`:** clippy with warnings as errors, rustfmt, `go vet`, gofmt, `buf lint`, shellcheck on
-  every script, and actionlint on the workflows (runner labels in `.github/actionlint.yaml`).
+  every script, and actionlint on the workflows.
   Hermetic script checks cover multi-volume isolation, A/B ordering/adapters and measurement
   report validation without running lab workloads.
 - **`hygiene`:** cargo-deny (known vulnerabilities, unmaintained crates, licenses, duplicate
@@ -53,7 +50,7 @@ What the targets check:
 - **Store space:** `chunk_churn_leaves_no_space_behind` (in `cargo test`) creates, writes and
   deletes chunks round after round and requires every data cluster and metadata page back.
 
-The lab VMs are not needed: centaur builds and tests the Linux-only code (io_uring) itself.
+The lab VMs are not needed: the runners build and test the Linux-only code (io_uring) themselves.
 
 ## Fuzzing
 
@@ -71,8 +68,8 @@ target fail, committed (design: [docs/issues/4](issues/4/design.md)):
 **When a Fuzz run fails or is cancelled,** it opens an issue labelled `fuzz`, or comments on the
 open one, saying whether it kept failing inputs or ended without any (a build or toolchain
 failure, or a hang). It keeps
-the inputs as the artifact `fuzz-artifacts-<attempt>` (90 days) and in
-`~/.cache/flaminio-ci/fuzz-artifacts/<run id>-<attempt>/` on the runner host. To fix one:
+the inputs as the artifact `fuzz-artifacts-<attempt>` (90 days), which anyone with a GitHub
+account can download. To fix one:
 
 1. Copy the input into `dataplane/fuzz/regressions/<target>/`, keeping libFuzzer's name
    (`crash-<sha1>`, `timeout-…`, `oom-…`, `leak-…`). A `slow-unit-…` file is not a failure:
@@ -94,59 +91,38 @@ others. A file in `regressions/` is `empty`, `seed-<what>`, or libFuzzer's name 
 leaves `dataplane/fuzz/Cargo.lock` stale, and the contracts job fails. Update it on
 that branch: `cd dataplane/fuzz && cargo update --workspace`, then commit and push.
 
+**The corpus** is the artifact `fuzz-corpus` of the last Fuzz run on `main`, kept 90 days. A run
+that finds none starts from the regression inputs.
+
 ## Runners
 
-| Runner | Label | Runs |
-|---|---|---|
-| `centaur-flaminio-1` … `-5` | `flaminio` | CI, Nightly, Fuzz |
-| `centaur-flaminio-lab` | `flaminio-lab` | Lab, one check at a time |
+Every job runs on `ubuntu-24.04`. [`.github/actions/setup`](../.github/actions/setup/action.yml)
+installs the pinned toolchains and tools and caches the downloads; a job asks for what it needs
+beyond Go and stable Rust with `toolchain: nightly` or `toolchain: check-tools`.
 
-Each runner is a systemd user service, `actions-runner-<name>`, in `~/actions-runners/<name>`,
-running as `jsfakian`. Builds persist between runs in `~/.cache/flaminio-ci/<runner>/target`
-(outside the workspace, which checkout cleans), and the fuzz corpus in
-`~/.cache/flaminio-ci/fuzz-corpus`. Deleting `~/.cache/flaminio-ci` is safe; the next runs build
-from scratch.
+**Pinned versions:** the Rust toolchain in `dataplane/rust-toolchain.toml`, the Go toolchain in
+`go.mod`, the nightly and the Go check tools in the `Makefile`, and the cargo tools in
+[`scripts/ci/toolchain.sh`](../scripts/ci/toolchain.sh).
 
-**Setting up a host, or adding a runner,** from a checkout on the host:
+**Security. Never register a self-hosted runner on this repository.** It is public: a pull request
+from a fork can change the workflow files, so it can ask for any runner registered here, whatever
+the workflows on `main` say, and run its code there. Workflow runs of outside contributors also
+need a maintainer's approval (Settings → Actions → General).
 
-```sh
-scripts/ci/runner-host.sh tools                      # packages, Rust toolchains, cargo tools
-scripts/ci/runner-host.sh runner flaminio-6 flaminio # one more CI runner
-scripts/ci/runner-host.sh runner flaminio-lab flaminio-lab
-```
+## Lab checks
 
-`gh` on the host must be logged in with admin rights on the repository (or set `RUNNER_TOKEN`).
-To remove a runner: `systemctl --user disable --now actions-runner-<name>`, then
-`./config.sh remove` in its directory with a removal token
-(`gh api -X POST repos/jsfakian/Flaminio/actions/runners/remove-token --jq .token`).
-
-**Pinned versions:** the Rust toolchain in `dataplane/rust-toolchain.toml` (rustup installs it
-everywhere on first use), the Go toolchain in `go.mod`, and the check tools in the `Makefile` and
-in `runner-host.sh`. After changing a pin, rerun `runner-host.sh tools` on centaur.
-
-**Security.** The runners execute the repository's code as `jsfakian`, who can reach the lab and
-holds its keys. That is acceptable only while the repository stays private and only trusted
-people can push to it. Before making it public, remove the self-hosted runners: on a public
-repository, a pull request from a fork would run its code here.
-
-## The lab workflow
-
-Actions → Lab → Run workflow, then pick a check:
+The checks that need the lab VMs do not run in CI. Run them by hand from a checkout on a machine
+that reaches the lab ([docs/lab.md](lab.md)), with `SSH_IDENTITY` set to the key the VMs authorize
+when it is not the default one (on centaur, `~/.ssh/id_rsa_mac`):
 
 | Check | What it does |
 |---|---|
-| `status` | VM, node and `vol1` state. Changes nothing. |
-| `reconcile` | follow-ups §2: restarts every replica of `vol1`, attaches it on fl-a, fails if the first read waits more than 5 s ([script](../scripts/checks/reconcile.sh)) |
-| `resync` | follow-ups §3: a 16 GiB volume with 4 GiB written moved from fl-a to fl-b, fails above 4.5 GiB moved ([script](../scripts/checks/resync.sh)) |
-| `pvc-loop` | follow-ups §8: 100 PVC create/use/delete cycles, fails unless the stores end where they started ([script](../scripts/checks/pvc-loop.sh)) |
-| `node-fault`, `partition-test`, `chaos` | the `make` targets of the same names |
-| `csi-test` | `scripts/lab.sh csi test` |
+| `scripts/lab.sh status all` | VM state. Changes nothing. |
+| `scripts/checks/reconcile.sh` | follow-ups §2: restarts every replica of `vol1`, attaches it on fl-a, fails if the first read waits more than 5 s |
+| `scripts/checks/resync.sh` | follow-ups §3: a 16 GiB volume with 4 GiB written moved from fl-a to fl-b, fails above 4.5 GiB moved |
+| `scripts/checks/pvc-loop.sh` | follow-ups §8: 100 PVC create/use/delete cycles, fails unless the stores end where they started |
+| `make node-fault`, `make partition-test`, `make chaos` | fault injection |
+| `scripts/lab.sh csi test` | the CSI driver on the lab's Kubernetes |
 
-Every check but `status` takes the lab over (it restarts nodes, attaches and moves volumes), so it
-runs only with **take-over** checked. Do not run one during a demo.
-
-The lab runner reaches rhythm and rhythm-backup directly through its `~/.ssh/config`. The VMs
-authorize only the key that created them; on centaur that is `~/.ssh/id_rsa_mac`, which the
-workflow passes as `SSH_IDENTITY` (override with the repository variable `LAB_SSH_IDENTITY`). The
-runner has no `.lab/` state of its own, so the checks use the lab's Kubernetes on fl-w, not the
-Mac demo control plane.
+Every check but `status` takes the lab over (it restarts nodes, attaches and moves volumes). Run
+one at a time, and none during a demo.
