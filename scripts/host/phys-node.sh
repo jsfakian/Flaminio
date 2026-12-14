@@ -357,7 +357,8 @@ disk_lvm() {
         log "$md: RAID1 over ${disks[*]}, made earlier"
     else
         for d in "${disks[@]}"; do fresh_disk "$d"; done
-        sudo mdadm --create "$md" --name="$MD_NAME" --level=1 --raid-devices=2 --metadata=1.2 --run -- "${disks[@]}" ||
+        # No "--": mdadm 4.3 drops the devices after it; the by-id paths cannot start with "-".
+        sudo mdadm --create "$md" --name="$MD_NAME" --level=1 --raid-devices=2 --metadata=1.2 --run "${disks[@]}" ||
             die "mdadm --create failed"
         md_is_ours "$md" "${disks[@]}"
         log "$md: RAID1 over ${disks[*]} created (its first resync runs in the background)"

@@ -97,8 +97,10 @@ stub lvchange '[[ $1 != --addtag ]] || echo "$2" >"$STATE/lv-tags"'
 stub wipefs 'cat "$STATE/sig-${4##*/}" 2>/dev/null; :'
 stub blkid '[[ -e $STATE/blkid-${3##*/} ]] || exit 2'
 stub mdadm 'case $1 in
-    --create) mkdir -p "${2%/*}"; touch "$2"; shift 2; while [[ $1 != -- ]]; do shift; done; shift
-        for d; do readlink -f -- "$d"; done >"$STATE/md-members" ;;
+    --create) # As mdadm 4.3: a "--" drops the devices after it.
+        for d; do [[ $d != -- ]] || { echo "mdadm: You haven'"'"'t given enough devices (real or missing) to create this array" >&2; exit 1; }; done
+        mkdir -p "${2%/*}"; touch "$2"; shift 2
+        for d; do [[ $d == -* ]] || readlink -f -- "$d"; done >"$STATE/md-members" ;;
     --detail)
         if [[ $2 == --export ]]; then
             echo "MD_LEVEL=$(cat "$STATE/md-level" 2>/dev/null || echo raid1)"
@@ -257,7 +259,7 @@ recheck "the HDD in the allowlist" "is rotational" 'ln -sfn "$S/dev/sdc" "$S/by-
 fresh
 phys disk
 ok "the data disks"
-grep -qxF "mdadm --create $S/root/dev/md/ssd --name=ssd --level=1 --raid-devices=2 --metadata=1.2 --run -- $S/by-id/ata-SSD_A $S/by-id/ata-SSD_B" "$S/calls" ||
+grep -qxF "mdadm --create $S/root/dev/md/ssd --name=ssd --level=1 --raid-devices=2 --metadata=1.2 --run $S/by-id/ata-SSD_A $S/by-id/ata-SSD_B" "$S/calls" ||
     fail "mdadm --create: $(grep '^mdadm --create' "$S/calls")"
 called "the data disks" '^wipefs --no-act --noheadings -- .*/dev/sda$'
 called "the data disks" '^wipefs --no-act --noheadings -- .*/dev/sdb$'

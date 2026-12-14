@@ -1767,3 +1767,7 @@ Review round 3 (PR3):
   is the server's and stays. `PHYS_BUILD_ON=local` runs the same pinned, bounded container on
   the workstation (Linux x86_64 only); the default stays `server`. The servers still install
   the binary only at the SHA-256 the workstation computed.
+- **79-U7b-P-31 (mdadm's arguments):** found in the lab run: mdadm 4.3 (rhythm-backup) drops the
+  devices after a `--` and refused the create ("not enough devices"), before writing anything.
+  The call no longer passes `--`; the disks are allowlisted `/dev/disk/by-id` paths, which cannot
+  start with `-`. The test's fake mdadm refuses a `--` the same way.
