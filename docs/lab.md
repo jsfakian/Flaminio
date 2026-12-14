@@ -695,7 +695,9 @@ make phys-status
 CONFIRM=yes make phys-down                               # everything below, but the md array and VG
 ```
 
-Needs the lab's overlay among the VMs (`make mesh-up`), Kubernetes (`make k8s-up`) and the
+Needs the lab's port forwards (`make net-setup`: its `iptables` rules do not survive a server's
+reboot, and without them the other server cannot reach the VMs after `mesh up`), the overlay
+among the VMs (`make mesh-up`), Kubernetes (`make k8s-up`) and the
 metadata service (`make cluster-up`); the lab user's passwordless sudo on the servers, as
 `host-prep` does.
 

@@ -403,23 +403,7 @@ refuses.
 
 ## 18. CSI mount ownership: the volume check on a qualified host
 
-#79's local and lab checks have run ([report](issues/79/report.md#lab)): `make csi-mount-test`,
-`make csi-admission-test` (126 cases), and `make csi-deploy` on the lab's kubeadm v1.35.0 nodes
-with the policy applied. `make csi-test` (a Pod writes to a Flaminio PVC, moves to the other node
-and verifies its data; PVC deletion and restoration recorded) has not: the data plane refuses
-the lab VMs, which are not qualified for the physical clock profile (#83, ADR 0020).
-
-**How:** the two servers are physical and their clock contract was attested by the user on
-2026-12-11; `make phys-up` makes them data nodes and workers of the lab's cluster
-([lab guide](lab.md#physical-nodes-qualified-clock), decisions 79-U7b-P-*):
-
-```bash
-make phys-firewall                                    # only where ufw is active
-CLOCK_ATTESTATION=user-2026-12-11 make phys-up
-make csi-deploy
-CSI_TEST_NODES="rhythm rhythm-backup" make csi-test
-CONFIRM=yes make phys-down                            # afterwards; keeps rhythm-backup's md array and VG
-```
-
-*Done when:* `make csi-test` passes on nodes qualified for both `physical-boottime-v1` and
-`kubernetes-v1.35.0`, and its result is recorded in the #79 report.
+**Done 2026-12-14:** `CSI_TEST_NODES="rhythm rhythm-backup" make csi-test` passed on the two
+physical servers, qualified for both `physical-boottime-v1` and `kubernetes-v1.35.0`, after
+`make phys-up` ([report](issues/79/report.md#lab); lab guide,
+[Physical nodes](lab.md#physical-nodes-qualified-clock)).

@@ -1281,14 +1281,43 @@ the lab's k3s with upstream kubeadm v1.35.0.
   kubelet); live `csi-install-check: ok`. Live probe: a tenant Pod with a hostPath at
   `/var/lib/kubelet` is denied by the policy on the real API server. The kubelet-created socket
   directory is `root:root 0755` holding only `csi.sock`; `node-state` is `0700` (79-U7b-F-1).
-- **`make csi-test`: not run; it cannot run on this lab.** `make node-up` refuses the data plane
-  on the lab VMs ("clock profile refused; qualified physical host and operator clock contract
-  required"): since #83 (ADR 0020) the storage node starts only on a qualified physical host, and
-  the lab guide forbids a false attestation or a bypass. Without a data plane the node plugin's
-  NodeGetInfo is Unavailable on fl-a, so the kubelet does not register the driver there. (fl-b's
-  registration comes from a `flaminio-node` started 2026-12-10, before this run, which was not
-  used.) The PVC movement check (design "Lab") therefore needs a qualified physical host
-  (followups §18).
+- **`make csi-test` on the VMs: cannot run.** `make node-up` refuses the data plane on the lab
+  VMs ("clock profile refused; qualified physical host and operator clock contract required"):
+  since #83 (ADR 0020) the storage node starts only on a qualified physical host, and the lab
+  guide forbids a false attestation or a bypass. It ran on the physical servers instead (below).
+
+Run 2026-12-14 at the user's request, on the physical servers rhythm and rhythm-backup
+(decisions 79-U7b-P-*, follow-ups §18), with the user's clock attestation of 2026-12-11:
+
+- **`make phys-firewall`, `make phys-up`** (`PHYS_BUILD_ON=local`): pass at 3e64f64. Both
+  servers joined the kubeadm v1.35.0 cluster as workers and data nodes (rhythm: the 100 GiB
+  image file on a direct-I/O loop device; rhythm-backup: the 100 GiB LV `ssd/flaminio-data` on a
+  new RAID1 over its two Micron 5400 SSDs), each data device formatted blank. After every step,
+  each server's containers, host settings, published ports and VMs were as before (the Docker
+  guard; rhythm-backup's CI runners were paused for the run). `flaminio-io` sha256
+  `3f70122b0d0d96e07e13b7be3e21dcfd2feecf696baaa2d1ee5d71d10304908a`.
+- **Found by the run, fixed, each with its test:** rhythm's `DOCKER-USER` rule keeps its
+  containers off the Internet, so the build runs on the workstation (`PHYS_BUILD_ON=local`,
+  79-U7b-P-30); mdadm 4.3 drops the devices after `--` (79-U7b-P-31); the overlay check waits
+  for a WireGuard handshake (79-U7b-P-32); csi-test's node affinity used one `matchFields` term
+  with two values, which the API server refuses (one term per Node now). Also: rhythm had lost
+  the lab's port forwards to its VMs (`iptables` rules are not kept across a reboot), so
+  rhythm-backup could not reach them after `mesh up`; `make net-setup` restored them.
+- **Metadata service upgraded first,** as the upgrade notes require: the lab's
+  `flaminio-meta` was the 2026-11-19 build, which refused the new driver's create ("metadata
+  service lacks CheckCreateVolume; coordinated service upgrade is required"). The controller
+  was scaled to 0, the failed test claim and its volume deleted, `make meta-up` (sha256
+  `76ef1bf73b39cf20f40aa45a7ea7725bbd13ec6fefb536aacca1659cb8fc7145` on fl-a, fl-b, fl-w), then
+  `make csi-deploy`: install check ok before and after, the policy applied, the node plugin
+  running on both servers (on fl-a and fl-b it exits: no data plane, #83). The other volumes
+  (`pvc-950c7516-…`, `vol1`, `volb`) were not touched.
+- **`CSI_TEST_NODES="rhythm rhythm-backup" make csi-test`: pass.** Pod Ready on rhythm after
+  11 s ("created on rhythm"); volume `pvc-ff28c0f7-9c27-415b-819b-3f8e3baa83fd`, epoch 3120223,
+  target rhythm, replicas rhythm+rhythm-backup; moved off rhythm, Ready on rhythm-backup after
+  14 s ("verified on rhythm-backup"): provisioned, attached, formatted, written, moved with its
+  data intact. The test namespace and volume were deleted afterwards.
+- **Not run:** readonly raw block (refused by design in this pull request; its plan is separate),
+  and the node reboot with previous-boot records.
 
 ## ADRs
 
