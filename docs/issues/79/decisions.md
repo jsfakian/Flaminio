@@ -1841,3 +1841,7 @@ and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
   control thread, so they never wait behind a writable attach's metadata phase; writable
   attaches still go through the main loop. Lock order: registry, attachment entry, read-only
   device, engine.
+- **79-RB-11 (the volume's size in the R5 check; unit RB3):** "the volume's" size and logical
+  block size are sampled from the stage's held writable device (`pin.blockState()`); the live
+  read-only device must equal both that and its record. A `readonly-device-info` reply with a
+  leading zero is refused (the daemon never sends one).
