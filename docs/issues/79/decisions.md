@@ -1749,3 +1749,15 @@ Review round 3 (PR3):
   whose zone abbreviations `date` may misread. The abort path's snapshots run under
   `PHYS_SSH_TIMEOUT=60` (`timeout` around ssh), so an unreachable server cannot hold the exit.
 
+
+## Settled at the user's instruction of 2026-12-14
+
+- **Raw-block readonly leaves this pull request:** #114 ships with the interim refusal
+  (`FailedPrecondition` before exposure, 79-U6b-3 and 79-U5c-5). The mechanism gets its own
+  plan, review, approval and pull request; #79 stays open until then, and ADR 0021 keeps the
+  gate. One constraint on that plan: a loop device per publication is rejected, for a
+  denial-of-service risk.
+- **The volume check runs on the two servers:** `make phys-firewall`, `make phys-up`,
+  `make csi-deploy` and `make csi-test` on rhythm and rhythm-backup, with the clock attestation
+  of 2026-12-11 (79-U7b-P-9). rhythm-backup's CI runners are paused meanwhile: their job
+  containers come and go, which the Docker guard (79-U7b-P-6) would take for a change.
