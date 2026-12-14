@@ -1761,3 +1761,9 @@ Review round 3 (PR3):
   `make csi-deploy` and `make csi-test` on rhythm and rhythm-backup, with the clock attestation
   of 2026-12-11 (79-U7b-P-9). rhythm-backup's CI runners are paused meanwhile: their job
   containers come and go, which the Docker guard (79-U7b-P-6) would take for a change.
+- **79-U7b-P-30 (the build's place; amends P-7, P-22):** found in the lab run: rhythm's
+  `DOCKER-USER` chain drops what its containers receive from outside the campus network (it
+  protects the Whisper service), so the build there could not download its packages. The rule
+  is the server's and stays. `PHYS_BUILD_ON=local` runs the same pinned, bounded container on
+  the workstation (Linux x86_64 only); the default stays `server`. The servers still install
+  the binary only at the SHA-256 the workstation computed.

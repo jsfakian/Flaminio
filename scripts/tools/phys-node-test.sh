@@ -1107,6 +1107,7 @@ labrun() {
             record "phys_ssh $*"
             [[ $2 != *"docker run"* ]] || { cat >/dev/null; printf '\177ELF'; }
         }
+        phys_build_here() { record "phys_build_here $1" && cat >/dev/null && printf '\177ELF'; }
         run_on_phys() { record "run_on_phys $1 ${2##*/} ${*:3}"; }
         run_on_vm() {
             record "run_on_vm $1 ${2##*/} ${*:3}"
@@ -1205,6 +1206,17 @@ pings=$(sed -n "$(line_of 'phys_sh rhythm k8s-install'),$(line_of 'phys_sh rhyth
 [[ $pings == 4 ]] || fail "phys up: $pings pings among rhythm's VMs after br_netfilter, not 4"
 
 # No attestation: refused before the first call.
+# PHYS_BUILD_ON=local: the same bounded container on the workstation, none on a server.
+labrun "$att; PHYS_BUILD_ON=local" phys_up rhythm rhythm-backup
+((rc == 0)) || fail "phys up, local build: exit $rc: $(tail -2 "$w/err" | tr '\n' ';')"
+all_guarded "phys up, local build"
+[[ $(grep -c 'docker run' "$w/calls") == 1 ]] || fail "phys up, local build: $(grep -c 'docker run' "$w/calls") docker runs"
+grep -qE '^\[\] phys_build_here sudo docker run --rm -i --cpus 8 --memory 16g --memory-swap 16g --pids-limit 4096 ' "$w/calls" ||
+    fail "phys up, local build: not bounded or not on the workstation: $(grep 'docker run' "$w/calls" | cut -c1-200)"
+labrun "$att; PHYS_BUILD_ON=elsewhere" phys_up rhythm
+lab_refused "an unknown build place" "PHYS_BUILD_ON must be server or local"
+! grep -q 'docker run' "$w/calls" || fail "an unknown build place: built"
+export PHYS_BUILD_ON=server # labrun's setup runs in this shell: the default again
 labrun 'export CLOCK_ATTESTATION=' phys_up rhythm rhythm-backup
 lab_refused "phys up without the attestation" "nothing done"
 [[ ! -s $w/calls ]] || fail "phys up without the attestation: $(head -2 "$w/calls" | tr '\n' ';')"

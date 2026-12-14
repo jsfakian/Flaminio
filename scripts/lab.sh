@@ -1447,11 +1447,16 @@ csi_failover() {
 # docs/lab.md "Physical nodes (qualified clock)"; decisions 79-U7b-P-*. Every step on a server
 # runs between two snapshots of its Docker containers (phys_guarded, lib.sh).
 
+# COMMAND on this workstation (PHYS_BUILD_ON=local).
+phys_build_here() {
+    [[ $(uname -sm) == "Linux x86_64" ]] || die "PHYS_BUILD_ON=local needs a Linux x86_64 workstation, like the servers (this is $(uname -sm))"
+    bash -c "$1"
+}
 # flaminio-io for both servers, built once in PHYS_BUILD_IMAGE: a container on PHYS_A's server,
-# removed when the build ends, so no Rust toolchain is installed on either server. Into
-# .lab/phys/bin/flaminio-io.
+# or on this workstation (PHYS_BUILD_ON=local), removed when the build ends, so no Rust
+# toolchain is installed on either server. Into .lab/phys/bin/flaminio-io.
 phys_build() {
-    local channel out="$LOCAL_STATE_DIR/phys/bin/flaminio-io" script
+    local channel out="$LOCAL_STATE_DIR/phys/bin/flaminio-io" script run where=("the workstation" phys_build_here)
     channel=$(sed -n 's/^channel = "\([0-9.]*\)"$/\1/p' "$REPO_ROOT/dataplane/rust-toolchain.toml")
     [[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no Rust release in dataplane/rust-toolchain.toml"
     if ! [[ $PHYS_BUILD_IMAGE =~ ^docker\.io/library/rust:([0-9.]+)-slim-bookworm@sha256:[0-9a-f]{64}$ ]] ||
@@ -1460,6 +1465,11 @@ phys_build() {
     fi
     [[ $PHYS_BUILD_CPUS =~ ^[1-9][0-9]?$ && $PHYS_BUILD_MEMORY =~ ^[1-9][0-9]?g$ && $PHYS_BUILD_PIDS =~ ^[1-9][0-9]{2,4}$ ]] ||
         die "invalid PHYS_BUILD_CPUS, PHYS_BUILD_MEMORY or PHYS_BUILD_PIDS (scripts/lab.conf)"
+    case $PHYS_BUILD_ON in
+        server) where=("$(physvar "$PHYS_A" HOST)" phys_guarded "$PHYS_A" "the data plane's build" phys_ssh "$PHYS_A") ;;
+        local) ;;
+        *) die "PHYS_BUILD_ON must be server or local, not '$PHYS_BUILD_ON'" ;;
+    esac
     mkdir -p "${out%/*}"
     # In the container: libclang for libublk's bindings, then the build; the binary alone on stdout.
     script='set -euo pipefail
@@ -1471,14 +1481,13 @@ tar -xzf - -C /src
 cd /src/dataplane
 cargo build --release --locked -p flaminio-io >&2
 cat target/release/flaminio-io'
-    log "building flaminio-io in $PHYS_BUILD_IMAGE on $(physvar "$PHYS_A" HOST) ($PHYS_BUILD_CPUS CPUs, $PHYS_BUILD_MEMORY)"
+    log "building flaminio-io in $PHYS_BUILD_IMAGE on ${where[0]} ($PHYS_BUILD_CPUS CPUs, $PHYS_BUILD_MEMORY)"
     # The tracked files only (git ls-files -c: committed or staged), never untracked ones. The
     # container is bounded (CPUs, memory, processes), so the server's VMs keep theirs
     # (79-U7b-P-22); the image stays in the server's Docker (docs/lab.md).
+    run="sudo docker run --rm -i --cpus $PHYS_BUILD_CPUS --memory $PHYS_BUILD_MEMORY --memory-swap $PHYS_BUILD_MEMORY --pids-limit $PHYS_BUILD_PIDS -e CARGO_BUILD_JOBS=$PHYS_BUILD_CPUS -e RUSTUP_TOOLCHAIN=$channel $(printf %q "$PHYS_BUILD_IMAGE") bash -c $(printf %q "$script")"
     (cd "$REPO_ROOT" && git ls-files -c -z | COPYFILE_DISABLE=1 tar --null -T - -czf -) |
-        phys_guarded "$PHYS_A" "the data plane's build" phys_ssh "$PHYS_A" \
-            "sudo docker run --rm -i --cpus $PHYS_BUILD_CPUS --memory $PHYS_BUILD_MEMORY --memory-swap $PHYS_BUILD_MEMORY --pids-limit $PHYS_BUILD_PIDS -e CARGO_BUILD_JOBS=$PHYS_BUILD_CPUS -e RUSTUP_TOOLCHAIN=$channel $(printf %q "$PHYS_BUILD_IMAGE") bash -c $(printf %q "$script")" \
-            >"$out.new"
+        "${where[@]:1}" "$run" >"$out.new"
     [[ $(od -An -tx1 -N4 "$out.new" | tr -d ' \n') == 7f454c46 ]] || die "the build returned no ELF binary"
     mv -f "$out.new" "$out"
     log "flaminio-io $(sha256 <"$out")"

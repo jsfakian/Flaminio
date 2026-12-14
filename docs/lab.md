@@ -744,11 +744,14 @@ Pods run and at the end, so a restart between two steps shows too. The snapshots
 scheduled container (a migration, a cron job) that finishes meanwhile stops the run**. Check
 that it was meant to end, then run the command again; better, pick a time when none is due.
 
-The build of flaminio-io runs on rhythm only, in the pinned `rust:1.99.0-slim-bookworm` image
+The build of flaminio-io runs on rhythm (or, with `PHYS_BUILD_ON=local`, on the workstation:
+Linux x86_64 with Docker), in the pinned `rust:1.99.0-slim-bookworm` image
 (`PHYS_BUILD_IMAGE`, by digest), in a container bounded to 8 CPUs, 16 GiB and 4096 processes
 (`PHYS_BUILD_CPUS`, `PHYS_BUILD_MEMORY`, `PHYS_BUILD_PIDS`), from the tracked files
 (`git ls-files -c`: a new file must be at least staged). The container goes when it ends; the
-image stays, also after `phys-down`. On rhythm, `sudo docker image rm IMAGE` with
+image stays, also after `phys-down`. Use `PHYS_BUILD_ON=local` while rhythm's `DOCKER-USER` rule
+drops what its containers receive from outside the campus network: the build there cannot
+download its packages. Where it ran, `sudo docker image rm IMAGE` with
 `PHYS_BUILD_IMAGE`'s value (`scripts/lab.conf`) removes it.
 
 **Swap stays on.** The kubelet runs with `failSwapOn: false` and `memorySwap.swapBehavior:
