@@ -1823,3 +1823,6 @@ and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
   publish-time metadata round trip.
 - **79-RB-5 (the ADR form, the recommended answer):** ADR 0022 carries the #15 device-lifetime
   amendment; #15's contract is not held to be ADR-level, and ADR 0015 needs no superseding ADR.
+- **79-RB-6 (the key's form; unit RB2):** the readonly device key is exactly 32 lowercase hex
+  characters (a UUIDv4's 16 bytes, hex, no dashes; `^[0-9a-f]{32}$`), the design's "bounded
+  lowercase hex" made exact. The owner record and `attach-readonly` refuse any other form.
