@@ -33,8 +33,8 @@ SHELL_SCRIPTS := $(wildcard scripts/*.sh scripts/*/*.sh)
 STATICCHECK := $(GO) run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 GOVULNCHECK := $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.9.0
 ACTIONLINT  := $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-# A dated nightly, so Miri, the sanitizers and fuzzing do not change under CI (runner-host.sh
-# installs it); NIGHTLY=nightly for the latest.
+# A dated nightly, so Miri, the sanitizers and fuzzing do not change under CI
+# (scripts/ci/toolchain.sh installs it); NIGHTLY=nightly for the latest.
 NIGHTLY   ?= nightly-2026-10-28
 COUNT     ?= 1
 # go test's -timeout covers all COUNT runs of a package, and one meta/service run takes about

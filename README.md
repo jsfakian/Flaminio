@@ -220,7 +220,7 @@ flaminio/
 ├── test/               # e2e, chaos (fault injection), performance benchmarks
 ├── scripts/            # test-lab automation (VMs on the test servers), driven by the Makefile
 ├── Makefile            # `make help`: build, test, lint, lab VMs, benchmarks
-├── .github/            # CI workflows, on self-hosted runners (docs/ci.md)
+├── .github/            # CI workflows, on GitHub-hosted runners (docs/ci.md)
 └── docs/               # architecture, ADRs, format spec, lab guide, benchmarks
 ```
 
