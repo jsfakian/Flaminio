@@ -1,16 +1,38 @@
 name: Set up
 description: >-
-  Go from go.mod, the Rust toolchains the runner host has (scripts/ci/runner-host.sh), and a
-  Cargo target directory per runner, outside the workspace so builds carry over between runs.
+  Go from go.mod and the pinned Rust toolchains and tools (scripts/ci/toolchain.sh) on a
+  GitHub-hosted runner, with the downloads cached between runs.
+inputs:
+  toolchain:
+    description: "What else the job needs, for scripts/ci/toolchain.sh: nightly, check-tools"
+    default: ""
 runs:
   using: composite
   steps:
     - uses: actions/setup-go@v7
       with:
         go-version-file: go.mod
-        # Self-hosted: the module and build caches persist in $HOME.
-        cache: false
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: cargo-registry-${{ hashFiles('dataplane/Cargo.lock', 'dataplane/fuzz/Cargo.lock') }}
+        restore-keys: cargo-registry-
+    # cargo install skips a tool that is already there at the pinned version.
+    - if: contains(inputs.toolchain, 'check-tools')
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/bin/cargo-deny
+          ~/.cargo/bin/cargo-machete
+          ~/.cargo/bin/cargo-fuzz
+          ~/.cargo/.crates.toml
+          ~/.cargo/.crates2.json
+        key: cargo-tools-${{ hashFiles('scripts/ci/toolchain.sh') }}
     - shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
       run: |
-        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        echo "CARGO_TARGET_DIR=$HOME/.cache/flaminio-ci/$RUNNER_NAME/target" >> "$GITHUB_ENV"
+        read -ra want <<<"$TOOLCHAIN"
+        scripts/ci/toolchain.sh "${want[@]}"

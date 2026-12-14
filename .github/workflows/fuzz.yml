@@ -1,6 +1,6 @@
 # Every fuzz target for 10 minutes, every Saturday (follow-ups §6, docs/ci.md, docs/issues/4). The
-# corpus carries over between runs on the runner host. Failing inputs are kept, as an artifact
-# and on the runner host; a failed run is reported in an issue labelled fuzz.
+# corpus carries over between runs as an artifact. Failing inputs are kept as an artifact too; a
+# failed run is reported in an issue labelled fuzz.
 name: Fuzz
 
 on:
@@ -17,7 +17,7 @@ on:
 permissions:
   contents: read
 
-# One run at a time: they share the corpus on the runner host and the fuzz issue.
+# One run at a time: they share the corpus and the fuzz issue.
 concurrency:
   group: fuzz
   cancel-in-progress: false
@@ -25,10 +25,14 @@ concurrency:
 jobs:
   fuzz:
     name: Fuzz every target
-    runs-on: [self-hosted, flaminio]
+    runs-on: ubuntu-24.04
     # The builds, and up to 600 s for each target (the dispatch input is bounded to that): about
-    # 60 minutes for five targets. Raise it with the number of targets.
-    timeout-minutes: 120
+    # 110 minutes for ten targets. Raise it with the number of targets.
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      # To download the last run's corpus.
+      actions: read
     env:
       CORPUS: ${{ github.workspace }}/dataplane/fuzz/corpus
       ARTIFACTS: ${{ github.workspace }}/dataplane/fuzz/artifacts
@@ -36,27 +40,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+        with:
+          toolchain: nightly check-tools
+      # The newest corpus of a run on this repository's main: a pull request from a fork may upload
+      # an artifact of the same name, from a branch it may also call main.
       - name: Restore the corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          keep="$HOME/.cache/flaminio-ci/fuzz-corpus"
-          mkdir -p "$keep" "$CORPUS"
-          rsync -a "$keep/" "$CORPUS/"
+          mkdir -p "$CORPUS"
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-corpus&per_page=100" \
+              --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main"
+                    and .workflow_run.head_repository_id == .workflow_run.repository_id)' |
+              jq -s 'max_by(.created_at) | .id // empty')
+          if [[ -z $id ]]; then
+              echo "::notice::no corpus kept from an earlier run: starting from the regression inputs"
+              exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" >"$RUNNER_TEMP/corpus.zip"
+          unzip -q "$RUNNER_TEMP/corpus.zip" -d "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/fuzz-corpus.tar.gz" -C "$CORPUS"
+          echo "restored $(find "$CORPUS" -type f | wc -l) inputs from artifact $id"
       - run: FUZZ_SECONDS="$SECONDS_PER_TARGET" make fuzz
       # Also when the job is cancelled at its time limit: the inputs found so far count. Before the
-      # corpus copy, which can be large, so the inputs go first if the cleanup time runs out.
-      # Independent of the upload below: either may fail without stopping the other.
-      - name: Keep the failing inputs
-        if: failure() || cancelled()
-        continue-on-error: true
-        run: |
-          # Copies older than the artifacts' 90 days go.
-          find "$HOME/.cache/flaminio-ci/fuzz-artifacts" -mindepth 1 -maxdepth 1 -mtime +90 \
-              -exec rm -rf {} + 2>/dev/null || true
-          if [[ -d $ARTIFACTS ]] && [[ -n $(find "$ARTIFACTS" -type f -print -quit) ]]; then
-              keep="$HOME/.cache/flaminio-ci/fuzz-artifacts/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-              mkdir -p "$keep"
-              rsync -a "$ARTIFACTS/" "$keep/"
-          fi
+      # corpus, which can be large, so the inputs go first if the cleanup time runs out.
       - name: Upload the failing inputs
         if: (failure() || cancelled()) && hashFiles('dataplane/fuzz/artifacts/**') != ''
         uses: actions/upload-artifact@v7
@@ -65,9 +72,20 @@ jobs:
           name: fuzz-artifacts-${{ github.run_attempt }}
           path: dataplane/fuzz/artifacts/
           retention-days: 90
+      - name: Pack the corpus
+        if: always()
+        run: |
+          mkdir -p "$CORPUS"
+          tar -czf "$RUNNER_TEMP/fuzz-corpus.tar.gz" -C "$CORPUS" .
       - name: Keep the corpus
         if: always()
-        run: rsync -a "$CORPUS/" "$HOME/.cache/flaminio-ci/fuzz-corpus/"
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus
+          path: ${{ runner.temp }}/fuzz-corpus.tar.gz
+          retention-days: 90
+          # A re-run of the same run replaces it.
+          overwrite: true
 
   report:
     # When the fuzz job failed or was cancelled (at its time limit, or by hand). Without always(),
@@ -75,9 +93,8 @@ jobs:
     name: Report the failed run
     needs: fuzz
     if: always() && (needs.fuzz.result == 'failure' || needs.fuzz.result == 'cancelled')
-    # GitHub-hosted, not centaur: a run that failed because centaur hung must still be reported.
     # It only calls the API, for a minute, when a run failed.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       issues: write
@@ -107,17 +124,14 @@ jobs:
           # That attempt's artifact only: the list holds every attempt's.
           kept=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
               --jq "[.artifacts[] | select(.name == \"fuzz-artifacts-$fuzzed\")] | length")
-          # A path on centaur, for a person to read: not this runner's $HOME.
-          # shellcheck disable=SC2088
-          host='~/.cache/flaminio-ci/fuzz-artifacts/'"$GITHUB_RUN_ID-$fuzzed"' on the runner host (if the copy there succeeded)'
           if [[ $steps -eq 0 && $conclusion == cancelled ]]; then
-              note="The Fuzz run $RUN_URL was cancelled before a runner took its fuzz job (by hand, or after waiting for one: are centaur's runners up?). The targets were not fuzzed."
+              note="The Fuzz run $RUN_URL was cancelled before a runner took its fuzz job (by hand, or after waiting for one). The targets were not fuzzed."
           elif [[ $steps -eq 0 ]]; then
-              note="The Fuzz run $RUN_URL never started: no runner took its fuzz job (are centaur's runners up?). The targets were not fuzzed."
+              note="The Fuzz run $RUN_URL never started: no runner took its fuzz job. The targets were not fuzzed."
           elif [[ $kept -gt 0 ]]; then
-              note="The Fuzz run $RUN_URL (attempt $fuzzed) kept failing inputs: the artifact fuzz-artifacts-$fuzzed (90 days), and $host. To fix them: docs/ci.md, Fuzzing."
+              note="The Fuzz run $RUN_URL (attempt $fuzzed) kept failing inputs: the artifact fuzz-artifacts-$fuzzed (90 days). To fix them: docs/ci.md, Fuzzing."
           else
-              note="The Fuzz run $RUN_URL failed or was cancelled with no failing inputs uploaded: a build or toolchain failure, a hang, or a failed upload. See its log, and $host, where inputs are kept before the upload."
+              note="The Fuzz run $RUN_URL failed or was cancelled with no failing inputs uploaded: a build or toolchain failure, a hang, or a failed upload. See its log."
           fi
           # Created only when missing, so its colour and description stay as maintainers set them.
           # Read in full before matching: grep -q stopping early would kill gh, which pipefail reports.

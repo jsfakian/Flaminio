@@ -677,15 +677,18 @@ fn replicated_volume_through_a_replica_failure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Timing with no heartbeat, lease renewal or volume refresh within a test. A test that counts
+/// Timing with no heartbeat, lease renewal, volume refresh or request timeout within a test. A test that counts
 /// commits or device writes needs it: a heartbeat queued behind writes changes how they go to
 /// the store (it starts a held group, and the writes behind it are not staged), and at 1 s
-/// heartbeats fall inside such a test once the sanitizers slow it down.
+/// heartbeats fall inside such a test once the sanitizers slow it down. So does the 3 s request
+/// timeout, while the test holds a commit in flight: the engine sends the writes again, in a
+/// commit the test does not know to land.
 fn quiet() -> Timing {
     Timing {
         lease: 600_000_000,
         heartbeat: 300_000_000,
         refresh: 300_000_000,
+        request_timeout: 300_000_000,
         ..Timing::default()
     }
 }
@@ -1896,15 +1899,26 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     let acked = |engine: &mut Engine<DeferredDevice>,
                  buf: &mut Vec<u8>,
                  ops: std::ops::RangeInclusive<u64>| {
-        let mut n = 0;
-        while n < ops.clone().count() {
-            n += run(
+        let mut acked = Vec::new();
+        while acked.len() < ops.clone().count() {
+            let got = run(
                 engine,
                 buf,
                 until,
                 &|o| matches!(o, Output::Done { op, .. } if ops.contains(op)),
-            )
-            .len();
+            );
+            // Nothing in `until` turns: fail here, instead of waiting forever for a commit that
+            // never landed.
+            assert!(
+                !got.is_empty(),
+                "writes {ops:?}: only {acked:?} acknowledged; {} commits in flight, {} writes pending",
+                engine.device().commits_in_flight(),
+                engine.device().pending_writes()
+            );
+            acked.extend(got.iter().filter_map(|o| match o {
+                Output::Done { op, .. } => Some(*op),
+                _ => None,
+            }));
         }
     };
 

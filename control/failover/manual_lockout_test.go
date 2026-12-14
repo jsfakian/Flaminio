@@ -264,7 +264,11 @@ func TestReadTrustedFileRefusals(t *testing.T) {
 
 	t.Run("group writable", func(t *testing.T) {
 		p := filepath.Join(dir, "gw.json")
-		if err := os.WriteFile(p, []byte(`{}`), 0o664); err != nil {
+		if err := os.WriteFile(p, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Not WriteFile's mode, which the umask narrows.
+		if err := os.Chmod(p, 0o664); err != nil {
 			t.Fatal(err)
 		}
 		_, err := readTrustedFile(p, 1024)
