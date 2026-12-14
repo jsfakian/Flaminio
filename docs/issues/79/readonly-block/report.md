@@ -12,6 +12,7 @@
 | RB2 | code+security | `af67621` | `fc4f0f5` | `control/csi/owners.go`, `owners_test.go` | **clear** (Nits 1–4) |
 | RB1 | security | `fc4f0f5` | `0d1422e` | `dataplane/` (flaminio-io, flaminio-node), `control/csi/testdata/control-text-vectors.json`, design Risks | **clear** (round 2) |
 | RB1 | code | `fc4f0f5` | `0d1422e` | as above | **clear** (round 2) |
+| RB4 | code+security | `0d1422e` | `b5a3237` | `control/csi/` (node_readonly, node_lifecycle, node_cleanup, mount_*, device.go, tests) | complete; open R4-L1, R4-L2 |
 | RB3 | code+security | `95e56cf` | `99e4c5f` | `control/csi/dataplane.go`, `device.go`, `device_linux.go`, `dataplane_readonly_test.go` | complete; open R3-L1, R3-L2 |
 
 ### RB2 round 1: code and security (one reviewer; control/csi is not a safety path)
@@ -84,3 +85,19 @@ test's fixed temporary directory; the retry's "no longer live" wording under qua
 record: on an error, `readonly_ready` now forgets the frontend a few milliseconds before the
 device and its `/run` record are deleted; the plugin never learned that device, which refuses
 writes.
+
+### RB4 round 1: code and security (one reviewer)
+
+Not clear: 2 Low, 5 Nits. The skill's one finding (an `intent` record's device lives until
+unstage) is the settled design (R9; 79-RB-12, 79-RB-14). Checked sound: a readonly publication
+can never bind the volume device; durable writes precede their effects at every crash point;
+R8–R11 and R13; `blockDevicePath` cannot steer the bind to another device.
+- **R4-L1:** 79-RB-15's teardown codes are untested: a busy reply counting as deferred, and a
+  failed verification answering Unavailable.
+- **R4-L2:** `resumable`'s same-request condition (79-RB-13) is untested: without it a preparing
+  record retried with another request answers AlreadyExists and stays stuck.
+- Nits: the R8 "changed" message also covers transport failures; "refused before exposure"
+  after a rolled-back bind; the deferred message can hide the detach's real error; unused test
+  knobs; the doc comment's teardown claim for an intent device.
+
+Fix round 1 for RB4 follows RB3's (they share callers).

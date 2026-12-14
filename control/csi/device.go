@@ -253,15 +253,16 @@ func (p *devicePin) observeReadonly(daemon DeviceIdentity) (readonlyObservation,
 // (number, disk sequence), read-only at the kernel (BLKROGET 1), of the volume's size
 // and logical block size, and the daemon holds it with the recorded identity, served
 // over the volume's current attachment. attachment is the stage's live writable
-// identity; volume is that device's block state. Any mismatch is an error naming it.
+// identity, running; volume is that device's block state. Any mismatch is an error
+// naming it.
 func checkReadonlyDevice(rec readonlyDevice, attachment DeviceIdentity, volume blockState, live readonlyObservation) error {
 	rdev, err := canonicalDeviceNumber(rec.Rdev)
 	d := live.daemon
 	switch {
 	case rec.State != readonlyCreated:
 		return errors.New("readonly device is not recorded as created")
-	case !attachment.validLifetime():
-		return errors.New("no complete live attachment identity for the readonly device")
+	case !attachment.validLifetime() || attachment.State != "running":
+		return errors.New("no complete running attachment identity for the readonly device")
 	case err != nil || rdev == (deviceNumber{}) || rdev == attachment.Rdev:
 		return errors.New("readonly device record has no valid device number of its own")
 	case rec.BootID != attachment.BootUUID || rec.DaemonInstance != attachment.Instance ||

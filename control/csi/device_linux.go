@@ -83,6 +83,12 @@ func (f hostOpenDevice) blockState() (blockState, error) {
 	if err != nil {
 		return blockState{}, fmt.Errorf("BLKSSZGET: %w", err)
 	}
+	return newBlockState(ro, size, bs)
+}
+
+// newBlockState is the block state the ioctls answered; a logical block size that is
+// not positive is refused.
+func newBlockState(ro int32, size uint64, bs int32) (blockState, error) {
 	if bs <= 0 {
 		return blockState{}, errors.New("BLKSSZGET: invalid logical block size")
 	}

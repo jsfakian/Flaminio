@@ -41,8 +41,9 @@ type ControlSocket struct {
 // first (docs/issues/6). Kubelet's calls have a deadline of their own (2 minutes), so this is a
 // backstop for a data plane that never answers, and the limit for callers without one, such
 // as the tombstone sweep. It must stay above the data plane's own limits on a command
-// (ATTACH_LIMIT and DELETE_LIMIT, 50 s, in control.rs, whose tests read this line), so that
-// the data plane's answer, which names the cause, comes first.
+// (ATTACH_LIMIT and DELETE_LIMIT, 50 s, and READONLY_LIMIT, 20 s, in control.rs, whose
+// tests read this line; detach-readonly's 30 s wait for the device to stop, in
+// runtime.rs), so that the data plane's answer, which names the cause, comes first.
 const DefaultControlTimeout = 60 * time.Second
 
 func (s ControlSocket) timeout() time.Duration {
@@ -166,7 +167,9 @@ func (s ControlSocket) DetachDevice(ctx context.Context, expected DeviceIdentity
 }
 
 // errStaleDetach is the daemon's refusal to detach a lifetime other than the expected
-// one: the volume's current entry is a replacement, left untouched (#15).
+// one: the volume's current entry is a replacement, left untouched (#15); for
+// DetachReadonly, the read-only device at that number has another identity and is
+// left untouched (R11).
 var errStaleDetach = errors.New("data plane: conditional detach found another lifetime")
 
 // The read-only device verbs (issue 79, readonly raw block; control.rs): a second,
@@ -192,7 +195,11 @@ func lifetimeWords(id DeviceIdentity) string {
 	return fmt.Sprintf("%s %s %d %d %d %s %d", id.Volume, id.BootUUID, id.Instance, id.Generation, id.FirstEpoch, id.Rdev, id.Diskseq)
 }
 
-// readonlyReply maps the daemon's named refusals of the read-only verbs for this volume.
+// readonlyReply maps the daemon's named refusals of the read-only verbs for this volume:
+// attach-readonly sends "no writable attachment to serve read-only"
+// (errNoWritableAttachment) and "read-only device is starting" or "is stopping"
+// (errReadonlyBusy); readonly-device-info sends the starting and stopping replies only;
+// detach-readonly sends neither (its stale reply is errStaleDetach, mapped before this).
 func readonlyReply(err error, volume, key string) error {
 	var reply controlError
 	if errors.As(err, &reply) {

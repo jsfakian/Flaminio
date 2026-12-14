@@ -297,6 +297,11 @@ func TestCheckReadonlyDevice(t *testing.T) {
 			r.State = readonlyClearing
 		},
 		"attachment incomplete": func(_ *readonlyDevice, a *DeviceIdentity, _ *blockState, _ *readonlyObservation) { a.Diskseq = 0 },
+		"attachment stopping": func(_ *readonlyDevice, a *DeviceIdentity, _ *blockState, _ *readonlyObservation) {
+			a.State = "stopping"
+		},
+		// A non-canonical record number reads as the zero number; the observation and the
+		// daemon report zero too, so only the record-number guard refuses it.
 		"record rdev invalid": func(r *readonlyDevice, _ *DeviceIdentity, _ *blockState, o *readonlyObservation) {
 			r.Rdev, o.rdev, o.daemon.Rdev = "0259:84", deviceNumber{}, deviceNumber{}
 		},
@@ -382,7 +387,8 @@ type roOpenDevice struct {
 func (d *roOpenDevice) blockState() (blockState, error) { return d.state, d.err }
 
 // The pin sampler reads the held descriptor only, and refuses a descriptor that no
-// longer is the pinned block device or cannot report its state.
+// longer is the pinned block device or cannot report its state. Each refusal fails its
+// one guard: the descriptor otherwise reports the pinned device.
 func TestObserveReadonlySamplesTheHeldDevice(t *testing.T) {
 	fs := newFixtureDeviceFS()
 	fs.opened = deviceStat{mode: os.ModeDevice, rdev: deviceNumber{259, 84}}
@@ -397,14 +403,28 @@ func TestObserveReadonlySamplesTheHeldDevice(t *testing.T) {
 	if err := checkReadonlyDevice(roRecord(), roWire(), blockState{size: 1 << 30, logicalBlockSize: 4096}, got); err != nil {
 		t.Fatal(err)
 	}
-	for name, p := range map[string]*devicePin{
-		"other device": {rdev: deviceNumber{259, 85}, fd: pin.fd},
-		"no state":     {rdev: deviceNumber{259, 84}, fd: &fixtureOpenDevice{fs: fs}},
-		"state error":  {rdev: deviceNumber{259, 84}, fd: &roOpenDevice{fixtureOpenDevice: fixtureOpenDevice{fs: fs}, err: errors.New("ioctl")}},
-		"no pin":       nil,
+	for name, change := range map[string]func(*fixtureDeviceFS, **devicePin){
+		"other device": func(_ *fixtureDeviceFS, p **devicePin) { (*p).rdev = deviceNumber{259, 85} },
+		"no state": func(fs *fixtureDeviceFS, p **devicePin) {
+			(*p).fd = &fixtureOpenDevice{fs: fs}
+		},
+		"state error": func(_ *fixtureDeviceFS, p **devicePin) { (*p).fd.(*roOpenDevice).err = errors.New("ioctl") },
+		"not a block device": func(fs *fixtureDeviceFS, _ **devicePin) {
+			fs.opened.mode = os.ModeDevice | os.ModeCharDevice
+		},
+		"fstat error":   func(fs *fixtureDeviceFS, _ **devicePin) { fs.statErr = errors.New("fstat") },
+		"diskseq error": func(fs *fixtureDeviceFS, _ **devicePin) { fs.seqErr = errors.New("ioctl") },
+		"no pin":        func(_ *fixtureDeviceFS, p **devicePin) { *p = nil },
 	} {
-		if _, err := p.observeReadonly(daemon); err == nil {
-			t.Fatalf("%s: observed", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			fs := newFixtureDeviceFS()
+			fs.opened = deviceStat{mode: os.ModeDevice, rdev: deviceNumber{259, 84}}
+			fs.seq = 41
+			p := &devicePin{path: "/dev/ublkb5", rdev: deviceNumber{259, 84}, fd: &roOpenDevice{fixtureOpenDevice: fixtureOpenDevice{fs: fs}, state: state}}
+			change(fs, &p)
+			if _, err := p.observeReadonly(daemon); err == nil {
+				t.Fatal("observed")
+			}
+		})
 	}
 }
