@@ -40,7 +40,6 @@ type fakeKernel struct {
 	// volumeState is every volume device's read-only flag and geometry.
 	blocks      map[string]fakeBlock
 	volumeState blockState
-	devicePaths int // blockDevicePath lookups
 }
 
 type fakeBlock struct {
@@ -144,7 +143,6 @@ func (k *fakeKernel) pinDevice(path string, expected *DeviceIdentity) (*devicePi
 }
 
 func (k *fakeKernel) blockDevicePath(rdev deviceNumber) (string, error) {
-	k.devicePaths++
 	for path, b := range k.blocks {
 		if b.rdev == rdev {
 			return path, nil
@@ -281,11 +279,11 @@ type fakeDaemon struct {
 	refuse                           error
 	// The read-only devices it serves, keyed by (attachment lifetime, key) like the
 	// daemon's registry; created in kernel's blocks.
-	kernel                                           *fakeKernel
-	readonly                                         map[string]*fakeReadonly
-	roNext, roCreates, roDetaches, roInfos           int
-	roRefuse, roInfoErr                              error
-	loseReadonlyAttachReply, loseReadonlyDetachReply bool
+	kernel                                 *fakeKernel
+	readonly                               map[string]*fakeReadonly
+	roNext, roCreates, roDetaches, roInfos int
+	roRefuse, roInfoErr                    error
+	loseReadonlyDetachReply                bool
 }
 
 type fakeReadonly struct {
@@ -350,10 +348,6 @@ func (d *fakeDaemon) AttachReadonly(_ context.Context, att DeviceIdentity, key s
 		d.roCreates++
 		vs := d.kernel.volumeState
 		d.kernel.blocks[id.Device] = fakeBlock{rdev: id.Rdev, seq: id.Diskseq, state: blockState{readOnly: 1, size: vs.size, logicalBlockSize: vs.logicalBlockSize}}
-	}
-	if d.loseReadonlyAttachReply {
-		d.loseReadonlyAttachReply = false
-		return "", errors.New("data plane: no answer: EOF")
 	}
 	return r.id.Device, nil
 }

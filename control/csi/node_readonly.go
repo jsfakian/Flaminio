@@ -15,8 +15,10 @@ import (
 // publication binds its own read-only ublk device, which the data plane serves over the
 // stage's live writable attachment (R1–R4). The publication's key is durable before the
 // daemon is asked (intent) and the device's identity before the bind (created); the live
-// device is checked against both before the bind and again before success (R5); and the
-// device is torn down only by that identity, once the bind is gone (clearing, R11).
+// device is checked against both before the bind and again before success (R5); and a
+// created device is torn down only by that identity, once the bind is gone (clearing,
+// R11). A device the daemon made for an intent that never recorded its identity is not
+// the plugin's to tear down: it is reaped when its attachment detaches (R9).
 
 // readonlyChanged is the refusal of a recorded device that is not live as recorded (R8).
 const readonlyChanged = "readonly device changed; refused, nothing repaired"
@@ -27,6 +29,21 @@ func readonlyRefused(err error) error {
 
 func readonlyChangedError(err error) error {
 	return status.Errorf(codes.FailedPrecondition, "%s: %v", readonlyChanged, err)
+}
+
+// unobserved is the daemon's failure to answer for a read-only device: no observation,
+// so neither a refusal of the device nor a change of it (R8).
+type unobserved struct{ error }
+
+func (u unobserved) Unwrap() error { return u.error }
+
+// readonlyUnobservedError answers a recorded device the daemon could not report on: busy
+// is a retryable precondition, anything else unavailable; nothing is repaired.
+func readonlyUnobservedError(err error) error {
+	if errors.Is(err, errReadonlyBusy) {
+		return status.Errorf(codes.FailedPrecondition, "readonly device is starting or stopping; nothing repaired, retry: %v", err)
+	}
+	return status.Errorf(codes.Unavailable, "readonly device check: %v; nothing repaired", err)
 }
 
 // resumable: a publish retry resumes, rather than retires, a preparing readonly block
@@ -121,6 +138,9 @@ func (l *nodeLifecycle) readonlyDevice(ctx context.Context, rec ownerRecord, att
 	}
 	if err != nil {
 		_ = pin.Close()
+		if u := (unobserved{}); d.State == readonlyCreated && errors.As(err, &u) {
+			return rec, nil, DeviceIdentity{}, readonlyUnobservedError(err)
+		}
 		return rec, nil, DeviceIdentity{}, refuse(err)
 	}
 	if d.State == readonlyIntent {
@@ -138,11 +158,12 @@ func (l *nodeLifecycle) readonlyDevice(ctx context.Context, rec ownerRecord, att
 }
 
 // observeReadonly samples the held read-only device with the daemon's identity of the
-// device at its number; the daemon holding none there is a refusal.
+// device at its number; the daemon holding none there is a refusal, its failure to answer
+// is unobserved.
 func (l *nodeLifecycle) observeReadonly(ctx context.Context, volume string, pin *devicePin) (readonlyObservation, error) {
 	daemon, err := l.dp.ReadonlyDeviceInfo(ctx, volume, pin.rdev)
 	if err != nil {
-		return readonlyObservation{}, err
+		return readonlyObservation{}, unobserved{err}
 	}
 	if daemon.State == "" {
 		return readonlyObservation{}, errors.New("the data plane serves no readonly device at that number")
@@ -172,7 +193,7 @@ func (l *nodeLifecycle) publishReadonlyBlock(ctx context.Context, q lifecycleReq
 		if cerr != nil {
 			next, ferr := l.finishEffect(rec, ev, fmt.Errorf("%w: %w", errUnverifiedMount, cerr))
 			if next.MountID == 0 && !l.poisoned {
-				return readonlyRefused(cerr) // the bind was rolled back
+				return status.Errorf(codes.FailedPrecondition, "readonly block publication refused; its bind was rolled back: %v", cerr)
 			}
 			return ferr
 		}
@@ -215,7 +236,11 @@ func (l *nodeLifecycle) clearReadonlyDevice(ctx context.Context, rec ownerRecord
 	live, err := l.dp.ReadonlyDeviceInfo(ctx, rec.Volume, rdev)
 	switch {
 	case errors.Is(err, errReadonlyBusy) || err == nil && live.State != "" && sameLifetime(live, device):
-		return rec, status.Error(codes.FailedPrecondition, "readonly device teardown deferred until its last opener closes; state retained")
+		msg := "readonly device teardown deferred until its last opener closes; state retained"
+		if derr != nil {
+			msg += fmt.Sprintf(" (detach: %v)", derr)
+		}
+		return rec, status.Error(codes.FailedPrecondition, msg)
 	case err != nil:
 		return rec, status.Errorf(codes.Unavailable, "verify readonly device teardown: %v; state retained", errors.Join(derr, err))
 	}

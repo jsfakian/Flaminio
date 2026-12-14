@@ -3,6 +3,7 @@
 package csi
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -260,6 +261,9 @@ func TestReadonlyBlockFailClosed(t *testing.T) {
 			if d := rec.ReadonlyDevice; d == nil || (d.State == readonlyCreated) != c.wantCreated {
 				t.Fatalf("recorded readonly device %+v", d)
 			}
+			if msg := status.Convert(err).Message(); c.afterBind != strings.Contains(msg, "its bind was rolled back") {
+				t.Fatalf("message %q", msg)
+			}
 			s.checkNoLeakedPins()
 		})
 	}
@@ -351,38 +355,49 @@ func TestReadonlyBlockCrashWindows(t *testing.T) {
 
 // R8, R10: an exact retry of a ready readonly publication passes R5 live; a changed or
 // absent device is FailedPrecondition, with nothing repaired, created or rebound and the
-// recorded identity unchanged; the other readonly state is AlreadyExists.
+// recorded identity unchanged; a daemon that cannot answer for it is not a change (busy
+// is FailedPrecondition, a transport failure Unavailable); the other readonly state is
+// AlreadyExists.
 func TestReadonlyBlockRetries(t *testing.T) {
-	for name, change := range map[string]func(*seamHarness){
-		"device gone": func(s *seamHarness) {
+	type retry struct {
+		change  func(*seamHarness)
+		code    codes.Code
+		changed bool // answered as a changed device (R8)
+	}
+	changed := func(f func(*seamHarness)) retry { return retry{f, codes.FailedPrecondition, true} }
+	for name, c := range map[string]retry{
+		"device gone": changed(func(s *seamHarness) {
 			for k := range s.daemon.readonly {
 				s.daemon.removeReadonly(k)
 			}
-		},
-		"another device at the number": func(s *seamHarness) {
+		}),
+		"another device at the number": changed(func(s *seamHarness) {
 			for _, r := range s.daemon.readonly {
 				r.id.Diskseq += 100
 				b := s.kernel.blocks[r.id.Device]
 				b.seq = r.id.Diskseq
 				s.kernel.blocks[r.id.Device] = b
 			}
-		},
-		"writable at the kernel": func(s *seamHarness) {
+		}),
+		"writable at the kernel": changed(func(s *seamHarness) {
 			for p, b := range s.kernel.blocks {
 				b.state.readOnly = 0
 				s.kernel.blocks[p] = b
 			}
-		},
+		}),
+		"daemon busy": {change: func(s *seamHarness) { s.daemon.roInfoErr = errReadonlyBusy }, code: codes.FailedPrecondition},
+		"daemon unreachable": {change: func(s *seamHarness) { s.daemon.roInfoErr = errors.New("data plane: no answer: EOF") },
+			code: codes.Unavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, v, vc := newReadonlyBlockHarness(t, multiWriter)
 			wantCode(t, "publish", s.publishAt(v, v.target, vc, true), codes.OK)
 			before := checkReadonlyBound(t, s, v, v.target)
-			change(s)
+			c.change(s)
 			m, binds, mount := s.mark(), s.kernel.binds, s.kernel.mounts[v.target]
 			err := s.publishAt(v, v.target, vc, true)
-			wantCode(t, "changed retry", err, codes.FailedPrecondition)
-			if !strings.Contains(status.Convert(err).Message(), readonlyChanged) {
+			wantCode(t, "changed retry", err, c.code)
+			if strings.Contains(status.Convert(err).Message(), readonlyChanged) != c.changed {
 				t.Fatalf("message %q", status.Convert(err).Message())
 			}
 			after, _ := s.owner(v.target)
@@ -398,6 +413,32 @@ func TestReadonlyBlockRetries(t *testing.T) {
 		wantCode(t, "publish", s.publishAt(v, v.target, vc, true), codes.OK)
 		wantCode(t, "writable at a readonly target", s.publishAt(v, v.target, vc, false), codes.AlreadyExists)
 		checkReadonlyBound(t, s, v, v.target)
+	})
+	// 79-RB-13: a preparing readonly record retried with another request is not resumed
+	// (which would answer AlreadyExists for good): it is retired, its own device torn
+	// down, and the new request binds the volume device.
+	t.Run("preparing record, other request", func(t *testing.T) {
+		s, v, vc := newReadonlyBlockHarness(t, multiWriter)
+		s.arm(seamFault{event: "ops.bind", nth: 1})
+		wantCode(t, "readonly publish", s.publishAt(v, v.target, vc, true), codes.Internal)
+		old, _ := s.owner(v.target)
+		if old.Phase != phasePreparing || old.ReadonlyDevice == nil || !s.served(old.ReadonlyDevice) {
+			t.Fatalf("preparing record %+v", old)
+		}
+		m := s.mark()
+		wantCode(t, "writable publish", s.publishAt(v, v.target, vc, false), codes.OK)
+		ev := s.since(m)
+		if i, j := slices.Index(ev, "dp.detach-ro"), slices.Index(ev, "ops.bind"); i < 0 || j < i || s.served(old.ReadonlyDevice) {
+			t.Fatalf("the old readonly device was not torn down before the bind: %v", ev)
+		}
+		rec, _ := s.owner(v.target)
+		if rec.Phase != phaseReady || rec.Readonly || rec.ReadonlyDevice != nil || s.kernel.mounts[v.target].Stat.Rdev != s.daemon.entries[v.id].id.Rdev ||
+			s.sops.readonly[len(s.sops.readonly)-1] {
+			t.Fatalf("writable publication %+v", rec)
+		}
+		wantCode(t, "unpublish", s.unpublish(v, v.target), codes.OK)
+		wantCode(t, "unstage", s.unstage(v), codes.OK)
+		s.checkNoLeakedPins()
 	})
 }
 
@@ -485,6 +526,41 @@ func TestReadonlyBlockUnpublish(t *testing.T) {
 			t.Fatal("retry did not finish the teardown")
 		}
 	})
+	// 79-RB-15: a busy reply to the verification is deferred too; a detach that failed
+	// while the device stays is deferred with the detach's own error.
+	for name, c := range map[string]struct {
+		arm  func(*seamHarness)
+		want string
+	}{
+		"deferred (busy)": {func(s *seamHarness) { s.daemon.roInfoErr = errReadonlyBusy }, ""},
+		"deferred, detach reply lost": {func(s *seamHarness) {
+			s.daemon.loseReadonlyDetachReply = true
+			for _, r := range s.daemon.readonly {
+				r.held = true
+			}
+		}, "(detach: data plane: no answer: EOF)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, v, rec := publish(t)
+			c.arm(s)
+			err := s.unpublish(v, v.target)
+			wantCode(t, "unpublish", err, codes.FailedPrecondition)
+			msg := status.Convert(err).Message()
+			kept, found := s.owner(v.target)
+			if !strings.Contains(msg, "deferred until its last opener closes") || !strings.Contains(msg, c.want) || !found ||
+				kept.Phase != phaseRemoving || kept.ReadonlyDevice.State != readonlyClearing {
+				t.Fatalf("deferred teardown: %q record %+v", msg, kept.ReadonlyDevice)
+			}
+			s.daemon.roInfoErr = nil
+			for _, r := range s.daemon.readonly {
+				r.held = false
+			}
+			wantCode(t, "unpublish retry", s.unpublish(v, v.target), codes.OK)
+			if _, found := s.owner(v.target); found || s.served(rec.ReadonlyDevice) {
+				t.Fatal("retry did not finish the teardown")
+			}
+		})
+	}
 	t.Run("another lifetime at the number", func(t *testing.T) {
 		s, v, _ := publish(t)
 		for _, r := range s.daemon.readonly {
@@ -517,6 +593,12 @@ func TestReadonlyBlockUnpublish(t *testing.T) {
 			kept, found := s.owner(v.target)
 			if err == nil && (found || s.served(rec.ReadonlyDevice)) || err != nil && (!found || kept.Phase != phaseRemoving) {
 				t.Fatalf("interrupted teardown %v: found %v %+v", err, found, kept.ReadonlyDevice)
+			}
+			if f.event == "dp.ro-info" { // 79-RB-15: an unverified teardown is Unavailable
+				wantCode(t, "unverified", err, codes.Unavailable)
+				if !found || kept.ReadonlyDevice.State != readonlyClearing {
+					t.Fatalf("unverified teardown did not keep the record: %+v", kept.ReadonlyDevice)
+				}
 			}
 			s.crash()
 			wantCode(t, "unpublish after restart", s.unpublish(v, v.target), codes.OK)
