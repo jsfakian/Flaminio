@@ -1033,7 +1033,8 @@ EOF
     m=$(csi_test_manifest rhythm rhythm-backup)
     diff <(grep -vxF -f "$REPO_ROOT/deploy/lab/csi-test.yaml" <<<"$m") <(printf '%s\n' "      affinity:" "        nodeAffinity:" \
         "          requiredDuringSchedulingIgnoredDuringExecution:" "            nodeSelectorTerms:" "              - matchFields:" \
-        "                  - {key: metadata.name, operator: In, values: [rhythm, rhythm-backup]}") >/dev/null ||
+        "                  - {key: metadata.name, operator: In, values: [rhythm]}" "              - matchFields:" \
+        "                  - {key: metadata.name, operator: In, values: [rhythm-backup]}") >/dev/null ||
         fail "csi_test_manifest: the added lines: $(grep -vxF -f "$REPO_ROOT/deploy/lab/csi-test.yaml" <<<"$m" | tr '\n' ';')"
     [[ $(grep -A1 -xF "      terminationGracePeriodSeconds: 5" <<<"$m" | tail -1) == "      affinity:" ]] ||
         fail "csi_test_manifest: the affinity is not in the pod spec"

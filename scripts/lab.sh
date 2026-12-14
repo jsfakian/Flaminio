@@ -1384,13 +1384,16 @@ csi_test_manifest() {
     fi
     (($# == 2)) || die "csi_test_manifest: two Nodes, not $#"
     [[ $(grep -cxF -- "$anchor" "$f") == 1 ]] || die "$f has no single '$anchor' line to add the node affinity after"
+    # One term per Node (terms are ORed): matchFields takes a single value with In.
     awk -v anchor="$anchor" -v a="$1" -v b="$2" '{ print } $0 == anchor {
         print "      affinity:"
         print "        nodeAffinity:"
         print "          requiredDuringSchedulingIgnoredDuringExecution:"
         print "            nodeSelectorTerms:"
         print "              - matchFields:"
-        print "                  - {key: metadata.name, operator: In, values: [" a ", " b "]}"
+        print "                  - {key: metadata.name, operator: In, values: [" a "]}"
+        print "              - matchFields:"
+        print "                  - {key: metadata.name, operator: In, values: [" b "]}"
     }' "$f"
 }
 
