@@ -97,6 +97,7 @@ PY
 # after write_whole instead of reusing the device that reset just ended.
 # shellcheck source=/dev/null
 source "$STATE/real-write"
+# shellcheck disable=SC2317  # bench_ab_write calls it
 write_reset() { record "reset $*"; }
 write_whole() { record "whole $*"; }
 write_integrity() { record "integrity $*"; }
