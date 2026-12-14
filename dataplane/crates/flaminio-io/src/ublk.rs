@@ -628,7 +628,8 @@ impl<D: BlockDevice> EngineCtx<D> {
     }
 
     fn submit(&self, io: Io, waiter: Waiter) {
-        self.engine().submit(
+        self.engine().submit_from(
+            self.shared.readonly,
             self.shared.generation,
             self.shared.volume.clone(),
             io,
@@ -1481,52 +1482,18 @@ fn run_readonly_target(
     let ready = move |ctrl: &UblkCtrl| {
         let path = ctrl.get_bdev_path();
         let id = ctrl.dev_info().dev_id;
-        let deadline = Instant::now() + START_LIMIT;
-        let sysfs = std::path::Path::new("/sys/class/block");
-        // Opened O_RDONLY; a device without a disk sequence fails here (R6).
-        let held = loop {
-            match devices::HeldDevice::open(std::path::Path::new(&path), sysfs, id) {
-                Ok(held) => break Ok(held),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => break Err(format!("open held ublk identity: {e}")),
-            }
-        };
-        let ready = held.and_then(|held| {
-            // The kernel must have made the disk read-only before it is exposed (R3, R6).
-            if let Err(e) = devices::read_only_disk(sysfs, id) {
-                drop(held);
-                return Err(format!("no read-only ublk facility: {e}"));
-            }
-            ready_node
-                .runtime
-                .readonly_running(&ready_frontend, held)
-                .map_err(|held| {
-                    drop(held);
-                    "attachment ended while starting the read-only device".to_string()
-                })
-        });
-        match ready {
-            Ok(()) => {
-                let _ = ready_reply
-                    .lock()
-                    .expect("reply")
-                    .send(format!("ok {path}"));
-                eprintln!(
-                    "flaminio-io: serving {} read-only at {path}, generation {}",
-                    ready_frontend.volume, ready_frontend.generation
-                );
-                let _ = ready_frontend.stops.lock().expect("device stop").recv();
-                ready_frontend.data.lock().expect("frontend").state =
-                    crate::runtime::State::Stopping;
-            }
-            Err(e) => {
-                let _ = ready_reply
-                    .lock()
-                    .expect("reply")
-                    .send(format!("error: {}: {e}", ready_frontend.volume));
-            }
+        let reply = ready_reply.lock().expect("reply").clone();
+        if readonly_ready(
+            &ready_node.runtime,
+            &ready_frontend,
+            &path,
+            id,
+            std::path::Path::new("/sys/class/block"),
+            devices::HeldDevice::open,
+            &reply,
+        ) {
+            let _ = ready_frontend.stops.lock().expect("device stop").recv();
+            ready_frontend.data.lock().expect("frontend").state = crate::runtime::State::Stopping;
         }
         if let Err(e) = ctrl.kill_dev() {
             eprintln!("flaminio-io: stop read-only ublk {id}: {e}");
@@ -1549,6 +1516,58 @@ fn run_readonly_target(
         });
     }
     result.map(|_| ())
+}
+
+/// The read-only device is up at `path`: hold it (`open`, given the path, the sysfs root and
+/// the id), check that the kernel made its disk read-only, and run the frontend. Replies `ok
+/// PATH` and returns true only then; otherwise replies the error, drops the held device and
+/// forgets the frontend (R3, R6).
+pub(crate) fn readonly_ready(
+    runtime: &Runtime,
+    frontend: &Arc<Frontend>,
+    path: &str,
+    id: u32,
+    sysfs: &std::path::Path,
+    open: impl Fn(&std::path::Path, &std::path::Path, u32) -> std::io::Result<devices::HeldDevice>,
+    reply: &mpsc::Sender<String>,
+) -> bool {
+    let deadline = Instant::now() + START_LIMIT;
+    // Opened O_RDONLY; a device without a disk sequence fails here (R6).
+    let held = loop {
+        match open(std::path::Path::new(path), sysfs, id) {
+            Ok(held) => break Ok(held),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => break Err(format!("open held ublk identity: {e}")),
+        }
+    };
+    let ready = held.and_then(|held| {
+        // The kernel must have made the disk read-only before it is exposed (R3, R6).
+        if let Err(e) = devices::read_only_disk(sysfs, id) {
+            drop(held);
+            return Err(format!("no read-only ublk facility: {e}"));
+        }
+        runtime.readonly_running(frontend, held).map_err(|held| {
+            drop(held);
+            "attachment ended while starting the read-only device".to_string()
+        })
+    });
+    match ready {
+        Ok(()) => {
+            let _ = reply.send(format!("ok {path}"));
+            eprintln!(
+                "flaminio-io: serving {} read-only at {path}, generation {}",
+                frontend.volume, frontend.generation
+            );
+            true
+        }
+        Err(e) => {
+            runtime.remove_readonly(frontend);
+            let _ = reply.send(format!("error: {}: {e}", frontend.volume));
+            false
+        }
+    }
 }
 
 fn stop_failed_queues<D: BlockDevice>(shared: &Shared<D>, expected: usize, kill: impl FnOnce()) {
@@ -1903,6 +1922,9 @@ async fn serve_zc_request<Q: QueueIo, D: BlockDevice>(
     let res = if !ctx.observe() || flags & sys::UBLK_IO_F_NEED_REG_BUF != 0 {
         // The kernel could not register the request's pages.
         -libc::EIO
+    } else if ctx.shared.readonly && op != sys::UBLK_IO_OP_READ {
+        // As in `serve_copy_request`; read-only frontends are served without zero copy.
+        -libc::EPERM
     } else {
         match op {
             sys::UBLK_IO_OP_READ
@@ -2675,8 +2697,24 @@ mod clock_acceptance {
             reply,
         });
         assert_eq!(local.recv().unwrap(), Some(vec![0x55; 4096]));
+        // A zero-copy request is refused the same way.
+        let st = Staging::new(1, 4096).unwrap();
+        let mut zc = Box::pin(serve_zc_request(
+            &q,
+            0,
+            &st,
+            &ctx,
+            sys::UBLK_IO_OP_WRITE,
+            0,
+            4096,
+            0,
+            &events,
+        ));
+        assert!(poll(zc.as_mut()).is_ready(), "zero copy: refused at once");
+        assert!(!ctx.due.get(), "zero copy: submitted to the engine");
+        assert_eq!(q.delivered.borrow().last(), Some(&-libc::EPERM));
         // A read is served.
-        bufs[0].borrow_mut().fill(0x55);
+        bufs[0].borrow_mut().fill(0xaa);
         let mut read = Box::pin(serve_copy_request(
             &q,
             0,
@@ -2688,9 +2726,53 @@ mod clock_acceptance {
             &events,
         ));
         assert!(poll(read.as_mut()).is_pending());
+        // The device read lands bytes that are not the store's: the checksums refuse them, and
+        // the read is planned again.
+        let delivered = q.delivered.borrow().len();
+        q.complete(4096);
+        for _ in 0..128 {
+            if !q.pending.borrow().is_empty() {
+                break;
+            }
+            ctx.pump();
+            assert!(poll(read.as_mut()).is_pending());
+        }
+        assert_eq!(q.pending.borrow().len(), 1, "read again");
+        assert_eq!(q.delivered.borrow().len(), delivered);
+        // The store's own data lands: it is served.
+        bufs[0].borrow_mut().fill(0x55);
         q.complete(4096);
         drive(read.as_mut(), &ctx);
         assert_eq!(q.delivered.borrow().last(), Some(&4096));
+    }
+
+    #[test]
+    fn readonly_read_after_detach_completes_despite_the_writable_purge() {
+        let (ctx, _clock) = context_with(true);
+        let q = Queue::default();
+        let bufs = [RefCell::new(IoBuf::<u8>::new(4096))];
+        let events = smol::channel::unbounded();
+        ctx.engine().handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        // A read-only tag submits after the detach: the engine answers it NotAttached.
+        let mut read = Box::pin(serve_copy_request(
+            &q,
+            0,
+            &bufs,
+            &ctx,
+            sys::UBLK_IO_OP_READ,
+            0,
+            4096,
+            &events,
+        ));
+        assert!(poll(read.as_mut()).is_pending());
+        // Before that answer is routed, the writable device of the generation ends.
+        ctx.shared.node.purge(1);
+        drive(read.as_mut(), &ctx);
+        assert_eq!(q.delivered.borrow().last(), Some(&-libc::EIO));
+        assert!(ctx.engine().no_routes());
     }
 
     #[test]

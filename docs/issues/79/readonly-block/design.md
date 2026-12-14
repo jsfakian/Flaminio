@@ -59,8 +59,9 @@ revised in place for this choice. Approved 2026-12-14 with the spec ([decisions]
 - **Lifetime (the #15 amendment: one writable + N read-only per attachment).** The `flaminio-node`
   registry tracks, per live generation, the writable device and a set of read-only frontends keyed by
   the readonly device key, each with its own stop signal, up to a fixed per-attachment cap
-  (`MAX_READONLY_FRONTENDS`, 64 — defence in depth against a buggy plugin exhausting the ublk
-  device-number space, not a tenant limit; the root-only socket is unreachable by tenants). `attach-readonly`
+  (`MAX_READONLY_FRONTENDS`, 64 — defence in depth: it bounds the read-only devices one attachment
+  serves at once, not the ublk ids they consume over time, and is not a tenant limit; the root-only
+  socket is unreachable by tenants). `attach-readonly`
   past the cap returns an error. `detach-readonly` stops one frontend,
   leaving the attachment; `Input::Detach` of the generation (unstage, depose, daemon exit) stops the
   writable device and every read-only frontend of it (`target_detach`/`device_ended`,
@@ -254,6 +255,9 @@ Each rule's test fails with the rule disabled (checked).
   injected bug (AGENTS.md); the design keeps the write-refusal and frontend lifetime in
   `flaminio-io`/`flaminio-node` to avoid that. An orphan readonly device (crash before the identity is
   durable) is reaped at the attachment's detach; harmless meanwhile (read-only, bound to no target).
+- **ublk ids.** Each read-only create/teardown cycle consumes an id of the per-run ublk id space
+  that writable attaches share (#15's ceiling); the cap does not prevent its exhaustion, and a
+  daemon restart resets it.
 - **Security / authorization (open for the user).** `attach-readonly` is authorized by the live
   writable attachment's #15 identity over the root-only socket, like `detach-device`, with no fresh
   capability token and no publish-time metadata round trip (the attachment was metadata-authorized at

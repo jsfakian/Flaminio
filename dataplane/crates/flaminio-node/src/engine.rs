@@ -119,8 +119,8 @@ const LARGE_WINDOW: Duration = Duration::from_millis(2);
 const ARRIVALS_LIMIT: Duration = Duration::from_millis(8);
 
 /// The most read-only frontends one attachment generation serves at once (issue #79, readonly
-/// raw block): defence in depth against a faulty plugin exhausting the ublk device numbers, not
-/// a tenant limit (the control socket is root-only).
+/// raw block): defence in depth against a faulty plugin, bounding concurrent devices, not the
+/// ublk ids they consume over time; not a tenant limit (the control socket is root-only).
 pub const MAX_READONLY_FRONTENDS: usize = 64;
 
 /// Requests a local commit holds back (docs/issues/10): who sent them, in order; how many are
