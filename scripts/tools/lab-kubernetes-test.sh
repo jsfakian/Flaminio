@@ -18,6 +18,9 @@
 # - demo/reset.sh's RESTORE_LAB_K8S=1, in a copy of scripts/ with a fake lab.sh: refused
 #   without an active demo.
 # Run by `make lint`.
+#
+# The stubs are called indirectly, which shellcheck 0.9 (CI) takes for unreachable.
+# shellcheck disable=SC2317
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
     echo "lab-kubernetes-test: needs bash >= 4.4 (found $BASH_VERSION); skipped"
     exit 0

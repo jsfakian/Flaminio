@@ -13,6 +13,9 @@
 # - lab.sh's CSI test node selection (csi_test_nodes, csi_test_manifest) and the overlay mark
 #   shared with phys-node.sh.
 # Run by `make lint`.
+#
+# The stubs are called indirectly, which shellcheck 0.9 (CI) takes for unreachable.
+# shellcheck disable=SC2317
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
     echo "phys-node-test: needs bash >= 4.4 (found $BASH_VERSION); skipped"
     exit 0
