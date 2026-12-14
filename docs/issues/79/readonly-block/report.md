@@ -12,7 +12,7 @@
 | RB2 | code+security | `af67621` | `fc4f0f5` | `control/csi/owners.go`, `owners_test.go` | **clear** (Nits 1–4) |
 | RB1 | security | `fc4f0f5` | `0d1422e` | `dataplane/` (flaminio-io, flaminio-node), `control/csi/testdata/control-text-vectors.json`, design Risks | **clear** (round 2) |
 | RB1 | code | `fc4f0f5` | `0d1422e` | as above | **clear** (round 2) |
-| RB4 | code+security | `0d1422e` | `b5a3237` | `control/csi/` (node_readonly, node_lifecycle, node_cleanup, mount_*, device.go, tests) | complete; open R4-L1, R4-L2 |
+| RB4 | code+security | `0d1422e` | `e5543c1` | `control/csi/` (node_readonly, node_lifecycle, node_cleanup, mount_*, device.go, tests) | **clear** (round 2) |
 | RB3 | code+security | `95e56cf` | `ec1a6c6` | `control/csi/dataplane.go`, `device.go`, `device_linux.go`, their tests | **clear** (round 2) |
 
 ### RB2 round 1: code and security (one reviewer; control/csi is not a safety path)
@@ -107,3 +107,10 @@ Fix round 1 for RB4 follows RB3's (they share callers).
 Clear. R3-L1 closed: `checkReadonlyDevice` requires a running attachment, and every caller
 passes the daemon's live identity (its state is always set), so a healthy publish cannot fail
 it. R3-L2 closed: each guard's test fails with the guard removed. No regression; no Nits.
+
+### RB4 round 2: code and security, incremental (`ec1a6c6..e5543c1`)
+
+Clear, no Nits. R4-L1 and R4-L2 closed, each test failing with its rule mutated away; the five
+Nits closed. The new `unobserved` path (a created device the daemon does not answer for)
+returns before any state write, never repairs, binds or re-creates, and only changes the code
+(busy → FailedPrecondition, else Unavailable); real mismatches keep the "changed" refusal.

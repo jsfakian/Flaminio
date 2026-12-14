@@ -1862,3 +1862,10 @@ and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
 - **79-RB-15 (codes outside the named messages; unit RB4):** a key collision or a failed key
   generation is Internal; a teardown whose verification fails is Unavailable with state
   retained; a busy reply during teardown (79-RB-7) counts as deferred.
+- **79-RB-16 (the root tests' crashes and host; unit RB5):** the root tests' "plugin killed"
+  crashes are failures injected at each boundary through the lifecycle's seams, then a restart
+  from the durable store, with the kernel, daemon and mounts keeping their state, as the unit
+  tests do; killing a separate plugin process at an exact boundary would need hooks in the
+  plugin. `make csi-mount-test` now runs a local `flaminio-io` with its own in-process metadata
+  service, so it needs a physical host (the daemon's clock admission refuses virtualized ones,
+  ADR 0020) and loads `ublk_drv`; the readonly tests fail rather than skip elsewhere.

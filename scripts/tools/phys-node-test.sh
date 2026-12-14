@@ -10,8 +10,9 @@
 #   (the logical volume, never the array or the volume group; Kubernetes' iptables rules only);
 # - lib.sh's Docker guard (phys_guard_ready, phys_guard_check, phys_guarded) against fake
 #   snapshots, and run_on_phys's composition;
-# - lab.sh's CSI test node selection (csi_test_nodes, csi_test_manifest) and the overlay mark
-#   shared with phys-node.sh.
+# - lab.sh's CSI test node selection (csi_test_nodes, csi_test_manifest), the readonly raw-block
+#   step's manifest (csi_block_ro_manifest: each step's objects, its values checked) and the
+#   overlay mark shared with phys-node.sh.
 # Run by `make lint`.
 #
 # The stubs are called indirectly, which shellcheck 0.9 (CI) takes for unreachable.
@@ -998,7 +999,7 @@ rc=$?
             index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
             on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
     }
-    for f in csi_test_nodes csi_test_manifest member_host member_port wg_endpoint; do
+    for f in csi_test_nodes csi_test_manifest csi_block_ro_manifest valid_id member_host member_port wg_endpoint; do
         # shellcheck source=/dev/null
         source <(extract "$f")
         declare -F "$f" >/dev/null || fail "$f not found in lab.sh"
@@ -1038,6 +1039,24 @@ EOF
         fail "csi_test_manifest: the added lines: $(grep -vxF -f "$REPO_ROOT/deploy/lab/csi-test.yaml" <<<"$m" | tr '\n' ';')"
     [[ $(grep -A1 -xF "      terminationGracePeriodSeconds: 5" <<<"$m" | tail -1) == "      affinity:" ]] ||
         fail "csi_test_manifest: the affinity is not in the pod spec"
+    # The readonly raw-block step: each step only its own objects, every placeholder filled, the
+    # reader's PV readOnly on the writer's handle and its Pod's claim not readOnly.
+    m=$(csi_block_ro_manifest write rhythm)
+    [[ $(grep -c '^kind: ' <<<"$m") == 3 && $(grep -cxE 'kind: (Namespace|PersistentVolumeClaim|Pod)' <<<"$m") == 3 &&
+        $m != *__* && $m != *"csi-block-ro-test: read"* && $(grep -c 'values: \[rhythm\]' <<<"$m") == 1 ]] ||
+        fail "csi_block_ro_manifest write: $m"
+    m=$(csi_block_ro_manifest read rhythm-backup pvc-0a1b 256Mi)
+    [[ $(grep -c '^kind: ' <<<"$m") == 3 && $(grep -cxE 'kind: (PersistentVolume|PersistentVolumeClaim|Pod)' <<<"$m") == 3 &&
+        $m != *__* && $m != *"csi-block-ro-test: write"* && $(grep -c 'values: \[rhythm-backup\]' <<<"$m") == 1 &&
+        $(grep -cxF '    volumeHandle: pvc-0a1b' <<<"$m") == 1 && $(grep -cxF '    readOnly: true' <<<"$m") == 1 &&
+        $(grep -cxF '  capacity: {storage: 256Mi}' <<<"$m") == 1 &&
+        $(grep -cxF '      persistentVolumeClaim: {claimName: reader}' <<<"$m") == 1 ]] ||
+        fail "csi_block_ro_manifest read: $m"
+    for bad in "check|rhythm" "write|Rhythm" "write|a;b" "write|" "read|rhythm|a b|1Gi" "read|rhythm|../v|1Gi" \
+        "read|rhythm||1Gi" "read|rhythm|v|0" "read|rhythm|v|1Gi;x" "read|rhythm|v|"; do
+        IFS='|' read -r -a args <<<"$bad"
+        (csi_block_ro_manifest "${args[@]}") >/dev/null 2>&1 && fail "csi_block_ro_manifest: '$bad' passed"
+    done
     exit "$failed"
 )
 rc=$?

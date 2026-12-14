@@ -1,0 +1,161 @@
+# Readonly raw block (make csi-test, its last step; issue #79, docs/issues/79/readonly-block,
+# design "Lab"; not a gate). On one Node: the writer Pod writes a 64 MiB pattern to a Block PVC
+# with O_DIRECT and exits. Then a static readOnly PV on the same volume handle is bound to the
+# reader Pod, whose PVC source is not readOnly (kubelet grants its container rw on the device):
+# it reads the pattern with O_DIRECT, and an O_DIRECT write and a discard must fail on its own
+# read-only ublk device; then it stays running (Ready) until deleted, holding the publication.
+# Both run as root without capabilities, so a refusal is the device's, not a permission's. scripts/lab.sh (csi_block_ro_manifest) applies one step at a time, by
+# each object's step label, and fills __NODE__, and for the read step the writer's volume
+# __HANDLE__ and __CAPACITY__. Nothing here formats or wipes a disk.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: flaminio-test-block
+  labels:
+    flaminio.io/csi-block-ro-test: write
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: writer
+  namespace: flaminio-test-block
+  labels: {flaminio.io/csi-block-ro-test: write}
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Block
+  storageClassName: flaminio
+  resources:
+    requests: {storage: 64Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: writer
+  namespace: flaminio-test-block
+  labels: {flaminio.io/csi-block-ro-test: write}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchFields:
+              - {key: metadata.name, operator: In, values: [__NODE__]}
+  securityContext:
+    runAsUser: 0
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: writer
+      image: busybox:1.37
+      env:
+        - name: NODE
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          yes flaminio-readonly-block | head -c 67108864 |
+            dd of=/dev/flaminio bs=1M count=64 iflag=fullblock oflag=direct conv=notrunc 2>/dev/null
+          echo "wrote 64 MiB on $NODE"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeDevices:
+        - {name: data, devicePath: /dev/flaminio}
+  volumes:
+    - name: data
+      persistentVolumeClaim: {claimName: writer}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: flaminio-test-block-ro
+  labels: {flaminio.io/csi-block-ro-test: read}
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Block
+  capacity: {storage: __CAPACITY__}
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: flaminio-test-block, name: reader}
+  csi:
+    driver: csi.flaminio.io
+    volumeHandle: __HANDLE__
+    readOnly: true
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reader
+  namespace: flaminio-test-block
+  labels: {flaminio.io/csi-block-ro-test: read}
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Block
+  storageClassName: ""
+  volumeName: flaminio-test-block-ro
+  resources:
+    requests: {storage: 64Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reader
+  namespace: flaminio-test-block
+  labels: {flaminio.io/csi-block-ro-test: read}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchFields:
+              - {key: metadata.name, operator: In, values: [__NODE__]}
+  securityContext:
+    runAsUser: 0
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: reader
+      image: busybox:1.37
+      env:
+        - name: NODE
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          sum() { dd if=/dev/flaminio bs=1M count=64 iflag=direct 2>/dev/null | sha256sum | cut -d' ' -f1; }
+          want=$(yes flaminio-readonly-block | head -c 67108864 | sha256sum | cut -d' ' -f1)
+          [ "$(sum)" = "$want" ] || { echo "PATTERN MISSING on $NODE"; exit 1; }
+          if dd if=/dev/zero of=/dev/flaminio bs=4096 count=1 oflag=direct conv=notrunc 2>/dev/null; then
+            echo "O_DIRECT WRITE ACCEPTED on $NODE"; exit 1
+          fi
+          if blkdiscard -o 0 -l 1048576 /dev/flaminio 2>/dev/null; then
+            echo "DISCARD ACCEPTED on $NODE"; exit 1
+          fi
+          [ "$(sum)" = "$want" ] || { echo "PATTERN CHANGED on $NODE"; exit 1; }
+          echo "readonly ok on $NODE"
+          touch /tmp/ready
+          exec sleep 2147483647
+      readinessProbe:
+        exec: {command: [test, -f, /tmp/ready]}
+        periodSeconds: 2
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeDevices:
+        - {name: data, devicePath: /dev/flaminio}
+      volumeMounts:
+        - {name: tmp, mountPath: /tmp}
+  volumes:
+    - name: data
+      persistentVolumeClaim: {claimName: reader}
+    - name: tmp
+      emptyDir: {}

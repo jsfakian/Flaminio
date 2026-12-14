@@ -38,7 +38,7 @@ EOF
 for tool in go sudo unshare; do
     printf '#!/bin/sh\necho "REACHED-%s $*" >&2\nexit 97\n' "$tool" >"$stub/$tool"
 done
-for tool in python3 chroot tar losetup mountpoint; do
+for tool in python3 chroot tar losetup mountpoint cargo; do
     printf '#!/bin/sh\nexit 0\n' >"$stub/$tool"
 done
 chmod +x "$stub"/*
@@ -123,7 +123,7 @@ else
 fi
 
 # The internal entry point refuses a scratch directory without the image, its tarball and
-# the test binary: as any user, before any mount.
+# the test binary and the daemon: as any user, before any mount.
 mkdir "$work/scratch"
 out=$(bash "$HARNESS" __inside "$work/scratch" 2>&1) && rc=0 || rc=$?
 if [ "$rc" -eq 1 ] && grep -qF "inside: bad scratch" <<<"$out" && [ -z "$(ls -A "$work/scratch")" ]; then
@@ -140,10 +140,11 @@ fi
 mkdir -p "$work/prepared/rootfs" "$work/mstub"
 : >"$work/prepared/rootfs.tar"
 printf '#!/bin/sh\nexit 0\n' >"$work/prepared/csi.test"
+printf '#!/bin/sh\nexit 0\n' >"$work/prepared/flaminio-io"
 for tool in mount umount; do
     printf '#!/bin/sh\necho "REACHED-%s $*" >&2\nexit 97\n' "$tool" >"$work/mstub/$tool"
 done
-chmod +x "$work/prepared/csi.test" "$work/mstub"/*
+chmod +x "$work/prepared/csi.test" "$work/prepared/flaminio-io" "$work/mstub"/*
 if unshare -rpf --mount-proc true 2>/dev/null; then
     out=$(unshare -rpf --mount-proc env PATH="$work/mstub:$stub:$PATH" HARNESS="$HARNESS" W="$work/prepared" \
         bash -c 'bash "$HARNESS" __inside "$W"; exit $?' 2>&1) && rc=0 || rc=$?

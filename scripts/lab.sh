@@ -1244,6 +1244,8 @@ cmd_csi() {
         failover) csi_failover ;;
         undeploy)
             kubectl_lab delete namespace flaminio-test --ignore-not-found --wait=true
+            kubectl_lab delete namespace flaminio-test-block --ignore-not-found --wait=true
+            kubectl_lab delete pv flaminio-test-block-ro --ignore-not-found --wait=true
             if demo_active; then
                 render_csi_placeholder | kubectl_lab delete --ignore-not-found -f -
             else
@@ -1436,6 +1438,98 @@ csi_test() {
         kubectl_lab delete namespace flaminio-test --wait=true >/dev/null
         log "test namespace and volume deleted"
     }
+    csi_block_ro_test "$first"
+}
+
+# deploy/lab/csi-block-ro-test.yaml's objects of STEP (write or read: each object's
+# flaminio.io/csi-block-ro-test label), on Node NODE; the read step on the writer's volume
+# HANDLE and its PV's CAPACITY. Every value is checked before it reaches the manifest.
+csi_block_ro_manifest() {
+    local step=$1 node=$2 handle=${3:-} capacity=${4:-} f="$REPO_ROOT/deploy/lab/csi-block-ro-test.yaml" doc="" line
+    [[ $step == write || $step == read ]] || die "csi_block_ro_manifest: step write or read, not '$step'"
+    [[ $node =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "csi_block_ro_manifest: '$node' is not a Node name"
+    if [[ $step == read ]]; then
+        valid_id "$handle" || die "csi_block_ro_manifest: '$handle' is not a volume id"
+        [[ $capacity =~ ^[1-9][0-9]{0,15}(Ki|Mi|Gi|Ti)?$ ]] || die "csi_block_ro_manifest: '$capacity' is not a capacity"
+    fi
+    # One YAML document per "---" line; a document is printed if it carries the step's label.
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == --- ]]; then
+            [[ $doc != *"flaminio.io/csi-block-ro-test: $step"* ]] || printf '%s---\n' "$doc"
+            doc=""
+            continue
+        fi
+        line=${line//__NODE__/$node}
+        line=${line//__HANDLE__/$handle}
+        doc+="${line//__CAPACITY__/$capacity}"$'\n'
+    done <"$f"
+    [[ $doc != *"flaminio.io/csi-block-ro-test: $step"* ]] || printf '%s' "$doc"
+}
+
+# The readonly block step's Pod POD: waits until it has Succeeded (the writer) or is Ready (the
+# reader, which then stays running), and prints the last line of its log; a Pod that failed or
+# got neither within 300 s stops the test.
+csi_block_ro_pod() {
+    local pod=$1 want=$2 state
+    for _ in $(seq 150); do
+        state=$(kubectl_lab get pod -n flaminio-test-block "$pod" -o jsonpath='{.status.phase} {.status.containerStatuses[0].ready}')
+        case $state in
+            Failed*)
+                kubectl_lab logs -n flaminio-test-block "$pod" | tail -5 >&2
+                die "the readonly block test's $pod Pod failed"
+                ;;
+            "Succeeded "* | "Running true")
+                if [[ $state == "$want"* ]]; then
+                    kubectl_lab logs -n flaminio-test-block "$pod" | tail -1
+                    return
+                fi
+                ;;
+        esac
+        sleep 2
+    done
+    kubectl_lab describe pod -n flaminio-test-block "$pod" | tail -15 >&2
+    die "the readonly block test's $pod Pod did not get to $want within 300 s"
+}
+
+# Readonly raw block (#79, docs/issues/79/readonly-block, design "Lab"; not a gate), on Node
+# NODE: the writer Pod writes 64 MiB to a Block PVC with O_DIRECT; a static readOnly PV on the
+# same volume handle is bound to the reader Pod, whose PVC source is not readOnly (kubelet
+# grants it rw): it reads the pattern with O_DIRECT, and its O_DIRECT write and discard fail.
+# Once both Pods are gone, no read-only ublk device remains on NODE. KEEP=1 keeps the running
+# reader Pod (for the reboot check, docs/lab.md), its namespace, PVCs and the static PV, and so
+# skips that last check. Nothing is reformatted.
+csi_block_ro_test() {
+    local node=$1 ns=flaminio-test-block pv handle capacity says left=""
+    log "readonly raw block on $node"
+    kubectl_lab delete namespace "$ns" --ignore-not-found --wait=true >/dev/null
+    kubectl_lab delete pv flaminio-test-block-ro --ignore-not-found --wait=true >/dev/null
+    csi_block_ro_manifest write "$node" | kubectl_apply >/dev/null
+    says=$(csi_block_ro_pod writer Succeeded)
+    [[ $says == "wrote 64 MiB on $node" ]] || die "readonly block writer: $says"
+    pv=$(kubectl_lab get pvc -n "$ns" writer -o jsonpath='{.spec.volumeName}')
+    handle=$(kubectl_lab get pv "$pv" -o jsonpath='{.spec.csi.volumeHandle}')
+    capacity=$(kubectl_lab get pv "$pv" -o jsonpath='{.spec.capacity.storage}')
+    kubectl_lab delete pod -n "$ns" writer --wait=true >/dev/null
+    csi_block_ro_manifest read "$node" "$handle" "$capacity" | kubectl_apply >/dev/null
+    says=$(csi_block_ro_pod reader Running)
+    [[ $says == "readonly ok on $node" ]] || die "readonly block reader: $says"
+    if [[ ${KEEP:-0} == 1 ]]; then
+        log "OK: volume $handle written with O_DIRECT on $node; its readonly publication read it with O_DIRECT and refused an O_DIRECT write and a discard. KEEP=1: the reader Pod still runs (the reboot check, docs/lab.md); the namespace and the PV flaminio-test-block-ro stay"
+        return
+    fi
+    kubectl_lab delete pod -n "$ns" reader --wait=true >/dev/null
+    # Its unpublish tears the read-only device down (R11); in the lab only this step makes one.
+    for _ in $(seq 60); do
+        left=$(member_ssh "$node" 'for d in /sys/block/ublkb*; do [ -r "$d/ro" ] && [ "$(cat "$d/ro")" = 1 ] && echo "${d##*/}"; done; true') ||
+            die "cannot list $node's ublk devices"
+        [[ -n $left ]] || break
+        sleep 2
+    done
+    [[ -z $left ]] || die "read-only ublk devices left on $node: ${left//$'\n'/ }"
+    log "OK: volume $handle written with O_DIRECT on $node; its readonly publication read it with O_DIRECT, refused an O_DIRECT write and a discard, and left no read-only device"
+    kubectl_lab delete namespace "$ns" --wait=true >/dev/null
+    kubectl_lab delete pv flaminio-test-block-ro --ignore-not-found --wait=true >/dev/null
+    log "readonly block test namespace, PVCs and static PV deleted"
 }
 
 # Seconds since the test started, for the timeline.
