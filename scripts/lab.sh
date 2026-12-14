@@ -474,7 +474,10 @@ cmd_mesh() {
             for vm in $(mesh_members); do
                 for peer in $(mesh_members); do
                     [[ $peer == "$vm" ]] && continue
-                    if member_ssh "$vm" "ping -c 3 -i 0.3 -W 2 -q $(member_wg "$peer") >/dev/null" </dev/null; then
+                    # Then up to 12 s for the first reply: WireGuard retries a lost handshake
+                    # only after 5 s, so a pair can miss the first window just after mesh up.
+                    if member_ssh "$vm" "ping -c 3 -i 0.3 -W 2 -q $(member_wg "$peer") >/dev/null ||
+                        ping -c 1 -w 12 -q $(member_wg "$peer") >/dev/null" </dev/null; then
                         log "$vm -> $peer ($(member_wg "$peer")): ok"
                     else
                         warn "$vm -> $peer ($(member_wg "$peer")): no reply"

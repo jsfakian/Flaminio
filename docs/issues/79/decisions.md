@@ -1771,3 +1771,7 @@ Review round 3 (PR3):
   devices after a `--` and refused the create ("not enough devices"), before writing anything.
   The call no longer passes `--`; the disks are allowlisted `/dev/disk/by-id` paths, which cannot
   start with `-`. The test's fake mdadm refuses a `--` the same way.
+- **79-U7b-P-32 (the overlay check waits for a handshake):** found in the lab run: just after
+  `mesh up`, pairs across the two servers missed `mesh check`'s 3-second window and answered a
+  minute later; WireGuard retries a lost handshake only after 5 s. A pair that does not answer
+  gets one more try, up to 12 s for its first reply. A pair that stays silent still fails.
