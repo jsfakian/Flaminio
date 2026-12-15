@@ -547,8 +547,10 @@ not a gate), on the Node where its pod first ran, with `deploy/lab/csi-block-ro-
 namespace `flaminio-test-block` (Pod Security `baseline`: its Pods run as root, without
 capabilities). A writer Pod writes a 64 MiB pattern to a Block PVC with `dd oflag=direct` and
 exits; then a static readOnly PV (`flaminio-test-block-ro`, reclaim policy Retain) on the same
-volume handle is bound to a reader Pod whose PVC source is not readOnly, so kubelet grants its
-container write access to the device. The reader reads the pattern with `dd iflag=direct`, its
+volume handle is bound to a reader Pod whose claim is readOnly: kubelet v1.35.0 sends a readonly
+block publish only for the Pod's own readOnly claim, not for the PV's `csi.readOnly`, and then also
+grants the container read-only device access (the kernel's own refusal of writes is shown by
+`make csi-mount-test`'s root tests). The reader reads the pattern with `dd iflag=direct`, its
 device must be read-only (`blockdev --getro` prints 1), and an `O_DIRECT` write and a
 `blkdiscard` must fail on that read-only ublk device of its own; it then stays running, and the
 Node must have exactly one read-only ublk device. The step deletes the reader Pod, checks that

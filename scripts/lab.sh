@@ -1499,8 +1499,8 @@ csi_block_ro_disks() {
 
 # Readonly raw block (#79, docs/issues/79/readonly-block, design "Lab"; not a gate), on Node
 # NODE: the writer Pod writes 64 MiB to a Block PVC with O_DIRECT; a static readOnly PV on the
-# same volume handle is bound to the reader Pod, whose PVC source is not readOnly (kubelet
-# grants it rw): it reads the pattern with O_DIRECT, its device is read-only (blockdev --getro),
+# same volume handle is bound to the reader Pod, whose claim is readOnly (kubelet v1.35.0 sends a
+# readonly block publish only for the Pod's readOnly claim): it reads the pattern with O_DIRECT, its device is read-only (blockdev --getro),
 # and its O_DIRECT write and discard fail. While it runs, NODE has exactly one read-only ublk
 # device. Once both Pods are gone, no read-only ublk device remains on NODE. KEEP=1 keeps the
 # running reader Pod (for the reboot check, docs/lab.md), its namespace, PVCs and the static PV,

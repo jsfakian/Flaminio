@@ -228,7 +228,8 @@ Each rule's test fails with the rule disabled (checked).
 - **Not a gate; waits for a qualified host (follow-ups §18).** `make csi-test` gains a last step on
   its first Node, `deploy/lab/csi-block-ro-test.yaml` (namespace `flaminio-test-block`, baseline): a
   writer Pod writes a 64 MiB Block PVC with `dd oflag=direct`; then a static readOnly PV on the same
-  handle is bound to a reader Pod whose PVC source is not readOnly (kubelet grants `rw`): `dd
+  handle is bound to a reader Pod whose claim is readOnly (kubelet v1.35.0 sends a readonly block
+  publish only for the Pod's readOnly claim; 79-RB-17): `blockdev --getro` prints 1, `dd
   iflag=direct` reads the pattern, `dd oflag=direct` and `blkdiscard` fail, and no readonly ublk
   device backed by the volume remains. The step deletes its PVC and namespace (`KEEP=1` keeps them);
   nothing is reformatted. By hand (`docs/lab.md`): reboot the reader's node; its records retire with

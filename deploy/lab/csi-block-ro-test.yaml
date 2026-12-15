@@ -1,11 +1,13 @@
 # Readonly raw block (make csi-test, its last step; issue #79, docs/issues/79/readonly-block,
 # design "Lab"; not a gate). On one Node: the writer Pod writes a 64 MiB pattern to a Block PVC
 # with O_DIRECT and exits. Then a static readOnly PV on the same volume handle is bound to the
-# reader Pod, whose PVC source is not readOnly (kubelet grants its container rw on the device):
-# it reads the pattern with O_DIRECT, its device must be read-only (blockdev --getro prints 1),
-# and an O_DIRECT write and a discard must fail on that read-only ublk device of its own; then it
-# stays running (Ready) until deleted, holding the publication. Both run as root without
-# capabilities, so a refusal is the device's, not a permission's. scripts/lab.sh
+# reader Pod, whose claim is readOnly: kubelet v1.35.0 sends a readonly block publish only for the
+# Pod's own readOnly claim (csi_util.go getReadOnlyFromSpec ignores the PV's csi.readOnly), and then
+# grants the container read-only device access too. The reader reads the pattern with O_DIRECT,
+# its device must be read-only (blockdev --getro prints 1: the publication's own read-only ublk
+# device, not the volume's), and an O_DIRECT write and a discard must fail; then it stays running
+# (Ready) until deleted, holding the publication. The kernel's own refusal of writes is shown by
+# make csi-mount-test's root tests, which write as root on a read-write open. scripts/lab.sh
 # (csi_block_ro_manifest) applies one step at a time, by each object's step label, and fills the
 # NODE placeholder, and for the read step the writer's volume HANDLE and its CAPACITY (each
 # between double underscores below). Nothing here formats or wipes a disk.
@@ -159,6 +161,6 @@ spec:
         - {name: tmp, mountPath: /tmp}
   volumes:
     - name: data
-      persistentVolumeClaim: {claimName: reader}
+      persistentVolumeClaim: {claimName: reader, readOnly: true}
     - name: tmp
       emptyDir: {}

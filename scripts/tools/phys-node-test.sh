@@ -1040,7 +1040,8 @@ EOF
     [[ $(grep -A1 -xF "      terminationGracePeriodSeconds: 5" <<<"$m" | tail -1) == "      affinity:" ]] ||
         fail "csi_test_manifest: the affinity is not in the pod spec"
     # The readonly raw-block step: each step only its own objects, every placeholder filled, the
-    # reader's PV readOnly on the writer's handle and its Pod's claim not readOnly.
+    # reader's PV readOnly on the writer's handle and its Pod's claim readOnly (kubelet v1.35.0
+    # sends a readonly block publish only for the Pod's readOnly claim).
     m=$(csi_block_ro_manifest write rhythm)
     [[ $(grep -c '^kind: ' <<<"$m") == 3 && $(grep -cxE 'kind: (Namespace|PersistentVolumeClaim|Pod)' <<<"$m") == 3 &&
         $m != *__* && $m != *"csi-block-ro-test: read"* && $(grep -c 'values: \[rhythm\]' <<<"$m") == 1 ]] ||
@@ -1050,7 +1051,7 @@ EOF
         $m != *__* && $m != *"csi-block-ro-test: write"* && $(grep -c 'values: \[rhythm-backup\]' <<<"$m") == 1 &&
         $(grep -cxF '    volumeHandle: pvc-0a1b' <<<"$m") == 1 && $(grep -cxF '    readOnly: true' <<<"$m") == 1 &&
         $(grep -cxF '  capacity: {storage: 256Mi}' <<<"$m") == 1 &&
-        $(grep -cxF '      persistentVolumeClaim: {claimName: reader}' <<<"$m") == 1 ]] ||
+        $(grep -cxF '      persistentVolumeClaim: {claimName: reader, readOnly: true}' <<<"$m") == 1 ]] ||
         fail "csi_block_ro_manifest read: $m"
     # The reader requires its device read-only before it tries the write and the discard.
     ro=$(grep -nF '[ "$(blockdev --getro /dev/flaminio)" = 1 ] || {' <<<"$m" | cut -d: -f1)

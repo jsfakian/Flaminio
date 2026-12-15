@@ -1869,3 +1869,13 @@ and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
   plugin. `make csi-mount-test` now runs a local `flaminio-io` with its own in-process metadata
   service, so it needs a physical host (the daemon's clock admission refuses virtualized ones,
   ADR 0020) and loads `ublk_drv`; the readonly tests fail rather than skip elsewhere.
+- **79-RB-17 (the lab reader's readOnly claim; found in the lab run):** kubelet v1.35.0 sends a
+  readonly block NodePublish only for the Pod's own readOnly claim: `getReadOnlyFromSpec`
+  (`pkg/volume/csi/csi_util.go`) returns the volume spec's ReadOnly and ignores the PV's
+  `spec.csi.readOnly`, and a ReadOnlyMany PV maps to the multi-node reader mode this driver
+  refuses. The lab run with a readOnly PV and a writable claim got a writable publication (no
+  `readonly`, `SINGLE_NODE_MULTI_WRITER`), so the plugin rightly bound the volume device, and the
+  reader's `blockdev --getro` check failed. The reader's claim is now readOnly; kubelet then
+  also grants the container read-only device access, so the lab step shows the publication's
+  device is read-only (`--getro`), and the kernel's own write refusal stays the root tests' to
+  show.
