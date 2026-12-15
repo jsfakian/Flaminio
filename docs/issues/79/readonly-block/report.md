@@ -143,3 +143,62 @@ and merged here. R5-L1 to R5-L4 closed; the harness still removes only what it c
 not a finding: the private-`/run` guard stops accidents, not a deliberately spoofed mount.
 
 All five units are clear.
+
+## Tests
+
+At `7bd119a` on Linux 6.8.0-149 (physical host):
+- `make lint test race hygiene contracts`: pass. `make sim` not run: `flaminio-repl` is
+  unchanged.
+- `make csi-mount-test` (root, shipped image
+  `flaminio/csi:mount-test-20261214195303@sha256:be5c76dc831714123919ddeb936358ebca1501a6372539b4525ba4f77385aa2a`,
+  after RB5's fix round): pass, 11 required tests, including `TestRootReadonlyBlockWritesRefused`,
+  `TestRootReadonlyBlockTwoDevicesAndCoherence` and `TestRootReadonlyBlockCrashAndCleanup`;
+  nothing left mounted, no loop or ublk device left. Every write path through either readonly
+  publication failed with the volume's checksum unchanged: EPERM for write, O_DIRECT, io_uring,
+  fallocate zero range, BLKZEROOUT and a write after BLKROSET 0 (BLKROGET still 1); EINVAL for a
+  shared writable mmap; ENOTSUP for punch hole, BLKDISCARD and BLKSECDISCARD. The same paths on
+  the writable publication changed the volume wherever the volume device supports them.
+
+Per rule: the conformance table below.
+
+## Conformance
+
+PASS (conformance-checker, `af67621..7bd119a`).
+
+| Rule | Implemented | Tested | Evidence |
+|---|---|---|---|
+| Invariant | yes | yes | `node_readonly.go`; `bindBlockPublication` refuses `readonly != (roPin != nil)`; `TestReadonlyBlockPublishMatrix`, `TestRootReadonlyBlockWritesRefused`, `TestRootReadonlyBlockTwoDevicesAndCoherence` |
+| R1 one device and key per publication | yes | yes | key from the `crypto/rand` path, 32 hex (79-RB-6); `TestTwoReadonlyPublicationsTwoDevices`; root two-devices test |
+| R2 attachment untouched | yes | yes | `attach-readonly` reserves only; `attach_readonly_stale_identity_refuses_without_engine_effect_or_generation_bump`; the volume device stays read-write (root) |
+| R3 kernel read-only, handler refusal, `O_RDONLY` | yes | yes | `UBLK_ATTR_READ_ONLY` (`ublk.rs`); `readonly_frontend_refuses_writes`; root write-path test |
+| R4 identity-matched create, idempotent per key | yes | yes | `text.rs`, `control.rs`, `AttachReadonly`; malformed-line, initialization and cap tests; `TestReadonlyClientMatchesDaemonGrammar`, `TestReadonlyRepliesAreExact` |
+| R5 corroborated before the bind and before success | yes | yes | `checkReadonlyDevice`, `BLKROGET`; `TestCheckReadonlyDevice`, `TestObserveReadonlySamplesTheHeldDevice`, `TestReadonlyBlockFailClosed` |
+| R6 fail closed | yes | yes | `readonly_create_without_facility_refuses`; `TestReadonlyBlockFailClosed` |
+| R7 recorded, forward-only | yes | yes | `readonly_device` (`owners.go`); `TestReadonlyDeviceRecordShapes`, `TestReadonlyDeviceSuccessors`, `FuzzOwnerRecordDecode`, `TestReadonlyBlockCrashWindows` |
+| R8 compatible retries | yes | yes | ready-retry path; `TestReadonlyBlockRetries` |
+| R9 crash windows | yes | yes | `TestReadonlyBlockCrashWindows`, `TestSiblingPublicationRetiresResumableReadonly`, root crash test (79-RB-12, 79-RB-16) |
+| R10 identity fixed once durable | yes | yes | successor rules; `TestReadonlyDeviceSuccessors` |
+| R11 conditional teardown | yes | yes | `DetachReadonly`, the `removePath` device step, `detach_readonly`; `TestReadonlyBlockUnpublish`; root cleanup |
+| R12 number reuse | yes (no code) | n/a | spec R12, ADR 0022, 79-RB-1 |
+| R13 interim refusal ends | yes | yes | `errReadonlyBlockUnsupported` removed; `TestReaderOnlyBlockStage`, `TestUnstageNoStackedScan` |
+| R14 coherence | yes | yes | root two-devices test (O_DIRECT; buffered write + fsync); upgrade notes |
+| R15 upgrade and downgrade | yes | yes | strict decode; `TestPreviousReaderRefusesReadonlyDevice`; the downgrade warning and its check in the upgrade notes |
+
+Contract drift: none (the control-socket lines and replies match on both sides; shared vectors
+extended; no proto change). Deviations from the design: 79-RB-6 to 79-RB-16.
+
+## Lab
+
+- `make csi-test`'s readonly raw-block step (`deploy/lab/csi-block-ro-test.yaml`) on a
+  qualified host, rhythm or rhythm-backup: **pending** (not a gate).
+- The node reboot by hand (`docs/lab.md`): previous-boot records retire with no daemon call:
+  **pending**.
+- fio random reads, readonly vs writable (`docs/performance-plan.md`): **pending**, not a gate.
+
+## ADRs
+
+- Relied on: 0003 (Linux 6.6: `UBLK_ATTR_READ_ONLY`, disk sequence numbers), 0012 (the daemon is
+  root and owns the control socket), 0015 (untouched: no superseding ADR, 79-RB-3, 79-RB-5),
+  0020 (physical-clock admission: why `make csi-mount-test` needs a physical host).
+- [0022](../../../adr/0022-read-only-raw-block-publications-use-a-second-read-only-ublk-device.md):
+  accepted with the plan on 2026-12-14; supersedes 0021.
