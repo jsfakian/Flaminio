@@ -566,7 +566,15 @@ unpublishes it: the node plugin retires the previous boot's record without askin
 any error output means the check did not run,
 `sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -l '"readonly_device"' {} +`.
 Then `kubectl delete namespace flaminio-test-block` and
-`kubectl delete pv flaminio-test-block-ro`.
+`kubectl delete pv flaminio-test-block-ro`. `KEEP=1` also leaves the first step's Pod (`data-0`,
+namespace `flaminio-test`) on the other server: delete that namespace too.
+
+On a server, a reboot leaves three things to restore by hand, and the reader's publication is
+unpublished only after the last: the VMs it hosts are not autostarted (`sudo virsh start fl-w
+fl-a fl-c` on rhythm), the port forwards are gone (`make net-setup`), and the data node is not
+restarted (`flaminio-node` is not enabled): `CLOCK_ATTESTATION=user-2026-12-11 PHYS=a make
+phys-up` (`PHYS=b` for rhythm-backup), never `PHYS=all` while the other server holds a published
+volume (below).
 
 **`make csi-deploy`** follows the [upgrade notes](upgrade/79-csi-mount-ownership.md)' install,
 steps 5 to 9; it stops at the first refusal, and keeps every file it checked in
@@ -741,7 +749,10 @@ inventories, the nodes (formatting a data device only if both of its 4 KiB ends 
 in place is not rewritten, and a restart follows what is on the server (flaminio-containerd
 restarts if it started before its files last changed; kube-proxy's Pods if their annotation is
 not the configuration's hash), so a run interrupted between a write and its restart completes
-it on the next. If a run stops early, the containers are compared with the run's baseline on
+it on the next. **It restarts the data node (`flaminio-node`) on every selected server:** a
+volume published there loses its device under its mounts, and its Pod fails; the plugin then
+refuses to unpublish it (its device lifetime changed) until its mounts are unmounted by hand.
+Select only the servers without published volumes (`PHYS=a` or `PHYS=b`). If a run stops early, the containers are compared with the run's baseline on
 the way out, and a change is reported.
 
 **The clock contract** is written only with `CLOCK_ATTESTATION=user-2026-12-11` (the user's

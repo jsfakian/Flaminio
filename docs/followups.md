@@ -384,11 +384,8 @@ opened for writing as root, left the volume unchanged, `O_DIRECT` reads saw the 
 writes, and a plugin crash at each boundary left one device per publication and nothing after
 cleanup.
 
-**Steps:**
-1. Run `make csi-test` on §18's hosts (`CSI_TEST_NODES="rhythm rhythm-backup"`): its last step,
-   readonly raw block on the first node ([lab guide](lab.md)), and the reboot check by hand.
-2. *Done when:* that step passes: the reader Pod reads the writer's data with `O_DIRECT`, its
-   `O_DIRECT` write and discard fail, and no read-only device remains after it.
+**Verified 2026-12-15** on rhythm and rhythm-backup ([report](issues/79/readonly-block/report.md#lab)):
+`make csi-test`'s readonly raw-block step and the reboot check by hand passed. Done.
 
 ## 17. Another kubelet profile, and the lab
 

@@ -189,11 +189,36 @@ extended; no proto change). Deviations from the design: 79-RB-6 to 79-RB-16.
 
 ## Lab
 
-- `make csi-test`'s readonly raw-block step (`deploy/lab/csi-block-ro-test.yaml`) on a
-  qualified host, rhythm or rhythm-backup: **pending** (not a gate).
-- The node reboot by hand (`docs/lab.md`): previous-boot records retire with no daemon call:
-  **pending**.
-- fio random reads, readonly vs writable (`docs/performance-plan.md`): **pending**, not a gate.
+Run 2026-12-15 at the user's request, on rhythm and rhythm-backup (qualified for
+`physical-boottime-v1` and `kubernetes-v1.35.0`), after #114 was merged:
+
+- **`make phys-up`** (`PHYS_BUILD_ON=local`): both servers run this branch's `flaminio-io`
+  (sha256 `5aacb8905f937c9fa5db5aab304ca1134324be549fb593359374a36d5bd7fb17`); `make csi-deploy`:
+  install check ok before and after, image `dev-20261215154035`. The metadata service needed no
+  upgrade (no `meta/` or `api/` change).
+- **`CSI_TEST_NODES="rhythm rhythm-backup" make csi-test`: pass**, both steps. The first run
+  failed the readonly step, rightly: the manifest gave the reader a readOnly PV and a writable
+  claim, kubelet v1.35.0 then sent a writable publish (`SINGLE_NODE_MULTI_WRITER`, no
+  `readonly`), the plugin bound the volume device, and the reader's `blockdev --getro` check
+  refused it. kubelet sends a readonly block publish only for the Pod's own readOnly claim
+  (79-RB-17); with that, the readonly step passed: the reader's publication bound a read-only
+  ublk device of its own (`ublkb13`, `ro` 1), read the writer's 64 MiB with `O_DIRECT`, and its
+  `O_DIRECT` write and discard failed; no read-only device remained after it. The move step
+  passed in each run.
+- **The reboot check, by hand: pass.** With `KEEP=1`, the reader held its readonly publication
+  on rhythm (one owner record with a `readonly_device`). rhythm was rebooted at the user's go
+  (boot `525b4ed3…` → `951bc70f…`); after its VMs, port forwards and data node were restored,
+  kubelet unpublished and unstaged the reader: the plugin retired the previous boot's record
+  with no read-only request to the data plane (none in its journal this boot), no ublk device
+  was left and no owner record names one. The plugin kept the previous boot's empty publication
+  leaf as residue (79-U5b-5), as designed.
+- **Found by the run, an operator error in the lab, not a defect:** restoring rhythm's data node
+  with `make phys-up` (both servers) also restarted rhythm-backup's, under the first step's
+  `KEEP=1` volume: its Pod failed and the plugin refused to unpublish (`publish path has a mount
+  its record does not explain`), as designed. Its two mounts were unmounted by hand; the plugin
+  then finished unpublish and unstage, and the volume was deleted. The lab guide now says
+  `phys-up` restarts the data node on each selected server, and how to restore a rebooted one.
+- **Not run:** fio random reads, readonly vs writable (`docs/performance-plan.md`; not a gate).
 
 ## ADRs
 
