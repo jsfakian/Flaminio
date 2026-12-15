@@ -13,7 +13,7 @@
 | RB1 | security | `fc4f0f5` | `0d1422e` | `dataplane/` (flaminio-io, flaminio-node), `control/csi/testdata/control-text-vectors.json`, design Risks | **clear** (round 2) |
 | RB1 | code | `fc4f0f5` | `0d1422e` | as above | **clear** (round 2) |
 | RB4 | code+security | `0d1422e` | `e5543c1` | `control/csi/` (node_readonly, node_lifecycle, node_cleanup, mount_*, device.go, tests) | **clear** (round 2) |
-| RB5 | code+security | `e5543c1` | `6b0e9ec` | root tests, `scripts/dev/csi-mount-test.sh`, `scripts/lab.sh`, `deploy/lab/csi-block-ro-test.yaml`, script tests, Makefile, docs | complete; open R5-H1, R5-L1–R5-L4 |
+| RB5 | code+security | `e5543c1` | `26416cb` | root tests, `scripts/dev/csi-mount-test.sh`, `scripts/lab.sh`, `deploy/lab/csi-block-ro-test.yaml`, script tests, Makefile, docs (with #114's `ab465f6`, merged) | **clear** (round 2) |
 | RB3 | code+security | `95e56cf` | `ec1a6c6` | `control/csi/dataplane.go`, `device.go`, `device_linux.go`, their tests | **clear** (round 2) |
 
 ### RB2 round 1: code and security (one reviewer; control/csi is not a safety path)
@@ -132,3 +132,14 @@ Not clear: 1 High, 4 Low, 5 Nits. `make lint test race hygiene contracts` passed
   the test does not show.
 - Nits: the upgrade notes overstate the kernel's refusal; `modprobe` missing from the harness's
   tool list; a racy test port (not taken); the manifest header's placeholders and line length.
+
+### RB5 round 2: code and security, incremental (`6b0e9ec..26416cb`)
+
+Clear, no Nits. R5-H1 closed: the checks find the owner records (64-hex names directly in the
+state directory; `lock`, `profiles` and temporaries never match) as root, and say that error
+output means they did not run; no `node-state/*` glob remains. The same glob in two of #114's
+own checks (residual leaves, find the record) was fixed on #114's branch (`ab465f6`, CI green)
+and merged here. R5-L1 to R5-L4 closed; the harness still removes only what it created. Accepted,
+not a finding: the private-`/run` guard stops accidents, not a deliberately spoofed mount.
+
+All five units are clear.
