@@ -70,6 +70,151 @@ pub struct Volume {
     pub target: String,
     #[prost(message, repeated, tag = "8")]
     pub chunks: Vec<ChunkMeta>,
+    #[prost(enumeration = "UseProfile", tag = "9")]
+    pub use_profile: i32,
+    #[prost(message, optional, tag = "10")]
+    pub initialization: Option<InitializationState>,
+}
+
+// Keep enum fields as i32 on messages: unknown wire values must survive decoding for
+// explicit admission rejection, rather than silently becoming legacy Unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum UseProfile {
+    Unknown = 0,
+    Raw = 1,
+    Ext4 = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum InitializationPhase {
+    Unknown = 0,
+    SealedRaw = 1,
+    FreshFs = 2,
+    Reserved = 3,
+    Started = 4,
+    ReadyFs = 5,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InitializationState {
+    #[prost(enumeration = "InitializationPhase", tag = "1")]
+    pub state: i32,
+    #[prost(string, tag = "2")]
+    pub operation: String,
+    #[prost(string, tag = "3")]
+    pub node: String,
+    #[prost(uint64, tag = "4")]
+    pub epoch: u64,
+    #[prost(uint64, tag = "5")]
+    pub first_epoch: u64,
+    #[prost(enumeration = "UseProfile", tag = "6")]
+    pub effective_profile: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CreateVolumeRequest {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(uint64, tag = "2")]
+    pub size_bytes: u64,
+    #[prost(uint64, tag = "3")]
+    pub chunk_bytes: u64,
+    #[prost(uint32, tag = "4")]
+    pub replicas: u32,
+    #[prost(uint32, tag = "5")]
+    pub min_isr: u32,
+    #[prost(string, tag = "6")]
+    pub prefer_node: String,
+    #[prost(string, tag = "7")]
+    pub failure_domain: String,
+    #[prost(string, tag = "8")]
+    pub failure_domain_policy: String,
+    #[prost(enumeration = "UseProfile", tag = "9")]
+    pub use_profile: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AttachRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(bool, tag = "3")]
+    pub unless_target: bool,
+    #[prost(bool, tag = "4")]
+    pub only_if_target: bool,
+    #[prost(enumeration = "UseProfile", tag = "5")]
+    pub use_profile: i32,
+    #[prost(bytes = "vec", tag = "6")]
+    pub target_nonce: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AttachResponse {
+    #[prost(message, optional, tag = "1")]
+    pub volume: Option<Volume>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub token: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub target_handoff: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PrepareVolumeUseRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(uint64, tag = "3")]
+    pub first_epoch: u64,
+    #[prost(enumeration = "UseProfile", tag = "4")]
+    pub profile: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct VolumeResponse {
+    #[prost(message, optional, tag = "1")]
+    pub volume: Option<Volume>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InitializationRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(uint64, tag = "2")]
+    pub first_epoch: u64,
+    #[prost(string, tag = "3")]
+    pub operation: String,
+    #[prost(string, tag = "4")]
+    pub node: String,
+    #[prost(uint64, tag = "5")]
+    pub expected_epoch: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub target_nonce: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InitializationResponse {
+    #[prost(message, optional, tag = "1")]
+    pub volume: Option<Volume>,
+    #[prost(string, tag = "2")]
+    pub operation: String,
+    #[prost(uint64, tag = "3")]
+    pub epoch: u64,
+    #[prost(message, optional, tag = "4")]
+    pub credentials: Option<InitializationCredentials>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InitializationCredentials {
+    #[prost(bytes = "vec", tag = "1")]
+    pub replica_token: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub initializer_ticket: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub target_handoff: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

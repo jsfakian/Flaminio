@@ -2,20 +2,16 @@ package csi
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/flaminio/flaminio/meta/domain"
 	"google.golang.org/grpc/codes"
 )
@@ -69,7 +65,7 @@ func controlServer(t *testing.T, delay time.Duration, answer string, lines chan<
 func TestControlSocketGivesUpOnASilentDataPlane(t *testing.T) {
 	path := controlServer(t, 0, "", nil)
 	start := time.Now()
-	_, err := ControlSocket{Path: path, Timeout: 50 * time.Millisecond}.Attach(context.Background(), "v", []byte("t"), make([]byte, 134))
+	_, err := ControlSocket{Path: path, Timeout: 50 * time.Millisecond}.AttachOperation(context.Background(), "v", testOperation, []byte("t"), make([]byte, 134))
 	if err == nil || !strings.Contains(err.Error(), "no answer") {
 		t.Fatalf("got %v, want no answer", err)
 	}
@@ -78,12 +74,118 @@ func TestControlSocketGivesUpOnASilentDataPlane(t *testing.T) {
 	}
 }
 
+func TestConditionalDetachExactTupleAndStrictReplies(t *testing.T) {
+	expected := fixtureIdentity("v")
+	wire := "detach-device v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 240:1 11"
+	for _, answer := range []string{"ok detached", "ok absent", "ok", "ok detached extra", "ok absent ", "ok none", "ok /dev/ublkb1", "error: v: identity: stale attachment", "error: usage: detach VOLUME"} {
+		t.Run(answer, func(t *testing.T) {
+			lines := make(chan string, 3)
+			dp := ControlSocket{Path: controlServer(t, 0, answer, lines)}
+			err := dp.DetachDevice(context.Background(), expected)
+			if (err == nil) != (answer == "ok detached" || answer == "ok absent") {
+				t.Fatalf("answer=%q err=%v", answer, err)
+			}
+			if got := <-lines; got != wire {
+				t.Fatalf("command=%q want=%q", got, wire)
+			}
+			if len(lines) != 0 {
+				t.Fatal("unexpected legacy retry")
+			}
+		})
+	}
+	for _, field := range []string{"volume", "boot", "instance", "generation", "first-epoch", "rdev", "diskseq"} {
+		t.Run(field, func(t *testing.T) {
+			id := expected
+			want := wire
+			switch field {
+			case "volume":
+				id.Volume = "w"
+				want = strings.Replace(wire, " v ", " w ", 1)
+			case "boot":
+				id.BootUUID = "11234567-89ab-cdef-0123-456789abcdef"
+				want = strings.Replace(wire, "01234567", "11234567", 1)
+			case "instance":
+				id.Instance++
+				want = strings.Replace(wire, " 7 1 1 ", " 8 1 1 ", 1)
+			case "generation":
+				id.Generation++
+				want = strings.Replace(wire, " 7 1 1 ", " 7 2 1 ", 1)
+			case "first-epoch":
+				id.FirstEpoch++
+				want = strings.Replace(wire, " 7 1 1 ", " 7 1 2 ", 1)
+			case "rdev":
+				id.Rdev.Minor++
+				want = strings.Replace(wire, "240:1", "240:2", 1)
+			case "diskseq":
+				id.Diskseq++
+				want = strings.TrimSuffix(wire, "11") + "12"
+			}
+			lines := make(chan string, 3)
+			dp := ControlSocket{Path: controlServer(t, 0, "error: v: identity: stale attachment", lines)}
+			for range 2 {
+				if err := dp.DetachDevice(context.Background(), id); err == nil {
+					t.Fatal("stale tuple accepted")
+				}
+				if got := <-lines; got != want {
+					t.Fatalf("changed/reduced expected tuple %q want %q", got, want)
+				}
+			}
+			if len(lines) != 0 {
+				t.Fatal("stale reply caused name-only fallback")
+			}
+		})
+	}
+}
+
+func TestConditionalDetachValidatesBeforeSocketAndDoesNotReplayUncertainty(t *testing.T) {
+	for _, name := range []string{"volume", "volume-line", "boot-case", "boot-zero", "instance", "generation", "first-epoch", "diskseq", "rdev"} {
+		t.Run(name, func(t *testing.T) {
+			id := fixtureIdentity("v")
+			switch name {
+			case "volume":
+				id.Volume = "../v"
+			case "volume-line":
+				id.Volume = "v\ndetach w"
+			case "boot-case":
+				id.BootUUID = strings.ToUpper(id.BootUUID)
+			case "boot-zero":
+				id.BootUUID = "00000000-0000-0000-0000-000000000000"
+			case "instance":
+				id.Instance = 0
+			case "generation":
+				id.Generation = 0
+			case "first-epoch":
+				id.FirstEpoch = 0
+			case "diskseq":
+				id.Diskseq = 0
+			case "rdev":
+				id.Rdev = deviceNumber{}
+			}
+			err := (ControlSocket{Path: "/missing/not-contacted"}).DetachDevice(context.Background(), id)
+			if err == nil || !strings.Contains(err.Error(), "complete valid device lifetime") {
+				t.Fatalf("validation did not precede socket: %v", err)
+			}
+		})
+	}
+	lines := make(chan string, 3)
+	dp := ControlSocket{Path: controlServer(t, 0, "", lines), Timeout: 30 * time.Millisecond}
+	if err := dp.DetachDevice(context.Background(), fixtureIdentity("v")); err == nil {
+		t.Fatal("uncertain detach reported success")
+	}
+	if got := <-lines; !strings.HasPrefix(got, "detach-device v ") {
+		t.Fatalf("command %q", got)
+	}
+	if len(lines) != 0 {
+		t.Fatal("transport uncertainty replayed a detach")
+	}
+}
+
 func TestControlSocketKeepsTheCallersEarlierDeadline(t *testing.T) {
 	path := controlServer(t, 0, "", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := ControlSocket{Path: path, Timeout: 10 * time.Second}.Attach(ctx, "v", []byte("t"), make([]byte, 134))
+	_, err := ControlSocket{Path: path, Timeout: 10 * time.Second}.AttachOperation(ctx, "v", testOperation, []byte("t"), make([]byte, 134))
 	if err == nil {
 		t.Fatal("attach succeeded")
 	}
@@ -101,28 +203,9 @@ func TestControlSocketDefaultWaitsForTheDataPlane(t *testing.T) {
 		}
 	}
 	path := controlServer(t, 200*time.Millisecond, "ok /dev/ublkb3", nil)
-	dev, err := ControlSocket{Path: path}.Attach(context.Background(), "v", []byte("t"), make([]byte, 134))
+	dev, err := ControlSocket{Path: path}.AttachOperation(context.Background(), "v", testOperation, []byte("t"), make([]byte, 134))
 	if err != nil || dev != "/dev/ublkb3" {
 		t.Fatalf("got %q, %v", dev, err)
-	}
-}
-
-func TestControlSocketTellsTheDataPlaneItsTimeLeft(t *testing.T) {
-	lines := make(chan string, 1)
-	path := controlServer(t, 0, "ok /dev/ublkb3", lines)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := (ControlSocket{Path: path}).Attach(ctx, "v", []byte("t"), make([]byte, 134)); err != nil {
-		t.Fatal(err)
-	}
-	// "attach v dA== HANDOFF MS": the caller's 3 s, less the answer's margin.
-	fields := strings.Fields(<-lines)
-	if len(fields) != 5 {
-		t.Fatalf("command %q", fields)
-	}
-	ms, err := strconv.Atoi(fields[4])
-	if err != nil || ms > 2000 || ms < 1500 {
-		t.Fatalf("time left %q, want about 2000 ms", fields[4])
 	}
 }
 
@@ -159,7 +242,7 @@ func TestControlSocketRefusesAnOlderDataPlane(t *testing.T) {
 		<-served
 		_ = os.RemoveAll(dir)
 	})
-	dev, err := ControlSocket{Path: path}.Attach(context.Background(), "v", []byte("t"), make([]byte, 134))
+	dev, err := ControlSocket{Path: path}.AttachOperation(context.Background(), "v", testOperation, []byte("t"), make([]byte, 134))
 	if err == nil || dev != "" || !strings.Contains(err.Error(), "usage: attach") {
 		t.Fatalf("got %q, %v; want old-server refusal", dev, err)
 	}
@@ -175,62 +258,11 @@ func TestAttachChallengeRejectsOldMalformedAndZeroReplies(t *testing.T) {
 		})
 	}
 }
-func TestControlSocketRetriesExactEncodedProofWithoutLegacyFallback(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "c.sock")
-	lis, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lis.Close()
-	lines := make(chan string, 3)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < 3; i++ {
-			conn, err := lis.Accept()
-			if err != nil {
-				return
-			}
-			line, _ := bufio.NewReader(conn).ReadString('\n')
-			lines <- strings.TrimSpace(line)
-			answer := "error: v has an existing device lifetime; retry this handoff only after that device stops"
-			if i == 1 {
-				answer = "error: v: the node dropped the attach without an answer (see its log)"
-			}
-			if i == 2 {
-				answer = "ok /dev/ublkb83"
-			}
-			_, _ = conn.Write([]byte(answer + "\n"))
-			_ = conn.Close()
-		}
-	}()
-	token := []byte{0xfb, 0xff, 0x01}
-	handoff := bytes.Repeat([]byte{0xfb}, 134)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	dev, err := (ControlSocket{Path: path}).Attach(ctx, "v", token, handoff)
-	if err != nil || dev != "/dev/ublkb83" {
-		t.Fatalf("%q %v", dev, err)
-	}
-	<-done
-	for i := 0; i < 3; i++ {
-		fields := strings.Fields(<-lines)
-		if len(fields) != 5 || fields[0] != "attach" || fields[2] != base64.StdEncoding.EncodeToString(token) || fields[3] != base64.RawURLEncoding.EncodeToString(handoff) || len(fields[3]) != 179 {
-			t.Fatalf("changed/legacy encoding: %q", fields)
-		}
-	}
-}
-
 func TestControlSocketRejectsIDsBeforeSendingCommands(t *testing.T) {
 	s := ControlSocket{Path: "/missing/not-contacted"}
 	for _, volume := range []string{"", "-v", "_v", ".v", "v\nstatus", "v w", "v/../w", strings.Repeat("v", 129), "é", "v\x00"} {
 		for _, call := range []func() error{
-			func() error { _, e := s.Attach(context.Background(), volume, []byte("t"), make([]byte, 134)); return e },
-			func() error { return s.Detach(context.Background(), volume) },
 			func() error { return s.Delete(context.Background(), volume) },
-			func() error { _, e := s.DeviceInfo(context.Background(), volume); return e },
-			func() error { _, e := s.VolumeStatus(context.Background(), volume); return e },
 		} {
 			if err := call(); err == nil || !strings.Contains(err.Error(), "volume") || strings.Contains(err.Error(), "connect") {
 				t.Fatalf("%q reached the socket: %v", volume, err)
@@ -287,19 +319,6 @@ func TestControlSocketStrictIdentityAndStatus(t *testing.T) {
 			t.Fatalf("accepted %q", answer)
 		}
 	}
-	for _, tc := range []struct {
-		answer string
-		valid  bool
-	}{
-		{"ok v running /dev/ublkb3 240:1 7 3", true}, {"ok v starting", true}, {"ok none", true},
-		{"ok v running /dev/ublkb3 240:1 7 3 suffix", false}, {"ok v running /dev/ublkb3 240:1 0 3", false}, {"ok v running", false},
-	} {
-		s := ControlSocket{Path: controlServer(t, 0, tc.answer, nil)}
-		_, err := s.VolumeStatus(context.Background(), "v")
-		if (err == nil) != tc.valid {
-			t.Fatalf("%q: %v", tc.answer, err)
-		}
-	}
 }
 
 func TestAttachErrorMappingUsesRequestedVolumePrefix(t *testing.T) {
@@ -335,22 +354,6 @@ func TestControlSocketAnswerBoundAndPrintableASCII(t *testing.T) {
 	}
 }
 
-func TestLegacyUsageDoesNotAuthorizePreProofDaemon(t *testing.T) {
-	const oldUsage = "error: usage: attach VOLUME TOKEN-BASE64 [MS] | detach VOLUME | delete VOLUME | status"
-	lines := make(chan string, 3)
-	dp := ControlSocket{Path: controlServer(t, 0, oldUsage, lines)}
-	mnt := newFakeMounter()
-	n := &Node{NodeID: "a", Dataplane: dp, Mounter: mnt}
-	_, err := n.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{VolumeId: "v", StagingTargetPath: t.TempDir(), VolumeCapability: mountCap("ext4")})
-	wantCode(t, "pre-proof daemon", err, codes.Unavailable)
-	if <-lines != "device-info v" || <-lines != "attach-challenge" || len(lines) != 0 || mnt.probes+mnt.formats+mnt.mountCalls != 0 {
-		t.Fatal("legacy usage authorized effects")
-	}
-	if _, err := dp.DeviceInfo(context.Background(), "v"); !errors.Is(err, errLegacyDeviceInfo) {
-		t.Fatalf("legacy grammar not recognized: %v", err)
-	}
-}
-
 // The daemon and CSI consume one corpus so ASCII IDs and lifetime bounds cannot drift.
 func TestSharedControlTextVectors(t *testing.T) {
 	data, err := os.ReadFile("testdata/control-text-vectors.json")
@@ -370,6 +373,18 @@ func TestSharedControlTextVectors(t *testing.T) {
 			Words []string
 			Valid bool
 		} `json:"lifetimes"`
+		Operations []struct {
+			Value string
+			Valid bool
+		} `json:"operations"`
+		Credentials []struct {
+			Value string
+			Valid bool
+		} `json:"credentials"`
+		OperationBoundFields []struct {
+			Value string
+			Valid bool
+		} `json:"operation_bound_fields"`
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
@@ -392,6 +407,25 @@ func TestSharedControlTextVectors(t *testing.T) {
 			t.Errorf("lifetime %q: %v", w, err)
 		}
 	}
+	for _, v := range vectors.Operations {
+		if got := domain.ValidInitializationOperation(v.Value); got != v.Valid {
+			t.Errorf("operation %q: %v", v.Value, got)
+		}
+	}
+	for _, v := range vectors.Credentials {
+		_, err := base64.RawURLEncoding.Strict().DecodeString(v.Value)
+		got := err == nil && len(v.Value) > 0 && len(v.Value) <= 4096
+		if got != v.Valid {
+			t.Errorf("credential length %d: %v", len(v.Value), got)
+		}
+	}
+	// Operation prefixes are consumed by U6; their bound suffix already uses #15's parser.
+	for _, v := range vectors.OperationBoundFields {
+		_, err := parseDeviceInfo("v", v.Value)
+		if (err == nil) != v.Valid {
+			t.Errorf("bound suffix %q: %v", v.Value, err)
+		}
+	}
 }
 
 func FuzzControlReplies(f *testing.F) {
@@ -409,14 +443,6 @@ func FuzzControlReplies(f *testing.F) {
 					t.Fatal("invalid or duplicate list entry")
 				}
 				seen[entry.Volume] = true
-			}
-		}
-		if status, err := parseVolumeStatus("v", answer); err == nil && status.State != "" {
-			if status.Volume != "v" || !validState(status.State) {
-				t.Fatal("invalid status admitted")
-			}
-			if status.Device != "" && (!validUblkPath(status.Device) || status.Instance == 0 || status.Generation == 0) {
-				t.Fatal("invalid status lifetime")
 			}
 		}
 		id, err := parseDeviceInfo("v", answer)

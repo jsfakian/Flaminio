@@ -1438,7 +1438,7 @@ func TestAdmissionLostRepliesRecoverOriginalGeneration(t *testing.T) {
 				s := New(loss, Options{})
 				addNodes(t, s, "a", "b")
 				loss.loseReply.Store(true)
-				req := &metav1.CreateVolumeRequest{Id: "lost", SizeBytes: 40 * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1}
+				req := &metav1.CreateVolumeRequest{Id: "lost", SizeBytes: 40 * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1, UseProfile: metav1.UseProfile_USE_PROFILE_EXT4}
 				if _, err := s.CreateVolume(ctx, req); err == nil {
 					t.Fatal("lost transaction reply was not injected")
 				}
@@ -1449,6 +1449,9 @@ func TestAdmissionLostRepliesRecoverOriginalGeneration(t *testing.T) {
 				generation := h.AdmissionGeneration
 				if generation <= 0 || h.Creating != (phase == "claim") {
 					t.Fatalf("uncertain response changed durable admission: %+v", h)
+				}
+				if h.Use == nil || h.Use.State != domain.UseFreshFs || h.Use.Profile != domain.UseProfileExt4 || h.CreateSpec.UseProfile != domain.UseProfileExt4 || len(h.Use.TargetNonce) != 0 || h.Use.Operation != "" {
+					t.Fatal("lost create reply lost explicit immutable profile/initial authority")
 				}
 				mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})
 				if err != nil {
@@ -1469,6 +1472,11 @@ func TestAdmissionLostRepliesRecoverOriginalGeneration(t *testing.T) {
 				h2 := header(t, store, "lost")
 				if h2.Creating || h2.AdmissionGeneration != generation || h2.CreateOperation != h.CreateOperation || !h2.CreateSpec.Equal(*h.CreateSpec) || h2.FirstEpoch == 0 {
 					t.Fatalf("recovery changed admitted identity/generation: before=%+v after=%+v", h, h2)
+				}
+				beforeUse, _ := json.Marshal(h.Use)
+				afterUse, _ := json.Marshal(h2.Use)
+				if !bytes.Equal(beforeUse, afterUse) || got.Volume.UseProfile != metav1.UseProfile_USE_PROFILE_EXT4 || got.Volume.Initialization.State != metav1.InitializationPhase_INITIALIZATION_PHASE_FRESH_FS {
+					t.Fatal("create recovery reset or changed permanent authority")
 				}
 				for _, ch := range got.GetVolume().GetChunks() {
 					if !slices.Equal(ch.GetReplicas(), []string{"a", "b"}) {
@@ -1717,6 +1725,17 @@ func TestCheckCreateVolumeDoesNotInitializeAbsentPlacementGate(t *testing.T) {
 // The pure inventory decoding boundary receives arbitrary persisted bytes, including schemas
 // the current geometry admission refuses. Seed cases run in ordinary go test as well.
 func FuzzDrainInventory(f *testing.F) {
+	for _, use := range []domain.UseAuthority{
+		{Schema: 1}, {Schema: 1, Profile: 1, State: domain.UseSealedRaw},
+		{Schema: 1, Profile: 2, State: domain.UseFreshFs}, {Schema: 1, Profile: 2, State: domain.UseReadyFs},
+		{Schema: 1, Profile: 2, State: domain.UseReserved, Operation: initOp, Node: "a", Epoch: 12, TargetNonce: bytes.Repeat([]byte{7}, 32)},
+		{Schema: 1, Profile: 2, State: domain.UseStarted, Operation: initOp, Node: "a", Epoch: 12, TargetNonce: bytes.Repeat([]byte{7}, 32)},
+	} {
+		spec := domain.CreateSpec{SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, UseProfile: 2}
+		h := domain.Header{ID: "raw", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, FirstEpoch: 10, Epoch: 12, Target: "a", CreateOperation: strings.Repeat("a", 32), CreateSpec: &spec, Use: &use}
+		b, _ := json.Marshal(h)
+		f.Add(b, true)
+	}
 	for _, b := range [][]byte{
 		[]byte(`{"id":"raw","size_bytes":4096,"chunk_bytes":4096,"replicas":1,"min_isr":1,"epoch":7}`),
 		[]byte(`{"replicas":["a"],"isr":["a"],"isr_ver":0}`),
@@ -1740,6 +1759,38 @@ func FuzzDrainInventory(f *testing.F) {
 		}
 		if err != nil && code(err) != codes.DataLoss {
 			t.Fatalf("persisted corruption classified %s: %v", fmt.Sprint(code(err)), err)
+		}
+	})
+}
+
+func TestCheckDrainCanonicalUseAuthority(t *testing.T) {
+	backends(t, func(t *testing.T, b kv.KV) {
+		s, r := initializationFixture(t, b)
+		mark, e := s.DrainNode(context.Background(), &metav1.DrainNodeRequest{Node: "b", Draining: true})
+		if e != nil {
+			t.Fatal(e)
+		}
+		base := header(t, b, r.Volume)
+		for _, state := range []domain.UseState{domain.UseUnknown, domain.UseSealedRaw, domain.UseFreshFs, domain.UseReserved, domain.UseStarted, domain.UseReadyFs} {
+			h := base
+			u := domain.UseAuthority{Schema: 1, State: state}
+			if state == domain.UseSealedRaw {
+				u.Profile = 1
+			} else if state != domain.UseUnknown {
+				u.Profile = 2
+			}
+			if state == domain.UseReserved || state == domain.UseStarted || state == domain.UseReadyFs {
+				u.Operation = initOp
+				u.Node = "a"
+				u.Epoch = h.Epoch
+				u.TargetNonce = bytes.Repeat([]byte{7}, 32)
+			}
+			h.Use = &u
+			writeTestHeader(t, b, h)
+			got, e := s.CheckDrain(context.Background(), &metav1.CheckDrainRequest{Node: "b", Generation: mark.Generation})
+			if e != nil || !got.Complete {
+				t.Fatalf("canonical state%d rejected: %+v %v", state, got, e)
+			}
 		}
 	})
 }

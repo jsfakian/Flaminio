@@ -406,63 +406,92 @@ cmd_net_check() {
 
 # --- Phase 1: overlay, etcd and the metadata service on all three VMs ---
 
-# The address at which VM $1 reaches VM $2's WireGuard port.
+# An overlay member's server, and the port its WireGuard listens on: a VM's, or a physical
+# node's own (PHYS_WG_PORT, on the server's uplink and its libvirt bridge).
+member_host() { if is_phys "$1"; then physvar "$1" HOST; else vmvar "$1" HOST; fi; }
+member_port() { if is_phys "$1"; then echo "$PHYS_WG_PORT"; else echo "$WG_PORT"; fi; }
+
+# The address at which member $1 reaches member $2's WireGuard port: on the same server, the
+# VM's address or the server's bridge address; across, the other server's uplink: a VM's port
+# forward there (open to this server's address only), or the server's own port.
 wg_endpoint() {
     local from=$1 to=$2
-    if [[ $(vmvar "$from" HOST) == "$(vmvar "$to" HOST)" ]]; then
-        echo "$(vmvar "$to" IP):$WG_PORT"
+    if [[ $(member_host "$from") == "$(member_host "$to")" ]]; then
+        if is_phys "$to"; then echo "$PHYS_BRIDGE_IP:$PHYS_WG_PORT"; else echo "$(vmvar "$to" IP):$WG_PORT"; fi
+    elif is_phys "$to"; then
+        echo "$(host_ip "$(member_host "$to")"):$PHYS_WG_PORT"
     else
         echo "$(host_ip "$(vmvar "$to" HOST)"):$(vmvar "$to" WG_FWD)"
     fi
 }
 
-# mesh up|down|status|check
-cmd_mesh() {
-    local action=${1:-status} vm peer conf
-    declare -A pub
-    case "$action" in
-        up)
-            for vm in $(vms_of overlay); do
-                pub[$vm]=$(run_on_vm "$vm" "$SCRIPTS/guest/wg.sh" key | tail -1)
-            done
-            for vm in $(vms_of overlay); do
-                conf="[Interface]
-Address = $(vmvar "$vm" WG)/24
-ListenPort = $WG_PORT
+# Every overlay member: the VMs, and the physical nodes `phys up` added.
+mesh_members() { echo "$(vms_of overlay) $(phys_members)"; }
+
+# The first line of every overlay configuration: scripts/host/phys-node.sh recognizes its own
+# wg0 by it.
+WG_MARK="# flaminio-lab overlay (scripts/lab.sh mesh up)"
+
+# One member's wg0 configuration: wg_conf MEMBER, with the public keys in the array pub.
+wg_conf() {
+    local vm=$1 peer conf
+    conf="$WG_MARK
+[Interface]
+Address = $(member_wg "$vm")/24
+ListenPort = $(member_port "$vm")
 PostUp = wg set %i private-key /etc/wireguard/wg0.key
 "
-                for peer in $(vms_of overlay); do
-                    [[ $peer == "$vm" ]] && continue
-                    conf+="
+    for peer in $(mesh_members); do
+        [[ $peer == "$vm" ]] && continue
+        conf+="
 [Peer]
 # $peer
 PublicKey = ${pub[$peer]}
-AllowedIPs = $(vmvar "$peer" WG)/32
+AllowedIPs = $(member_wg "$peer")/32
 Endpoint = $(wg_endpoint "$vm" "$peer")
 PersistentKeepalive = 25
 "
-                done
-                ENV_VARS="WG_CONF=$(printf '%s' "$conf" | base64 | tr -d '\n')" run_on_vm "$vm" "$SCRIPTS/guest/wg.sh" up
+    done
+    printf '%s' "$conf"
+}
+
+# mesh up|down|status|check
+cmd_mesh() {
+    local action=${1:-status} vm peer
+    declare -A pub
+    case "$action" in
+        up)
+            for vm in $(mesh_members); do
+                pub[$vm]=$(run_on_member "$vm" "$SCRIPTS/guest/wg.sh" key | tail -1)
+            done
+            for vm in $(mesh_members); do
+                ENV_VARS="WG_CONF=$(wg_conf "$vm" | base64 | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/wg.sh" up
             done
             cmd_mesh check
             ;;
         check)
             local bad=0
-            for vm in $(vms_of overlay); do
-                for peer in $(vms_of overlay); do
+            for vm in $(mesh_members); do
+                for peer in $(mesh_members); do
                     [[ $peer == "$vm" ]] && continue
-                    if vssh "$vm" "ping -c 3 -i 0.3 -W 2 -q $(vmvar "$peer" WG) >/dev/null"; then
-                        log "$vm -> $peer ($(vmvar "$peer" WG)): ok"
+                    # Then up to 12 s for the first reply: WireGuard retries a lost handshake
+                    # only after 5 s, so a pair can miss the first window just after mesh up.
+                    if member_ssh "$vm" "ping -c 3 -i 0.3 -W 2 -q $(member_wg "$peer") >/dev/null ||
+                        ping -c 1 -w 12 -q $(member_wg "$peer") >/dev/null" </dev/null; then
+                        log "$vm -> $peer ($(member_wg "$peer")): ok"
                     else
-                        warn "$vm -> $peer ($(vmvar "$peer" WG)): no reply"
+                        warn "$vm -> $peer ($(member_wg "$peer")): no reply"
                         bad=1
                     fi
                 done
             done
-            ((bad == 0)) || die "overlay incomplete (make net-setup? make mesh-up?)"
+            ((bad == 0)) || {
+                [[ -z $(phys_members) ]] || die "overlay incomplete: a server's firewall may drop it (make phys-firewall, docs/lab.md), or make net-setup, make mesh-up"
+                die "overlay incomplete (make net-setup? make mesh-up?)"
+            }
             ;;
         down | status)
-            for vm in $(vms_of overlay); do run_on_vm "$vm" "$SCRIPTS/guest/wg.sh" "$action"; done
+            for vm in $(mesh_members); do run_on_member "$vm" "$SCRIPTS/guest/wg.sh" "$action"; done
             ;;
         *) die "usage: mesh up|down|status|check" ;;
     esac
@@ -551,15 +580,15 @@ ca_tool() {
 issue() {
     local vm=$1 name=$2 ca=$3 id=$4 csr cert
     shift 4
-    csr=$(run_on_vm "$vm" "$SCRIPTS/guest/pki.sh" csr "$name")
-    cert=$(ca_tool sign "$ca" --id "$id" --days "$CERT_DAYS" "$@" <<<"$csr")
-    ENV_VARS="CERT=$(base64 <<<"$cert" | tr -d '\n')" run_on_vm "$vm" "$SCRIPTS/guest/pki.sh" install "$name"
+    csr=$(run_on_member "$vm" "$SCRIPTS/guest/pki.sh" csr "$name") || return
+    cert=$(ca_tool sign "$ca" --id "$id" --days "$CERT_DAYS" "$@" <<<"$csr") || return
+    ENV_VARS="CERT=$(base64 <<<"$cert" | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" install "$name" || return
     log "$vm: $name.crt for $id"
 }
 
 put_file() {
     local vm=$1 name=$2 file=$3 mode=${4:-644}
-    ENV_VARS="MODE=$mode DATA=$(base64 <"$file" | tr -d '\n')" run_on_vm "$vm" "$SCRIPTS/guest/pki.sh" file "$name"
+    ENV_VARS="MODE=$mode DATA=$(base64 <"$file" | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" file "$name"
 }
 
 # pki init|issue: the lab's two CAs and token key (on this workstation), and every identity of
@@ -681,7 +710,7 @@ meta_endpoints() {
 node_env() {
     local vm=$1 io=${FLAMINIO_IO:-}
     if [[ -n ${BENCH_HASH:-} ]]; then io=${BENCH_BIN[$vm,$BENCH_HASH]:?benchmark binary not built}; fi
-    printf '%q ' "NODE=$vm" "LISTEN=$(vmvar "$vm" WG):$NODE_PORT" "META=$(meta_endpoints)" "TRUST_DOMAIN=$TRUST_DOMAIN" \
+    printf '%q ' "NODE=$vm" "LISTEN=$(member_wg "$vm"):$NODE_PORT" "META=$(meta_endpoints)" "TRUST_DOMAIN=$TRUST_DOMAIN" \
         "FORMAT=${FORMAT:-0}" "ZERO_COPY=${ZERO_COPY:-0}" "NO_VERIFY=${NO_VERIFY:-0}" "QUEUES=${QUEUES:-1}" \
         "POLL_US=${POLL_US:-0}" "GATHER_US=${GATHER_US:-}" "COMMIT_TARGET_MIB=${COMMIT_TARGET_MIB:-}" \
         "FLUSH_COALESCE=${FLUSH_COALESCE:-}" "SYNC_COMMITS=${SYNC_COMMITS:-0}" "PIPELINED_COMMITS=${PIPELINED_COMMITS:-0}" \
@@ -956,9 +985,11 @@ cmd_partition() {
     log "OK: the cut-off target stopped reading at its lease and never acknowledged a write; $VM_B took over with every acknowledged write"
 }
 
-# --- Phase 1 step 7: Kubernetes (k3s) over the overlay ---
+# --- Phase 1 step 7: Kubernetes (kubeadm, upstream v1.35.0) over the overlay ---
 
-kubectl_w() { vssh "$VM_W" "sudo k3s kubectl $(printf '%q ' "$@")"; }
+# kubectl on fl-w with the cluster's admin kubeconfig; /usr/bin's, never a k3s symlink.
+KUBECTL_W="sudo /usr/bin/kubectl --kubeconfig=/etc/kubernetes/admin.conf"
+kubectl_w() { vssh "$VM_W" "$KUBECTL_W $(printf '%q ' "$@")"; }
 
 # Demo mode (make demo-up): API on the Mac Lima CP; kubeconfig at .lab/kubeconfig.
 demo_active() { [[ -f $LOCAL_STATE_DIR/demo/active ]]; }
@@ -976,55 +1007,118 @@ kubectl_apply() {
     if demo_active; then
         kubectl_lab apply -f -
     else
-        vssh "$VM_W" "sudo k3s kubectl apply -f -"
+        vssh "$VM_W" "$KUBECTL_W apply -f -"
     fi
 }
 
 # Create a generic secret from files already on this workstation (demo) or on fl-w (lab).
 kubectl_create_tls_secret() {
     local name=$1 ns=$2 crt=$3 key=$4 ca=$5
-    if demo_active; then
-        kubectl_lab create secret generic -n "$ns" "$name" \
-            --from-file=tls.crt="$crt" --from-file=tls.key="$key" --from-file=ca.crt="$ca"
-    else
-        vssh "$VM_W" "sudo k3s kubectl create secret generic -n $ns $name \
-            --from-file=tls.crt=$crt --from-file=tls.key=$key --from-file=ca.crt=$ca"
-    fi
+    kubectl_lab create secret generic -n "$ns" "$name" \
+        --from-file=tls.crt="$crt" --from-file=tls.key="$key" --from-file=ca.crt="$ca"
 }
 
-# k8s up|down|status|uninstall|smoke|kubeconfig|tunnel: the k3s server (control plane) on the
-# witness, agents on the data VMs.
+# containerd's client on a node, for images imported without a registry (namespace k8s.io,
+# where the kubelet looks): the lab's containerd, or the demo's k3s agents.
+ctr_cmd() { if demo_active; then echo "sudo k3s ctr"; else echo "sudo /usr/local/bin/ctr"; fi; }
+
+# The pins kubeadm.sh installs from (lab.conf), and VAR=value pairs, as remote env words.
+k8s_env() {
+    guest_env "KUBERNETES_VERSION=$KUBERNETES_VERSION" "KUBERNETES_CNI_VERSION=$KUBERNETES_CNI_VERSION" \
+        "KUBERNETES_APT_KEY_FPR=$KUBERNETES_APT_KEY_FPR" "CONTAINERD_VERSION=$CONTAINERD_VERSION" \
+        "CONTAINERD_SHA256=$CONTAINERD_SHA256" "RUNC_VERSION=$RUNC_VERSION" "RUNC_SHA256=$RUNC_SHA256" "$@"
+}
+
+# k8s_join_abort VM MESSAGE: k8s up's joins failed (on VM, if not empty). No join file stays on
+# VM and no bootstrap token on the server, then dies with MESSAGE.
+k8s_join_abort() {
+    [[ -z $1 ]] || vssh "$1" "sudo rm -f /run/flaminio-kubeadm-join" || warn "$1: cannot remove /run/flaminio-kubeadm-join"
+    run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete ||
+        warn "$VM_W: deleting the bootstrap tokens failed (above): they expire within the hour"
+    die "$2"
+}
+
+# k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory|kube-proxy: kubeadm's control
+# plane on the witness, workers on the data VMs (scripts/guest/kubeadm.sh).
 cmd_k8s() {
-    local action=${1:-status} vm token
+    local action=${1:-status} vm join token ca v line
+    (($# <= 1)) || die "usage: k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory|kube-proxy (no other arguments)"
     case "$action" in
         up)
             vssh "$VM_A" "ping -c 1 -W 2 -q $VM_W_WG >/dev/null" || die "no overlay (make mesh-up)"
-            ENV_VARS="K3S_VERSION=$K3S_VERSION NODE_IP=$VM_W_WG" run_on_vm "$VM_W" "$SCRIPTS/guest/k3s.sh" server
-            token=$(run_on_vm "$VM_W" "$SCRIPTS/guest/k3s.sh" token)
+            ENV_VARS=$(k8s_env "NODE_NAME=$VM_W" "NODE_IP=$VM_W_WG") run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" server
+            ENV_VARS=$(guest_env "FLANNEL_VERSION=$FLANNEL_VERSION" "FLANNEL_SHA256=$FLANNEL_SHA256") \
+                run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" cni
+            join=$(run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token) || k8s_join_abort "" "kubeadm token failed on $VM_W"
+            [[ $join =~ ^([a-z0-9]{6}\.[a-z0-9]{16})\ (sha256:[0-9a-f]{64})$ ]] || k8s_join_abort "" "unexpected join token from $VM_W"
+            token=${BASH_REMATCH[1]} ca=${BASH_REMATCH[2]}
             for vm in $(vms_of all); do
-                ENV_VARS="K3S_VERSION=$K3S_VERSION NODE_IP=$(vmvar "$vm" WG) SERVER_IP=$VM_W_WG TOKEN=$token" \
-                    run_on_vm "$vm" "$SCRIPTS/guest/k3s.sh" agent
+                # The token over stdin into a root-only file, never on a command line.
+                printf '%s %s\n' "$token" "$ca" |
+                    vssh "$vm" "sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join" ||
+                    k8s_join_abort "$vm" "$vm: cannot pass the join token"
+                ENV_VARS=$(k8s_env "NODE_NAME=$vm" "NODE_IP=$(vmvar "$vm" WG)" "SERVER_IP=$VM_W_WG") \
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" agent || k8s_join_abort "$vm" "$vm: kubeadm join failed (above)"
             done
+            # The workers have joined: no bootstrap token is left to join with. The Ready wait
+            # below comes after, so no exit from here on leaves one.
+            run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete || die "$VM_W: deleting the bootstrap tokens failed (above)"
             local start=$SECONDS
-            until [[ $(kubectl_w get nodes --no-headers 2>/dev/null | awk '$2 == "Ready"' | wc -l) -eq 3 ]]; do
+            # The three VMs' Nodes (physical nodes may be joined too: phys up).
+            until [[ $(kubectl_w get nodes --no-headers 2>/dev/null |
+                awk -v n=" $VM_A $VM_B $VM_W " '$2 == "Ready" && index(n, " " $1 " ")' | wc -l) -eq 3 ]]; do
                 ((SECONDS - start < 300)) || die "not every node Ready after 300 s: $(kubectl_w get nodes 2>&1)"
                 sleep 5
             done
+            cmd_k8s inventory
             cmd_k8s kubeconfig
             cmd_k8s status
             ;;
+        kube-proxy)
+            # kube-proxy's lab configuration in the running cluster (79-U7b-P-16): no host-wide
+            # sysctl, NodePorts on the overlay; k8s up's kubeadm init sets it already.
+            run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" kube-proxy
+            ;;
+        inventory)
+            # Each data node's kubelet inventory, once its Node reports exactly the qualified
+            # kubelet; kubelet-inventory.sh refuses any other binary, configuration or identity.
+            # The kubelet root tightened first: the package ships it 0775 (79-U7b-K-19).
+            mkdir -p "$LOCAL_STATE_DIR/csi-install"
+            for vm in $(vms_of all) $(phys_joined); do
+                v=$(kubectl_w get node "$vm" -o jsonpath='{.status.nodeInfo.kubeletVersion}') || die "no Node $vm"
+                [[ $v == "$KUBERNETES_VERSION" ]] || die "Node $vm reports kubelet '$v', not $KUBERNETES_VERSION"
+                # Plain commands (member_guarded dies on a refusal): never in a condition.
+                member_guarded "$vm" "the kubelet root" run_on_member "$vm" "$SCRIPTS/guest/kubeadm.sh" kubelet-root
+                line=$(ENV_VARS=$(guest_env "NODE_NAME=$vm" "KUBELET_SHA256=$KUBELET_SHA256") \
+                    member_guarded "$vm" "the kubelet inventory" run_on_member "$vm" "$SCRIPTS/guest/kubelet-inventory.sh" write)
+                printf '%s\n' "$line" >"$LOCAL_STATE_DIR/csi-install/inventory-$vm.json"
+                log "$vm: $line"
+            done
+            ;;
         down | uninstall)
-            [[ $action == uninstall && ${CONFIRM:-} != yes ]] && die "this removes k3s and its state; rerun with CONFIRM=yes"
-            for vm in $(vms_of all) "$VM_W"; do run_on_vm "$vm" "$SCRIPTS/guest/k3s.sh" "$action"; done
+            [[ $action == uninstall && ${CONFIRM:-} != yes ]] &&
+                die "this removes Kubernetes (and any k3s left here) and their state from every VM; rerun with CONFIRM=yes"
+            # The servers' kubelets would be left joined to a control plane that is gone.
+            [[ $action != uninstall || -z $(phys_joined) ]] ||
+                die "physical nodes are joined ($(phys_joined)): remove them first (CONFIRM=yes make phys-down)"
+            # Every VM checked (read-only) before any is touched.
+            if [[ $action == uninstall ]]; then
+                for vm in $(vms_of all) "$VM_W"; do
+                    run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" mounts || die "$vm: the mount check refused (above): nothing removed"
+                done
+            fi
+            for vm in $(vms_of all) "$VM_W"; do run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" "$action"; done
+            # The demo's kubeconfig (its Lima API server) stays while the demo is active.
+            [[ $action == down ]] || demo_active || rm -f "$LOCAL_STATE_DIR/kubeconfig"
             ;;
         status)
-            for vm in $(vms_of cluster); do log "$vm"; run_on_vm "$vm" "$SCRIPTS/guest/k3s.sh" status; done
+            for vm in $(vms_of cluster); do log "$vm"; run_on_vm "$vm" "$SCRIPTS/guest/kubeadm.sh" status; done
             kubectl_w get nodes -o wide 2>/dev/null || warn "the API server does not answer"
             kubectl_w get pods -A 2>/dev/null || true
             ;;
         smoke)
             kubectl_w delete namespace flaminio-smoke --ignore-not-found --wait=true >/dev/null
-            vssh "$VM_W" "sudo k3s kubectl apply -f -" <"$REPO_ROOT/deploy/lab/k8s-smoke.yaml" >/dev/null
+            vssh "$VM_W" "$KUBECTL_W apply -f -" <"$REPO_ROOT/deploy/lab/k8s-smoke.yaml" >/dev/null
             log "waiting for the client on $VM_B to reach the server on $VM_A"
             if ! kubectl_w wait -n flaminio-smoke --for=jsonpath='{.status.phase}'=Succeeded pod/client --timeout=180s >/dev/null; then
                 kubectl_w get pods -n flaminio-smoke -o wide || true
@@ -1032,8 +1126,8 @@ cmd_k8s() {
                 die "the client pod did not succeed"
             fi
             log "client: $(kubectl_w logs -n flaminio-smoke client | tail -1)"
-            if vssh "$VM_W" "sudo k3s kubectl run -n flaminio-smoke privileged --image=busybox:1.37 --restart=Never \
-                    --overrides='{\"spec\":{\"containers\":[{\"name\":\"p\",\"image\":\"busybox:1.37\",\"securityContext\":{\"privileged\":true}}]}}'" >/dev/null 2>&1; then
+            if kubectl_w run -n flaminio-smoke privileged --image=busybox:1.37 --restart=Never \
+                --overrides='{"spec":{"containers":[{"name":"p","image":"busybox:1.37","securityContext":{"privileged":true}}]}}' >/dev/null 2>&1; then
                 die "a privileged pod was admitted in a restricted namespace"
             fi
             log "a privileged pod in the restricted namespace: refused"
@@ -1045,7 +1139,7 @@ cmd_k8s() {
             ;;
         kubeconfig)
             # For kubectl on this workstation, through `make k8s-tunnel`.
-            vssh "$VM_W" "sudo cat /etc/rancher/k3s/k3s.yaml" |
+            vssh "$VM_W" "sudo cat /etc/kubernetes/admin.conf" |
                 sed "s#server: https://.*:6443#server: https://127.0.0.1:$K8S_TUNNEL_PORT#" >"$LOCAL_STATE_DIR/kubeconfig"
             chmod 600 "$LOCAL_STATE_DIR/kubeconfig"
             log "wrote $LOCAL_STATE_DIR/kubeconfig (API at 127.0.0.1:$K8S_TUNNEL_PORT while make k8s-tunnel runs)"
@@ -1054,7 +1148,7 @@ cmd_k8s() {
             log "API server of $VM_W at 127.0.0.1:$K8S_TUNNEL_PORT; export KUBECONFIG=$LOCAL_STATE_DIR/kubeconfig. Ctrl-C ends it."
             ssh "${VM_SSH_OPTS[@]}" -N -J "$(vm_jump "$VM_W")" -L "$K8S_TUNNEL_PORT:$VM_W_WG:6443" "$VM_USER@$VM_W_IP"
             ;;
-        *) die "usage: k8s up|down|status|uninstall|smoke|kubeconfig|tunnel" ;;
+        *) die "usage: k8s up|down|status|uninstall|smoke|kubeconfig|tunnel|inventory|kube-proxy" ;;
     esac
 }
 
@@ -1066,10 +1160,15 @@ cmd_csi() {
     case "${1:-status}" in
         deploy)
             kubectl_lab get nodes >/dev/null 2>&1 || die "no Kubernetes (make k8s-up or make demo-up)"
+            if ! demo_active; then
+                csi_admission_manifest >/dev/null
+                # Each storage node qualified for the kubelet profile, before anything is applied.
+                cmd_k8s inventory
+            fi
             # Identities: each data node's agent (node plugin), and the controller's, made on
             # fl-w and kept in a Secret (Kubernetes encrypts Secrets at rest).
-            for vm in $(vms_of all); do
-                vssh "$vm" "sudo test -f /etc/flaminio/pki/agent.crt" ||
+            for vm in $(vms_of all) $(phys_joined); do
+                member_ssh "$vm" "sudo test -f /etc/flaminio/pki/agent.crt" </dev/null ||
                     issue "$vm" agent "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/agent" --client
             done
             kubectl_apply <"$REPO_ROOT/deploy/csi/rbac.yaml" >/dev/null
@@ -1099,24 +1198,32 @@ cmd_csi() {
             "$SCRIPTS/dev/csi-image.sh" "$LOCAL_STATE_DIR/csi-image.tar" "$tag"
             if demo_active; then
                 for vm in $(vms_of all); do
-                    vssh "$vm" "sudo k3s ctr -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
+                    vssh "$vm" "$(ctr_cmd) -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
                     log "$vm: imported $tag (amd64)"
                 done
                 GOARCH=arm64 "$SCRIPTS/dev/csi-image.sh" "$LOCAL_STATE_DIR/csi-image-arm64.tar" "$tag"
                 limactl shell "$DEMO_CP_LIMA" -- sudo k3s ctr -n k8s.io images import - \
                     <"$LOCAL_STATE_DIR/csi-image-arm64.tar" >/dev/null
                 log "$DEMO_CP_LIMA: imported $tag (arm64)"
+                CSI_IMAGE=$tag META_ENDPOINTS=$(meta_endpoints) render "$REPO_ROOT/deploy/csi/driver.yaml" |
+                    kubectl_apply
             else
                 for vm in $(vms_of cluster); do
-                    vssh "$vm" "sudo k3s ctr -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
+                    vssh "$vm" "$(ctr_cmd) -n k8s.io images import -" <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
                     log "$vm: imported $tag"
                 done
+                # The physical nodes' own containerd (scripts/host/phys-node.sh), not Docker's.
+                for vm in $(phys_joined); do
+                    phys_guarded "$vm" "the CSI image import" phys_ssh "$vm" "$PHYS_CTR -n k8s.io images import -" \
+                        <"$LOCAL_STATE_DIR/csi-image.tar" >/dev/null
+                    log "$vm: imported $tag"
+                done
+                csi_install "$tag"
             fi
-            CSI_IMAGE=$tag META_ENDPOINTS=$(meta_endpoints) render "$REPO_ROOT/deploy/csi/driver.yaml" |
-                kubectl_apply
             kubectl_lab rollout status -n flaminio-system deploy/flaminio-csi-controller --timeout=180s
             kubectl_lab rollout status -n flaminio-system deploy/flaminio-failover --timeout=180s
             kubectl_lab rollout status -n flaminio-system ds/flaminio-csi-node --timeout=180s
+            demo_active || csi_live_check
             ;;
         status)
             kubectl_lab get pods -n flaminio-system -o wide
@@ -1127,7 +1234,7 @@ cmd_csi() {
             kubectl_lab logs -n flaminio-system deploy/flaminio-csi-controller -c flaminio-csi --tail=30
             log "failover controller"
             kubectl_lab logs -n flaminio-system deploy/flaminio-failover --tail=10
-            for vm in $(vms_of all); do
+            for vm in $(vms_of all) $(phys_joined); do
                 log "node plugin on $vm"
                 kubectl_lab logs -n flaminio-system "$(kubectl_lab get pods -n flaminio-system -l app=flaminio-csi-node \
                     --field-selector "spec.nodeName=$vm" -o name)" -c flaminio-csi --tail=30 || true
@@ -1140,11 +1247,91 @@ cmd_csi() {
             if demo_active; then
                 render_csi_placeholder | kubectl_lab delete --ignore-not-found -f -
             else
-                render_csi_placeholder | vssh "$VM_W" "sudo k3s kubectl delete --ignore-not-found -f -"
+                render_csi_placeholder | vssh "$VM_W" "$KUBECTL_W delete --ignore-not-found -f -"
+                # The admission policy, binding first: without its ConfigMap, the binding denies
+                # every Pod in the cluster.
+                kubectl_w delete validatingadmissionpolicybinding flaminio-csi-node-paths --ignore-not-found
+                kubectl_w delete validatingadmissionpolicy flaminio-csi-node-paths --ignore-not-found
+                kubectl_w delete configmap -n flaminio-system flaminio-csi-admission --ignore-not-found
             fi
             ;;
         *) die "usage: csi deploy|status|logs|test|failover|undeploy" ;;
     esac
+}
+
+# The lab's install (docs/upgrade/79-csi-mount-ownership.md, steps 6 to 9; 79-U7a-R1-7,
+# 79-U7b-K-*), after rbac.yaml: the system workloads recorded, then the admission policy with the
+# lab's audited exemptions applied only once scripts/csi-install-check.py passes on the planned
+# policy and driver against them, then the driver. Every file stays in .lab/csi-install/.
+csi_install() {
+    local tag=$1 d="$LOCAL_STATE_DIR/csi-install"
+    mkdir -p "$d"
+    # The policy exempts the node plugin's Pods only as the DaemonSet controller's service
+    # account creates them (79-U7a-R2-3).
+    kubectl_w get pod -n kube-system "kube-controller-manager-$VM_W" -o jsonpath='{.spec.containers[0].command}' |
+        grep -q '"--use-service-account-credentials=true"' ||
+        die "kube-controller-manager on $VM_W runs without --use-service-account-credentials=true: the admission policy would refuse the node plugin"
+    CSI_IMAGE=$1 META_ENDPOINTS=$(meta_endpoints) render "$REPO_ROOT/deploy/csi/driver.yaml" >"$d/driver.yaml"
+    csi_admission_manifest >"$d/admission.yaml"
+    csi_workloads >"$d/workloads-live.json"
+    # The node DaemonSet the planned one replaces, and its Pods, are left out of the check.
+    csi_planned_workloads <"$d/workloads-live.json" >"$d/workloads.json"
+    log "system workloads recorded: $d/workloads-live.json ($(jq '.items | length' "$d/workloads-live.json") objects); exempt: ${CSI_ADMISSION_EXEMPTIONS:-none}"
+    kubectl_w apply --dry-run=client -o json -f - <"$d/admission.yaml" >"$d/admission.json"
+    kubectl_w apply --dry-run=client -o json -f - <"$d/driver.yaml" >"$d/driver.json"
+    python3 "$SCRIPTS/csi-install-check.py" "$d/admission.json" "$d/driver.json" "$d/workloads.json" ||
+        die "the install check refuses the planned admission policy and driver (above): nothing applied; workloads in $d/workloads-live.json"
+    kubectl_apply <"$d/admission.yaml" >/dev/null
+    log "admission policy flaminio-csi-node-paths applied"
+    kubectl_apply <"$d/driver.yaml" >/dev/null
+    log "driver applied ($tag)"
+}
+
+# The live check of the installation (the upgrade notes' step 9).
+csi_live_check() {
+    local d="$LOCAL_STATE_DIR/csi-install"
+    kubectl_w get validatingadmissionpolicies,validatingadmissionpolicybindings -o json >"$d/policy.json"
+    kubectl_w get configmap -n flaminio-system flaminio-csi-admission -o json >"$d/params.json"
+    csi_workloads >"$d/workloads-installed.json"
+    python3 "$SCRIPTS/csi-install-check.py" "$d/policy.json" "$d/params.json" "$d/workloads-installed.json" ||
+        die "the live install check fails (above); to remove the policy: make csi-undeploy (docs/upgrade/79-csi-mount-ownership.md)"
+}
+
+# Every Pod and workload of the cluster, as one List.
+csi_workloads() {
+    kubectl_w get pods,daemonsets,deployments,statefulsets,replicasets,replicationcontrollers,jobs,cronjobs -A -o json
+}
+
+# The workloads (stdin) less the installed node DaemonSet flaminio-system/flaminio-csi-node and
+# the Pods it controls (by its uid): on a redeploy the planned DaemonSet replaces them, and
+# csi-install-check.py takes the planned one as the only one. Anything else using the node's
+# identity stays and is refused.
+csi_planned_workloads() {
+    jq '(.items | map(select(.kind == "DaemonSet" and .metadata.namespace == "flaminio-system" and
+            .metadata.name == "flaminio-csi-node") | .metadata.uid)) as $ds
+        | .items |= map(select(((.kind == "DaemonSet" and .metadata.namespace == "flaminio-system" and
+            .metadata.name == "flaminio-csi-node") or (.kind == "Pod" and .metadata.namespace == "flaminio-system" and
+            any(.metadata.ownerReferences[]?; .apiVersion == "apps/v1" and .kind == "DaemonSet" and
+                .name == "flaminio-csi-node" and .controller == true and (.uid as $u | any($ds[]; . == $u))))) | not))'
+}
+
+# deploy/csi/admission.yaml with the lab's exemptions (CSI_ADMISSION_EXEMPTIONS): each entry a
+# "namespace/serviceaccount" outside flaminio-system, once. The install check refuses the same;
+# checked here first, since the list goes into the manifest.
+csi_admission_manifest() {
+    local f="$REPO_ROOT/deploy/csi/admission.yaml" e seen=, list=()
+    local label='[a-z0-9]([-a-z0-9]*[a-z0-9])?'
+    if [[ -n $CSI_ADMISSION_EXEMPTIONS ]]; then
+        IFS=, read -ra list <<<"$CSI_ADMISSION_EXEMPTIONS"
+        for e in "${list[@]}"; do
+            [[ $e =~ ^$label/$label(\.$label)*$ && ${e%%/*} != flaminio-system && $seen != *",$e,"* ]] ||
+                die "CSI_ADMISSION_EXEMPTIONS: '$e' is not a namespace/serviceaccount outside flaminio-system, once"
+            seen+="$e,"
+        done
+        [[ $seen == ",$CSI_ADMISSION_EXEMPTIONS," ]] || die "CSI_ADMISSION_EXEMPTIONS: an empty entry in '$CSI_ADMISSION_EXEMPTIONS'"
+    fi
+    [[ $(grep -c '^  exemptions: ""$' "$f") == 1 ]] || die "$f has no single empty exemptions entry"
+    sed "s|^  exemptions: \"\"\$|  exemptions: \"$CSI_ADMISSION_EXEMPTIONS\"|" "$f"
 }
 
 # The driver manifest with dummy values, for deleting what it created.
@@ -1172,16 +1359,59 @@ wait_data_pod() {
     }
 }
 
+# The CSI test's two Nodes, from CSI_TEST_NODES ("rhythm rhythm-backup": the physical nodes), or
+# none (any storage Node, as before). Each a Node name, the two distinct.
+csi_test_nodes() {
+    local nodes=() n
+    [[ -n ${CSI_TEST_NODES:-} ]] || return 0
+    read -r -a nodes <<<"$CSI_TEST_NODES"
+    if ((${#nodes[@]} != 2)) || [[ ${nodes[0]} == "${nodes[1]}" ]]; then
+        die "CSI_TEST_NODES must name two distinct Nodes, not '$CSI_TEST_NODES'"
+    fi
+    for n in "${nodes[@]}"; do
+        [[ $n =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "CSI_TEST_NODES: '$n' is not a Node name"
+    done
+    echo "${nodes[*]}"
+}
+
+# deploy/lab/csi-test.yaml; given two Node names, its pod may run on those two only (a required
+# node affinity on the Node's name), so that it starts on one and moves to the other.
+csi_test_manifest() {
+    local f="$REPO_ROOT/deploy/lab/csi-test.yaml" anchor="      terminationGracePeriodSeconds: 5"
+    if (($# == 0)); then
+        cat "$f"
+        return
+    fi
+    (($# == 2)) || die "csi_test_manifest: two Nodes, not $#"
+    [[ $(grep -cxF -- "$anchor" "$f") == 1 ]] || die "$f has no single '$anchor' line to add the node affinity after"
+    # One term per Node (terms are ORed): matchFields takes a single value with In.
+    awk -v anchor="$anchor" -v a="$1" -v b="$2" '{ print } $0 == anchor {
+        print "      affinity:"
+        print "        nodeAffinity:"
+        print "          requiredDuringSchedulingIgnoredDuringExecution:"
+        print "            nodeSelectorTerms:"
+        print "              - matchFields:"
+        print "                  - {key: metadata.name, operator: In, values: [" a "]}"
+        print "              - matchFields:"
+        print "                  - {key: metadata.name, operator: In, values: [" b "]}"
+    }' "$f"
+}
+
 # A pod writes 256 MiB with its checksum to a Flaminio volume, then moves to the other node
-# (its node cordoned, the pod deleted) and must find the same data there.
+# (its node cordoned, the pod deleted) and must find the same data there. With CSI_TEST_NODES,
+# on those two Nodes only.
 csi_test() {
-    local first second start
+    local first second start nodes
+    nodes=$(csi_test_nodes)
     release_lab_volume
     kubectl_lab delete namespace flaminio-test --ignore-not-found --wait=true >/dev/null
-    kubectl_apply <"$REPO_ROOT/deploy/lab/csi-test.yaml" >/dev/null
+    # One word per Node name: split on purpose.
+    # shellcheck disable=SC2086
+    csi_test_manifest $nodes | kubectl_apply >/dev/null
     start=$SECONDS
     wait_data_pod 300
     first=$(data_pod_node)
+    [[ -z $nodes || " $nodes " == *" $first "* ]] || die "the pod started on $first, not on one of CSI_TEST_NODES ($nodes)"
     log "pod Ready on $first after $((SECONDS - start)) s: $(data_pod_says)"
     [[ $(data_pod_says) == "created on $first" ]] || die "unexpected first start: $(data_pod_says)"
     log "volume $(kubectl_lab get pvc -n flaminio-test data-data-0 -o jsonpath='{.spec.volumeName}'): $(
@@ -1199,6 +1429,7 @@ csi_test() {
     trap - EXIT
     log "pod Ready on $second after $((SECONDS - start)) s: $(data_pod_says)"
     [[ $second != "$first" ]] || die "the pod did not move"
+    [[ -z $nodes || " $nodes " == *" $second "* ]] || die "the pod moved to $second, not to one of CSI_TEST_NODES ($nodes)"
     [[ $(data_pod_says) == "verified on $second" ]] || die "after the move: $(data_pod_says)"
     log "OK: provisioned, attached, formatted, written on $first; moved to $second with its data intact"
     [[ ${KEEP:-0} == 1 ]] || {
@@ -1216,6 +1447,387 @@ since() { echo "$((SECONDS - ${1:?}))s"; }
 # this target. Never unlock an old installation in a cleanup trap or auto-delete foreign marks.
 csi_failover() {
     die "csi-failover refused (issue #82): lab VMs are not a supported failover authority (manual-lockout-v1 only). No power or node mutation is performed. Use a separately authorized physical-host qualification, or #49 for live partition with zero recovery mutations."
+}
+
+# --- Physical nodes (#79): the servers as qualified data nodes and Kubernetes workers ---
+# docs/lab.md "Physical nodes (qualified clock)"; decisions 79-U7b-P-*. Every step on a server
+# runs between two snapshots of its Docker containers (phys_guarded, lib.sh).
+
+# COMMAND on this workstation (PHYS_BUILD_ON=local).
+phys_build_here() {
+    [[ $(uname -sm) == "Linux x86_64" ]] || die "PHYS_BUILD_ON=local needs a Linux x86_64 workstation, like the servers (this is $(uname -sm))"
+    bash -c "$1"
+}
+# flaminio-io for both servers, built once in PHYS_BUILD_IMAGE: a container on PHYS_A's server,
+# or on this workstation (PHYS_BUILD_ON=local), removed when the build ends, so no Rust
+# toolchain is installed on either server. Into .lab/phys/bin/flaminio-io.
+phys_build() {
+    local channel out="$LOCAL_STATE_DIR/phys/bin/flaminio-io" script run where=("the workstation" phys_build_here)
+    channel=$(sed -n 's/^channel = "\([0-9.]*\)"$/\1/p' "$REPO_ROOT/dataplane/rust-toolchain.toml")
+    [[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no Rust release in dataplane/rust-toolchain.toml"
+    if ! [[ $PHYS_BUILD_IMAGE =~ ^docker\.io/library/rust:([0-9.]+)-slim-bookworm@sha256:[0-9a-f]{64}$ ]] ||
+        [[ ${BASH_REMATCH[1]} != "$channel" ]]; then
+        die "PHYS_BUILD_IMAGE must be docker.io/library/rust:$channel-slim-bookworm@sha256:… (the release of dataplane/rust-toolchain.toml, pinned by digest), not '$PHYS_BUILD_IMAGE'"
+    fi
+    [[ $PHYS_BUILD_CPUS =~ ^[1-9][0-9]?$ && $PHYS_BUILD_MEMORY =~ ^[1-9][0-9]?g$ && $PHYS_BUILD_PIDS =~ ^[1-9][0-9]{2,4}$ ]] ||
+        die "invalid PHYS_BUILD_CPUS, PHYS_BUILD_MEMORY or PHYS_BUILD_PIDS (scripts/lab.conf)"
+    case $PHYS_BUILD_ON in
+        server) where=("$(physvar "$PHYS_A" HOST)" phys_guarded "$PHYS_A" "the data plane's build" phys_ssh "$PHYS_A") ;;
+        local) ;;
+        *) die "PHYS_BUILD_ON must be server or local, not '$PHYS_BUILD_ON'" ;;
+    esac
+    mkdir -p "${out%/*}"
+    # In the container: libclang for libublk's bindings, then the build; the binary alone on stdout.
+    script='set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >&2
+apt-get install -y -qq --no-install-recommends clang libclang-dev >&2
+mkdir /src
+tar -xzf - -C /src
+cd /src/dataplane
+cargo build --release --locked -p flaminio-io >&2
+cat target/release/flaminio-io'
+    log "building flaminio-io in $PHYS_BUILD_IMAGE on ${where[0]} ($PHYS_BUILD_CPUS CPUs, $PHYS_BUILD_MEMORY)"
+    # The tracked files only (git ls-files -c: committed or staged), never untracked ones. The
+    # container is bounded (CPUs, memory, processes), so the server's VMs keep theirs
+    # (79-U7b-P-22); the image stays in the server's Docker (docs/lab.md).
+    run="sudo docker run --rm -i --cpus $PHYS_BUILD_CPUS --memory $PHYS_BUILD_MEMORY --memory-swap $PHYS_BUILD_MEMORY --pids-limit $PHYS_BUILD_PIDS -e CARGO_BUILD_JOBS=$PHYS_BUILD_CPUS -e RUSTUP_TOOLCHAIN=$channel $(printf %q "$PHYS_BUILD_IMAGE") bash -c $(printf %q "$script")"
+    (cd "$REPO_ROOT" && git ls-files -c -z | COPYFILE_DISABLE=1 tar --null -T - -czf -) |
+        "${where[@]:1}" "$run" >"$out.new"
+    [[ $(od -An -tx1 -N4 "$out.new" | tr -d ' \n') == 7f454c46 ]] || die "the build returned no ELF binary"
+    mv -f "$out.new" "$out"
+    log "flaminio-io $(sha256 <"$out")"
+}
+
+# The binary phys_build made, onto NODE's server, then into /opt/flaminio/bin (checked there).
+phys_io_install() {
+    local p=$1 f="$LOCAL_STATE_DIR/phys/bin/flaminio-io" sum
+    [[ -f $f ]] || die "no $f"
+    sum=$(sha256 <"$f")
+    phys_ssh "$p" 'mkdir -p ~/.flaminio-lab && cat >~/.flaminio-lab/flaminio-io' <"$f"
+    phys_sh "$p" io-install "IO_SHA256=$sum" </dev/null
+}
+
+# NODE's identities, as cmd_pki gives a data VM's: the workload CA, the token key's public half,
+# the node's io identity (on its overlay address) and its agent's (the CSI node plugin's). Keys
+# are made on the server.
+phys_pki() {
+    local p=$1 dir="$LOCAL_STATE_DIR/pki"
+    [[ -f $dir/flaminio/ca.crt && -f $dir/token.key.pub ]] || die "no lab CA or token key in $dir (make pki-issue)"
+    put_file "$p" ca.crt "$dir/flaminio/ca.crt"
+    put_file "$p" token.pub "$dir/token.key.pub"
+    issue "$p" io "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$p/io" --server --client --ip "$(physvar "$p" WG)"
+    issue "$p" agent "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$p/agent" --client
+}
+
+# kubeadm join of NODE, as k8s up joins a VM: a bootstrap token made on fl-w, passed over stdin
+# into a root-only file on the server, and every bootstrap token deleted afterwards, also when
+# the join fails.
+phys_join() {
+    local p=$1 join rc=0
+    join=$(run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token </dev/null) || k8s_join_abort "" "kubeadm token failed on $VM_W"
+    [[ $join =~ ^[a-z0-9]{6}\.[a-z0-9]{16}\ sha256:[0-9a-f]{64}$ ]] || k8s_join_abort "" "unexpected join token from $VM_W"
+    printf '%s\n' "$join" | phys_ssh "$p" "sudo install -m 600 /dev/stdin /run/flaminio-kubeadm-join" || rc=$?
+    ((rc != 0)) || phys_sh "$p" join "SERVER_IP=$VM_W_WG" </dev/null || rc=$?
+    if ((rc != 0)); then
+        phys_ssh "$p" "sudo rm -f /run/flaminio-kubeadm-join" </dev/null || warn "$p: cannot remove /run/flaminio-kubeadm-join"
+    fi
+    run_on_vm "$VM_W" "$SCRIPTS/guest/kubeadm.sh" token-delete </dev/null ||
+        warn "$VM_W: deleting the bootstrap tokens failed (above): they expire within the hour"
+    return "$rc"
+}
+
+# The data plane on NODE: node.sh (PHYS_NODE=1: /opt/flaminio/bin/flaminio-io) on the server's
+# data device, formatted only when it is blank (79-U7b-P-3).
+phys_node_up() {
+    local p=$1 out dev state format=0
+    out=$(phys_sh "$p" disk-path </dev/null) || die "$p: no data device (above)"
+    read -r dev state <<<"$out"
+    [[ $dev =~ ^/dev/(loop[0-9]+|[a-z][a-z0-9_]{0,31}/[a-z][a-z0-9_-]{0,63})$ && ($state == blank || $state == used) ]] ||
+        die "$p: unexpected data device '$out'"
+    [[ $state == used ]] || format=1
+    ((format == 0)) || log "$p: $dev is blank: formatting it"
+    phys_guarded "$p" "the data plane's start" \
+        phys_node_sh "$(FORMAT=$format node_env "$p") $(guest_env "DEVICE=$dev" PHYS_NODE=1)" "$p" up
+}
+
+phys_node_down() { phys_guarded "$1" "the data plane's stop" phys_node_sh "$(guest_env PHYS_NODE=1)" "$1" down; }
+
+# phys_node_sh ENV NODE ACTION: scripts/guest/node.sh ACTION on NODE's server, with ENV (remote
+# env words).
+phys_node_sh() { ENV_VARS=$1 run_on_phys "$2" "$SCRIPTS/guest/node.sh" "$3" </dev/null; }
+
+# Refuses unless the metadata service lists nothing on NODE: no replica of any volume, no
+# tombstone it must still confirm. Removing it otherwise would leave replicas nobody can move,
+# or a deletion nobody can finish.
+phys_data_free() {
+    local p=$1 out v ids n
+    out=$(metactl "$VM_A" "$VM_A" tombstones "$p") || die "cannot list $p's tombstones: nothing removed"
+    [[ $(jq '.tombstones // [] | length' <<<"$out") == 0 ]] ||
+        die "$p must still confirm deletions ($(jq -r '[.tombstones[].volume] | join(" ")' <<<"$out")): wait for its CSI sweep; nothing removed"
+    out=$(metactl "$VM_A" "$VM_A" volumes) || die "cannot list the volumes: nothing removed"
+    ids=$(jq -r '.ids // [] | .[]' <<<"$out") || die "cannot read the volume list: nothing removed"
+    for v in $ids; do
+        valid_id "$v" || die "invalid volume id from the metadata service"
+        # A volume that cannot be read is not one without replicas here.
+        out=$(metactl "$VM_A" "$VM_A" get "$v") || die "cannot read volume $v: nothing removed"
+        n=$(jq --arg n "$p" 'if .volume then [.volume.chunks[]?.replicas[]? | select(. == $n)] | length else error("no volume") end' <<<"$out") ||
+            die "cannot read volume $v's replicas: nothing removed"
+        [[ $n == 0 ]] ||
+            die "volume $v has replicas on $p: delete it, or drain $p (flaminio-meta drain), first; nothing removed"
+    done
+}
+
+# phys_guarded_all WHAT CMD...: CMD between snapshots of every physical member's containers.
+phys_guarded_all() {
+    local what=$1 nodes
+    shift
+    read -r -a nodes <<<"$(phys_members)"
+    phys_guarded_nest "$what" "${nodes[@]}" -- "$@"
+}
+phys_guarded_nest() {
+    local what=$1
+    shift
+    if [[ $1 == -- ]]; then
+        shift
+        "$@"
+        return
+    fi
+    local p=$1
+    shift
+    phys_guarded "$p" "$what" phys_guarded_nest "$what" "$@"
+}
+
+# Read-only, before phys up or down changes anything on NODE's server: its running containers
+# (refused unless all run and the guard matches), kept as the run's baseline; the host-wide
+# settings Kubernetes could change; the ports its containers publish, those on loopback logged;
+# its VMs on virbr0 (79-U7b-P-15, P-16, P-21). In .lab/phys/NODE/.
+phys_record() {
+    local p=$1 d="$LOCAL_STATE_DIR/phys/$1" snap line
+    mkdir -p "$d"
+    snap=$(phys_snapshot "$p") || die "$p: cannot list its Docker containers: nothing done"
+    phys_guard_ready "$p" "$snap"
+    printf '%s\n' "$snap" >"$d/docker.baseline"
+    printf '%s baseline\n%s\n' "$(date -u +%FT%TZ)" "$snap" >>"$d/docker.log"
+    PHYS_RECORDED+=("$p")
+    phys_sh "$p" host-facts </dev/null >"$d/facts.before" || die "$p: cannot read its host settings: nothing done"
+    phys_sh "$p" docker-ports </dev/null >"$d/ports.before" || die "$p: cannot list its containers' ports: nothing done"
+    log "$p: host settings: $(tr '\n' ' ' <"$d/facts.before")"
+    while read -r line; do
+        log "$p: published on loopback: $line"
+    done < <(grep -E '^[^ ]+ 127\.0\.0\.1:' "$d/ports.before" || true)
+    phys_vms_check "$p"
+}
+
+# The EXIT trap of phys up and down: when the run stops early, each server phys_record recorded
+# in it has its containers compared with the run's baseline, so a restart in a window no step
+# guarded is reported too (79-U7b-P-28). Reports only: the exit status stays the run's.
+PHYS_RECORDED=()
+phys_abort_check() {
+    local rc=$? p now
+    ((rc != 0)) || return 0
+    for p in "${PHYS_RECORDED[@]}"; do
+        # Bounded: an unreachable server must not hang the exit, after an interrupt too.
+        if now=$(PHYS_SSH_TIMEOUT=60 phys_snapshot "$p" 2>/dev/null) &&
+            phys_guard_check "$(cat "$LOCAL_STATE_DIR/phys/$p/docker.baseline")" "$now" >&2; then
+            log "$p: stopped early; its containers are as when this run began"
+        else
+            warn "$p: stopped early, and a Docker container that ran when this run began has stopped or restarted, or they cannot be listed (above): check the server's services now"
+        fi
+    done
+}
+
+# phys_facts_check BEFORE AFTER (host-facts files): route_localnet and the conntrack limit and
+# TCP and UDP timeouts as they were (a setting absent before may appear with its kernel
+# default). Prints each change, and fails.
+phys_facts_check() {
+    local k before after bad=0
+    for k in net/ipv4/conf/all/route_localnet net/netfilter/nf_conntrack_max \
+        net/netfilter/nf_conntrack_tcp_timeout_established net/netfilter/nf_conntrack_tcp_timeout_close_wait \
+        net/netfilter/nf_conntrack_udp_timeout net/netfilter/nf_conntrack_udp_timeout_stream; do
+        before=$(sed -n "s#^$k=##p" "$1") after=$(sed -n "s#^$k=##p" "$2")
+        [[ -n $before && -n $after ]] || {
+            printf '  %s: not recorded\n' "$k"
+            bad=1
+            continue
+        }
+        [[ $before == "$after" || $before == absent ]] && continue
+        printf '  %s: was %s, now %s (sudo sysctl -w %s=%s restores it)\n' "$k" "$before" "$after" "${k//\//.}" "$before"
+        bad=1
+    done
+    return "$bad"
+}
+
+# phys_ports_check BEFORE AFTER (docker-ports files): every port that answered still answers.
+phys_ports_check() {
+    local name addr verdict bad=0
+    while read -r name addr verdict; do
+        [[ $verdict == open ]] || continue
+        grep -qxF -- "$name $addr open" "$2" && continue
+        printf '  %s %s: answered before, not now\n' "$name" "$addr"
+        bad=1
+    done <"$1"
+    return "$bad"
+}
+
+# The VMs on NODE's server reach the server and each other over virbr0 (read-only pings;
+# br_netfilter sends that bridge's traffic through iptables; 79-U7b-P-21): checked before any
+# change, once br_netfilter is loaded, and at the end.
+phys_vms_check() {
+    local p=$1 host v u vms=()
+    host=$(physvar "$p" HOST)
+    for v in $(vms_of overlay); do
+        [[ $(vmvar "$v" HOST) != "$host" ]] || vms+=("$v")
+    done
+    for v in "${vms[@]}"; do
+        vssh "$v" "ping -c 1 -W 2 -q $PHYS_BRIDGE_IP >/dev/null" </dev/null ||
+            die "$p: $v does not reach the server's bridge $PHYS_BRIDGE_IP over virbr0: check the server's bridges"
+        for u in "${vms[@]}"; do
+            [[ $u != "$v" ]] || continue
+            vssh "$v" "ping -c 1 -W 2 -q $(vmvar "$u" IP) >/dev/null" </dev/null ||
+                die "$p: $v does not reach $u over virbr0: check the server's bridges"
+        done
+    done
+    log "$p: the VMs on its server (${vms[*]:-none}) reach it and each other over virbr0"
+}
+
+# Once NODE's kube-proxy and flannel run, and at the end of phys up and down: its containers as
+# at the baseline (none stopped, restarted or recreated since the run began, between steps
+# included), the host-wide sysctls as they were, every published port that answered still
+# answering, the VMs still on virbr0. The bridge settings, which phys up changes, logged before
+# and after.
+phys_final_check() {
+    local p=$1 d="$LOCAL_STATE_DIR/phys/$1" final
+    final=$(phys_snapshot "$p") || die "$p: cannot list its Docker containers at the end: check them now"
+    printf '%s final\n%s\n' "$(date -u +%FT%TZ)" "$final" >>"$d/docker.log"
+    phys_guard_check "$(cat "$d/docker.baseline")" "$final" >&2 ||
+        die "$p: a Docker container that ran when this run began has stopped or restarted (above): check the server's services now ($d/docker.log)"
+    phys_sh "$p" host-facts </dev/null >"$d/facts.after" || die "$p: cannot read its host settings"
+    log "$p: bridge settings before: $(grep -E 'bridge|br_netfilter' "$d/facts.before" | tr '\n' ' ')"
+    log "$p: bridge settings after: $(grep -E 'bridge|br_netfilter' "$d/facts.after" | tr '\n' ' ')"
+    phys_facts_check "$d/facts.before" "$d/facts.after" >&2 ||
+        die "$p: host-wide settings changed (above; restore them as shown): check kube-proxy's configuration (scripts/lab.sh k8s kube-proxy)"
+    phys_sh "$p" docker-ports </dev/null >"$d/ports.after" || die "$p: cannot list its containers' ports"
+    phys_ports_check "$d/ports.before" "$d/ports.after" >&2 ||
+        die "$p: a port its containers publish answered before this run and does not now (above): check the server's services now"
+    phys_vms_check "$p"
+    log "$p: containers, host settings, published ports and VMs as before"
+}
+
+# NODE's Node Ready, and its kube-proxy and flannel Pods Running, within 300 s.
+phys_ready() {
+    local p=$1 start=$SECONDS
+    until [[ $(kubectl_w get node "$p" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) == True &&
+        $(kubectl_w -n kube-system get pods -l k8s-app=kube-proxy --field-selector "spec.nodeName=$p" \
+            -o jsonpath='{.items[*].status.phase}' 2>/dev/null) == Running &&
+        $(kubectl_w -n kube-flannel get pods -l app=flannel --field-selector "spec.nodeName=$p" \
+            -o jsonpath='{.items[*].status.phase}' 2>/dev/null) == Running ]]; do
+        ((SECONDS - start < 300)) || die "$p: its Node, kube-proxy or flannel is not Ready after 300 s: $(kubectl_w get node "$p" 2>&1)"
+        sleep 5
+    done
+    log "$p: Node Ready, kube-proxy and flannel Running"
+}
+
+# The servers NODES... from nothing to joined, serving data nodes. Every step that changes a
+# server runs in phys_guarded; the run ends with phys_final_check against the baseline.
+phys_up() {
+    local p
+    # Read-only first, on every selected server: nothing is touched if one refuses. The
+    # attestation is checked here too, before any change (79-U7b-P-19).
+    [[ ${CLOCK_ATTESTATION:-} == user-2026-12-11 ]] ||
+        die "phys up writes the clock contract the user attested: CLOCK_ATTESTATION=user-2026-12-11 (docs/lab.md); nothing done"
+    PHYS_RECORDED=()
+    trap phys_abort_check EXIT
+    for p; do
+        phys_sh "$p" preflight "CLOCK_ATTESTATION=$CLOCK_ATTESTATION" </dev/null || die "$p: preflight refused (above): nothing done"
+        phys_record "$p"
+    done
+    vssh "$VM_W" "ping -c 1 -W 2 -q $VM_A_WG >/dev/null" || die "no overlay among the VMs (make mesh-up)"
+    kubectl_w get node "$VM_W" >/dev/null || die "no Kubernetes control plane on $VM_W (make k8s-up)"
+    # kube-proxy changes no host-wide sysctl, before a server joins (79-U7b-P-16).
+    phys_guarded_all "kube-proxy's configuration" cmd_k8s kube-proxy
+    phys_build
+    for p; do
+        log "$p: data device, containerd, Kubernetes packages, flaminio-io, identities, clock contract"
+        phys_guarded "$p" "the data device" phys_sh "$p" disk </dev/null
+        phys_guarded "$p" "containerd" phys_sh "$p" containerd </dev/null
+        phys_guarded "$p" "the Kubernetes packages" phys_sh "$p" k8s-install </dev/null
+        phys_vms_check "$p"
+        phys_guarded "$p" "flaminio-io" phys_io_install "$p"
+        phys_guarded "$p" "the identities" phys_pki "$p"
+        phys_guarded "$p" "the clock contract" phys_sh "$p" clock-contract "CLOCK_ATTESTATION=$CLOCK_ATTESTATION" </dev/null
+        touch "$LOCAL_STATE_DIR/phys/$p/member"
+    done
+    # The overlay: every member's configuration, the VMs' included.
+    phys_guarded_all "the overlay" cmd_mesh up
+    for p; do
+        phys_guarded "$p" "kubeadm join" phys_join "$p"
+        # Joined, even if it is not Ready: k8s uninstall must refuse until phys down.
+        touch "$LOCAL_STATE_DIR/phys/$p/joined"
+        phys_guarded "$p" "the Node's start" phys_ready "$p"
+        # kube-proxy and flannel run there now: checked before the next server joins.
+        phys_final_check "$p"
+    done
+    cmd_k8s inventory
+    for p; do phys_node_up "$p"; done
+    for p; do phys_final_check "$p"; done
+    trap - EXIT
+    log "OK: $* serve as data nodes and Kubernetes workers; then make csi-deploy and CSI_TEST_NODES=\"$PHYS_A $PHYS_B\" make csi-test"
+}
+
+# The servers NODES... back to what they were, but for the md array and its volume group.
+phys_down() {
+    local p
+    # Read-only first, on every selected server: nothing is removed if one refuses.
+    PHYS_RECORDED=()
+    trap phys_abort_check EXIT
+    for p; do
+        phys_sh "$p" mounts </dev/null || die "$p: a Flaminio volume is mounted (above): nothing removed"
+        phys_data_free "$p"
+        phys_record "$p"
+    done
+    for p; do
+        if phys_ssh "$p" "systemctl is-active --quiet flaminio-node" </dev/null; then phys_node_down "$p"; fi
+        phys_guarded "$p" "the uninstall" phys_sh "$p" uninstall </dev/null
+        kubectl_w delete node "$p" --ignore-not-found >/dev/null || warn "$p: deleting its Node failed: kubectl delete node $p"
+        rm -f "$LOCAL_STATE_DIR/phys/$p/member" "$LOCAL_STATE_DIR/phys/$p/joined"
+        log "$p: removed"
+    done
+    # The overlay without them.
+    phys_guarded_all "the overlay" cmd_mesh up
+    for p; do phys_final_check "$p"; done
+    trap - EXIT
+}
+
+# phys up|down|status|firewall|node-up|node-down [a|b|all, or a node name; default all]
+cmd_phys() {
+    local action=${1:-status} p nodes other
+    (($# <= 2)) || die "usage: phys up|down|status|firewall|node-up|node-down [a|b|all]"
+    read -r -a nodes <<<"$(phys_of "${2:-all}")"
+    case "$action" in
+        up) phys_up "${nodes[@]}" ;;
+        down)
+            [[ ${CONFIRM:-} == yes ]] ||
+                die "this removes the data plane, its data device ($PHYS_A's image file, $PHYS_B's logical volume $PHYS_B_VG/$PHYS_LV), Kubernetes, the separate containerd and the overlay from ${nodes[*]}; rerun with CONFIRM=yes"
+            phys_down "${nodes[@]}"
+            ;;
+        status)
+            for p in "${nodes[@]}"; do
+                log "$p"
+                phys_sh "$p" status </dev/null || warn "$p: status failed"
+            done
+            ;;
+        firewall)
+            for p in "${nodes[@]}"; do
+                other=$HOST_A_IP
+                [[ $(physvar "$p" HOST) == "$HOST_A" ]] && other=$HOST_B_IP
+                phys_guarded "$p" "the firewall rules" phys_sh "$p" firewall "OTHER_IP=$other" "WG_PORT=$PHYS_WG_PORT" </dev/null
+            done
+            ;;
+        node-up) for p in "${nodes[@]}"; do phys_node_up "$p"; done ;;
+        node-down) for p in "${nodes[@]}"; do phys_node_down "$p"; done ;;
+        *) die "usage: phys up|down|status|firewall|node-up|node-down [a|b|all]" ;;
+    esac
 }
 
 # --- Phase 1 step 6: the node agent's disks, and drains ---
@@ -1332,13 +1944,13 @@ cmd_drain_test() {
 # The fio image: fio built statically in fl-a, on the pinned base, imported on every node.
 fio_image() {
     local bin tag="docker.io/flaminio/fio:$FIO_VERSION"
-    if ! vssh "$VM_A" "sudo k3s ctr -n k8s.io images ls -q | grep -qx $tag" 2>/dev/null; then
+    if ! vssh "$VM_A" "$(ctr_cmd) -n k8s.io images ls -q | grep -qx $tag" 2>/dev/null; then
         bin=$(ENV_VARS="FIO_VERSION=$FIO_VERSION" run_on_vm "$VM_A" "$SCRIPTS/guest/fio-static.sh" | tail -1)
         vssh "$VM_A" "cat $bin" >"$LOCAL_STATE_DIR/bin/fio"
         "$SCRIPTS/dev/image.sh" "$LOCAL_STATE_DIR/fio-image.tar" "$tag" "$LOCAL_STATE_DIR/bin/fio" >&2
         local vm
         for vm in $(vms_of all); do
-            vssh "$vm" "sudo k3s ctr -n k8s.io images import -" <"$LOCAL_STATE_DIR/fio-image.tar" >/dev/null
+            vssh "$vm" "$(ctr_cmd) -n k8s.io images import -" <"$LOCAL_STATE_DIR/fio-image.tar" >/dev/null
         done
     fi
     echo "$tag"
@@ -2275,9 +2887,15 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   node-fault-both  node-fault twice, swapping VOL and VOL2 (vol2)
   multi-vol    VOL + VOL2 (vol2), distinct verified data for >=600 measured seconds; SIZE (4G)
   bench-ab     A=revision B=revision: pinned archive builds, reads then guarded writes on $VM_B
-  k8s ACTION   k3s: up (server on $VM_W, agents on a and b) | down | status | smoke | kubeconfig | tunnel | uninstall
+  k8s ACTION   Kubernetes $KUBERNETES_VERSION (kubeadm): up (control plane on $VM_W, workers a and b) | down | status |
+               smoke | kubeconfig | tunnel | inventory (the data nodes' kubelet inventories) | uninstall (CONFIRM=yes) |
+               kube-proxy (its lab configuration in the running cluster: no host-wide sysctl, NodePorts on the overlay)
   kubectl ARGS kubectl on $VM_W
-  csi ACTION   CSI driver: deploy (build, import, apply) | status | logs | test | undeploy
+  csi ACTION   CSI driver: deploy (inventories, build, import, install check, admission policy, driver) | status |
+               logs | test (CSI_TEST_NODES="N1 N2": on those two Nodes only) | undeploy
+  phys ACTION [a|b|all]  the servers $PHYS_A and $PHYS_B as qualified data nodes and Kubernetes workers:
+               up (CLOCK_ATTESTATION writes the clock contract) | down (CONFIRM=yes) | status |
+               firewall (ufw) | node-up | node-down
   agent ACTION [VM]  node agent: disks (the claim policy's verdict on each device) | claim (default VM c)
   data-node-up fl-c, a third data node: VM, overlay, identities, build, disk claimed by the agent, node
   drain-test   verified writes while $VM_B is drained into $VM_C; $VM_C alone then serves every byte
@@ -2342,6 +2960,7 @@ case "$cmd" in
     drain-test) cmd_drain_test ;;
     k8s) cmd_k8s "$@" ;;
     kubectl) kubectl_lab "$@" ;;
+    phys) cmd_phys "$@" ;;
     csi) cmd_csi "$@" ;;
     ssh) cmd_ssh "$@" ;;
     console) cmd_console "$@" ;;

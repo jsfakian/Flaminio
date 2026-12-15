@@ -89,7 +89,10 @@ roleRef:
   name: flaminio-csi-controller
   apiGroup: rbac.authorization.k8s.io
 ---
-# The node plugin copies topology.kubernetes.io/zone and flaminio.io/rack from its Node.
+# The node plugin reads its Node (zone/rack labels; the kubelet version its profile requires)
+# and, to map a kubelet volume path to its volume, persistent volumes and pods with live reads
+# (docs/issues/79, 79-U7a-6). Nothing else: no secrets, claims or writes. RBAC cannot limit a
+# DaemonSet's shared service account to each pod's own Node; the plugin reads only its own.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -98,6 +101,9 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get]
+  - apiGroups: [""]
+    resources: [persistentvolumes, pods]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -189,6 +189,15 @@ fn socket_command(
     peer: &Arc<BridgeNode>,
     nonce: [u8; 32],
 ) -> String {
+    socket_command_reply(line, node, peer, nonce, true)
+}
+fn socket_command_reply(
+    line: &str,
+    node: &Arc<BridgeNode>,
+    peer: &Arc<BridgeNode>,
+    nonce: [u8; 32],
+    observe_reply: bool,
+) -> String {
     let (mut client, server) = UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -212,11 +221,24 @@ fn socket_command(
         {
             reservation.begun = true;
             let entry = reservation.entry.clone();
-            node.node.core.lock().unwrap().handle(Input::Attach {
-                generation: entry.generation,
-                volume: entry.volume.clone(),
-                proof: entry.proof.clone(),
-            });
+            node.node
+                .core
+                .lock()
+                .unwrap()
+                .handle(if entry.authority.operation().is_none() {
+                    Input::Attach {
+                        generation: entry.generation,
+                        volume: entry.volume.clone(),
+                        proof: entry.proof.clone(),
+                    }
+                } else {
+                    Input::AttachOperation {
+                        generation: entry.generation,
+                        volume: entry.volume.clone(),
+                        proof: entry.proof.clone(),
+                        authority: entry.authority.clone(),
+                    }
+                });
             pending = Some((entry, reply));
         }
         let _ = pump(peer);
@@ -255,6 +277,11 @@ fn socket_command(
             break;
         }
         thread::sleep(Duration::from_millis(1));
+    }
+    if !observe_reply {
+        // The committed reply is deliberately never consumed by this client.
+        worker.join().unwrap();
+        return String::new();
     }
     let mut answer = String::new();
     BufReader::new(&mut client).read_line(&mut answer).unwrap();
@@ -730,6 +757,475 @@ async fn bounded_closure<F: std::future::Future>(future: F) -> F::Output {
     })
     .await
 }
+
+fn initialization_rpc(
+    dir: &Path,
+    actor: &str,
+    rpc: &str,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let address = std::fs::read_to_string(dir.join("addr")).unwrap();
+    let out = Command::new(dir.join("fixture"))
+        .args([
+            "--dir",
+            dir.to_str().unwrap(),
+            "--addr",
+            address.trim(),
+            "--actor",
+            actor,
+            "--rpc",
+            rpc,
+            "--call",
+            &request.to_string(),
+        ])
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(serde_json::from_slice(&out.stdout).unwrap())
+}
+fn rpc_epoch(value: &serde_json::Value) -> u64 {
+    value
+        .as_u64()
+        .unwrap_or_else(|| value.as_str().unwrap().parse().unwrap())
+}
+fn initialization_command(volume: &str, operation: &str, response: &serde_json::Value) -> String {
+    let c = &response["credentials"];
+    let decode = |field: &str| crate::node::base64_decode(c[field].as_str().unwrap()).unwrap();
+    format!(
+        "attach-init {volume} {operation} {} {} {}",
+        rawurl(&decode("initializerTicket")),
+        rawurl(&decode("replicaToken")),
+        rawurl(&decode("targetHandoff"))
+    )
+}
+fn assert_no_ordinary_issuance(dir: &Path, volume: &str, expected_state: u64) {
+    let events = std::fs::read_to_string(dir.join("issuance.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|v: &serde_json::Value| v["volume"] == volume && v["state"] == expected_state)
+        .collect();
+    assert!(
+        !events.is_empty(),
+        "required actual service observation absent"
+    );
+    for event in events {
+        assert_eq!(
+            event["issued"], false,
+            "ordinary issuance violated authoritative private state"
+        );
+    }
+}
+fn detach_private_fixture(
+    node: &Arc<BridgeNode>,
+    peer: &Arc<BridgeNode>,
+    volume: &str,
+    operation: &str,
+    nonce: [u8; 32],
+) {
+    let status = socket_command(
+        &format!("initialization-status {volume} {operation}"),
+        node,
+        peer,
+        nonce,
+    );
+    let words: Vec<_> = status.split(' ').collect();
+    assert_eq!(words.len(), 13);
+    assert_eq!(words[5], "running");
+    let tuple = format!(
+        "{} {} {} {} {} {}",
+        words[6], words[7], words[8], words[9], words[11], words[12]
+    );
+    let entry = node.node.runtime.registry.lock().unwrap().entries[volume].clone();
+    node.node.core.lock().unwrap().handle(Input::Detach {
+        volume: volume.into(),
+        generation: entry.generation,
+    });
+    node.node.device_ended(&entry, true); // fake kernel completion; retains held cleanup identity
+    assert!(
+        socket_command(
+            &format!("initialization-status {volume} {operation}"),
+            node,
+            peer,
+            nonce
+        )
+        .contains(" stopping ")
+    );
+    assert_eq!(
+        socket_command(
+            &format!("detach-device {volume} {tuple}"),
+            node,
+            peer,
+            nonce
+        ),
+        "ok detached"
+    );
+    assert_eq!(
+        socket_command(
+            &format!("detach-device {volume} {tuple}"),
+            node,
+            peer,
+            nonce
+        ),
+        "ok absent"
+    );
+}
+
+#[test]
+#[ignore = "real mTLS/service/crypto/control/engine with injected clocks and fake device sink: make clock-interop"]
+fn native_handoff_fixture_initialization_authority_and_operation_recovery() {
+    use crate::test_support::{OP, OTHER_OP};
+    let dir = std::path::PathBuf::from(std::env::var("FLAMINIO_CLOCK_INTEROP_DIR").unwrap());
+    std::fs::write(dir.join("available"), "1").unwrap();
+    let volume = "init-u4-complete";
+    let nonce = [91; 32];
+    let (node, _) = make_engine(&dir, "fl-a", nonce, None);
+    let (peer, _) = make_engine(&dir, "fl-b", [92; 32], None);
+    let normal = |volume: &str, node: &str, nonce: [u8; 32]| serde_json::json!({"volume":volume,"node":node,"only_if_target":true,"use_profile":2,"target_nonce":b64(&nonce)});
+    // Issuance is observed at the actual service boundary before any Rust engine gate.
+    assert!(
+        initialization_rpc(&dir, "own_agent", "attach", normal(volume, "fl-a", nonce)).is_err()
+    );
+    assert_no_ordinary_issuance(&dir, volume, 2);
+    let prepare = initialization_rpc(
+        &dir,
+        "admin",
+        "prepare",
+        serde_json::json!({"volume":volume,"node":"fl-a","first_epoch":1,"profile":2}),
+    )
+    .unwrap();
+    let mut request = serde_json::json!({"volume":volume,"node":"fl-a","first_epoch":1,"operation":OP,"expected_epoch":rpc_epoch(&prepare["volume"]["epoch"]),"target_nonce":b64(&nonce)});
+    let reserve = initialization_rpc(&dir, "own_agent", "reserve", request.clone()).unwrap();
+    let epoch = rpc_epoch(&reserve["epoch"]);
+    request["expected_epoch"] = epoch.into();
+    let command = initialization_command(volume, OP, &reserve);
+    assert!(initialization_rpc(&dir, "other_agent", "reserve", request.clone()).is_err());
+    assert!(initialization_rpc(&dir, "io", "reserve", request.clone()).is_err());
+    assert!(
+        initialization_rpc(&dir, "own_agent", "attach", normal(volume, "fl-a", nonce)).is_err()
+    );
+    assert_no_ordinary_issuance(&dir, volume, 3);
+    assert_eq!(
+        socket_command(
+            &format!("initialization-status {volume} {OP}"),
+            &node,
+            &peer,
+            nonce
+        ),
+        "ok none"
+    );
+    // Both successful attach and status replies can be lost. Their absence cannot change authority.
+    socket_command_reply(&command, &node, &peer, nonce, false);
+    socket_command_reply(
+        &format!("initialization-status {volume} {OP}"),
+        &node,
+        &peer,
+        nonce,
+        false,
+    );
+    let bound = socket_command(
+        &format!("initialization-status {volume} {OP}"),
+        &node,
+        &peer,
+        nonce,
+    );
+    assert!(bound.starts_with(&format!("ok bound {OP} {epoch} {volume} running ")));
+    assert_eq!(bound.split(' ').count(), 13);
+    let entry = node.node.runtime.registry.lock().unwrap().entries[volume].clone();
+    let generation = entry.generation;
+    let marks = node.node.runtime.registry.lock().unwrap().marks.clone();
+    let issued_at = entry.proof.claims().issued_at;
+    // Recover through the actual issuer after attach. Bounded RPC polling crosses its Unix
+    // second boundary without a clock hook or delay; each FLCH must bind its own new FLCT.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let recovered = loop {
+        let recovered = initialization_rpc(&dir, "own_agent", "reserve", request.clone()).unwrap();
+        assert_eq!(rpc_epoch(&recovered["epoch"]), epoch);
+        assert_eq!(recovered["operation"], OP);
+        let c = &recovered["credentials"];
+        let token = crate::node::base64_decode(c["replicaToken"].as_str().unwrap()).unwrap();
+        let handoff = crate::node::base64_decode(c["targetHandoff"].as_str().unwrap()).unwrap();
+        let proof = token_key()
+            .verify_handoff(
+                &token,
+                &handoff,
+                &nonce,
+                flaminio_net::handoff::Purpose::Initialization,
+            )
+            .unwrap();
+        assert_eq!(proof.claims().epoch, epoch);
+        assert_eq!(proof.claims().first_epoch, 1);
+        assert_eq!(proof.claims().volume, volume);
+        assert_eq!(proof.claims().node, "fl-a");
+        if proof.claims().issued_at != issued_at {
+            break recovered;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Reserve did not refresh the signed issue time within the bound"
+        );
+    };
+    let command = initialization_command(volume, OP, &recovered);
+    assert_eq!(
+        socket_command(&command, &node, &peer, nonce),
+        "ok /dev/ublkb83"
+    );
+    assert_eq!(
+        node.node.runtime.registry.lock().unwrap().entries[volume].generation,
+        generation
+    );
+    assert!(Arc::ptr_eq(
+        &entry,
+        &node.node.runtime.registry.lock().unwrap().entries[volume]
+    ));
+    assert_eq!(node.node.runtime.registry.lock().unwrap().marks, marks);
+    assert_eq!(entry.proof.claims().issued_at, issued_at);
+    assert_eq!(
+        socket_command(
+            &format!("initialization-status {volume} {OP}"),
+            &node,
+            &peer,
+            nonce
+        ),
+        bound
+    );
+    assert!(
+        socket_command(
+            &format!("initialization-status {volume} {OTHER_OP}"),
+            &node,
+            &peer,
+            nonce
+        )
+        .starts_with("error:")
+    );
+    assert!(
+        socket_command(
+            &format!("attachment-status {volume} {OP}"),
+            &node,
+            &peer,
+            nonce
+        )
+        .starts_with("error:")
+    );
+    assert!(
+        socket_command(&format!("device-info {volume}"), &node, &peer, nonce).starts_with("error:")
+    );
+    assert_eq!(socket_command("status", &node, &peer, nonce), "ok none");
+    let started = initialization_rpc(&dir, "own_agent", "start", request.clone()).unwrap();
+    assert!(started.get("credentials").is_none());
+    assert!(initialization_rpc(&dir, "own_agent", "start", request.clone()).is_err());
+    assert!(initialization_rpc(&dir, "own_agent", "reserve", request.clone()).is_err());
+    assert!(
+        initialization_rpc(&dir, "own_agent", "get", request.clone())
+            .unwrap()
+            .get("credentials")
+            .is_none()
+    );
+    assert!(
+        initialization_rpc(&dir, "own_agent", "attach", normal(volume, "fl-a", nonce)).is_err()
+    );
+    assert_no_ordinary_issuance(&dir, volume, 4); // mandatory BEFORE the independent engine check below
+    assert_eq!(socket_command("status", &node, &peer, nonce), "ok none");
+    assert!(
+        node.node
+            .core
+            .lock()
+            .unwrap()
+            .service()
+            .store()
+            .chunks()
+            .is_empty(),
+        "no local replica fence may mask process binding"
+    );
+    let (bypass, _) = make_engine(&dir, "fl-a", nonce, None);
+    let (token, handoff) = crate::test_support::credentials(volume, "fl-a", epoch, 1, &nonce);
+    assert!(
+        socket_command(
+            &format!(
+                "attach-operation {volume} {OTHER_OP} {} {}",
+                rawurl(&token),
+                rawurl(&handoff)
+            ),
+            &bypass,
+            &peer,
+            nonce
+        )
+        .starts_with("error:")
+    );
+    assert!(
+        bypass
+            .node
+            .runtime
+            .registry
+            .lock()
+            .unwrap()
+            .marks
+            .is_empty()
+    );
+    assert!(
+        bypass
+            .node
+            .runtime
+            .registry
+            .lock()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        bypass
+            .node
+            .core
+            .lock()
+            .unwrap()
+            .attachment_generation(volume)
+            .is_none()
+    );
+    assert_eq!(socket_command("status", &bypass, &peer, nonce), "ok none");
+    assert_eq!(
+        socket_command(&command, &node, &peer, nonce),
+        "ok /dev/ublkb83",
+        "Started can recover only its existing exact live entry"
+    );
+    // Successful completion permission is a test input here; no formatting tool runs.
+    let _lost_finish = initialization_rpc(&dir, "own_agent", "finish", request.clone()).unwrap();
+    let get = initialization_rpc(&dir, "own_agent", "get", request.clone()).unwrap();
+    assert_eq!(
+        get["volume"]["initialization"]["state"],
+        "INITIALIZATION_PHASE_READY_FS"
+    );
+    detach_private_fixture(&node, &peer, volume, OP, nonce);
+    assert!(
+        socket_command(&command, &node, &peer, nonce).starts_with("error:"),
+        "consumed initializer epoch cannot create another session"
+    );
+    let attached =
+        initialization_rpc(&dir, "own_agent", "attach", normal(volume, "fl-a", nonce)).unwrap();
+    let normal_epoch = rpc_epoch(&attached["volume"]["epoch"]);
+    assert!(normal_epoch > epoch);
+    let normal_token = crate::node::base64_decode(attached["token"].as_str().unwrap()).unwrap();
+    let normal_handoff =
+        crate::node::base64_decode(attached["targetHandoff"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        socket_command(
+            &format!(
+                "attach-operation {volume} {OTHER_OP} {} {}",
+                rawurl(&normal_token),
+                rawurl(&normal_handoff)
+            ),
+            &node,
+            &peer,
+            nonce
+        ),
+        "ok /dev/ublkb83"
+    );
+    assert!(
+        socket_command(
+            &format!("attachment-status {volume} {OTHER_OP}"),
+            &node,
+            &peer,
+            nonce
+        )
+        .starts_with(&format!("ok bound {OTHER_OP} {normal_epoch} "))
+    );
+    // Move to B under a new epoch. ReadyFs retains initialization node A/epoch, which is historical.
+    let moved=initialization_rpc(&dir,"admin","attach",serde_json::json!({"volume":volume,"node":"fl-b","use_profile":2,"target_nonce":b64(&[92;32])})).unwrap();
+    assert!(rpc_epoch(&moved["volume"]["epoch"]) > normal_epoch);
+    assert_eq!(moved["volume"]["initialization"]["node"], "fl-a");
+    let token = crate::node::base64_decode(moved["token"].as_str().unwrap()).unwrap();
+    let handoff = crate::node::base64_decode(moved["targetHandoff"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        socket_command(
+            &format!(
+                "attach-operation {volume} {OTHER_OP} {} {}",
+                rawurl(&token),
+                rawurl(&handoff)
+            ),
+            &peer,
+            &node,
+            [92; 32]
+        ),
+        "ok /dev/ublkb83"
+    );
+    for (volume, start) in [
+        ("init-u4-reserved-restart", false),
+        ("init-u4-started-restart", true),
+    ] {
+        let nonce = [93; 32];
+        let (old, _) = make_engine(&dir, "fl-a", nonce, None);
+        let p = initialization_rpc(
+            &dir,
+            "admin",
+            "prepare",
+            serde_json::json!({"volume":volume,"node":"fl-a","first_epoch":1,"profile":2}),
+        )
+        .unwrap();
+        let mut r = serde_json::json!({"volume":volume,"node":"fl-a","first_epoch":1,"operation":OP,"expected_epoch":rpc_epoch(&p["volume"]["epoch"]),"target_nonce":b64(&nonce)});
+        let reserved = initialization_rpc(&dir, "own_agent", "reserve", r.clone()).unwrap();
+        r["expected_epoch"] = rpc_epoch(&reserved["epoch"]).into();
+        let command = initialization_command(volume, OP, &reserved);
+        assert_eq!(
+            socket_command(&command, &old, &peer, nonce),
+            "ok /dev/ublkb83"
+        );
+        if start {
+            initialization_rpc(&dir, "own_agent", "start", r.clone()).unwrap();
+        }
+        assert!(
+            old.node
+                .core
+                .lock()
+                .unwrap()
+                .service()
+                .store()
+                .chunks()
+                .is_empty()
+        );
+        let image = old.node.core.lock().unwrap().device().crash(0);
+        drop(old);
+        let (restarted, _) = make_engine(&dir, "fl-a", [94; 32], Some(image));
+        assert!(socket_command(&command, &restarted, &peer, [94; 32]).starts_with("error:"));
+        assert!(
+            restarted
+                .node
+                .runtime
+                .registry
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        r["target_nonce"] = b64(&[94; 32]).into();
+        assert!(initialization_rpc(&dir, "own_agent", "reserve", r.clone()).is_err());
+        assert!(initialization_rpc(&dir, "own_agent", "get", r.clone()).is_err());
+        r["target_nonce"] = "".into(); // Read-only recovery may omit nonce, never obtain credentials.
+        assert!(
+            initialization_rpc(&dir, "own_agent", "get", r)
+                .unwrap()
+                .get("credentials")
+                .is_none()
+        );
+        assert_eq!(
+            socket_command("status", &restarted, &peer, [94; 32]),
+            "ok none"
+        );
+        assert!(
+            restarted
+                .node
+                .runtime
+                .registry
+                .lock()
+                .unwrap()
+                .marks
+                .is_empty()
+        );
+    }
+    eprintln!(
+        "U4 native initialization: actual mTLS/service/FLCT/FLCI/FLCH/control/engine; seeded use authority, injected clocks, MemDevice and fake device completion; no mkfs/mount/kernel/physical-host qualification"
+    );
+}
 fn assert_closed(result: std::io::Result<usize>) {
     match result {
         Ok(0) => {}
@@ -989,13 +1485,17 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
                 }),
             );
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while attempts.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
+        // The callback owns the only sender. Disconnection proves the worker completed
+        // the faulting guard and cannot publish a late answer.
+        assert!(
+            matches!(
+                answers.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "guarded metadata worker did not stop without a callback"
+        );
         assert!(attempts.load(Ordering::SeqCst) >= 3);
         assert!(!domain.status().is_healthy());
-        assert!(answers.try_recv().is_err());
         assert!(
             spare.accept().is_err(),
             "quarantined endpoint fallback contacted another server"

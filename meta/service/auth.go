@@ -61,8 +61,14 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 	method := info.FullMethod[strings.LastIndex(info.FullMethod, "/")+1:]
 	var allowed bool
 	switch method {
-	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain":
+	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain", "PrepareVolumeUse":
 		allowed = admin
+	case "ReserveInitialization", "StartInitialization", "FinishInitialization":
+		r := req.(*metav1.InitializationRequest)
+		allowed = id.Component == "agent" && id.Node != "" && id.Node == r.GetNode()
+	case "GetInitialization":
+		r := req.(*metav1.InitializationRequest)
+		allowed = admin || (id.Component == "agent" && id.Node != "" && id.Node == r.GetNode())
 	case "Attach":
 		// A node's agent restarts its own target under a new epoch; the service checks that
 		// it is the target.

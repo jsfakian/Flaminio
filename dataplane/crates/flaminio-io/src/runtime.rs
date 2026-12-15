@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use flaminio_net::handoff::VerifiedHandoff;
+use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_node::clock::{ClockDomain, SuccessPermit};
-use flaminio_node::engine::{DeleteReply, Engine, Input, Output};
+use flaminio_node::engine::{AttachmentAuthority, DeleteReply, Engine, Input, Output};
 use flaminio_store::BlockDevice;
 use flaminio_uring::EventFd;
 
@@ -61,6 +61,7 @@ pub(crate) struct Entry {
     pub volume: String,
     pub generation: u64,
     pub proof: VerifiedHandoff,
+    pub authority: AttachmentAuthority,
     pub live: Arc<AtomicBool>,
     pub data: Mutex<EntryData>,
     pub ended: Condvar,
@@ -97,7 +98,12 @@ pub(crate) struct Registry {
     next_generation: u64,
 }
 pub(crate) trait EngineAccess: Send + Sync {
-    fn retry_permit(&self, volume: &str, proof: &VerifiedHandoff) -> Option<SuccessPermit>;
+    fn retry_permit(
+        &self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<SuccessPermit>;
 }
 /// Non-generic control handle. It never owns a device-control handle.
 pub(crate) struct Runtime {
@@ -197,12 +203,28 @@ impl Runtime {
         volume: &str,
         proof: &VerifiedHandoff,
     ) -> Option<Result<u32, String>> {
+        self.existing_authorized_retry(volume, proof, &AttachmentAuthority::Normal)
+    }
+    pub(crate) fn existing_authorized_retry(
+        &self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<Result<u32, String>> {
         let registry = self.registry.lock().expect("registry");
         let entry = registry.entries.get(volume)?;
         let data = entry.data.lock().expect("entry");
+        if !entry.authority.same_operation(authority) || !authority.matches_proof(proof) {
+            return Some(Err(format!(
+                "{volume}: stale attachment operation or purpose"
+            )));
+        }
         if data.state != State::Running
             || !entry.live.load(Ordering::SeqCst)
-            || entry.proof.capability() != proof.capability()
+            || !proof.matches_target(volume, &entry.proof.claims().node, entry.proof.claims().epoch)
+            || proof.claims().first_epoch != entry.proof.claims().first_epoch
+            // Reserved recovery can reissue credentials for this same operation lifetime.
+            || (authority.operation().is_none() && entry.proof.capability() != proof.capability())
         {
             return Some(Err(format!("{volume} is {} here", data.state.name())));
         }
@@ -210,7 +232,7 @@ impl Runtime {
             .access
             .get()
             .and_then(Weak::upgrade)
-            .and_then(|e| e.retry_permit(volume, proof));
+            .and_then(|e| e.retry_permit(volume, proof, authority));
         Some(match permit {
             Some(permit) => {
                 permit.consume();
@@ -226,11 +248,23 @@ impl Runtime {
         volume: &str,
         proof: VerifiedHandoff,
     ) -> Result<Reservation, String> {
+        self.reserve_authorized(volume, proof, AttachmentAuthority::Normal)
+    }
+    pub(crate) fn reserve_authorized(
+        self: &Arc<Self>,
+        volume: &str,
+        proof: VerifiedHandoff,
+        authority: AttachmentAuthority,
+    ) -> Result<Reservation, String> {
         if !crate::epochs::valid_volume(volume) {
             return Err(format!("{volume}: invalid volume name"));
         }
         let claims = proof.claims();
-        if claims.volume != volume || claims.node != self.node_name || claims.first_epoch == 0 {
+        if claims.volume != volume
+            || claims.node != self.node_name
+            || claims.first_epoch == 0
+            || !authority.matches_proof(&proof)
+        {
             return Err(format!(
                 "{volume}: handoff volume, node or FirstEpoch mismatch"
             ));
@@ -278,6 +312,7 @@ impl Runtime {
             volume: volume.into(),
             generation,
             proof,
+            authority,
             live: Arc::new(AtomicBool::new(false)),
             data: Mutex::new(EntryData {
                 state: State::Starting,
@@ -377,6 +412,11 @@ impl Runtime {
             let Some(entry) = registry.entries.get(volume) else {
                 return "ok none".into();
             };
+            if entry.authority.purpose() == Purpose::Initialization {
+                return format!(
+                    "error: {volume}: private initialization requires exact operation status"
+                );
+            }
             let data = entry.data.lock().expect("entry");
             let mut answer = format!("ok {volume} {}", data.state.name());
             if let (Some(id), Some(held)) = (data.id, data.held.as_ref()) {
@@ -389,7 +429,7 @@ impl Runtime {
         } else {
             for entry in registry.entries.values() {
                 let data = entry.data.lock().expect("entry");
-                if data.state == State::Running {
+                if data.state == State::Running && entry.authority.purpose() == Purpose::Normal {
                     return format!(
                         "ok {} /dev/ublkb{}",
                         entry.volume,
@@ -416,22 +456,64 @@ impl Runtime {
         let Some(entry) = r.entries.get(volume) else {
             return "ok none".into();
         };
+        if entry.authority.purpose() == Purpose::Initialization {
+            return format!(
+                "error: {volume}: private initialization requires exact operation status"
+            );
+        }
         let data = entry.data.lock().expect("entry");
-        let mut s = format!(
-            "ok {volume} {} {} {} {} {}",
+        match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    /// Lookup never adopts by name: an occupied different operation/purpose is stale.
+    /// The epoch is the immutable verified start-token epoch, not later metadata history.
+    pub(crate) fn operation_status(
+        &self,
+        volume: &str,
+        operation: &str,
+        purpose: Purpose,
+    ) -> String {
+        if !crate::epochs::valid_volume(volume)
+            || !flaminio_repl::initialization::valid_operation(operation)
+        {
+            return "error: invalid attachment operation".into();
+        }
+        let r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume) else {
+            return "ok none".into();
+        };
+        if entry.authority.operation() != Some(operation) || entry.authority.purpose() != purpose {
+            return format!("error: {volume}: stale attachment operation or purpose");
+        }
+        let data = entry.data.lock().expect("entry");
+        let epoch = entry.proof.claims().epoch;
+        if data.state == State::Starting {
+            return format!("ok starting {operation} {epoch}");
+        }
+        match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok bound {operation} {epoch} {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    fn identity_fields(&self, entry: &Entry, data: &EntryData) -> Result<String, String> {
+        let mut fields = format!(
+            "{} {} {} {} {} {}",
+            entry.volume,
             data.state.name(),
             self.boot,
             self.instance,
             entry.generation,
-            entry.proof.claims().first_epoch
+            entry.proof.claims().first_epoch,
         );
         if data.state != State::Starting {
             let (Some(id), Some(held)) = (data.id, data.held.as_ref()) else {
-                return format!("error: {volume}: device identity unavailable");
+                return Err(format!("{}: device identity unavailable", entry.volume));
             };
-            s.push_str(&format!(" /dev/ublkb{id} {} {}", held.rdev, held.diskseq));
+            fields.push_str(&format!(" /dev/ublkb{id} {} {}", held.rdev, held.diskseq));
         }
-        s
+        Ok(fields)
     }
     /// Capture and compare under registry -> entry; the waiter holds this Arc, never a later V.
     pub(crate) fn detach(&self, volume: &str, identity: Option<&Identity>) -> String {
@@ -714,7 +796,8 @@ impl<D: BlockDevice> Node<D> {
         }
         let mut data = entry.data.lock().expect("entry");
         let mut core = self.core.lock().expect("engine");
-        let permit = core.attachment_permit(&entry.volume, &entry.proof)?;
+        let permit =
+            core.attachment_permit_with_authority(&entry.volume, &entry.proof, &entry.authority)?;
         if data.state != State::Starting {
             return None;
         }
@@ -764,8 +847,16 @@ impl<D: BlockDevice> Node<D> {
     }
 }
 impl<D: BlockDevice + Send> EngineAccess for Node<D> {
-    fn retry_permit(&self, volume: &str, proof: &VerifiedHandoff) -> Option<SuccessPermit> {
-        self.core.lock().ok()?.attachment_permit(volume, proof)
+    fn retry_permit(
+        &self,
+        volume: &str,
+        proof: &VerifiedHandoff,
+        authority: &AttachmentAuthority,
+    ) -> Option<SuccessPermit> {
+        self.core
+            .lock()
+            .ok()?
+            .attachment_permit_with_authority(volume, proof, authority)
     }
 }
 impl<D: BlockDevice + Send + 'static> Node<D> {
@@ -1129,6 +1220,391 @@ mod tests {
         (node, fixture.rx)
     }
 
+    fn operation_node(
+        private: bool,
+    ) -> (
+        Arc<Node<flaminio_store::MemDevice>>,
+        mpsc::Receiver<Input>,
+        VerifiedHandoff,
+        AttachmentAuthority,
+    ) {
+        use crate::test_support::{OP, initialization_credentials, token_key};
+        let mut fixture = Fixture::unattached(None);
+        let (proof, authority) = if private {
+            let (ticket, token, handoff) =
+                initialization_credentials("v", "fl-a", 5, 1, OP, &NONCE);
+            let key = token_key();
+            let mut metadata = fixture.metadata.lock().unwrap();
+            metadata.use_profile = 2;
+            metadata.initialization = Some(flaminio_metaclient::pb::InitializationState {
+                state: 3,
+                effective_profile: 2,
+                first_epoch: 1,
+                epoch: 5,
+                node: "fl-a".into(),
+                operation: OP.into(),
+            });
+            (
+                key.verify_handoff(&token, &handoff, &NONCE, Purpose::Initialization)
+                    .unwrap(),
+                AttachmentAuthority::Initialization(key.verify_initialization(&ticket).unwrap()),
+            )
+        } else {
+            (
+                fixture.proof.clone(),
+                AttachmentAuthority::Operation(OP.into()),
+            )
+        };
+        fixture.engine.handle(Input::AttachOperation {
+            volume: "v".into(),
+            generation: 1,
+            proof: proof.clone(),
+            authority: authority.clone(),
+        });
+        assert!(
+            fixture
+                .drain()
+                .iter()
+                .any(|o| matches!(o, Output::Attached { .. }))
+        );
+        let fd = Arc::new(EventFd::new().unwrap());
+        let runtime = Runtime::new(
+            fixture.engine.clock_domain().clone(),
+            fixture.tx,
+            Arc::new(|| {}),
+            "01234567-89ab-cdef-0123-456789abcdef".into(),
+            7,
+            "fl-a".into(),
+            8,
+            Default::default(),
+            0,
+        );
+        let node = Arc::new(Node::new(fixture.engine, runtime.clone(), fd));
+        let access = node.clone() as Arc<dyn EngineAccess>;
+        runtime.access.set(Arc::downgrade(&access)).ok().unwrap();
+        (node, fixture.rx, proof, authority)
+    }
+
+    #[test]
+    fn operation_registry_status_retry_and_private_visibility_preserve_exact_authority() {
+        use crate::test_support::{OP, OTHER_OP};
+        for private in [false, true] {
+            let (node, inputs, proof, authority) = operation_node(private);
+            let runtime = &node.runtime;
+            let mut reservation = runtime
+                .reserve_authorized("v", proof.clone(), authority.clone())
+                .unwrap();
+            reservation.begun = true;
+            let entry = reservation.entry.clone();
+            assert_eq!(
+                runtime.operation_status("v", OP, authority.purpose()),
+                format!("ok starting {OP} 5")
+            );
+            assert!(
+                runtime
+                    .existing_authorized_retry("v", &proof, &authority)
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(
+                runtime
+                    .reserve_authorized("v", proof.clone(), authority.clone())
+                    .is_err()
+            );
+            assert_eq!(runtime.registry.lock().unwrap().entries.len(), 1);
+            entry.data.lock().unwrap().id = Some(83);
+            // Fake completion only: the production engine checks authority, not a real block device.
+            node.running(&entry, held(83), true).unwrap().consume();
+            let expected = format!(
+                "ok bound {OP} 5 v running 01234567-89ab-cdef-0123-456789abcdef 7 1 1 /dev/ublkb83 259:83 12"
+            );
+            assert_eq!(
+                runtime.operation_status("v", OP, authority.purpose()),
+                expected
+            );
+            for _ in 0..3 {
+                assert_eq!(
+                    runtime.existing_authorized_retry("v", &proof, &authority),
+                    Some(Ok(83))
+                );
+            }
+            assert!(runtime.existing_retry("v", &proof).unwrap().is_err());
+            assert!(
+                runtime
+                    .operation_status("v", OTHER_OP, authority.purpose())
+                    .starts_with("error:")
+            );
+            let other_purpose = if private {
+                Purpose::Normal
+            } else {
+                Purpose::Initialization
+            };
+            assert!(
+                runtime
+                    .operation_status("v", OP, other_purpose)
+                    .starts_with("error:")
+            );
+            assert!(
+                runtime
+                    .existing_authorized_retry(
+                        "v",
+                        &proof,
+                        &AttachmentAuthority::Operation(OTHER_OP.into())
+                    )
+                    .unwrap()
+                    .is_err()
+            );
+            if private {
+                assert!(runtime.device_info("v").starts_with("error:"));
+                assert!(runtime.status(Some("v")).starts_with("error:"));
+                assert_eq!(runtime.status(None), "ok none");
+                assert_eq!(runtime.list(), "ok limit 8 v running");
+            }
+            assert_eq!(entry.generation, 1);
+            assert!(Arc::ptr_eq(
+                &entry,
+                &runtime.registry.lock().unwrap().entries["v"]
+            ));
+            assert!(inputs.try_recv().is_err());
+            assert_eq!(*runtime.next_id.lock().unwrap(), 0);
+            {
+                let mut data = entry.data.lock().unwrap();
+                Entry::stopping(&mut data);
+            }
+            assert_eq!(
+                runtime.operation_status("v", OP, authority.purpose()),
+                expected.replace(" running ", " stopping ")
+            );
+            assert!(entry.data.lock().unwrap().held.is_some());
+            assert!(
+                runtime
+                    .existing_authorized_retry("v", &proof, &authority)
+                    .unwrap()
+                    .is_err()
+            );
+            runtime
+                .clock
+                .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+            assert!(
+                runtime
+                    .existing_authorized_retry("v", &proof, &authority)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn operation_reissued_initialization_credentials_retry_only_the_retained_live_lifetime() {
+        use crate::test_support::{OP, OTHER_OP, initialization_credentials, signer, token_key};
+        let reissued =
+            |volume: &str, node: &str, epoch, first, operation: &str, nonce: &[u8; 32]| {
+                let (ticket, mut token, _) =
+                    initialization_credentials(volume, node, epoch, first, operation, nonce);
+                token.truncate(token.len() - 64);
+                let issued_at = token.len() - 16;
+                token[issued_at..issued_at + 8].copy_from_slice(&60i64.to_be_bytes());
+                token.extend_from_slice(signer().sign(&token).as_ref());
+                let mut handoff = b"FLCH\x01\x02".to_vec();
+                handoff.extend_from_slice(nonce);
+                handoff.extend_from_slice(
+                    ring::digest::digest(&ring::digest::SHA256, &token).as_ref(),
+                );
+                handoff.extend_from_slice(signer().sign(&handoff).as_ref());
+                (
+                    token_key()
+                        .verify_handoff(&token, &handoff, nonce, Purpose::Initialization)
+                        .unwrap(),
+                    AttachmentAuthority::Initialization(
+                        token_key().verify_initialization(&ticket).unwrap(),
+                    ),
+                )
+            };
+        let (node, inputs, original, authority) = operation_node(true);
+        let runtime = &node.runtime;
+        let (fresh, fresh_authority) = reissued("v", "fl-a", 5, 1, OP, &NONCE);
+        assert_eq!(original.claims().issued_at, 0);
+        assert_eq!(fresh.claims().issued_at, 60);
+        assert!(original.capability() != fresh.capability());
+        let mut reservation = runtime
+            .reserve_authorized("v", original.clone(), authority)
+            .unwrap();
+        reservation.begun = true;
+        let entry = reservation.entry.clone();
+        assert!(
+            runtime
+                .existing_authorized_retry("v", &fresh, &fresh_authority)
+                .unwrap()
+                .is_err()
+        );
+        entry.data.lock().unwrap().id = Some(83);
+        node.running(&entry, held(83), true).unwrap().consume();
+        let bound = runtime.operation_status("v", OP, Purpose::Initialization);
+        let marks = runtime.registry.lock().unwrap().marks.clone();
+        assert_eq!(
+            runtime.existing_authorized_retry("v", &fresh, &fresh_authority),
+            Some(Ok(83))
+        );
+        assert_eq!(
+            runtime.operation_status("v", OP, Purpose::Initialization),
+            bound
+        );
+        for (proof, authority) in [
+            reissued("other", "fl-a", 5, 1, OP, &NONCE),
+            reissued("v", "fl-b", 5, 1, OP, &NONCE),
+            reissued("v", "fl-a", 5, 2, OP, &NONCE),
+            reissued("v", "fl-a", 6, 1, OP, &NONCE),
+            reissued("v", "fl-a", 5, 1, OTHER_OP, &NONCE),
+            reissued("v", "fl-a", 5, 1, OP, &[84; 32]),
+            (
+                proof("v", 5, &NONCE),
+                AttachmentAuthority::Operation(OP.into()),
+            ),
+        ] {
+            assert!(
+                node.core
+                    .lock()
+                    .unwrap()
+                    .attachment_permit_with_authority("v", &proof, &authority)
+                    .is_none()
+            );
+            assert!(
+                runtime
+                    .existing_authorized_retry("v", &proof, &authority)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert_eq!(entry.generation, 1);
+        assert!(entry.proof.capability() == original.capability());
+        assert!(Arc::ptr_eq(
+            &entry,
+            &runtime.registry.lock().unwrap().entries["v"]
+        ));
+        assert_eq!(runtime.registry.lock().unwrap().marks, marks);
+        assert_eq!(*runtime.next_id.lock().unwrap(), 0);
+        assert!(inputs.try_recv().is_err());
+        assert!(node.core.lock().unwrap().take_output().is_empty());
+        Entry::stopping(&mut entry.data.lock().unwrap());
+        assert!(
+            runtime
+                .existing_authorized_retry("v", &fresh, &fresh_authority)
+                .unwrap()
+                .is_err()
+        );
+        runtime.registry.lock().unwrap().marks.insert("v".into(), 5);
+        runtime.remove(&entry);
+        assert!(
+            runtime
+                .existing_authorized_retry("v", &fresh, &fresh_authority)
+                .is_none()
+        );
+        assert!(
+            runtime
+                .reserve_authorized("v", fresh, fresh_authority)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn operation_lost_replies_and_conditional_detach_never_adopt_or_remove_a_replacement() {
+        use crate::test_support::{OP, OTHER_OP};
+        let (node, inputs, proof, authority) = operation_node(true);
+        let runtime = &node.runtime;
+        let mut reservation = runtime
+            .reserve_authorized("v", proof.clone(), authority.clone())
+            .unwrap();
+        reservation.begun = true;
+        let entry = reservation.entry.clone();
+        entry.data.lock().unwrap().id = Some(83);
+        node.running(&entry, held(83), true).unwrap().consume();
+        let status = runtime.operation_status("v", OP, Purpose::Initialization); // lost attach response
+        let _lost_status = runtime.operation_status("v", OP, Purpose::Initialization);
+        assert_eq!(
+            runtime.operation_status("v", OP, Purpose::Initialization),
+            status
+        );
+        let words: Vec<_> = status.split(' ').collect();
+        let identity =
+            Identity::parse(&[words[6], words[7], words[8], words[9], words[11], words[12]])
+                .unwrap();
+        for (field, value) in [
+            (0, "11234567-89ab-cdef-0123-456789abcdef"),
+            (1, "8"),
+            (2, "2"),
+            (3, "2"),
+            (4, "260:83"),
+            (4, "259:84"),
+            (5, "13"),
+        ] {
+            let mut tuple = vec![words[6], words[7], words[8], words[9], words[11], words[12]];
+            tuple[field] = value;
+            assert!(
+                runtime
+                    .detach("v", Some(&Identity::parse(&tuple).unwrap()))
+                    .contains("stale attachment")
+            );
+            assert!(!entry.data.lock().unwrap().detach);
+            assert!(inputs.try_recv().is_err());
+        }
+        // Server execution is delayed until after replacement. The old tuple cannot select it.
+        runtime.remove(&entry);
+        let replacement = runtime
+            .reserve_authorized(
+                "v",
+                crate::test_support::proof("v", 6, &NONCE),
+                AttachmentAuthority::Operation(OTHER_OP.into()),
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .detach("v", Some(&identity))
+                .contains("stale attachment")
+        );
+        assert!(!replacement.entry.data.lock().unwrap().detach);
+        assert!(
+            runtime
+                .operation_status("v", OP, Purpose::Initialization)
+                .starts_with("error:")
+        );
+        assert_eq!(
+            runtime.operation_status("v", OTHER_OP, Purpose::Normal),
+            format!("ok starting {OTHER_OP} 6")
+        );
+        assert!(inputs.try_recv().is_err());
+    }
+
+    #[test]
+    fn operation_socket_waiter_loss_keeps_begun_attempt_and_consumed_epoch_owned() {
+        use crate::test_support::OP;
+        let runtime = runtime();
+        let authority = AttachmentAuthority::Operation(OP.into());
+        let proof = proof("v", 5, &NONCE);
+        let mut reservation = runtime
+            .reserve_authorized("v", proof.clone(), authority.clone())
+            .unwrap();
+        reservation.begun = true;
+        let entry = reservation.entry.clone();
+        drop(reservation); // waiter disappeared, actual attempt still owns entry
+        assert_eq!(
+            runtime.operation_status("v", OP, Purpose::Normal),
+            format!("ok starting {OP} 5")
+        );
+        assert!(
+            runtime
+                .reserve_authorized("v", proof.clone(), authority.clone())
+                .is_err()
+        );
+        runtime.registry.lock().unwrap().marks.insert("v".into(), 5);
+        runtime.remove(&entry);
+        assert_eq!(
+            runtime.operation_status("v", OP, Purpose::Normal),
+            "ok none"
+        );
+        assert!(runtime.reserve_authorized("v", proof, authority).is_err());
+        assert_eq!(*runtime.next_id.lock().unwrap(), 0);
+    }
+
     #[test]
     fn concurrent_reservations_cannot_oversubscribe_and_late_starts_keep_their_slot() {
         let (runtime, inputs) = runtime_with_inputs();
@@ -1444,6 +1920,13 @@ mod tests {
         use flaminio_node::engine::Io;
         use flaminio_node::net::NetEvent;
         let mut fixture = Fixture::unattached(Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 2 << 20,
             chunk_bytes: 1 << 20,
@@ -2077,6 +2560,13 @@ mod tests {
         use flaminio_metaclient::pb;
         use flaminio_node::engine::Io;
         let mut f = Fixture::unattached(Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 1 << 30,
             chunk_bytes: 1 << 30,
@@ -2402,6 +2892,13 @@ mod tests {
         use flaminio_metaclient::pb;
         use flaminio_node::{engine::Io, net::NetEvent};
         let mut f = Fixture::unattached(Some(pb::Volume {
+            use_profile: pb::UseProfile::Unknown as i32,
+            initialization: Some(pb::InitializationState {
+                state: pb::InitializationPhase::SealedRaw as i32,
+                effective_profile: pb::UseProfile::Raw as i32,
+                first_epoch: 1,
+                ..Default::default()
+            }),
             id: "v".into(),
             size_bytes: 1 << 20,
             chunk_bytes: 1 << 20,

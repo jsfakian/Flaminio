@@ -1,7 +1,7 @@
 # Issue #79: CSI mount retries accept the wrong source or incompatible read-only state — design
 
 How the [spec](spec.md) is built. Settled choices: [decisions](decisions.md), if created.
-Approved 2026-11-13; not implemented. [Proposal](adr-proposal.md), [initialization](initialization-contract.md), [cleanup](kubelet-cleanup-contract.md).
+Approved 2026-11-13; implemented on branch issue/79-csi-mount-ownership ([report](report.md)); lab checks run 2026-12-11 except `make csi-test`, which needs a qualified physical host (followups §18). [Proposal](adr-proposal.md), [initialization](initialization-contract.md), [cleanup](kubelet-cleanup-contract.md).
 
 - `node.go:81–127,159–203` treats mount existence as success; `:130–156,206–217` cleans up
   without ownership. `mount.go:17–24,88–103` cannot inspect identity/flags; its fake loses them too.
@@ -15,7 +15,9 @@ Approved 2026-11-13; not implemented. [Proposal](adr-proposal.md), [initializati
 - Add `Node.Paths` and `Node.Owners`, required at startup. Node flags: `--kubelet-root`
   (default `/var/lib/kubelet`) and `--node-state-dir`
   (default `/var/lib/kubelet/plugins/csi.flaminio.io/node-state`). Mount the plugin directory
-  separately at that host path; `/csi` stays the socket mount. Require trusted root-owned/non-writable
+  separately at that host path; `/csi` stays the socket mount. (As built, 79-U7b-F-1: `/csi` is
+  the socket's own directory, `<plugin dir>/socket`, and the state is reached only through the
+  kubelet root's mount, so the sidecars cannot reach it.) Require trusted root-owned/non-writable
   roots/parents and the intended mount namespace; reject symlinks and state inside a publication.
 - Permit staging below `<root>/plugins/kubernetes.io/csi/`; permit publications below that
   subtree (block) or `<root>/pods/` (filesystem), restricted to appendix templates/mappings. Reject
@@ -80,7 +82,14 @@ Approved 2026-11-13; not implemented. [Proposal](adr-proposal.md), [initializati
 - Replace `IsMountPoint` as the decision API with `Inspect(target)` returning all matching
   mountinfo entries and their topology, mount ID, root, filesystem, source, VFS/super options
   and stat identity. Strictly parse the mountinfo separator/escapes and reject malformed or
-  stacked entries. Source strings are diagnostic; compare device lifetime and mounted root.
+  stacked entries (a device-use snapshot refuses only hidden mounts that may be uses,
+  decisions 79-U5a-R1-3, and an exclusive holder of the device no attributed filesystem use
+  explains, 79-U5a-R2-1). That holder error means "in use by something not attributed":
+  U6/U7 treat it as in use (a refusal, never a silent retry loop or a reason to proceed) and
+  rely on an all-clear snapshot only where no workload should hold the device (before
+  attach/format, unstage after unpublish; 79-U5a-R3-2). Source strings are diagnostic; compare device lifetime and
+  mounted root. Callers hold a per-volume exclusion across a snapshot and the action it
+  authorizes (79-U5a-R2-5).
   For block bind mounts, mountinfo's device may be devtmpfs: stat the bound node and compare
   its `rdev` and device diskseq. For filesystem binds compare stage filesystem, root and inode.
 - Before device/probe/format, scan all path records for this volume/device, including preparing

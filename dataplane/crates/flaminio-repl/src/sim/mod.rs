@@ -21,6 +21,7 @@
 
 pub mod check;
 pub mod create_recovery;
+pub mod initialization;
 pub mod lease_clock;
 #[cfg(test)]
 mod permanent_delete;

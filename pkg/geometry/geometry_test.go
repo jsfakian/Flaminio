@@ -68,10 +68,50 @@ func TestMetadataBoundInputs(t *testing.T) {
 		n     uint64
 		r     uint32
 		bound uint64
-	}{{5137, 1, 4193840}, {3881, 2, 4193528}, {3119, 3, 4193984}, {2607, 4, 4194104}, {2239, 5, 4193456}} {
+	}{{5136, 1, 4194048}, {3880, 2, 4193472}, {3118, 3, 4193664}, {2606, 4, 4193520}, {2238, 5, 4192608}} {
 		b, e := MetadataBound(x.n, x.r)
 		if e != nil || b != x.bound {
 			t.Errorf("bound N=%d R=%d: %d,%v want %d", x.n, x.r, b, e, x.bound)
+		}
+	}
+}
+
+func TestInitializationBudgetBoundariesAtEveryChunkSize(t *testing.T) {
+	for _, x := range []struct {
+		r                   uint32
+		n, one, bound, next uint64
+	}{
+		{1, 5136, 3888, 4194048, 4194864},
+		{2, 3880, 4152, 4193472, 4194552},
+		{3, 3118, 4416, 4193664, 4195008},
+		{4, 2606, 4680, 4193520, 4195128},
+		{5, 2238, 4944, 4192608, 4194480},
+	} {
+		for _, pair := range [][2]uint64{{1, x.one}, {x.n, x.bound}, {x.n + 1, x.next}} {
+			if b, err := MetadataBound(pair[0], x.r); err != nil || b != pair[1] {
+				t.Fatalf("RF%d N%d bound%d %v, want%d", x.r, pair[0], b, err, pair[1])
+			}
+		}
+		if x.bound > 4194304 || x.next <= 4194304 {
+			t.Fatal("independent cap table is invalid")
+		}
+		for power := 20; power <= 30; power++ {
+			chunk := uint64(1) << power
+			for _, minISR := range []uint32{1, x.r} {
+				if n, err := Admit(x.n*chunk, chunk, x.r, minISR); err != nil || n != x.n {
+					t.Fatalf("RF%d power%d cap: %d %v", x.r, power, n, err)
+				}
+				if n, err := Admit((x.n+1)*chunk, chunk, x.r, minISR); err == nil || n != 0 {
+					t.Fatalf("RF%d prior max accepted: %d %v", x.r, n, err)
+				}
+			}
+			if n, err := Scalar((x.n+1)*chunk, chunk); err != nil || n != x.n+1 {
+				t.Fatal("metadata budget narrowed scalar/Hello geometry")
+			}
+			shape, err := Scalar(65536*chunk, chunk)
+			if err != nil || shape != 65536 {
+				t.Fatalf("scalar max changed: %d %v", shape, err)
+			}
 		}
 	}
 }

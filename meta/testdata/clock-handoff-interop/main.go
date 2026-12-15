@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,11 +28,12 @@ import (
 func run() error {
 	dir := flag.String("dir", "", "private fixture directory")
 	call := flag.String("call", "", "test-only Attach JSON")
+	rpc := flag.String("rpc", "attach", "test-only fixed RPC selector: attach, prepare, reserve, get, start, finish")
 	actor := flag.String("actor", "own_agent", "mTLS identity")
 	addr := flag.String("addr", "", "fixture address")
 	flag.Parse()
 	if *call != "" {
-		return invoke(*dir, *addr, *actor, *call)
+		return invoke(*dir, *addr, *actor, *rpc, *call)
 	}
 	if *dir == "" {
 		return fmt.Errorf("dir required")
@@ -129,6 +131,25 @@ func run() error {
 			return e
 		}
 	}
+	// Fresh authority is a fixture seed, not proof of CreateVolume atomicity. Transitions,
+	// caller authorization and all credential issuance below use the production service.
+	for i, id := range []string{"init-u4-complete", "init-u4-reserved-restart", "init-u4-started-restart"} {
+		ids = append(ids, id)
+		spec := domain.CreateSpecFrom(domain.Spec{ID: id, SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinISR: 1})
+		spec.UseProfile = domain.UseProfileExt4
+		u, e := domain.InitialUse(domain.UseProfileExt4, domain.UseNewEmptyVolume)
+		if e != nil {
+			return e
+		}
+		h := domain.Header{ID: id, SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinISR: 1, Epoch: 10, FirstEpoch: 1, Target: "fl-a", CreateOperation: fmt.Sprintf("%032x", 1000+i), CreateSpec: &spec, Use: &u}
+		if e = put("/flaminio/v1/volumes/"+id, h); e != nil {
+			return e
+		}
+		// No local replica on the initializing node: nonce checks cannot hide behind its fence.
+		if e = put("/flaminio/v1/chunks/"+id+"/00000000", domain.Chunk{Replicas: []string{"fl-b"}, ISR: []string{"fl-b"}}); e != nil {
+			return e
+		}
+	}
 	svc := service.New(store, service.Options{TrustDomain: "lab", TokenKey: key})
 	files := pki.Files{Cert: filepath.Join(*dir, "server.crt"), Key: filepath.Join(*dir, "server.key"), CA: filepath.Join(*dir, "ca.crt")}
 	tls, e := files.ServerConfig()
@@ -161,13 +182,60 @@ func run() error {
 	snapshot()
 	interceptor := func(c context.Context, r any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 		defer snapshot()
-		return svc.Authorize(c, r, info, func(c context.Context, r any) (any, error) {
+		// Independent effect observer: inspect actual ordinary response bytes and the
+		// pre-call persisted state; do not invoke the admission predicate or engine gate.
+		var observed struct {
+			Volume string `json:"volume"`
+			State  uint8  `json:"state"`
+			Issued bool   `json:"issued"`
+		}
+		if request, ok := r.(*metav1.AttachRequest); ok {
+			observed.Volume = request.Volume
+			entry, found, err := store.Get(c, "/flaminio/v1/volumes/"+request.Volume)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				var raw struct {
+					Use struct {
+						State uint8 `json:"state"`
+					} `json:"use"`
+				}
+				if err = json.Unmarshal(entry.Value, &raw); err != nil {
+					return nil, err
+				}
+				observed.State = raw.Use.State
+			}
+		}
+		out, err := svc.Authorize(c, r, info, func(c context.Context, r any) (any, error) {
 			b, _ := os.ReadFile(filepath.Join(*dir, "available"))
 			if string(b) == "0" {
 				return nil, status.Error(codes.Unavailable, "fixture metadata outage")
 			}
 			return h(c, r)
 		})
+		if observed.Volume != "" {
+			if response, ok := out.(*metav1.AttachResponse); ok && response != nil {
+				observed.Issued = len(response.Token) > 0 || len(response.TargetHandoff) > 0
+			}
+			b, marshalErr := json.Marshal(observed)
+			if marshalErr != nil {
+				panic(marshalErr)
+			}
+			mu.Lock()
+			file, openErr := os.OpenFile(filepath.Join(*dir, "issuance.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if openErr != nil {
+				panic(openErr)
+			}
+			if _, openErr = file.Write(append(b, '\n')); openErr != nil {
+				panic(openErr)
+			}
+			if openErr = file.Close(); openErr != nil {
+				panic(openErr)
+			}
+			mu.Unlock()
+		}
+		return out, err
 	}
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(tls)), grpc.UnaryInterceptor(interceptor))
 	metav1.RegisterMetadataServiceServer(server, svc)
@@ -180,7 +248,7 @@ func run() error {
 	}
 	return server.Serve(lis)
 }
-func invoke(dir, addr, actor, raw string) error {
+func invoke(dir, addr, actor, rpc, raw string) error {
 	identity := actor
 	if actor == "anonymous" {
 		identity = "reader"
@@ -198,13 +266,41 @@ func invoke(dir, addr, actor, raw string) error {
 		return e
 	}
 	defer conn.Close()
-	var request metav1.AttachRequest
-	if e = json.Unmarshal([]byte(raw), &request); e != nil {
-		return e
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	response, e := metav1.NewMetadataServiceClient(conn).Attach(ctx, &request)
+	client := metav1.NewMetadataServiceClient(conn)
+	var response proto.Message
+	switch rpc {
+	case "attach":
+		var request metav1.AttachRequest
+		if e = json.Unmarshal([]byte(raw), &request); e != nil {
+			return e
+		}
+		response, e = client.Attach(ctx, &request)
+	case "prepare":
+		var request metav1.PrepareVolumeUseRequest
+		if e = json.Unmarshal([]byte(raw), &request); e != nil {
+			return e
+		}
+		response, e = client.PrepareVolumeUse(ctx, &request)
+	case "reserve", "get", "start", "finish":
+		var request metav1.InitializationRequest
+		if e = json.Unmarshal([]byte(raw), &request); e != nil {
+			return e
+		}
+		switch rpc {
+		case "reserve":
+			response, e = client.ReserveInitialization(ctx, &request)
+		case "get":
+			response, e = client.GetInitialization(ctx, &request)
+		case "start":
+			response, e = client.StartInitialization(ctx, &request)
+		case "finish":
+			response, e = client.FinishInitialization(ctx, &request)
+		}
+	default:
+		return fmt.Errorf("unsupported test RPC")
+	}
 	if e != nil {
 		return e
 	}

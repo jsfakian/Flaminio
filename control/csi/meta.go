@@ -133,6 +133,38 @@ func (m *Meta) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.Att
 	})
 }
 
+func (m *Meta) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeUseRequest) (*metav1.VolumeResponse, error) {
+	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.VolumeResponse, error) {
+		return c.PrepareVolumeUse(ctx, r)
+	})
+}
+
+func (m *Meta) ReserveInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
+	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.InitializationResponse, error) {
+		return c.ReserveInitialization(ctx, r)
+	})
+}
+
+func (m *Meta) GetInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
+	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.InitializationResponse, error) {
+		return c.GetInitialization(ctx, r)
+	})
+}
+
+func (m *Meta) StartInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
+	// An unknown Start outcome consumes automatic recovery. Dispatch once to the last
+	// preferred endpoint; replaying it elsewhere must never recover formatting permission.
+	actx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	defer cancel()
+	return m.clients[int(m.preferred.Load())].StartInitialization(actx, r)
+}
+
+func (m *Meta) FinishInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.VolumeResponse, error) {
+	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.VolumeResponse, error) {
+		return c.FinishInitialization(ctx, r)
+	})
+}
+
 func (m *Meta) ListNodes(ctx context.Context) ([]*metav1.Node, error) {
 	r, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.ListNodesResponse, error) {
 		return c.ListNodes(ctx, &metav1.ListNodesRequest{})

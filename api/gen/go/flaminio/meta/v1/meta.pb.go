@@ -30,6 +30,117 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type UseProfile int32
+
+const (
+	// Unknown is an operational legacy state in the frozen contract, not an omitted enum.
+	// buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+	UseProfile_USE_PROFILE_UNKNOWN UseProfile = 0
+	UseProfile_USE_PROFILE_RAW     UseProfile = 1
+	UseProfile_USE_PROFILE_EXT4    UseProfile = 2
+)
+
+// Enum value maps for UseProfile.
+var (
+	UseProfile_name = map[int32]string{
+		0: "USE_PROFILE_UNKNOWN",
+		1: "USE_PROFILE_RAW",
+		2: "USE_PROFILE_EXT4",
+	}
+	UseProfile_value = map[string]int32{
+		"USE_PROFILE_UNKNOWN": 0,
+		"USE_PROFILE_RAW":     1,
+		"USE_PROFILE_EXT4":    2,
+	}
+)
+
+func (x UseProfile) Enum() *UseProfile {
+	p := new(UseProfile)
+	*p = x
+	return p
+}
+
+func (x UseProfile) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (UseProfile) Descriptor() protoreflect.EnumDescriptor {
+	return file_flaminio_meta_v1_meta_proto_enumTypes[0].Descriptor()
+}
+
+func (UseProfile) Type() protoreflect.EnumType {
+	return &file_flaminio_meta_v1_meta_proto_enumTypes[0]
+}
+
+func (x UseProfile) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use UseProfile.Descriptor instead.
+func (UseProfile) EnumDescriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{0}
+}
+
+type InitializationPhase int32
+
+const (
+	// Unknown must remain the zero legacy state, never fresh initialization evidence.
+	// buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+	InitializationPhase_INITIALIZATION_PHASE_UNKNOWN    InitializationPhase = 0
+	InitializationPhase_INITIALIZATION_PHASE_SEALED_RAW InitializationPhase = 1
+	InitializationPhase_INITIALIZATION_PHASE_FRESH_FS   InitializationPhase = 2
+	InitializationPhase_INITIALIZATION_PHASE_RESERVED   InitializationPhase = 3
+	InitializationPhase_INITIALIZATION_PHASE_STARTED    InitializationPhase = 4
+	InitializationPhase_INITIALIZATION_PHASE_READY_FS   InitializationPhase = 5
+)
+
+// Enum value maps for InitializationPhase.
+var (
+	InitializationPhase_name = map[int32]string{
+		0: "INITIALIZATION_PHASE_UNKNOWN",
+		1: "INITIALIZATION_PHASE_SEALED_RAW",
+		2: "INITIALIZATION_PHASE_FRESH_FS",
+		3: "INITIALIZATION_PHASE_RESERVED",
+		4: "INITIALIZATION_PHASE_STARTED",
+		5: "INITIALIZATION_PHASE_READY_FS",
+	}
+	InitializationPhase_value = map[string]int32{
+		"INITIALIZATION_PHASE_UNKNOWN":    0,
+		"INITIALIZATION_PHASE_SEALED_RAW": 1,
+		"INITIALIZATION_PHASE_FRESH_FS":   2,
+		"INITIALIZATION_PHASE_RESERVED":   3,
+		"INITIALIZATION_PHASE_STARTED":    4,
+		"INITIALIZATION_PHASE_READY_FS":   5,
+	}
+)
+
+func (x InitializationPhase) Enum() *InitializationPhase {
+	p := new(InitializationPhase)
+	*p = x
+	return p
+}
+
+func (x InitializationPhase) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (InitializationPhase) Descriptor() protoreflect.EnumDescriptor {
+	return file_flaminio_meta_v1_meta_proto_enumTypes[1].Descriptor()
+}
+
+func (InitializationPhase) Type() protoreflect.EnumType {
+	return &file_flaminio_meta_v1_meta_proto_enumTypes[1]
+}
+
+func (x InitializationPhase) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use InitializationPhase.Descriptor instead.
+func (InitializationPhase) EnumDescriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{1}
+}
+
 type Node struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -660,6 +771,90 @@ func (x *ChunkMeta) GetMovingTo() string {
 	return ""
 }
 
+type InitializationState struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	State            InitializationPhase    `protobuf:"varint,1,opt,name=state,proto3,enum=flaminio.meta.v1.InitializationPhase" json:"state,omitempty"`
+	Operation        string                 `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Node             string                 `protobuf:"bytes,3,opt,name=node,proto3" json:"node,omitempty"`
+	Epoch            uint64                 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	FirstEpoch       uint64                 `protobuf:"varint,5,opt,name=first_epoch,json=firstEpoch,proto3" json:"first_epoch,omitempty"`
+	EffectiveProfile UseProfile             `protobuf:"varint,6,opt,name=effective_profile,json=effectiveProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"effective_profile,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *InitializationState) Reset() {
+	*x = InitializationState{}
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InitializationState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InitializationState) ProtoMessage() {}
+
+func (x *InitializationState) ProtoReflect() protoreflect.Message {
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InitializationState.ProtoReflect.Descriptor instead.
+func (*InitializationState) Descriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *InitializationState) GetState() InitializationPhase {
+	if x != nil {
+		return x.State
+	}
+	return InitializationPhase_INITIALIZATION_PHASE_UNKNOWN
+}
+
+func (x *InitializationState) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *InitializationState) GetNode() string {
+	if x != nil {
+		return x.Node
+	}
+	return ""
+}
+
+func (x *InitializationState) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *InitializationState) GetFirstEpoch() uint64 {
+	if x != nil {
+		return x.FirstEpoch
+	}
+	return 0
+}
+
+func (x *InitializationState) GetEffectiveProfile() UseProfile {
+	if x != nil {
+		return x.EffectiveProfile
+	}
+	return UseProfile_USE_PROFILE_UNKNOWN
+}
+
 type Volume struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -669,15 +864,18 @@ type Volume struct {
 	MinIsr     uint32                 `protobuf:"varint,5,opt,name=min_isr,json=minIsr,proto3" json:"min_isr,omitempty"`
 	Epoch      uint64                 `protobuf:"varint,6,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	// Node of the current target; empty if never attached.
-	Target        string       `protobuf:"bytes,7,opt,name=target,proto3" json:"target,omitempty"`
-	Chunks        []*ChunkMeta `protobuf:"bytes,8,rep,name=chunks,proto3" json:"chunks,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Target string       `protobuf:"bytes,7,opt,name=target,proto3" json:"target,omitempty"`
+	Chunks []*ChunkMeta `protobuf:"bytes,8,rep,name=chunks,proto3" json:"chunks,omitempty"`
+	// Immutable canonical creation identity, distinct from subsequently sealed effective use.
+	UseProfile     UseProfile           `protobuf:"varint,9,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
+	Initialization *InitializationState `protobuf:"bytes,10,opt,name=initialization,proto3" json:"initialization,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Volume) Reset() {
 	*x = Volume{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[12]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -689,7 +887,7 @@ func (x *Volume) String() string {
 func (*Volume) ProtoMessage() {}
 
 func (x *Volume) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[12]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -702,7 +900,7 @@ func (x *Volume) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Volume.ProtoReflect.Descriptor instead.
 func (*Volume) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{12}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Volume) GetId() string {
@@ -761,6 +959,20 @@ func (x *Volume) GetChunks() []*ChunkMeta {
 	return nil
 }
 
+func (x *Volume) GetUseProfile() UseProfile {
+	if x != nil {
+		return x.UseProfile
+	}
+	return UseProfile_USE_PROFILE_UNKNOWN
+}
+
+func (x *Volume) GetInitialization() *InitializationState {
+	if x != nil {
+		return x.Initialization
+	}
+	return nil
+}
+
 type CreateVolumeRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -776,13 +988,15 @@ type CreateVolumeRequest struct {
 	FailureDomain string `protobuf:"bytes,7,opt,name=failure_domain,json=failureDomain,proto3" json:"failure_domain,omitempty"`
 	// "strict" (default) refuses if the topology is short; "bestEffort" falls back a level.
 	FailureDomainPolicy string `protobuf:"bytes,8,opt,name=failure_domain_policy,json=failureDomainPolicy,proto3" json:"failure_domain_policy,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Only genuinely new explicit filesystem creation grants first initialization.
+	UseProfile    UseProfile `protobuf:"varint,9,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateVolumeRequest) Reset() {
 	*x = CreateVolumeRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[13]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -794,7 +1008,7 @@ func (x *CreateVolumeRequest) String() string {
 func (*CreateVolumeRequest) ProtoMessage() {}
 
 func (x *CreateVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[13]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -807,7 +1021,7 @@ func (x *CreateVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateVolumeRequest.ProtoReflect.Descriptor instead.
 func (*CreateVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{13}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *CreateVolumeRequest) GetId() string {
@@ -866,6 +1080,13 @@ func (x *CreateVolumeRequest) GetFailureDomainPolicy() string {
 	return ""
 }
 
+func (x *CreateVolumeRequest) GetUseProfile() UseProfile {
+	if x != nil {
+		return x.UseProfile
+	}
+	return UseProfile_USE_PROFILE_UNKNOWN
+}
+
 type CreateVolumeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Volume        *Volume                `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
@@ -875,7 +1096,7 @@ type CreateVolumeResponse struct {
 
 func (x *CreateVolumeResponse) Reset() {
 	*x = CreateVolumeResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[14]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -887,7 +1108,7 @@ func (x *CreateVolumeResponse) String() string {
 func (*CreateVolumeResponse) ProtoMessage() {}
 
 func (x *CreateVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[14]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -900,7 +1121,7 @@ func (x *CreateVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateVolumeResponse.ProtoReflect.Descriptor instead.
 func (*CreateVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{14}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CreateVolumeResponse) GetVolume() *Volume {
@@ -921,7 +1142,7 @@ type CheckCreateVolumeRequest struct {
 
 func (x *CheckCreateVolumeRequest) Reset() {
 	*x = CheckCreateVolumeRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[15]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -933,7 +1154,7 @@ func (x *CheckCreateVolumeRequest) String() string {
 func (*CheckCreateVolumeRequest) ProtoMessage() {}
 
 func (x *CheckCreateVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[15]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -946,7 +1167,7 @@ func (x *CheckCreateVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckCreateVolumeRequest.ProtoReflect.Descriptor instead.
 func (*CheckCreateVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{15}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CheckCreateVolumeRequest) GetDesired() *CreateVolumeRequest {
@@ -981,7 +1202,7 @@ type CheckCreateVolumeResponse struct {
 
 func (x *CheckCreateVolumeResponse) Reset() {
 	*x = CheckCreateVolumeResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[16]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -993,7 +1214,7 @@ func (x *CheckCreateVolumeResponse) String() string {
 func (*CheckCreateVolumeResponse) ProtoMessage() {}
 
 func (x *CheckCreateVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[16]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1006,7 +1227,7 @@ func (x *CheckCreateVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckCreateVolumeResponse.ProtoReflect.Descriptor instead.
 func (*CheckCreateVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{16}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *CheckCreateVolumeResponse) GetVolume() *Volume {
@@ -1032,7 +1253,7 @@ type GetVolumeRequest struct {
 
 func (x *GetVolumeRequest) Reset() {
 	*x = GetVolumeRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[17]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1044,7 +1265,7 @@ func (x *GetVolumeRequest) String() string {
 func (*GetVolumeRequest) ProtoMessage() {}
 
 func (x *GetVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[17]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1057,7 +1278,7 @@ func (x *GetVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVolumeRequest.ProtoReflect.Descriptor instead.
 func (*GetVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{17}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *GetVolumeRequest) GetId() string {
@@ -1076,7 +1297,7 @@ type GetVolumeResponse struct {
 
 func (x *GetVolumeResponse) Reset() {
 	*x = GetVolumeResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[18]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1088,7 +1309,7 @@ func (x *GetVolumeResponse) String() string {
 func (*GetVolumeResponse) ProtoMessage() {}
 
 func (x *GetVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[18]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1101,7 +1322,7 @@ func (x *GetVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVolumeResponse.ProtoReflect.Descriptor instead.
 func (*GetVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{18}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *GetVolumeResponse) GetVolume() *Volume {
@@ -1119,7 +1340,7 @@ type ListVolumesRequest struct {
 
 func (x *ListVolumesRequest) Reset() {
 	*x = ListVolumesRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[19]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1131,7 +1352,7 @@ func (x *ListVolumesRequest) String() string {
 func (*ListVolumesRequest) ProtoMessage() {}
 
 func (x *ListVolumesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[19]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1144,7 +1365,7 @@ func (x *ListVolumesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListVolumesRequest.ProtoReflect.Descriptor instead.
 func (*ListVolumesRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{19}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{20}
 }
 
 type ListVolumesResponse struct {
@@ -1156,7 +1377,7 @@ type ListVolumesResponse struct {
 
 func (x *ListVolumesResponse) Reset() {
 	*x = ListVolumesResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[20]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1168,7 +1389,7 @@ func (x *ListVolumesResponse) String() string {
 func (*ListVolumesResponse) ProtoMessage() {}
 
 func (x *ListVolumesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[20]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1181,7 +1402,7 @@ func (x *ListVolumesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListVolumesResponse.ProtoReflect.Descriptor instead.
 func (*ListVolumesResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{20}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ListVolumesResponse) GetIds() []string {
@@ -1200,7 +1421,7 @@ type DeleteVolumeRequest struct {
 
 func (x *DeleteVolumeRequest) Reset() {
 	*x = DeleteVolumeRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[21]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1212,7 +1433,7 @@ func (x *DeleteVolumeRequest) String() string {
 func (*DeleteVolumeRequest) ProtoMessage() {}
 
 func (x *DeleteVolumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[21]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1225,7 +1446,7 @@ func (x *DeleteVolumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteVolumeRequest.ProtoReflect.Descriptor instead.
 func (*DeleteVolumeRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{21}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeleteVolumeRequest) GetId() string {
@@ -1243,7 +1464,7 @@ type DeleteVolumeResponse struct {
 
 func (x *DeleteVolumeResponse) Reset() {
 	*x = DeleteVolumeResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[22]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1255,7 +1476,7 @@ func (x *DeleteVolumeResponse) String() string {
 func (*DeleteVolumeResponse) ProtoMessage() {}
 
 func (x *DeleteVolumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[22]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1268,7 +1489,7 @@ func (x *DeleteVolumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteVolumeResponse.ProtoReflect.Descriptor instead.
 func (*DeleteVolumeResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{22}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{23}
 }
 
 type Tombstone struct {
@@ -1285,7 +1506,7 @@ type Tombstone struct {
 
 func (x *Tombstone) Reset() {
 	*x = Tombstone{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[23]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1297,7 +1518,7 @@ func (x *Tombstone) String() string {
 func (*Tombstone) ProtoMessage() {}
 
 func (x *Tombstone) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[23]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1310,7 +1531,7 @@ func (x *Tombstone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Tombstone.ProtoReflect.Descriptor instead.
 func (*Tombstone) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{23}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *Tombstone) GetVolume() string {
@@ -1343,7 +1564,7 @@ type ListTombstonesRequest struct {
 
 func (x *ListTombstonesRequest) Reset() {
 	*x = ListTombstonesRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[24]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1355,7 +1576,7 @@ func (x *ListTombstonesRequest) String() string {
 func (*ListTombstonesRequest) ProtoMessage() {}
 
 func (x *ListTombstonesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[24]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1368,7 +1589,7 @@ func (x *ListTombstonesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTombstonesRequest.ProtoReflect.Descriptor instead.
 func (*ListTombstonesRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{24}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ListTombstonesRequest) GetNode() string {
@@ -1388,7 +1609,7 @@ type ListTombstonesResponse struct {
 
 func (x *ListTombstonesResponse) Reset() {
 	*x = ListTombstonesResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[25]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1400,7 +1621,7 @@ func (x *ListTombstonesResponse) String() string {
 func (*ListTombstonesResponse) ProtoMessage() {}
 
 func (x *ListTombstonesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[25]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1413,7 +1634,7 @@ func (x *ListTombstonesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTombstonesResponse.ProtoReflect.Descriptor instead.
 func (*ListTombstonesResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{25}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ListTombstonesResponse) GetTombstones() []*Tombstone {
@@ -1433,7 +1654,7 @@ type ConfirmDeletionRequest struct {
 
 func (x *ConfirmDeletionRequest) Reset() {
 	*x = ConfirmDeletionRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[26]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1445,7 +1666,7 @@ func (x *ConfirmDeletionRequest) String() string {
 func (*ConfirmDeletionRequest) ProtoMessage() {}
 
 func (x *ConfirmDeletionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[26]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1458,7 +1679,7 @@ func (x *ConfirmDeletionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfirmDeletionRequest.ProtoReflect.Descriptor instead.
 func (*ConfirmDeletionRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{26}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ConfirmDeletionRequest) GetVolume() string {
@@ -1483,7 +1704,7 @@ type ConfirmDeletionResponse struct {
 
 func (x *ConfirmDeletionResponse) Reset() {
 	*x = ConfirmDeletionResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[27]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1495,7 +1716,7 @@ func (x *ConfirmDeletionResponse) String() string {
 func (*ConfirmDeletionResponse) ProtoMessage() {}
 
 func (x *ConfirmDeletionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[27]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1508,7 +1729,7 @@ func (x *ConfirmDeletionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfirmDeletionResponse.ProtoReflect.Descriptor instead.
 func (*ConfirmDeletionResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{27}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{28}
 }
 
 type AttachRequest struct {
@@ -1523,7 +1744,8 @@ type AttachRequest struct {
 	// a volume from another node. A target never restarts under the epoch it had: replicas order
 	// a target's sessions by epoch and session number, and a new process numbers from 1 again.
 	OnlyIfTarget bool `protobuf:"varint,4,opt,name=only_if_target,json=onlyIfTarget,proto3" json:"only_if_target,omitempty"`
-	// Field 5 is left for the initialization use profile (#79).
+	// Unknown/omitted means raw admission, never initialization authority.
+	UseProfile UseProfile `protobuf:"varint,5,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
 	// Bind this new-epoch Attach to the target daemon's current process challenge. Empty keeps
 	// legacy semantics; otherwise exactly 32 bytes, not all zero. Incompatible with unless_target.
 	TargetNonce   []byte `protobuf:"bytes,6,opt,name=target_nonce,json=targetNonce,proto3" json:"target_nonce,omitempty"`
@@ -1533,7 +1755,7 @@ type AttachRequest struct {
 
 func (x *AttachRequest) Reset() {
 	*x = AttachRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[28]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1545,7 +1767,7 @@ func (x *AttachRequest) String() string {
 func (*AttachRequest) ProtoMessage() {}
 
 func (x *AttachRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[28]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1558,7 +1780,7 @@ func (x *AttachRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttachRequest.ProtoReflect.Descriptor instead.
 func (*AttachRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{28}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *AttachRequest) GetVolume() string {
@@ -1589,6 +1811,13 @@ func (x *AttachRequest) GetOnlyIfTarget() bool {
 	return false
 }
 
+func (x *AttachRequest) GetUseProfile() UseProfile {
+	if x != nil {
+		return x.UseProfile
+	}
+	return UseProfile_USE_PROFILE_UNKNOWN
+}
+
 func (x *AttachRequest) GetTargetNonce() []byte {
 	if x != nil {
 		return x.TargetNonce
@@ -1611,7 +1840,7 @@ type AttachResponse struct {
 
 func (x *AttachResponse) Reset() {
 	*x = AttachResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[29]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1623,7 +1852,7 @@ func (x *AttachResponse) String() string {
 func (*AttachResponse) ProtoMessage() {}
 
 func (x *AttachResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[29]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1636,7 +1865,7 @@ func (x *AttachResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AttachResponse.ProtoReflect.Descriptor instead.
 func (*AttachResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{29}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *AttachResponse) GetVolume() *Volume {
@@ -1660,6 +1889,334 @@ func (x *AttachResponse) GetTargetHandoff() []byte {
 	return nil
 }
 
+type PrepareVolumeUseRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Volume        string                 `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
+	Node          string                 `protobuf:"bytes,2,opt,name=node,proto3" json:"node,omitempty"`
+	FirstEpoch    uint64                 `protobuf:"varint,3,opt,name=first_epoch,json=firstEpoch,proto3" json:"first_epoch,omitempty"`
+	Profile       UseProfile             `protobuf:"varint,4,opt,name=profile,proto3,enum=flaminio.meta.v1.UseProfile" json:"profile,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrepareVolumeUseRequest) Reset() {
+	*x = PrepareVolumeUseRequest{}
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrepareVolumeUseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrepareVolumeUseRequest) ProtoMessage() {}
+
+func (x *PrepareVolumeUseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrepareVolumeUseRequest.ProtoReflect.Descriptor instead.
+func (*PrepareVolumeUseRequest) Descriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *PrepareVolumeUseRequest) GetVolume() string {
+	if x != nil {
+		return x.Volume
+	}
+	return ""
+}
+
+func (x *PrepareVolumeUseRequest) GetNode() string {
+	if x != nil {
+		return x.Node
+	}
+	return ""
+}
+
+func (x *PrepareVolumeUseRequest) GetFirstEpoch() uint64 {
+	if x != nil {
+		return x.FirstEpoch
+	}
+	return 0
+}
+
+func (x *PrepareVolumeUseRequest) GetProfile() UseProfile {
+	if x != nil {
+		return x.Profile
+	}
+	return UseProfile_USE_PROFILE_UNKNOWN
+}
+
+type VolumeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Volume        *Volume                `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VolumeResponse) Reset() {
+	*x = VolumeResponse{}
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeResponse) ProtoMessage() {}
+
+func (x *VolumeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeResponse.ProtoReflect.Descriptor instead.
+func (*VolumeResponse) Descriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *VolumeResponse) GetVolume() *Volume {
+	if x != nil {
+		return x.Volume
+	}
+	return nil
+}
+
+type InitializationRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Volume     string                 `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
+	FirstEpoch uint64                 `protobuf:"varint,2,opt,name=first_epoch,json=firstEpoch,proto3" json:"first_epoch,omitempty"`
+	// Canonical lowercase UUIDv4; bounded and validated before metadata reads.
+	Operation string `protobuf:"bytes,3,opt,name=operation,proto3" json:"operation,omitempty"`
+	Node      string `protobuf:"bytes,4,opt,name=node,proto3" json:"node,omitempty"`
+	// Get alone accepts zero to recover the exact operation after a lost Reserve response.
+	ExpectedEpoch uint64 `protobuf:"varint,5,opt,name=expected_epoch,json=expectedEpoch,proto3" json:"expected_epoch,omitempty"`
+	// Exactly 32 nonzero-as-a-whole bytes for mutations. Get may omit it.
+	TargetNonce   []byte `protobuf:"bytes,6,opt,name=target_nonce,json=targetNonce,proto3" json:"target_nonce,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InitializationRequest) Reset() {
+	*x = InitializationRequest{}
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InitializationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InitializationRequest) ProtoMessage() {}
+
+func (x *InitializationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InitializationRequest.ProtoReflect.Descriptor instead.
+func (*InitializationRequest) Descriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *InitializationRequest) GetVolume() string {
+	if x != nil {
+		return x.Volume
+	}
+	return ""
+}
+
+func (x *InitializationRequest) GetFirstEpoch() uint64 {
+	if x != nil {
+		return x.FirstEpoch
+	}
+	return 0
+}
+
+func (x *InitializationRequest) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *InitializationRequest) GetNode() string {
+	if x != nil {
+		return x.Node
+	}
+	return ""
+}
+
+func (x *InitializationRequest) GetExpectedEpoch() uint64 {
+	if x != nil {
+		return x.ExpectedEpoch
+	}
+	return 0
+}
+
+func (x *InitializationRequest) GetTargetNonce() []byte {
+	if x != nil {
+		return x.TargetNonce
+	}
+	return nil
+}
+
+type InitializationResponse struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Volume    *Volume                `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
+	Operation string                 `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Epoch     uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	// Only Reserve or exact same-process Reserved recovery returns credentials; never Get.
+	Credentials   *InitializationCredentials `protobuf:"bytes,4,opt,name=credentials,proto3" json:"credentials,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InitializationResponse) Reset() {
+	*x = InitializationResponse{}
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InitializationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InitializationResponse) ProtoMessage() {}
+
+func (x *InitializationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InitializationResponse.ProtoReflect.Descriptor instead.
+func (*InitializationResponse) Descriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *InitializationResponse) GetVolume() *Volume {
+	if x != nil {
+		return x.Volume
+	}
+	return nil
+}
+
+func (x *InitializationResponse) GetOperation() string {
+	if x != nil {
+		return x.Operation
+	}
+	return ""
+}
+
+func (x *InitializationResponse) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *InitializationResponse) GetCredentials() *InitializationCredentials {
+	if x != nil {
+		return x.Credentials
+	}
+	return nil
+}
+
+type InitializationCredentials struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	ReplicaToken      []byte                 `protobuf:"bytes,1,opt,name=replica_token,json=replicaToken,proto3" json:"replica_token,omitempty"`
+	InitializerTicket []byte                 `protobuf:"bytes,2,opt,name=initializer_ticket,json=initializerTicket,proto3" json:"initializer_ticket,omitempty"`
+	TargetHandoff     []byte                 `protobuf:"bytes,3,opt,name=target_handoff,json=targetHandoff,proto3" json:"target_handoff,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *InitializationCredentials) Reset() {
+	*x = InitializationCredentials{}
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InitializationCredentials) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InitializationCredentials) ProtoMessage() {}
+
+func (x *InitializationCredentials) ProtoReflect() protoreflect.Message {
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InitializationCredentials.ProtoReflect.Descriptor instead.
+func (*InitializationCredentials) Descriptor() ([]byte, []int) {
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *InitializationCredentials) GetReplicaToken() []byte {
+	if x != nil {
+		return x.ReplicaToken
+	}
+	return nil
+}
+
+func (x *InitializationCredentials) GetInitializerTicket() []byte {
+	if x != nil {
+		return x.InitializerTicket
+	}
+	return nil
+}
+
+func (x *InitializationCredentials) GetTargetHandoff() []byte {
+	if x != nil {
+		return x.TargetHandoff
+	}
+	return nil
+}
+
 type IsrChange struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	Chunk       uint32                 `protobuf:"varint,1,opt,name=chunk,proto3" json:"chunk,omitempty"`
@@ -1676,7 +2233,7 @@ type IsrChange struct {
 
 func (x *IsrChange) Reset() {
 	*x = IsrChange{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[30]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1688,7 +2245,7 @@ func (x *IsrChange) String() string {
 func (*IsrChange) ProtoMessage() {}
 
 func (x *IsrChange) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[30]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1701,7 +2258,7 @@ func (x *IsrChange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IsrChange.ProtoReflect.Descriptor instead.
 func (*IsrChange) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{30}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *IsrChange) GetChunk() uint32 {
@@ -1750,7 +2307,7 @@ type ChangeIsrRequest struct {
 
 func (x *ChangeIsrRequest) Reset() {
 	*x = ChangeIsrRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[31]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1762,7 +2319,7 @@ func (x *ChangeIsrRequest) String() string {
 func (*ChangeIsrRequest) ProtoMessage() {}
 
 func (x *ChangeIsrRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[31]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1775,7 +2332,7 @@ func (x *ChangeIsrRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeIsrRequest.ProtoReflect.Descriptor instead.
 func (*ChangeIsrRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{31}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ChangeIsrRequest) GetVolume() string {
@@ -1813,7 +2370,7 @@ type ChangeIsrResponse struct {
 
 func (x *ChangeIsrResponse) Reset() {
 	*x = ChangeIsrResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[32]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1825,7 +2382,7 @@ func (x *ChangeIsrResponse) String() string {
 func (*ChangeIsrResponse) ProtoMessage() {}
 
 func (x *ChangeIsrResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[32]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1838,7 +2395,7 @@ func (x *ChangeIsrResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeIsrResponse.ProtoReflect.Descriptor instead.
 func (*ChangeIsrResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{32}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ChangeIsrResponse) GetApplied() bool {
@@ -1874,7 +2431,7 @@ type MoveReplicaRequest struct {
 
 func (x *MoveReplicaRequest) Reset() {
 	*x = MoveReplicaRequest{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[33]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1886,7 +2443,7 @@ func (x *MoveReplicaRequest) String() string {
 func (*MoveReplicaRequest) ProtoMessage() {}
 
 func (x *MoveReplicaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[33]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1899,7 +2456,7 @@ func (x *MoveReplicaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveReplicaRequest.ProtoReflect.Descriptor instead.
 func (*MoveReplicaRequest) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{33}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *MoveReplicaRequest) GetVolume() string {
@@ -1941,7 +2498,7 @@ type MoveReplicaResponse struct {
 
 func (x *MoveReplicaResponse) Reset() {
 	*x = MoveReplicaResponse{}
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[34]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1953,7 +2510,7 @@ func (x *MoveReplicaResponse) String() string {
 func (*MoveReplicaResponse) ProtoMessage() {}
 
 func (x *MoveReplicaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[34]
+	mi := &file_flaminio_meta_v1_meta_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1966,7 +2523,7 @@ func (x *MoveReplicaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveReplicaResponse.ProtoReflect.Descriptor instead.
 func (*MoveReplicaResponse) Descriptor() ([]byte, []int) {
-	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{34}
+	return file_flaminio_meta_v1_meta_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *MoveReplicaResponse) GetApplied() bool {
@@ -2031,7 +2588,15 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\aisr_ver\x18\x03 \x01(\x04R\x06isrVer\x12\x1f\n" +
 	"\vmoving_from\x18\x04 \x01(\tR\n" +
 	"movingFrom\x12\x1b\n" +
-	"\tmoving_to\x18\x05 \x01(\tR\bmovingTo\"\xf0\x01\n" +
+	"\tmoving_to\x18\x05 \x01(\tR\bmovingTo\"\x86\x02\n" +
+	"\x13InitializationState\x12;\n" +
+	"\x05state\x18\x01 \x01(\x0e2%.flaminio.meta.v1.InitializationPhaseR\x05state\x12\x1c\n" +
+	"\toperation\x18\x02 \x01(\tR\toperation\x12\x12\n" +
+	"\x04node\x18\x03 \x01(\tR\x04node\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\x12\x1f\n" +
+	"\vfirst_epoch\x18\x05 \x01(\x04R\n" +
+	"firstEpoch\x12I\n" +
+	"\x11effective_profile\x18\x06 \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\x10effectiveProfile\"\xfe\x02\n" +
 	"\x06Volume\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -2042,7 +2607,11 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\amin_isr\x18\x05 \x01(\rR\x06minIsr\x12\x14\n" +
 	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\x12\x16\n" +
 	"\x06target\x18\a \x01(\tR\x06target\x123\n" +
-	"\x06chunks\x18\b \x03(\v2\x1b.flaminio.meta.v1.ChunkMetaR\x06chunks\"\x96\x02\n" +
+	"\x06chunks\x18\b \x03(\v2\x1b.flaminio.meta.v1.ChunkMetaR\x06chunks\x12=\n" +
+	"\vuse_profile\x18\t \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\n" +
+	"useProfile\x12M\n" +
+	"\x0einitialization\x18\n" +
+	" \x01(\v2%.flaminio.meta.v1.InitializationStateR\x0einitialization\"\xd5\x02\n" +
 	"\x13CreateVolumeRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -2054,7 +2623,9 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\vprefer_node\x18\x06 \x01(\tR\n" +
 	"preferNode\x12%\n" +
 	"\x0efailure_domain\x18\a \x01(\tR\rfailureDomain\x122\n" +
-	"\x15failure_domain_policy\x18\b \x01(\tR\x13failureDomainPolicy\"H\n" +
+	"\x15failure_domain_policy\x18\b \x01(\tR\x13failureDomainPolicy\x12=\n" +
+	"\vuse_profile\x18\t \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\n" +
+	"useProfile\"H\n" +
 	"\x14CreateVolumeResponse\x120\n" +
 	"\x06volume\x18\x01 \x01(\v2\x18.flaminio.meta.v1.VolumeR\x06volume\"\xa3\x01\n" +
 	"\x18CheckCreateVolumeRequest\x12?\n" +
@@ -2088,16 +2659,43 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\x16ConfirmDeletionRequest\x12\x16\n" +
 	"\x06volume\x18\x01 \x01(\tR\x06volume\x12\x12\n" +
 	"\x04node\x18\x02 \x01(\tR\x04node\"\x19\n" +
-	"\x17ConfirmDeletionResponse\"\xa9\x01\n" +
+	"\x17ConfirmDeletionResponse\"\xe8\x01\n" +
 	"\rAttachRequest\x12\x16\n" +
 	"\x06volume\x18\x01 \x01(\tR\x06volume\x12\x12\n" +
 	"\x04node\x18\x02 \x01(\tR\x04node\x12#\n" +
 	"\runless_target\x18\x03 \x01(\bR\funlessTarget\x12$\n" +
-	"\x0eonly_if_target\x18\x04 \x01(\bR\fonlyIfTarget\x12!\n" +
+	"\x0eonly_if_target\x18\x04 \x01(\bR\fonlyIfTarget\x12=\n" +
+	"\vuse_profile\x18\x05 \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\n" +
+	"useProfile\x12!\n" +
 	"\ftarget_nonce\x18\x06 \x01(\fR\vtargetNonce\"\x7f\n" +
 	"\x0eAttachResponse\x120\n" +
 	"\x06volume\x18\x01 \x01(\v2\x18.flaminio.meta.v1.VolumeR\x06volume\x12\x14\n" +
 	"\x05token\x18\x02 \x01(\fR\x05token\x12%\n" +
+	"\x0etarget_handoff\x18\x03 \x01(\fR\rtargetHandoff\"\x9e\x01\n" +
+	"\x17PrepareVolumeUseRequest\x12\x16\n" +
+	"\x06volume\x18\x01 \x01(\tR\x06volume\x12\x12\n" +
+	"\x04node\x18\x02 \x01(\tR\x04node\x12\x1f\n" +
+	"\vfirst_epoch\x18\x03 \x01(\x04R\n" +
+	"firstEpoch\x126\n" +
+	"\aprofile\x18\x04 \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\aprofile\"B\n" +
+	"\x0eVolumeResponse\x120\n" +
+	"\x06volume\x18\x01 \x01(\v2\x18.flaminio.meta.v1.VolumeR\x06volume\"\xcc\x01\n" +
+	"\x15InitializationRequest\x12\x16\n" +
+	"\x06volume\x18\x01 \x01(\tR\x06volume\x12\x1f\n" +
+	"\vfirst_epoch\x18\x02 \x01(\x04R\n" +
+	"firstEpoch\x12\x1c\n" +
+	"\toperation\x18\x03 \x01(\tR\toperation\x12\x12\n" +
+	"\x04node\x18\x04 \x01(\tR\x04node\x12%\n" +
+	"\x0eexpected_epoch\x18\x05 \x01(\x04R\rexpectedEpoch\x12!\n" +
+	"\ftarget_nonce\x18\x06 \x01(\fR\vtargetNonce\"\xcd\x01\n" +
+	"\x16InitializationResponse\x120\n" +
+	"\x06volume\x18\x01 \x01(\v2\x18.flaminio.meta.v1.VolumeR\x06volume\x12\x1c\n" +
+	"\toperation\x18\x02 \x01(\tR\toperation\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12M\n" +
+	"\vcredentials\x18\x04 \x01(\v2+.flaminio.meta.v1.InitializationCredentialsR\vcredentials\"\x96\x01\n" +
+	"\x19InitializationCredentials\x12#\n" +
+	"\rreplica_token\x18\x01 \x01(\fR\freplicaToken\x12-\n" +
+	"\x12initializer_ticket\x18\x02 \x01(\fR\x11initializerTicket\x12%\n" +
 	"\x0etarget_handoff\x18\x03 \x01(\fR\rtargetHandoff\"\xa9\x01\n" +
 	"\tIsrChange\x12\x14\n" +
 	"\x05chunk\x18\x01 \x01(\rR\x05chunk\x12!\n" +
@@ -2120,7 +2718,19 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\x02to\x18\x04 \x01(\tR\x02to\"b\n" +
 	"\x13MoveReplicaResponse\x12\x18\n" +
 	"\aapplied\x18\x01 \x01(\bR\aapplied\x121\n" +
-	"\x05chunk\x18\x02 \x01(\v2\x1b.flaminio.meta.v1.ChunkMetaR\x05chunk2\x81\v\n" +
+	"\x05chunk\x18\x02 \x01(\v2\x1b.flaminio.meta.v1.ChunkMetaR\x05chunk*P\n" +
+	"\n" +
+	"UseProfile\x12\x17\n" +
+	"\x13USE_PROFILE_UNKNOWN\x10\x00\x12\x13\n" +
+	"\x0fUSE_PROFILE_RAW\x10\x01\x12\x14\n" +
+	"\x10USE_PROFILE_EXT4\x10\x02*\xe7\x01\n" +
+	"\x13InitializationPhase\x12 \n" +
+	"\x1cINITIALIZATION_PHASE_UNKNOWN\x10\x00\x12#\n" +
+	"\x1fINITIALIZATION_PHASE_SEALED_RAW\x10\x01\x12!\n" +
+	"\x1dINITIALIZATION_PHASE_FRESH_FS\x10\x02\x12!\n" +
+	"\x1dINITIALIZATION_PHASE_RESERVED\x10\x03\x12 \n" +
+	"\x1cINITIALIZATION_PHASE_STARTED\x10\x04\x12!\n" +
+	"\x1dINITIALIZATION_PHASE_READY_FS\x10\x052\x83\x0f\n" +
 	"\x0fMetadataService\x12]\n" +
 	"\fRegisterNode\x12%.flaminio.meta.v1.RegisterNodeRequest\x1a&.flaminio.meta.v1.RegisterNodeResponse\x12`\n" +
 	"\rNodeHeartbeat\x12&.flaminio.meta.v1.NodeHeartbeatRequest\x1a'.flaminio.meta.v1.NodeHeartbeatResponse\x12T\n" +
@@ -2135,7 +2745,12 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\fDeleteVolume\x12%.flaminio.meta.v1.DeleteVolumeRequest\x1a&.flaminio.meta.v1.DeleteVolumeResponse\x12c\n" +
 	"\x0eListTombstones\x12'.flaminio.meta.v1.ListTombstonesRequest\x1a(.flaminio.meta.v1.ListTombstonesResponse\x12f\n" +
 	"\x0fConfirmDeletion\x12(.flaminio.meta.v1.ConfirmDeletionRequest\x1a).flaminio.meta.v1.ConfirmDeletionResponse\x12K\n" +
-	"\x06Attach\x12\x1f.flaminio.meta.v1.AttachRequest\x1a .flaminio.meta.v1.AttachResponse\x12T\n" +
+	"\x06Attach\x12\x1f.flaminio.meta.v1.AttachRequest\x1a .flaminio.meta.v1.AttachResponse\x12_\n" +
+	"\x10PrepareVolumeUse\x12).flaminio.meta.v1.PrepareVolumeUseRequest\x1a .flaminio.meta.v1.VolumeResponse\x12j\n" +
+	"\x15ReserveInitialization\x12'.flaminio.meta.v1.InitializationRequest\x1a(.flaminio.meta.v1.InitializationResponse\x12f\n" +
+	"\x11GetInitialization\x12'.flaminio.meta.v1.InitializationRequest\x1a(.flaminio.meta.v1.InitializationResponse\x12h\n" +
+	"\x13StartInitialization\x12'.flaminio.meta.v1.InitializationRequest\x1a(.flaminio.meta.v1.InitializationResponse\x12a\n" +
+	"\x14FinishInitialization\x12'.flaminio.meta.v1.InitializationRequest\x1a .flaminio.meta.v1.VolumeResponse\x12T\n" +
 	"\tChangeIsr\x12\".flaminio.meta.v1.ChangeIsrRequest\x1a#.flaminio.meta.v1.ChangeIsrResponse\x12Z\n" +
 	"\vMoveReplica\x12$.flaminio.meta.v1.MoveReplicaRequest\x1a%.flaminio.meta.v1.MoveReplicaResponseBAZ?github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1;metav1b\x06proto3"
 
@@ -2151,94 +2766,123 @@ func file_flaminio_meta_v1_meta_proto_rawDescGZIP() []byte {
 	return file_flaminio_meta_v1_meta_proto_rawDescData
 }
 
-var file_flaminio_meta_v1_meta_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_flaminio_meta_v1_meta_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_flaminio_meta_v1_meta_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_flaminio_meta_v1_meta_proto_goTypes = []any{
-	(*Node)(nil),                      // 0: flaminio.meta.v1.Node
-	(*DrainNodeRequest)(nil),          // 1: flaminio.meta.v1.DrainNodeRequest
-	(*DrainNodeResponse)(nil),         // 2: flaminio.meta.v1.DrainNodeResponse
-	(*CheckDrainRequest)(nil),         // 3: flaminio.meta.v1.CheckDrainRequest
-	(*CheckDrainResponse)(nil),        // 4: flaminio.meta.v1.CheckDrainResponse
-	(*RegisterNodeRequest)(nil),       // 5: flaminio.meta.v1.RegisterNodeRequest
-	(*RegisterNodeResponse)(nil),      // 6: flaminio.meta.v1.RegisterNodeResponse
-	(*NodeHeartbeatRequest)(nil),      // 7: flaminio.meta.v1.NodeHeartbeatRequest
-	(*NodeHeartbeatResponse)(nil),     // 8: flaminio.meta.v1.NodeHeartbeatResponse
-	(*ListNodesRequest)(nil),          // 9: flaminio.meta.v1.ListNodesRequest
-	(*ListNodesResponse)(nil),         // 10: flaminio.meta.v1.ListNodesResponse
-	(*ChunkMeta)(nil),                 // 11: flaminio.meta.v1.ChunkMeta
-	(*Volume)(nil),                    // 12: flaminio.meta.v1.Volume
-	(*CreateVolumeRequest)(nil),       // 13: flaminio.meta.v1.CreateVolumeRequest
-	(*CreateVolumeResponse)(nil),      // 14: flaminio.meta.v1.CreateVolumeResponse
-	(*CheckCreateVolumeRequest)(nil),  // 15: flaminio.meta.v1.CheckCreateVolumeRequest
-	(*CheckCreateVolumeResponse)(nil), // 16: flaminio.meta.v1.CheckCreateVolumeResponse
-	(*GetVolumeRequest)(nil),          // 17: flaminio.meta.v1.GetVolumeRequest
-	(*GetVolumeResponse)(nil),         // 18: flaminio.meta.v1.GetVolumeResponse
-	(*ListVolumesRequest)(nil),        // 19: flaminio.meta.v1.ListVolumesRequest
-	(*ListVolumesResponse)(nil),       // 20: flaminio.meta.v1.ListVolumesResponse
-	(*DeleteVolumeRequest)(nil),       // 21: flaminio.meta.v1.DeleteVolumeRequest
-	(*DeleteVolumeResponse)(nil),      // 22: flaminio.meta.v1.DeleteVolumeResponse
-	(*Tombstone)(nil),                 // 23: flaminio.meta.v1.Tombstone
-	(*ListTombstonesRequest)(nil),     // 24: flaminio.meta.v1.ListTombstonesRequest
-	(*ListTombstonesResponse)(nil),    // 25: flaminio.meta.v1.ListTombstonesResponse
-	(*ConfirmDeletionRequest)(nil),    // 26: flaminio.meta.v1.ConfirmDeletionRequest
-	(*ConfirmDeletionResponse)(nil),   // 27: flaminio.meta.v1.ConfirmDeletionResponse
-	(*AttachRequest)(nil),             // 28: flaminio.meta.v1.AttachRequest
-	(*AttachResponse)(nil),            // 29: flaminio.meta.v1.AttachResponse
-	(*IsrChange)(nil),                 // 30: flaminio.meta.v1.IsrChange
-	(*ChangeIsrRequest)(nil),          // 31: flaminio.meta.v1.ChangeIsrRequest
-	(*ChangeIsrResponse)(nil),         // 32: flaminio.meta.v1.ChangeIsrResponse
-	(*MoveReplicaRequest)(nil),        // 33: flaminio.meta.v1.MoveReplicaRequest
-	(*MoveReplicaResponse)(nil),       // 34: flaminio.meta.v1.MoveReplicaResponse
-	nil,                               // 35: flaminio.meta.v1.Node.LabelsEntry
+	(UseProfile)(0),                   // 0: flaminio.meta.v1.UseProfile
+	(InitializationPhase)(0),          // 1: flaminio.meta.v1.InitializationPhase
+	(*Node)(nil),                      // 2: flaminio.meta.v1.Node
+	(*DrainNodeRequest)(nil),          // 3: flaminio.meta.v1.DrainNodeRequest
+	(*DrainNodeResponse)(nil),         // 4: flaminio.meta.v1.DrainNodeResponse
+	(*CheckDrainRequest)(nil),         // 5: flaminio.meta.v1.CheckDrainRequest
+	(*CheckDrainResponse)(nil),        // 6: flaminio.meta.v1.CheckDrainResponse
+	(*RegisterNodeRequest)(nil),       // 7: flaminio.meta.v1.RegisterNodeRequest
+	(*RegisterNodeResponse)(nil),      // 8: flaminio.meta.v1.RegisterNodeResponse
+	(*NodeHeartbeatRequest)(nil),      // 9: flaminio.meta.v1.NodeHeartbeatRequest
+	(*NodeHeartbeatResponse)(nil),     // 10: flaminio.meta.v1.NodeHeartbeatResponse
+	(*ListNodesRequest)(nil),          // 11: flaminio.meta.v1.ListNodesRequest
+	(*ListNodesResponse)(nil),         // 12: flaminio.meta.v1.ListNodesResponse
+	(*ChunkMeta)(nil),                 // 13: flaminio.meta.v1.ChunkMeta
+	(*InitializationState)(nil),       // 14: flaminio.meta.v1.InitializationState
+	(*Volume)(nil),                    // 15: flaminio.meta.v1.Volume
+	(*CreateVolumeRequest)(nil),       // 16: flaminio.meta.v1.CreateVolumeRequest
+	(*CreateVolumeResponse)(nil),      // 17: flaminio.meta.v1.CreateVolumeResponse
+	(*CheckCreateVolumeRequest)(nil),  // 18: flaminio.meta.v1.CheckCreateVolumeRequest
+	(*CheckCreateVolumeResponse)(nil), // 19: flaminio.meta.v1.CheckCreateVolumeResponse
+	(*GetVolumeRequest)(nil),          // 20: flaminio.meta.v1.GetVolumeRequest
+	(*GetVolumeResponse)(nil),         // 21: flaminio.meta.v1.GetVolumeResponse
+	(*ListVolumesRequest)(nil),        // 22: flaminio.meta.v1.ListVolumesRequest
+	(*ListVolumesResponse)(nil),       // 23: flaminio.meta.v1.ListVolumesResponse
+	(*DeleteVolumeRequest)(nil),       // 24: flaminio.meta.v1.DeleteVolumeRequest
+	(*DeleteVolumeResponse)(nil),      // 25: flaminio.meta.v1.DeleteVolumeResponse
+	(*Tombstone)(nil),                 // 26: flaminio.meta.v1.Tombstone
+	(*ListTombstonesRequest)(nil),     // 27: flaminio.meta.v1.ListTombstonesRequest
+	(*ListTombstonesResponse)(nil),    // 28: flaminio.meta.v1.ListTombstonesResponse
+	(*ConfirmDeletionRequest)(nil),    // 29: flaminio.meta.v1.ConfirmDeletionRequest
+	(*ConfirmDeletionResponse)(nil),   // 30: flaminio.meta.v1.ConfirmDeletionResponse
+	(*AttachRequest)(nil),             // 31: flaminio.meta.v1.AttachRequest
+	(*AttachResponse)(nil),            // 32: flaminio.meta.v1.AttachResponse
+	(*PrepareVolumeUseRequest)(nil),   // 33: flaminio.meta.v1.PrepareVolumeUseRequest
+	(*VolumeResponse)(nil),            // 34: flaminio.meta.v1.VolumeResponse
+	(*InitializationRequest)(nil),     // 35: flaminio.meta.v1.InitializationRequest
+	(*InitializationResponse)(nil),    // 36: flaminio.meta.v1.InitializationResponse
+	(*InitializationCredentials)(nil), // 37: flaminio.meta.v1.InitializationCredentials
+	(*IsrChange)(nil),                 // 38: flaminio.meta.v1.IsrChange
+	(*ChangeIsrRequest)(nil),          // 39: flaminio.meta.v1.ChangeIsrRequest
+	(*ChangeIsrResponse)(nil),         // 40: flaminio.meta.v1.ChangeIsrResponse
+	(*MoveReplicaRequest)(nil),        // 41: flaminio.meta.v1.MoveReplicaRequest
+	(*MoveReplicaResponse)(nil),       // 42: flaminio.meta.v1.MoveReplicaResponse
+	nil,                               // 43: flaminio.meta.v1.Node.LabelsEntry
 }
 var file_flaminio_meta_v1_meta_proto_depIdxs = []int32{
-	35, // 0: flaminio.meta.v1.Node.labels:type_name -> flaminio.meta.v1.Node.LabelsEntry
-	0,  // 1: flaminio.meta.v1.RegisterNodeRequest.node:type_name -> flaminio.meta.v1.Node
-	0,  // 2: flaminio.meta.v1.ListNodesResponse.nodes:type_name -> flaminio.meta.v1.Node
-	11, // 3: flaminio.meta.v1.Volume.chunks:type_name -> flaminio.meta.v1.ChunkMeta
-	12, // 4: flaminio.meta.v1.CreateVolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
-	13, // 5: flaminio.meta.v1.CheckCreateVolumeRequest.desired:type_name -> flaminio.meta.v1.CreateVolumeRequest
-	12, // 6: flaminio.meta.v1.CheckCreateVolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
-	12, // 7: flaminio.meta.v1.GetVolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
-	23, // 8: flaminio.meta.v1.ListTombstonesResponse.tombstones:type_name -> flaminio.meta.v1.Tombstone
-	12, // 9: flaminio.meta.v1.AttachResponse.volume:type_name -> flaminio.meta.v1.Volume
-	30, // 10: flaminio.meta.v1.ChangeIsrRequest.changes:type_name -> flaminio.meta.v1.IsrChange
-	11, // 11: flaminio.meta.v1.ChangeIsrResponse.chunks:type_name -> flaminio.meta.v1.ChunkMeta
-	11, // 12: flaminio.meta.v1.MoveReplicaResponse.chunk:type_name -> flaminio.meta.v1.ChunkMeta
-	5,  // 13: flaminio.meta.v1.MetadataService.RegisterNode:input_type -> flaminio.meta.v1.RegisterNodeRequest
-	7,  // 14: flaminio.meta.v1.MetadataService.NodeHeartbeat:input_type -> flaminio.meta.v1.NodeHeartbeatRequest
-	9,  // 15: flaminio.meta.v1.MetadataService.ListNodes:input_type -> flaminio.meta.v1.ListNodesRequest
-	1,  // 16: flaminio.meta.v1.MetadataService.DrainNode:input_type -> flaminio.meta.v1.DrainNodeRequest
-	3,  // 17: flaminio.meta.v1.MetadataService.CheckDrain:input_type -> flaminio.meta.v1.CheckDrainRequest
-	13, // 18: flaminio.meta.v1.MetadataService.CreateVolume:input_type -> flaminio.meta.v1.CreateVolumeRequest
-	15, // 19: flaminio.meta.v1.MetadataService.CheckCreateVolume:input_type -> flaminio.meta.v1.CheckCreateVolumeRequest
-	17, // 20: flaminio.meta.v1.MetadataService.GetVolume:input_type -> flaminio.meta.v1.GetVolumeRequest
-	19, // 21: flaminio.meta.v1.MetadataService.ListVolumes:input_type -> flaminio.meta.v1.ListVolumesRequest
-	21, // 22: flaminio.meta.v1.MetadataService.DeleteVolume:input_type -> flaminio.meta.v1.DeleteVolumeRequest
-	24, // 23: flaminio.meta.v1.MetadataService.ListTombstones:input_type -> flaminio.meta.v1.ListTombstonesRequest
-	26, // 24: flaminio.meta.v1.MetadataService.ConfirmDeletion:input_type -> flaminio.meta.v1.ConfirmDeletionRequest
-	28, // 25: flaminio.meta.v1.MetadataService.Attach:input_type -> flaminio.meta.v1.AttachRequest
-	31, // 26: flaminio.meta.v1.MetadataService.ChangeIsr:input_type -> flaminio.meta.v1.ChangeIsrRequest
-	33, // 27: flaminio.meta.v1.MetadataService.MoveReplica:input_type -> flaminio.meta.v1.MoveReplicaRequest
-	6,  // 28: flaminio.meta.v1.MetadataService.RegisterNode:output_type -> flaminio.meta.v1.RegisterNodeResponse
-	8,  // 29: flaminio.meta.v1.MetadataService.NodeHeartbeat:output_type -> flaminio.meta.v1.NodeHeartbeatResponse
-	10, // 30: flaminio.meta.v1.MetadataService.ListNodes:output_type -> flaminio.meta.v1.ListNodesResponse
-	2,  // 31: flaminio.meta.v1.MetadataService.DrainNode:output_type -> flaminio.meta.v1.DrainNodeResponse
-	4,  // 32: flaminio.meta.v1.MetadataService.CheckDrain:output_type -> flaminio.meta.v1.CheckDrainResponse
-	14, // 33: flaminio.meta.v1.MetadataService.CreateVolume:output_type -> flaminio.meta.v1.CreateVolumeResponse
-	16, // 34: flaminio.meta.v1.MetadataService.CheckCreateVolume:output_type -> flaminio.meta.v1.CheckCreateVolumeResponse
-	18, // 35: flaminio.meta.v1.MetadataService.GetVolume:output_type -> flaminio.meta.v1.GetVolumeResponse
-	20, // 36: flaminio.meta.v1.MetadataService.ListVolumes:output_type -> flaminio.meta.v1.ListVolumesResponse
-	22, // 37: flaminio.meta.v1.MetadataService.DeleteVolume:output_type -> flaminio.meta.v1.DeleteVolumeResponse
-	25, // 38: flaminio.meta.v1.MetadataService.ListTombstones:output_type -> flaminio.meta.v1.ListTombstonesResponse
-	27, // 39: flaminio.meta.v1.MetadataService.ConfirmDeletion:output_type -> flaminio.meta.v1.ConfirmDeletionResponse
-	29, // 40: flaminio.meta.v1.MetadataService.Attach:output_type -> flaminio.meta.v1.AttachResponse
-	32, // 41: flaminio.meta.v1.MetadataService.ChangeIsr:output_type -> flaminio.meta.v1.ChangeIsrResponse
-	34, // 42: flaminio.meta.v1.MetadataService.MoveReplica:output_type -> flaminio.meta.v1.MoveReplicaResponse
-	28, // [28:43] is the sub-list for method output_type
-	13, // [13:28] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	43, // 0: flaminio.meta.v1.Node.labels:type_name -> flaminio.meta.v1.Node.LabelsEntry
+	2,  // 1: flaminio.meta.v1.RegisterNodeRequest.node:type_name -> flaminio.meta.v1.Node
+	2,  // 2: flaminio.meta.v1.ListNodesResponse.nodes:type_name -> flaminio.meta.v1.Node
+	1,  // 3: flaminio.meta.v1.InitializationState.state:type_name -> flaminio.meta.v1.InitializationPhase
+	0,  // 4: flaminio.meta.v1.InitializationState.effective_profile:type_name -> flaminio.meta.v1.UseProfile
+	13, // 5: flaminio.meta.v1.Volume.chunks:type_name -> flaminio.meta.v1.ChunkMeta
+	0,  // 6: flaminio.meta.v1.Volume.use_profile:type_name -> flaminio.meta.v1.UseProfile
+	14, // 7: flaminio.meta.v1.Volume.initialization:type_name -> flaminio.meta.v1.InitializationState
+	0,  // 8: flaminio.meta.v1.CreateVolumeRequest.use_profile:type_name -> flaminio.meta.v1.UseProfile
+	15, // 9: flaminio.meta.v1.CreateVolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
+	16, // 10: flaminio.meta.v1.CheckCreateVolumeRequest.desired:type_name -> flaminio.meta.v1.CreateVolumeRequest
+	15, // 11: flaminio.meta.v1.CheckCreateVolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
+	15, // 12: flaminio.meta.v1.GetVolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
+	26, // 13: flaminio.meta.v1.ListTombstonesResponse.tombstones:type_name -> flaminio.meta.v1.Tombstone
+	0,  // 14: flaminio.meta.v1.AttachRequest.use_profile:type_name -> flaminio.meta.v1.UseProfile
+	15, // 15: flaminio.meta.v1.AttachResponse.volume:type_name -> flaminio.meta.v1.Volume
+	0,  // 16: flaminio.meta.v1.PrepareVolumeUseRequest.profile:type_name -> flaminio.meta.v1.UseProfile
+	15, // 17: flaminio.meta.v1.VolumeResponse.volume:type_name -> flaminio.meta.v1.Volume
+	15, // 18: flaminio.meta.v1.InitializationResponse.volume:type_name -> flaminio.meta.v1.Volume
+	37, // 19: flaminio.meta.v1.InitializationResponse.credentials:type_name -> flaminio.meta.v1.InitializationCredentials
+	38, // 20: flaminio.meta.v1.ChangeIsrRequest.changes:type_name -> flaminio.meta.v1.IsrChange
+	13, // 21: flaminio.meta.v1.ChangeIsrResponse.chunks:type_name -> flaminio.meta.v1.ChunkMeta
+	13, // 22: flaminio.meta.v1.MoveReplicaResponse.chunk:type_name -> flaminio.meta.v1.ChunkMeta
+	7,  // 23: flaminio.meta.v1.MetadataService.RegisterNode:input_type -> flaminio.meta.v1.RegisterNodeRequest
+	9,  // 24: flaminio.meta.v1.MetadataService.NodeHeartbeat:input_type -> flaminio.meta.v1.NodeHeartbeatRequest
+	11, // 25: flaminio.meta.v1.MetadataService.ListNodes:input_type -> flaminio.meta.v1.ListNodesRequest
+	3,  // 26: flaminio.meta.v1.MetadataService.DrainNode:input_type -> flaminio.meta.v1.DrainNodeRequest
+	5,  // 27: flaminio.meta.v1.MetadataService.CheckDrain:input_type -> flaminio.meta.v1.CheckDrainRequest
+	16, // 28: flaminio.meta.v1.MetadataService.CreateVolume:input_type -> flaminio.meta.v1.CreateVolumeRequest
+	18, // 29: flaminio.meta.v1.MetadataService.CheckCreateVolume:input_type -> flaminio.meta.v1.CheckCreateVolumeRequest
+	20, // 30: flaminio.meta.v1.MetadataService.GetVolume:input_type -> flaminio.meta.v1.GetVolumeRequest
+	22, // 31: flaminio.meta.v1.MetadataService.ListVolumes:input_type -> flaminio.meta.v1.ListVolumesRequest
+	24, // 32: flaminio.meta.v1.MetadataService.DeleteVolume:input_type -> flaminio.meta.v1.DeleteVolumeRequest
+	27, // 33: flaminio.meta.v1.MetadataService.ListTombstones:input_type -> flaminio.meta.v1.ListTombstonesRequest
+	29, // 34: flaminio.meta.v1.MetadataService.ConfirmDeletion:input_type -> flaminio.meta.v1.ConfirmDeletionRequest
+	31, // 35: flaminio.meta.v1.MetadataService.Attach:input_type -> flaminio.meta.v1.AttachRequest
+	33, // 36: flaminio.meta.v1.MetadataService.PrepareVolumeUse:input_type -> flaminio.meta.v1.PrepareVolumeUseRequest
+	35, // 37: flaminio.meta.v1.MetadataService.ReserveInitialization:input_type -> flaminio.meta.v1.InitializationRequest
+	35, // 38: flaminio.meta.v1.MetadataService.GetInitialization:input_type -> flaminio.meta.v1.InitializationRequest
+	35, // 39: flaminio.meta.v1.MetadataService.StartInitialization:input_type -> flaminio.meta.v1.InitializationRequest
+	35, // 40: flaminio.meta.v1.MetadataService.FinishInitialization:input_type -> flaminio.meta.v1.InitializationRequest
+	39, // 41: flaminio.meta.v1.MetadataService.ChangeIsr:input_type -> flaminio.meta.v1.ChangeIsrRequest
+	41, // 42: flaminio.meta.v1.MetadataService.MoveReplica:input_type -> flaminio.meta.v1.MoveReplicaRequest
+	8,  // 43: flaminio.meta.v1.MetadataService.RegisterNode:output_type -> flaminio.meta.v1.RegisterNodeResponse
+	10, // 44: flaminio.meta.v1.MetadataService.NodeHeartbeat:output_type -> flaminio.meta.v1.NodeHeartbeatResponse
+	12, // 45: flaminio.meta.v1.MetadataService.ListNodes:output_type -> flaminio.meta.v1.ListNodesResponse
+	4,  // 46: flaminio.meta.v1.MetadataService.DrainNode:output_type -> flaminio.meta.v1.DrainNodeResponse
+	6,  // 47: flaminio.meta.v1.MetadataService.CheckDrain:output_type -> flaminio.meta.v1.CheckDrainResponse
+	17, // 48: flaminio.meta.v1.MetadataService.CreateVolume:output_type -> flaminio.meta.v1.CreateVolumeResponse
+	19, // 49: flaminio.meta.v1.MetadataService.CheckCreateVolume:output_type -> flaminio.meta.v1.CheckCreateVolumeResponse
+	21, // 50: flaminio.meta.v1.MetadataService.GetVolume:output_type -> flaminio.meta.v1.GetVolumeResponse
+	23, // 51: flaminio.meta.v1.MetadataService.ListVolumes:output_type -> flaminio.meta.v1.ListVolumesResponse
+	25, // 52: flaminio.meta.v1.MetadataService.DeleteVolume:output_type -> flaminio.meta.v1.DeleteVolumeResponse
+	28, // 53: flaminio.meta.v1.MetadataService.ListTombstones:output_type -> flaminio.meta.v1.ListTombstonesResponse
+	30, // 54: flaminio.meta.v1.MetadataService.ConfirmDeletion:output_type -> flaminio.meta.v1.ConfirmDeletionResponse
+	32, // 55: flaminio.meta.v1.MetadataService.Attach:output_type -> flaminio.meta.v1.AttachResponse
+	34, // 56: flaminio.meta.v1.MetadataService.PrepareVolumeUse:output_type -> flaminio.meta.v1.VolumeResponse
+	36, // 57: flaminio.meta.v1.MetadataService.ReserveInitialization:output_type -> flaminio.meta.v1.InitializationResponse
+	36, // 58: flaminio.meta.v1.MetadataService.GetInitialization:output_type -> flaminio.meta.v1.InitializationResponse
+	36, // 59: flaminio.meta.v1.MetadataService.StartInitialization:output_type -> flaminio.meta.v1.InitializationResponse
+	34, // 60: flaminio.meta.v1.MetadataService.FinishInitialization:output_type -> flaminio.meta.v1.VolumeResponse
+	40, // 61: flaminio.meta.v1.MetadataService.ChangeIsr:output_type -> flaminio.meta.v1.ChangeIsrResponse
+	42, // 62: flaminio.meta.v1.MetadataService.MoveReplica:output_type -> flaminio.meta.v1.MoveReplicaResponse
+	43, // [43:63] is the sub-list for method output_type
+	23, // [23:43] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_flaminio_meta_v1_meta_proto_init() }
@@ -2251,13 +2895,14 @@ func file_flaminio_meta_v1_meta_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_flaminio_meta_v1_meta_proto_rawDesc), len(file_flaminio_meta_v1_meta_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   36,
+			NumEnums:      2,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_flaminio_meta_v1_meta_proto_goTypes,
 		DependencyIndexes: file_flaminio_meta_v1_meta_proto_depIdxs,
+		EnumInfos:         file_flaminio_meta_v1_meta_proto_enumTypes,
 		MessageInfos:      file_flaminio_meta_v1_meta_proto_msgTypes,
 	}.Build()
 	File_flaminio_meta_v1_meta_proto = out.File

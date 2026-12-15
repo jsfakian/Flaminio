@@ -5,7 +5,6 @@
 package domain
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,6 +70,8 @@ type Header struct {
 	// (docs/issues/78). Unchanged through creation/recovery, finalization, attach and deletion.
 	// Legacy absence is 0; new admissions never record 0.
 	AdmissionGeneration int64 `json:"admission_generation,omitempty"`
+	// Use is permanent authority for this incarnation. Legacy absence means Unknown.
+	Use *UseAuthority `json:"use,omitempty"`
 }
 
 // ChunkCount is the number of chunks the volume is split into.
@@ -194,6 +195,7 @@ type Spec struct {
 	PreferNode string
 	Domain     FailureDomain
 	Policy     PlacementPolicy
+	UseProfile UseProfile
 }
 
 // CreateSpec is the canonical create identity persisted with an operation (docs/issues/76).
@@ -206,13 +208,14 @@ type CreateSpec struct {
 	PreferNode string          `json:"prefer_node,omitempty"`
 	Domain     FailureDomain   `json:"failure_domain"`
 	Policy     PlacementPolicy `json:"failure_domain_policy"`
+	UseProfile UseProfile      `json:"use_profile"`
 }
 
 // CreateSpecFrom builds the normalized create identity from a validated Spec.
 func CreateSpecFrom(s Spec) CreateSpec {
 	return CreateSpec{
 		SizeBytes: s.SizeBytes, ChunkBytes: s.ChunkBytes, Replicas: s.Replicas, MinISR: s.MinISR,
-		PreferNode: s.PreferNode, Domain: s.Domain, Policy: s.Policy,
+		PreferNode: s.PreferNode, Domain: s.Domain, Policy: s.Policy, UseProfile: s.UseProfile,
 	}
 }
 
@@ -235,7 +238,7 @@ func (c CreateSpec) Validate() error {
 		c.ChunkBytes < geometry.MinChunkBytes || c.ChunkBytes&(c.ChunkBytes-1) != 0 ||
 		c.Replicas < 1 || c.Replicas > 5 || c.MinISR < 1 || c.MinISR > c.Replicas ||
 		c.Domain < DomainNode || c.Domain > DomainZone ||
-		(c.Policy != PolicyStrict && c.Policy != PolicyBestEffort) {
+		(c.Policy != PolicyStrict && c.Policy != PolicyBestEffort) || c.UseProfile > UseProfileExt4 {
 		return fmt.Errorf("%w: create identity parameters", ErrInvalid)
 	}
 	if c.PreferNode != "" && !ValidID(c.PreferNode) {
@@ -256,21 +259,16 @@ func DecodeCreateSpec(b []byte) (CreateSpec, error) {
 	if len(b) > MaxCreateIdentityBytes {
 		return CreateSpec{}, fmt.Errorf("create identity: data loss: exceeds %d bytes", MaxCreateIdentityBytes)
 	}
+	_, err := strictObject(b, []string{"size_bytes", "chunk_bytes", "replicas", "min_isr", "prefer_node", "failure_domain", "failure_domain_policy", "use_profile"},
+		[]string{"size_bytes", "chunk_bytes", "replicas", "min_isr", "failure_domain", "failure_domain_policy"})
+	if err != nil {
+		return CreateSpec{}, fmt.Errorf("create identity: data loss: %w", err)
+	}
 	var c CreateSpec
-	decoder := json.NewDecoder(bytes.NewReader(b))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&c); err != nil {
+	if err := json.Unmarshal(b, &c); err != nil {
 		return CreateSpec{}, fmt.Errorf("create identity: data loss: %w", err)
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(b, &fields); err != nil {
-		return CreateSpec{}, fmt.Errorf("create identity: data loss: %w", err)
-	}
-	for _, name := range []string{"size_bytes", "chunk_bytes", "replicas", "min_isr", "failure_domain", "failure_domain_policy"} {
-		if value, ok := fields[name]; !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return CreateSpec{}, fmt.Errorf("create identity: data loss: missing %s", name)
-		}
-	}
+	// A missing additive use_profile is the old immutable Unknown identity.
 	if err := c.Validate(); err != nil {
 		return CreateSpec{}, fmt.Errorf("create identity: data loss: %w", err)
 	}
@@ -300,9 +298,12 @@ func (s *Spec) Validate() error {
 
 // NewVolume builds an unattached volume with every replica in the ISR.
 func NewVolume(s Spec, placement [][]string) *Volume {
+	// Only this new-empty constructor establishes fresh authority. Recovery never calls
+	// it to replace a retained header's authority.
+	u, _ := InitialUse(s.UseProfile, UseNewEmptyVolume) // Spec is validated by admission.
 	v := &Volume{Header: Header{
 		ID: s.ID, SizeBytes: s.SizeBytes, ChunkBytes: s.ChunkBytes,
-		Replicas: s.Replicas, MinISR: s.MinISR,
+		Replicas: s.Replicas, MinISR: s.MinISR, Use: &u,
 	}}
 	for _, p := range placement {
 		v.Chunks = append(v.Chunks, Chunk{Replicas: slices.Clone(p), ISR: sortedSet(p)})

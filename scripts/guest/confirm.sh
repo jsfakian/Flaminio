@@ -39,7 +39,8 @@ no_sweep() {
         ! pgrep -x "$proc" >/dev/null || die "$proc runs on $NODE: its sweep confirms; nothing to do by hand"
     done
     # systemctl show, not is-enabled: for a missing unit, systemd 249's is-enabled prints nothing.
-    for u in k3s k3s-agent; do
+    # The lab's kubeadm kubelet, or a k3s (the demo's agents).
+    for u in kubelet k3s k3s-agent; do
         state=$(systemctl show -p LoadState --value "$u") || die "systemctl show $u failed"
         [[ $state != not-found ]] || continue
         state=$(systemctl show -p ActiveState --value "$u")

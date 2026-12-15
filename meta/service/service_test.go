@@ -66,6 +66,7 @@ type headerHistory struct {
 	client    *clientv3.Client
 	mu        sync.Mutex
 	revisions map[int64]bool
+	values    map[int64][]byte
 }
 
 func headerHistoryBackends(t *testing.T, key string, f func(*testing.T, *headerHistory)) {
@@ -91,6 +92,10 @@ func (h *headerHistory) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) 
 			if op.Key == h.key && !op.Delete {
 				h.mu.Lock()
 				h.revisions[rev] = true
+				if h.values == nil {
+					h.values = make(map[int64][]byte)
+				}
+				h.values[rev] = bytes.Clone(op.Value)
 				h.mu.Unlock()
 			}
 		}
@@ -308,7 +313,8 @@ func TestAttachEpochExhaustion(t *testing.T) {
 			t.Fatal(err)
 		}
 		original := header(t, store, "v")
-		for _, first := range []uint64{original.FirstEpoch, 0} {
+		original.Use = &domain.UseAuthority{Schema: 1, Profile: domain.UseProfileRaw, State: domain.UseSealedRaw}
+		for _, first := range []uint64{original.FirstEpoch} {
 			for _, withNonce := range []bool{false, true} {
 				t.Run(fmt.Sprintf("first%d/nonce%t", first, withNonce), func(t *testing.T) {
 					h := original
@@ -1731,12 +1737,12 @@ func TestCreateAfterADamagedHeaderStartsAboveIt(t *testing.T) {
 	})
 }
 
-// A volume created before the first epoch was recorded has none: it keeps its epoch and gets
-// version 1 tokens. Deleted and created again, the next one starts above it (docs/issues/30, S3).
+// FirstEpoch0 remains readable but cannot admit a strict attachment. Deletion/recreation
+// establishes a new verifiable incarnation instead of inventing an old lifetime.
 func TestALegacyVolume(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		pub, key, _ := ed25519.GenerateKey(nil)
+		_, key, _ := ed25519.GenerateKey(nil)
 		s := New(store, Options{TokenKey: key})
 		addNodes(t, s, "a", "b")
 		if _, err := create(s, "v", 2, 2, 1); err != nil {
@@ -1752,21 +1758,25 @@ func TestALegacyVolume(t *testing.T) {
 		if _, err := store.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil {
 			t.Fatal(err)
 		}
+		before, _, err := store.Get(ctx, volumeKey("v"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		a, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "v", Node: "a"})
-		if err != nil || a.Volume.Epoch != 8 {
-			t.Fatalf("attach: %v %v, want epoch 8", a, err)
+		if code(err) != codes.FailedPrecondition || a != nil {
+			t.Fatalf("legacy attach: %v %v, want strict refusal", a, err)
 		}
-		if h := header(t, store, "v"); h.FirstEpoch != 0 {
-			t.Fatalf("the attach gave a first epoch: %+v", h)
+		after, _, err := store.Get(ctx, volumeKey("v"))
+		if err != nil || before.Rev != after.Rev || !bytes.Equal(before.Value, after.Value) {
+			t.Fatalf("legacy refusal changed bytes/revision: %v", err)
 		}
-		c, err := captoken.Verify(pub, a.Token)
-		if err != nil || c.FirstEpoch != 0 || c.Epoch != 8 || a.Token[4] != 1 {
-			t.Fatalf("token %+v %v (version %d), want version 1", c, err, a.Token[4])
+		if _, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"}); err != nil {
+			t.Fatalf("legacy metadata is not readable: %v", err)
 		}
 		deleteAndConfirm(t, s, "v", "a", "b")
 		v, err := create(s, "v", 2, 2, 1)
-		if err != nil || v.Epoch <= 8 {
-			t.Fatalf("created again at epoch %d (%v), want above 8", v.GetEpoch(), err)
+		if err != nil || v.Epoch <= 7 {
+			t.Fatalf("created again at epoch %d (%v), want above 7", v.GetEpoch(), err)
 		}
 	})
 }
@@ -2036,6 +2046,8 @@ func TestAttachResponsePinnedToCommitRevision(t *testing.T) {
 						want := proto.Clone(old).(*metav1.Volume)
 						want.Epoch++
 						want.Target = "a"
+						want.Initialization.State = metav1.InitializationPhase_INITIALIZATION_PHASE_SEALED_RAW
+						want.Initialization.EffectiveProfile = metav1.UseProfile_USE_PROFILE_RAW
 						claims, verifyErr := captoken.Verify(pub, r.Token)
 						if !proto.Equal(r.Volume, want) || verifyErr != nil || claims.Epoch != want.Epoch || claims.FirstEpoch != oldFirst || claims.Node != want.Target || claims.Volume != "v" {
 							t.Fatalf("unpinned token/view: %v claims=%+v err=%v", r, claims, verifyErr)
@@ -2795,11 +2807,15 @@ func TestGeometryUnsupportedStoredVolumesStayUnchanged(t *testing.T) {
 		for _, x := range []struct {
 			name string
 			v, c uint64
+			r    uint32
 		}{
-			{"zero-chunk", mib, 0}, {"zero-volume", 0, mib}, {"partial", mib + 4096, mib}, {"old-huge-chunk", 2 << 30, 2 << 30}, {"old-budget", 65536 * mib, mib}, {"max-u64", ^uint64(0), mib},
+			{"zero-chunk", mib, 0, 1}, {"zero-volume", 0, mib, 1}, {"partial", mib + 4096, mib, 1}, {"old-huge-chunk", 2 << 30, 2 << 30, 1}, {"old-budget", 65536 * mib, mib, 1}, {"max-u64", ^uint64(0), mib, 1},
+			{"prior-cap-rf1", 5137 * mib, mib, 1}, {"prior-cap-rf2", 3881 * mib, mib, 2},
+			{"prior-cap-rf3", 3119 * mib, mib, 3}, {"prior-cap-rf4", 2607 * mib, mib, 4},
+			{"prior-cap-rf5", 2239 * mib, mib, 5},
 		} {
 			t.Run(x.name, func(t *testing.T) {
-				h := domain.Header{ID: "v", SizeBytes: x.v, ChunkBytes: x.c, Replicas: 1, MinISR: 1, Epoch: 7, FirstEpoch: 1, Target: "a"}
+				h := domain.Header{ID: "v", SizeBytes: x.v, ChunkBytes: x.c, Replicas: x.r, MinISR: 1, Epoch: 7, FirstEpoch: 1, Target: "a"}
 				writeTestHeader(t, backend, h)
 				before, _, _ := backend.Get(ctx, volumeKey("v"))
 				store.reset()

@@ -200,16 +200,18 @@ the caller's limit is 400 MiB. A request with no required capacity prefers 1 GiB
 a smaller positive limit down to a whole chunk.
 
 Metadata admits at most 65,536 chunks and reserves for every legal future move within its
-4 MiB protobuf response budget: `2048 + N * (288 + 264 * (R + 1)) <= 4,194,304`.
+4 MiB protobuf response budget: `3072 + N * (288 + 264 * (R + 1)) <= 4,194,304`.
+The initialization/use-authority schema reserves an additional 1024 base bytes over the
+baseline geometry profile; the external RPC budget stays fixed.
 This gives stricter effective per-volume limits:
 
 | Replication factor R | Maximum chunks N |
 |---|---|
-| 1 | 5137 |
-| 2 | 3881 |
-| 3 | 3119 |
-| 4 | 2607 |
-| 5 | 2239 |
+| 1 | 5136 |
+| 2 | 3880 |
+| 3 | 3118 |
+| 4 | 2606 |
+| 5 | 2238 |
 
 Maximum capacity is N times chunk size. These limits cover representation, including long
 IDs and temporary R+1 membership; physical slots/data capacity and operating scale remain
@@ -221,7 +223,8 @@ Upgrade metadata admission before CSI/nodes and pause new creates during mixed-a
 upgrades. Existing unsupported geometry is refused before target or replica mutation, with
 no automatic resize, rewrite or deletion. Migration requires a separate design. See
 [ADR 0018](adr/0018-admit-only-representable-volume-geometries.md) and the
-[geometry contract](issues/80/spec.md).
+[geometry contract](issues/80/spec.md), with the additive
+[initialization profile](issues/79/initialization-contract.md#integration-bounds-and-tests).
 
 Why chunks rather than whole-volume replicas:
 

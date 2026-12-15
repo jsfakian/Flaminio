@@ -893,3 +893,122 @@ func mustJSONString(s string) string {
 	}
 	return string(b)
 }
+
+// TestAPIClientGetAndSelfSubject checks the read-only additions the CSI node uses (issue #79,
+// 79-U7a-6): Get is a plain authenticated GET of the exact path and query, with no body and no
+// resourceVersion; a 404, and only a 404, is ErrNotFound; SelfSubject POSTs a SelfSubjectReview
+// and returns the authenticated user name, accepting the API's 201.
+func TestAPIClientGetAndSelfSubject(t *testing.T) {
+	type seen struct {
+		method, path, rawQuery, auth, accept, contentType string
+		body                                              []byte
+	}
+	var (
+		mu   sync.Mutex
+		reqs []seen
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, seen{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("Accept"), r.Header.Get("Content-Type"), b})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/persistentvolumes/pvc-1":
+			_, _ = io.WriteString(w, `{"metadata":{"name":"pvc-1"}}`)
+		case "/api/v1/namespaces/app/pods":
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"uid":"u"}}]}`)
+		case "/api/v1/persistentvolumes/forbidden":
+			http.Error(w, `{"reason":"Forbidden"}`, http.StatusForbidden)
+		case "/api/v1/persistentvolumes/broken":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "/api/v1/persistentvolumes/garbled":
+			_, _ = io.WriteString(w, `{"metadata":`)
+		case "/apis/authentication.k8s.io/v1/selfsubjectreviews":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"kind":"SelfSubjectReview","status":{"userInfo":{"username":"system:serviceaccount:flaminio-system:flaminio-csi-node","groups":["system:serviceaccounts"]}}}`)
+		default:
+			http.Error(w, `{"reason":"NotFound"}`, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := &APIClient{Base: srv.URL, Token: func() (string, error) { return "tok", nil }, Client: srv.Client()}
+	ctx := context.Background()
+	last := func() seen {
+		mu.Lock()
+		defer mu.Unlock()
+		return reqs[len(reqs)-1]
+	}
+
+	var pv struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+	}
+	if err := c.Get(ctx, "/api/v1/persistentvolumes/pvc-1", &pv); err != nil || pv.Metadata.Name != "pvc-1" {
+		t.Fatalf("get PV: %+v %v", pv, err)
+	}
+	if r := last(); r.method != http.MethodGet || r.auth != "Bearer tok" || r.accept != "application/json" || r.contentType != "" || len(r.body) != 0 || r.rawQuery != "" {
+		t.Fatalf("GET request shape %+v", r)
+	}
+	var pods struct {
+		Items []struct{} `json:"items"`
+	}
+	if err := c.Get(ctx, "/api/v1/namespaces/app/pods?fieldSelector=spec.nodeName%3Da", &pods); err != nil || len(pods.Items) != 1 {
+		t.Fatalf("list pods: %+v %v", pods, err)
+	}
+	if r := last(); r.path != "/api/v1/namespaces/app/pods" || r.rawQuery != "fieldSelector=spec.nodeName%3Da" || strings.Contains(r.rawQuery, "resourceVersion") {
+		t.Fatalf("list query %+v", r)
+	}
+
+	if err := c.Get(ctx, "/api/v1/persistentvolumes/gone", &pv); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("404 is not ErrNotFound: %v", err)
+	}
+	for _, p := range []string{"/api/v1/persistentvolumes/forbidden", "/api/v1/persistentvolumes/broken", "/api/v1/persistentvolumes/garbled"} {
+		if err := c.Get(ctx, p, &pv); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+
+	user, err := c.SelfSubject(ctx)
+	if err != nil || user != "system:serviceaccount:flaminio-system:flaminio-csi-node" {
+		t.Fatalf("self subject %q %v", user, err)
+	}
+	r := last()
+	var review map[string]any
+	if err := json.Unmarshal(r.body, &review); err != nil {
+		t.Fatalf("review body %q: %v", r.body, err)
+	}
+	if r.method != http.MethodPost || r.path != "/apis/authentication.k8s.io/v1/selfsubjectreviews" || r.contentType != "application/json" ||
+		r.auth != "Bearer tok" || review["apiVersion"] != "authentication.k8s.io/v1" || review["kind"] != "SelfSubjectReview" || len(review) != 2 {
+		t.Fatalf("SelfSubjectReview request %+v %v", r, review)
+	}
+
+	// No SelfSubjectReview API (an older server) is an error, never an empty identity.
+	old := &APIClient{Base: srv.URL + "/nothing", Token: c.Token, Client: srv.Client()}
+	if u, err := old.SelfSubject(ctx); err == nil || u != "" {
+		t.Fatalf("missing review API: %q %v", u, err)
+	}
+
+	// A token failure sends nothing.
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs)
+	}
+	n := count()
+	bad := &APIClient{Base: srv.URL, Token: func() (string, error) { return "", errors.New("no token") }, Client: srv.Client()}
+	if err := bad.Get(ctx, "/api/v1/persistentvolumes/pvc-1", &pv); err == nil {
+		t.Fatal("Get without a token")
+	}
+	if _, err := bad.SelfSubject(ctx); err == nil {
+		t.Fatal("SelfSubject without a token")
+	}
+	if count() != n {
+		t.Fatalf("requests sent without a token: %d", count()-n)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := c.Get(cancelled, "/api/v1/persistentvolumes/pvc-1", &pv); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("cancelled Get: %v", err)
+	}
+}

@@ -27,6 +27,14 @@ struct GeometryCreate {
     replicas: u32,
     #[prost(uint32, tag = "5")]
     min_isr: u32,
+    #[prost(string, tag = "6")]
+    prefer_node: String,
+    #[prost(string, tag = "7")]
+    failure_domain: String,
+    #[prost(string, tag = "8")]
+    failure_domain_policy: String,
+    #[prost(int32, tag = "9")]
+    use_profile: i32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -53,6 +61,8 @@ struct GeometryAttach {
     volume: String,
     #[prost(string, tag = "2")]
     node: String,
+    #[prost(int32, tag = "5")]
+    use_profile: i32,
     #[prost(bytes, tag = "6")]
     target_nonce: Vec<u8>,
 }
@@ -97,7 +107,7 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
         let prefix = format!("n{i}-");
         format!("{prefix}{}", "x".repeat(128 - prefix.len()))
     };
-    for (rf, count) in (1..=5).zip([5137, 3881, 3119, 2607, 2239]) {
+    for (rf, count) in (1..=5).zip([5136, 3880, 3118, 2606, 2238]) {
         let prefix = format!("geometry-r{rf}-");
         let id = format!("{prefix}{}", "x".repeat(128 - prefix.len()));
         let budget = flaminio_repl::geometry::metadata_bound(count, rf).unwrap() as usize;
@@ -133,6 +143,7 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
             chunk_bytes: volume.chunk_bytes,
             replicas: rf,
             min_isr: rf,
+            ..Default::default()
         };
         let created: GeometryVolumeResponse = rt.block_on(geometry_unary(
             channel.clone(),
@@ -160,6 +171,7 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
                 volume: id.clone(),
                 node: node(0),
                 target_nonce: vec![1; 32],
+                use_profile: 0,
             },
         ));
         assert!(attached.encoded_len() <= budget);
@@ -169,7 +181,14 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
         assert_eq!(&attached.target_handoff[6..38], &[1; 32]);
         let mut expected = volume;
         expected.epoch = u64::MAX;
-        assert_eq!(attached.volume.as_ref(), Some(&expected));
+        // The omitted ordinary profile seals the old Unknown fixture as Raw atomically.
+        let initialization = expected.initialization.as_mut().unwrap();
+        initialization.state = 1;
+        initialization.effective_profile = 1;
+        assert!(
+            attached.volume.as_ref() == Some(&expected),
+            "RF{rf} Attach view mismatch"
+        );
         let Answer::GetVolume(after) =
             call_blocking(&cfg, Call::GetVolume(pb::GetVolumeRequest { id })).unwrap()
         else {
@@ -210,6 +229,216 @@ where
     .await
     .unwrap()
     .into_inner()
+}
+
+#[test]
+#[ignore = "needs the production geometry fixture: make meta-interop"]
+fn maximum_initialization_replies_use_real_service_and_normal_limits() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+    let addr = std::env::var("FLAMINIO_GEOMETRY_INTEROP").unwrap();
+    let cfg = config(vec![addr.clone()]);
+    let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let connect = |name: &str| {
+        let read =
+            |extension: &str| std::fs::read_to_string(format!("{dir}/{name}.{extension}")).unwrap();
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
+            .identity(Identity::from_pem(read("crt"), read("key")))
+            .domain_name("127.0.0.1");
+        rt.block_on(async {
+            Endpoint::from_shared(format!("https://{addr}"))
+                .unwrap()
+                .tls_config(tls)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap()
+        })
+    };
+    let admin = connect("admin");
+    let agent = connect("geometry-agent");
+    let node = format!("n0-{}", "x".repeat(125));
+    let operation = "12345678-1234-4234-8234-123456789abc";
+    for (rf, count) in (1..=5).zip([5136, 3880, 3118, 2606, 2238]) {
+        let prefix = format!("initialization-r{rf}-");
+        let id = format!("{prefix}{}", "x".repeat(128 - prefix.len()));
+        let budget = flaminio_repl::geometry::metadata_bound(count, rf).unwrap() as usize;
+        let check_size = |size| {
+            assert!(size <= budget);
+            assert!(size <= 4 << 20);
+        };
+        let assert_view = |v: &pb::Volume, state, epoch, history| {
+            assert_eq!(v.id, id);
+            assert_eq!(v.id.len(), 128);
+            assert_eq!(v.target, node);
+            assert_eq!(v.epoch, epoch);
+            assert_eq!(v.use_profile, 2);
+            assert_eq!(v.chunks.len(), count as usize);
+            let i = v.initialization.as_ref().unwrap();
+            assert_eq!(
+                (i.state, i.first_epoch, i.effective_profile, i.epoch),
+                (state, u64::MAX - 3, 2, history)
+            );
+            if history != 0 {
+                assert_eq!(i.operation, operation);
+                assert_eq!(i.node, node);
+            }
+            for c in &v.chunks {
+                assert_eq!(c.replicas.len(), rf as usize + 1);
+                assert_eq!(c.isr, c.replicas);
+                assert_eq!(c.isr_ver, u64::MAX);
+                assert_eq!(c.moving_from.len(), 128);
+                assert_eq!(c.moving_to.len(), 128);
+                for n in &c.replicas {
+                    assert_eq!(n.len(), 128);
+                }
+            }
+        };
+        let desired = GeometryCreate {
+            id: id.clone(),
+            size_bytes: count << 30,
+            chunk_bytes: 1 << 30,
+            replicas: rf,
+            min_isr: rf,
+            prefer_node: node.clone(),
+            failure_domain: "zone".into(),
+            failure_domain_policy: "bestEffort".into(),
+            use_profile: 2,
+        };
+        let created: GeometryVolumeResponse = rt.block_on(geometry_unary(
+            admin.clone(),
+            "CreateVolume",
+            desired.clone(),
+        ));
+        check_size(created.encoded_len());
+        assert_view(created.volume.as_ref().unwrap(), 2, u64::MAX - 2, 0);
+        let checked: GeometryVolumeResponse = rt.block_on(geometry_unary(
+            admin.clone(),
+            "CheckCreateVolume",
+            GeometryCheck {
+                desired: Some(desired),
+                required_bytes: (count << 30) as i64,
+                limit_bytes: (count << 30) as i64,
+            },
+        ));
+        check_size(checked.encoded_len());
+        assert_view(checked.volume.as_ref().unwrap(), 2, u64::MAX - 2, 0);
+        let prepared: pb::VolumeResponse = rt.block_on(geometry_unary(
+            admin.clone(),
+            "PrepareVolumeUse",
+            pb::PrepareVolumeUseRequest {
+                volume: id.clone(),
+                node: node.clone(),
+                first_epoch: u64::MAX - 3,
+                profile: 2,
+            },
+        ));
+        check_size(prepared.encoded_len());
+        assert_view(prepared.volume.as_ref().unwrap(), 2, u64::MAX - 2, 0);
+        let mut request = pb::InitializationRequest {
+            volume: id.clone(),
+            node: node.clone(),
+            first_epoch: u64::MAX - 3,
+            expected_epoch: u64::MAX - 2,
+            operation: operation.into(),
+            target_nonce: vec![7; 32],
+        };
+        let reserved: pb::InitializationResponse = rt.block_on(geometry_unary(
+            agent.clone(),
+            "ReserveInitialization",
+            request.clone(),
+        ));
+        check_size(reserved.encoded_len());
+        assert_view(
+            reserved.volume.as_ref().unwrap(),
+            3,
+            u64::MAX - 1,
+            u64::MAX - 1,
+        );
+        assert_eq!(reserved.operation, operation);
+        assert_eq!(reserved.epoch, u64::MAX - 1);
+        let credentials = reserved.credentials.as_ref().unwrap();
+        assert_eq!(
+            (
+                credentials.replica_token.len(),
+                credentials.initializer_ticket.len(),
+                credentials.target_handoff.len()
+            ),
+            (353, 362, 134)
+        );
+        assert_eq!(&credentials.replica_token[..5], b"FLCT\x02");
+        assert_eq!(&credentials.initializer_ticket[..5], b"FLCI\x01");
+        assert_eq!(&credentials.target_handoff[..6], b"FLCH\x01\x02");
+        assert_eq!(&credentials.target_handoff[6..38], &[7; 32]);
+        request.expected_epoch = u64::MAX - 1;
+        let mut read = request.clone();
+        read.expected_epoch = 0;
+        read.target_nonce.clear();
+        let get: pb::InitializationResponse =
+            rt.block_on(geometry_unary(agent.clone(), "GetInitialization", read));
+        check_size(get.encoded_len());
+        assert!(get.credentials.is_none());
+        assert_view(get.volume.as_ref().unwrap(), 3, u64::MAX - 1, u64::MAX - 1);
+        let started: pb::InitializationResponse = rt.block_on(geometry_unary(
+            agent.clone(),
+            "StartInitialization",
+            request.clone(),
+        ));
+        check_size(started.encoded_len());
+        assert!(started.credentials.is_none());
+        assert_view(
+            started.volume.as_ref().unwrap(),
+            4,
+            u64::MAX - 1,
+            u64::MAX - 1,
+        );
+        let finished: pb::VolumeResponse = rt.block_on(geometry_unary(
+            agent.clone(),
+            "FinishInitialization",
+            request,
+        ));
+        check_size(finished.encoded_len());
+        assert_view(
+            finished.volume.as_ref().unwrap(),
+            5,
+            u64::MAX - 1,
+            u64::MAX - 1,
+        );
+        let attached: GeometryAttachResponse = rt.block_on(geometry_unary(
+            admin.clone(),
+            "Attach",
+            GeometryAttach {
+                volume: id.clone(),
+                node: node.clone(),
+                use_profile: 2,
+                target_nonce: vec![8; 32],
+            },
+        ));
+        check_size(attached.encoded_len());
+        assert_view(attached.volume.as_ref().unwrap(), 5, u64::MAX, u64::MAX - 1);
+        assert_eq!(
+            (attached.token.len(), attached.target_handoff.len()),
+            (353, 134)
+        );
+        assert_eq!(&attached.target_handoff[..6], b"FLCH\x01\x01");
+        let Answer::GetVolume(after) =
+            call_blocking(&cfg, Call::GetVolume(pb::GetVolumeRequest { id })).unwrap()
+        else {
+            panic!("production GetVolume")
+        };
+        check_size(after.encoded_len());
+        assert_eq!(after.volume, attached.volume);
+        eprintln!(
+            "initialization interop RF{rf} N{count} Reserve={} Attach={} B={budget} cap={}",
+            reserved.encoded_len(),
+            attached.encoded_len(),
+            4 << 20
+        );
+    }
 }
 
 fn config(endpoints: Vec<String>) -> Config {

@@ -63,7 +63,6 @@ type openDevice interface {
 
 type deviceFS interface {
 	lstat(string) (deviceStat, error)
-	stat(string) (deviceStat, error)
 	readFile(string) ([]byte, error)
 	open(string) (openDevice, error)
 }
@@ -75,6 +74,20 @@ type devicePin struct {
 }
 
 func (p *devicePin) Close() error { return p.fd.Close() }
+
+// duplicateFile inherits the already checked object for native/tool operations.
+// It must never reopen the caller's device pathname. Private fake devices may
+// implement this optional interface when testing consumers of held descriptors.
+func (p *devicePin) duplicateFile() (*os.File, error) {
+	if p == nil || p.fd == nil {
+		return nil, errors.New("missing verified device pin")
+	}
+	fd, ok := p.fd.(interface{ duplicateFile() (*os.File, error) })
+	if !ok {
+		return nil, errors.New("verified device does not support held-file duplication")
+	}
+	return fd.duplicateFile()
+}
 
 func (h HostMounter) deviceFS() deviceFS {
 	if h.devices != nil {
@@ -157,15 +170,4 @@ func (h HostMounter) pinDevice(path string, expected *DeviceIdentity) (*devicePi
 	}
 	keep = true
 	return &devicePin{path: path, rdev: st.rdev, fd: fd}, nil
-}
-
-func (h HostMounter) blockDevice(path string) (deviceNumber, error) {
-	st, err := h.deviceFS().stat(path)
-	if err != nil {
-		return deviceNumber{}, err
-	}
-	if !st.block() {
-		return deviceNumber{}, errors.New("target is not a block device")
-	}
-	return st.rdev, nil
 }

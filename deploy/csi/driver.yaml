@@ -3,6 +3,15 @@
 #
 # The data plane (flaminio-io node) runs on each data node outside Kubernetes for now, as the
 # systemd unit flaminio-node; the node plugin drives it through its control socket.
+#
+# The node plugin serves only the qualified kubelet profile kubernetes-v1.35.0 (upstream
+# kubelet v1.35.0; docs/issues/79/kubelet-cleanup-contract.md). Before it listens it pins
+# --kubelet-root and its private --node-state-dir, reads the administrator's kubelet inventory
+# of the node (/etc/flaminio/kubelet-inventory.json: root-owned, only root may write it; it
+# names this profile, the node and the kubelet root), checks its Node's kubelet version and
+# that the API server knows it as flaminio-system/flaminio-csi-node, and opens its owner state.
+# Any refusal stops it, with no other lifecycle to fall back to. Apply admission.yaml's policy
+# with this manifest; its kubeletRoot must equal --kubelet-root.
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:
@@ -115,6 +124,14 @@ spec:
             - --key=/etc/flaminio/pki/agent.key
             - --ca=/etc/flaminio/pki/ca.crt
             - --control-socket=/run/flaminio/node.sock
+            - --kubelet-root=/var/lib/kubelet
+            # Under the plugin directory, reached only through the kubelet root's mount at the
+            # same path: a separate hostPath nested in a Bidirectional mount would propagate
+            # onto the host on every start, and the sidecars mount only the socket directory
+            # beside it, never the state (docs/issues/79/decisions.md, 79-U7b-F-1).
+            - --node-state-dir=/var/lib/kubelet/plugins/csi.flaminio.io/node-state
+            - --kubelet-profile=kubernetes-v1.35.0
+            - --kubelet-inventory=/etc/flaminio/kubelet-inventory.json
           livenessProbe:
             httpGet: {path: /healthz, port: 9809}
             periodSeconds: 20
@@ -122,12 +139,19 @@ spec:
             - name: NODE_NAME
               valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
           securityContext:
-            # Mounts and device nodes on the host.
+            # Mounts (open_tree, mount_setattr, move_mount, umount2 and the pinned util-linux
+            # tools), ublk device nodes and root-owned private state on the host. The admission
+            # policy exempts only this DaemonSet's Pods.
             privileged: true
             readOnlyRootFilesystem: true
           volumeMounts:
-            - {name: plugin-dir, mountPath: /csi}
+            # The socket directory, shared with the sidecars. The plugin refuses to start unless
+            # it is disjoint from --node-state-dir and holds nothing but its socket.
+            - {name: socket-dir, mountPath: /csi}
+            # The kubelet root at its host path, in a shared peer group: mounts made here reach
+            # the kubelet (the profile refuses to serve without it).
             - {name: kubelet-dir, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
+            - {name: kubelet-inventory, mountPath: /etc/flaminio/kubelet-inventory.json, readOnly: true}
             - {name: dev, mountPath: /dev}
             - {name: dataplane, mountPath: /run/flaminio}
             # Only the node's agent identity, not the rest of /etc/flaminio/pki.
@@ -138,13 +162,13 @@ spec:
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0
           args:
             - --csi-address=/csi/csi.sock
-            - --kubelet-registration-path=/var/lib/kubelet/plugins/csi.flaminio.io/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/csi.flaminio.io/socket/csi.sock
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           volumeMounts:
-            - {name: plugin-dir, mountPath: /csi}
+            - {name: socket-dir, mountPath: /csi}
             - {name: registration-dir, mountPath: /registration}
         - name: liveness-probe
           image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
@@ -153,14 +177,17 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
-          volumeMounts: [{name: plugin-dir, mountPath: /csi}]
+          volumeMounts: [{name: socket-dir, mountPath: /csi}]
       volumes:
-        - name: plugin-dir
-          hostPath: {path: /var/lib/kubelet/plugins/csi.flaminio.io, type: DirectoryOrCreate}
+        # Only the socket's own directory: the plugin directory above it holds node-state.
+        - name: socket-dir
+          hostPath: {path: /var/lib/kubelet/plugins/csi.flaminio.io/socket, type: DirectoryOrCreate}
         - name: registration-dir
           hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}
         - name: kubelet-dir
           hostPath: {path: /var/lib/kubelet, type: Directory}
+        - name: kubelet-inventory
+          hostPath: {path: /etc/flaminio/kubelet-inventory.json, type: File}
         - name: dev
           hostPath: {path: /dev, type: Directory}
         - name: dataplane

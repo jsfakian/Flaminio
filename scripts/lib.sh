@@ -169,6 +169,188 @@ run_on_vm() {
     cat "$SCRIPTS/guest/common.sh" "$script" | vssh "$vm" "env ${ENV_VARS:-} bash -c $(printf %q "$REMOTE_RUNNER") _$args"
 }
 
+# --- Physical nodes (docs/lab.md "Physical nodes (qualified clock)") ---
+
+# Whether $1 is a physical node's name (PHYS_A or PHYS_B).
+is_phys() { [[ -n $1 && ($1 == "$PHYS_A" || $1 == "$PHYS_B") ]]; }
+
+# Per physical node setting: physvar NODE FIELD, e.g. physvar rhythm WG -> $PHYS_A_WG.
+physvar() {
+    local prefix
+    case "$1" in
+        "$PHYS_A") prefix=PHYS_A ;;
+        "$PHYS_B") prefix=PHYS_B ;;
+        *) die "unknown physical node '$1' (use $PHYS_A or $PHYS_B)" ;;
+    esac
+    # A setting only one of them has (PHYS_A_DATA_FILE, PHYS_B_MD...) is empty for the other.
+    eval "echo \"\${${prefix}_$2:-}\""
+}
+
+# Expands a selector into physical node names: a, b, all, or a name.
+phys_of() {
+    case "${1:-all}" in
+        a | "$PHYS_A") echo "$PHYS_A" ;;
+        b | "$PHYS_B") echo "$PHYS_B" ;;
+        all | "") echo "$PHYS_A $PHYS_B" ;;
+        *) die "unknown physical node '$1' (use a, b, all, $PHYS_A or $PHYS_B)" ;;
+    esac
+}
+
+# The physical nodes on the overlay (`phys up` wrote .lab/phys/NODE/member), and those joined to
+# Kubernetes (.lab/phys/NODE/joined).
+phys_members() {
+    local p out=()
+    for p in "$PHYS_A" "$PHYS_B"; do [[ ! -f $LOCAL_STATE_DIR/phys/$p/member ]] || out+=("$p"); done
+    echo "${out[*]}"
+}
+phys_joined() {
+    local p out=()
+    for p in "$PHYS_A" "$PHYS_B"; do [[ ! -f $LOCAL_STATE_DIR/phys/$p/joined ]] || out+=("$p"); done
+    echo "${out[*]}"
+}
+
+# An overlay member's address: a VM's or a physical node's.
+member_wg() { if is_phys "$1"; then physvar "$1" WG; else vmvar "$1" WG; fi; }
+
+# A command on a physical node's server, with stdin: phys_ssh NODE CMD. PHYS_SSH_TIMEOUT
+# (seconds), if set, bounds the whole command, connection included.
+phys_ssh() {
+    local host jump bound=()
+    host=$(physvar "$1" HOST)
+    shift
+    [[ -z ${PHYS_SSH_TIMEOUT:-} ]] || bound=(timeout -k 5 "$PHYS_SSH_TIMEOUT")
+    if on_host "$host"; then
+        "${bound[@]}" bash -c "$*"
+        return
+    fi
+    jump=$(host_jump "$host")
+    "${bound[@]}" ssh "${SSH_OPTS[@]}" ${jump:+-J "$jump"} "$host" "$@"
+}
+
+# Runs a script on a physical node's server, as run_on_vm runs it in a VM: common.sh first, and
+# for scripts/host/phys-node.sh, kubeadm.sh's functions too.   run_on_phys NODE SCRIPT [ARGS...]
+run_on_phys() {
+    local node=$1 script=$2
+    shift 2
+    local args=""
+    (($#)) && args=$(printf ' %q' "$@")
+    {
+        cat "$SCRIPTS/guest/common.sh"
+        if [[ $script == "$SCRIPTS/host/phys-node.sh" ]]; then
+            # kubeadm.sh without its command dispatch: its functions only.
+            printf 'kubeadm_functions_only=1\n'
+            cat "$SCRIPTS/guest/kubeadm.sh"
+        fi
+        cat "$script"
+    } | phys_ssh "$node" "env ${ENV_VARS:-} bash -c $(printf %q "$REMOTE_RUNNER") _$args"
+}
+
+# run_on_member / member_ssh: run_on_vm and vssh, or their physical-node forms.
+run_on_member() { if is_phys "$1"; then run_on_phys "$@"; else run_on_vm "$@"; fi; }
+member_ssh() { if is_phys "$1"; then phys_ssh "$@"; else vssh "$@"; fi; }
+
+# The physical nodes' containerd client (scripts/host/phys-node.sh's containerd, not Docker's).
+# shellcheck disable=SC2034 # used by lab.sh
+PHYS_CTR="sudo /opt/flaminio-k8s/bin/ctr --address /run/flaminio-containerd/containerd.sock"
+
+# What scripts/host/phys-node.sh reads, for physical node $1, and VAR=value pairs, as remote env
+# words: the node, its data device, the Kubernetes pins.
+phys_env() {
+    local p=$1
+    shift
+    guest_env "NODE_NAME=$p" "NODE_IP=$(physvar "$p" WG)" "DATA_MODE=$(physvar "$p" DATA)" "DATA_GIB=$PHYS_DATA_GIB" \
+        "DATA_FILE=$(physvar "$p" DATA_FILE)" "MD_NAME=$(physvar "$p" MD)" "VG=$(physvar "$p" VG)" "LV=$PHYS_LV" \
+        "MD_DISKS=$(physvar "$p" MD_DISKS)" "KUBERNETES_VERSION=$KUBERNETES_VERSION" \
+        "KUBERNETES_CNI_VERSION=$KUBERNETES_CNI_VERSION" "KUBERNETES_APT_KEY_FPR=$KUBERNETES_APT_KEY_FPR" \
+        "CONTAINERD_VERSION=$CONTAINERD_VERSION" "CONTAINERD_SHA256=$CONTAINERD_SHA256" "RUNC_VERSION=$RUNC_VERSION" \
+        "RUNC_SHA256=$RUNC_SHA256" "$@"
+}
+
+# phys_sh NODE COMMAND [VAR=value...]: scripts/host/phys-node.sh COMMAND on NODE's server.
+phys_sh() {
+    local p=$1 command=$2
+    shift 2
+    ENV_VARS="$(phys_env "$p" "$@")" run_on_phys "$p" "$SCRIPTS/host/phys-node.sh" "$command"
+}
+
+# The running Docker containers of NODE's server, one "/NAME ID STATUS STARTED RESTARTS" line
+# each (read-only).
+phys_snapshot() { phys_sh "$1" docker-snapshot </dev/null; }
+
+# phys_guard_ready NODE SNAPSHOT: refuses unless every container runs, and PHYS_x_GUARD (if set)
+# matches one of them.
+phys_guard_ready() {
+    local p=$1 snap=$2 pattern bad
+    bad=$(awk 'NF && $3 != "running" {print $1 " (" $3 ")"}' <<<"$snap")
+    [[ -z $bad ]] || die "$p: Docker containers not running before anything is done: $(tr '\n' ' ' <<<"$bad")"
+    pattern=$(physvar "$p" GUARD)
+    [[ -z $pattern ]] || awk '{sub(/^\//, "", $1); print $1}' <<<"$snap" | grep -Eq -- "$pattern" ||
+        die "$p: no running Docker container matches '$pattern' (its guard, scripts/lab.conf): refused, nothing done"
+}
+
+# phys_guard_check BEFORE AFTER: every container of BEFORE still runs, unchanged (the same id,
+# start time and restart count). Prints each one that changed, and fails.
+phys_guard_check() {
+    local line now bad=0
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        grep -qxF -- "$line" <<<"$2" && continue
+        now=$(grep -F -- "${line%% *} " <<<"$2" || true)
+        printf '  %s: was "%s", now "%s"\n' "${line%% *}" "$line" "${now:-gone}"
+        bad=1
+    done <<<"$1"
+    return "$bad"
+}
+
+# phys_guarded NODE WHAT CMD...: runs CMD between two snapshots of NODE's Docker containers
+# (79-U7b-P-6), in a subshell with errexit (a die in it ends CMD only). Refuses before CMD if
+# the containers are not all running or the guard pattern matches none; dies after CMD if one
+# that ran before has stopped or restarted, whatever CMD did; then dies if CMD failed. The
+# snapshots go to .lab/phys/NODE/docker.log. A plain command only: in a condition (if, while,
+# ||, &&, !) bash ignores errexit in CMD, so a failing command in it would not stop it; refused
+# there, before anything is done.
+phys_guarded() {
+    local p=$1 what=$2 before after rc flags=$- d="$LOCAL_STATE_DIR/phys/$1"
+    shift 2
+    set +e
+    (
+        set -e
+        false
+        exit 0
+    )
+    rc=$?
+    [[ $flags != *e* ]] || set -e
+    ((rc != 0)) || die "$p: phys_guarded ($what) runs in a condition, where errexit is ignored: refused, nothing done"
+    mkdir -p "$d"
+    before=$(phys_snapshot "$p") || die "$p: cannot list its Docker containers: nothing done ($what)"
+    phys_guard_ready "$p" "$before"
+    printf '%s before %s\n%s\n' "$(date -u +%FT%TZ)" "$what" "$before" >>"$d/docker.log"
+    set +e
+    (
+        set -e
+        "$@"
+    )
+    rc=$?
+    [[ $flags != *e* ]] || set -e
+    after=$(phys_snapshot "$p") || die "$p: cannot list its Docker containers after $what: check them now"
+    printf '%s after %s\n%s\n' "$(date -u +%FT%TZ)" "$what" "$after" >>"$d/docker.log"
+    phys_guard_check "$before" "$after" >&2 ||
+        die "$p: a Docker container that ran before $what stopped or restarted (above): stopped here; check the server's services now ($d/docker.log)"
+    ((rc == 0)) || die "$p: $what failed (above)"
+}
+
+# member_guarded MEMBER WHAT CMD...: phys_guarded on a physical node; CMD as it is on a VM. Dies
+# if CMD fails, as phys_guarded does.
+member_guarded() {
+    if is_phys "$1"; then
+        phys_guarded "$@"
+    else
+        local m=$1 what=$2
+        shift 2
+        "$@" || die "$m: $what refused (above)"
+    fi
+}
+
 # Runs a guest script detached from SSH (as a transient systemd unit in the VM), so long jobs
 # survive a dropped connection. Streams its output while polling, retrying through network
 # errors, and returns its exit status.   run_detached VM SCRIPT [ARGS...]

@@ -18,11 +18,11 @@ import (
 
 // Serve runs the given services on a CSI endpoint (unix:///path) until ctx ends. The
 // sidecars and the kubelet are the only callers; the socket is only reachable inside the pod
-// and through the kubelet's plugin directory.
+// and through its own socket directory on the host (the node plugin's is checked by NewNode).
 func Serve(ctx context.Context, endpoint string, id Identity, ctrl *Controller, node *Node) error {
-	path, ok := strings.CutPrefix(endpoint, "unix://")
-	if !ok {
-		return fmt.Errorf("endpoint %q: unix:///path only", endpoint)
+	path, err := endpointPath(endpoint)
+	if err != nil {
+		return err
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -45,6 +45,15 @@ func Serve(ctx context.Context, endpoint string, id Identity, ctrl *Controller, 
 	}()
 	slog.Info("serving", "driver", DriverName, "version", Version, "endpoint", endpoint)
 	return srv.Serve(lis)
+}
+
+// endpointPath is the socket path of a unix:///path CSI endpoint.
+func endpointPath(endpoint string) (string, error) {
+	path, ok := strings.CutPrefix(endpoint, "unix://")
+	if !ok {
+		return "", fmt.Errorf("endpoint %q: unix:///path only", endpoint)
+	}
+	return path, nil
 }
 
 func logCalls(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {

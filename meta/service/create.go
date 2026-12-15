@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -90,9 +91,15 @@ func decodeRoot(b []byte) (createRoot, error) {
 	if r.Schema != createRootSchema {
 		return createRoot{}, status.Errorf(codes.DataLoss, "create root schema %d", r.Schema)
 	}
-	if err := r.Spec.Validate(); err != nil {
+	fields, err := authorityRecordFields(b, "spec")
+	if err != nil {
+		return createRoot{}, err
+	}
+	spec, err := domain.DecodeCreateSpec(fields["spec"])
+	if err != nil {
 		return createRoot{}, status.Errorf(codes.DataLoss, "create root spec: %v", err)
 	}
+	r.Spec = spec
 	return r, nil
 }
 
@@ -104,20 +111,89 @@ func decodeHeaderBounded(b []byte) (domain.Header, error) {
 	if err := json.Unmarshal(b, &h); err != nil {
 		return domain.Header{}, status.Errorf(codes.DataLoss, "volume header: %v", err)
 	}
-	if h.CreateSpec != nil {
-		var raw struct {
-			CreateSpec json.RawMessage `json:"create_spec"`
-		}
-		if err := json.Unmarshal(b, &raw); err != nil {
-			return domain.Header{}, status.Errorf(codes.DataLoss, "volume header: %v", err)
-		}
-		identity, err := domain.DecodeCreateSpec(raw.CreateSpec)
+	fields, err := authorityRecordFields(b, "create_spec", "use")
+	if err != nil {
+		return domain.Header{}, err
+	}
+	if raw, present := fields["create_spec"]; present {
+		identity, err := domain.DecodeCreateSpec(raw)
 		if err != nil {
 			return domain.Header{}, status.Errorf(codes.DataLoss, "create_spec: %v", err)
 		}
 		h.CreateSpec = &identity
 	}
+	if raw, present := fields["use"]; present {
+		u, err := domain.DecodeUseAuthority(raw, h.FirstEpoch, h.Epoch)
+		if err != nil {
+			return domain.Header{}, status.Errorf(codes.DataLoss, "volume use: %v", err)
+		}
+		profile := domain.UseProfileUnknown
+		if h.CreateSpec != nil {
+			profile = h.CreateSpec.UseProfile
+		}
+		if err := u.ValidateIdentity(profile, h.Target); err != nil {
+			return domain.Header{}, status.Errorf(codes.DataLoss, "volume use identity: %v", err)
+		}
+		h.Use = &u
+	}
 	return h, nil
+}
+
+// authorityRecordFields preserves older record fields while refusing ambiguous spellings,
+// duplicates and nulls at the new authority/immutable-identity boundaries. Nested schemas
+// are decoded strictly by the domain. The enclosing JSON has already been parsed.
+func authorityRecordFields(b []byte, names ...string) (map[string]json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	token, err := d.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, status.Error(codes.DataLoss, "stored record is not an object")
+	}
+	fields := make(map[string]json.RawMessage, len(names))
+	for d.More() {
+		token, err := d.Token()
+		if err != nil {
+			return nil, status.Error(codes.DataLoss, "stored record field")
+		}
+		name, _ := token.(string)
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, status.Error(codes.DataLoss, "stored record value")
+		}
+		for _, canonical := range names {
+			if !strings.EqualFold(name, canonical) {
+				continue
+			}
+			if _, present := fields[canonical]; present || name != canonical || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+				return nil, status.Errorf(codes.DataLoss, "ambiguous stored %s", canonical)
+			}
+			fields[canonical] = value
+		}
+	}
+	return fields, nil
+}
+
+// Even syntactically corrupt values of a present use field retain DataLoss classification.
+// Read the field token before its value; a legacy header's historical error mapping is
+// retained only when no authority boundary was encountered.
+func hasUseField(b []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(b))
+	token, err := d.Token()
+	if err != nil || token != json.Delim('{') {
+		return false
+	}
+	for d.More() {
+		token, err := d.Token()
+		if err != nil {
+			return false
+		}
+		if name, ok := token.(string); ok && strings.EqualFold(name, "use") {
+			return true
+		}
+		if err := d.Decode(new(json.RawMessage)); err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 func decodeChunkBounded(b []byte) (domain.Chunk, error) {
@@ -307,7 +383,7 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 	if h.Creating {
 		if h.CreateOperation == "" || h.CreateSpec == nil {
 			// Legacy creating claim: incompatible with adoption; may finish via rollback then fresh admit.
-			if want.ScalarEqual(domain.CreateSpec{
+			if want.UseProfile == domain.UseProfileUnknown && want.ScalarEqual(domain.CreateSpec{
 				SizeBytes: h.SizeBytes, ChunkBytes: h.ChunkBytes, Replicas: h.Replicas, MinISR: h.MinISR,
 			}) {
 				if err := s.finishLegacyCreate(ctx, id, e.Rev, h, want); err != nil {
@@ -327,7 +403,7 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		if !h.CreateSpec.Equal(want) {
 			return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
 		}
-	} else if !want.ScalarEqual(domain.CreateSpec{
+	} else if want.UseProfile != domain.UseProfileUnknown || !want.ScalarEqual(domain.CreateSpec{
 		SizeBytes: h.SizeBytes, ChunkBytes: h.ChunkBytes, Replicas: h.Replicas, MinISR: h.MinISR,
 	}) {
 		return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)

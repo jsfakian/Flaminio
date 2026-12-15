@@ -18,6 +18,7 @@ its consequences. An ADR's status is one of **Proposed**, **Accepted**, **Supers
 | [0018](0018-admit-only-representable-volume-geometries.md) | Admit only complete and representable volume geometries | Accepted |
 | [0019](0019-fence-placement-admission-and-drain-completion.md) | Fence placement admission and validate drain generations | Accepted |
 | [0020](0020-admit-qualified-physical-clocks-and-quarantine-faults.md) | Admit qualified physical lease clocks and quarantine discontinuities | Accepted |
+| [0021](0021-csi-mount-ownership-is-durable-and-kernel-corroborated.md) | CSI mount ownership is durable and corroborated by the kernel | Accepted |
 
 The 2026-11-12 review found that ADR 0005's immediate-read rule predates the stricter,
 implemented takeover protocol. Proposed ADR 0007 records the correction; do not use the old

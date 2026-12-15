@@ -36,6 +36,7 @@ clock_preflight() {
     if [[ -n ${FLAMINIO_IO:-} ]]; then
         io_bin=$(bench_binary "$FLAMINIO_IO") || return
     fi
+    [[ ${PHYS_NODE:-0} != 1 ]] || io_bin=$(phys_io_bin) || return
     [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || io_bin=${IO_BIN:-$io_bin}
     [[ -x $io_bin ]] || die "flaminio-io not built; run make deploy"
     sudo "$io_bin" clock-check --clock-contract "${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}" --json ||
@@ -50,6 +51,21 @@ bench_binary() {
     path=$(realpath -e "$1") || die "benchmark binary is missing"
     [[ $path == "$root/"* && -x $path ]] || die "FLAMINIO_IO must resolve under $root"
     printf '%s\n' "$path"
+}
+
+# A physical node's flaminio-io (PHYS_NODE=1): only the fixed install of scripts/host/
+# phys-node.sh, a root-owned file in root-owned directories that only root may write.
+phys_io_bin() {
+    local p=/opt/flaminio/bin/flaminio-io uid=0 d st
+    [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || p=${PHYS_IO_BIN:-$p} uid=${ROOT_UID:-$uid}
+    [[ -f $p && -x $p ]] || die "$p is not installed (make phys-up)"
+    for d in "$p" "${p%/*}" "${p%/*/*}"; do
+        st=$(sudo stat -c '%u %a' -- "$d") || die "cannot stat $d"
+        if sudo test -L "$d" || [[ ${st% *} != "$uid" ]] || (((8#${st#* } & 8#022) != 0)); then
+            die "$d is not root-owned, is writable by group or others, or is a link: reinstall it (make phys-up)"
+        fi
+    done
+    printf '%s\n' "$p"
 }
 
 bench_root() {
