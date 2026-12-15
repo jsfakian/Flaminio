@@ -37,6 +37,7 @@ const (
 	maxEvidenceBytes      = 4096
 	stateLockName         = "lock"
 	stateProfilesDir      = "profiles"
+	readonlyDeviceKeyHex  = 32 // A readonly device key: a UUIDv4's 128 bits as lowercase hex.
 )
 
 var (
@@ -104,9 +105,36 @@ type ownerCapability struct {
 	Flags      []string `json:"flags"`
 }
 
+type readonlyDeviceState string
+
+const (
+	readonlyIntent   readonlyDeviceState = "intent"   // The key is durable; no device identity yet.
+	readonlyCreated  readonlyDeviceState = "created"  // The device's identity is durable and fixed.
+	readonlyClearing readonlyDeviceState = "clearing" // The plugin's own teardown is recorded.
+)
+
+// readonlyDevice is a readonly block publication's read-only ublk device (issue 79,
+// readonly raw block, R7): the publication's key, then the device's #15-shaped identity,
+// served over the record's attachment. The identity is empty exactly in intent, so an
+// intent encodes as its state and key only.
+type readonlyDevice struct {
+	State            readonlyDeviceState `json:"state"`
+	Key              string              `json:"key"`
+	Rdev             string              `json:"rdev,omitempty"`
+	Diskseq          uint64              `json:"diskseq,omitempty"`
+	Size             uint64              `json:"size,omitempty"`
+	LogicalBlockSize uint32              `json:"logical_block_size,omitempty"`
+	BootID           string              `json:"boot_id,omitempty"`
+	DaemonInstance   uint64              `json:"daemon_instance,omitempty"`
+	AttachGeneration uint64              `json:"attach_generation,omitempty"`
+	FirstEpoch       uint64              `json:"first_epoch,omitempty"`
+}
+
 // ownerRecord is path schema 1: the initialization appendix's exact flat fields in
 // order, then operation, authority_epoch, target_nonce and purpose. Only
 // reserved_unbound has the null device tuple. Credentials are never persisted.
+// readonly_device appears only on a readonly block publication; every other record
+// encodes as it did before the field existed, and an older reader refuses it (R15).
 type ownerRecord struct {
 	Schema           uint32           `json:"schema"`
 	Path             string           `json:"path"`
@@ -137,6 +165,7 @@ type ownerRecord struct {
 	AuthorityEpoch   uint64           `json:"authority_epoch"`
 	TargetNonce      stateNonce       `json:"target_nonce"`
 	Purpose          operationPurpose `json:"purpose"`
+	ReadonlyDevice   *readonlyDevice  `json:"readonly_device,omitempty"`
 }
 
 // incarnationProfile is a corroborating per-incarnation cache. Its progress only
@@ -328,6 +357,9 @@ func (r ownerRecord) validate() error {
 			return errors.New("incomplete device lifetime tuple")
 		}
 	}
+	if err := r.validateReadonlyDevice(); err != nil {
+		return err
+	}
 	if err := r.validateMount(); err != nil {
 		return err
 	}
@@ -345,6 +377,63 @@ func (r ownerRecord) validate() error {
 	}
 	if !validAuthority(r.FirstEpoch, r.AuthorityEpoch, r.TargetNonce) || r.Phase != phaseReservedUnbound && r.AuthorityEpoch == 0 {
 		return errors.New("invalid operation authority binding")
+	}
+	return nil
+}
+
+// validateReadonlyDevice runs after the device tuple's check, so every phase a device
+// state allows has the attachment's tuple. A readonly block publication records its key
+// while preparing, is ready only with its created device, and moves to clearing only
+// while removing; the device is never the attachment's writable device (R1, R7).
+func (r ownerRecord) validateReadonlyDevice() error {
+	d := r.ReadonlyDevice
+	readonlyBlock := r.Kind == volumePublishPath && r.block() && r.Readonly
+	if d == nil {
+		if readonlyBlock && r.Phase == phaseReady {
+			return errors.New("a ready readonly block publication requires its created readonly device")
+		}
+		return nil
+	}
+	if !readonlyBlock {
+		return errors.New("readonly_device belongs only to a readonly block publication")
+	}
+	if !lowerHex(d.Key, readonlyDeviceKeyHex) {
+		return errors.New("readonly device key must be lowercase hex of its fixed length")
+	}
+	var phases []ownerPhase
+	switch d.State {
+	case readonlyIntent:
+		if *d != (readonlyDevice{State: readonlyIntent, Key: d.Key}) {
+			return errors.New("readonly device intent has a key and no identity")
+		}
+		phases = []ownerPhase{phasePreparing, phaseRemoving}
+	case readonlyCreated:
+		phases = []ownerPhase{phasePreparing, phaseReady, phaseRemoving}
+	case readonlyClearing:
+		phases = []ownerPhase{phaseRemoving}
+	default:
+		return errors.New("unknown readonly device state")
+	}
+	if !slices.Contains(phases, r.Phase) {
+		return fmt.Errorf("readonly device state %s is not possible in phase %s", d.State, r.Phase)
+	}
+	if d.State == readonlyIntent {
+		return nil
+	}
+	rdev, err := canonicalDeviceNumber(d.Rdev)
+	if err != nil || rdev == (deviceNumber{}) {
+		return errors.New("readonly device requires a canonical device number")
+	}
+	block := uint64(d.LogicalBlockSize)
+	switch {
+	case d.Rdev == *r.DeviceRdev:
+		return errors.New("readonly device is the attachment's writable device")
+	case d.Diskseq == 0 || d.Size == 0:
+		return errors.New("readonly device requires a disk sequence number and a size")
+	case block < 512 || block > 65536 || block&(block-1) != 0 || d.Size%block != 0:
+		return errors.New("readonly device size and logical block size do not match")
+	case d.BootID != r.BootID || d.DaemonInstance != *r.DaemonInstance || d.AttachGeneration != *r.AttachGeneration || d.FirstEpoch != r.FirstEpoch:
+		return errors.New("readonly device identity must name the record's boot and attachment lifetime")
 	}
 	return nil
 }
@@ -500,7 +589,8 @@ var livePhases = []ownerPhase{phaseReservedUnbound, phaseBound, phasePreparing, 
 // operation starts unbound; initialization never follows a normal operation; and
 // namespace or new mount evidence is recorded only in the current namespace of
 // the same, current boot, since mount IDs are comparable only within their
-// namespace (79-U5b-R1-1). Clearing mount evidence stays allowed.
+// namespace (79-U5b-R1-1). Clearing mount evidence stays allowed. The readonly
+// device follows checkReadonlyDeviceSuccessor, across operations too.
 func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespace) error {
 	switch {
 	case prev.Schema != next.Schema, prev.Path != next.Path, prev.Kind != next.Kind, prev.Volume != next.Volume, prev.Stage != next.Stage,
@@ -516,6 +606,9 @@ func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespac
 		return errors.New("namespace and mount evidence may move only to the current namespace of the same boot")
 	case prev.Purpose == purposeNormal && next.Purpose == purposeInitialization:
 		return errors.New("initialization cannot follow a normal operation")
+	}
+	if err := checkReadonlyDeviceSuccessor(prev, next); err != nil {
+		return err
 	}
 	if prev.Operation != next.Operation {
 		if next.Phase != phaseReservedUnbound {
@@ -539,6 +632,44 @@ func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespac
 		return errors.New("operation authority epoch cannot decrease")
 	}
 	return nil
+}
+
+// checkReadonlyDeviceSuccessor moves a readonly device record only forward: absent, then
+// intent (its key, recorded while preparing), then created (the identity, recorded once
+// while preparing), then clearing (the plugin's own teardown, while removing). The key
+// never changes and the identity is fixed once durable (R9, R10); the field is never
+// dropped, and the record retires only whole, with its owner. That the device is gone
+// first (R11) is the node lifecycle's rule (clearReadonlyDevice), not the store's.
+func checkReadonlyDeviceSuccessor(prev, next ownerRecord) error {
+	a, b := prev.ReadonlyDevice, next.ReadonlyDevice
+	switch {
+	case a == nil && b == nil:
+		return nil
+	case b == nil:
+		return errors.New("a recorded readonly device is never dropped")
+	case a == nil:
+		if b.State != readonlyIntent || next.Phase != phasePreparing {
+			return errors.New("a readonly device is first recorded as its key's intent, while preparing")
+		}
+		return nil
+	case a.Key != b.Key:
+		return errors.New("a readonly device key is immutable")
+	case *a == *b:
+		return nil
+	case a.State == readonlyIntent && b.State == readonlyCreated:
+		if prev.Phase != phasePreparing || next.Phase != phasePreparing {
+			return errors.New("a readonly device identity is recorded only while preparing")
+		}
+		return nil
+	case a.State == readonlyCreated && b.State == readonlyClearing && next.Phase == phaseRemoving:
+		same := *b
+		same.State = a.State
+		if same != *a {
+			return errors.New("a readonly device identity is fixed once durable")
+		}
+		return nil
+	}
+	return fmt.Errorf("readonly device cannot move from %s (%s) to %s (%s)", a.State, prev.Phase, b.State, next.Phase)
 }
 
 // checkPublicationStage applies the live link rules when a publication is

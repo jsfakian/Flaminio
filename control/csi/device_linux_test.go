@@ -615,3 +615,17 @@ func rootUblkMountCases(t *testing.T, identities []DeviceIdentity) {
 		}
 	}
 }
+
+// The held device's logical block size must be positive (R5); the ioctls themselves are
+// covered by the root tests.
+func TestNewBlockStateRefusesNonPositiveBlockSize(t *testing.T) {
+	got, err := newBlockState(1, 1<<30, 4096)
+	if err != nil || got != (blockState{readOnly: 1, size: 1 << 30, logicalBlockSize: 4096}) {
+		t.Fatalf("block state %+v %v", got, err)
+	}
+	for _, bs := range []int32{0, -1} {
+		if _, err := newBlockState(1, 1<<30, bs); err == nil {
+			t.Fatalf("logical block size %d accepted", bs)
+		}
+	}
+}

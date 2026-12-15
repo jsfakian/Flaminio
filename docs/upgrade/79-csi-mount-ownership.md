@@ -134,9 +134,6 @@ After the upgrade these are refused, most of which the previous release accepted
 - any `volume_mount_group`, a filesystem type other than ext4, an access mode other than the
   single-node ones (SINGLE_NODE_WRITER, SINGLE_NODE_READER_ONLY, SINGLE_NODE_SINGLE_WRITER,
   SINGLE_NODE_MULTI_WRITER), and a request mixing block and filesystem;
-- a readonly raw-block publication, and a reader-only raw-block stage (FailedPrecondition,
-  before the device is exposed): no raw-block readonly mechanism is chosen yet
-  ([follow-ups](../followups.md) §16);
 - a second publication of a volume other than under SINGLE_NODE_MULTI_WRITER, a stage or
   target already used by another volume or capability (AlreadyExists or FailedPrecondition);
 - paths other than kubelet v1.35.0's templates under `--kubelet-root`, and static Pods'
@@ -148,6 +145,9 @@ After the upgrade these are refused, most of which the previous release accepted
   seals it, so the other kind is refused for good. A blank pre-upgrade volume therefore cannot
   become a filesystem volume; create a new one.
 
+A readonly raw-block publication and a reader-only raw-block stage are accepted: each readonly
+publication gets a read-only device of its own (Readonly raw block, below).
+
 The repository's StorageClass sets no `mountOptions`. Check your StorageClasses and PVs:
 
 ```bash
@@ -156,6 +156,43 @@ for i in json.load(sys.stdin)["items"]:
     o = i.get("mountOptions") or i.get("spec", {}).get("mountOptions")
     if o: print(i["kind"], i["metadata"]["name"], o)'
 ```
+
+## Readonly raw block
+
+A raw-block publication whose effective readonly is set (the request's `readonly`, a PV's
+`csi.readOnly`, a reader-only access mode or an `ro` flag) is bound to a read-only ublk device
+of its own, which the data plane serves over the volume's live attachment: not to the volume's
+device ([ADR 0022](../adr/0022-read-only-raw-block-publications-use-a-second-read-only-ublk-device.md),
+[plan](../issues/79/readonly-block/)). The kernel refuses every write call to it
+(`set_disk_ro`; a root `BLKROSET 0` does not clear it), and the data plane refuses any write that
+reaches it. The volume's own device and its other publications stay writable. Unpublishing tears
+down only that publication's device; while something still holds it open, NodeUnpublish returns
+FailedPrecondition with its state kept, and a retry finishes once it is closed.
+
+- **The data plane must be this release's.** The node plugin asks it for the device over the
+  control socket (`attach-readonly`); an older daemon does not know the request, and the
+  publication fails closed (FailedPrecondition), as on a kernel without the ublk read-only
+  attribute or disk sequence numbers. Step 4 of the procedure upgrades the data plane first.
+- **Coherence.** A write is acknowledged once an `O_DIRECT` write, or a buffered write and then
+  an `fsync`, has completed. An `O_DIRECT` read through a readonly publication returns every
+  write acknowledged through another publication before the read started: both devices read the
+  same live store. A buffered read may return data cached earlier in the readonly device's own
+  page cache, as a reader on another node could. A reader that must see another publication's
+  writes reads with `O_DIRECT`, or its writers `fsync`.
+- **Before a downgrade, unpublish every readonly raw-block publication** (delete or evict the Pods
+  that use them). A plugin without readonly raw block refuses its whole state while any record has
+  a read-only device, so every Flaminio volume on that node stops until those publications are
+  unpublished by a plugin that knows them. On each node this prints nothing once they are gone;
+  it lists the owner records (the files named by 64 hex digits directly in the root-only state
+  directory, not its `profiles`) that still have one. Root expands and searches them; any error
+  output means the check did not run:
+
+  ```bash
+  sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -l '"readonly_device"' {} +
+  ```
+
+  The data plane's `/run/flaminio/ublk` records keep their shape: an older daemon reaps a
+  leftover read-only device by its kernel identity, as it does any device.
 
 ## Upgrade procedure
 
@@ -368,7 +405,9 @@ only local intent for a quiesced manual recovery.
 
 The shipped-image loop test (`make csi-mount-test`), the admission test on a real API server
 (`make csi-admission-test`) and a deployment on the lab's upstream kubelet v1.35.0 nodes
-(`make k8s-up`, `make csi-deploy`; [lab guide](../lab.md)) passed on 2026-12-11. The volume test
-(`make csi-test`) needs nodes qualified for the physical clock profile (#83), which the lab VMs
-are not. See [follow-ups](../followups.md) §16–§18 and the
+(`make k8s-up`, `make csi-deploy`; [lab guide](../lab.md)) passed on 2026-12-11. Readonly raw
+block passed `make csi-mount-test` on 2026-12-14 (Linux 6.8, real read-only ublk devices of a
+local data plane); its lab step and a node reboot wait for the same qualified nodes. The volume
+test (`make csi-test`) needs nodes qualified for the physical clock profile (#83), which the lab
+VMs are not. See [follow-ups](../followups.md) §16–§18 and the
 [#79 report](../issues/79/report.md).

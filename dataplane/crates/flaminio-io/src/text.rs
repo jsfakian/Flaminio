@@ -160,6 +160,15 @@ impl Identity {
     }
 }
 
+/// A readonly device key (issue #79): exactly 32 lowercase hex digits, the plugin's 128-bit
+/// random per-publication nonce.
+pub fn valid_readonly_key(key: &str) -> bool {
+    key.len() == 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn decode_epoch(bytes: &[u8]) -> Option<u64> {
     if bytes.len() as u64 > 21 {
         return None;
@@ -225,6 +234,9 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         "detach-device",
         "delete",
         "device-info",
+        "attach-readonly",
+        "readonly-device-info",
+        "detach-readonly",
     ]
     .contains(&command)
         || (command == "status" && words.len() > 1);
@@ -269,7 +281,13 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
                     .iter()
                     .all(|text| decode_base64url(text).is_some())
         }
-        ["detach-device", _, identity @ ..] => Identity::parse(identity).is_some(),
+        ["detach-device" | "detach-readonly", _, identity @ ..] => {
+            Identity::parse(identity).is_some()
+        }
+        ["attach-readonly", _, b, i, g, f, r, d, key] => {
+            Identity::parse(&[*b, *i, *g, *f, *r, *d]).is_some() && valid_readonly_key(key)
+        }
+        ["readonly-device-info", _, rdev] => Rdev::parse(rdev).is_some(),
         ["attach", _, token, handoff, within @ ..] if within.len() <= 1 => {
             token.len() <= 4096
                 && handoff.len() == 179
@@ -282,7 +300,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         _ => false,
     };
     if !valid {
-        if command == "detach-device"
+        if ["detach-device", "detach-readonly"].contains(&command)
             && let Some(volume) = words.get(1)
         {
             return Err(format!("{volume}: identity: invalid attachment identity"));
@@ -314,6 +332,8 @@ mod tests {
         operations: Vec<Case>,
         credentials: Vec<Case>,
         operation_commands: Vec<Case>,
+        readonly_keys: Vec<Case>,
+        readonly_commands: Vec<Case>,
     }
 
     #[test]
@@ -359,6 +379,22 @@ mod tests {
             );
         }
         for case in vectors.operation_commands {
+            assert_eq!(
+                decode_control(case.value.as_bytes()).is_ok(),
+                case.valid,
+                "{:?}",
+                case.value
+            );
+        }
+        for case in vectors.readonly_keys {
+            assert_eq!(
+                valid_readonly_key(&case.value),
+                case.valid,
+                "key {:?}",
+                case.value
+            );
+        }
+        for case in vectors.readonly_commands {
             assert_eq!(
                 decode_control(case.value.as_bytes()).is_ok(),
                 case.valid,

@@ -2,6 +2,7 @@ package csi
 
 import (
 	"bytes"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -957,4 +958,390 @@ func TestOwnerRecordRefusesNonUTF8Paths(t *testing.T) {
 	if _, err := encodeOwner(pub); err == nil {
 		t.Error("non-UTF-8 linked stage encoded")
 	}
+}
+
+// --- Readonly block devices (readonly raw block, unit RB2). ---
+
+const (
+	testPublishPath = "/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-1/pod"
+	testReadonlyKey = "3f2a9c41d07e4b6a8e15c2d9a0b7f364"
+)
+
+// readonlyAbsent stands for a record without readonly_device in the shape tables.
+const readonlyAbsent readonlyDeviceState = ""
+
+func testReadonlyDevice(state readonlyDeviceState) *readonlyDevice {
+	switch state {
+	case readonlyAbsent:
+		return nil
+	case readonlyIntent:
+		return &readonlyDevice{State: state, Key: testReadonlyKey}
+	}
+	return &readonlyDevice{State: state, Key: testReadonlyKey, Rdev: "259:4", Diskseq: 41, Size: 1 << 30, LogicalBlockSize: 4096,
+		BootID: testOwnerBoot, DaemonInstance: 3, AttachGeneration: 5, FirstEpoch: 7}
+}
+
+// testReadonlyPublish is a readonly block publication (mode 7, as two of them share a
+// stage) in a phase and device state; the attachment tuple is testBound's.
+func testReadonlyPublish(phase ownerPhase, state readonlyDeviceState) ownerRecord {
+	r := testPublishOwner(testPublishPath, testStagePath)
+	if phase != phaseReservedUnbound {
+		r = testBound(r)
+	}
+	r.Phase, r.Readonly = phase, true
+	r.Capability = ownerCapability{AccessType: "block", AccessMode: 7, Flags: []string{}}
+	r.ReadonlyDevice = testReadonlyDevice(state)
+	return r
+}
+
+var (
+	ownerPhases    = []ownerPhase{phaseReservedUnbound, phaseBound, phasePreparing, phaseReady, phaseRemoving}
+	readonlyStates = []readonlyDeviceState{readonlyAbsent, readonlyIntent, readonlyCreated, readonlyClearing}
+	// readonlyShapes lists each state's phases on a readonly block publication, typed here
+	// independently of validate: the key is recorded while preparing, the publication is
+	// ready only with its created device, and clearing happens only while removing.
+	readonlyShapes = map[readonlyDeviceState][]ownerPhase{
+		readonlyAbsent:   {phaseReservedUnbound, phaseBound, phasePreparing, phaseRemoving},
+		readonlyIntent:   {phasePreparing, phaseRemoving},
+		readonlyCreated:  {phasePreparing, phaseReady, phaseRemoving},
+		readonlyClearing: {phaseRemoving},
+	}
+)
+
+// R7, R15: readonly_device sits after purpose with the contract's fields, only on a
+// readonly block publication, in the phases its state allows; an intent is its key alone.
+// No other record changes a byte (TestOwnerRecordExactCanonicalBytes pins those).
+func TestReadonlyDeviceRecordShapes(t *testing.T) {
+	for _, state := range readonlyStates {
+		for _, phase := range ownerPhases {
+			r := testReadonlyPublish(phase, state)
+			b, err := encodeOwner(r)
+			if want := slices.Contains(readonlyShapes[state], phase); (err == nil) != want {
+				t.Errorf("%q in %s: %v, want valid %v", state, phase, err, want)
+			}
+			if err != nil {
+				continue
+			}
+			got, err := decodeOwner(ownerKey(r.Path), b)
+			if err != nil || (got.ReadonlyDevice == nil) != (r.ReadonlyDevice == nil) || got.ReadonlyDevice != nil && *got.ReadonlyDevice != *r.ReadonlyDevice {
+				t.Errorf("%q in %s round trip: %+v %v", state, phase, got.ReadonlyDevice, err)
+			}
+			if r.ReadonlyDevice == nil && bytes.Contains(b, []byte("readonly_device")) {
+				t.Errorf("%s record without a device encodes the field: %s", phase, b)
+			}
+		}
+	}
+	ready := testReadonlyPublish(phaseReady, readonlyCreated)
+	b := mustEncodeOwner(t, ready)
+	created := `"readonly_device":{"state":"created","key":"` + testReadonlyKey + `","rdev":"259:4","diskseq":41,"size":1073741824,` +
+		`"logical_block_size":4096,"boot_id":"` + testOwnerBoot + `","daemon_instance":3,"attach_generation":5,"first_epoch":7}`
+	if want := `"purpose":"normal",` + created + `}`; !bytes.HasSuffix(b, []byte(want)) {
+		t.Fatalf("readonly device encoding\n got %s\nwant suffix %s", b, want)
+	}
+	intent := mustEncodeOwner(t, testReadonlyPublish(phasePreparing, readonlyIntent))
+	if want := `"purpose":"normal","readonly_device":{"state":"intent","key":"` + testReadonlyKey + `"}}`; !bytes.HasSuffix(intent, []byte(want)) {
+		t.Fatalf("readonly device intent encoding\n got %s\nwant suffix %s", intent, want)
+	}
+	for name, c := range map[string][2]string{
+		"null device":     {created, `"readonly_device":null`},
+		"unknown field":   {`"first_epoch":7}`, `"first_epoch":7,"partscan":false}`},
+		"missing field":   {`,"diskseq":41`, ``},
+		"duplicate field": {`"diskseq":41`, `"diskseq":41,"diskseq":41`},
+		"reordered":       {`"rdev":"259:4","diskseq":41`, `"diskseq":41,"rdev":"259:4"`},
+		"case variant":    {`"readonly_device"`, `"Readonly_device"`},
+		"inner case":      {`"key"`, `"Key"`},
+		"string diskseq":  {`"diskseq":41`, `"diskseq":"41"`},
+		"whitespace":      {`{"state"`, `{ "state"`},
+	} {
+		bad := strings.Replace(string(b), c[0], c[1], 1)
+		if bad == string(b) {
+			t.Fatalf("%s: fixture lacks %s", name, c[0])
+		}
+		if _, err := decodeOwner(ownerKey(ready.Path), []byte(bad)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := decodeOwner(ownerKey(ready.Path), bytes.Replace(intent, []byte(`"}}`), []byte(`","rdev":"","diskseq":0}}`), 1)); err == nil {
+		t.Error("intent with explicit empty identity accepted")
+	}
+
+	// Presence: only on a block publication with effective readonly, which is ready only
+	// with its device.
+	for name, mutate := range map[string]func(*ownerRecord){
+		"ready readonly block without device": func(r *ownerRecord) { r.ReadonlyDevice = nil },
+		"writable block":                      func(r *ownerRecord) { r.Readonly = false },
+		"readonly filesystem": func(r *ownerRecord) {
+			r.Capability = ownerCapability{AccessType: "mount", AccessMode: 7, FSType: "ext4", Flags: []string{"nodev", "nosuid"}}
+		},
+		"block stage": func(r *ownerRecord) { r.Kind, r.Stage = volumeStagePath, r.Path },
+	} {
+		r := testReadonlyPublish(phaseReady, readonlyCreated)
+		mutate(&r)
+		if err := r.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+		if r.ReadonlyDevice != nil {
+			r.ReadonlyDevice = nil
+			if err := r.validate(); err != nil {
+				t.Errorf("%s without the device refused: %v", name, err)
+			}
+		}
+	}
+
+	// Each bad key or identity value alone.
+	for name, mutate := range map[string]func(*readonlyDevice){
+		"unknown state":         func(d *readonlyDevice) { d.State = "owned" },
+		"empty state":           func(d *readonlyDevice) { d.State = "" },
+		"empty key":             func(d *readonlyDevice) { d.Key = "" },
+		"short key":             func(d *readonlyDevice) { d.Key = d.Key[1:] },
+		"long key":              func(d *readonlyDevice) { d.Key += "0" },
+		"uppercase key":         func(d *readonlyDevice) { d.Key = strings.ToUpper(d.Key) },
+		"uuid key":              func(d *readonlyDevice) { d.Key = testOperation },
+		"non-hex key":           func(d *readonlyDevice) { d.Key = strings.Repeat("g", readonlyDeviceKeyHex) },
+		"no number":             func(d *readonlyDevice) { d.Rdev = "0:0" },
+		"empty number":          func(d *readonlyDevice) { d.Rdev = "" },
+		"noncanonical number":   func(d *readonlyDevice) { d.Rdev = "259:04" },
+		"the writable device":   func(d *readonlyDevice) { d.Rdev = "259:1" },
+		"zero diskseq":          func(d *readonlyDevice) { d.Diskseq = 0 },
+		"zero size":             func(d *readonlyDevice) { d.Size = 0 },
+		"size off the block":    func(d *readonlyDevice) { d.Size += 512 },
+		"zero block":            func(d *readonlyDevice) { d.LogicalBlockSize = 0 },
+		"small block":           func(d *readonlyDevice) { d.LogicalBlockSize = 256 },
+		"large block":           func(d *readonlyDevice) { d.LogicalBlockSize = 131072 },
+		"block no power of two": func(d *readonlyDevice) { d.LogicalBlockSize, d.Size = 1536, 1536*8 },
+		"empty boot":            func(d *readonlyDevice) { d.BootID = "" },
+		"another boot":          func(d *readonlyDevice) { d.BootID = "7f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b" },
+		"zero instance":         func(d *readonlyDevice) { d.DaemonInstance = 0 },
+		"another instance":      func(d *readonlyDevice) { d.DaemonInstance = 4 },
+		"zero generation":       func(d *readonlyDevice) { d.AttachGeneration = 0 },
+		"another generation":    func(d *readonlyDevice) { d.AttachGeneration = 6 },
+		"zero FirstEpoch":       func(d *readonlyDevice) { d.FirstEpoch = 0 },
+		"another FirstEpoch":    func(d *readonlyDevice) { d.FirstEpoch = 8 },
+		"intent with identity":  func(d *readonlyDevice) { d.State = readonlyIntent },
+		"intent with diskseq":   func(d *readonlyDevice) { *d = *testReadonlyDevice(readonlyIntent); d.Diskseq = 41 },
+		"intent with boot":      func(d *readonlyDevice) { *d = *testReadonlyDevice(readonlyIntent); d.BootID = testOwnerBoot },
+		"intent without key":    func(d *readonlyDevice) { *d = readonlyDevice{State: readonlyIntent} },
+	} {
+		r := testReadonlyPublish(phasePreparing, readonlyCreated)
+		mutate(r.ReadonlyDevice)
+		if err := r.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+		if _, err := encodeOwner(r); err == nil {
+			t.Errorf("%s encoded", name)
+		}
+	}
+	for _, block := range []uint32{512, 65536} {
+		r := testReadonlyPublish(phasePreparing, readonlyCreated)
+		r.ReadonlyDevice.LogicalBlockSize = block
+		if err := r.validate(); err != nil {
+			t.Errorf("block size %d refused: %v", block, err)
+		}
+	}
+}
+
+// R9, R10: every pair of valid shapes. The device moves only forward, absent -> intent
+// -> created -> clearing, one step at a time, in the phases listed here; an unchanged
+// device follows the phase order alone. The key never changes, and the identity is fixed
+// once durable.
+func TestReadonlyDeviceSuccessors(t *testing.T) {
+	type shape struct {
+		state readonlyDeviceState
+		phase ownerPhase
+	}
+	// steps lists the allowed device changes by (from, to) state and the phases they need.
+	steps := map[[2]readonlyDeviceState]func(from, to ownerPhase) bool{
+		{readonlyAbsent, readonlyIntent}:    func(_, to ownerPhase) bool { return to == phasePreparing },
+		{readonlyIntent, readonlyCreated}:   func(from, to ownerPhase) bool { return from == phasePreparing && to == phasePreparing },
+		{readonlyCreated, readonlyClearing}: func(_, to ownerPhase) bool { return to == phaseRemoving },
+	}
+	var shapes []shape
+	for _, state := range readonlyStates {
+		for _, phase := range readonlyShapes[state] {
+			shapes = append(shapes, shape{state, phase})
+		}
+	}
+	identity := map[string]func(*readonlyDevice){
+		"rdev":       func(d *readonlyDevice) { d.Rdev = "259:5" },
+		"diskseq":    func(d *readonlyDevice) { d.Diskseq++ },
+		"size":       func(d *readonlyDevice) { d.Size *= 2 },
+		"block size": func(d *readonlyDevice) { d.LogicalBlockSize = 512 },
+	}
+	for _, from := range shapes {
+		for _, to := range shapes {
+			prev, next := testReadonlyPublish(from.phase, from.state), testReadonlyPublish(to.phase, to.state)
+			phaseOK := from.phase == to.phase || to.phase == phaseRemoving ||
+				from.phase != phaseRemoving && slices.Index(ownerPhases, from.phase) < slices.Index(ownerPhases, to.phase)
+			deviceOK := from.state == to.state
+			if step, ok := steps[[2]readonlyDeviceState{from.state, to.state}]; ok {
+				deviceOK = step(from.phase, to.phase)
+			}
+			want := phaseOK && deviceOK
+			if err := checkOwnerSuccessor(prev, next, testOwnerBoot, testOwnerNS); (err == nil) != want {
+				t.Errorf("%v -> %v: %v, want allowed %v", from, to, err, want)
+			}
+			if !want || next.ReadonlyDevice == nil {
+				continue
+			}
+			// The key never changes.
+			rekeyed := next
+			rekeyed.ReadonlyDevice = testReadonlyDevice(to.state)
+			rekeyed.ReadonlyDevice.Key = "0123456789abcdef0123456789abcdef"
+			if err := rekeyed.validate(); err != nil {
+				t.Fatal(err)
+			}
+			if prev.ReadonlyDevice != nil && checkOwnerSuccessor(prev, rekeyed, testOwnerBoot, testOwnerNS) == nil {
+				t.Errorf("%v -> %v changed the key", from, to)
+			}
+			// A durable identity never changes.
+			if from.state != readonlyCreated && from.state != readonlyClearing {
+				continue
+			}
+			for name, mutate := range identity {
+				changed := next
+				changed.ReadonlyDevice = testReadonlyDevice(to.state)
+				mutate(changed.ReadonlyDevice)
+				if err := changed.validate(); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if checkOwnerSuccessor(prev, changed, testOwnerBoot, testOwnerNS) == nil {
+					t.Errorf("%v -> %v changed the %s", from, to, name)
+				}
+			}
+		}
+		// A new operation starts unbound, without a device: it must not drop a recorded one.
+		fresh := testReadonlyPublish(phaseReservedUnbound, readonlyAbsent)
+		fresh.Operation = testOperation2
+		err := checkOwnerSuccessor(testReadonlyPublish(from.phase, from.state), fresh, testOwnerBoot, testOwnerNS)
+		if want := from.state == readonlyAbsent && from.phase != phaseRemoving; (err == nil) != want {
+			t.Errorf("%v -> new operation: %v, want allowed %v", from, err, want)
+		}
+	}
+	// An identity recorded before the key was durable is refused (R9), whatever the phase.
+	for _, phase := range []ownerPhase{phaseBound, phasePreparing} {
+		if err := checkReadonlyDeviceSuccessor(testReadonlyPublish(phase, readonlyAbsent), testReadonlyPublish(phasePreparing, readonlyCreated)); err == nil {
+			t.Errorf("identity recorded from %s without its intent", phase)
+		}
+	}
+}
+
+// previousOwnerRecord is the owner record as merged before readonly_device.
+type previousOwnerRecord struct {
+	Schema           uint32           `json:"schema"`
+	Path             string           `json:"path"`
+	Kind             volumePathKind   `json:"kind"`
+	Volume           string           `json:"volume"`
+	Stage            string           `json:"stage"`
+	Capability       ownerCapability  `json:"capability"`
+	Readonly         bool             `json:"readonly"`
+	Phase            ownerPhase       `json:"phase"`
+	Created          bool             `json:"created"`
+	LeafDev          string           `json:"leaf_dev"`
+	LeafIno          uint64           `json:"leaf_ino"`
+	FirstEpoch       uint64           `json:"first_epoch"`
+	DaemonInstance   *uint64          `json:"daemon_instance"`
+	AttachGeneration *uint64          `json:"attach_generation"`
+	BootID           string           `json:"boot_id"`
+	MountNamespace   mountNamespace   `json:"mount_namespace"`
+	DevicePath       *string          `json:"device_path"`
+	DeviceRdev       *string          `json:"device_rdev"`
+	DeviceDiskseq    *uint64          `json:"device_diskseq"`
+	MountID          uint64           `json:"mount_id"`
+	MountRoot        string           `json:"mount_root"`
+	MountFS          string           `json:"mount_fs"`
+	MountOptions     []string         `json:"mount_options"`
+	SuperOptions     []string         `json:"super_options"`
+	SourceIno        uint64           `json:"source_ino"`
+	Operation        string           `json:"operation"`
+	AuthorityEpoch   uint64           `json:"authority_epoch"`
+	TargetNonce      stateNonce       `json:"target_nonce"`
+	Purpose          operationPurpose `json:"purpose"`
+}
+
+// decodePrevious is the previous reader's strict decode of one owner record: the store
+// runs it on every record at recovery and listing, so one refusal refuses the whole state.
+func decodePrevious(b []byte) error {
+	var r previousOwnerRecord
+	return decodeState(b, maxOwnerRecordBytes, &r, func() ([]byte, error) { return encodeState(r, maxOwnerRecordBytes) })
+}
+
+// R15: the schema stays 1; the previous reader reads every record without a readonly
+// device byte for byte as this one writes it, and refuses any record that has one.
+func TestPreviousReaderRefusesReadonlyDevice(t *testing.T) {
+	ready := testBound(testPublishOwner("/var/lib/kubelet/pods/p/volumes/kubernetes.io~csi/pv/mount", testStagePath))
+	ready.Phase, ready.MountID, ready.MountRoot, ready.MountFS, ready.SourceIno = phaseReady, 41, "/", "ext4", 2
+	ready.MountOptions, ready.SuperOptions = []string{"nosuid"}, []string{"rw"}
+	without := []ownerRecord{testStageOwner(testStagePath), testBound(testStageOwner(testStagePath)), ready}
+	for _, phase := range readonlyShapes[readonlyAbsent] {
+		without = append(without, testReadonlyPublish(phase, readonlyAbsent))
+	}
+	for _, r := range without {
+		b := mustEncodeOwner(t, r)
+		if err := decodePrevious(b); err != nil {
+			t.Errorf("previous reader refused a %s %s record without a readonly device: %v\n%s", r.Kind, r.Phase, err, b)
+		}
+		if !bytes.HasPrefix(b, []byte(`{"schema":1,`)) {
+			t.Errorf("schema changed: %s", b)
+		}
+	}
+	for _, state := range readonlyStates[1:] {
+		for _, phase := range readonlyShapes[state] {
+			b := mustEncodeOwner(t, testReadonlyPublish(phase, state))
+			if err := decodePrevious(b); err == nil || !strings.Contains(err.Error(), "readonly_device") {
+				t.Errorf("previous reader on a %s device in %s: %v", state, phase, err)
+			}
+		}
+	}
+}
+
+// Whatever decodes is valid, canonical and under its own key; a readonly device sits only
+// on a readonly block publication in a phase its state allows, and such a publication is
+// ready only with its created device.
+func FuzzOwnerRecordDecode(f *testing.F) {
+	seeds := []ownerRecord{testStageOwner(testStagePath), testBound(testPublishOwner(testPublishPath, testStagePath))}
+	for _, state := range readonlyStates {
+		for _, phase := range readonlyShapes[state] {
+			seeds = append(seeds, testReadonlyPublish(phase, state))
+		}
+	}
+	for _, r := range seeds {
+		b, err := encodeOwner(r)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+		f.Add(bytes.Replace(b, []byte(`"readonly_device":{`), []byte(`"readonly_device":null,"x":{`), 1))
+		f.Add(bytes.Replace(b, []byte(`"state":"created"`), []byte(`"state":"intent"`), 1))
+		f.Add(bytes.Replace(b, []byte(`"readonly":true`), []byte(`"readonly":false`), 1))
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		var loose ownerRecord
+		_ = json.Unmarshal(b, &loose) // Only for the key.
+		r, err := decodeOwner(ownerKey(loose.Path), b)
+		if err != nil {
+			return
+		}
+		again, err := encodeOwner(r)
+		if err != nil || !bytes.Equal(again, b) || len(b) > maxOwnerRecordBytes {
+			t.Fatalf("decoded record is not canonical: %s %v", again, err)
+		}
+		if _, err := decodeOwner(ownerKey(r.Path+"x"), b); err == nil {
+			t.Fatal("record decoded under another key")
+		}
+		readonlyBlock := r.Kind == volumePublishPath && r.block() && r.Readonly
+		d := r.ReadonlyDevice
+		if d != nil && !readonlyBlock || (d != nil) != bytes.Contains(b, []byte(`,"readonly_device":{`)) {
+			t.Fatalf("readonly device misplaced: %s", b)
+		}
+		state := readonlyAbsent
+		if d != nil {
+			state = d.State
+			if !lowerHex(d.Key, readonlyDeviceKeyHex) || (state == readonlyIntent) != (d.Rdev == "") {
+				t.Fatalf("readonly device key or identity: %s", b)
+			}
+		}
+		if readonlyBlock && !slices.Contains(readonlyShapes[state], r.Phase) {
+			t.Fatalf("readonly device %q in %s", state, r.Phase)
+		}
+	})
 }

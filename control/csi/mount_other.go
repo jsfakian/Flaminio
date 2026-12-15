@@ -18,7 +18,7 @@ func (HostMounter) mountStage(context.Context, *qualifiedSession, *pinnedPath, *
 func (HostMounter) bindFilesystemPublication(*qualifiedSession, *pinnedPath, *pinnedPath, mountEvidence, *devicePin, DeviceIdentity, ownerCapability, bool) (mountEvidence, error) {
 	return mountEvidence{}, errLinuxPaths
 }
-func (HostMounter) bindBlockPublication(*qualifiedSession, *pinnedPath, *devicePin, DeviceIdentity, ownerCapability, bool) (mountEvidence, error) {
+func (HostMounter) bindBlockPublication(*qualifiedSession, *pinnedPath, *devicePin, DeviceIdentity, *devicePin, DeviceIdentity, ownerCapability, bool) (mountEvidence, error) {
 	return mountEvidence{}, errLinuxPaths
 }
 func (HostMounter) unmountOwned(*qualifiedSession, *pinnedPath, string, volumePathKind, mountEvidence) error {

@@ -49,7 +49,12 @@ type lifecycleOps interface {
 	formatHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error
 	mountStage(ctx context.Context, s *qualifiedSession, stage *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error)
 	bindFilesystemPublication(s *qualifiedSession, target, stage *pinnedPath, stageMount mountEvidence, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error)
-	bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error)
+	// bindBlockPublication binds the held volume device or, for a readonly publication
+	// (readonly == (roPin != nil)), the publication's held read-only device (R1).
+	bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, roPin *devicePin, roExpected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error)
+	// blockDevicePath names the /dev node of a block device number; the name is no
+	// authority (the caller pins the node and checks it).
+	blockDevicePath(rdev deviceNumber) (string, error)
 	unmountOwned(s *qualifiedSession, p *pinnedPath, volume string, kind volumePathKind, want mountEvidence) error
 }
 
@@ -63,13 +68,17 @@ func (hostLifecycleOps) pinPath(s *qualifiedSession, path, volume string, kind v
 }
 
 // lifecycleDataplane is the daemon's operation-bound attachment and conditional
-// detach (#15 revision 5; initialization contract). There is no name-only fallback.
+// detach (#15 revision 5; initialization contract), and the read-only devices it serves
+// over a live attachment (issue 79, readonly raw block). There is no name-only fallback.
 type lifecycleDataplane interface {
 	AttachChallenge(ctx context.Context) ([]byte, error)
 	AttachOperation(ctx context.Context, volume, operation string, token, handoff []byte) (string, error)
 	AttachInitialization(ctx context.Context, volume, operation string, ticket, token, handoff []byte) (string, error)
 	OperationStatus(ctx context.Context, volume, operation string, purpose operationPurpose) (operationStatus, error)
 	DetachDevice(ctx context.Context, expected DeviceIdentity) error
+	AttachReadonly(ctx context.Context, attachment DeviceIdentity, key string) (string, error)
+	ReadonlyDeviceInfo(ctx context.Context, volume string, rdev deviceNumber) (DeviceIdentity, error)
+	DetachReadonly(ctx context.Context, device DeviceIdentity) error
 }
 
 // lifecycleMeta is what the node's agent identity calls in the metadata service.
@@ -198,10 +207,10 @@ func (l *nodeLifecycle) admit(ctx context.Context, volume string, paths ...pathA
 }
 
 // request validates everything before any state, device or metadata effect (S1). The
-// effective readonly is the request OR reader-only access (S5). Raw-block readonly is
-// refused before exposure until a device mechanism is approved (decisions.md, Settled at
-// the user's instruction of 2026-11-13; 79-U6b-3). It checks the paths' templates only:
-// admit, under Node.mu, supplies their exact mappings (79-U7a-3).
+// effective readonly is the request OR reader-only access (S5); a readonly block
+// publication gets its own read-only device (node_readonly.go; R13 ends the interim
+// refusal, 79-RB-2). It checks the paths' templates only: admit, under Node.mu, supplies
+// their exact mappings (79-U7a-3).
 func (l *nodeLifecycle) request(volume, path, stage string, kind volumePathKind, vc *csi.VolumeCapability, readonly bool) (lifecycleRequest, error) {
 	if !domain.ValidID(volume) {
 		return lifecycleRequest{}, status.Error(codes.InvalidArgument, "invalid volume id")
@@ -227,9 +236,6 @@ func (l *nodeLifecycle) request(volume, path, stage string, kind volumePathKind,
 			return lifecycleRequest{}, status.Error(codes.InvalidArgument, "staging path template does not match the access type")
 		}
 		q.stage = stage
-	}
-	if q.block() && q.readonly {
-		return lifecycleRequest{}, status.Error(codes.FailedPrecondition, errReadonlyBlockUnsupported.Error()+"; refused before exposure")
 	}
 	return q, nil
 }
@@ -714,11 +720,12 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 				return status.Error(codes.FailedPrecondition, "publication's recorded mount is in another mount namespace and its device lifetime is live; quiesced reconciliation is required")
 			}
 		}
-		if !mounted(insp) || rec.BootID != l.bootstrap().bootID {
+		if !l.resumable(q, stage, rec, insp) && (!mounted(insp) || rec.BootID != l.bootstrap().bootID) {
 			// kubelet sends no NodeUnpublishVolume after a final NodePublishVolume
 			// error: a record with nothing mounted at its path, or a previous boot's
 			// (refused if anything is mounted), is retired as unpublish would, and the
-			// path is unrecorded (79-U6b-9, 79-U6b-R1-A1, 79-U6b-R1-A5).
+			// path is unrecorded (79-U6b-9, 79-U6b-R1-A1, 79-U6b-R1-A5). A resumable
+			// readonly block publication is resumed instead (node_readonly.go).
 			if err := l.removePath(ctx, rec); err != nil {
 				return err
 			}
@@ -774,8 +781,15 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 		if !sameTuple(rec, stage) {
 			return status.Error(codes.FailedPrecondition, "publication's device lifetime differs from its stage's")
 		}
-		_, _, err := l.readyMount(rec)
-		return err
+		if rec, _, err = l.readyMount(rec); err != nil || rec.ReadonlyDevice == nil {
+			return err
+		}
+		// R8: the ready read-only device passes R5 live again; nothing is repaired.
+		_, ro, _, rerr := l.readonlyDevice(ctx, rec, id, pin)
+		if rerr == nil {
+			_ = ro.Close()
+		}
+		return rerr
 	case phaseReservedUnbound:
 		next := withTuple(rec, id)
 		next.Phase, next.AuthorityEpoch, next.TargetNonce = phaseBound, stage.AuthorityEpoch, stage.TargetNonce
@@ -804,8 +818,10 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 	}
 	defer leaf.Close()
 	var ev mountEvidence
-	if q.block() {
-		ev, err = l.ops.bindBlockPublication(l.session, leaf, pin, id, q.capability, q.readonly)
+	if q.block() && q.readonly {
+		return l.publishReadonlyBlock(ctx, q, rec, leaf, pin, id)
+	} else if q.block() {
+		ev, err = l.ops.bindBlockPublication(l.session, leaf, pin, id, nil, DeviceIdentity{}, q.capability, q.readonly)
 	} else {
 		src, serr := l.ops.pinPath(l.session, stage.Path, stage.Volume, volumeStagePath, false)
 		if serr != nil {
@@ -980,7 +996,13 @@ func (l *nodeLifecycle) currentMount(rec ownerRecord, relocate bool) (ownerRecor
 	e, st := insp.Matches[0], *insp.Stat
 	device := e.Device == id.Rdev && st.Device == id.Rdev && st.Mode.IsDir()
 	if rec.Kind == volumePublishPath && rec.block() {
-		device = st.block() && st.Rdev == id.Rdev
+		// A readonly block publication binds its own read-only device (R1).
+		want, wantOK := id.Rdev, true
+		if d := rec.ReadonlyDevice; d != nil {
+			rdev, err := canonicalDeviceNumber(d.Rdev)
+			want, wantOK = rdev, err == nil && d.State != readonlyIntent
+		}
+		device = wantOK && st.block() && st.Rdev == want
 	}
 	if !ok || !device || e.ParentID != b.rootMountID || st.MountID != e.ID || e.Root != rec.MountRoot || e.FSType != rec.MountFS ||
 		!slices.Equal(e.Options, rec.MountOptions) || !slices.Equal(e.SuperOptions, rec.SuperOptions) || st.Inode != rec.SourceIno {

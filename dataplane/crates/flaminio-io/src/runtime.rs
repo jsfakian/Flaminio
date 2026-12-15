@@ -13,9 +13,7 @@ use flaminio_node::engine::{AttachmentAuthority, DeleteReply, Engine, Input, Out
 use flaminio_store::BlockDevice;
 use flaminio_uring::EventFd;
 
-use crate::devices::HeldDevice;
-#[cfg(test)]
-use crate::devices::Rdev;
+use crate::devices::{HeldDevice, Rdev};
 use crate::ublk::{Event, Waiter};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -88,8 +86,45 @@ impl Entry {
         }
     }
 }
+/// A read-only frontend (issue #79, readonly raw block): a second, read-only ublk device over a
+/// live attachment generation, for one readonly publication's key. It reads the attachment's
+/// target and never attaches, marks an epoch or advances the generation.
+pub(crate) struct Frontend {
+    pub volume: String,
+    pub generation: u64,
+    pub first_epoch: u64,
+    pub key: String,
+    pub data: Mutex<FrontendData>,
+    pub ended: Condvar,
+    pub stop: mpsc::Sender<()>,
+    pub stops: Mutex<mpsc::Receiver<()>>,
+}
+pub(crate) struct FrontendData {
+    pub state: State,
+    pub id: Option<u32>,
+    pub held: Option<HeldDevice>,
+    pub ended: bool,
+}
+/// What `attach-readonly` found: the key's running device, or a new frontend to serve.
+pub(crate) enum ReadonlyStart {
+    Running(u32),
+    New { frontend: Arc<Frontend>, size: u64 },
+}
+type FrontendIndex = (String, u64, String);
+fn frontend_index(frontend: &Frontend) -> FrontendIndex {
+    (
+        frontend.volume.clone(),
+        frontend.generation,
+        frontend.key.clone(),
+    )
+}
 pub(crate) struct Registry {
     pub entries: BTreeMap<String, Arc<Entry>>,
+    /// Read-only frontends by (volume, attachment generation, readonly device key), until
+    /// their device is deleted. Lock order: registry -> entry -> frontend -> engine, nested in
+    /// `reserve_readonly` and `readonly_running`; under the registry, `remove_readonly` takes
+    /// the engine, then the frontend, one after the other, never both.
+    pub readonly: BTreeMap<FrontendIndex, Arc<Frontend>>,
     /// Attempt-specific completion flags, set by the engine's reply owner, never the socket.
     deletes: BTreeMap<String, Arc<AtomicBool>>,
     pub marks: BTreeMap<String, u64>,
@@ -104,6 +139,15 @@ pub(crate) trait EngineAccess: Send + Sync {
         proof: &VerifiedHandoff,
         authority: &AttachmentAuthority,
     ) -> Option<SuccessPermit>;
+    fn add_readonly(
+        &self,
+        volume: &str,
+        generation: u64,
+        key: &str,
+        stop: mpsc::Sender<()>,
+    ) -> Result<u64, String>;
+    fn has_readonly(&self, generation: u64, key: &str) -> bool;
+    fn remove_readonly(&self, generation: u64, key: &str);
 }
 /// Non-generic control handle. It never owns a device-control handle.
 pub(crate) struct Runtime {
@@ -139,6 +183,7 @@ impl Runtime {
         Arc::new(Self {
             registry: Mutex::new(Registry {
                 entries: BTreeMap::new(),
+                readonly: BTreeMap::new(),
                 deletes: BTreeMap::new(),
                 marks,
                 limit,
@@ -568,6 +613,223 @@ impl Runtime {
             "ok".into()
         }
     }
+    fn engine_access(&self) -> Option<Arc<dyn EngineAccess>> {
+        self.access.get().and_then(Weak::upgrade)
+    }
+    /// `attach-readonly`: authorized by the live writable attachment's whole identity, like a
+    /// conditional detach. Idempotent per key; reserves, attaches and marks nothing.
+    pub(crate) fn reserve_readonly(
+        &self,
+        volume: &str,
+        identity: &Identity,
+        key: &str,
+    ) -> Result<ReadonlyStart, String> {
+        if !crate::epochs::valid_volume(volume) || !flaminio_io::text::valid_readonly_key(key) {
+            return Err("invalid attach-readonly arguments".into());
+        }
+        let none = || format!("{volume}: no writable attachment to serve read-only");
+        let mut r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume).cloned() else {
+            return Err(none());
+        };
+        if entry.authority.purpose() != Purpose::Normal {
+            return Err(none());
+        }
+        let data = entry.data.lock().expect("entry");
+        if !identity_matches(identity, self, &entry, &data) {
+            return Err(format!("{volume}: identity: stale attachment"));
+        }
+        if data.state != State::Running || !entry.live.load(Ordering::SeqCst) {
+            return Err(none());
+        }
+        let index = (volume.to_string(), entry.generation, key.to_string());
+        if let Some(existing) = r.readonly.get(&index) {
+            let d = existing.data.lock().expect("frontend");
+            return match (d.state, d.id, d.held.is_some()) {
+                (State::Running, Some(id), true) => self
+                    .engine_access()
+                    .and_then(|e| e.retry_permit(volume, &entry.proof, &entry.authority))
+                    .map(|permit| {
+                        permit.consume();
+                        ReadonlyStart::Running(id)
+                    })
+                    .ok_or_else(|| format!("{volume}: the attachment is no longer live")),
+                (state, ..) => Err(format!("{volume}: read-only device is {}", state.name())),
+            };
+        }
+        let access = self.engine_access().ok_or_else(none)?;
+        let (stop, stops) = mpsc::channel();
+        let size = access
+            .add_readonly(volume, entry.generation, key, stop.clone())
+            .map_err(|e| format!("{volume}: {e}"))?;
+        drop(data);
+        let frontend = Arc::new(Frontend {
+            volume: volume.into(),
+            generation: entry.generation,
+            first_epoch: entry.proof.claims().first_epoch,
+            key: key.into(),
+            data: Mutex::new(FrontendData {
+                state: State::Starting,
+                id: None,
+                held: None,
+                ended: false,
+            }),
+            ended: Condvar::new(),
+            stop,
+            stops: Mutex::new(stops),
+        });
+        r.readonly.insert(index, frontend.clone());
+        Ok(ReadonlyStart::New { frontend, size })
+    }
+    /// The frontend's device is up and held: it runs if it is still registered here and in the
+    /// engine, and its attachment is still live. Otherwise the caller drops `held`, unlocked.
+    pub(crate) fn readonly_running(
+        &self,
+        frontend: &Arc<Frontend>,
+        held: HeldDevice,
+    ) -> Result<(), HeldDevice> {
+        let r = self.registry.lock().expect("registry");
+        let registered = r
+            .readonly
+            .get(&frontend_index(frontend))
+            .is_some_and(|f| Arc::ptr_eq(f, frontend));
+        let Some(entry) = r
+            .entries
+            .get(&frontend.volume)
+            .filter(|entry| entry.generation == frontend.generation)
+        else {
+            return Err(held);
+        };
+        let entry_data = entry.data.lock().expect("entry");
+        let mut data = frontend.data.lock().expect("frontend");
+        let access = self.engine_access();
+        if !registered
+            || !entry.live.load(Ordering::SeqCst)
+            || entry_data.state != State::Running
+            || data.state != State::Starting
+            || !access
+                .as_ref()
+                .is_some_and(|e| e.has_readonly(frontend.generation, &frontend.key))
+        {
+            return Err(held);
+        }
+        // The success is the attachment's: its clock and authority at completion, as a retry.
+        let Some(permit) =
+            access.and_then(|e| e.retry_permit(&entry.volume, &entry.proof, &entry.authority))
+        else {
+            return Err(held);
+        };
+        permit.consume();
+        data.held = Some(held);
+        data.state = State::Running;
+        Ok(())
+    }
+    /// The frontend's device is deleted (or was never made): forget it here and in the engine.
+    pub(crate) fn remove_readonly(&self, frontend: &Arc<Frontend>) {
+        let held = {
+            let mut r = self.registry.lock().expect("registry");
+            let index = frontend_index(frontend);
+            if r.readonly
+                .get(&index)
+                .is_some_and(|f| Arc::ptr_eq(f, frontend))
+            {
+                r.readonly.remove(&index);
+                if let Some(access) = self.engine_access() {
+                    access.remove_readonly(frontend.generation, &frontend.key);
+                }
+            }
+            let mut data = frontend.data.lock().expect("frontend");
+            data.state = State::Stopping;
+            data.ended = true;
+            data.held.take()
+        };
+        drop(held);
+        frontend.ended.notify_all();
+    }
+    /// `readonly-device-info VOLUME MAJ:MIN`: the read-only device's identity, like `device-info`.
+    /// It never answers "starting": a starting device holds no rdev yet, so it is `ok none`.
+    pub(crate) fn readonly_device_info(&self, volume: &str, rdev: Rdev) -> String {
+        let r = self.registry.lock().expect("registry");
+        for frontend in r.readonly.values().filter(|f| f.volume == volume) {
+            let data = frontend.data.lock().expect("frontend");
+            let Some(held) = data.held.as_ref().filter(|h| h.rdev == rdev) else {
+                continue;
+            };
+            if data.state != State::Running {
+                return format!("error: {volume}: read-only device is {}", data.state.name());
+            }
+            return format!(
+                "ok {volume} running {} {} {} {} {} {}",
+                self.boot,
+                self.instance,
+                frontend.generation,
+                frontend.first_epoch,
+                held.rdev,
+                held.diskseq
+            );
+        }
+        "ok none".into()
+    }
+    /// `detach-readonly`: a conditional teardown of one read-only device by its own identity.
+    /// It never ends the writable attachment.
+    pub(crate) fn detach_readonly(&self, volume: &str, identity: &Identity) -> String {
+        self.detach_readonly_within(volume, identity, Duration::from_secs(30))
+    }
+    fn detach_readonly_within(
+        &self,
+        volume: &str,
+        identity: &Identity,
+        within: Duration,
+    ) -> String {
+        let frontend = {
+            let r = self.registry.lock().expect("registry");
+            let Some(frontend) = r
+                .readonly
+                .values()
+                .find(|f| {
+                    f.volume == volume
+                        && f.data
+                            .lock()
+                            .expect("frontend")
+                            .held
+                            .as_ref()
+                            .is_some_and(|h| h.rdev == identity.rdev)
+                })
+                .cloned()
+            else {
+                return "ok absent".into();
+            };
+            let mut data = frontend.data.lock().expect("frontend");
+            if identity.boot != self.boot
+                || identity.instance != self.instance
+                || identity.generation != frontend.generation
+                || identity.first_epoch != frontend.first_epoch
+                || data
+                    .held
+                    .as_ref()
+                    .is_none_or(|h| h.diskseq != identity.diskseq)
+            {
+                return format!("error: {volume}: identity: stale attachment");
+            }
+            data.state = State::Stopping;
+            drop(data);
+            frontend
+        };
+        let _ = frontend.stop.send(());
+        let data = frontend.data.lock().expect("frontend");
+        let (data, _) = frontend
+            .ended
+            .wait_timeout_while(data, within, |d| !d.ended)
+            .expect("detach wait");
+        if data.ended {
+            "ok detached".into()
+        } else {
+            format!(
+                "error: {volume}: the device did not stop within {}",
+                crate::control::seconds(within)
+            )
+        }
+    }
     pub(crate) fn report(&self) {
         let m = self.metrics.lock().expect("metrics");
         eprintln!(
@@ -620,6 +882,8 @@ fn identity_matches(
 }
 struct Route {
     generation: u64,
+    /// Submitted by a read-only frontend (issue #79): the writable device's purge leaves it.
+    readonly: bool,
     waiter: Waiter,
     wake: Arc<EventFd>,
 }
@@ -706,8 +970,21 @@ impl<D: BlockDevice> Core<D> {
         }
         (lifecycle, wakes)
     }
+    #[cfg(test)]
     pub(crate) fn submit(
         &mut self,
+        generation: u64,
+        volume: String,
+        io: flaminio_node::engine::Io,
+        waiter: Waiter,
+        wake: Arc<EventFd>,
+    ) {
+        self.submit_from(false, generation, volume, io, waiter, wake);
+    }
+    /// `readonly`: the request comes from a read-only frontend of `generation`.
+    pub(crate) fn submit_from(
+        &mut self,
+        readonly: bool,
         generation: u64,
         volume: String,
         io: flaminio_node::engine::Io,
@@ -723,6 +1000,7 @@ impl<D: BlockDevice> Core<D> {
             op,
             Route {
                 generation,
+                readonly,
                 waiter,
                 wake,
             },
@@ -776,9 +1054,13 @@ impl<D: BlockDevice> Node<D> {
         }
         self.runtime.route(outputs);
     }
+    /// The writable device of `generation` ended: drop its routes. Its read-only frontends'
+    /// routes stay: their tags still wait for the engine's answer (`NotAttached` once the
+    /// generation detached), and each route ends with it.
     pub(crate) fn purge(&self, generation: u64) {
         let mut core = self.core.lock().expect("engine");
-        core.routes.retain(|_, r| r.generation != generation);
+        core.routes
+            .retain(|_, r| r.generation != generation || r.readonly);
         core.remove_arrivals(generation);
     }
     pub(crate) fn running(
@@ -857,6 +1139,28 @@ impl<D: BlockDevice + Send> EngineAccess for Node<D> {
             .lock()
             .ok()?
             .attachment_permit_with_authority(volume, proof, authority)
+    }
+    fn add_readonly(
+        &self,
+        volume: &str,
+        generation: u64,
+        key: &str,
+        stop: mpsc::Sender<()>,
+    ) -> Result<u64, String> {
+        self.core
+            .lock()
+            .map_err(|_| "engine unavailable".to_string())?
+            .add_readonly_frontend(volume, generation, key, stop)
+    }
+    fn has_readonly(&self, generation: u64, key: &str) -> bool {
+        self.core
+            .lock()
+            .is_ok_and(|core| core.has_readonly_frontend(generation, key))
+    }
+    fn remove_readonly(&self, generation: u64, key: &str) {
+        if let Ok(mut core) = self.core.lock() {
+            core.remove_readonly_frontend(generation, key);
+        }
     }
 }
 impl<D: BlockDevice + Send + 'static> Node<D> {
@@ -2455,6 +2759,391 @@ mod tests {
     }
 
     #[test]
+    fn attach_readonly_stale_identity_refuses_without_engine_effect_or_generation_bump() {
+        const KEY: &str = "0123456789abcdef0123456789abcdef";
+        let text = "01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12";
+        let parse = |words: &[&str]| Identity::parse(words).unwrap();
+        let (node, inputs) = live_node();
+        let runtime = &node.runtime;
+        let words: Vec<_> = text.split_whitespace().collect();
+        // No attachment yet: nothing to serve.
+        assert_eq!(
+            runtime
+                .reserve_readonly("v", &parse(&words), KEY)
+                .err()
+                .unwrap(),
+            "v: no writable attachment to serve read-only"
+        );
+        let mut reservation = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        reservation.begun = true;
+        reservation.entry.data.lock().unwrap().id = Some(83);
+        node.running(&reservation.entry, held(83), false)
+            .unwrap()
+            .consume();
+        for (field, value) in [
+            (0, "11234567-89ab-cdef-0123-456789abcdef"),
+            (1, "8"),
+            (2, "2"),
+            (3, "2"),
+            (4, "260:83"),
+            (4, "259:84"),
+            (5, "13"),
+        ] {
+            let mut stale = words.clone();
+            stale[field] = value;
+            assert_eq!(
+                runtime
+                    .reserve_readonly("v", &parse(&stale), KEY)
+                    .err()
+                    .unwrap(),
+                "v: identity: stale attachment"
+            );
+            assert!(runtime.registry.lock().unwrap().readonly.is_empty());
+            assert!(!node.core.lock().unwrap().has_readonly_frontend(1, KEY));
+        }
+        assert!(
+            inputs.try_recv().is_err(),
+            "no engine input: no attach, no epoch"
+        );
+        assert_eq!(*runtime.next_id.lock().unwrap(), 0);
+        // The matching identity serves over generation 1 and advances nothing.
+        let Ok(ReadonlyStart::New { frontend, size }) =
+            runtime.reserve_readonly("v", &parse(&words), KEY)
+        else {
+            panic!("no frontend");
+        };
+        assert_eq!(
+            (size, frontend.generation, frontend.first_epoch),
+            (2 << 20, 1, 1)
+        );
+        assert!(node.core.lock().unwrap().has_readonly_frontend(1, KEY));
+        assert_eq!(
+            runtime
+                .reserve_readonly("v", &parse(&words), KEY)
+                .err()
+                .unwrap(),
+            "v: read-only device is starting"
+        );
+        frontend.data.lock().unwrap().id = Some(90);
+        assert!(runtime.readonly_running(&frontend, held(90)).is_ok());
+        assert!(matches!(
+            runtime.reserve_readonly("v", &parse(&words), KEY),
+            Ok(ReadonlyStart::Running(90))
+        ));
+        assert_eq!(
+            runtime.readonly_device_info(
+                "v",
+                Rdev {
+                    major: 259,
+                    minor: 90
+                }
+            ),
+            "ok v running 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:90 12"
+        );
+        assert_eq!(
+            runtime.readonly_device_info(
+                "v",
+                Rdev {
+                    major: 259,
+                    minor: 83
+                }
+            ),
+            "ok none"
+        );
+        // A conditional teardown by the read-only device's own identity.
+        let own = "01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:90 12";
+        let own: Vec<_> = own.split_whitespace().collect();
+        for (field, value) in [
+            (0, "11234567-89ab-cdef-0123-456789abcdef"),
+            (1, "8"),
+            (2, "2"),
+            (3, "2"),
+            (5, "13"),
+        ] {
+            let mut stale = own.clone();
+            stale[field] = value;
+            assert_eq!(
+                runtime.detach_readonly("v", &parse(&stale)),
+                "error: v: identity: stale attachment"
+            );
+            assert!(frontend.data.lock().unwrap().state == State::Running);
+        }
+        let mut other = own.clone();
+        other[4] = "259:91";
+        assert_eq!(runtime.detach_readonly("v", &parse(&other)), "ok absent");
+        let device = {
+            let (runtime, frontend) = (runtime.clone(), frontend.clone());
+            std::thread::spawn(move || {
+                frontend.stops.lock().unwrap().recv().unwrap();
+                runtime.remove_readonly(&frontend);
+            })
+        };
+        assert_eq!(runtime.detach_readonly("v", &parse(&own)), "ok detached");
+        device.join().unwrap();
+        assert_eq!(runtime.detach_readonly("v", &parse(&own)), "ok absent");
+        assert!(!node.core.lock().unwrap().has_readonly_frontend(1, KEY));
+        assert!(reservation.entry.data.lock().unwrap().state == State::Running);
+        // The per-attachment cap, then the generation's detach stops every frontend.
+        let mut frontends = Vec::new();
+        for n in 0..flaminio_node::engine::MAX_READONLY_FRONTENDS {
+            let key = format!("{n:032x}");
+            let Ok(ReadonlyStart::New { frontend, .. }) =
+                runtime.reserve_readonly("v", &parse(&words), &key)
+            else {
+                panic!("frontend {n}");
+            };
+            frontends.push(frontend);
+        }
+        assert!(
+            runtime
+                .reserve_readonly("v", &parse(&words), KEY)
+                .err()
+                .unwrap()
+                .starts_with("v: limit: 64 read-only devices")
+        );
+        node.core.lock().unwrap().handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        for frontend in &frontends {
+            assert!(frontend.stops.lock().unwrap().try_recv().is_ok());
+            assert!(
+                !node
+                    .core
+                    .lock()
+                    .unwrap()
+                    .has_readonly_frontend(1, &frontend.key)
+            );
+        }
+        assert!(inputs.try_recv().is_err());
+        assert_eq!(
+            runtime
+                .reserve("w", proof("w", 5, &NONCE))
+                .unwrap()
+                .entry
+                .generation,
+            2
+        );
+    }
+
+    const RO_KEY: &str = "0123456789abcdef0123456789abcdef";
+    const WRITABLE: &str = "01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12";
+
+    fn parse_identity(text: &str) -> Identity {
+        Identity::parse(&text.split_whitespace().collect::<Vec<_>>()).unwrap()
+    }
+
+    /// v's live writable attachment, generation 1 at 259:83, and its identity.
+    fn readonly_attachment() -> (
+        Arc<Node<flaminio_store::MemDevice>>,
+        mpsc::Receiver<Input>,
+        Reservation,
+        Identity,
+    ) {
+        let (node, inputs) = live_node();
+        let mut reservation = node.runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
+        reservation.begun = true;
+        reservation.entry.data.lock().unwrap().id = Some(83);
+        node.running(&reservation.entry, held(83), false)
+            .unwrap()
+            .consume();
+        (node, inputs, reservation, parse_identity(WRITABLE))
+    }
+
+    fn new_frontend(runtime: &Runtime, identity: &Identity, key: &str) -> Arc<Frontend> {
+        match runtime.reserve_readonly("v", identity, key) {
+            Ok(ReadonlyStart::New { frontend, .. }) => frontend,
+            Ok(ReadonlyStart::Running(_)) => panic!("{key}: already running"),
+            Err(e) => panic!("{key}: {e}"),
+        }
+    }
+
+    #[test]
+    fn readonly_success_takes_an_attachment_permit_at_completion() {
+        let (node, inputs, _reservation, identity) = readonly_attachment();
+        let runtime = &node.runtime;
+        let running = new_frontend(runtime, &identity, RO_KEY);
+        running.data.lock().unwrap().id = Some(90);
+        assert!(runtime.readonly_running(&running, held(90)).is_ok());
+        let starting = new_frontend(runtime, &identity, "1123456789abcdef0123456789abcdef");
+        // The clock fails after the lines were admitted, before the device completes.
+        runtime
+            .clock
+            .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+        assert!(runtime.readonly_running(&starting, held(91)).is_err());
+        {
+            let data = starting.data.lock().unwrap();
+            assert!(data.state == State::Starting && data.held.is_none());
+        }
+        // A retry of the running key answers no device either.
+        assert_eq!(
+            runtime
+                .reserve_readonly("v", &identity, RO_KEY)
+                .err()
+                .unwrap(),
+            "v: the attachment is no longer live"
+        );
+        assert!(inputs.try_recv().is_err());
+    }
+
+    #[test]
+    fn readonly_running_refuses_a_removed_frontend_or_a_detached_generation() {
+        let (node, _inputs, reservation, identity) = readonly_attachment();
+        let runtime = &node.runtime;
+        let removed = new_frontend(runtime, &identity, RO_KEY);
+        runtime.remove_readonly(&removed);
+        assert!(runtime.readonly_running(&removed, held(90)).is_err());
+        {
+            let data = removed.data.lock().unwrap();
+            assert!(data.state == State::Stopping && data.ended && data.held.is_none());
+        }
+        assert!(runtime.registry.lock().unwrap().readonly.is_empty());
+        let detached = new_frontend(runtime, &identity, RO_KEY);
+        node.core.lock().unwrap().handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        assert!(detached.stops.lock().unwrap().try_recv().is_ok());
+        assert!(runtime.readonly_running(&detached, held(91)).is_err());
+        {
+            let data = detached.data.lock().unwrap();
+            assert!(data.state == State::Starting && data.held.is_none());
+        }
+        assert!(reservation.entry.data.lock().unwrap().state == State::Running);
+    }
+
+    #[test]
+    fn readonly_ready_refuses_a_disk_the_kernel_left_writable() {
+        let sysfs = std::env::temp_dir().join(format!("flaminio-ro-ready-{}", std::process::id()));
+        std::fs::create_dir_all(sysfs.join("ublkb90")).unwrap();
+        for ro in [None, Some("0\n"), Some("1\n")] {
+            let (node, _inputs, _reservation, identity) = readonly_attachment();
+            let runtime = &node.runtime;
+            let frontend = new_frontend(runtime, &identity, RO_KEY);
+            match ro {
+                Some(ro) => std::fs::write(sysfs.join("ublkb90/ro"), ro).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(sysfs.join("ublkb90/ro"));
+                }
+            }
+            let (reply, answer) = mpsc::channel();
+            let open = |path: &std::path::Path, root: &std::path::Path, id: u32| {
+                assert_eq!(
+                    (path, root, id),
+                    (std::path::Path::new("/dev/ublkb90"), sysfs.as_path(), 90)
+                );
+                Ok(held(90))
+            };
+            let ok = ro == Some("1\n");
+            assert_eq!(
+                crate::ublk::readonly_ready(
+                    runtime,
+                    &frontend,
+                    "/dev/ublkb90",
+                    90,
+                    &sysfs,
+                    open,
+                    &reply
+                ),
+                ok,
+                "{ro:?}"
+            );
+            let answer = answer.try_recv().unwrap();
+            let data = frontend.data.lock().unwrap();
+            if ok {
+                assert_eq!(answer, "ok /dev/ublkb90");
+                assert!(data.state == State::Running && data.held.is_some());
+            } else {
+                assert!(
+                    answer.starts_with("error: v: no read-only ublk facility"),
+                    "{ro:?}: {answer}"
+                );
+                assert!(data.state == State::Stopping && data.ended && data.held.is_none());
+                assert!(runtime.registry.lock().unwrap().readonly.is_empty());
+                assert!(!node.core.lock().unwrap().has_readonly_frontend(1, RO_KEY));
+            }
+        }
+        std::fs::remove_dir_all(sysfs).unwrap();
+    }
+
+    #[test]
+    fn readonly_and_writable_identities_and_volumes_never_cross() {
+        let (node, inputs, reservation, identity) = readonly_attachment();
+        let runtime = &node.runtime;
+        let frontend = new_frontend(runtime, &identity, RO_KEY);
+        frontend.data.lock().unwrap().id = Some(90);
+        assert!(runtime.readonly_running(&frontend, held(90)).is_ok());
+        // detach-readonly with the writable device's identity: no read-only device has it.
+        assert_eq!(runtime.detach_readonly("v", &identity), "ok absent");
+        // detach-device with the read-only device's identity: not the attachment's.
+        let readonly = parse_identity("01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:90 12");
+        assert_eq!(
+            runtime.detach("v", Some(&readonly)),
+            "error: v: identity: stale attachment"
+        );
+        {
+            let data = reservation.entry.data.lock().unwrap();
+            assert!(data.state == State::Running && !data.detach);
+        }
+        assert!(reservation.entry.live.load(Ordering::SeqCst));
+        assert!(frontend.data.lock().unwrap().state == State::Running);
+        assert!(frontend.stops.lock().unwrap().try_recv().is_err());
+        // attach-readonly naming another live volume with v's identity.
+        let mut w = runtime.reserve("w", proof("w", 5, &NONCE)).unwrap();
+        w.begun = true;
+        {
+            let mut data = w.entry.data.lock().unwrap();
+            data.state = State::Running;
+            data.id = Some(84);
+            data.held = Some(held(84));
+        }
+        w.entry.live.store(true, Ordering::SeqCst);
+        assert_eq!(
+            runtime
+                .reserve_readonly("w", &identity, RO_KEY)
+                .err()
+                .unwrap(),
+            "w: identity: stale attachment"
+        );
+        assert!(
+            !node
+                .core
+                .lock()
+                .unwrap()
+                .has_readonly_frontend(w.entry.generation, RO_KEY)
+        );
+        assert_eq!(runtime.registry.lock().unwrap().readonly.len(), 1);
+        assert!(inputs.try_recv().is_err());
+        // No device thread here: the teardown reports its real limit.
+        assert_eq!(
+            runtime.detach_readonly_within("v", &readonly, Duration::from_millis(100)),
+            "error: v: the device did not stop within 0.1 s"
+        );
+    }
+
+    #[test]
+    fn attach_readonly_never_serves_an_initialization_attachment() {
+        let (node, inputs, proof, authority) = operation_node(true);
+        let runtime = &node.runtime;
+        let mut reservation = runtime.reserve_authorized("v", proof, authority).unwrap();
+        reservation.begun = true;
+        reservation.entry.data.lock().unwrap().id = Some(83);
+        node.running(&reservation.entry, held(83), true)
+            .unwrap()
+            .consume();
+        assert_eq!(
+            runtime
+                .reserve_readonly("v", &parse_identity(WRITABLE), RO_KEY)
+                .err()
+                .unwrap(),
+            "v: no writable attachment to serve read-only"
+        );
+        assert!(runtime.registry.lock().unwrap().readonly.is_empty());
+        assert!(!node.core.lock().unwrap().has_readonly_frontend(1, RO_KEY));
+        assert!(inputs.try_recv().is_err());
+    }
+
+    #[test]
     fn direct_socket_reports_each_state_and_quarantine_gates_new_conditional_detach() {
         use crate::test_support::token_key;
         use std::io::{BufRead, BufReader, Write};
@@ -2528,6 +3217,8 @@ mod tests {
             format!("detach-device v {identity}"),
             "delete v".into(),
             "detach v".into(),
+            format!("attach-readonly v {identity} 0123456789abcdef0123456789abcdef"),
+            format!("detach-readonly v {identity}"),
         ] {
             assert_eq!(
                 command(&line),
@@ -2536,6 +3227,12 @@ mod tests {
         }
         assert!(!replacement.entry.data.lock().unwrap().detach);
         assert!(inputs.try_recv().is_err());
+        assert!(requests.try_recv().is_err(), "no read-only device started");
+        assert!(runtime.registry.lock().unwrap().readonly.is_empty());
+        assert!(!node.core.lock().unwrap().has_readonly_frontend(
+            replacement.entry.generation,
+            "0123456789abcdef0123456789abcdef"
+        ));
     }
 
     #[test]

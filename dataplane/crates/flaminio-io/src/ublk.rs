@@ -502,7 +502,7 @@ use flaminio_uring::{AlignedBuf, EventFd, Staging};
 
 use crate::devices::{self, Record, Records};
 use crate::node::{NodeConfig, Parts};
-use crate::runtime::{Core, Entry, Node, Reservation, Runtime};
+use crate::runtime::{Core, Entry, Frontend, Node, Reservation, Runtime};
 
 /// What a tag task waits for while the engine serves its request.
 pub(crate) enum Event {
@@ -540,6 +540,9 @@ struct Shared<D: BlockDevice = UringDevice> {
     exit_changed: std::sync::Condvar,
     queue_stop: mpsc::Sender<()>,
     staging: Vec<Mutex<Option<Staging>>>,
+    /// A read-only frontend (issue #79): every request but a read is refused with `EPERM`,
+    /// never submitted, beneath the kernel's own read-only disk.
+    readonly: bool,
 }
 struct QueueExit<D: BlockDevice>(Arc<Shared<D>>);
 impl<D: BlockDevice> Drop for QueueExit<D> {
@@ -625,7 +628,8 @@ impl<D: BlockDevice> EngineCtx<D> {
     }
 
     fn submit(&self, io: Io, waiter: Waiter) {
-        self.engine().submit(
+        self.engine().submit_from(
+            self.shared.readonly,
             self.shared.generation,
             self.shared.volume.clone(),
             io,
@@ -675,6 +679,13 @@ impl QueueIo for UblkQueue<'_> {
 pub(crate) enum Control {
     Attach {
         reservation: Reservation,
+        reply: mpsc::Sender<String>,
+        deadline: Instant,
+    },
+    /// Serve a read-only frontend over a live attachment (issue #79): no metadata phase.
+    AttachReadonly {
+        frontend: Arc<Frontend>,
+        size: u64,
         reply: mpsc::Sender<String>,
         deadline: Instant,
     },
@@ -756,11 +767,46 @@ pub(crate) fn serve_node(
         c.control.display(),
         c.max_volumes
     );
+    // Read-only frontends have no metadata phase: they start at once, never queued behind
+    // an attach waiting for the metadata service.
+    let (attach_tx, attach_rx) = mpsc::channel();
+    {
+        let (c, node, records) = (c.clone(), node.clone(), records.clone());
+        thread::Builder::new()
+            .name("flaminio-control-route".into())
+            .spawn(move || {
+                for control in ctl_rx {
+                    match control {
+                        Control::AttachReadonly {
+                            frontend,
+                            size,
+                            reply,
+                            deadline,
+                        } => spawn_readonly_device(
+                            &c,
+                            &node,
+                            frontend,
+                            size,
+                            records.clone(),
+                            asynchronous,
+                            reply,
+                            deadline,
+                        ),
+                        attach @ Control::Attach { .. } => {
+                            if attach_tx.send(attach).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("control route thread: {e}"))?;
+    }
     while let Ok(Control::Attach {
         mut reservation,
         reply,
         deadline,
-    }) = ctl_rx.recv()
+    }) = attach_rx.recv()
     {
         let entry = reservation.entry.clone();
         let Some(steps_by) = begin_attachment(&mut reservation, &reply, deadline) else {
@@ -906,17 +952,22 @@ fn prepare_attachment_inner<D: BlockDevice, F: crate::epochs::MarkFs>(
     }
 }
 
+/// Adds one ublk device of `volume`'s attachment `generation`, with its `/run` record: the
+/// writable device, or a read-only frontend (recorded the same way, issue #79).
+#[allow(clippy::too_many_arguments)]
 fn add_device(
     c: &NodeConfig,
     runtime: &Runtime,
     records: &Arc<Records>,
-    entry: &Entry,
+    volume: &str,
+    generation: u64,
+    zero_copy: bool,
     by: Instant,
     asynchronous: bool,
 ) -> Result<UblkCtrl, String> {
     let mut observer = runtime.clock.observer();
     let deadline = (Instant::now() + ADD_DEVICE_LIMIT).min(by);
-    let ctrl_flags = if c.zero_copy {
+    let ctrl_flags = if zero_copy {
         (sys::UBLK_F_AUTO_BUF_REG | sys::UBLK_F_SUPPORT_ZERO_COPY) as u64
     } else {
         0
@@ -925,9 +976,9 @@ fn add_device(
         || runtime.take_id(),
         |id| {
             let mut record = Record {
-                volume: entry.volume.clone(),
+                volume: volume.into(),
                 instance: runtime.instance,
-                generation: entry.generation,
+                generation,
                 info: None,
             };
             match records.create(id, &record) {
@@ -967,7 +1018,6 @@ fn add_device(
                         devices::delete(ctrl, records.clone(), asynchronous);
                         return AddAttempt::Fatal(format!("record returned ublk identity: {e}"));
                     }
-                    entry.data.lock().expect("entry").id = Some(ctrl.dev_info().dev_id);
                     AddAttempt::Added(ctrl)
                 }
                 Err(error) => {
@@ -1051,7 +1101,17 @@ fn run_device(
     reply: &mpsc::Sender<String>,
     add_by: Instant,
 ) -> Result<(), String> {
-    let ctrl = add_device(c, &node.runtime, &records, entry, add_by, asynchronous)?;
+    let ctrl = add_device(
+        c,
+        &node.runtime,
+        &records,
+        &entry.volume,
+        entry.generation,
+        c.zero_copy,
+        add_by,
+        asynchronous,
+    )?;
+    entry.data.lock().expect("entry").id = Some(ctrl.dev_info().dev_id);
     let result = run_device_target(c, node, entry, size, &ctrl, reply);
     target_detach(node, entry);
     node.purge(entry.generation);
@@ -1118,6 +1178,7 @@ fn run_device_target(
         exit_changed: std::sync::Condvar::new(),
         queue_stop: entry.stop.clone(),
         staging,
+        readonly: false,
     });
     let initialized = Arc::new(AtomicBool::new(false));
     let init = initialized.clone();
@@ -1239,6 +1300,274 @@ fn run_device_target(
         });
     }
     result.map(|_| ())
+}
+
+/// The read-only frontend's parameters (issue #79): the volume's size, 4 KiB blocks, the kernel's
+/// read-only disk attribute, and no discard.
+fn readonly_params(size: u64, max_io_buf_bytes: u32) -> sys::ublk_params {
+    sys::ublk_params {
+        types: sys::UBLK_PARAM_TYPE_BASIC,
+        basic: sys::ublk_param_basic {
+            attrs: sys::UBLK_ATTR_READ_ONLY,
+            logical_bs_shift: 12,
+            physical_bs_shift: 12,
+            io_min_shift: 12,
+            io_opt_shift: 16,
+            max_sectors: max_io_buf_bytes >> 9,
+            dev_sectors: size >> 9,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_readonly_device(
+    c: &NodeConfig,
+    node: &Arc<Node<UringDevice>>,
+    frontend: Arc<Frontend>,
+    size: u64,
+    records: Arc<Records>,
+    asynchronous: bool,
+    reply: mpsc::Sender<String>,
+    deadline: Instant,
+) {
+    let add_by = deadline.checked_sub(START_LIMIT).unwrap_or(deadline);
+    let (c, thread_node, thread_frontend, thread_reply) =
+        (c.clone(), node.clone(), frontend.clone(), reply.clone());
+    if let Err(e) = thread::Builder::new()
+        .name(format!("flaminio-readonly-{}", frontend.generation))
+        .spawn(move || {
+            if let Err(e) = run_readonly_device(
+                &c,
+                &thread_node,
+                &thread_frontend,
+                size,
+                records,
+                asynchronous,
+                &thread_reply,
+                add_by,
+            ) {
+                eprintln!(
+                    "flaminio-io: {}: read-only device: {e}",
+                    thread_frontend.volume
+                );
+                let _ = thread_reply.send(format!("error: {}: {e}", thread_frontend.volume));
+            }
+        })
+    {
+        node.runtime.remove_readonly(&frontend);
+        let _ = reply.send(format!(
+            "error: {}: read-only device thread: {e}",
+            frontend.volume
+        ));
+    }
+}
+
+/// Serves one read-only frontend over the live attachment it was registered on (issue #79):
+/// its own ublk device and `/run` record, reading the same engine target. It attaches no
+/// target, marks no epoch and advances no generation; it ends at `detach-readonly`, at the
+/// detach of its generation, or when its queues end, and never detaches the attachment.
+#[allow(clippy::too_many_arguments)]
+fn run_readonly_device(
+    c: &NodeConfig,
+    node: &Arc<Node<UringDevice>>,
+    frontend: &Arc<Frontend>,
+    size: u64,
+    records: Arc<Records>,
+    asynchronous: bool,
+    reply: &mpsc::Sender<String>,
+    add_by: Instant,
+) -> Result<(), String> {
+    let result = match add_device(
+        c,
+        &node.runtime,
+        &records,
+        &frontend.volume,
+        frontend.generation,
+        false,
+        add_by,
+        asynchronous,
+    ) {
+        Ok(ctrl) => {
+            frontend.data.lock().expect("frontend").id = Some(ctrl.dev_info().dev_id);
+            let result = run_readonly_target(c, node, frontend, size, &ctrl, reply);
+            devices::delete(ctrl, records, asynchronous);
+            result
+        }
+        Err(e) => Err(e),
+    };
+    node.runtime.remove_readonly(frontend);
+    result
+}
+
+fn run_readonly_target(
+    c: &NodeConfig,
+    node: &Arc<Node<UringDevice>>,
+    frontend: &Arc<Frontend>,
+    size: u64,
+    ctrl: &UblkCtrl,
+    reply: &mpsc::Sender<String>,
+) -> Result<(), String> {
+    let info = ctrl.dev_info();
+    let mut wakes = Vec::new();
+    let mut staging = Vec::new();
+    for _ in 0..info.nr_hw_queues {
+        wakes.push(Arc::new(
+            EventFd::new().map_err(|e| format!("queue eventfd: {e}"))?,
+        ));
+        staging.push(Mutex::new(None));
+    }
+    let (fd, cluster_size) = {
+        let core = node.core.lock().expect("engine");
+        (core.device().as_raw_fd(), core.cluster_size())
+    };
+    let shared = Arc::new(Shared {
+        node: node.clone(),
+        fd,
+        device: c.device.clone(),
+        staged: AtomicBool::new(false),
+        // Its own: a clock fault seen here does not touch the writable entry's flag.
+        live: Arc::new(AtomicBool::new(true)),
+        volume: frontend.volume.clone(),
+        generation: frontend.generation,
+        verify: !c.no_verify,
+        poll: Duration::from_micros(c.poll_us),
+        defer_taskrun: c.defer_taskrun,
+        wakes,
+        holding: false,
+        cluster_size,
+        // Never registered with the engine: it has no writes to count.
+        arrivals: Arc::new(AtomicUsize::new(0)),
+        stop: AtomicBool::new(false),
+        exit_count: Mutex::new(0),
+        exit_changed: std::sync::Condvar::new(),
+        queue_stop: frontend.stop.clone(),
+        staging,
+        readonly: true,
+    });
+    let initialized = Arc::new(AtomicBool::new(false));
+    let init = initialized.clone();
+    let tgt_init = move |dev: &mut UblkDev| {
+        dev.tgt.dev_size = size;
+        dev.tgt.params = readonly_params(size, dev.dev_info.max_io_buf_bytes);
+        init.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    let qshared = shared.clone();
+    let queue = move |qid: u16, dev: &UblkDev| {
+        let _exit = QueueExit(qshared.clone());
+        let observer = qshared.node.runtime.clock.observer();
+        let ctx = EngineCtx {
+            observer: RefCell::new(observer),
+            shared: qshared.clone(),
+            qid,
+            due: Cell::new(false),
+            staging: Cell::new(0),
+        };
+        if let Err(e) = serve_with(qid, dev, &ctx, false) {
+            dev.notify_buffer_registration_complete(true);
+            eprintln!(
+                "flaminio-io: {} read-only queue {qid} stopped: {e}",
+                qshared.volume
+            );
+        }
+    };
+    let (ready_shared, ready_node, ready_frontend, ready_reply) = (
+        shared.clone(),
+        node.clone(),
+        frontend.clone(),
+        Mutex::new(reply.clone()),
+    );
+    let ready = move |ctrl: &UblkCtrl| {
+        let path = ctrl.get_bdev_path();
+        let id = ctrl.dev_info().dev_id;
+        let reply = ready_reply.lock().expect("reply").clone();
+        if readonly_ready(
+            &ready_node.runtime,
+            &ready_frontend,
+            &path,
+            id,
+            std::path::Path::new("/sys/class/block"),
+            devices::HeldDevice::open,
+            &reply,
+        ) {
+            let _ = ready_frontend.stops.lock().expect("device stop").recv();
+            ready_frontend.data.lock().expect("frontend").state = crate::runtime::State::Stopping;
+        }
+        if let Err(e) = ctrl.kill_dev() {
+            eprintln!("flaminio-io: stop read-only ublk {id}: {e}");
+        }
+        for wake in &ready_shared.wakes {
+            wake.signal();
+        }
+    };
+    let result = ctrl
+        .run_target(tgt_init, queue, ready)
+        .map_err(|e| format!("ublk: {e}"));
+    if result.is_err() {
+        let expected = if initialized.load(Ordering::SeqCst) {
+            usize::from(info.nr_hw_queues) * usize::from(ctrl.io_threads_per_queue())
+        } else {
+            0
+        };
+        stop_failed_queues(&shared, expected, || {
+            let _ = ctrl.kill_dev();
+        });
+    }
+    result.map(|_| ())
+}
+
+/// The read-only device is up at `path`: hold it (`open`, given the path, the sysfs root and
+/// the id), check that the kernel made its disk read-only, and run the frontend. Replies `ok
+/// PATH` and returns true only then; otherwise replies the error, drops the held device and
+/// forgets the frontend (R3, R6).
+pub(crate) fn readonly_ready(
+    runtime: &Runtime,
+    frontend: &Arc<Frontend>,
+    path: &str,
+    id: u32,
+    sysfs: &std::path::Path,
+    open: impl Fn(&std::path::Path, &std::path::Path, u32) -> std::io::Result<devices::HeldDevice>,
+    reply: &mpsc::Sender<String>,
+) -> bool {
+    let deadline = Instant::now() + START_LIMIT;
+    // Opened O_RDONLY; a device without a disk sequence fails here (R6).
+    let held = loop {
+        match open(std::path::Path::new(path), sysfs, id) {
+            Ok(held) => break Ok(held),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => break Err(format!("open held ublk identity: {e}")),
+        }
+    };
+    let ready = held.and_then(|held| {
+        // The kernel must have made the disk read-only before it is exposed (R3, R6).
+        if let Err(e) = devices::read_only_disk(sysfs, id) {
+            drop(held);
+            return Err(format!("no read-only ublk facility: {e}"));
+        }
+        runtime.readonly_running(frontend, held).map_err(|held| {
+            drop(held);
+            "attachment ended while starting the read-only device".to_string()
+        })
+    });
+    match ready {
+        Ok(()) => {
+            let _ = reply.send(format!("ok {path}"));
+            eprintln!(
+                "flaminio-io: serving {} read-only at {path}, generation {}",
+                frontend.volume, frontend.generation
+            );
+            true
+        }
+        Err(e) => {
+            runtime.remove_readonly(frontend);
+            let _ = reply.send(format!("error: {}: {e}", frontend.volume));
+            false
+        }
+    }
 }
 
 fn stop_failed_queues<D: BlockDevice>(shared: &Shared<D>, expected: usize, kill: impl FnOnce()) {
@@ -1401,6 +1730,10 @@ async fn serve_copy_request<Q: QueueIo, D: BlockDevice>(
     let admitted = ctx.observe();
     let res = if !admitted {
         -libc::EIO
+    } else if ctx.shared.readonly && op != sys::UBLK_IO_OP_READ {
+        // Defence in depth above the kernel's read-only disk: no write, flush, discard or
+        // write-zeroes of a read-only frontend reaches the engine.
+        -libc::EPERM
     } else {
         match op {
             // Reads land in the tag's buffer directly: pieces from the local replica are read
@@ -1589,6 +1922,9 @@ async fn serve_zc_request<Q: QueueIo, D: BlockDevice>(
     let res = if !ctx.observe() || flags & sys::UBLK_IO_F_NEED_REG_BUF != 0 {
         // The kernel could not register the request's pages.
         -libc::EIO
+    } else if ctx.shared.readonly && op != sys::UBLK_IO_OP_READ {
+        // As in `serve_copy_request`; read-only frontends are served without zero copy.
+        -libc::EPERM
     } else {
         match op {
             sys::UBLK_IO_OP_READ
@@ -2275,6 +2611,9 @@ mod clock_acceptance {
         f.poll(&mut Context::from_waker(Waker::noop()))
     }
     fn context() -> (EngineCtx<MemDevice>, Arc<Clock>) {
+        context_with(false)
+    }
+    fn context_with(readonly: bool) -> (EngineCtx<MemDevice>, Arc<Clock>) {
         let f = Fixture::new();
         let domain = f.engine.clock_domain().clone();
         let observer = domain.observer();
@@ -2313,6 +2652,7 @@ mod clock_acceptance {
             exit_changed: std::sync::Condvar::new(),
             queue_stop,
             staging: Vec::new(),
+            readonly,
         });
         (
             EngineCtx {
@@ -2324,6 +2664,134 @@ mod clock_acceptance {
             },
             f.clock,
         )
+    }
+
+    #[test]
+    fn readonly_frontend_refuses_writes() {
+        let (ctx, _clock) = context_with(true);
+        let q = Queue::default();
+        let bufs = [RefCell::new(IoBuf::<u8>::new(4096))];
+        let events = smol::channel::unbounded();
+        let before = ctx.engine().service().store().stats().journal_head;
+        for op in [
+            sys::UBLK_IO_OP_WRITE,
+            sys::UBLK_IO_OP_FLUSH,
+            sys::UBLK_IO_OP_DISCARD,
+            sys::UBLK_IO_OP_WRITE_SAME,
+            sys::UBLK_IO_OP_WRITE_ZEROES,
+        ] {
+            bufs[0].borrow_mut().fill(0xaa);
+            let mut work = Box::pin(serve_copy_request(&q, 0, &bufs, &ctx, op, 0, 4096, &events));
+            assert!(poll(work.as_mut()).is_ready(), "op {op}: refused at once");
+            assert!(!ctx.due.get(), "op {op}: submitted to the engine");
+            assert_eq!(q.delivered.borrow().last(), Some(&-libc::EPERM), "op {op}");
+        }
+        ctx.pump();
+        assert!(ctx.engine().no_routes());
+        assert_eq!(before, ctx.engine().service().store().stats().journal_head);
+        let (reply, local) = mpsc::channel();
+        ctx.engine().handle(Input::InspectLocal {
+            volume: "v".into(),
+            offset: 0,
+            len: 4096,
+            reply,
+        });
+        assert_eq!(local.recv().unwrap(), Some(vec![0x55; 4096]));
+        // A zero-copy request is refused the same way.
+        let st = Staging::new(1, 4096).unwrap();
+        let mut zc = Box::pin(serve_zc_request(
+            &q,
+            0,
+            &st,
+            &ctx,
+            sys::UBLK_IO_OP_WRITE,
+            0,
+            4096,
+            0,
+            &events,
+        ));
+        assert!(poll(zc.as_mut()).is_ready(), "zero copy: refused at once");
+        assert!(!ctx.due.get(), "zero copy: submitted to the engine");
+        assert_eq!(q.delivered.borrow().last(), Some(&-libc::EPERM));
+        // A read is served.
+        bufs[0].borrow_mut().fill(0xaa);
+        let mut read = Box::pin(serve_copy_request(
+            &q,
+            0,
+            &bufs,
+            &ctx,
+            sys::UBLK_IO_OP_READ,
+            0,
+            4096,
+            &events,
+        ));
+        assert!(poll(read.as_mut()).is_pending());
+        // The device read lands bytes that are not the store's: the checksums refuse them, and
+        // the read is planned again.
+        let delivered = q.delivered.borrow().len();
+        q.complete(4096);
+        for _ in 0..128 {
+            if !q.pending.borrow().is_empty() {
+                break;
+            }
+            ctx.pump();
+            assert!(poll(read.as_mut()).is_pending());
+        }
+        assert_eq!(q.pending.borrow().len(), 1, "read again");
+        assert_eq!(q.delivered.borrow().len(), delivered);
+        // The store's own data lands: it is served.
+        bufs[0].borrow_mut().fill(0x55);
+        q.complete(4096);
+        drive(read.as_mut(), &ctx);
+        assert_eq!(q.delivered.borrow().last(), Some(&4096));
+    }
+
+    #[test]
+    fn readonly_read_after_detach_completes_despite_the_writable_purge() {
+        let (ctx, _clock) = context_with(true);
+        let q = Queue::default();
+        let bufs = [RefCell::new(IoBuf::<u8>::new(4096))];
+        let events = smol::channel::unbounded();
+        ctx.engine().handle(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        });
+        // A read-only tag submits after the detach: the engine answers it NotAttached.
+        let mut read = Box::pin(serve_copy_request(
+            &q,
+            0,
+            &bufs,
+            &ctx,
+            sys::UBLK_IO_OP_READ,
+            0,
+            4096,
+            &events,
+        ));
+        assert!(poll(read.as_mut()).is_pending());
+        // Before that answer is routed, the writable device of the generation ends.
+        ctx.shared.node.purge(1);
+        drive(read.as_mut(), &ctx);
+        assert_eq!(q.delivered.borrow().last(), Some(&-libc::EIO));
+        assert!(ctx.engine().no_routes());
+    }
+
+    #[test]
+    fn readonly_create_without_facility_refuses() {
+        let params = readonly_params(2 << 20, 512 << 10);
+        assert_eq!(params.types, sys::UBLK_PARAM_TYPE_BASIC, "no discard");
+        assert_eq!(params.basic.attrs, sys::UBLK_ATTR_READ_ONLY);
+        assert_eq!(params.basic.dev_sectors, (2 << 20) >> 9);
+        assert_eq!(params.basic.logical_bs_shift, 12);
+        let sysfs = std::env::temp_dir().join(format!("flaminio-ro-{}", std::process::id()));
+        std::fs::create_dir_all(sysfs.join("ublkb7")).unwrap();
+        // No ro attribute, or a kernel that left the disk writable: the create refuses.
+        assert!(devices::read_only_disk(&sysfs, 7).is_err());
+        for (ro, ok) in [("0\n", false), ("1", false), ("11\n", false), ("1\n", true)] {
+            std::fs::write(sysfs.join("ublkb7/ro"), ro).unwrap();
+            assert_eq!(devices::read_only_disk(&sysfs, 7).is_ok(), ok, "{ro:?}");
+        }
+        assert!(devices::read_only_disk(&sysfs, 8).is_err());
+        std::fs::remove_dir_all(sysfs).unwrap();
     }
 
     #[test]

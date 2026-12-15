@@ -5,7 +5,14 @@
 //! attach VOLUME TOKEN-BASE64 HANDOFF-BASE64URL [MS] ->  ok /dev/ublkbN   (or: error ...)
 //! detach VOLUME                ->  ok
 //! status                       ->  ok VOLUME /dev/ublkbN | ok none
+//! attach-readonly VOLUME BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY ->  ok /dev/ublkbM
+//! readonly-device-info VOLUME MAJ:MIN  ->  ok VOLUME running BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | ok none
+//! detach-readonly VOLUME BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ  ->  ok detached | ok absent
 //! ```
+//!
+//! A read-only device (issue #79) is a second, read-only ublk device over a live writable
+//! attachment, named by that attachment's whole identity and the publication's key; it mints no
+//! token, makes no metadata round trip and advances no epoch or generation.
 //!
 //! The socket is root-only (mode 0600): an attach hands out the volume. This is what the CSI
 //! node plugin will drive.
@@ -24,8 +31,9 @@ use flaminio_net::token::TokenKey;
 use flaminio_node::clock::ClockDomain;
 use flaminio_node::engine::AttachmentAuthority;
 
+use crate::devices::Rdev;
 use crate::node::base64_decode;
-use crate::runtime::{Identity, Runtime};
+use crate::runtime::{Identity, ReadonlyStart, Runtime};
 use crate::ublk::{ADD_DEVICE_LIMIT, Control, METADATA_LIMIT, START_LIMIT};
 
 /// How long an attach may take before the socket answers without it: the sum of its steps
@@ -36,6 +44,8 @@ pub(crate) const ATTACH_LIMIT: Duration = METADATA_LIMIT
     .saturating_add(START_LIMIT);
 /// How long a delete may take: below the CSI node plugin's limit, like an attach.
 const DELETE_LIMIT: Duration = Duration::from_secs(50);
+/// How long serving a read-only device may take: adding and starting it, no metadata phase.
+pub(crate) const READONLY_LIMIT: Duration = ADD_DEVICE_LIMIT.saturating_add(START_LIMIT);
 
 pub struct ClockControl {
     pub domain: Arc<ClockDomain>,
@@ -95,6 +105,8 @@ pub(crate) fn serve(
             "detach",
             "detach-device",
             "delete",
+            "attach-readonly",
+            "detach-readonly",
         ]
         .contains(word)
     });
@@ -143,13 +155,25 @@ pub(crate) fn serve(
             Some(identity) => runtime.detach(volume, Some(&identity)),
             None => format!("error: {volume}: identity: invalid attachment identity"),
         },
+        ["attach-readonly", volume, b, i, g, f, r, d, key] => match Identity::parse(&[*b, *i, *g, *f, *r, *d]) {
+            Some(identity) => attach_readonly(ctl, runtime, volume, &identity, key),
+            None => format!("error: {volume}: identity: invalid attachment identity"),
+        },
+        ["readonly-device-info", volume, rdev] => match Rdev::parse(rdev) {
+            Some(rdev) => runtime.readonly_device_info(volume, rdev),
+            None => format!("error: {volume}: invalid readonly-device-info arguments"),
+        },
+        ["detach-readonly", volume, identity @ ..] => match Identity::parse(identity) {
+            Some(identity) => runtime.detach_readonly(volume, &identity),
+            None => format!("error: {volume}: identity: invalid attachment identity"),
+        },
         ["delete", volume] => delete(runtime, volume),
         ["status"] => runtime.status(None),
         ["status", volume] => runtime.status(Some(volume)),
         ["device-info", volume] => runtime.device_info(volume),
         ["list"] => runtime.list(),
-        [command, volume, ..] if ["attach", "detach", "detach-device", "delete", "status", "device-info"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
-        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | list | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP".into(),
+        [command, volume, ..] if ["attach", "detach", "detach-device", "delete", "status", "device-info", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
+        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | list | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
     }
     };
     // The local profile's cap includes the newline. Valid replies are much shorter;
@@ -278,6 +302,48 @@ fn attach(
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             format!("error: {volume}: the node dropped the attach without an answer (see its log)")
         }
+    }
+}
+
+/// `attach-readonly`: the key's running read-only device, or a new one served over the live
+/// attachment `identity` names. Nothing here reserves, attaches or marks an epoch.
+fn attach_readonly(
+    ctl: &mpsc::Sender<Control>,
+    runtime: &Arc<Runtime>,
+    volume: &str,
+    identity: &Identity,
+    key: &str,
+) -> String {
+    let (frontend, size) = match runtime.reserve_readonly(volume, identity, key) {
+        Ok(ReadonlyStart::Running(id)) => return format!("ok /dev/ublkb{id}"),
+        Ok(ReadonlyStart::New { frontend, size }) => (frontend, size),
+        Err(e) => return format!("error: {e}"),
+    };
+    let (reply, answer) = mpsc::channel();
+    if ctl
+        .send(Control::AttachReadonly {
+            frontend: frontend.clone(),
+            size,
+            reply,
+            deadline: Instant::now() + READONLY_LIMIT,
+        })
+        .is_err()
+    {
+        runtime.remove_readonly(&frontend);
+        return format!("error: {volume}: the node is shutting down");
+    }
+    match answer.recv_timeout(READONLY_LIMIT) {
+        Ok(a) => a,
+        // The device may still come up; a retry with the same key finds it.
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            format!(
+                "error: {volume}: no answer within {}",
+                seconds(READONLY_LIMIT)
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => format!(
+            "error: {volume}: the node dropped the read-only device without an answer (see its log)"
+        ),
     }
 }
 
@@ -620,6 +686,130 @@ mod tests {
                 reservation.entry.generation, 1,
                 "case{case}: burned generation"
             );
+        }
+    }
+
+    #[test]
+    fn attach_readonly_and_detach_readonly_malformed_lines_refuse_before_any_effect() {
+        use crate::test_support::{Clock, NONCE, token_key};
+        use flaminio_node::clock::ClockQualification;
+        use std::sync::atomic::AtomicUsize;
+        const IDENTITY: &str = "01234567-89ab-cdef-0123-456789abcdef 1 1 1 259:83 12";
+        const KEY: &str = "0123456789abcdef0123456789abcdef";
+        const SENTINEL: &str = "READONLYKEYSENTINEL";
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../control/csi/testdata/control-text-vectors.json"
+        ))
+        .unwrap();
+        let mut lines: Vec<String> = vec![];
+        for case in vectors["readonly_commands"].as_array().unwrap() {
+            if case["valid"] == false {
+                lines.push(case["value"].as_str().unwrap().trim_end().into());
+            }
+        }
+        for case in vectors["readonly_keys"].as_array().unwrap() {
+            let key = case["value"].as_str().unwrap();
+            if case["valid"] == false && !key.is_empty() && !key.contains(' ') {
+                lines.push(format!("attach-readonly v {IDENTITY} {key}"));
+            }
+        }
+        for case in vectors["ids"].as_array().unwrap() {
+            let volume = case["value"].as_str().unwrap();
+            if case["valid"] == false && !volume.contains('\n') && !volume.is_empty() {
+                lines.push(format!("attach-readonly {volume} {IDENTITY} {KEY}"));
+                lines.push(format!("readonly-device-info {volume} 259:83"));
+                lines.push(format!("detach-readonly {volume} {IDENTITY}"));
+            }
+        }
+        for case in vectors["lifetimes"].as_array().unwrap() {
+            if case["valid"] == false {
+                let words: Vec<_> = case["words"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap())
+                    .collect();
+                lines.push(format!("attach-readonly v {} {KEY}", words.join(" ")));
+                lines.push(format!("detach-readonly v {}", words.join(" ")));
+            }
+        }
+        lines.extend([
+            "attach-readonly".into(),
+            "attach-readonly v".into(),
+            format!("attach-readonly v {IDENTITY} {SENTINEL}"),
+            format!("attach-readonly v {IDENTITY} {SENTINEL} {KEY}"),
+            format!("attach-readonly v {SENTINEL} {IDENTITY} {KEY}"),
+            "readonly-device-info v -1:3".into(),
+            format!("readonly-device-info v {SENTINEL}"),
+            "detach-readonly v".into(),
+            format!("detach-readonly v {IDENTITY} {SENTINEL}"),
+        ]);
+        // Well-formed lines with no live attachment: refused or answered, still no effect.
+        let answered = [
+            (
+                format!("attach-readonly v {IDENTITY} {KEY}"),
+                "error: v: no writable attachment to serve read-only",
+            ),
+            ("readonly-device-info v 259:83".into(), "ok none"),
+            (format!("detach-readonly v {IDENTITY}"), "ok absent"),
+        ];
+        let clock = ClockControl {
+            domain: Arc::new(
+                ClockDomain::new(
+                    Arc::new(Clock::default()),
+                    ClockQualification::new(1, 1, 1000).unwrap(),
+                )
+                .unwrap(),
+            ),
+            nonce: NONCE,
+            key: token_key(),
+        };
+        let cases = lines
+            .iter()
+            .map(|line| (line.clone(), None))
+            .chain(answered.iter().map(|(l, a)| (l.clone(), Some(*a))));
+        for (case, (line, expected)) in cases.enumerate() {
+            let (ctl, requests) = mpsc::channel();
+            let (engine, inputs) = mpsc::channel();
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let count = wakes.clone();
+            let runtime = runtime(
+                clock.domain.clone(),
+                engine,
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            writeln!(client, "{line}").unwrap();
+            serve(server, &ctl, &runtime, &clock);
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            let answer = answer.trim_end();
+            match expected {
+                Some(expected) => assert_eq!(answer, expected, "case {case}"),
+                None => assert!(answer.starts_with("error:"), "case {case}: {answer}"),
+            }
+            assert!(!answer.contains(SENTINEL), "case {case}: operand echoed");
+            assert!(!answer.contains(KEY), "case {case}: key echoed");
+            assert!(requests.try_recv().is_err(), "case {case}: dispatched");
+            assert!(inputs.try_recv().is_err(), "case {case}: engine mutated");
+            assert_eq!(
+                wakes.load(Ordering::SeqCst),
+                0,
+                "case {case}: engine awakened"
+            );
+            let registry = runtime.registry.lock().unwrap();
+            assert!(registry.entries.is_empty() && registry.readonly.is_empty());
+            drop(registry);
+            assert_eq!(*runtime.next_id.lock().unwrap(), 0, "case {case}: id taken");
+            let reservation = runtime
+                .reserve("v", crate::test_support::proof("v", 5, &NONCE))
+                .unwrap();
+            assert_eq!(reservation.entry.generation, 1, "case {case}: generation");
         }
     }
 

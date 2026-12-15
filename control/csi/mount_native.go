@@ -32,9 +32,10 @@ var (
 	errUnverifiedMount = errors.New("mount effect present but unverified")
 	// errMountBusy: normal unmount found the mount busy; state is retained.
 	errMountBusy = errors.New("mount is busy")
-	// errReadonlyBlockUnsupported is the interim raw-block readonly refusal, before
-	// any exposure (decisions.md, Settled at the user's instruction of 2026-11-13).
-	errReadonlyBlockUnsupported = errors.New("readonly raw-block publication is not supported")
+	// errReadonlyBlockNeedsDevice: a readonly block publication binds only its own
+	// read-only device, a writable one only the volume device (issue 79, readonly raw
+	// block, R1); a VFS flag does not prevent device writes.
+	errReadonlyBlockNeedsDevice = errors.New("a readonly raw-block publication binds exactly its own read-only device")
 )
 
 // probeClass is the complete outcome set of a successful probe. Any other result is
@@ -273,9 +274,6 @@ func accessRequest(c ownerCapability, readonly, block bool) error {
 	}
 	if block != (c.AccessType == "block") {
 		return errors.New("capability access type does not match the effect")
-	}
-	if block && readonly {
-		return errReadonlyBlockUnsupported
 	}
 	return nil
 }

@@ -244,6 +244,15 @@ disk speed.
 
 **Order:** R0 → R1 → R2 → R3 → R4 → R5. R6 waits for R1's numbers and a decision.
 
+**Readonly raw block (#79; a measurement, not a gate).** A readonly raw-block publication reads
+through a read-only ublk device of its own, served by the same daemon over the volume's live
+attachment and the same engine ([plan](issues/79/readonly-block/)): one ublk layer, as the
+writable device, not a device stacked on it. Readonly frontends always run in copy mode
+(79-RB-9). To measure on a qualified node (follow-ups §18): fio 4K random reads at
+QD1 and QD32, `--direct=1`, the same volume and data, through a readonly publication and through
+a writable one, three interleaved runs each (section 2's rules); with the node started without
+`--zero-copy`, so both are in copy mode, the two should match within the runs' spread. Nothing measured yet.
+
 ## 4. Writes: the plan
 
 ### Why write numbers have been unstable

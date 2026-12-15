@@ -536,11 +536,45 @@ kubectl get nodes
 make node-up                      # the data plane on fl-a and fl-b (outside Kubernetes, for now)
 make csi-deploy                   # inventories, image, rbac.yaml, install check, admission policy, driver, live check
 make csi-status                   # pods, StorageClass, PVs, VolumeAttachments
-make csi-test                     # a PVC is written on one node, then verified on the other
+make csi-test                     # a PVC is written on one node, then verified on the other; then readonly raw block
 make csi-failover                 # refused on lab VMs (issue #82): no supported shutdown authority
 make csi-logs
-make csi-undeploy                 # the test namespace, the driver, then the admission policy
+make csi-undeploy                 # the test namespaces, the driver, then the admission policy
 ```
+
+**`make csi-test`'s last step: readonly raw block** (#79, [plan](issues/79/readonly-block/);
+not a gate), on the Node where its pod first ran, with `deploy/lab/csi-block-ro-test.yaml` in the
+namespace `flaminio-test-block` (Pod Security `baseline`: its Pods run as root, without
+capabilities). A writer Pod writes a 64 MiB pattern to a Block PVC with `dd oflag=direct` and
+exits; then a static readOnly PV (`flaminio-test-block-ro`, reclaim policy Retain) on the same
+volume handle is bound to a reader Pod whose claim is readOnly: kubelet v1.35.0 sends a readonly
+block publish only for the Pod's own readOnly claim, not for the PV's `csi.readOnly`, and then also
+grants the container read-only device access (the kernel's own refusal of writes is shown by
+`make csi-mount-test`'s root tests). The reader reads the pattern with `dd iflag=direct`, its
+device must be read-only (`blockdev --getro` prints 1), and an `O_DIRECT` write and a
+`blkdiscard` must fail on that read-only ublk device of its own; it then stays running, and the
+Node must have exactly one read-only ublk device. The step deletes the reader Pod, checks that
+no read-only ublk device remains on that Node, and deletes its namespace, PVCs and static PV.
+It reformats nothing.
+
+**The reboot check, by hand** (#79, readonly raw block R7): `KEEP=1 make csi-test` leaves the
+reader Pod running, holding its readonly publication, with its namespace and static PV. Reboot
+that Node (`sudo reboot` on it). Once it is Ready again, the reader Pod has ended and kubelet
+unpublishes it: the node plugin retires the previous boot's record without asking the data plane
+(its log shows no read-only device request for it), no read-only ublk device is left
+(`cat /sys/block/ublkb*/ro` shows no 1), and no owner record has one: this prints nothing, and
+any error output means the check did not run,
+`sudo find /var/lib/kubelet/plugins/csi.flaminio.io/node-state -maxdepth 1 -type f -name '[0-9a-f]*' -exec grep -l '"readonly_device"' {} +`.
+Then `kubectl delete namespace flaminio-test-block` and
+`kubectl delete pv flaminio-test-block-ro`. `KEEP=1` also leaves the first step's Pod (`data-0`,
+namespace `flaminio-test`) on the other server: delete that namespace too.
+
+On a server, a reboot leaves three things to restore by hand, and the reader's publication is
+unpublished only after the last: the VMs it hosts are not autostarted (`sudo virsh start fl-w
+fl-a fl-c` on rhythm), the port forwards are gone (`make net-setup`), and the data node is not
+restarted (`flaminio-node` is not enabled): `CLOCK_ATTESTATION=user-2026-12-11 PHYS=a make
+phys-up` (`PHYS=b` for rhythm-backup), never `PHYS=all` while the other server holds a published
+volume (below).
 
 **`make csi-deploy`** follows the [upgrade notes](upgrade/79-csi-mount-ownership.md)' install,
 steps 5 to 9; it stops at the first refusal, and keeps every file it checked in
@@ -715,7 +749,10 @@ inventories, the nodes (formatting a data device only if both of its 4 KiB ends 
 in place is not rewritten, and a restart follows what is on the server (flaminio-containerd
 restarts if it started before its files last changed; kube-proxy's Pods if their annotation is
 not the configuration's hash), so a run interrupted between a write and its restart completes
-it on the next. If a run stops early, the containers are compared with the run's baseline on
+it on the next. **It restarts the data node (`flaminio-node`) on every selected server:** a
+volume published there loses its device under its mounts, and its Pod fails; the plugin then
+refuses to unpublish it (its device lifetime changed) until its mounts are unmounted by hand.
+Select only the servers without published volumes (`PHYS=a` or `PHYS=b`). If a run stops early, the containers are compared with the run's baseline on
 the way out, and a change is reported.
 
 **The clock contract** is written only with `CLOCK_ATTESTATION=user-2026-12-11` (the user's
@@ -825,7 +862,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make sim` | workstation | 5 min | 20,000 simulated runs of the replication protocol (`SEEDS`), then every injected bug must be caught |
 | `make meta-interop` | workstation | 1 min | the Rust metadata client against the Go service, over mutual TLS |
 | `make check` | workstation | 10 min | all of the above, plus `make lint` |
-| `make csi-mount-test` | workstation, root (sudo) | a few minutes | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
+| `make csi-mount-test` | workstation, root (sudo), physical host | a few minutes | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup; and readonly raw block on real read-only ublk devices that a local flaminio-io serves (it loads `ublk_drv`): every write path refused, `O_DIRECT` coherence, plugin crashes, nothing left. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
 | `make csi-admission-test` | workstation, Docker | 1 min (after the first image pull) | the CSI node plugin's admission policy (`deploy/csi/admission.yaml`) on a real kube-apiserver v1.35.0 in Docker: each denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt agents, missing and non-canonical parameters, type checking, and `scripts/csi-install-check.py` before and after the install. Opt-in, not in `make test`, `make check` or CI; never the lab |
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
@@ -839,7 +876,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
-| `make csi-test` | lab | 3 min | a PVC provisioned, formatted, written, moved to the other node, verified (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
+| `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

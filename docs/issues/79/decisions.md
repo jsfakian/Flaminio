@@ -8,6 +8,10 @@
 - **Design:** approved by Ioannis Sfakianakis, 2026-11-20, of the same published clear snapshot.
 
 Approved with the recommended answer to each open question (see Settled at approval). The 2026-11-20 approval covers the published clear post-review text (including every plan-review fix recorded after the earlier 2026-11-13 approval, where present). Nothing is implemented yet.
+- **Raw-block readonly spec and design** ([readonly-block](readonly-block/)): approved by Ioannis
+  Sfakianakis, 2026-12-14, as written, with ADR 0022, and with the recommended answer to each open
+  question (Raw-block readonly, below). The ublk revision of 2026-12-12 had no plan review loop of
+  its own before the approval. Nothing of it is implemented yet.
 
 ## Settled at approval
 
@@ -1775,3 +1779,103 @@ Review round 3 (PR3):
   `mesh up`, pairs across the two servers missed `mesh check`'s 3-second window and answered a
   minute later; WireGuard retries a lost handshake only after 5 s. A pair that does not answer
   gets one more try, up to 12 s for its first reply. A pair that stays silent still fails.
+
+## Raw-block readonly: a second read-only ublk device (approved 2026-12-14)
+
+The later plan that the 2026-11-13 decision deferred, in its own pull request (the user's
+instruction of 2026-12-14: #114 ships with the interim refusal). The plan first chose a
+per-publication read-only **loop** device; a review found that a tenant can use the loop
+driver's consumer ioctls on its own loop devices for a node-wide denial of service the plugin
+cannot prevent. On 2026-12-12 the user switched the mechanism to a **second read-only ublk
+device** served by the data plane, which has no consumer-reachable redirect, clear or free
+ioctl. ADR 0022 was revised in place (still superseding 0021). The loop-era residue store, its
+256-record bound and the stacked-loop scan are dropped with the loop mechanism. The user
+approved the ublk [spec](readonly-block/spec.md) and [design](readonly-block/design.md) on
+2026-12-14.
+
+Settled by the user's answers: a reader that must see another publication's writes uses
+`O_DIRECT` reads or an `fsync` writer; buffered reads through a read-only publication may lag,
+and that is accepted and documented in ADR 0022 and the user docs (2026-12-12).
+
+- **79-RB-1 (cleanup contract; number reuse under ublk):** the pinned profile
+  `kubernetes-v1.35.0` keeps kubelet's lock loop over each block publication (MapBlockVolume
+  attaches a loop over the published block path, kubelet v1.35.0 `util.go` L447-L452; detached
+  first at unmap, L471-L472), now over the readonly ublk device. It is defence in depth, not
+  load-bearing: a ublk device exposes no consumer-reachable ioctl to free, clear or redirect it,
+  so a tenant cannot free its own publication device's number mid-run. The daemon frees the
+  number only at the plugin's teardown (`detach-readonly` at NodeUnpublish), which runs when the
+  publication is unbound; under this profile the container is terminated and the publication
+  unmapped before NodeUnpublish, so there is no live device-cgroup grant to a reused number, and
+  while any opener holds the device the daemon defers the kernel delete to the last close.
+  Readonly raw block therefore needs no new kubelet-profile qualification beyond #79's accepted
+  cleanup contract.
+- **79-RB-2 (the interim refusal ends):** once the ublk units land, a readonly raw-block
+  publication gets its own read-only ublk device instead of `FailedPrecondition`; this replaces
+  79-U6b-3 and 79-U5c-5.
+- **79-RB-3 (#15 device lifetime, amended):** the data plane serves one writable device plus a
+  set of read-only ublk frontends per live attachment generation, added and torn down through
+  three new root-only control-socket verbs (`attach-readonly`, `readonly-device-info`,
+  `detach-readonly`); this amends issue #15's implemented device-lifetime contract and control
+  grammar. ADR 0015 (node-wide shutdown authority) is untouched and needs no superseding ADR.
+- **79-RB-4 (authorization of `attach-readonly`, the recommended answer):** identity-matched
+  over the root-only socket against the live writable attachment's #15 identity, like
+  `detach-device`; no fresh capability handoff at NodePublish, no token minted or persisted, no
+  publish-time metadata round trip.
+- **79-RB-5 (the ADR form, the recommended answer):** ADR 0022 carries the #15 device-lifetime
+  amendment; #15's contract is not held to be ADR-level, and ADR 0015 needs no superseding ADR.
+- **79-RB-6 (the key's form; unit RB2):** the readonly device key is exactly 32 lowercase hex
+  characters (a UUIDv4's 16 bytes, hex, no dashes; `^[0-9a-f]{32}$`), the design's "bounded
+  lowercase hex" made exact. The owner record and `attach-readonly` refuse any other form.
+- **79-RB-7 (busy read-only devices; unit RB1):** a read-only device that is starting or
+  stopping makes `attach-readonly` for its key and `readonly-device-info` reply `error: VOLUME:
+  read-only device is starting` / `is stopping` (the contract's `error: …`) instead of waiting
+  or answering `ok none`: the device may still exist. The plugin fails closed and retries.
+- **79-RB-8 (what a read-only device is served over; unit RB1):** only a normal-purpose,
+  running writable attachment; a private-initialization attachment answers `no writable
+  attachment to serve read-only`. Past 64 read-only devices an attachment answers `limit: 64
+  read-only devices on this attachment`.
+- **79-RB-9 (copy mode; unit RB1):** read-only devices always run in copy mode, where the
+  handler refuses every non-read with `-EPERM`; the zero-copy handler serves writable devices
+  only. Before exposure the daemon requires the kernel's `ublkbN/ro` to read 1.
+- **79-RB-10 (a control route; unit RB1):** the daemon starts read-only requests on their own
+  control thread, so they never wait behind a writable attach's metadata phase; writable
+  attaches still go through the main loop. Lock order: registry, attachment entry, read-only
+  device, engine.
+- **79-RB-11 (the volume's size in the R5 check; unit RB3):** "the volume's" size and logical
+  block size are sampled from the stage's held writable device (`pin.blockState()`); the live
+  read-only device must equal both that and its record. A `readonly-device-info` reply with a
+  leading zero is refused (the daemon never sends one).
+- **79-RB-12 (finding a recorded device again; unit RB4):** only an `intent` record is resumed by
+  its key (`attach-readonly` again). A `created` record, on resume or ready retry, finds its
+  device by the recorded number (`/sys/dev/block/MAJ:MIN`, then the pinned number and the full
+  R5 check), never by asking the daemon to create by key: that could serve a new device behind
+  an existing bind (R8) and would find the device by key rather than by its recorded identity
+  (R9). A `created` device that vanished while the attachment lives keeps its preparing record
+  refusing until unpublish, or a sibling publication or unstage retires it.
+- **79-RB-13 (resumable, narrowed; unit RB4):** a record resumes only if it is preparing, of this
+  boot, holds a device record, has nothing mounted, and belongs to the stage's operation and the
+  same request; anything else retires as before.
+- **79-RB-14 (check before record; unit RB4):** the R5 check runs on the candidate device before
+  `created` is written, so the record holds exactly what was checked; a failed check leaves
+  `intent`, and the retry is idempotent by key. R5 runs again after the bind; a failure rolls
+  the bind back (FailedPrecondition).
+- **79-RB-15 (codes outside the named messages; unit RB4):** a key collision or a failed key
+  generation is Internal; a teardown whose verification fails is Unavailable with state
+  retained; a busy reply during teardown (79-RB-7) counts as deferred.
+- **79-RB-16 (the root tests' crashes and host; unit RB5):** the root tests' "plugin killed"
+  crashes are failures injected at each boundary through the lifecycle's seams, then a restart
+  from the durable store, with the kernel, daemon and mounts keeping their state, as the unit
+  tests do; killing a separate plugin process at an exact boundary would need hooks in the
+  plugin. `make csi-mount-test` now runs a local `flaminio-io` with its own in-process metadata
+  service, so it needs a physical host (the daemon's clock admission refuses virtualized ones,
+  ADR 0020) and loads `ublk_drv`; the readonly tests fail rather than skip elsewhere.
+- **79-RB-17 (the lab reader's readOnly claim; found in the lab run):** kubelet v1.35.0 sends a
+  readonly block NodePublish only for the Pod's own readOnly claim: `getReadOnlyFromSpec`
+  (`pkg/volume/csi/csi_util.go`) returns the volume spec's ReadOnly and ignores the PV's
+  `spec.csi.readOnly`, and a ReadOnlyMany PV maps to the multi-node reader mode this driver
+  refuses. The lab run with a readOnly PV and a writable claim got a writable publication (no
+  `readonly`, `SINGLE_NODE_MULTI_WRITER`), so the plugin rightly bound the volume device, and the
+  reader's `blockdev --getro` check failed. The reader's claim is now readOnly; kubelet then
+  also grants the container read-only device access, so the lab step shows the publication's
+  device is read-only (`--getro`), and the kernel's own write refusal stays the root tests' to
+  show.

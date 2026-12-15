@@ -454,12 +454,18 @@ func (h HostMounter) bindFilesystemPublication(s *qualifiedSession, target, stag
 	return ev, errors.Join(err, verifyErr)
 }
 
-// bindBlockPublication clones the held device node itself (never a path) onto the
-// pinned regular-file publication leaf. Readonly is refused before any effect: a
-// VFS flag does not prevent device writes (interim FailedPrecondition gate).
-func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
+// bindBlockPublication clones a held device node itself (never a path) onto the
+// pinned regular-file publication leaf: the volume device for a writable publication,
+// and for a readonly one only the publication's own read-only device, never the volume
+// device's descriptor (issue 79, readonly raw block, R1). A VFS flag does not prevent
+// device writes, so readonly without a read-only device, or a read-only device without
+// readonly, is refused before any effect.
+func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPath, pin *devicePin, expected DeviceIdentity, roPin *devicePin, roExpected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
 	if err := s.qualified(); err != nil {
 		return mountEvidence{}, err
+	}
+	if readonly != (roPin != nil) {
+		return mountEvidence{}, errReadonlyBlockNeedsDevice
 	}
 	attr, err := publicationAttr(c, readonly, true)
 	if err != nil {
@@ -471,8 +477,18 @@ func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPat
 	if err := verifyHeldDevice(pin, expected); err != nil {
 		return mountEvidence{}, err
 	}
+	src, want := pin, expected
+	if readonly {
+		if roExpected.Volume != expected.Volume || roExpected.Rdev == expected.Rdev {
+			return mountEvidence{}, errReadonlyBlockNeedsDevice
+		}
+		if err := verifyHeldDevice(roPin, roExpected); err != nil {
+			return mountEvidence{}, err
+		}
+		src, want = roPin, roExpected
+	}
 	o, b := h.ops(), s.bootstrap
-	dev, err := pin.duplicateFile()
+	dev, err := src.duplicateFile()
 	if err != nil {
 		return mountEvidence{}, err
 	}
@@ -481,7 +497,7 @@ func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPat
 	if err != nil {
 		return mountEvidence{}, err
 	}
-	if !node.block() || node.Rdev != expected.Rdev {
+	if !node.block() || node.Rdev != want.Rdev {
 		return mountEvidence{}, errors.New("held descriptor is not the expected block node")
 	}
 	err = func() error {
@@ -497,7 +513,7 @@ func (h HostMounter) bindBlockPublication(s *qualifiedSession, target *pinnedPat
 	if err != nil && !errors.Is(err, errUnverifiedMount) {
 		return mountEvidence{}, err
 	}
-	ev, verifyErr := o.verifyMounted(b, target, pin, expected, &node, expectedVFSOptions(c, readonly, true), readonly)
+	ev, verifyErr := o.verifyMounted(b, target, src, want, &node, expectedVFSOptions(c, readonly, true), readonly)
 	return ev, errors.Join(err, verifyErr)
 }
 

@@ -1,6 +1,6 @@
 # 0021. CSI mount ownership is durable and corroborated by the kernel
 
-- **Status:** Accepted
+- **Status:** Superseded by [0022](0022-read-only-raw-block-publications-use-a-second-read-only-ublk-device.md)
 - **Date:** 2026-11-13
 - **Issue:** [#79](https://github.com/jsfakian/Flaminio/issues/79)
 

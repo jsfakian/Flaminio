@@ -1,6 +1,8 @@
 package csi
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"unsafe"
 
@@ -64,4 +66,43 @@ func (f hostOpenDevice) diskseq() (uint64, error) {
 		return 0, errno
 	}
 	return seq, nil
+}
+
+// blockState reads the held device's read-only flag and geometry (R5) from this
+// descriptor; the path is never reopened.
+func (f hostOpenDevice) blockState() (blockState, error) {
+	ro, err := intIoctl(f.File, unix.BLKROGET)
+	if err != nil {
+		return blockState{}, fmt.Errorf("BLKROGET: %w", err)
+	}
+	size, err := blockDeviceSize(f.File)
+	if err != nil {
+		return blockState{}, err
+	}
+	bs, err := intIoctl(f.File, unix.BLKSSZGET)
+	if err != nil {
+		return blockState{}, fmt.Errorf("BLKSSZGET: %w", err)
+	}
+	return newBlockState(ro, size, bs)
+}
+
+// newBlockState is the block state the ioctls answered; a logical block size that is
+// not positive is refused.
+func newBlockState(ro int32, size uint64, bs int32) (blockState, error) {
+	if bs <= 0 {
+		return blockState{}, errors.New("BLKSSZGET: invalid logical block size")
+	}
+	return blockState{readOnly: ro, size: size, logicalBlockSize: uint32(bs)}, nil
+}
+
+// intIoctl runs a block ioctl whose result is one C int (BLKROGET, BLKSSZGET).
+func intIoctl(f *os.File, req uint) (int32, error) {
+	var v int32
+	// SAFETY: BLKROGET and BLKSSZGET write exactly one C int (32 bits on Linux) to v
+	// during this synchronous syscall; v stays live and its pointer is not retained.
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), uintptr(req), uintptr(unsafe.Pointer(&v)))
+	if errno != 0 {
+		return 0, errno
+	}
+	return v, nil
 }

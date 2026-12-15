@@ -6,9 +6,11 @@
 # namespace, when available) and a host missing a tool, each before building anything; it
 # needs sudo only when not already root; its internal entry point refuses a scratch
 # directory it did not prepare and PID 1's mount namespace; the tests it requires exist and
-# are selected by its run pattern; and nothing runs it but its own make target. A stubbed
-# `go`, `sudo` and `unshare` stop any run that gets past the guards, so a regressed guard
-# fails this test instead of starting the harness.
+# are selected by its run pattern; its leak check lists ublk char devices as well as disks,
+# a failed reap at teardown fails the run, and the root tests' private-root check names its
+# image root's tmpfs; and nothing runs it but its own make target. A stubbed `go`, `sudo`
+# and `unshare` stop any run that gets past the guards, so a regressed guard fails this test
+# instead of starting the harness.
 # Run by `make lint`.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -38,7 +40,7 @@ EOF
 for tool in go sudo unshare; do
     printf '#!/bin/sh\necho "REACHED-%s $*" >&2\nexit 97\n' "$tool" >"$stub/$tool"
 done
-for tool in python3 chroot tar losetup mountpoint; do
+for tool in python3 chroot tar losetup mountpoint modprobe cargo; do
     printf '#!/bin/sh\nexit 0\n' >"$stub/$tool"
 done
 chmod +x "$stub"/*
@@ -123,7 +125,7 @@ else
 fi
 
 # The internal entry point refuses a scratch directory without the image, its tarball and
-# the test binary: as any user, before any mount.
+# the test binary and the daemon: as any user, before any mount.
 mkdir "$work/scratch"
 out=$(bash "$HARNESS" __inside "$work/scratch" 2>&1) && rc=0 || rc=$?
 if [ "$rc" -eq 1 ] && grep -qF "inside: bad scratch" <<<"$out" && [ -z "$(ls -A "$work/scratch")" ]; then
@@ -140,10 +142,11 @@ fi
 mkdir -p "$work/prepared/rootfs" "$work/mstub"
 : >"$work/prepared/rootfs.tar"
 printf '#!/bin/sh\nexit 0\n' >"$work/prepared/csi.test"
+printf '#!/bin/sh\nexit 0\n' >"$work/prepared/flaminio-io"
 for tool in mount umount; do
     printf '#!/bin/sh\necho "REACHED-%s $*" >&2\nexit 97\n' "$tool" >"$work/mstub/$tool"
 done
-chmod +x "$work/prepared/csi.test" "$work/mstub"/*
+chmod +x "$work/prepared/csi.test" "$work/prepared/flaminio-io" "$work/mstub"/*
 if unshare -rpf --mount-proc true 2>/dev/null; then
     out=$(unshare -rpf --mount-proc env PATH="$work/mstub:$stub:$PATH" HARNESS="$HARNESS" W="$work/prepared" \
         bash -c 'bash "$HARNESS" __inside "$W"; exit $?' 2>&1) && rc=0 || rc=$?
@@ -176,6 +179,53 @@ for name in $required; do
         ok "required test $name exists and runs"
     fi
 done
+
+# The leak check's listing and the teardown, extracted from the harness and run against a
+# fake /sys (find's /sys operands are redirected to it) and a stubbed reap and mounts (R5-L2).
+extract() {
+    awk -v f="$1() {" '
+        index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
+        on { print; if ($0 == "}") on = 0 }' "$HARNESS"
+}
+mkdir -p "$work/fsys/sys/block/ublkb0" "$work/fsys/sys/block/sda" "$work/fsys/sys/class/ublk-char/ublkc0" \
+    "$work/fsys/sys/class/ublk-char/ublkc1" "$work/fstub"
+cat >"$work/fstub/find" <<STUB
+#!/usr/bin/env bash
+args=()
+for a in "\$@"; do [[ \$a == /sys/* ]] && a=$work/fsys\$a; args+=("\$a"); done
+exec $(command -v find) "\${args[@]}"
+STUB
+chmod +x "$work/fstub/find"
+out=$(PATH="$work/fstub:$PATH" bash -c 'set -euo pipefail; eval "$1"; ublk_devices' sh "$(extract ublk_devices)" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = $'ublkb0\nublkc0\nublkc1' ]; then
+    ok "the leak check lists ublk disks and char devices"
+else
+    fail "ublk_devices (exit $rc): $out"
+fi
+for reap in 0 1; do
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    out=$(REAP=$reap bash -c 'set -euo pipefail; eval "$1"
+        ROOTFS=/nonexistent
+        mountpoint() { [[ $2 == "$ROOTFS/proc" ]]; }
+        reap_ublk() { return "$REAP"; }
+        sweep_loops() { :; }
+        umount() { :; }
+        trap teardown EXIT
+        exit 0' sh "$(extract teardown)" 2>&1) && rc=0 || rc=$?
+    if [ "$rc" -eq "$reap" ] && { [ "$reap" -eq 0 ] || grep -qF "could not reap ublk devices" <<<"$out"; }; then
+        ok "teardown exits $rc after a reap that returned $reap"
+    else
+        fail "teardown after a reap that returned $reap (exit $rc): $out"
+    fi
+done
+
+# The root ublk tests refuse unless /run is on the tmpfs the harness mounts its image root on.
+src=$(sed -n 's/^[[:space:]]*rootUblkRunSource *= *"\(.*\)"$/\1/p' "$ROOT/control/csi/readonly_block_root_linux_test.go")
+if [ -n "$src" ] && grep -qxF "    mount -t tmpfs -o mode=0755,nosuid $src \"\$ROOTFS\"" "$HARNESS"; then
+    ok "the root tests' private-root check names the harness's tmpfs ($src)"
+else
+    fail "rootUblkRunSource '$src' is not the source of the harness's image-root tmpfs"
+fi
 
 # Nothing but its make target runs the harness: not `make test`, CI, the lab or a script test.
 callers=$(grep -rlF "csi-mount-test.sh" "$ROOT/Makefile" "$ROOT/scripts" "$ROOT/.github" 2>/dev/null | grep -v -e "/scripts/tools/csi-mount-test-guards-test.sh$" || true)

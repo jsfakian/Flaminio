@@ -132,6 +132,28 @@ func checkUblkDeviceWith(path, sysfsRoot string, fs deviceFS) (deviceNumber, err
 	return rdev, nil
 }
 
+// blockDevicePath names the /dev node of a ublk block device number from sysfs's
+// /sys/dev/block/MAJ:MIN/uevent (DEVNAME). The name is no authority: pinDevice checks
+// the node's number against sysfs, and the caller checks the held device against its
+// record (issue 79, readonly raw block, R5, R9).
+func (h HostMounter) blockDevicePath(rdev deviceNumber) (string, error) {
+	sys := filepath.Dir(filepath.Dir(h.sysfs())) // /sys/class/block -> /sys
+	data, err := h.deviceFS().readFile(filepath.Join(sys, "dev", "block", rdev.String(), "uevent"))
+	if err != nil {
+		return "", fmt.Errorf("read sysfs uevent: %w", err)
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if name, ok := strings.CutPrefix(line, "DEVNAME="); ok {
+			path := "/dev/" + name
+			if !validUblkPath(path) {
+				return "", errors.New("device number names no ublk block device")
+			}
+			return path, nil
+		}
+	}
+	return "", errors.New("device number has no device name")
+}
+
 func (h HostMounter) pinDevice(path string, expected *DeviceIdentity) (*devicePin, error) {
 	fs := h.deviceFS()
 	bad := func(err error) (*devicePin, error) { return nil, deviceError{path, err.Error()} }
@@ -170,4 +192,97 @@ func (h HostMounter) pinDevice(path string, expected *DeviceIdentity) (*devicePi
 	}
 	keep = true
 	return &devicePin{path: path, rdev: st.rdev, fd: fd}, nil
+}
+
+// blockState is a block device's read-only flag (BLKROGET) and geometry (BLKGETSIZE64,
+// BLKSSZGET), read on a held descriptor (issue 79, readonly raw block, R5).
+type blockState struct {
+	readOnly         int32
+	size             uint64
+	logicalBlockSize uint32
+}
+
+// blockState reads the pinned device's state without reopening its path. Like
+// duplicateFile, it is an optional interface of the held descriptor.
+func (p *devicePin) blockState() (blockState, error) {
+	if p == nil || p.fd == nil {
+		return blockState{}, errors.New("missing verified device pin")
+	}
+	fd, ok := p.fd.(interface{ blockState() (blockState, error) })
+	if !ok {
+		return blockState{}, errors.New("verified device does not report its read-only state and geometry")
+	}
+	return fd.blockState()
+}
+
+// readonlyObservation is what R5 compares against the record: the opened read-only
+// device's number, disk sequence and block state, and the daemon's identity of it
+// (readonly-device-info).
+type readonlyObservation struct {
+	rdev    deviceNumber
+	diskseq uint64
+	state   blockState
+	daemon  DeviceIdentity
+}
+
+// observeReadonly samples a pinned read-only device on its held descriptor, with the
+// daemon's identity of it, for checkReadonlyDevice.
+func (p *devicePin) observeReadonly(daemon DeviceIdentity) (readonlyObservation, error) {
+	if p == nil || p.fd == nil {
+		return readonlyObservation{}, errors.New("missing verified device pin")
+	}
+	st, err := p.fd.stat()
+	if err != nil {
+		return readonlyObservation{}, fmt.Errorf("fstat device: %w", err)
+	}
+	if !st.block() || st.rdev != p.rdev {
+		return readonlyObservation{}, errors.New("held device is no longer the pinned block device")
+	}
+	seq, err := p.fd.diskseq()
+	if err != nil {
+		return readonlyObservation{}, fmt.Errorf("BLKGETDISKSEQ: %w", err)
+	}
+	state, err := p.blockState()
+	if err != nil {
+		return readonlyObservation{}, err
+	}
+	return readonlyObservation{rdev: st.rdev, diskseq: seq, state: state, daemon: daemon}, nil
+}
+
+// checkReadonlyDevice is R5, pure: the live read-only device is the recorded one
+// (number, disk sequence), read-only at the kernel (BLKROGET 1), of the volume's size
+// and logical block size, and the daemon holds it with the recorded identity, served
+// over the volume's current attachment. attachment is the stage's live writable
+// identity, running; volume is that device's block state. Any mismatch is an error
+// naming it.
+func checkReadonlyDevice(rec readonlyDevice, attachment DeviceIdentity, volume blockState, live readonlyObservation) error {
+	rdev, err := canonicalDeviceNumber(rec.Rdev)
+	d := live.daemon
+	switch {
+	case rec.State != readonlyCreated:
+		return errors.New("readonly device is not recorded as created")
+	case !attachment.validLifetime() || attachment.State != "running":
+		return errors.New("no complete running attachment identity for the readonly device")
+	case err != nil || rdev == (deviceNumber{}) || rdev == attachment.Rdev:
+		return errors.New("readonly device record has no valid device number of its own")
+	case rec.BootID != attachment.BootUUID || rec.DaemonInstance != attachment.Instance ||
+		rec.AttachGeneration != attachment.Generation || rec.FirstEpoch != attachment.FirstEpoch:
+		return errors.New("readonly device was not served over the volume's current attachment")
+	case live.rdev != rdev:
+		return errors.New("readonly device number differs from the record")
+	case live.diskseq == 0 || live.diskseq != rec.Diskseq:
+		return errors.New("readonly device disk sequence differs from the record")
+	case live.state.readOnly != 1:
+		return errors.New("readonly device is not read-only at the kernel")
+	case live.state.size == 0 || live.state.size != rec.Size || live.state.size != volume.size:
+		return errors.New("readonly device size differs from the volume's")
+	case live.state.logicalBlockSize == 0 || live.state.logicalBlockSize != rec.LogicalBlockSize ||
+		live.state.logicalBlockSize != volume.logicalBlockSize:
+		return errors.New("readonly device logical block size differs from the volume's")
+	case d.Volume != attachment.Volume || d.State != "running" || d.BootUUID != rec.BootID ||
+		d.Instance != rec.DaemonInstance || d.Generation != rec.AttachGeneration ||
+		d.FirstEpoch != rec.FirstEpoch || d.Rdev != rdev || d.Diskseq != rec.Diskseq:
+		return errors.New("the data plane's readonly device identity differs from the record")
+	}
+	return nil
 }

@@ -96,7 +96,7 @@ initialization-interop: ## Signed initialization tickets: real Go issuer against
 	FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(GO) test ./pkg/captoken -run '^TestInitializationInteropVectors$$' -count=1; \
 	cd $(DATAPLANE) && FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(CARGO) test -p flaminio-net --test initialization go_issued_initialization_credentials -- --exact --ignored
 
-csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops (#79); not in test/CI, never on lab VMs
+csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops, readonly raw block on a local flaminio-io's read-only ublk devices (#79); not in test/CI, never on lab VMs
 	bash scripts/dev/csi-mount-test.sh
 
 csi-admission-test: ## Opt-in, local Docker: the CSI admission policy on a real kube-apiserver v1.35.0 (#79); not in test/CI, never the lab
@@ -427,7 +427,7 @@ csi-status: ## CSI pods, StorageClass, PVs, VolumeAttachments, the test pod
 csi-logs: ## Recent logs of the CSI controller and node plugins
 	$(LAB) csi logs
 
-csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data (KEEP=1 keeps it; CSI_TEST_NODES="rhythm rhythm-backup": on those two Nodes)
+csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data; then readonly raw block on its first node (KEEP=1 keeps them; CSI_TEST_NODES="rhythm rhythm-backup": on those two Nodes)
 	KEEP=$(KEEP) CSI_TEST_NODES="$(CSI_TEST_NODES)" $(LAB) csi test
 
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate

@@ -91,6 +91,22 @@ impl HeldDevice {
     }
 }
 
+/// Whether the kernel made ublk disk `id` read-only (issue #79, R3/R6): its sysfs `ro` is 1, as
+/// `UBLK_ATTR_READ_ONLY` sets it. A kernel that ignored the attribute fails the create. A
+/// read-only device's `/run` record is a writable one's; only the kernel's disk differs.
+pub(crate) fn read_only_disk(sysfs: &Path, id: u32) -> io::Result<()> {
+    let mut ro = String::new();
+    File::open(sysfs.join(format!("ublkb{id}/ro")))?
+        .take(8)
+        .read_to_string(&mut ro)?;
+    if ro != "1\n" {
+        return Err(io::Error::other(
+            "the kernel did not make the ublk disk read-only",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn recorded_info(i: sys::ublksrv_ctrl_dev_info) -> RecordedInfo {
     RecordedInfo {
         id: i.dev_id,

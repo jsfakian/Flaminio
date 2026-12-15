@@ -203,7 +203,9 @@ func TestMountAttributesAndOptionsFollowTheNormalizedRequest(t *testing.T) {
 			attr: mountAttr{set: attrRelatime, clr: attrAtime | attrNosymfollow | attrRdonly | attrNosuid | attrNodev | attrNoexec | attrNodiratime}, vfs: []string{"relatime", "rw"}},
 		{name: "block-nosuid", c: ownerCapability{AccessType: "block", AccessMode: 7, Flags: []string{"nosuid", "rw"}}, block: true,
 			attr: mountAttr{set: attrNosuid | attrRelatime, clr: attrAtime | attrNosymfollow | attrRdonly | attrNodev | attrNoexec | attrNodiratime}, vfs: []string{"nosuid", "relatime", "rw"}},
-		{name: "block-readonly", c: ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, readonly: true, block: true, err: errReadonlyBlockUnsupported},
+		// Readonly raw block (issue 79, R13): its bind is read-only like any other.
+		{name: "block-readonly", c: ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, readonly: true, block: true,
+			attr: mountAttr{set: attrRdonly | attrRelatime, clr: attrAtime | attrNosymfollow | attrNosuid | attrNodev | attrNoexec | attrNodiratime}, vfs: []string{"relatime", "ro"}},
 		{name: "fs-as-block", c: fsCapability("nodev", "nosuid"), block: true, err: errors.New("type")},
 		{name: "block-as-fs", c: ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}, err: errors.New("type")},
 		{name: "fs-without-nodev", c: fsCapability("nosuid"), err: errors.New("invalid")},
@@ -215,7 +217,7 @@ func TestMountAttributesAndOptionsFollowTheNormalizedRequest(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			attr, err := publicationAttr(c.c, c.readonly, c.block)
 			if c.err != nil {
-				if err == nil || errors.Is(c.err, errReadonlyBlockUnsupported) && !errors.Is(err, errReadonlyBlockUnsupported) {
+				if err == nil {
 					t.Fatalf("want %v, got %+v %v", c.err, attr, err)
 				}
 				if !c.block {
@@ -551,11 +553,6 @@ func TestNativeAccessMatrixAgreesWithAnIndependentKernelModel(t *testing.T) {
 							case !valid:
 								if err == nil || optErr == nil {
 									t.Fatalf("%s: invalid request accepted: %+v %v %q %v", name, attr, err, opts, optErr)
-								}
-								continue
-							case block && readonly:
-								if !errors.Is(err, errReadonlyBlockUnsupported) || optErr == nil {
-									t.Fatalf("%s: readonly block not refused by the interim gate: %v %v", name, err, optErr)
 								}
 								continue
 							case err != nil:

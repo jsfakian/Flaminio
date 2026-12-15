@@ -25,7 +25,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | With the node agent (step 6) | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
 | 14 | Tombstones on nodes outside Kubernetes | Only the CSI node plugin sweeps tombstones; for a data node without one (fl-c), an operator confirms by hand (`lab.sh vol-confirm`) | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
 | 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
-| 16 | Raw-block readonly | A readonly raw-block publication (and a reader-only block stage) is refused: no per-publication write-prevention mechanism is chosen, and a VFS readonly bit is not one | A later plan of #79; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
+| 16 | Raw-block readonly | Implemented: each readonly raw-block publication binds a read-only ublk device of its own; the shipped-image root test passed; the lab step waits for a run on §18's hosts | A run of `make csi-test` on §18's hosts; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab now runs it through kubeadm with the install the plan requires, not yet run there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 18 | CSI mount ownership checks not yet run | The admission policy on a real API server, `make csi-mount-test` in the shipped image, and a deployment on qualified nodes | Before release of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 
@@ -374,11 +374,18 @@ chosen, a readonly raw-block NodePublish and a reader-only raw-block NodeStage r
 `FailedPrecondition` before the device is exposed (decisions 79-U6b-3, 79-U5c-5; the user's
 instruction of 2026-11-13).
 
-**Steps:**
-1. **Choose** a per-publication device mechanism with its own proof (an ADR if it needs one), or
-   an explicit restriction, in a later plan of #79.
-2. *Done when:* a readonly raw-block publication succeeds only when writes through it fail, shown
-   by the shipped-image test writing to it, while other publications of the device stay writable.
+**Chosen (approved 2026-12-14):** a second read-only ublk device per publication, served by the
+data plane ([plan](issues/79/readonly-block/), ADR 0022). **Implemented** (units RB1–RB5,
+[units](issues/79/readonly-block/units.md)): the interim refusal is gone; a readonly raw-block
+publication binds its own read-only device, served over the volume's live attachment.
+`make csi-mount-test` passed on 2026-12-14 (Linux 6.8): with a writable and two readonly
+publications of one volume on a local data plane, every write path through the readonly ones,
+opened for writing as root, left the volume unchanged, `O_DIRECT` reads saw the writable one's
+writes, and a plugin crash at each boundary left one device per publication and nothing after
+cleanup.
+
+**Verified 2026-12-15** on rhythm and rhythm-backup ([report](issues/79/readonly-block/report.md#lab)):
+`make csi-test`'s readonly raw-block step and the reboot check by hand passed. Done.
 
 ## 17. Another kubelet profile, and the lab
 

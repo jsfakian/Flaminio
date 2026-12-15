@@ -627,7 +627,7 @@ func TestBindBlockPublicationClonesHeldNodeAndChecksDiskseq(t *testing.T) {
 		unverified bool
 	}{
 		{name: "success", trace: []string{"table", "openTree:held-device", "setAttr", "moveMount:pod", "inspect", "openBound:pod"}},
-		{name: "readonly", readonly: true, err: errReadonlyBlockUnsupported},
+		{name: "readonly", readonly: true, err: errReadonlyBlockNeedsDevice},
 		{name: "directory-leaf", mutate: func(f *mountFixture, p *pinnedPath) { p.identity.Mode = os.ModeDir }, err: errors.New("leaf")},
 		{name: "held-not-block", mutate: func(f *mountFixture, _ *pinnedPath) {
 			for k, v := range f.stats {
@@ -657,7 +657,7 @@ func TestBindBlockPublicationClonesHeldNodeAndChecksDiskseq(t *testing.T) {
 			if c.readonly {
 				capability.AccessMode = 2
 			}
-			ev, err := f.mounter().bindBlockPublication(f.s, target, pin, expected, capability, c.readonly)
+			ev, err := f.mounter().bindBlockPublication(f.s, target, pin, expected, nil, DeviceIdentity{}, capability, c.readonly)
 			switch {
 			case c.err == nil && !c.unverified:
 				if err != nil || ev.Diskseq != 11 || ev.Stat.Rdev != expected.Rdev {
@@ -671,12 +671,105 @@ func TestBindBlockPublicationClonesHeldNodeAndChecksDiskseq(t *testing.T) {
 					t.Fatalf("got %v", err)
 				}
 			default:
-				if err == nil || errors.Is(c.err, errReadonlyBlockUnsupported) && !errors.Is(err, c.err) || slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
+				if err == nil || errors.Is(c.err, errReadonlyBlockNeedsDevice) && !errors.Is(err, c.err) || slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
 					t.Fatalf("got %v trace %q", err, f.trace)
 				}
 			}
 			if c.trace != nil && !slices.Equal(f.trace, c.trace) {
 				t.Fatalf("trace %q, want %q", f.trace, c.trace)
+			}
+		})
+	}
+}
+
+// readonlyHeldFixture is a readonly block publication's own held read-only device:
+// another number and disk sequence (240:2, 21) than heldFixture's volume device.
+func readonlyHeldFixture(t *testing.T) (*devicePin, *fixtureDeviceFS, DeviceIdentity) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "readonly-device")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := newFixtureDeviceFS()
+	fs.opened.rdev, fs.seq = deviceNumber{240, 2}, 21
+	fs.node = fs.opened
+	id := fixtureIdentity("v")
+	id.Device, id.Rdev, id.Diskseq = "/dev/ublkb2", deviceNumber{240, 2}, 21
+	pin := &devicePin{path: id.Device, rdev: id.Rdev, fd: heldFileDevice{&fixtureOpenDevice{fs: fs}, f}}
+	t.Cleanup(func() { _ = pin.Close() })
+	return pin, fs, id
+}
+
+// A readonly block publication clones its own held read-only device's descriptor, never
+// the volume device's, and verifies that device's number and disk sequence at the target
+// (issue 79, readonly raw block, R1, R5). Readonly without that device, a device without
+// readonly, or the volume device itself is refused before any effect.
+func TestBindBlockPublicationBindsReadonlyDevice(t *testing.T) {
+	readonly := ownerCapability{AccessType: "block", AccessMode: 7, Flags: []string{}}
+	for _, c := range []struct {
+		name        string
+		mutate      func(*mountFixture, *fixtureDeviceFS, *DeviceIdentity)
+		noDevice    bool
+		notReadonly bool
+		err         error
+		unverified  bool
+	}{
+		{name: "success"},
+		{name: "readonly-without-device", noDevice: true, err: errReadonlyBlockNeedsDevice},
+		{name: "device-without-readonly", notReadonly: true, err: errReadonlyBlockNeedsDevice},
+		{name: "device-is-the-volume-device", mutate: func(_ *mountFixture, _ *fixtureDeviceFS, ro *DeviceIdentity) { ro.Rdev = deviceNumber{240, 1} }, err: errReadonlyBlockNeedsDevice},
+		{name: "device-of-another-volume", mutate: func(_ *mountFixture, _ *fixtureDeviceFS, ro *DeviceIdentity) { ro.Volume = "w" }, err: errReadonlyBlockNeedsDevice},
+		{name: "held-device-lifetime-changed", mutate: func(_ *mountFixture, fs *fixtureDeviceFS, _ *DeviceIdentity) { fs.seq = 22 }, err: errors.New("lifetime")},
+		{name: "volume-device-bound", unverified: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS, _ *DeviceIdentity) {
+			f.insp.Stat.Rdev, f.bound.Rdev = deviceNumber{240, 1}, deviceNumber{240, 1}
+		}},
+		{name: "bound-other-diskseq", unverified: true, mutate: func(f *mountFixture, _ *fixtureDeviceFS, _ *DeviceIdentity) { f.boundSeq = 11 }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMountFixture(t)
+			pin, _, _, expected := heldFixture(t, nil, 4096)
+			ro, roFS, roID := readonlyHeldFixture(t)
+			target := f.blockPublication(pin)
+			node := MountStat{MountID: 21, Inode: 6, Device: deviceNumber{0, 6}, Rdev: deviceNumber{240, 2}, Mode: os.ModeDevice}
+			f.stats[ro.fd.(heldFileDevice).file.Name()] = node
+			f.treeStat = node
+			f.treeStat.MountID = 98
+			bound := node
+			bound.MountID = 61
+			f.insp.Stat = &bound
+			f.insp.Matches[0].Root, f.insp.Matches[0].Options = "/ublkb2", []string{"ro", "relatime"}
+			f.bound, f.boundSeq = bound, 21
+			if c.mutate != nil {
+				c.mutate(f, roFS, &roID)
+			}
+			roPin, isReadonly := ro, !c.notReadonly
+			if c.noDevice {
+				roPin = nil
+			}
+			capability := readonly
+			ev, err := f.mounter().bindBlockPublication(f.s, target, pin, expected, roPin, roID, capability, isReadonly)
+			switch {
+			case c.err == nil && !c.unverified:
+				want := []string{"table", "openTree:readonly-device", "setAttr", "moveMount:pod", "inspect", "openBound:pod"}
+				if err != nil || ev.Diskseq != 21 || ev.Stat.Rdev != roID.Rdev || !slices.Equal(f.trace, want) {
+					t.Fatalf("%+v %v trace %q", ev, err, f.trace)
+				}
+				if attr, _ := publicationAttr(readonly, true, true); f.attr != attr || f.attr.set&attrRdonly == 0 {
+					t.Fatalf("attr %+v", f.attr)
+				}
+			case c.unverified:
+				if !errors.Is(err, errUnverifiedMount) {
+					t.Fatalf("got %v", err)
+				}
+			default:
+				if err == nil || errors.Is(c.err, errReadonlyBlockNeedsDevice) && !errors.Is(err, c.err) ||
+					slices.ContainsFunc(f.trace, func(s string) bool { return s != "table" }) {
+					t.Fatalf("got %v trace %q", err, f.trace)
+				}
 			}
 		})
 	}
@@ -1022,10 +1115,10 @@ func TestRootNativeMountLifecycleOnLoops(t *testing.T) {
 	rawPin, rawExpected := rootHeldLoop(t, rawLoop, "r")
 	block := ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}
 	bt := pinPath(blockPath, "r", volumePublishPath, true)
-	if _, err := h.bindBlockPublication(s, bt, rawPin, rawExpected, ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, true); !errors.Is(err, errReadonlyBlockUnsupported) {
+	if _, err := h.bindBlockPublication(s, bt, rawPin, rawExpected, nil, DeviceIdentity{}, ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, true); !errors.Is(err, errReadonlyBlockNeedsDevice) {
 		t.Fatalf("readonly block: %v", err)
 	}
-	bev, err := h.bindBlockPublication(s, bt, rawPin, rawExpected, block, false)
+	bev, err := h.bindBlockPublication(s, bt, rawPin, rawExpected, nil, DeviceIdentity{}, block, false)
 	if closeErr := bt.Close(); err != nil || closeErr != nil || bev.Diskseq != rawLoop.diskseq {
 		t.Fatalf("block publish: %+v %v %v", bev, err, closeErr)
 	}
@@ -1708,7 +1801,7 @@ func TestNativeEffectsHoldBootstrapMutexOnlyAcrossChecksAndEffect(t *testing.T) 
 		target := f.blockPublication(pin)
 		h, n := f.mounter(), 0
 		guard(f, h, &n)
-		if _, err := h.bindBlockPublication(f.s, target, pin, expected, ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}, false); err != nil || n != 5 {
+		if _, err := h.bindBlockPublication(f.s, target, pin, expected, nil, DeviceIdentity{}, ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}, false); err != nil || n != 5 {
 			t.Fatalf("%v (%d checks)", err, n)
 		}
 	})
@@ -1770,11 +1863,11 @@ func TestEveryNativePrimitiveRefusesAnUnqualifiedSession(t *testing.T) {
 			return err
 		},
 		"block-publication": func(e env, s *qualifiedSession) error {
-			_, err := e.h.bindBlockPublication(s, e.block, e.pin, e.expected, blk, false)
+			_, err := e.h.bindBlockPublication(s, e.block, e.pin, e.expected, nil, DeviceIdentity{}, blk, false)
 			return err
 		},
 		"readonly-block-publication": func(e env, s *qualifiedSession) error {
-			_, err := e.h.bindBlockPublication(s, e.block, e.pin, e.expected, ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, true)
+			_, err := e.h.bindBlockPublication(s, e.block, e.pin, e.expected, nil, DeviceIdentity{}, ownerCapability{AccessType: "block", AccessMode: 2, Flags: []string{}}, true)
 			return err
 		},
 		"unmount": func(e env, s *qualifiedSession) error {
@@ -2199,7 +2292,7 @@ func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
 			}
 			return moveMount(tree, dst)
 		}
-		if _, err := h.bindBlockPublication(f.s, target, pin, expected, block, false); err != nil {
+		if _, err := h.bindBlockPublication(f.s, target, pin, expected, nil, DeviceIdentity{}, block, false); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -2208,7 +2301,7 @@ func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
 		capability ownerCapability
 		readonly   bool
 		mutate     func(*mountFixture, *pinnedPath, *fixtureDeviceFS, *DeviceIdentity, *HostMounter)
-		gate       bool // errReadonlyBlockUnsupported
+		gate       bool // errReadonlyBlockNeedsDevice: readonly without its read-only device
 		effect     bool
 	}{
 		{name: "readonly", capability: ownerCapability{AccessType: "block", AccessMode: 1, Flags: []string{}}, readonly: true, gate: true},
@@ -2280,11 +2373,11 @@ func TestBindBlockPublicationHeldSourceAndChecks(t *testing.T) {
 			if c.mutate != nil {
 				c.mutate(f, target, fs, &expected, &h)
 			}
-			ev, err := h.bindBlockPublication(f.s, target, pin, expected, c.capability, c.readonly)
+			ev, err := h.bindBlockPublication(f.s, target, pin, expected, nil, DeviceIdentity{}, c.capability, c.readonly)
 			switch {
 			case err == nil:
 				t.Fatal("accepted")
-			case c.gate != errors.Is(err, errReadonlyBlockUnsupported):
+			case c.gate != errors.Is(err, errReadonlyBlockNeedsDevice):
 				t.Fatalf("gate=%v got %v", c.gate, err)
 			case c.effect != errors.Is(err, errUnverifiedMount):
 				t.Fatalf("effect=%v got %v", c.effect, err)

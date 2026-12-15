@@ -41,8 +41,9 @@ type ControlSocket struct {
 // first (docs/issues/6). Kubelet's calls have a deadline of their own (2 minutes), so this is a
 // backstop for a data plane that never answers, and the limit for callers without one, such
 // as the tombstone sweep. It must stay above the data plane's own limits on a command
-// (ATTACH_LIMIT and DELETE_LIMIT, 50 s, in control.rs, whose tests read this line), so that
-// the data plane's answer, which names the cause, comes first.
+// (ATTACH_LIMIT and DELETE_LIMIT, 50 s, and READONLY_LIMIT, 20 s, in control.rs, whose
+// tests read this line; detach-readonly's 30 s wait for the device to stop, in
+// runtime.rs), so that the data plane's answer, which names the cause, comes first.
 const DefaultControlTimeout = 60 * time.Second
 
 func (s ControlSocket) timeout() time.Duration {
@@ -166,8 +167,140 @@ func (s ControlSocket) DetachDevice(ctx context.Context, expected DeviceIdentity
 }
 
 // errStaleDetach is the daemon's refusal to detach a lifetime other than the expected
-// one: the volume's current entry is a replacement, left untouched (#15).
+// one: the volume's current entry is a replacement, left untouched (#15); for
+// DetachReadonly, the read-only device at that number has another identity and is
+// left untouched (R11).
 var errStaleDetach = errors.New("data plane: conditional detach found another lifetime")
+
+// The read-only device verbs (issue 79, readonly raw block; control.rs): a second,
+// read-only ublk device per readonly block publication, served over the volume's live
+// writable attachment and named by the publication's key. Every operand is validated
+// before anything is sent, every reply is parsed exactly, and no error carries the key
+// (an invalid reply is never quoted).
+var (
+	// errStaleAttachment: attach-readonly named a writable attachment identity the
+	// daemon no longer holds; nothing was served.
+	errStaleAttachment = errors.New("data plane: read-only device request names a stale attachment")
+	// errNoWritableAttachment: the volume has no running normal attachment to serve.
+	errNoWritableAttachment = errors.New("data plane: no writable attachment to serve read-only")
+	// errReadonlyBusy: the key's or number's read-only device is starting or stopping
+	// (79-RB-7); it may still exist, so the caller fails closed and retries.
+	errReadonlyBusy = errors.New("data plane: read-only device is starting or stopping")
+)
+
+// validReadonlyKey is the readonly device key's one form (79-RB-6).
+func validReadonlyKey(key string) bool { return lowerHex(key, readonlyDeviceKeyHex) }
+
+func lifetimeWords(id DeviceIdentity) string {
+	return fmt.Sprintf("%s %s %d %d %d %s %d", id.Volume, id.BootUUID, id.Instance, id.Generation, id.FirstEpoch, id.Rdev, id.Diskseq)
+}
+
+// readonlyReply maps the daemon's named refusals of the read-only verbs for this volume:
+// attach-readonly sends "no writable attachment to serve read-only"
+// (errNoWritableAttachment) and "read-only device is starting" or "is stopping"
+// (errReadonlyBusy); readonly-device-info sends the starting and stopping replies only;
+// detach-readonly sends neither (its stale reply is errStaleDetach, mapped before this).
+func readonlyReply(err error, volume, key string) error {
+	var reply controlError
+	if errors.As(err, &reply) {
+		switch string(reply) {
+		case volume + ": no writable attachment to serve read-only":
+			return errNoWritableAttachment
+		case volume + ": read-only device is starting", volume + ": read-only device is stopping":
+			return errReadonlyBusy
+		}
+	}
+	if key != "" && strings.Contains(err.Error(), key) {
+		return errors.New("data plane: read-only device request refused")
+	}
+	return err
+}
+
+// AttachReadonly asks the daemon to serve a read-only device over the live writable
+// attachment the identity names (R4): idempotent per key, it reserves, attaches and
+// marks nothing. The device path is not identity authority: the caller pins it and
+// checks it against ReadonlyDeviceInfo (R5).
+func (s ControlSocket) AttachReadonly(ctx context.Context, attachment DeviceIdentity, key string) (string, error) {
+	if !attachment.validLifetime() || !validReadonlyKey(key) {
+		return "", errors.New("data plane: complete valid attachment lifetime and readonly device key required")
+	}
+	volume := attachment.Volume
+	answer, err := s.command(ctx, "attach-readonly "+lifetimeWords(attachment)+" "+key)
+	var reply controlError
+	if errors.As(err, &reply) && string(reply) == volume+": identity: stale attachment" {
+		return "", errStaleAttachment
+	}
+	if err != nil {
+		return "", readonlyReply(err, volume, key)
+	}
+	if !validUblkPath(answer) {
+		return "", errors.New("data plane: invalid attach-readonly reply")
+	}
+	return answer, nil
+}
+
+// ReadonlyDeviceInfo reports the daemon's identity of the volume's read-only device of
+// this number: running with its attachment's boot, instance, generation and
+// FirstEpoch, or absent (empty State). A reply naming another volume or device is
+// refused. The identity carries no device path.
+func (s ControlSocket) ReadonlyDeviceInfo(ctx context.Context, volume string, rdev deviceNumber) (DeviceIdentity, error) {
+	if !domain.ValidID(volume) || rdev == (deviceNumber{}) {
+		return DeviceIdentity{}, errors.New("data plane: valid volume and device number required")
+	}
+	answer, err := s.command(ctx, "readonly-device-info "+volume+" "+rdev.String())
+	if err != nil {
+		return DeviceIdentity{}, readonlyReply(err, volume, "")
+	}
+	return parseReadonlyDeviceInfo(volume, rdev, answer)
+}
+
+func parseReadonlyDeviceInfo(volume string, rdev deviceNumber, answer string) (DeviceIdentity, error) {
+	if answer == "none" {
+		return DeviceIdentity{}, nil
+	}
+	bad := errors.New("data plane: invalid readonly-device-info reply")
+	f := strings.Split(answer, " ")
+	if len(f) != 8 || f[0] != volume || f[1] != "running" || !canonicalBootUUID(f[2]) || f[6] != rdev.String() {
+		return DeviceIdentity{}, bad
+	}
+	r := DeviceIdentity{Volume: volume, State: "running", BootUUID: f[2], Rdev: rdev}
+	for _, n := range []struct {
+		p    *uint64
+		word string
+	}{{&r.Instance, f[3]}, {&r.Generation, f[4]}, {&r.FirstEpoch, f[5]}, {&r.Diskseq, f[7]}} {
+		v, err := decimal(n.word, 64)
+		if err != nil || v == 0 || strconv.FormatUint(v, 10) != n.word {
+			return DeviceIdentity{}, bad
+		}
+		*n.p = v
+	}
+	if !r.validLifetime() {
+		return DeviceIdentity{}, bad
+	}
+	return r, nil
+}
+
+// DetachReadonly is the conditional teardown of one read-only device by its own
+// identity (R11): it never ends the writable attachment. Detached and absent both
+// succeed; the caller verifies the device gone. A device of another identity at that
+// number is left untouched (errStaleDetach).
+func (s ControlSocket) DetachReadonly(ctx context.Context, device DeviceIdentity) error {
+	if !device.validLifetime() {
+		return errors.New("data plane: complete valid device lifetime required for conditional detach")
+	}
+	answer, err := s.command(ctx, "detach-readonly "+lifetimeWords(device))
+	var reply controlError
+	if errors.As(err, &reply) && string(reply) == device.Volume+": identity: stale attachment" {
+		return errStaleDetach
+	}
+	if err != nil {
+		return readonlyReply(err, device.Volume, "")
+	}
+	if answer != "detached" && answer != "absent" {
+		return errors.New("data plane: invalid detach-readonly reply")
+	}
+	return nil
+}
 
 // errStaleOperation: the volume's daemon entry belongs to another operation or
 // purpose. It is never adopted or detached by name (initialization contract).

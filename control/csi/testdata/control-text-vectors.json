@@ -390,5 +390,105 @@
       "value": "v running 01234567-89ab-cdef-0123-456789abcdef 7 1 1 /dev/ublkb83 259:83 12 extra",
       "valid": false
     }
+  ],
+  "readonly_keys": [
+    {
+      "value": "0123456789abcdef0123456789abcdef",
+      "valid": true
+    },
+    {
+      "value": "ffffffffffffffffffffffffffffffff",
+      "valid": true
+    },
+    {
+      "value": "",
+      "valid": false
+    },
+    {
+      "value": "0123456789abcdef0123456789abcde",
+      "valid": false
+    },
+    {
+      "value": "0123456789abcdef0123456789abcdef0",
+      "valid": false
+    },
+    {
+      "value": "0123456789ABCDEF0123456789ABCDEF",
+      "valid": false
+    },
+    {
+      "value": "01234567-89ab-4cde-8123-456789abcdef",
+      "valid": false
+    },
+    {
+      "value": "0123456789abcdef0123456789abcdeg",
+      "valid": false
+    },
+    {
+      "value": " 0123456789abcdef0123456789abcde",
+      "valid": false
+    }
+  ],
+  "readonly_commands": [
+    {
+      "value": "attach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12 0123456789abcdef0123456789abcdef\n",
+      "valid": true
+    },
+    {
+      "value": "readonly-device-info v 259:83\n",
+      "valid": true
+    },
+    {
+      "value": "detach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12\n",
+      "valid": true
+    },
+    {
+      "value": "attach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12\n",
+      "valid": false
+    },
+    {
+      "value": "attach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12 0123456789abcdef0123456789abcdef extra\n",
+      "valid": false
+    },
+    {
+      "value": "attach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12 0123456789ABCDEF0123456789ABCDEF\n",
+      "valid": false
+    },
+    {
+      "value": "attach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12 01234567-89ab-4cde-8123-456789abcdef\n",
+      "valid": false
+    },
+    {
+      "value": "attach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 0 0123456789abcdef0123456789abcdef\n",
+      "valid": false
+    },
+    {
+      "value": "attach-readonly -v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12 0123456789abcdef0123456789abcdef\n",
+      "valid": false
+    },
+    {
+      "value": "readonly-device-info v 259\n",
+      "valid": false
+    },
+    {
+      "value": "readonly-device-info v 259:83 extra\n",
+      "valid": false
+    },
+    {
+      "value": "readonly-device-info v\n",
+      "valid": false
+    },
+    {
+      "value": "detach-readonly v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12 0123456789abcdef0123456789abcdef\n",
+      "valid": false
+    },
+    {
+      "value": "detach-readonly v 7 1 1 259:83 12\n",
+      "valid": false
+    },
+    {
+      "value": "detach-readonly /v 01234567-89ab-cdef-0123-456789abcdef 7 1 1 259:83 12\n",
+      "valid": false
+    }
   ]
 }
