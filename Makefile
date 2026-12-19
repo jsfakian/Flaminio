@@ -277,7 +277,7 @@ net-check: ## End-to-end check: fl-a -> rhythm-backup -> fl-b
 ##@ Lab: metadata (phase 1; VM=w is the witness, VM=cluster all three)
 
 .PHONY: node-up node-down node-status vol-create vol-attach vol-show vol-delete node-fault node-fault-both multi-vol
-node-up: ## Phase-1 nodes (MAX_VOLUMES=8, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks)
+node-up: ## Phase-1 nodes (MAX_VOLUMES=8, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
 	FORMAT=$(or $(FORMAT),0) $(LAB) node up $(VM)
 
 node-down: ## Stop the phase-1 nodes
@@ -286,13 +286,13 @@ node-down: ## Stop the phase-1 nodes
 node-status: ## Phase-1 node state
 	$(LAB) node status $(VM)
 
-vol-create: ## Create the test volume (VOL, VOL_SIZE, VOL_CHUNK in lab.conf)
+vol-create: ## Create the test volume (VOL, VOL_SIZE, VOL_CHUNK in lab.conf; needs identity mode ACTIVE)
 	$(LAB) vol create
 
 vol-attach: ## Attach the test volume and report its allocated device path (VM=a|b)
 	$(LAB) vol attach $(if $(filter-out all,$(VM)),$(VM),a)
 
-vol-show: ## The test volume: epoch, target, ISR per chunk
+vol-show: ## The test volume: epoch, target, ISR per chunk (after activation, GetVolume reports replica_refs)
 	$(LAB) vol show
 
 vol-delete: ## Delete the test volume, and its replicas on every data node; waits for its tombstone to go
@@ -375,7 +375,7 @@ etcd-down: ## Stop etcd members
 etcd-status: ## etcd member status
 	$(LAB) etcd status $(if $(filter-out all,$(VM)),$(VM),cluster)
 
-meta-up: ## Build flaminio-meta for Linux and run it on each VM
+meta-up: ## Build flaminio-meta for Linux and run it on each VM (identity mode starts LEGACY until enroll-store activate)
 	$(LAB) meta up $(if $(filter-out all,$(VM)),$(VM),cluster)
 
 meta-down: ## Stop the metadata service
@@ -384,7 +384,7 @@ meta-down: ## Stop the metadata service
 meta-status: ## Metadata service state
 	$(LAB) meta status $(if $(filter-out all,$(VM)),$(VM),cluster)
 
-meta-smoke: ## End-to-end metadata check, including the loss of one and two etcd members
+meta-smoke: ## End-to-end metadata check, including the loss of one and two etcd members (needs identity mode ACTIVE)
 	$(LAB) meta-smoke
 
 ##@ Lab: Kubernetes (upstream v1.35.0 through kubeadm: control plane on fl-w, workers fl-a and fl-b, over the overlay)

@@ -8,14 +8,19 @@ somewhere else. You lose a node and your volumes keep serving I/O. You lose a wh
 and you restore from an encrypted, immutable backup.
 
 > **Status: replicated Phase-1 system, in the lab.** Metadata over etcd, mutual TLS,
-> epoch/ISR fencing, CSI integration, failover and drain are implemented. Installation,
-> recovery and operational completeness are still under development; the operator,
-> encryption at rest and backups are planned. This is not ready for production data.
-> The [2026-11-12 correctness audit](docs/audits/2026-11-12/README.md) records known defects,
-> validation evidence and unsupported environments. Historical results are in the
+> epoch/ISR fencing, CSI integration, failover and drain are implemented. Replica membership
+> is bound to the opened store UUID and a service-owned lifetime ([#90](docs/issues/90/spec.md),
+> [protocol](docs/replication-protocol.md)). A new metadata database starts in identity mode
+> `LEGACY`; create, attach and replica sessions require administrator enrollment and
+> activation. Installation, recovery and operational completeness are still under development;
+> the operator, encryption at rest and backups are planned. This is not ready for production
+> data. The [2026-11-12 correctness audit](docs/audits/2026-11-12/README.md) records known
+> defects, validation evidence and unsupported environments. Historical results are in the
 > [MVP plan](docs/mvp-plan.md), [lab guide](docs/lab.md) and [benchmarks](docs/benchmarks/).
 > Current replicated-node admission requires the qualified physical clock profile below;
-> the historical VM results do not qualify that profile or authorize a VM bypass.
+> the historical VM results do not qualify that profile or authorize a VM bypass. #90 lab
+> checks remain pending: the shared VMs refuse storage admission, and no physical
+> store-replacement campaign has been run.
 >
 > **Phase 1 under way** ([plan](docs/phase1-plan.md)). The failover and consistency rules
 > (in-sync replica sets, epoch fencing, replica-confirmed leases, reconciliation after
@@ -91,6 +96,8 @@ of a Kubernetes-native app** and **security turned on by default**.
   writes, so I/O keeps running even if it loses quorum. Kubernetes CRDs hold only *intent*
   (what you asked for), not high-churn internal state.
 - **Node agents** discover and manage disks, run the replica store, and report health.
+  A data node reports the UUID of the store it opened. Membership, sources and cleanup bind
+  that exact store, not a reusable node name.
 
 The full design is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 

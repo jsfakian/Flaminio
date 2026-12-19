@@ -18,6 +18,14 @@ now refuse before prepare, format or systemd-run, including on physical hosts. T
 commands remain available for cleanup. Use the qualified `node` flow for replicated targets;
 offline disk/store utilities do not substitute for target admission.
 
+**Store identity (#90):** a new metadata database starts in identity mode `LEGACY`. Create,
+attach, registration of an opened store, and replica sessions require administrator enrollment
+and `flaminio-meta enroll-store activate`. `FORMAT=1` reformats a disk and writes a new store
+UUID; that new store does not inherit the old UUID's earned membership. Lab checks of this
+issue remain pending. The shared VMs still refuse storage admission under #83; do not invent a
+physical attestation or a VM bypass. A separately authorized pre-#83 VM reformat would be
+exploratory only and is not production qualification.
+
 ```
  workstation ── ssh ──▶ rhythm (147.52.71.227)              rhythm-backup (147.52.71.226)
    make …                 └─ fl-a  192.168.122.50 (NAT)        └─ fl-b  192.168.122.51 (NAT)
@@ -189,7 +197,9 @@ make etcd-status     # one line per member: leader, raft term and index
 make meta-smoke      # register nodes, create and attach a volume, lose one then two etcd members
 ```
 
-`make meta-smoke` (2026-10-09):
+`make meta-smoke` records an earlier run (2026-10-09). Against this revision it also needs
+identity mode `ACTIVE` after enrollment; that activation has not been run in the lab.
+
 1. Registers the three nodes, with fl-w as a witness.
 2. Creates a 1 GiB volume (RF 2, 256 MiB chunks), with every replica on fl-a and fl-b.
 3. Attaches it through fl-b's service (epoch first+1; a volume starts at its first epoch, the
@@ -203,16 +213,49 @@ make meta-smoke      # register nodes, create and attach a volume, lose one then
    - etcd without a client certificate;
    - etcd with a node's workload certificate.
 
+### Store identity enrollment and activation
+
+Ordinary create, attach and replica service refuse until identity mode is `ACTIVE`. Stop old
+metadata binaries, targets and provisioners first. Enrollment is administrator-only mutual TLS
+and is not a lab result.
+
+```bash
+# Administrator credentials on the metadata client. Digests are operator-reviewed hashes.
+flaminio-meta enroll-store begin --operation UUID \
+  --evidence-sha256 HEX --binary-inventory-sha256 HEX --expected-mode-revision N \
+  --active-profiles 0
+flaminio-io node ... --enroll-operation UUID    # observe the opened store, then exit
+flaminio-meta enroll-store inventory --operation UUID --expected-revision N
+flaminio-meta enroll-store bind --operation UUID --expected-revision N \
+  --inventory-generation N --batch UUID --file bindings.json
+flaminio-meta enroll-store verify --operation UUID --expected-revision N
+flaminio-meta enroll-store activate --operation UUID --expected-revision N \
+  --inventory-generation N --inventory-sha256 HEX --verify-sha256 HEX \
+  --binary-inventory-sha256 HEX
+flaminio-meta enroll-store status --operation UUID
+```
+
+`item` and `correct` inspect or repair a converted inventory row. `--active-profiles` defaults
+to `0` (ordinary). Profiles `1`, `2` and `4` refuse. A proven first-epoch-0 volume needs
+profile `3` and its enrolled legacy incarnation. An empty new cluster still inventories and
+activates. After activation, `flaminio-meta get VOLUME` reports `replicaRefs` and `isrRefs`;
+legacy `replicas` and `isr` name arrays are empty. `flaminio-meta nodes` includes each node's
+observed `storeUuid` and `storeGeneration`.
+
 ### Phase-1 nodes and a replicated volume
 
 ```bash
 make deploy                       # build flaminio-io on fl-a and fl-b
-FORMAT=1 make node-up             # both nodes serve replicas (FORMAT=1 reformats the data disks)
+FORMAT=1 make node-up             # both nodes serve replicas (FORMAT=1 reformats the data disks
+                                  # and writes a new store UUID)
 make vol-create                   # vol1: 16 GiB, RF 2, placed by the metadata service
 make vol-attach VM=a              # fl-a becomes vol1's target; prints its allocated device path
 make vol-show                     # epoch, target, ISR per chunk
 make node-fault                   # verified writes through a replica restart, then failover
 ```
+
+These commands need identity mode `ACTIVE` and a host admitted for the physical clock profile.
+The lab VMs cannot run them against this revision.
 
 A node is `flaminio-io node` as the systemd unit `flaminio-node`:
 - it replicates on port 7411 of the overlay, over mutual TLS with the identities in
@@ -244,8 +287,10 @@ The shared engine worker runs with or without devices. Every device has its own 
 queues and wake; a stopping entry retains its slot and held device fd until final detach.
 Root-only `list`, `status VOLUME` and `device-info VOLUME` inspect the entries. Device-info
 includes verified FirstEpoch, host boot UUID, process instance, attachment generation,
-device rdev and diskseq. `detach-device` compares the complete expected lifetime atomically;
-the CSI node plugin's unstage uses it, never the name-only `detach` (#79).
+device rdev and diskseq. A proven first-epoch-0 volume uses `device-info-v2` and
+`detach-device-v2`, which also compare the enrolled legacy incarnation. `detach-device`
+compares the complete expected lifetime atomically; the CSI node plugin's unstage uses the
+matching detach command, never the name-only `detach` (#79).
 
 Direct-mode records live under root-owned mode-0700 `/run/flaminio/ublk`, protected by an
 exclusive flock. `node.sh down` refuses mounted recorded devices, stops the unit, then runs
@@ -337,12 +382,14 @@ make vol-delete                           # vol1, and its replicas on every data
 scripts/lab.sh vol-confirm wbench fl-c    # confirm a deletion for fl-c by hand, after checks there
 ```
 
-A deleted volume leaves a tombstone that names the nodes its chunks were on. Each of them
-confirms once it has deleted its replicas; the last confirmation removes the tombstone, and until
-then the volume's id cannot be created again. There is exactly one confirmer per node:
-- **fl-a and fl-b:** the CSI node plugin's sweep (`make csi-deploy`), every 5 s;
-- **fl-c,** which is not a Kubernetes node: an operator, through `lab.sh vol-confirm`, the only
-  supported way to confirm by hand.
+A deleted volume leaves a tombstone of exact store refs. Each opened store confirms once it
+has deleted its replicas; the last confirmation removes the tombstone, and until then the
+volume's id cannot be created again. After activation, listing and confirmation are own-node
+IO or an administrator. The CSI node plugin authenticates as agent and does not sweep.
+- **Every running data node:** `flaminio-io node` lists the opened ReplicaRef, deletes local
+  replicas, and confirms with the listed revisions.
+- **fl-c,** when an operator must confirm by hand: `lab.sh vol-confirm`, the only supported
+  way to confirm by hand, as that node's IO.
 
 The harness never confirms. `make vol-delete`, and the write campaign's deletions (wbench at
 every reset, vol1 at its start):
@@ -355,9 +402,9 @@ every reset, vol1 at its start):
 4. otherwise wait, at most `TOMBSTONE_WAIT` seconds (120), for the sweeps to remove the
    tombstone.
 
-So they need the new `flaminio-meta` (`make meta-up`), fl-c's node (`make data-node-up` once,
-then `make node-up VM=c`), and the CSI node plugins on fl-a and fl-b (`make csi-deploy`). A
-campaign of RF 1 on fl-b never stops for fl-c. One that places wbench or vol1 on fl-c (RF 2, or
+So they need the new `flaminio-meta` (`make meta-up`), identity mode `ACTIVE`, and each data
+node's `flaminio-io node` (`make node-up`, and `make data-node-up` once for fl-c). A campaign
+of RF 1 on fl-b never stops for fl-c. One that places wbench or vol1 on fl-c (RF 2, or
 `NODE=c`) stops at every deletion until an operator runs `vol-confirm`. A campaign also stops at
 its start when a volume other than wbench and vol1 has a replica on its node, whose disk every
 reset formats.
@@ -371,12 +418,13 @@ fl-c, and `vol-confirm` refuses it.
 only when all of these hold, checked in this order:
 1. NODE is one data node, not a metadata cluster member;
 2. NODE's tombstones list the volume (otherwise there is nothing to do);
-3. nothing on NODE can sweep: no CSI plugin, no node agent, no kubelet or k3s;
+3. nothing on NODE matches `confirm.sh`'s no-sweep check: no CSI plugin, no node agent, no
+   kubelet or k3s;
 4. the volume is attached nowhere, and no stopped node's data plane still runs;
 5. NODE's data plane is its `flaminio-node` unit, on the disk the claim policy calls ours; then
    its replicas of the volume are deleted;
 6. the volume is still attached nowhere, and a second delete finds no replica;
-7. NODE's own agent confirms, and finds the volume still pending.
+7. NODE's own IO confirms, and finds the volume still pending.
 
 A wrong confirmation is worse than a blocked id: a node confirmed while it still holds replicas
 keeps them. A volume created again with that name drops them at its first session there
@@ -385,9 +433,10 @@ volume's tokens still open sessions on them. A volume created by an old metadata
 rolling upgrade, a downgrade) is still deposed by them.
 
 `flaminio-meta tombstones [node]` lists the tombstones pending for one node, or for every
-registered node. `flaminio-meta confirm VOLUME NODE --replicas-deleted` is `vol-confirm`'s last
-step: it refuses any caller but NODE's own agent, before any call. The metadata service logs
-every new confirmation: who, from where, with which certificate.
+registered node that has an observed store. `flaminio-meta confirm VOLUME NODE --replicas-deleted`
+is `vol-confirm`'s last step: it refuses any caller but NODE's own IO or an administrator,
+before any call. The metadata service logs every new confirmation: who, from where, with which
+certificate. A new same-node disk cannot confirm an unplugged old disk's deletion.
 
 ### Partition test (step 5)
 
@@ -884,8 +933,9 @@ From an empty lab, before the lab tests:
 
 ```bash
 make lab-up && make cluster-up             # VMs, overlay, identities, etcd, metadata service
-make deploy && FORMAT=1 make node-up       # nodes on fl-a and fl-b
-make vol-create && make vol-attach VM=a    # the test volume
+make deploy && FORMAT=1 make node-up       # nodes on fl-a and fl-b; FORMAT=1 writes a new store UUID
+# enroll-store begin/inventory/bind/verify/activate, then:
+make vol-create && make vol-attach VM=a    # the test volume; needs identity mode ACTIVE
 make k8s-up && make csi-deploy             # Kubernetes and the CSI driver
 ```
 

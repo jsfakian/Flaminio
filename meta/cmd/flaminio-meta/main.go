@@ -14,8 +14,12 @@
 //	flaminio-meta [--server host:7400] undrain <node>
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
 //	flaminio-meta [--server host:7400] --trust-domain <td> confirm <volume> <node> --replicas-deleted
+//	flaminio-meta [--server host:7400] enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
 //
-// Sizes take K, M, G and T suffixes (powers of 1024).
+// Sizes take K, M, G and T suffixes (powers of 1024). Create, attach and ordinary mutation
+// require identity mode ACTIVE. A new database starts LEGACY; enroll-store is administrator
+// maintenance. After activation, get reports replicaRefs/isrRefs and nodes report storeUuid
+// and storeGeneration.
 //
 // The server requires mutual TLS: --tls-cert/--tls-key are its certificate, --tls-ca verifies
 // callers, whose SPIFFE IDs must be in --trust-domain. --token-key signs capability tokens.
@@ -232,7 +236,9 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   confirm <volume> <node> --replicas-deleted: only through lab.sh vol-confirm, which checks on the
   node first; never typed by hand or taken from shell history. Confirm as the node's IO or an
   administrator. A node confirmed while it still holds replicas keeps them, and a volume created
-  again with that name serves their data there, or is deposed by them (docs/issues/14).`
+  again with that name serves their data there, or is deposed by them (docs/issues/14).
+  enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
+  Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
 // replicasDeleted is confirm's acknowledgement: the caller asserts that every replica of the
 // volume on the node is deleted.

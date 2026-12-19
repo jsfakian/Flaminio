@@ -19,7 +19,18 @@ import (
 )
 
 const enrollUsage = `usage: flaminio-meta enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
-  Enrollment commands require mutual TLS administrator credentials. JSON bind/correct files are at most 256KiB.`
+  Enrollment commands require mutual TLS administrator credentials. JSON bind/correct files are at most 256KiB.
+  begin     --evidence-sha256 HEX --binary-inventory-sha256 HEX --expected-mode-revision N [--active-profiles 0[,3]]
+  inventory --expected-revision N [--cursor HEX] [--limit 1..16]
+  bind      --expected-revision N --inventory-generation N --batch UUID --file PATH
+  item      --item-key HEX
+  correct   --expected-revision N --inventory-generation N --correction UUID
+            --expected-current-revision N --expected-current-hash HEX --expected-conversion-revision N --file PATH
+  verify    --expected-revision N [--cursor HEX] [--limit 1..16]
+  activate  --expected-revision N --inventory-generation N --inventory-sha256 HEX --verify-sha256 HEX --binary-inventory-sha256 HEX
+  status
+  --active-profiles defaults to 0. Profiles 1, 2 and 4 refuse. A new database starts LEGACY;
+  create, attach and replica sessions refuse until activate.`
 
 func enrollStore(ctx context.Context, c metav1.MetadataServiceClient, files pki.Files, args []string, stdout io.Writer) error {
 	if files.Cert == "" || files.Key == "" || files.CA == "" {

@@ -35,7 +35,8 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --state-dir DIR      durable per-volume run marks (default /var/lib/flaminio)
       --advertise IP:PORT  replication address registered for this node (default: --listen)
       --format             format the device first (refuses an existing Flaminio disk
-                           unless --force)
+                           unless --force). Format writes a new store UUID; the new store
+                           does not inherit the old UUID's earned membership
       --force              allow --format to destroy an existing Flaminio disk
       --buffered           use the page cache instead of O_DIRECT
       --attach/--token     legacy startup flags refused; use the authorized control handshake
@@ -81,7 +82,8 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
                           depth × --io-buf per queue (64 MiB by default), virtual until touched
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
       --enroll-operation UUID
-                           maintenance: observe the opened store for this enrollment and exit
+                           maintenance: observe the opened store for this enrollment and exit.
+                           Create, attach and replica service refuse until identity mode is ACTIVE
 
 PKI directory: io.crt and io.key (this node's data-plane identity), ca.crt (the CA bundle) and
 token.pub (the metadata service's token key). Runs in the foreground.";

@@ -17,13 +17,13 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 5 | More than one volume per node | Runtime/CSI merged (#109); kernel, cleanup and CSI mount checks pass; full node, fault and performance gates pending | Qualification on admitted hosts | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
 | 6 | Fuzzing actually running | `make fuzz` runs every target; the 10-minute run each is open (weekly in CI) | Now: small | [#4](https://github.com/jsfakian/Flaminio/issues/4) |
 | 7 | Short-lived certificates, rotated | Lab certificates last 30 days and are issued by hand | With the operator (phase 1 step 7+) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
-| 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
+| 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started. After #90 activation, own-node IO lists and confirms exact store refs | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
 | 9 | The data plane in Kubernetes | `flaminio-io node` runs as a systemd unit beside the kubelet; the CSI node plugin drives it through its control socket | With the node agent (step 6) | [#12](https://github.com/jsfakian/Flaminio/issues/12) |
 | 10 | A faster first attach after a restart | Attach limits sized for what an attach does now (docs/issues/6); partition scanning goes off once libublk accepts the flag (ublk-org/libublk-rs#72) | With item 2 | [#6](https://github.com/jsfakian/Flaminio/issues/6) |
 | 11 | Draining volumes that are not attached | A drain moves only attached volumes: their target carries the moves out | With the operator | [#17](https://github.com/jsfakian/Flaminio/issues/17) |
 | 12 | Zero-copy local reads after an attach | With `--zero-copy`, local reads that waited for reconciliation fail with EINVAL, and the target drops the local replica for 3 s each time | Before the chaos run (step 8) | [#5](https://github.com/jsfakian/Flaminio/issues/5) |
 | 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | With the node agent (step 6) | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
-| 14 | Tombstones on nodes outside Kubernetes | Only the CSI node plugin sweeps tombstones; for a data node without one (fl-c), an operator confirms by hand (`lab.sh vol-confirm`) | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
+| 14 | Tombstones on nodes outside Kubernetes | After #90 activation, own-node IO sweeps; the CSI agent cannot list or confirm. For a data node that must be confirmed by hand (fl-c), an operator uses `lab.sh vol-confirm` as that node's IO | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
 | 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 16 | Raw-block readonly | Implemented: each readonly raw-block publication binds a read-only ublk device of its own; the shipped-image root test passed; the lab step waits for a run on §18's hosts | A run of `make csi-test` on §18's hosts; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab now runs it through kubeadm with the install the plan requires, not yet run there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
@@ -71,6 +71,15 @@ Local injected-clock/native/model fixtures do not qualify physical hardware; unq
 VMs are refused. Block-interface conformance remains
 [#84](https://github.com/jsfakian/Flaminio/issues/84). Remaining audit findings need their own
 adversarial checks. Proposed ADRs 0007–0011 record the other design corrections.
+
+[#90](https://github.com/jsfakian/Flaminio/issues/90) binds replica membership to the opened
+store UUID and a service-owned lifetime. Implementation is on
+`issue/90-store-incarnation-authority`. A new database starts in identity mode `LEGACY` and
+needs administrator `enroll-store` activation before create or attach. Snapshot and root
+identity profiles refuse. The running target does not yet drive `ReplaceReplicaStore`. Lab
+checks remain pending: shared VMs refuse #83 storage admission, and no physical
+store-replacement campaign has been run. #61 cloud policy and #45 recovery stages are not
+part of this issue. The issue-local ADR stays Proposed.
 
 ## 1. Read performance
 
@@ -218,9 +227,10 @@ certificates. Until that lands, `make pki-issue` remains the interim path for la
    `DeleteVolume` drops the volume header and chunk metadata, writes `/flaminio/v1/tombstones/<id>`,
    and exposes `ListTombstones` / `ConfirmDeletion`. The volume id cannot be reused while the
    tombstone remains (so an agent sweep cannot wipe a recreated volume).
-2. **Each node's agent** lists its tombstones, deletes the chunks (`Store::delete_volume`:
-   every chunk of the name, whatever its fence), and confirms. ✅ The CSI node plugin sweeps
-   via the data plane's control-socket `delete` (which calls `ReplicaService::delete_volume`).
+2. **Each node's data plane** lists its tombstones, deletes the chunks (`Store::delete_volume`:
+   every chunk of the name, whatever its fence), and confirms. ✅ After #90 activation that
+   sweep is own-node IO against the opened ReplicaRef. The CSI node plugin authenticates as
+   agent and cannot list or confirm identity tombstones.
 3. *Lab, 2026-10-28:* 100 cycles of a PVC (RF 2, 1 GiB) and a pod writing 16 MiB through
    its filesystem, alternating fl-a and fl-b, then both deleted: about 20 s a cycle. Afterwards
    fl-a and fl-b had the same chunk replicas and clusters in use as before (168 / 431 167 and
@@ -304,15 +314,16 @@ socket (`node.sh delete`).
 
 ## 14. Tombstones on nodes outside Kubernetes
 
-Only the CSI node plugin sweeps tombstones (item 8). A data node without one, such as fl-c in
-the lab, never confirms: its replicas of deleted volumes stay, and the volume ids stay taken.
+After #90 activation, own-node IO sweeps tombstones (item 8). A data node whose IO is down
+does not confirm: its replicas of deleted volumes stay, and the volume ids stay taken. For
+fl-c, an operator can still confirm by hand.
 
 **Steps:**
 1. **The sweep moves into the node agent** (step 6), which runs on every data node. Then no data
    node is without a sweep, and `vol-confirm` goes.
 2. **Done (docs/issues/14): confirming by hand, for fl-c.**
    - `flaminio-meta tombstones [node]` lists them; `flaminio-meta confirm` confirms one volume for
-     one node, as that node's own agent only, with `--replicas-deleted`.
+     one node, as that node's own IO or an administrator, with `--replicas-deleted`.
    - `lab.sh vol-confirm` checks on the node that nothing sweeps there and that its replicas are
      deleted, then confirms: the only supported way to confirm by hand.
    - The harness deletes a volume's replicas on every data node, never confirms, and stops when
@@ -320,7 +331,9 @@ the lab, never confirms: its replicas of deleted volumes stay, and the volume id
    - *Lab, 2026-11-02:*
      - The one-time cleanup: `vol-confirm` freed wbench and volb, each pending for fl-c only
        since 2026-10-30; no tombstone was left, and the service logged both confirmations with
-       fl-c's agent identity, address and certificate serial.
+       fl-c's confirming identity, address and certificate serial. That historical run used the
+       then-current agent confirmer; after #90 activation, confirmation is own-node IO or an
+       administrator.
      - A campaign of RF 1 on fl-b, one job, two repetitions, from fl-b's node stopped: every
        reset deleted wbench and its replicas (fl-b started formatted when stopped) and left no
        tombstone.

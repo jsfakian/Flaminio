@@ -19,7 +19,8 @@ use crate::volume::{Volume, VolumeLayout};
 const USAGE: &str = "\
 usage:
   flaminio-io replica --device PATH --listen ADDR [--format [--force]] [--buffered]
-      serve this disk as the remote replica of a volume (one target at a time)
+      serve this disk as the remote replica of a volume (one target at a time).
+      --format writes a new store UUID. Identity sessions bind the opened UUID.
   flaminio-io digest --device PATH --size SIZE [--chunk-size SIZE] [--volume NAME] [--epoch N]
       print a checksum of every chunk of a volume, to compare replicas offline";
 

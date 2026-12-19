@@ -26,7 +26,9 @@ usage:
                               [--label <TEXT>] [--cluster-uuid <UUID>] [--force]
   flaminio-disk inspect <path> [--slots]
 
-SIZE accepts K, M, G and T suffixes (powers of 1024). --size creates or resizes a regular file.";
+SIZE accepts K, M, G and T suffixes (powers of 1024). --size creates or resizes a regular file.
+Format writes a new random disk UUID. Inspect prints that UUID. A new UUID is a new store:
+it does not inherit an earlier store's earned replica membership.";
 
 type Result<T> = std::result::Result<T, String>;
 

@@ -11,9 +11,22 @@ both KV backends ([§2](#2-metadata-transitions)).
 
 | Actor | Durable state | Volatile state |
 |---|---|---|
-| **Metadata service** (linearizable; etcd) | Per volume: `epoch`, target node, `minInSyncReplicas`. Per chunk: replica nodes, `isr`, `isr_ver` | — |
-| **Replica** (one per node that holds chunk replicas) | Per volume: `fenced_epoch`. Per chunk: block contents | Per volume: the current session and the resync filters (§7). Per chunk: the **uncertain set** (§6) |
-| **Target** (one per attached volume) | None | Epoch, cached placement and ISR, sessions, in-flight writes, lease confirmations |
+| **Metadata service** (linearizable; etcd) | Identity mode (`LEGACY`, `ENROLLING`, `ACTIVE`). Per node: observed store UUID and service-owned lifetime generation. Per volume: `epoch`, target node, `minInSyncReplicas`, first epoch, and for a proven first-epoch-0 volume its signed legacy incarnation. Per chunk: exact `ReplicaRef`s (`node` and disk UUID), ISR refs, `isr_ver`, and unconsumed initial-pending refs | — |
+| **Replica** (one per node that holds chunk replicas) | Opened superblock disk UUID. Per volume: `fenced_epoch`. Per chunk: block contents | Per volume: the current identity session and the resync filters (§7). Per chunk: the **uncertain set** (§6) |
+| **Target** (one per attached volume) | None | Epoch, cached placement and ISR as exact refs, sessions bound to those refs, in-flight writes, lease confirmations |
+
+A **ReplicaRef** is the pair `(node, disk UUID)`. Format writes a new random UUID into the
+superblock; the node reports the UUID of the store it actually opened. The metadata service
+owns the lifetime generation: a UUID change or enrollment advances it, while an address, label
+or process restart keeps it. Registration never rewrites earned membership. Only the exact
+store that earned a replica may count as that member for a read, repair or resync source, a
+lease confirmation or a write acknowledgement. A reusable node name is not replica identity.
+
+Ordinary mutations, Attach and replica sessions require identity mode `ACTIVE`. A new or
+existing database starts in `LEGACY`. Enrollment is administrator maintenance. Snapshot
+and root identity profiles are not implemented: requesting them refuses before allocation.
+#13 retained-fence cleanup, #51 catch-up, #58 roots and #72 capacity accounting are not
+implemented here.
 
 Write versions are `(epoch, seq)`. `seq` restarts at 0 in each epoch and increases with every
 write the target sends.
@@ -68,32 +81,57 @@ an expired request or an earlier target instance cannot answer a later batch.
 
 ## 3. Sessions and fencing
 
-A target talks to each replica node over a **session**: one ordered connection, opened by
-`Hello{volume, epoch, session, chunks}`. Session numbers increase within an epoch. The chunk
-set is captured by the target when it sends Hello and travels with that request; later
-placement changes cannot alter the rows its reply must contain.
+A target talks to each replica over a **session**: one ordered connection, opened by
+`HelloIdentity`. Session numbers increase within an epoch. The chunk set is captured by the
+target when it sends Hello and travels with that request; later placement changes cannot alter
+the rows its reply must contain. Every identity session requires mutual TLS and exact ALPN
+`flaminio-repl/4`. Legacy `Hello` / `Fenced` frames are refused. The synthetic local Hello uses
+the same bootstrap.
 
-- **On `Hello`**, the replica refuses with `Stale` if `epoch < fenced_epoch`. Otherwise it
-  durably sets `fenced_epoch := epoch`, makes `(epoch, session)` the volume's current session,
-  clears its resync filters, and replies with its uncertain set for every chunk of the volume it
-  holds. Newly created advertised chunks have explicit empty rows; retained moved/released
-  chunks may appear as extra rows. An empty row carries the same trust as the earlier
-  create-on-Hello behavior: distinguishing a fresh allocation from lost media remains the
-  store-incarnation work, not a property of this report.
-- **Before accepting a Hello reply**, the target validates the complete Fenced report:
-  sorted unique in-range chunk IDs, every captured required chunk present, bounded counts and
-  checked ordered nonoverlapping extents within chunk geometry. A non-Fenced or malformed
-  reply grants no session, lease, first-fence or ready facts. `Stale` still deposes first.
-  Both local and remote reply paths use this validation. The Fenced codec checks counts,
-  shape and body size before allocation/send; an encoding refusal writes no bytes.
+`HelloIdentity` names the volume, first epoch, epoch, session, expected receiver store UUID and
+lifetime generation, token, geometry and captured chunks. Ordinary sessions use profile 0 and
+FLCTv2 with a positive first epoch. A proven first-epoch-0 volume uses profile 3 and FLCTv3
+with the enrolled nonzero legacy incarnation. Profiles 1, 2 and 4 refuse. The local Hello
+selects the profile from the volume's first epoch.
+
+- **On `HelloIdentity`**, the replica first checks that the expected store UUID and generation
+  match the opened store. It then obtains a complete current metadata grant for the token,
+  first epoch, epoch, exact ref and each chunk's role before any cleanup, fence or create.
+  A missing or changed identity, an unsupported profile, an incomplete grant or a metadata
+  outage refuses the session. A higher durable fence still answers `Stale`.
+  - A **MEMBER** grant never creates a missing chunk.
+  - Only an **INITIAL**, **MOVE_DEST** or **REPLACEMENT_DEST** grant may create an empty
+    destination chunk. INITIAL is consumable per exact chunk and ref: after the create and
+    fence are durable, metadata completion consumes that pending authority, and a new Hello
+    must obtain MEMBER before the copy can acknowledge, source or confirm a lease. Consumed
+    INITIAL never recreates an absent earned chunk.
+  - A proven first-epoch-0 volume never deletes its preserved chunks.
+  - After authorization, a positive-incarnation session may delete earlier-incarnation chunks,
+    then durably sets `fenced_epoch := epoch`. The checked fence must be durable before the
+    session is Ready. The replica then replies `FencedIdentity` with its actual store UUID and
+    generation and the uncertain set of every held required chunk.
+  - Newly created authorized chunks have explicit empty rows; retained moved/released chunks
+    may appear as extra rows. An empty MEMBER row is not trusted as earned data.
+- **A later move, replacement or role change** closes the old session. The target sends a new
+  Hello; there is no in-place grant extension. `BeginResync` on a session opened before that
+  change is refused.
+- **Before accepting a Hello reply**, the target validates the complete `FencedIdentity`
+  report: the actual store UUID and generation match the session, sorted unique in-range chunk
+  IDs, every captured required chunk present, bounded counts and checked ordered nonoverlapping
+  extents within chunk geometry. A non-Fenced or malformed reply grants no session, lease,
+  first-fence or ready facts. `Stale` still deposes first. Both local and remote reply paths
+  use this validation. The Fenced codec checks counts, shape and body size before
+  allocation/send; an encoding refusal writes no bytes.
 - **A volume created again** (docs/issues/30): its token carries its first epoch, above every
-  epoch an earlier volume of the name reached. Before the fence check, a replica deletes every
-  chunk of the name fenced below the first epoch, durably, in one commit per journal batch (one
-  in practice); a crash between batches leaves the rest, still below the first epoch, for the
-  next `Hello`. It then forgets the volume's fence and sessions if they were only those
-  chunks'. What it deletes is an earlier volume's: every chunk and fence a volume's own sessions
-  make is at one of its epochs, above its first epoch. So the new volume neither adopts the
-  earlier one's data nor is deposed by its fences, and the earlier volume's sessions there end.
+  epoch an earlier volume of the name reached. After the grant authorizes the session, and
+  before the fence check, a positive-incarnation replica deletes every chunk of the name fenced
+  below the first epoch, durably, in one commit per journal batch (one in practice); a crash
+  between batches leaves the rest, still below the first epoch, for the next Hello. It then
+  forgets the volume's fence and sessions if they were only those chunks'. What it deletes is
+  an earlier volume's: every chunk and fence a volume's own sessions make is at one of its
+  epochs, above its first epoch. So the new volume neither adopts the earlier one's data nor is
+  deposed by its fences, and the earlier volume's sessions there end. A proven first-epoch-0
+  volume skips this delete.
 - **Every other request** carries `(epoch, session)`:
   - `epoch < fenced_epoch` gets `Stale`;
   - any other session that is not the current one is **dropped** without effect.
@@ -208,9 +246,13 @@ Why the last two conditions (both found by the simulator, finding 9):
 
 A new target starts from `Attach`, which bumps the epoch. For each chunk:
 
-1. **Fence.** Send `Hello` to every replica. Each reply fences that replica and returns its
-   **uncertain set**: blocks written in the replica's recent window, meaning writes that might
-   not have completed. The window is defined below.
+1. **Fence.** Send `HelloIdentity` to every replica. Each Ready reply fences that exact store
+   and returns its **uncertain set**: blocks written in the replica's recent window, meaning
+   writes that might not have completed. The window is defined below. A replica whose opened
+   UUID is not the earned ref cannot fence as that member: the old membership stays named and
+   unavailable. The current target may remove it from the ISR only where the existing minimum
+   permits; otherwise it waits. A lost ref is never a read, repair or resync source, and its
+   delayed acknowledgements or lease confirmations do not transfer to a new UUID.
 2. **Wait for the ISR to be fenced.** The chunk may serve I/O only when **every ISR member is
    fenced**. If some ISR members do not answer, the target waits
    `ceil((L + E) × (1 + ρ)) + E` (E = 3 µs) from the first fence of an ISR member, then removes the silent ones with `ChangeIsr` (if the ISR stays at
@@ -230,6 +272,10 @@ A new target starts from `Attach`, which bumps the epoch. For each chunk:
    it to the whole ISR as an ordinary write of the new epoch. When those writes complete (or
    when every digest already matched), every ISR member agrees on every block. Blocks outside
    the union already agreed, because their last write completed.
+   - Digests and repair read only from earned ISR stores. A blank or replaced store is not an
+     authority: if every earned ISR store is lost, reads, writes, repair and resync refuse
+     until that authority returns. There is no automatic promotion of an out-of-ISR or empty
+     store, and no below-minimum exception.
    - A member removed from the ISR while reconciliation is still running may not have been
      compared. Its dirty set for the later resync is the whole chunk, not only writes in flight.
    - **Order** (docs/issues/11). The digests of chunks fenced together are queued from the
@@ -310,11 +356,13 @@ restart. Geometry admission is the separate #80 contract; no automatic migration
 
 ## 7. Resync and rejoin
 
-A replica outside the ISR rejoins in four steps:
+A replica outside the ISR rejoins in four steps. Rejoin is for the same earned store UUID.
+A same-node disk with a different UUID is a replacement, not a dirty-set rejoin.
 
-1. **`BeginResync{chunk}`** on the current session. From then on, the replica remembers which
-   blocks of the chunk it received live writes for (the *resync filter*), and the target adds it
-   to the write set.
+1. **`BeginResync{chunk}`** on the current identity session, and only for a chunk and role the
+   session's grant allows. From then on, the replica remembers which blocks of the chunk it
+   received live writes for (the *resync filter*), and the target adds it to the write set.
+   A REJOIN grant never creates a missing chunk.
 2. **Copy.** For each block to copy, read it from an ISR member and send `Copy{block, value}`.
    The replica **skips a copy for any block in its filter**, because the live write is newer.
    Copies take **no lock**, so a resync never stalls client I/O. The filter is what keeps a copy
@@ -379,8 +427,10 @@ serves I/O.
   which may now also change the replica set. It polls its volume (`refresh`, 2 s) to learn of
   requests; the poll has its own slot, so an ISR change never waits behind it.
   1. **Add.** The new replica set is the old one plus `to`; the ISR is unchanged. `to` is now a
-     replica outside the ISR. The ordinary resync (above) copies the whole chunk to it (a
-     `BeginResync` for a chunk it does not hold makes it create the chunk, empty) and joins it.
+     replica outside the ISR. After the move is recorded, the target opens a new Hello whose
+     grant names `to` as `MOVE_DEST`. The ordinary resync (above) copies the whole chunk to it
+     (a granted `BeginResync` for a chunk it does not hold makes it create the chunk, empty)
+     and joins it.
   2. **Drop.** Once `to` is in the ISR, the new replica set is the old one minus `from`, and the
      new ISR excludes `from`. The metadata service refuses a drop whose new ISR lacks `to`, and
      clears `moving` when it applies one.
@@ -402,6 +452,17 @@ serves I/O.
   ISR (it drops `from`).
 
 A move needs a running target; a volume that is not attached moves when it is next attached.
+
+### Replacement
+
+Metadata `ReplaceReplicaStore` may record a same-node store replacement only after the old ref
+is already out of the ISR by a committed ordinary shrink, with an unchanged current target,
+epoch and chunk version, the currently observed new ref and lifetime, no conflicting move, and
+at least one surviving earned ISR source. The destination stays ineligible as a source until
+reconstruction and join. The identity simulator reconstructs the whole current chunk, including
+holes and live writes; a dirty-only reconstruction is a caught mutation. Snapshot-stage and
+root reconstruction are not implemented and refuse with those profiles. The running node
+target does not yet drive `ReplaceReplicaStore`.
 
 ## 8. Timing assumptions
 
@@ -471,6 +532,12 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
 5. **Representation and authority:** retained state and allocation stay within the configured
    budget, and an injected invalid Fenced reply cannot change session, lease, first-fence or
    chunk-ready facts.
+6. **Store identity**, in a separate ordinary identity simulator that drives the same bootstrap
+   machine as the remote and local adapters: only the earned store UUID may source, acknowledge
+   or confirm a lease; INITIAL is consumed only after durable create and fence; a MEMBER grant
+   never recreates a missing chunk; replacement reconstructs the whole current range; an
+   unsupported snapshot or root profile refuses before allocation. Snapshot-stage and root
+   completeness are not claimed.
 
 Small-budget campaigns use 8 or 16 slots so normal writes, repairs, partitions and restarts
 exercise coarsening. Forged-epoch campaigns alter Write prunes and Settle bounds only during
@@ -490,7 +557,8 @@ with no switch on: a seed that fails clean is a bug, and fails the check at once
 (liveness) are passed over and counted. Bounded-uncertainty mutations deliberately drop a
 coarse cover, prune it too early, exceed retention, accept a foreign epoch or accept an invalid
 Fenced reply; their actual search results are recorded in the #86 implementation report.
-Historical first catches, searched
+Identity mutations use named clean witnesses rather than a seed search; each listed check
+fails when its switch is on and passes with no switch. Historical first catches, searched
 on 2026-11-04 (docs/issues/11):
 
 | Broken rule | Caught by (first failing seed) | With 3–8 chunks |
@@ -512,7 +580,19 @@ on 2026-11-04 (docs/issues/11):
 | A dropped replica's acknowledgements still count once it is added back (§7, moves) | seed 1183196: a write must wait on one member across a drop and a re-add | |
 | Fast reads without the lease check (§5, fast reads) | seed 561; split-brain scenario | |
 | Fast reads without the membership check (§5, fast reads) | seed 18962 | |
-| Fast reads without the fencing check at completion (§5, fast reads) | seed 103223: a slow device read must straddle a complete takeover | |
+| Fast reads without the fencing check at completion (§5, fast reads) | seed 103223: a slow device read must straddle a complete takeover |
+| Earn INITIAL before durable create/fence (§3) | `catches_earn_before_initial_durable` |
+| Reissue consumed INITIAL (§3) | `catches_reissue_consumed_initial` |
+| Treat a new store UUID as the old member (§1, §6) | `catches_identity_alias` |
+| Transfer an old acknowledgement or lease to a new ref (§6) | `catches_transfer_old_ack_lease` |
+| Bootstrap from an old token (§3) | `catches_bootstrap_old_token` |
+| Become Ready before the fence is durable (§3) | `catches_ready_before_fence` |
+| `BeginResync` without a grant (§7) | `catches_begin_without_grant` |
+| Accept a cancelled grant (§3) | `catches_accept_cancelled_grant` |
+| Replace a store without the chunk version | `catches_replace_without_version` |
+| Reconstruct a replacement from the dirty set only | `catches_replacement_dirty_only` |
+| Promote a blank store as source (§6) | `catches_promote_blank_source` |
+| Accept an unsupported snapshot or root profile | `catches_accept_unsupported_profile` | |
 
 The seed numbers move whenever the simulator changes, so the tests search up to 20 000 seeds,
 and 60 000 for reconciliation pruning, early settling and fast reads without the membership
@@ -524,8 +604,8 @@ chunk waited changes (§6 step 3), which a test pins down: then the order is the
 split over every core.
 
 **Commands:**
-- `make test` runs the unit tests, the scenarios, a 200-seed campaign and 200 seeds of the
-  campaign with more chunks;
+- `make test` runs the unit tests, the scenarios, a 200-seed campaign, 200 seeds of the
+  campaign with more chunks, and the identity clean witnesses and mutation checks;
 - `make sim` runs 20 000 seeds plus every mutation check, and 2 000 seeds of the campaign with
   more chunks, in release;
 - `cargo run --release -p flaminio-repl --example sim -- <first> <count>` runs any range of
