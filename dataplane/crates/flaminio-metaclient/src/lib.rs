@@ -42,6 +42,9 @@ pub enum Call {
 }
 
 /// The answer to a call.
+///
+/// Identity fields enlarge `Volume`; boxing would change every existing caller.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Answer {
     GetVolume(pb::GetVolumeResponse),

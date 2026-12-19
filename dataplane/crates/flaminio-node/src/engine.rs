@@ -1580,6 +1580,7 @@ impl<D: BlockDevice> Engine<D> {
             // while a registration that keeps failing is retried.
             let hb = pb::NodeHeartbeatRequest {
                 node: self.cfg.node.clone(),
+                ..Default::default()
             };
             let registered = self.registrations;
             self.meta_call(Call::NodeHeartbeat(hb), MetaWait::Heartbeat { registered });
@@ -2988,6 +2989,7 @@ impl<D: BlockDevice> Engine<D> {
                                     .flatten()
                                     .map(|n| rt.nodes[*n as usize].clone())
                                     .collect(),
+                                ..Default::default()
                             })
                             .collect(),
                     };
@@ -4022,6 +4024,7 @@ mod metadata_tests {
                         ..Default::default()
                     })
                     .collect(),
+                ..Default::default()
             };
             Self {
                 engine,

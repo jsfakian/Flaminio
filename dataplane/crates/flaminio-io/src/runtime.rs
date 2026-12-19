@@ -2246,6 +2246,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         }));
         fixture.engine.handle(Input::Attach {
             volume: "v".into(),
@@ -3276,6 +3277,7 @@ mod tests {
                 isr: vec!["fl-a".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }));
         f.engine.handle(Input::Attach {
             volume: "v".into(),
@@ -3608,6 +3610,7 @@ mod tests {
                 isr: vec!["fl-b".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }));
         f.engine.handle(Input::Attach {
             volume: "v".into(),

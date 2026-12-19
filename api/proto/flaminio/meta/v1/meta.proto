@@ -95,6 +95,51 @@ service MetadataService {
   // recorded: the volume's target carries it out, under its epoch, with ChangeIsr
   // (docs/replication-protocol.md §7, moves). Caller: an administrator.
   rpc MoveReplica(MoveReplicaRequest) returns (MoveReplicaResponse);
+  // Replaces a same-node replica store after the old ref is excluded from the ISR.
+  // Caller: the data plane of the volume's current target node.
+  rpc ReplaceReplicaStore(ReplaceReplicaStoreRequest) returns (ReplaceReplicaStoreResponse);
+  // Reads one coherent page of an identity volume whose full view exceeds the envelope.
+  // Caller: any authenticated identity.
+  rpc ReadIdentityVolumePage(ReadIdentityVolumePageRequest) returns (ReadIdentityVolumePageResponse);
+  // Attaches a paged identity volume and issues its capability token.
+  // Caller: an administrator; or, with only_if_target, the node's agent for itself.
+  rpc AttachIdentityVolume(AttachIdentityVolumeRequest) returns (AttachIdentityVolumeResponse);
+  // Consumes durable INITIAL pending refs after create and fence are durable.
+  // Caller: that node's data plane.
+  rpc CompleteInitialReplicas(CompleteInitialReplicasRequest) returns (CompleteInitialReplicasResponse);
+  // Opens a private bootstrap grant for one Hello attempt. Caller: that node's data plane.
+  rpc OpenReplicaGrant(OpenReplicaGrantRequest) returns (OpenReplicaGrantResponse);
+  // Reads the next grant assignment page. Caller: that node's data plane.
+  rpc ReadReplicaGrantPage(ReadReplicaGrantPageRequest) returns (ReadReplicaGrantPageResponse);
+  // Linearizes a complete grant. Caller: that node's data plane.
+  rpc FinishReplicaGrant(FinishReplicaGrantRequest) returns (FinishReplicaGrantResponse);
+  // Cancels an unused grant. Caller: that node's data plane.
+  rpc CancelReplicaGrant(CancelReplicaGrantRequest) returns (CancelReplicaGrantResponse);
+  // Starts administrator enrollment under the maintenance barrier. Caller: an administrator.
+  rpc BeginStoreEnrollment(BeginStoreEnrollmentRequest) returns (BeginStoreEnrollmentResponse);
+  // Records the store a node's data plane currently has open during enrollment.
+  // Caller: that node's data plane.
+  rpc ObserveEnrollmentStore(ObserveEnrollmentStoreRequest) returns (ObserveEnrollmentStoreResponse);
+  // Inventories bounded identity records. Caller: an administrator.
+  rpc InventoryStores(InventoryStoresRequest) returns (InventoryStoresResponse);
+  // Binds inventoried items to exact refs or quarantine. Caller: an administrator.
+  rpc EnrollStores(EnrollStoresRequest) returns (EnrollStoresResponse);
+  // Reads one enrollment item and its current conversion evidence. Caller: an administrator.
+  rpc GetEnrollmentItem(GetEnrollmentItemRequest) returns (GetEnrollmentItemResponse);
+  // Corrects an already converted enrollment item. Caller: an administrator.
+  rpc CorrectStoreEnrollment(CorrectStoreEnrollmentRequest) returns (CorrectStoreEnrollmentResponse);
+  // Verifies converted identity records. Caller: an administrator.
+  rpc VerifyStoreEnrollment(VerifyStoreEnrollmentRequest) returns (VerifyStoreEnrollmentResponse);
+  // Activates identity-v4 after READY verification. Caller: an administrator.
+  rpc ActivateStoreIdentity(ActivateStoreIdentityRequest) returns (ActivateStoreIdentityResponse);
+  // Reads enrollment status. Caller: an administrator.
+  rpc GetStoreEnrollment(GetStoreEnrollmentRequest) returns (GetStoreEnrollmentResponse);
+}
+
+// Exact replica identity: node name and the disk UUID of the store that earned it.
+message ReplicaRef {
+  string node = 1;
+  string device_uuid = 2;
 }
 
 message Node {
@@ -108,6 +153,10 @@ message Node {
   bool alive = 4;
   // New volumes are not placed on a draining node.
   bool draining = 5;
+  // Canonical lowercase UUID of the opened store. Empty if the node has no verified store.
+  string store_uuid = 20;
+  // Service-owned store lifetime generation. Callers never supply a nonzero value.
+  uint64 store_generation = 21;
 }
 
 message DrainNodeRequest {
@@ -142,6 +191,10 @@ message RegisterNodeResponse {}
 
 message NodeHeartbeatRequest {
   string node = 1;
+  // Opened store UUID of this node's data plane. An administrator may omit it.
+  string store_uuid = 20;
+  // Current store lifetime of the opened store. An administrator may omit it.
+  uint64 store_generation = 21;
 }
 
 message NodeHeartbeatResponse {
@@ -166,6 +219,26 @@ message ChunkMeta {
   // it. Empty if none.
   string moving_from = 4;
   string moving_to = 5;
+  repeated ReplicaRef replica_refs = 20;
+  repeated ReplicaRef isr_refs = 21;
+  ReplicaRef moving_from_ref = 22;
+  ReplicaRef moving_to_ref = 23;
+  repeated ReplicaRef released_refs = 24;
+  // Exact 16 bytes when a move or replacement is pending.
+  bytes move_operation = 25;
+  MoveKind move_kind = 26;
+  uint32 identity_schema = 27;
+  repeated ReplicaRef initial_pending_refs = 28;
+  // Empty, or the exact 16-byte initial operation.
+  bytes initial_operation = 29;
+}
+
+enum MoveKind {
+  // NONE is the absent-move state in the frozen identity contract, not an omitted enum.
+  // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
+  MOVE_KIND_NONE = 0;
+  MOVE_KIND_MOVE = 1;
+  MOVE_KIND_REPLACEMENT = 2;
 }
 
 enum UseProfile {
@@ -209,6 +282,12 @@ message Volume {
   // Immutable canonical creation identity, distinct from subsequently sealed effective use.
   UseProfile use_profile = 9;
   InitializationState initialization = 10;
+  uint32 identity_schema = 22;
+  repeated ReplicaRef fenced_refs = 23;
+  bool paged_legacy = 24;
+  uint64 first_epoch = 25;
+  // Empty, or the exact 16-byte legacy incarnation.
+  bytes legacy_incarnation = 26;
 }
 
 message CreateVolumeRequest {
@@ -272,20 +351,42 @@ message Tombstone {
   repeated string nodes = 2;
   // Subset of nodes that have not yet confirmed.
   repeated string pending = 3;
+  ReplicaRef ref = 20;
+  uint64 charged_bytes = 21;
+  uint64 charged_slots = 22;
+  uint64 first_epoch = 23;
+  int64 root_revision = 24;
+  bytes deletion_operation = 25;
+  bytes legacy_incarnation = 26;
+  int64 ref_revision = 27;
+  bool pending_ref = 28;
 }
 
 message ListTombstonesRequest {
   string node = 1;
+  ReplicaRef ref = 20;
+  uint64 observed_store_generation = 21;
+  uint32 limit = 22;
+  bytes cursor = 23;
 }
 
 message ListTombstonesResponse {
   // Tombstones that still name this node as pending.
   repeated Tombstone tombstones = 1;
+  bytes next_cursor = 20;
+  bool complete = 21;
 }
 
 message ConfirmDeletionRequest {
   string volume = 1;
   string node = 2;
+  ReplicaRef ref = 20;
+  uint64 first_epoch = 21;
+  uint64 observed_store_generation = 22;
+  int64 expected_root_revision = 23;
+  int64 expected_ref_revision = 24;
+  bytes deletion_operation = 25;
+  bytes legacy_incarnation = 26;
 }
 
 message ConfirmDeletionResponse {}
@@ -364,6 +465,10 @@ message IsrChange {
   // destination in new_isr.
   bool change_replicas = 4;
   repeated string new_replicas = 5;
+  repeated ReplicaRef new_isr_refs = 20;
+  repeated ReplicaRef new_replica_refs = 21;
+  // Empty without a move; otherwise the exact 16-byte pending operation.
+  bytes expected_move_operation = 22;
 }
 
 message ChangeIsrRequest {
@@ -386,10 +491,369 @@ message MoveReplicaRequest {
   uint32 chunk = 2;
   string from = 3;
   string to = 4;
+  uint64 first_epoch = 20;
+  ReplicaRef from_ref = 21;
+  ReplicaRef to_ref = 22;
+  uint64 expected_ver = 23;
+  uint64 expected_store_generation = 24;
+  bytes operation = 25;
+  bytes legacy_incarnation = 26;
 }
 
 message MoveReplicaResponse {
   // False if refused: from holds no replica, to already holds one, or a move is pending.
   bool applied = 1;
   ChunkMeta chunk = 2;
+}
+
+message ReplaceReplicaStoreRequest {
+  string volume = 1;
+  uint64 first_epoch = 2;
+  uint64 epoch = 3;
+  uint32 chunk = 4;
+  uint64 expected_ver = 5;
+  ReplicaRef old_ref = 6;
+  ReplicaRef new_ref = 7;
+  uint64 expected_store_generation = 8;
+  bytes operation = 9;
+  bytes legacy_incarnation = 10;
+}
+
+message ReplaceReplicaStoreResponse {
+  bool applied = 1;
+  ChunkMeta chunk = 2;
+  string reason = 3;
+}
+
+message IndexedChunk {
+  uint32 index = 1;
+  ChunkMeta chunk = 2;
+}
+
+message ReadIdentityVolumePageRequest {
+  string volume = 1;
+  uint64 first_epoch = 2;
+  uint32 next_chunk = 3;
+  uint32 limit = 4;
+  int64 expected_header_revision = 5;
+  int64 expected_replica_gate_revision = 6;
+  string accepted_encryption_profile = 7;
+  string accepted_snapshot_profile = 8;
+  string accepted_dr_profile = 9;
+  bytes legacy_incarnation = 10;
+}
+
+message ReadIdentityVolumePageResponse {
+  Volume header = 1;
+  repeated IndexedChunk chunks = 2;
+  int64 header_revision = 3;
+  int64 replica_gate_revision = 4;
+  uint32 next_chunk = 5;
+  bool complete = 6;
+}
+
+message AttachIdentityVolumeRequest {
+  string volume = 1;
+  string node = 2;
+  bool unless_target = 3;
+  bool only_if_target = 4;
+  UseProfile use_profile = 5;
+  uint64 expected_first_epoch = 6;
+  string accepted_identity_profile = 7;
+  string accepted_encryption_profile = 8;
+  string accepted_snapshot_profile = 9;
+  string accepted_dr_profile = 10;
+  bytes legacy_incarnation = 11;
+  bytes target_nonce = 12;
+}
+
+message AttachIdentityVolumeResponse {
+  Volume header = 1;
+  bytes token = 2;
+  int64 header_revision = 3;
+  int64 replica_gate_revision = 4;
+  bytes target_handoff = 5;
+}
+
+message InitialCompletion {
+  uint32 chunk = 1;
+  uint64 expected_version = 2;
+  bytes durable_evidence = 3;
+}
+
+enum InitialResultCode {
+  INITIAL_RESULT_CODE_UNSPECIFIED = 0;
+  INITIAL_RESULT_CODE_APPLIED = 1;
+  INITIAL_RESULT_CODE_ALREADY_EARNED = 2;
+}
+
+message InitialResult {
+  uint32 chunk = 1;
+  InitialResultCode result = 2;
+  uint64 version = 3;
+}
+
+message CompleteInitialReplicasRequest {
+  string volume = 1;
+  uint64 first_epoch = 2;
+  uint64 epoch = 3;
+  ReplicaRef ref = 4;
+  uint64 store_generation = 5;
+  bytes grant = 6;
+  bytes initial_operation = 7;
+  repeated InitialCompletion rows = 8;
+}
+
+message CompleteInitialReplicasResponse {
+  repeated InitialResult results = 1;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_INITIAL = 1;
+  ROLE_MEMBER = 2;
+  ROLE_MOVE_DEST = 3;
+  ROLE_REPLACEMENT_DEST = 4;
+  ROLE_REJOIN = 5;
+}
+
+message SessionAssignment {
+  uint32 chunk = 1;
+  Role role = 2;
+  ReplicaRef ref = 3;
+  bytes operation = 4;
+  uint64 chunk_version = 5;
+  uint64 snapshot_generation = 6;
+  bytes root_set_digest = 7;
+  uint32 pending_initial_count = 8;
+}
+
+message ReplicaGrantProof {
+  bytes grant = 1;
+  bytes request_digest = 2;
+  uint64 floor_epoch = 3;
+  uint64 store_generation = 4;
+  uint64 snapshot_revision = 5;
+  uint64 replica_gate = 6;
+  uint32 profile = 7;
+  bytes legacy_incarnation = 8;
+}
+
+message OpenReplicaGrantRequest {
+  string node = 1;
+  string store_uuid = 2;
+  uint64 store_generation = 3;
+  string volume = 4;
+  uint64 first_epoch = 5;
+  uint64 epoch = 6;
+  uint64 session = 7;
+  bytes token = 8;
+  repeated uint32 chunks = 9;
+  uint32 profile = 10;
+  bytes legacy_incarnation = 11;
+}
+
+message OpenReplicaGrantResponse {
+  bytes grant = 1;
+  uint32 cursor = 2;
+  bytes request_digest = 3;
+  uint32 expires_in_ms = 4;
+}
+
+message ReadReplicaGrantPageRequest {
+  bytes grant = 1;
+  uint32 cursor = 2;
+}
+
+message ReadReplicaGrantPageResponse {
+  repeated SessionAssignment assignments = 1;
+  uint32 next_cursor = 2;
+  bool complete = 3;
+  bytes request_digest = 4;
+}
+
+message FinishReplicaGrantRequest {
+  bytes grant = 1;
+  bytes request_digest = 2;
+}
+
+message FinishReplicaGrantResponse {
+  ReplicaGrantProof proof = 1;
+}
+
+message CancelReplicaGrantRequest {
+  bytes grant = 1;
+}
+
+message CancelReplicaGrantResponse {}
+
+message EnrollmentStatus {
+  bytes operation = 1;
+  uint64 inventory_generation = 2;
+  uint32 state = 3;
+  uint64 inventory_count = 4;
+  uint64 converted_count = 5;
+  uint64 quarantined_count = 6;
+  bytes inventory_digest = 7;
+  bytes verify_digest = 8;
+  repeated uint32 active_profiles = 9;
+  bytes binary_inventory_digest = 10;
+  uint64 enroll_cursor = 11;
+  uint64 verification_generation = 12;
+}
+
+enum InventoryItemKind {
+  INVENTORY_ITEM_KIND_UNSPECIFIED = 0;
+  INVENTORY_ITEM_KIND_NODE = 1;
+  INVENTORY_ITEM_KIND_HEADER = 2;
+  INVENTORY_ITEM_KIND_CREATE_PLAN = 3;
+  INVENTORY_ITEM_KIND_CHUNK = 4;
+  INVENTORY_ITEM_KIND_TOMBSTONE = 5;
+  INVENTORY_ITEM_KIND_SNAPSHOT = 6;
+  INVENTORY_ITEM_KIND_ROOT = 7;
+  INVENTORY_ITEM_KIND_SOURCE = 8;
+  INVENTORY_ITEM_KIND_TOMBSTONE_REF = 9;
+  INVENTORY_ITEM_KIND_LEGACY_TOMBSTONE_PROJECTION = 10;
+}
+
+message InventoryItem {
+  bytes key = 1;
+  uint64 source_revision = 2;
+  bytes source_hash = 3;
+  uint32 kind = 4;
+  string volume = 5;
+  uint64 first_epoch = 6;
+  repeated string legacy_nodes = 7;
+  bool converted = 8;
+}
+
+message EnrollmentBinding {
+  InventoryItem item = 1;
+  repeated ReplicaRef refs = 2;
+  repeated bytes observations = 3;
+  bytes evidence_digest = 4;
+  bool known_original = 5;
+  string quarantine_reason = 6;
+}
+
+message BeginStoreEnrollmentRequest {
+  bytes operation = 1;
+  bytes evidence_digest = 2;
+  bytes binary_inventory_digest = 3;
+  repeated uint32 active_profiles = 4;
+  uint64 expected_mode_revision = 5;
+}
+
+message BeginStoreEnrollmentResponse {
+  EnrollmentStatus enrollment = 1;
+  uint64 revision = 2;
+}
+
+message ObserveEnrollmentStoreRequest {
+  bytes operation = 1;
+  string node = 2;
+  string store_uuid = 3;
+  bytes challenge = 4;
+}
+
+message ObserveEnrollmentStoreResponse {
+  bytes observation_digest = 1;
+  uint64 revision = 2;
+}
+
+message InventoryStoresRequest {
+  bytes operation = 1;
+  uint64 expected_revision = 2;
+  bytes cursor = 3;
+  uint32 limit = 4;
+}
+
+message InventoryStoresResponse {
+  repeated InventoryItem items = 1;
+  bytes next_cursor = 2;
+  bool complete = 3;
+  EnrollmentStatus status = 4;
+  uint64 revision = 5;
+}
+
+message EnrollStoresRequest {
+  bytes operation = 1;
+  uint64 inventory_generation = 2;
+  uint64 expected_revision = 3;
+  bytes batch_id = 4;
+  repeated EnrollmentBinding bindings = 5;
+}
+
+message EnrollStoresResponse {
+  EnrollmentStatus status = 1;
+  uint64 revision = 2;
+}
+
+message GetEnrollmentItemRequest {
+  bytes operation = 1;
+  bytes item_key = 2;
+}
+
+message GetEnrollmentItemResponse {
+  InventoryItem item = 1;
+  EnrollmentBinding binding = 2;
+  uint64 current_revision = 3;
+  bytes current_hash = 4;
+  uint64 conversion_revision = 5;
+  uint64 job_revision = 6;
+}
+
+message CorrectStoreEnrollmentRequest {
+  bytes operation = 1;
+  uint64 inventory_generation = 2;
+  uint64 expected_revision = 3;
+  bytes correction = 4;
+  InventoryItem item = 5;
+  uint64 expected_current_revision = 6;
+  bytes expected_current_hash = 7;
+  uint64 expected_conversion_revision = 8;
+  EnrollmentBinding binding = 9;
+}
+
+message CorrectStoreEnrollmentResponse {
+  EnrollmentStatus status = 1;
+  uint64 revision = 2;
+  bytes current_hash = 3;
+}
+
+message VerifyStoreEnrollmentRequest {
+  bytes operation = 1;
+  uint64 expected_revision = 2;
+  bytes cursor = 3;
+  uint32 limit = 4;
+}
+
+message VerifyStoreEnrollmentResponse {
+  bytes next_cursor = 1;
+  bool complete = 2;
+  EnrollmentStatus status = 3;
+  uint64 revision = 4;
+}
+
+message ActivateStoreIdentityRequest {
+  bytes operation = 1;
+  uint64 inventory_generation = 2;
+  uint64 expected_revision = 3;
+  bytes inventory_digest = 4;
+  bytes verify_digest = 5;
+  bytes binary_inventory_digest = 6;
+}
+
+message ActivateStoreIdentityResponse {
+  uint64 mode_revision = 1;
+  EnrollmentStatus status = 2;
+}
+
+message GetStoreEnrollmentRequest {
+  bytes operation = 1;
+}
+
+message GetStoreEnrollmentResponse {
+  EnrollmentStatus status = 1;
+  uint64 revision = 2;
 }

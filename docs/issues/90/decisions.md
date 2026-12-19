@@ -92,3 +92,10 @@ not new approvals. These corrections remain unapproved.
   exact LID alongside every existing lifetime field. Normal/paged CSI acceptance, stale LID/
   handoff, restart and lost-reply tests are explicit; legacy fresh filesystem initialization
   remains refused. This is an unapproved draft correction, not dependency/ADR acceptance.
+
+## Settled during U1 implementation
+
+- **Tombstone.pending28 name:** contracts.md names the identity field `bool pending28`. The
+  released message already has `repeated string pending = 3`. Protobuf field names must be
+  unique, and a released field is never renamed. Tag 28 stays `bool`; the protobuf name is
+  `pending_ref`.

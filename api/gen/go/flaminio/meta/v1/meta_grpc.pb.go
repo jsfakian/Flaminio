@@ -28,26 +28,43 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MetadataService_RegisterNode_FullMethodName          = "/flaminio.meta.v1.MetadataService/RegisterNode"
-	MetadataService_NodeHeartbeat_FullMethodName         = "/flaminio.meta.v1.MetadataService/NodeHeartbeat"
-	MetadataService_ListNodes_FullMethodName             = "/flaminio.meta.v1.MetadataService/ListNodes"
-	MetadataService_DrainNode_FullMethodName             = "/flaminio.meta.v1.MetadataService/DrainNode"
-	MetadataService_CheckDrain_FullMethodName            = "/flaminio.meta.v1.MetadataService/CheckDrain"
-	MetadataService_CreateVolume_FullMethodName          = "/flaminio.meta.v1.MetadataService/CreateVolume"
-	MetadataService_CheckCreateVolume_FullMethodName     = "/flaminio.meta.v1.MetadataService/CheckCreateVolume"
-	MetadataService_GetVolume_FullMethodName             = "/flaminio.meta.v1.MetadataService/GetVolume"
-	MetadataService_ListVolumes_FullMethodName           = "/flaminio.meta.v1.MetadataService/ListVolumes"
-	MetadataService_DeleteVolume_FullMethodName          = "/flaminio.meta.v1.MetadataService/DeleteVolume"
-	MetadataService_ListTombstones_FullMethodName        = "/flaminio.meta.v1.MetadataService/ListTombstones"
-	MetadataService_ConfirmDeletion_FullMethodName       = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
-	MetadataService_Attach_FullMethodName                = "/flaminio.meta.v1.MetadataService/Attach"
-	MetadataService_PrepareVolumeUse_FullMethodName      = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
-	MetadataService_ReserveInitialization_FullMethodName = "/flaminio.meta.v1.MetadataService/ReserveInitialization"
-	MetadataService_GetInitialization_FullMethodName     = "/flaminio.meta.v1.MetadataService/GetInitialization"
-	MetadataService_StartInitialization_FullMethodName   = "/flaminio.meta.v1.MetadataService/StartInitialization"
-	MetadataService_FinishInitialization_FullMethodName  = "/flaminio.meta.v1.MetadataService/FinishInitialization"
-	MetadataService_ChangeIsr_FullMethodName             = "/flaminio.meta.v1.MetadataService/ChangeIsr"
-	MetadataService_MoveReplica_FullMethodName           = "/flaminio.meta.v1.MetadataService/MoveReplica"
+	MetadataService_RegisterNode_FullMethodName            = "/flaminio.meta.v1.MetadataService/RegisterNode"
+	MetadataService_NodeHeartbeat_FullMethodName           = "/flaminio.meta.v1.MetadataService/NodeHeartbeat"
+	MetadataService_ListNodes_FullMethodName               = "/flaminio.meta.v1.MetadataService/ListNodes"
+	MetadataService_DrainNode_FullMethodName               = "/flaminio.meta.v1.MetadataService/DrainNode"
+	MetadataService_CheckDrain_FullMethodName              = "/flaminio.meta.v1.MetadataService/CheckDrain"
+	MetadataService_CreateVolume_FullMethodName            = "/flaminio.meta.v1.MetadataService/CreateVolume"
+	MetadataService_CheckCreateVolume_FullMethodName       = "/flaminio.meta.v1.MetadataService/CheckCreateVolume"
+	MetadataService_GetVolume_FullMethodName               = "/flaminio.meta.v1.MetadataService/GetVolume"
+	MetadataService_ListVolumes_FullMethodName             = "/flaminio.meta.v1.MetadataService/ListVolumes"
+	MetadataService_DeleteVolume_FullMethodName            = "/flaminio.meta.v1.MetadataService/DeleteVolume"
+	MetadataService_ListTombstones_FullMethodName          = "/flaminio.meta.v1.MetadataService/ListTombstones"
+	MetadataService_ConfirmDeletion_FullMethodName         = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
+	MetadataService_Attach_FullMethodName                  = "/flaminio.meta.v1.MetadataService/Attach"
+	MetadataService_PrepareVolumeUse_FullMethodName        = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
+	MetadataService_ReserveInitialization_FullMethodName   = "/flaminio.meta.v1.MetadataService/ReserveInitialization"
+	MetadataService_GetInitialization_FullMethodName       = "/flaminio.meta.v1.MetadataService/GetInitialization"
+	MetadataService_StartInitialization_FullMethodName     = "/flaminio.meta.v1.MetadataService/StartInitialization"
+	MetadataService_FinishInitialization_FullMethodName    = "/flaminio.meta.v1.MetadataService/FinishInitialization"
+	MetadataService_ChangeIsr_FullMethodName               = "/flaminio.meta.v1.MetadataService/ChangeIsr"
+	MetadataService_MoveReplica_FullMethodName             = "/flaminio.meta.v1.MetadataService/MoveReplica"
+	MetadataService_ReplaceReplicaStore_FullMethodName     = "/flaminio.meta.v1.MetadataService/ReplaceReplicaStore"
+	MetadataService_ReadIdentityVolumePage_FullMethodName  = "/flaminio.meta.v1.MetadataService/ReadIdentityVolumePage"
+	MetadataService_AttachIdentityVolume_FullMethodName    = "/flaminio.meta.v1.MetadataService/AttachIdentityVolume"
+	MetadataService_CompleteInitialReplicas_FullMethodName = "/flaminio.meta.v1.MetadataService/CompleteInitialReplicas"
+	MetadataService_OpenReplicaGrant_FullMethodName        = "/flaminio.meta.v1.MetadataService/OpenReplicaGrant"
+	MetadataService_ReadReplicaGrantPage_FullMethodName    = "/flaminio.meta.v1.MetadataService/ReadReplicaGrantPage"
+	MetadataService_FinishReplicaGrant_FullMethodName      = "/flaminio.meta.v1.MetadataService/FinishReplicaGrant"
+	MetadataService_CancelReplicaGrant_FullMethodName      = "/flaminio.meta.v1.MetadataService/CancelReplicaGrant"
+	MetadataService_BeginStoreEnrollment_FullMethodName    = "/flaminio.meta.v1.MetadataService/BeginStoreEnrollment"
+	MetadataService_ObserveEnrollmentStore_FullMethodName  = "/flaminio.meta.v1.MetadataService/ObserveEnrollmentStore"
+	MetadataService_InventoryStores_FullMethodName         = "/flaminio.meta.v1.MetadataService/InventoryStores"
+	MetadataService_EnrollStores_FullMethodName            = "/flaminio.meta.v1.MetadataService/EnrollStores"
+	MetadataService_GetEnrollmentItem_FullMethodName       = "/flaminio.meta.v1.MetadataService/GetEnrollmentItem"
+	MetadataService_CorrectStoreEnrollment_FullMethodName  = "/flaminio.meta.v1.MetadataService/CorrectStoreEnrollment"
+	MetadataService_VerifyStoreEnrollment_FullMethodName   = "/flaminio.meta.v1.MetadataService/VerifyStoreEnrollment"
+	MetadataService_ActivateStoreIdentity_FullMethodName   = "/flaminio.meta.v1.MetadataService/ActivateStoreIdentity"
+	MetadataService_GetStoreEnrollment_FullMethodName      = "/flaminio.meta.v1.MetadataService/GetStoreEnrollment"
 )
 
 // MetadataServiceClient is the client API for MetadataService service.
@@ -134,6 +151,45 @@ type MetadataServiceClient interface {
 	// recorded: the volume's target carries it out, under its epoch, with ChangeIsr
 	// (docs/replication-protocol.md §7, moves). Caller: an administrator.
 	MoveReplica(ctx context.Context, in *MoveReplicaRequest, opts ...grpc.CallOption) (*MoveReplicaResponse, error)
+	// Replaces a same-node replica store after the old ref is excluded from the ISR.
+	// Caller: the data plane of the volume's current target node.
+	ReplaceReplicaStore(ctx context.Context, in *ReplaceReplicaStoreRequest, opts ...grpc.CallOption) (*ReplaceReplicaStoreResponse, error)
+	// Reads one coherent page of an identity volume whose full view exceeds the envelope.
+	// Caller: any authenticated identity.
+	ReadIdentityVolumePage(ctx context.Context, in *ReadIdentityVolumePageRequest, opts ...grpc.CallOption) (*ReadIdentityVolumePageResponse, error)
+	// Attaches a paged identity volume and issues its capability token.
+	// Caller: an administrator; or, with only_if_target, the node's agent for itself.
+	AttachIdentityVolume(ctx context.Context, in *AttachIdentityVolumeRequest, opts ...grpc.CallOption) (*AttachIdentityVolumeResponse, error)
+	// Consumes durable INITIAL pending refs after create and fence are durable.
+	// Caller: that node's data plane.
+	CompleteInitialReplicas(ctx context.Context, in *CompleteInitialReplicasRequest, opts ...grpc.CallOption) (*CompleteInitialReplicasResponse, error)
+	// Opens a private bootstrap grant for one Hello attempt. Caller: that node's data plane.
+	OpenReplicaGrant(ctx context.Context, in *OpenReplicaGrantRequest, opts ...grpc.CallOption) (*OpenReplicaGrantResponse, error)
+	// Reads the next grant assignment page. Caller: that node's data plane.
+	ReadReplicaGrantPage(ctx context.Context, in *ReadReplicaGrantPageRequest, opts ...grpc.CallOption) (*ReadReplicaGrantPageResponse, error)
+	// Linearizes a complete grant. Caller: that node's data plane.
+	FinishReplicaGrant(ctx context.Context, in *FinishReplicaGrantRequest, opts ...grpc.CallOption) (*FinishReplicaGrantResponse, error)
+	// Cancels an unused grant. Caller: that node's data plane.
+	CancelReplicaGrant(ctx context.Context, in *CancelReplicaGrantRequest, opts ...grpc.CallOption) (*CancelReplicaGrantResponse, error)
+	// Starts administrator enrollment under the maintenance barrier. Caller: an administrator.
+	BeginStoreEnrollment(ctx context.Context, in *BeginStoreEnrollmentRequest, opts ...grpc.CallOption) (*BeginStoreEnrollmentResponse, error)
+	// Records the store a node's data plane currently has open during enrollment.
+	// Caller: that node's data plane.
+	ObserveEnrollmentStore(ctx context.Context, in *ObserveEnrollmentStoreRequest, opts ...grpc.CallOption) (*ObserveEnrollmentStoreResponse, error)
+	// Inventories bounded identity records. Caller: an administrator.
+	InventoryStores(ctx context.Context, in *InventoryStoresRequest, opts ...grpc.CallOption) (*InventoryStoresResponse, error)
+	// Binds inventoried items to exact refs or quarantine. Caller: an administrator.
+	EnrollStores(ctx context.Context, in *EnrollStoresRequest, opts ...grpc.CallOption) (*EnrollStoresResponse, error)
+	// Reads one enrollment item and its current conversion evidence. Caller: an administrator.
+	GetEnrollmentItem(ctx context.Context, in *GetEnrollmentItemRequest, opts ...grpc.CallOption) (*GetEnrollmentItemResponse, error)
+	// Corrects an already converted enrollment item. Caller: an administrator.
+	CorrectStoreEnrollment(ctx context.Context, in *CorrectStoreEnrollmentRequest, opts ...grpc.CallOption) (*CorrectStoreEnrollmentResponse, error)
+	// Verifies converted identity records. Caller: an administrator.
+	VerifyStoreEnrollment(ctx context.Context, in *VerifyStoreEnrollmentRequest, opts ...grpc.CallOption) (*VerifyStoreEnrollmentResponse, error)
+	// Activates identity-v4 after READY verification. Caller: an administrator.
+	ActivateStoreIdentity(ctx context.Context, in *ActivateStoreIdentityRequest, opts ...grpc.CallOption) (*ActivateStoreIdentityResponse, error)
+	// Reads enrollment status. Caller: an administrator.
+	GetStoreEnrollment(ctx context.Context, in *GetStoreEnrollmentRequest, opts ...grpc.CallOption) (*GetStoreEnrollmentResponse, error)
 }
 
 type metadataServiceClient struct {
@@ -344,6 +400,176 @@ func (c *metadataServiceClient) MoveReplica(ctx context.Context, in *MoveReplica
 	return out, nil
 }
 
+func (c *metadataServiceClient) ReplaceReplicaStore(ctx context.Context, in *ReplaceReplicaStoreRequest, opts ...grpc.CallOption) (*ReplaceReplicaStoreResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReplaceReplicaStoreResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ReplaceReplicaStore_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ReadIdentityVolumePage(ctx context.Context, in *ReadIdentityVolumePageRequest, opts ...grpc.CallOption) (*ReadIdentityVolumePageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReadIdentityVolumePageResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ReadIdentityVolumePage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) AttachIdentityVolume(ctx context.Context, in *AttachIdentityVolumeRequest, opts ...grpc.CallOption) (*AttachIdentityVolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AttachIdentityVolumeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_AttachIdentityVolume_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) CompleteInitialReplicas(ctx context.Context, in *CompleteInitialReplicasRequest, opts ...grpc.CallOption) (*CompleteInitialReplicasResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CompleteInitialReplicasResponse)
+	err := c.cc.Invoke(ctx, MetadataService_CompleteInitialReplicas_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) OpenReplicaGrant(ctx context.Context, in *OpenReplicaGrantRequest, opts ...grpc.CallOption) (*OpenReplicaGrantResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OpenReplicaGrantResponse)
+	err := c.cc.Invoke(ctx, MetadataService_OpenReplicaGrant_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ReadReplicaGrantPage(ctx context.Context, in *ReadReplicaGrantPageRequest, opts ...grpc.CallOption) (*ReadReplicaGrantPageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReadReplicaGrantPageResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ReadReplicaGrantPage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) FinishReplicaGrant(ctx context.Context, in *FinishReplicaGrantRequest, opts ...grpc.CallOption) (*FinishReplicaGrantResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FinishReplicaGrantResponse)
+	err := c.cc.Invoke(ctx, MetadataService_FinishReplicaGrant_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) CancelReplicaGrant(ctx context.Context, in *CancelReplicaGrantRequest, opts ...grpc.CallOption) (*CancelReplicaGrantResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelReplicaGrantResponse)
+	err := c.cc.Invoke(ctx, MetadataService_CancelReplicaGrant_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) BeginStoreEnrollment(ctx context.Context, in *BeginStoreEnrollmentRequest, opts ...grpc.CallOption) (*BeginStoreEnrollmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginStoreEnrollmentResponse)
+	err := c.cc.Invoke(ctx, MetadataService_BeginStoreEnrollment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ObserveEnrollmentStore(ctx context.Context, in *ObserveEnrollmentStoreRequest, opts ...grpc.CallOption) (*ObserveEnrollmentStoreResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ObserveEnrollmentStoreResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ObserveEnrollmentStore_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) InventoryStores(ctx context.Context, in *InventoryStoresRequest, opts ...grpc.CallOption) (*InventoryStoresResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InventoryStoresResponse)
+	err := c.cc.Invoke(ctx, MetadataService_InventoryStores_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) EnrollStores(ctx context.Context, in *EnrollStoresRequest, opts ...grpc.CallOption) (*EnrollStoresResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EnrollStoresResponse)
+	err := c.cc.Invoke(ctx, MetadataService_EnrollStores_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) GetEnrollmentItem(ctx context.Context, in *GetEnrollmentItemRequest, opts ...grpc.CallOption) (*GetEnrollmentItemResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetEnrollmentItemResponse)
+	err := c.cc.Invoke(ctx, MetadataService_GetEnrollmentItem_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) CorrectStoreEnrollment(ctx context.Context, in *CorrectStoreEnrollmentRequest, opts ...grpc.CallOption) (*CorrectStoreEnrollmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CorrectStoreEnrollmentResponse)
+	err := c.cc.Invoke(ctx, MetadataService_CorrectStoreEnrollment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) VerifyStoreEnrollment(ctx context.Context, in *VerifyStoreEnrollmentRequest, opts ...grpc.CallOption) (*VerifyStoreEnrollmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VerifyStoreEnrollmentResponse)
+	err := c.cc.Invoke(ctx, MetadataService_VerifyStoreEnrollment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ActivateStoreIdentity(ctx context.Context, in *ActivateStoreIdentityRequest, opts ...grpc.CallOption) (*ActivateStoreIdentityResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ActivateStoreIdentityResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ActivateStoreIdentity_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) GetStoreEnrollment(ctx context.Context, in *GetStoreEnrollmentRequest, opts ...grpc.CallOption) (*GetStoreEnrollmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetStoreEnrollmentResponse)
+	err := c.cc.Invoke(ctx, MetadataService_GetStoreEnrollment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MetadataServiceServer is the server API for MetadataService service.
 // All implementations must embed UnimplementedMetadataServiceServer
 // for forward compatibility.
@@ -428,6 +654,45 @@ type MetadataServiceServer interface {
 	// recorded: the volume's target carries it out, under its epoch, with ChangeIsr
 	// (docs/replication-protocol.md §7, moves). Caller: an administrator.
 	MoveReplica(context.Context, *MoveReplicaRequest) (*MoveReplicaResponse, error)
+	// Replaces a same-node replica store after the old ref is excluded from the ISR.
+	// Caller: the data plane of the volume's current target node.
+	ReplaceReplicaStore(context.Context, *ReplaceReplicaStoreRequest) (*ReplaceReplicaStoreResponse, error)
+	// Reads one coherent page of an identity volume whose full view exceeds the envelope.
+	// Caller: any authenticated identity.
+	ReadIdentityVolumePage(context.Context, *ReadIdentityVolumePageRequest) (*ReadIdentityVolumePageResponse, error)
+	// Attaches a paged identity volume and issues its capability token.
+	// Caller: an administrator; or, with only_if_target, the node's agent for itself.
+	AttachIdentityVolume(context.Context, *AttachIdentityVolumeRequest) (*AttachIdentityVolumeResponse, error)
+	// Consumes durable INITIAL pending refs after create and fence are durable.
+	// Caller: that node's data plane.
+	CompleteInitialReplicas(context.Context, *CompleteInitialReplicasRequest) (*CompleteInitialReplicasResponse, error)
+	// Opens a private bootstrap grant for one Hello attempt. Caller: that node's data plane.
+	OpenReplicaGrant(context.Context, *OpenReplicaGrantRequest) (*OpenReplicaGrantResponse, error)
+	// Reads the next grant assignment page. Caller: that node's data plane.
+	ReadReplicaGrantPage(context.Context, *ReadReplicaGrantPageRequest) (*ReadReplicaGrantPageResponse, error)
+	// Linearizes a complete grant. Caller: that node's data plane.
+	FinishReplicaGrant(context.Context, *FinishReplicaGrantRequest) (*FinishReplicaGrantResponse, error)
+	// Cancels an unused grant. Caller: that node's data plane.
+	CancelReplicaGrant(context.Context, *CancelReplicaGrantRequest) (*CancelReplicaGrantResponse, error)
+	// Starts administrator enrollment under the maintenance barrier. Caller: an administrator.
+	BeginStoreEnrollment(context.Context, *BeginStoreEnrollmentRequest) (*BeginStoreEnrollmentResponse, error)
+	// Records the store a node's data plane currently has open during enrollment.
+	// Caller: that node's data plane.
+	ObserveEnrollmentStore(context.Context, *ObserveEnrollmentStoreRequest) (*ObserveEnrollmentStoreResponse, error)
+	// Inventories bounded identity records. Caller: an administrator.
+	InventoryStores(context.Context, *InventoryStoresRequest) (*InventoryStoresResponse, error)
+	// Binds inventoried items to exact refs or quarantine. Caller: an administrator.
+	EnrollStores(context.Context, *EnrollStoresRequest) (*EnrollStoresResponse, error)
+	// Reads one enrollment item and its current conversion evidence. Caller: an administrator.
+	GetEnrollmentItem(context.Context, *GetEnrollmentItemRequest) (*GetEnrollmentItemResponse, error)
+	// Corrects an already converted enrollment item. Caller: an administrator.
+	CorrectStoreEnrollment(context.Context, *CorrectStoreEnrollmentRequest) (*CorrectStoreEnrollmentResponse, error)
+	// Verifies converted identity records. Caller: an administrator.
+	VerifyStoreEnrollment(context.Context, *VerifyStoreEnrollmentRequest) (*VerifyStoreEnrollmentResponse, error)
+	// Activates identity-v4 after READY verification. Caller: an administrator.
+	ActivateStoreIdentity(context.Context, *ActivateStoreIdentityRequest) (*ActivateStoreIdentityResponse, error)
+	// Reads enrollment status. Caller: an administrator.
+	GetStoreEnrollment(context.Context, *GetStoreEnrollmentRequest) (*GetStoreEnrollmentResponse, error)
 	mustEmbedUnimplementedMetadataServiceServer()
 }
 
@@ -497,6 +762,57 @@ func (UnimplementedMetadataServiceServer) ChangeIsr(context.Context, *ChangeIsrR
 }
 func (UnimplementedMetadataServiceServer) MoveReplica(context.Context, *MoveReplicaRequest) (*MoveReplicaResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method MoveReplica not implemented")
+}
+func (UnimplementedMetadataServiceServer) ReplaceReplicaStore(context.Context, *ReplaceReplicaStoreRequest) (*ReplaceReplicaStoreResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReplaceReplicaStore not implemented")
+}
+func (UnimplementedMetadataServiceServer) ReadIdentityVolumePage(context.Context, *ReadIdentityVolumePageRequest) (*ReadIdentityVolumePageResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReadIdentityVolumePage not implemented")
+}
+func (UnimplementedMetadataServiceServer) AttachIdentityVolume(context.Context, *AttachIdentityVolumeRequest) (*AttachIdentityVolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AttachIdentityVolume not implemented")
+}
+func (UnimplementedMetadataServiceServer) CompleteInitialReplicas(context.Context, *CompleteInitialReplicasRequest) (*CompleteInitialReplicasResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompleteInitialReplicas not implemented")
+}
+func (UnimplementedMetadataServiceServer) OpenReplicaGrant(context.Context, *OpenReplicaGrantRequest) (*OpenReplicaGrantResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method OpenReplicaGrant not implemented")
+}
+func (UnimplementedMetadataServiceServer) ReadReplicaGrantPage(context.Context, *ReadReplicaGrantPageRequest) (*ReadReplicaGrantPageResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReadReplicaGrantPage not implemented")
+}
+func (UnimplementedMetadataServiceServer) FinishReplicaGrant(context.Context, *FinishReplicaGrantRequest) (*FinishReplicaGrantResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishReplicaGrant not implemented")
+}
+func (UnimplementedMetadataServiceServer) CancelReplicaGrant(context.Context, *CancelReplicaGrantRequest) (*CancelReplicaGrantResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelReplicaGrant not implemented")
+}
+func (UnimplementedMetadataServiceServer) BeginStoreEnrollment(context.Context, *BeginStoreEnrollmentRequest) (*BeginStoreEnrollmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BeginStoreEnrollment not implemented")
+}
+func (UnimplementedMetadataServiceServer) ObserveEnrollmentStore(context.Context, *ObserveEnrollmentStoreRequest) (*ObserveEnrollmentStoreResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ObserveEnrollmentStore not implemented")
+}
+func (UnimplementedMetadataServiceServer) InventoryStores(context.Context, *InventoryStoresRequest) (*InventoryStoresResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method InventoryStores not implemented")
+}
+func (UnimplementedMetadataServiceServer) EnrollStores(context.Context, *EnrollStoresRequest) (*EnrollStoresResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EnrollStores not implemented")
+}
+func (UnimplementedMetadataServiceServer) GetEnrollmentItem(context.Context, *GetEnrollmentItemRequest) (*GetEnrollmentItemResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetEnrollmentItem not implemented")
+}
+func (UnimplementedMetadataServiceServer) CorrectStoreEnrollment(context.Context, *CorrectStoreEnrollmentRequest) (*CorrectStoreEnrollmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CorrectStoreEnrollment not implemented")
+}
+func (UnimplementedMetadataServiceServer) VerifyStoreEnrollment(context.Context, *VerifyStoreEnrollmentRequest) (*VerifyStoreEnrollmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method VerifyStoreEnrollment not implemented")
+}
+func (UnimplementedMetadataServiceServer) ActivateStoreIdentity(context.Context, *ActivateStoreIdentityRequest) (*ActivateStoreIdentityResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ActivateStoreIdentity not implemented")
+}
+func (UnimplementedMetadataServiceServer) GetStoreEnrollment(context.Context, *GetStoreEnrollmentRequest) (*GetStoreEnrollmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetStoreEnrollment not implemented")
 }
 func (UnimplementedMetadataServiceServer) mustEmbedUnimplementedMetadataServiceServer() {}
 func (UnimplementedMetadataServiceServer) testEmbeddedByValue()                         {}
@@ -879,6 +1195,312 @@ func _MetadataService_MoveReplica_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MetadataService_ReplaceReplicaStore_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplaceReplicaStoreRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ReplaceReplicaStore(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ReplaceReplicaStore_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ReplaceReplicaStore(ctx, req.(*ReplaceReplicaStoreRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ReadIdentityVolumePage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadIdentityVolumePageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ReadIdentityVolumePage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ReadIdentityVolumePage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ReadIdentityVolumePage(ctx, req.(*ReadIdentityVolumePageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_AttachIdentityVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AttachIdentityVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).AttachIdentityVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_AttachIdentityVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).AttachIdentityVolume(ctx, req.(*AttachIdentityVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_CompleteInitialReplicas_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompleteInitialReplicasRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).CompleteInitialReplicas(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_CompleteInitialReplicas_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).CompleteInitialReplicas(ctx, req.(*CompleteInitialReplicasRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_OpenReplicaGrant_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OpenReplicaGrantRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).OpenReplicaGrant(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_OpenReplicaGrant_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).OpenReplicaGrant(ctx, req.(*OpenReplicaGrantRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ReadReplicaGrantPage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadReplicaGrantPageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ReadReplicaGrantPage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ReadReplicaGrantPage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ReadReplicaGrantPage(ctx, req.(*ReadReplicaGrantPageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_FinishReplicaGrant_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinishReplicaGrantRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).FinishReplicaGrant(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_FinishReplicaGrant_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).FinishReplicaGrant(ctx, req.(*FinishReplicaGrantRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_CancelReplicaGrant_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelReplicaGrantRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).CancelReplicaGrant(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_CancelReplicaGrant_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).CancelReplicaGrant(ctx, req.(*CancelReplicaGrantRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_BeginStoreEnrollment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginStoreEnrollmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).BeginStoreEnrollment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_BeginStoreEnrollment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).BeginStoreEnrollment(ctx, req.(*BeginStoreEnrollmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ObserveEnrollmentStore_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ObserveEnrollmentStoreRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ObserveEnrollmentStore(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ObserveEnrollmentStore_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ObserveEnrollmentStore(ctx, req.(*ObserveEnrollmentStoreRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_InventoryStores_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InventoryStoresRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).InventoryStores(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_InventoryStores_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).InventoryStores(ctx, req.(*InventoryStoresRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_EnrollStores_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnrollStoresRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).EnrollStores(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_EnrollStores_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).EnrollStores(ctx, req.(*EnrollStoresRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_GetEnrollmentItem_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetEnrollmentItemRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).GetEnrollmentItem(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_GetEnrollmentItem_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).GetEnrollmentItem(ctx, req.(*GetEnrollmentItemRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_CorrectStoreEnrollment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CorrectStoreEnrollmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).CorrectStoreEnrollment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_CorrectStoreEnrollment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).CorrectStoreEnrollment(ctx, req.(*CorrectStoreEnrollmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_VerifyStoreEnrollment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VerifyStoreEnrollmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).VerifyStoreEnrollment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_VerifyStoreEnrollment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).VerifyStoreEnrollment(ctx, req.(*VerifyStoreEnrollmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ActivateStoreIdentity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ActivateStoreIdentityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ActivateStoreIdentity(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ActivateStoreIdentity_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ActivateStoreIdentity(ctx, req.(*ActivateStoreIdentityRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_GetStoreEnrollment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetStoreEnrollmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).GetStoreEnrollment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_GetStoreEnrollment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).GetStoreEnrollment(ctx, req.(*GetStoreEnrollmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MetadataService_ServiceDesc is the grpc.ServiceDesc for MetadataService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -965,6 +1587,74 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "MoveReplica",
 			Handler:    _MetadataService_MoveReplica_Handler,
+		},
+		{
+			MethodName: "ReplaceReplicaStore",
+			Handler:    _MetadataService_ReplaceReplicaStore_Handler,
+		},
+		{
+			MethodName: "ReadIdentityVolumePage",
+			Handler:    _MetadataService_ReadIdentityVolumePage_Handler,
+		},
+		{
+			MethodName: "AttachIdentityVolume",
+			Handler:    _MetadataService_AttachIdentityVolume_Handler,
+		},
+		{
+			MethodName: "CompleteInitialReplicas",
+			Handler:    _MetadataService_CompleteInitialReplicas_Handler,
+		},
+		{
+			MethodName: "OpenReplicaGrant",
+			Handler:    _MetadataService_OpenReplicaGrant_Handler,
+		},
+		{
+			MethodName: "ReadReplicaGrantPage",
+			Handler:    _MetadataService_ReadReplicaGrantPage_Handler,
+		},
+		{
+			MethodName: "FinishReplicaGrant",
+			Handler:    _MetadataService_FinishReplicaGrant_Handler,
+		},
+		{
+			MethodName: "CancelReplicaGrant",
+			Handler:    _MetadataService_CancelReplicaGrant_Handler,
+		},
+		{
+			MethodName: "BeginStoreEnrollment",
+			Handler:    _MetadataService_BeginStoreEnrollment_Handler,
+		},
+		{
+			MethodName: "ObserveEnrollmentStore",
+			Handler:    _MetadataService_ObserveEnrollmentStore_Handler,
+		},
+		{
+			MethodName: "InventoryStores",
+			Handler:    _MetadataService_InventoryStores_Handler,
+		},
+		{
+			MethodName: "EnrollStores",
+			Handler:    _MetadataService_EnrollStores_Handler,
+		},
+		{
+			MethodName: "GetEnrollmentItem",
+			Handler:    _MetadataService_GetEnrollmentItem_Handler,
+		},
+		{
+			MethodName: "CorrectStoreEnrollment",
+			Handler:    _MetadataService_CorrectStoreEnrollment_Handler,
+		},
+		{
+			MethodName: "VerifyStoreEnrollment",
+			Handler:    _MetadataService_VerifyStoreEnrollment_Handler,
+		},
+		{
+			MethodName: "ActivateStoreIdentity",
+			Handler:    _MetadataService_ActivateStoreIdentity_Handler,
+		},
+		{
+			MethodName: "GetStoreEnrollment",
+			Handler:    _MetadataService_GetStoreEnrollment_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

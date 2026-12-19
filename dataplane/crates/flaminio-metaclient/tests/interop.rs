@@ -519,7 +519,12 @@ fn interop_with_the_go_service() {
     assert_eq!(r.chunks[0].isr_ver, 1);
 
     // fl-a heartbeats itself, and may not heartbeat fl-b.
-    let hb = |node: &str| Call::NodeHeartbeat(pb::NodeHeartbeatRequest { node: node.into() });
+    let hb = |node: &str| {
+        Call::NodeHeartbeat(pb::NodeHeartbeatRequest {
+            node: node.into(),
+            ..Default::default()
+        })
+    };
     assert!(
         matches!(call_blocking(&cfg, hb("fl-a")).unwrap(), Answer::NodeHeartbeat(h) if h.ttl_seconds == 10)
     );
@@ -693,6 +698,7 @@ impl BatchRecovery {
                                 .as_ref()
                                 .map(|nodes| nodes.iter().map(|&n| node_name(n)).collect())
                                 .unwrap_or_default(),
+                            ..Default::default()
                         })
                         .collect(),
                 };

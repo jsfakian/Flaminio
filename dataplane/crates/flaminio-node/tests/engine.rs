@@ -610,6 +610,7 @@ fn replicated_volume_through_a_replica_failure() {
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         });
     }
     a.inputs
@@ -864,6 +865,7 @@ fn volume(replicas: &[&str], epoch: u64) -> pb::Volume {
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -910,6 +912,7 @@ fn direct_reads_from_the_local_replica() {
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     });
 
     // Drives the engine until `want` returns a value, playing the ublk frontend for local
@@ -1772,6 +1775,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     });
 
     // Drives the engine for `turns` turns (or until `want` matches), playing the frontend for
@@ -2495,6 +2499,7 @@ impl Holding {
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         });
         let mut h = Holding {
             engine,

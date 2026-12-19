@@ -14,6 +14,18 @@ pub struct Node {
     pub alive: bool,
     #[prost(bool, tag = "5")]
     pub draining: bool,
+    #[prost(string, tag = "20")]
+    pub store_uuid: String,
+    #[prost(uint64, tag = "21")]
+    pub store_generation: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReplicaRef {
+    #[prost(string, tag = "1")]
+    pub node: String,
+    #[prost(string, tag = "2")]
+    pub device_uuid: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -29,6 +41,10 @@ pub struct RegisterNodeResponse {}
 pub struct NodeHeartbeatRequest {
     #[prost(string, tag = "1")]
     pub node: String,
+    #[prost(string, tag = "20")]
+    pub store_uuid: String,
+    #[prost(uint64, tag = "21")]
+    pub store_generation: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -50,6 +66,34 @@ pub struct ChunkMeta {
     pub moving_from: String,
     #[prost(string, tag = "5")]
     pub moving_to: String,
+    #[prost(message, repeated, tag = "20")]
+    pub replica_refs: Vec<ReplicaRef>,
+    #[prost(message, repeated, tag = "21")]
+    pub isr_refs: Vec<ReplicaRef>,
+    #[prost(message, optional, tag = "22")]
+    pub moving_from_ref: Option<ReplicaRef>,
+    #[prost(message, optional, tag = "23")]
+    pub moving_to_ref: Option<ReplicaRef>,
+    #[prost(message, repeated, tag = "24")]
+    pub released_refs: Vec<ReplicaRef>,
+    #[prost(bytes = "vec", tag = "25")]
+    pub move_operation: Vec<u8>,
+    #[prost(enumeration = "MoveKind", tag = "26")]
+    pub move_kind: i32,
+    #[prost(uint32, tag = "27")]
+    pub identity_schema: u32,
+    #[prost(message, repeated, tag = "28")]
+    pub initial_pending_refs: Vec<ReplicaRef>,
+    #[prost(bytes = "vec", tag = "29")]
+    pub initial_operation: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum MoveKind {
+    None = 0,
+    Move = 1,
+    Replacement = 2,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -74,6 +118,16 @@ pub struct Volume {
     pub use_profile: i32,
     #[prost(message, optional, tag = "10")]
     pub initialization: Option<InitializationState>,
+    #[prost(uint32, tag = "22")]
+    pub identity_schema: u32,
+    #[prost(message, repeated, tag = "23")]
+    pub fenced_refs: Vec<ReplicaRef>,
+    #[prost(bool, tag = "24")]
+    pub paged_legacy: bool,
+    #[prost(uint64, tag = "25")]
+    pub first_epoch: u64,
+    #[prost(bytes = "vec", tag = "26")]
+    pub legacy_incarnation: Vec<u8>,
 }
 
 // Keep enum fields as i32 on messages: unknown wire values must survive decoding for
@@ -241,6 +295,12 @@ pub struct IsrChange {
     pub change_replicas: bool,
     #[prost(string, repeated, tag = "5")]
     pub new_replicas: Vec<String>,
+    #[prost(message, repeated, tag = "20")]
+    pub new_isr_refs: Vec<ReplicaRef>,
+    #[prost(message, repeated, tag = "21")]
+    pub new_replica_refs: Vec<ReplicaRef>,
+    #[prost(bytes = "vec", tag = "22")]
+    pub expected_move_operation: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -270,4 +330,292 @@ pub struct ListNodesRequest {}
 pub struct ListNodesResponse {
     #[prost(message, repeated, tag = "1")]
     pub nodes: Vec<Node>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReplaceReplicaStoreRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(uint64, tag = "2")]
+    pub first_epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub epoch: u64,
+    #[prost(uint32, tag = "4")]
+    pub chunk: u32,
+    #[prost(uint64, tag = "5")]
+    pub expected_ver: u64,
+    #[prost(message, optional, tag = "6")]
+    pub old_ref: Option<ReplicaRef>,
+    #[prost(message, optional, tag = "7")]
+    pub new_ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "8")]
+    pub expected_store_generation: u64,
+    #[prost(bytes = "vec", tag = "9")]
+    pub operation: Vec<u8>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub legacy_incarnation: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReplaceReplicaStoreResponse {
+    #[prost(bool, tag = "1")]
+    pub applied: bool,
+    #[prost(message, optional, tag = "2")]
+    pub chunk: Option<ChunkMeta>,
+    #[prost(string, tag = "3")]
+    pub reason: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct IndexedChunk {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    #[prost(message, optional, tag = "2")]
+    pub chunk: Option<ChunkMeta>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadIdentityVolumePageRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(uint64, tag = "2")]
+    pub first_epoch: u64,
+    #[prost(uint32, tag = "3")]
+    pub next_chunk: u32,
+    #[prost(uint32, tag = "4")]
+    pub limit: u32,
+    #[prost(int64, tag = "5")]
+    pub expected_header_revision: i64,
+    #[prost(int64, tag = "6")]
+    pub expected_replica_gate_revision: i64,
+    #[prost(string, tag = "7")]
+    pub accepted_encryption_profile: String,
+    #[prost(string, tag = "8")]
+    pub accepted_snapshot_profile: String,
+    #[prost(string, tag = "9")]
+    pub accepted_dr_profile: String,
+    #[prost(bytes = "vec", tag = "10")]
+    pub legacy_incarnation: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadIdentityVolumePageResponse {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<Volume>,
+    #[prost(message, repeated, tag = "2")]
+    pub chunks: Vec<IndexedChunk>,
+    #[prost(int64, tag = "3")]
+    pub header_revision: i64,
+    #[prost(int64, tag = "4")]
+    pub replica_gate_revision: i64,
+    #[prost(uint32, tag = "5")]
+    pub next_chunk: u32,
+    #[prost(bool, tag = "6")]
+    pub complete: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InitialCompletion {
+    #[prost(uint32, tag = "1")]
+    pub chunk: u32,
+    #[prost(uint64, tag = "2")]
+    pub expected_version: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub durable_evidence: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum InitialResultCode {
+    Unspecified = 0,
+    Applied = 1,
+    AlreadyEarned = 2,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InitialResult {
+    #[prost(uint32, tag = "1")]
+    pub chunk: u32,
+    #[prost(enumeration = "InitialResultCode", tag = "2")]
+    pub result: i32,
+    #[prost(uint64, tag = "3")]
+    pub version: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CompleteInitialReplicasRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(uint64, tag = "2")]
+    pub first_epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub epoch: u64,
+    #[prost(message, optional, tag = "4")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "5")]
+    pub store_generation: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub grant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub initial_operation: Vec<u8>,
+    #[prost(message, repeated, tag = "8")]
+    pub rows: Vec<InitialCompletion>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CompleteInitialReplicasResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub results: Vec<InitialResult>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum Role {
+    Unspecified = 0,
+    Initial = 1,
+    Member = 2,
+    MoveDest = 3,
+    ReplacementDest = 4,
+    Rejoin = 5,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SessionAssignment {
+    #[prost(uint32, tag = "1")]
+    pub chunk: u32,
+    #[prost(enumeration = "Role", tag = "2")]
+    pub role: i32,
+    #[prost(message, optional, tag = "3")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub operation: Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    pub chunk_version: u64,
+    #[prost(uint64, tag = "6")]
+    pub snapshot_generation: u64,
+    #[prost(bytes = "vec", tag = "7")]
+    pub root_set_digest: Vec<u8>,
+    #[prost(uint32, tag = "8")]
+    pub pending_initial_count: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReplicaGrantProof {
+    #[prost(bytes = "vec", tag = "1")]
+    pub grant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_digest: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub floor_epoch: u64,
+    #[prost(uint64, tag = "4")]
+    pub store_generation: u64,
+    #[prost(uint64, tag = "5")]
+    pub snapshot_revision: u64,
+    #[prost(uint64, tag = "6")]
+    pub replica_gate: u64,
+    #[prost(uint32, tag = "7")]
+    pub profile: u32,
+    #[prost(bytes = "vec", tag = "8")]
+    pub legacy_incarnation: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OpenReplicaGrantRequest {
+    #[prost(string, tag = "1")]
+    pub node: String,
+    #[prost(string, tag = "2")]
+    pub store_uuid: String,
+    #[prost(uint64, tag = "3")]
+    pub store_generation: u64,
+    #[prost(string, tag = "4")]
+    pub volume: String,
+    #[prost(uint64, tag = "5")]
+    pub first_epoch: u64,
+    #[prost(uint64, tag = "6")]
+    pub epoch: u64,
+    #[prost(uint64, tag = "7")]
+    pub session: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    pub token: Vec<u8>,
+    #[prost(uint32, repeated, tag = "9")]
+    pub chunks: Vec<u32>,
+    #[prost(uint32, tag = "10")]
+    pub profile: u32,
+    #[prost(bytes = "vec", tag = "11")]
+    pub legacy_incarnation: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OpenReplicaGrantResponse {
+    #[prost(bytes = "vec", tag = "1")]
+    pub grant: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub cursor: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub request_digest: Vec<u8>,
+    #[prost(uint32, tag = "4")]
+    pub expires_in_ms: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadReplicaGrantPageRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub grant: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub cursor: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadReplicaGrantPageResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub assignments: Vec<SessionAssignment>,
+    #[prost(uint32, tag = "2")]
+    pub next_cursor: u32,
+    #[prost(bool, tag = "3")]
+    pub complete: bool,
+    #[prost(bytes = "vec", tag = "4")]
+    pub request_digest: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FinishReplicaGrantRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub grant: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_digest: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FinishReplicaGrantResponse {
+    #[prost(message, optional, tag = "1")]
+    pub proof: Option<ReplicaGrantProof>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CancelReplicaGrantRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub grant: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CancelReplicaGrantResponse {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ObserveEnrollmentStoreRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub operation: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(string, tag = "3")]
+    pub store_uuid: String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub challenge: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ObserveEnrollmentStoreResponse {
+    #[prost(bytes = "vec", tag = "1")]
+    pub observation_digest: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
 }

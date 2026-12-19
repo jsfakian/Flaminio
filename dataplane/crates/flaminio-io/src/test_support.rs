@@ -278,6 +278,7 @@ impl Fixture {
                         ..Default::default()
                     })
                     .collect(),
+                ..Default::default()
             }
         })));
         let meta_calls = Arc::new(Mutex::new(Vec::new()));
