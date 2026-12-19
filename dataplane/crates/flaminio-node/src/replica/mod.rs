@@ -1075,6 +1075,7 @@ fn payload(f: &Frame) -> &[u8] {
 fn req_of(f: &Frame) -> u64 {
     match f {
         Frame::Hello { req, .. }
+        | Frame::HelloIdentity { req, .. }
         | Frame::Heartbeat { req }
         | Frame::Write { req, .. }
         | Frame::Read { req, .. }
@@ -1085,6 +1086,7 @@ fn req_of(f: &Frame) -> u64 {
         | Frame::Settle { req, .. }
         | Frame::Copy { req, .. }
         | Frame::Fenced { req, .. }
+        | Frame::FencedIdentity { req, .. }
         | Frame::Ok { req }
         | Frame::Data { req, .. }
         | Frame::Digests { req, .. }
