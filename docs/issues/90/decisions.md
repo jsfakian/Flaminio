@@ -171,3 +171,17 @@ not new approvals. These corrections remain unapproved.
   ReplicaRef, deletes local replicas, and confirms with the listed revisions. Administrator
   CLI lists with generation 0; confirm uses own-node IO or administrator and the current
   observed generation.
+
+## Settled during test-failure repair
+
+- **Verify treats a header RF count as geometry:** schema2 `IdentityHeader` embeds
+  `domain.Header`, whose JSON `"replicas"` is a number. Enrollment verify refused that
+  number as node-only authority. Verify now treats only leftover node-name arrays and
+  maps as node-only projections; a numeric RF count is not authority.
+- **S1 forget/recreate waits for #13 ForgetNode:** spec S1 and design require the
+  service-owned store lifetime to survive node forgetting and recreation. This base has
+  no `ForgetNode` RPC and never deletes `nodes/<id>`. Heartbeat expiry removes only
+  `alive/<id>`; the node record and `store-lifetime/<id>` remain, and re-register keeps
+  the generation. Permanent ForgetNode, its charge waiver and cleanup stay with #13.
+  #90 does not invent that waiver. Lifetime retention across the existing expiry and
+  re-register path is covered by `TestIdentityLifetimeSurvivesHeartbeatExpiryAndReregister`.

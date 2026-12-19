@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,7 +16,17 @@ func nodeOnlyAuthority(raw []byte) bool {
 		return false
 	}
 	for _, name := range []string{"replicas", "isr", "moving", "fenced", "nodes", "confirmed", "released"} {
-		if raw, ok := fields[name]; ok && len(raw) > 0 && string(raw) != "null" && string(raw) != "[]" && string(raw) != "{}" {
+		v, ok := fields[name]
+		if !ok {
+			continue
+		}
+		trim := bytes.TrimSpace(v)
+		if len(trim) == 0 || string(trim) == "null" || string(trim) == "[]" || string(trim) == "{}" {
+			continue
+		}
+		// Schema2 headers keep Header.Replicas as a JSON number. Leftover node-name
+		// arrays and maps are the node-only projections verify must refuse.
+		if trim[0] == '[' || trim[0] == '{' {
 			return true
 		}
 	}
