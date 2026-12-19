@@ -210,6 +210,9 @@ func (m *Mem) Txn(ctx context.Context, cmps []Cmp, ops []Op) (bool, error) {
 }
 
 func (m *Mem) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, error) {
+	if len(cmps) > MaxTxnOps || len(ops) > MaxTxnOps {
+		return 0, false, fmt.Errorf("transaction too large: %d compares, %d ops", len(cmps), len(ops))
+	}
 	if err := charge(ctx); err != nil {
 		return 0, false, err
 	}

@@ -61,14 +61,26 @@ const MaxReadSetKeys = 65
 const (
 	ScanKeysMinLimit = 1
 	ScanKeysMaxLimit = 64
-	// ScanKeysMaxKeyBytes is the largest service key ScanKeys may return.
-	ScanKeysMaxKeyBytes = 256
+	// ScanKeysMaxKeyBytes is the largest service key ScanKeys may return. Identity
+	// tombstone index and ref keys are at most 512 bytes (docs/issues/90).
+	ScanKeysMaxKeyBytes = 512
 	// ScanKeysMaxReplyBytes bounds a ScanKeys wire reply (keys only).
 	ScanKeysMaxReplyBytes = 32 << 10
 	// GetBoundedMaxBytes is the largest value GetBounded may return for create records.
 	GetBoundedMaxBytes = 8192
 	// GetBoundedRecvCap is the etcd per-RPC receive cap for a bounded value get.
 	GetBoundedRecvCap = 16 << 10
+	// TombstoneRootMaxBytes, TombstoneRefMaxBytes and TombstoneIndexMaxBytes bound
+	// schema3 cleanup records (docs/issues/90).
+	TombstoneRootMaxBytes  = 4096
+	TombstoneRefMaxBytes   = 512
+	TombstoneIndexMaxBytes = 128
+	// IdentityTxnMaxBytes and CleanupTxnMaxBytes bound encoded #90 transactions.
+	IdentityTxnMaxBytes = 512 << 10
+	CleanupTxnMaxBytes  = 64 << 10
+	// LegacySourceMaxBytes is the sole bounded source-adapter exception for a legal
+	// monolithic legacy tombstone or claim (docs/issues/90).
+	LegacySourceMaxBytes = 1_572_864
 )
 
 // ErrOversized is returned when a persisted value exceeds the caller’s bound.
@@ -149,6 +161,33 @@ func RemainingWork(ctx context.Context) int {
 func checkScanLimit(limit int) error {
 	if limit < ScanKeysMinLimit || limit > ScanKeysMaxLimit {
 		return fmt.Errorf("scan limit %d: want %d..%d", limit, ScanKeysMinLimit, ScanKeysMaxLimit)
+	}
+	return nil
+}
+
+// TxnBytes is a conservative encoded size of one transaction: keys, values and compare
+// revisions. Constructors refuse an over-budget request before submission.
+func TxnBytes(cmps []Cmp, ops []Op) int {
+	n := 0
+	for _, c := range cmps {
+		n += len(c.Key) + 16
+	}
+	for _, o := range ops {
+		n += len(o.Key) + 16
+		if !o.Delete {
+			n += len(o.Value)
+		}
+	}
+	return n
+}
+
+// CheckTxnBudget refuses a transaction that exceeds MaxTxnOps or the encoded byte cap.
+func CheckTxnBudget(cmps []Cmp, ops []Op, maxBytes int) error {
+	if len(cmps) > MaxTxnOps || len(ops) > MaxTxnOps {
+		return fmt.Errorf("transaction too large: %d compares, %d ops", len(cmps), len(ops))
+	}
+	if maxBytes > 0 && TxnBytes(cmps, ops) > maxBytes {
+		return fmt.Errorf("transaction exceeds %d bytes", maxBytes)
 	}
 	return nil
 }
