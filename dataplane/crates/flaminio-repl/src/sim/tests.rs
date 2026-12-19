@@ -2119,3 +2119,11 @@ fn catches_accept_unsupported_profile() {
         crate::sim::identity::witness_unsupported_profiles,
     );
 }
+
+#[test]
+fn ordinary_identity_refuses_snapshot_and_root_reconstruction() {
+    crate::sim::identity::witness_unsupported_profiles(
+        crate::sim::identity::IdentityBugs::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+}

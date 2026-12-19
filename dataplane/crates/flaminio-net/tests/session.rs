@@ -434,3 +434,142 @@ fn checked_hello_bounds_round_trip_and_refusal_preserves_connection() {
         assert_eq!(events.borrow().flushes, 1);
     }
 }
+
+fn token_v2(key: &Ed25519KeyPair, volume: &str, epoch: u64, node: &str, first: u64) -> Vec<u8> {
+    let mut b = b"FLCT\x02".to_vec();
+    b.extend_from_slice(&(volume.len() as u16).to_be_bytes());
+    b.extend_from_slice(volume.as_bytes());
+    b.extend_from_slice(&epoch.to_be_bytes());
+    b.extend_from_slice(&(node.len() as u16).to_be_bytes());
+    b.extend_from_slice(node.as_bytes());
+    b.extend_from_slice(&1_791_500_000i64.to_be_bytes());
+    b.extend_from_slice(&first.to_be_bytes());
+    let sig = key.sign(&b);
+    b.extend_from_slice(sig.as_ref());
+    b
+}
+
+fn hello_identity(token: Vec<u8>, store: [u8; 16], generation: u64) -> Frame {
+    Frame::HelloIdentity {
+        version: 4,
+        profile: 0,
+        mode: 0,
+        req: 1,
+        epoch: 4,
+        session: 3,
+        first_epoch: 1,
+        volume: "pvc-1".into(),
+        receiver_node: "fl-b".into(),
+        expected_device_uuid: store,
+        expected_store_generation: generation,
+        token,
+        size: 4 << 30,
+        chunk_size: 1 << 30,
+        chunks: vec![0, 2],
+    }
+}
+
+fn run_identity(
+    s: &Setup,
+    client: &Files,
+    hello: Frame,
+    store: [u8; 16],
+    generation: u64,
+) -> Result<session::AcceptedIdentity, SessionError> {
+    let key = TokenKey::from_raw(s.signer.public_key().as_ref()).unwrap();
+    let acceptor = TlsAcceptor::from(s.server.identity_server_config().unwrap());
+    let connector = TlsConnector::from(client.identity_client_config().unwrap());
+    let listener = Async::<TcpListener>::bind(([127, 0, 0, 1], 0)).unwrap();
+    let addr = listener.get_ref().local_addr().unwrap();
+    smol::block_on(async {
+        let server = smol::spawn(async move {
+            let (io, _) = listener.accept().await?;
+            let (accepted, mut conn) =
+                session::accept_identity(io, &acceptor, TD, &key, "fl-b", store, generation)
+                    .await?;
+            conn.send(&Frame::FencedIdentity {
+                req: accepted.req,
+                actual_device_uuid: store,
+                actual_store_generation: generation,
+                epoch: accepted.epoch,
+                session: accepted.session,
+                uncertain: vec![],
+            })
+            .await?;
+            Ok(accepted)
+        });
+        let client = async {
+            let io = Async::<TcpStream>::connect(addr).await?;
+            let mut conn =
+                session::connect_identity(io, &connector, LOCALHOST, TD, "fl-b", &hello, || true)
+                    .await?;
+            let _ = conn.recv().await;
+            Ok::<_, SessionError>(())
+        };
+        let _ = client.await;
+        server.await
+    })
+}
+
+#[test]
+fn identity_tls_hello_accepts_exact_store_and_refuses_wrong_uuid_old_token_and_legacy() {
+    let s = setup("identity");
+    let client = s.ca.issue("client", &node_id("fl-a", "io"), &s.ca.bundle());
+    let store = {
+        let mut u = [0; 16];
+        u[15] = 1;
+        u
+    };
+    let accepted = run_identity(
+        &s,
+        &client,
+        hello_identity(token_v2(&s.signer, "pvc-1", 4, "fl-a", 1), store, 1),
+        store,
+        1,
+    )
+    .unwrap();
+    assert_eq!(accepted.peer_node, "fl-a");
+    assert_eq!(accepted.store, store);
+    assert_eq!(accepted.store_generation, 1);
+
+    let mut wrong = store;
+    wrong[0] = 9;
+    refused(
+        &run_identity(
+            &s,
+            &client,
+            hello_identity(token_v2(&s.signer, "pvc-1", 4, "fl-a", 1), wrong, 1),
+            store,
+            1,
+        ),
+        "store identity",
+    );
+    refused(
+        &run_identity(
+            &s,
+            &client,
+            hello_identity(token_v2(&s.signer, "pvc-1", 3, "fl-a", 1), store, 1),
+            store,
+            1,
+        ),
+        "token grants",
+    );
+    refused(
+        &run_identity(
+            &s,
+            &client,
+            hello_identity(token(&s.signer, "pvc-1", 4, "fl-a"), store, 1),
+            store,
+            1,
+        ),
+        "invalid capability token",
+    );
+    let mut snapshot = hello_identity(token_v2(&s.signer, "pvc-1", 4, "fl-a", 1), store, 1);
+    if let Frame::HelloIdentity { profile, .. } = &mut snapshot {
+        *profile = 1;
+    }
+    refused(
+        &run_identity(&s, &client, snapshot, store, 1),
+        "unsupported",
+    );
+}

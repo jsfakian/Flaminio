@@ -2022,4 +2022,141 @@ mod tests {
         );
         assert_eq!(Frame::body_len([0; 4]), Err(DecodeError::Truncated));
     }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn ordinary_hello() -> Frame {
+        Frame::HelloIdentity {
+            version: 4,
+            profile: 0,
+            mode: 0,
+            req: 1,
+            epoch: 2,
+            session: 3,
+            first_epoch: 1,
+            volume: "v".into(),
+            receiver_node: "n".into(),
+            expected_device_uuid: {
+                let mut u = [0; 16];
+                u[15] = 1;
+                u
+            },
+            expected_store_generation: 1,
+            token: vec![0],
+            size: 1 << 20,
+            chunk_size: 1 << 20,
+            chunks: vec![0],
+        }
+    }
+
+    #[test]
+    fn identity_v4_shared_vectors_round_trip_and_legacy_refuse() {
+        let vectors = [
+            (
+                "5e0000003204000000010000000000000002000000000000000300000000000000010000000000000001007601006e000000000000000000000000000000010100000000000000010000000010000000000000001000000000000100000000000000",
+                ordinary_hello(),
+            ),
+            (
+                "5e0000003204000100010000000000000002000000000000000300000000000000010000000000000001007601006e000000000000000000000000000000010100000000000000010000000010000000000000001000000000000100000000000000",
+                {
+                    let mut f = ordinary_hello();
+                    if let Frame::HelloIdentity { profile, .. } = &mut f {
+                        *profile = 1;
+                    }
+                    f
+                },
+            ),
+            (
+                "5e0000003204000203010000000000000002000000000000000300000000000000010000000000000001007601006e000000000000000000000000000000010100000000000000010000000010000000000000001000000000000100000000000000",
+                {
+                    let mut f = ordinary_hello();
+                    if let Frame::HelloIdentity { profile, mode, .. } = &mut f {
+                        *profile = 2;
+                        *mode = 3;
+                    }
+                    f
+                },
+            ),
+            (
+                "3d00000051010000000000000000000000000000000000000000000001010000000000000002000000000000000300000000000000010000000000000000000000",
+                Frame::FencedIdentity {
+                    req: 1,
+                    actual_device_uuid: {
+                        let mut u = [0; 16];
+                        u[15] = 1;
+                        u
+                    },
+                    actual_store_generation: 1,
+                    epoch: 2,
+                    session: 3,
+                    uncertain: vec![(0, vec![])],
+                },
+            ),
+        ];
+        for (want, frame) in vectors {
+            let encoded = frame.encode_checked().unwrap();
+            assert_eq!(encoded, hex(want), "vector bytes");
+            assert_eq!(Frame::decode_v4(&encoded[4..]).unwrap(), frame);
+            assert!(
+                Frame::decode(&encoded[4..]).is_err()
+                    || matches!(
+                        frame,
+                        Frame::FencedIdentity { .. } | Frame::HelloIdentity { .. }
+                    )
+            );
+        }
+        let hello = samples()[0].encode();
+        assert!(Frame::decode_v4(&hello[4..]).is_err(), "legacy Hello");
+        let fenced = samples()
+            .iter()
+            .find(|f| matches!(f, Frame::Fenced { .. }))
+            .unwrap()
+            .encode();
+        assert!(Frame::decode_v4(&fenced[4..]).is_err(), "legacy Fenced");
+        let mut bad = ordinary_hello().encode_checked().unwrap();
+        bad[5] = 3; // version 3
+        assert!(Frame::decode_v4(&bad[4..]).is_err());
+        let mut zero = ordinary_hello();
+        if let Frame::HelloIdentity {
+            expected_device_uuid,
+            ..
+        } = &mut zero
+        {
+            *expected_device_uuid = [0; 16];
+        }
+        assert!(zero.encode_checked().is_err());
+        let mut trailing = ordinary_hello().encode_checked().unwrap();
+        trailing.push(0);
+        assert!(Frame::decode_v4(&trailing[4..]).is_err());
+    }
+
+    #[test]
+    fn identity_v4_shared_json_vectors_match_codec() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../api/testdata/replica-identity-v4.json");
+        let raw =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for key in [
+            "ordinary0_mode0",
+            "snapshot1_mode0",
+            "roots2_mode3",
+            "fenced_one_clean_chunk0",
+        ] {
+            let needle = format!("\"{key}\": \"");
+            let start = raw.find(&needle).unwrap_or_else(|| panic!("missing {key}")) + needle.len();
+            let end = raw[start..].find('"').unwrap() + start;
+            let bytes = hex(&raw[start..end]);
+            let frame = Frame::decode_v4(&bytes[4..]).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(frame.encode_checked().unwrap(), bytes, "{key}");
+            assert!(
+                Frame::decode(&bytes[4..]).is_err(),
+                "{key}: legacy decoder accepted identity bytes"
+            );
+        }
+    }
 }

@@ -3291,6 +3291,7 @@ mod tests {
         };
         assert_eq!(command("status"), "ok none");
         assert_eq!(command("device-info v"), "ok none");
+        assert_eq!(command("device-info-v2 v"), "ok none");
         let mut r = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
         r.begun = true;
         for state in [State::Starting, State::Running, State::Stopping] {
@@ -3305,6 +3306,10 @@ mod tests {
             assert!(command("status v").starts_with(&format!("ok v {}", state.name())));
             assert!(command("device-info v").starts_with(&format!(
                 "ok v {} 01234567-89ab-cdef-0123-456789abcdef 7 1 1",
+                state.name()
+            )));
+            assert!(command("device-info-v2 v").starts_with(&format!(
+                "ok v {} 01234567-89ab-cdef-0123-456789abcdef 7 1 1 -",
                 state.name()
             )));
             assert_eq!(command("list"), format!("ok limit 8 v {}", state.name()));

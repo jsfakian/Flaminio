@@ -319,6 +319,32 @@ func TestAuthorization(t *testing.T) {
 		}
 	})
 
+	// Identity grants and enrollment (docs/issues/90).
+	_, err = nodeB.OpenReplicaGrant(ctx, &metav1.OpenReplicaGrantRequest{Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), StoreGeneration: 1, Volume: "v", Epoch: 1, Session: 1, Chunks: []uint32{0}})
+	expect("other node opens a grant", err, codes.PermissionDenied)
+	_, err = agentA.OpenReplicaGrant(ctx, &metav1.OpenReplicaGrantRequest{Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), StoreGeneration: 1, Volume: "v", Epoch: 1, Session: 1, Chunks: []uint32{0}})
+	expect("agent opens a grant", err, codes.PermissionDenied)
+	_, err = admin.OpenReplicaGrant(ctx, &metav1.OpenReplicaGrantRequest{Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), StoreGeneration: 1, Volume: "v", Epoch: 1, Session: 1, Chunks: []uint32{0}})
+	expect("admin opens a grant", err, codes.PermissionDenied)
+	_, err = nodeB.CompleteInitialReplicas(ctx, &metav1.CompleteInitialReplicasRequest{Volume: "v", Ref: &metav1.ReplicaRef{Node: "fl-a", DeviceUuid: testStoreUUID("fl-a")}})
+	expect("other node completes initial replicas", err, codes.PermissionDenied)
+	_, err = nodeA.BeginStoreEnrollment(ctx, &metav1.BeginStoreEnrollmentRequest{Operation: bytes16(1), EvidenceDigest: make([]byte, 32), BinaryInventoryDigest: make([]byte, 32)})
+	expect("io begins enrollment", err, codes.PermissionDenied)
+	_, err = agentA.InventoryStores(ctx, &metav1.InventoryStoresRequest{Operation: bytes16(1), Limit: 1})
+	expect("agent inventories stores", err, codes.PermissionDenied)
+	_, err = nodeB.ObserveEnrollmentStore(ctx, &metav1.ObserveEnrollmentStoreRequest{Operation: bytes16(1), Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), Challenge: make([]byte, 32)})
+	expect("other node observes a store", err, codes.PermissionDenied)
+	_, err = admin.ActivateStoreIdentity(ctx, &metav1.ActivateStoreIdentityRequest{Operation: bytes16(1)})
+	if code(err) == codes.PermissionDenied || code(err) == codes.Unauthenticated {
+		t.Fatalf("admin activate refused by auth: %v", err)
+	}
+	_, err = nodeA.ReplaceReplicaStore(ctx, &metav1.ReplaceReplicaStoreRequest{Volume: "v"})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("target io replace refused by auth: %v", err)
+	}
+	_, err = admin.ReplaceReplicaStore(ctx, &metav1.ReplaceReplicaStoreRequest{Volume: "v"})
+	expect("admin replaces a store", err, codes.PermissionDenied)
+
 	// No client certificate at all: the handshake fails.
 	scfgNoCert, _ := server.ClientConfig()
 	scfgNoCert.Certificates = nil

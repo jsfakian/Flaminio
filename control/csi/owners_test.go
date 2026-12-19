@@ -1345,3 +1345,42 @@ func FuzzOwnerRecordDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestSchema2OwnerRequiresLegacyLIDAndRefusesMismatch(t *testing.T) {
+	lid := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	ok := testStageOwner(testStagePath)
+	ok.Schema, ok.FirstEpoch, ok.IdentityProfile, ok.LegacyIncarnation = 2, 0, "legacy-lid-v1", strp(lid)
+	if err := ok.validate(); err != nil {
+		t.Fatalf("valid schema2 owner refused: %v", err)
+	}
+	b, err := encodeOwner(ok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeOwner(ownerKey(ok.Path), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Schema != 2 || got.FirstEpoch != 0 || got.IdentityProfile != "legacy-lid-v1" || got.LegacyIncarnation == nil || *got.LegacyIncarnation != lid {
+		t.Fatalf("schema2 round trip: %+v", got)
+	}
+
+	bad := map[string]func(*ownerRecord){
+		"positive first epoch": func(r *ownerRecord) { r.FirstEpoch = 7 },
+		"missing profile":      func(r *ownerRecord) { r.IdentityProfile = "" },
+		"wrong profile":        func(r *ownerRecord) { r.IdentityProfile = "positive-v1" },
+		"missing LID":          func(r *ownerRecord) { r.LegacyIncarnation = nil },
+		"zero LID":             func(r *ownerRecord) { r.LegacyIncarnation = strp("00000000-0000-0000-0000-000000000000") },
+		"init purpose":         func(r *ownerRecord) { r.Purpose = purposeInitialization },
+		"schema1 with LID": func(r *ownerRecord) {
+			r.Schema, r.FirstEpoch, r.IdentityProfile, r.LegacyIncarnation = 1, 7, "legacy-lid-v1", strp(lid)
+		},
+	}
+	for name, mutate := range bad {
+		r := ok
+		mutate(&r)
+		if err := r.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}

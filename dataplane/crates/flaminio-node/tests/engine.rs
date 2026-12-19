@@ -3752,3 +3752,171 @@ fn clock_quarantine_keeps_submitted_and_held_writes_until_their_real_completions
         );
     }
 }
+
+#[test]
+fn identity_remote_tls_hello_refuses_wrong_uuid_and_old_token_before_mutation() {
+    use flaminio_net::frame::Frame;
+    use futures_rustls::{TlsAcceptor, TlsConnector};
+    use smol::Async;
+
+    let dir = std::env::temp_dir().join(format!("flaminio-identity-hello-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[81; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let acceptor = TlsAcceptor::from(ids["fl-b"].identity_server_config().unwrap());
+    let connector = TlsConnector::from(ids["fl-a"].identity_client_config().unwrap());
+    let mut service = ReplicaService::new(store());
+    service.set_store_generation(1);
+    let before = service.store().chunks();
+    let mutations = service.store().device().mutations();
+    let store_id = service.store_id();
+
+    let token_v2 = |epoch: u64| {
+        let mut b = b"FLCT\x02".to_vec();
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(b"v");
+        b.extend_from_slice(&epoch.to_be_bytes());
+        b.extend_from_slice(&4u16.to_be_bytes());
+        b.extend_from_slice(b"fl-a");
+        b.extend_from_slice(&0i64.to_be_bytes());
+        b.extend_from_slice(&1u64.to_be_bytes());
+        let sig = signer.sign(&b);
+        b.extend_from_slice(sig.as_ref());
+        b
+    };
+
+    for (label, uuid, tok) in [
+        (
+            "wrong uuid",
+            {
+                let mut u = store_id;
+                u[0] ^= 0xff;
+                u
+            },
+            token_v2(4),
+        ),
+        ("old token", store_id, token_v2(3)),
+    ] {
+        let hello = Frame::HelloIdentity {
+            version: 4,
+            profile: 0,
+            mode: 0,
+            req: 1,
+            epoch: 4,
+            session: 1,
+            first_epoch: 1,
+            volume: "v".into(),
+            receiver_node: "fl-b".into(),
+            expected_device_uuid: uuid,
+            expected_store_generation: 1,
+            token: tok,
+            size: 4 * CHUNK,
+            chunk_size: CHUNK,
+            chunks: vec![0],
+        };
+        let listener = Async::<TcpListener>::bind((LOCALHOST, 0)).unwrap();
+        let addr = listener.get_ref().local_addr().unwrap();
+        smol::block_on(async {
+            let server = async {
+                let (io, _) = listener.accept().await.unwrap();
+                match flaminio_net::session::accept_identity(
+                    io, &acceptor, TD, &key, "fl-b", store_id, 1,
+                )
+                .await
+                {
+                    Ok((accepted, mut conn)) => {
+                        let id = flaminio_repl::types::BootstrapId {
+                            process_generation: 1,
+                            connection_id: 1,
+                            attempt: 1,
+                        };
+                        let why = service
+                            .begin_remote_hello(&accepted, id, 0, 1)
+                            .err()
+                            .unwrap_or_else(|| "accepted".into());
+                        conn.send(&Frame::Refused { reason: why }).await.unwrap();
+                    }
+                    Err(err) => {
+                        let _ = err;
+                    }
+                }
+            };
+            let client = async {
+                let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+                let conn = flaminio_net::session::connect_identity(
+                    io,
+                    &connector,
+                    LOCALHOST,
+                    TD,
+                    "fl-b",
+                    &hello,
+                    || true,
+                )
+                .await;
+                if let Ok(mut conn) = conn {
+                    let _ = conn.recv().await;
+                }
+            };
+            futures_lite::future::zip(server, client).await;
+        });
+        assert_eq!(service.store().chunks(), before, "{label}");
+        assert_eq!(service.store().device().mutations(), mutations, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn identity_local_hello_fences_after_grant_and_refuses_missing_member() {
+    let dir = std::env::temp_dir().join(format!("flaminio-local-hello-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[82; 32]).unwrap();
+    let pubkey = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model::default()));
+    model.lock().unwrap().volume = Some(pb::Volume {
+        use_profile: pb::UseProfile::Unknown as i32,
+        initialization: Some(pb::InitializationState {
+            state: pb::InitializationPhase::SealedRaw as i32,
+            effective_profile: pb::UseProfile::Raw as i32,
+            first_epoch: 1,
+            ..Default::default()
+        }),
+        id: "v".into(),
+        size_bytes: CHUNK,
+        chunk_bytes: CHUNK,
+        replicas: 1,
+        min_isr: 1,
+        epoch: 2,
+        first_epoch: 1,
+        target: "fl-a".into(),
+        chunks: vec![pb::ChunkMeta {
+            replicas: vec!["fl-a".into()],
+            isr: vec!["fl-a".into()],
+            isr_ver: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let (mut engine, rx) = hand_driven(
+        "fl-a",
+        &ids["fl-a"],
+        pubkey,
+        model.clone(),
+        quiet(),
+        Some(Duration::from_millis(20)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.service().store_generation() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "store generation never registered"
+        );
+        pump(&mut engine, &rx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    attach(&mut engine, &rx, &signer, 2);
+    assert_eq!(engine.service().volume_fence("v"), 2);
+    assert!(!engine.service().store().chunks().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}

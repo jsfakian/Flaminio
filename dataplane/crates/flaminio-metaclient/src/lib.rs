@@ -393,3 +393,60 @@ pub fn call_blocking(client_cfg: &Config, call: Call) -> Result<Answer, ClientEr
         message: "client stopped".into(),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_progress_is_reserved_under_a_bootstrap_flood() {
+        let (control_tx, control_rx) = mpsc::sync_channel(CONTROL_QUEUE);
+        let (bootstrap_tx, bootstrap_rx) = mpsc::sync_channel(BOOTSTRAP_QUEUE);
+        for i in 0..BOOTSTRAP_QUEUE {
+            bootstrap_tx
+                .try_send((
+                    i as u64,
+                    Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest::default()),
+                ))
+                .unwrap();
+        }
+        assert!(
+            bootstrap_tx
+                .try_send((
+                    999,
+                    Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest::default())
+                ))
+                .is_err(),
+            "bootstrap queue accepted cap+1"
+        );
+        control_tx
+            .try_send((
+                10_000,
+                Call::CompleteInitialReplicas(pb::CompleteInitialReplicasRequest::default()),
+            ))
+            .unwrap();
+        let mut streak = 0;
+        let first = take_fair(&control_rx, &bootstrap_rx, &mut streak).unwrap();
+        assert_eq!(
+            first.0, 10_000,
+            "ready control call waited behind bootstrap"
+        );
+        let mut control = 1;
+        let mut bootstrap = 0;
+        for _ in 0..8 {
+            let item = take_fair(&control_rx, &bootstrap_rx, &mut streak).unwrap();
+            if item.0 == 10_000 {
+                control += 1;
+            } else {
+                bootstrap += 1;
+            }
+        }
+        assert!(bootstrap > 0, "bootstrap never dispatched");
+        assert!(control >= 1);
+        assert!(
+            !Call::CompleteInitialReplicas(pb::CompleteInitialReplicasRequest::default())
+                .bootstrap()
+        );
+        assert!(Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest::default()).bootstrap());
+    }
+}
