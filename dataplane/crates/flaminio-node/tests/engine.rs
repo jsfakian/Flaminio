@@ -261,6 +261,17 @@ impl MetaPort for FakeMeta {
                     results: Vec::new(),
                 })
             }
+            Call::ReadIdentityVolumePage(_)
+            | Call::AttachIdentityVolume(_)
+            | Call::ObserveEnrollmentStore(_) => Answer::Failed {
+                code: flaminio_metaclient::Code::FailedPrecondition,
+                message: "identity page fixture is not used by this test".into(),
+            },
+            Call::ListTombstones(_) => Answer::ListTombstones(pb::ListTombstonesResponse {
+                complete: true,
+                ..Default::default()
+            }),
+            Call::ConfirmDeletion(_) => Answer::ConfirmDeletion(pb::ConfirmDeletionResponse {}),
         };
         if hold {
             m.held_isr.push((self.inbox.clone(), id, answer));
@@ -479,6 +490,7 @@ fn authenticated_malformed_hello_cannot_erase_or_fence_old_incarnation() {
                 node: "fl-a".into(),
                 issued_at: 0,
                 first_epoch: 0,
+                legacy_incarnation: [0; 16],
             },
             size: 4 * CHUNK,
             chunk_size: CHUNK,

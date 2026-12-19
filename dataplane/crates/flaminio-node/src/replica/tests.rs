@@ -81,6 +81,7 @@ fn accepted_in(volume: &str, count: u64, epoch: u64, session: u64, chunks: &[u32
             node: "fl-a".into(),
             issued_at: 0,
             first_epoch: 0,
+            legacy_incarnation: [0; 16],
         },
         size: count * CHUNK,
         chunk_size: CHUNK,

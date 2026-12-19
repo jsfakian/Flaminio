@@ -363,7 +363,8 @@ func (l *nodeLifecycle) recordedEntry(ctx context.Context, rec ownerRecord, allo
 	}
 	id := st.Identity
 	if st.Epoch != rec.AuthorityEpoch || id.Volume != rec.Volume || id.FirstEpoch != rec.FirstEpoch || id.BootUUID != rec.BootID ||
-		!id.validLifetime() || bound && !sameLifetime(id, want) {
+		!id.validLifetime() || rec.LegacyIncarnation != nil && id.LID != *rec.LegacyIncarnation || rec.LegacyIncarnation == nil && id.LID != "" ||
+		bound && !sameLifetime(id, want) {
 		return DeviceIdentity{}, false, status.Error(codes.FailedPrecondition, "the operation's device lifetime does not match its record")
 	}
 	if id.State == "running" {

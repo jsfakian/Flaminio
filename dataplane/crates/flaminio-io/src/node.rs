@@ -80,6 +80,8 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --max-volumes N      attached/starting/stopping devices, 1 to 16 (default 8). Each costs
                           depth × --io-buf per queue (64 MiB by default), virtual until touched
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
+      --enroll-operation UUID
+                           maintenance: observe the opened store for this enrollment and exit
 
 PKI directory: io.crt and io.key (this node's data-plane identity), ca.crt (the CA bundle) and
 token.pub (the metadata service's token key). Runs in the foreground.";
@@ -118,6 +120,7 @@ pub(crate) struct NodeConfig {
     pub pipelined_commits: bool,
     pub first_fit: bool,
     pub defer_taskrun: bool,
+    pub enroll_operation: Option<[u8; 16]>,
 }
 
 fn parse(args: &[String]) -> Result<NodeConfig, String> {
@@ -152,6 +155,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         pipelined_commits: false,
         first_fit: false,
         defer_taskrun: false,
+        enroll_operation: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -206,6 +210,16 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
             "--pipelined-commits" => c.pipelined_commits = true,
             "--first-fit" => c.first_fit = true,
             "--defer-taskrun" => c.defer_taskrun = true,
+            "--enroll-operation" => {
+                let text = value()?;
+                if !flaminio_io::text::canonical_boot(&text) {
+                    return Err("--enroll-operation must be a canonical nonzero UUID".into());
+                }
+                c.enroll_operation = flaminio_io::text::parse_lid(&text);
+                if c.enroll_operation.is_none() {
+                    return Err("--enroll-operation must be a canonical nonzero UUID".into());
+                }
+            }
             "--queues" => {
                 c.queues = value()?.parse().map_err(|_| "invalid --queues")?;
                 if c.queues == 0 || c.queues > 64 {
@@ -284,9 +298,13 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         ..StoreConfig::default()
     };
     let store = Store::open(dev, config).map_err(|e| format!("open store: {e}"))?;
+    let uuid = store.superblock().disk_uuid;
+    if uuid.is_nil() {
+        return Err("opened store has a nil disk UUID".into());
+    }
     let stats = store.stats();
     eprintln!(
-        "flaminio-io: store ready, {} chunk replicas, {} of {} clusters used",
+        "flaminio-io: store ready, uuid {uuid}, {} chunk replicas, {} of {} clusters used",
         stats.chunks, stats.data_used, stats.data_clusters
     );
     let service = ReplicaService::new(store);
@@ -421,6 +439,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let efd = efd.clone();
             Arc::new(move || efd.signal())
         };
+        if c.enroll_operation.is_some() {
+            return observe_enrollment(&c, dev);
+        }
         let parts = build(&c, dev, wake, &admission)?;
         crate::ublk::serve_node(&c, parts, efd, admission.nonce)
     }
@@ -431,7 +452,62 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         let dev = flaminio_store::FileDevice::open(&c.device)
             .map_err(|e| format!("open {}: {e}", c.device))?;
+        if c.enroll_operation.is_some() {
+            return observe_enrollment(&c, dev);
+        }
         serve_replicas(build(&c, dev, Arc::new(|| {}), &admission)?)
+    }
+}
+
+fn observe_enrollment<D: BlockDevice>(c: &NodeConfig, dev: D) -> Result<(), String> {
+    format_if_asked(&dev, &c.device, c.format, c.force)?;
+    let store = Store::open(dev, StoreConfig::default()).map_err(|e| format!("open store: {e}"))?;
+    let uuid = store.superblock().disk_uuid;
+    if uuid.is_nil() {
+        return Err("opened store has a nil disk UUID".into());
+    }
+    let operation = c.enroll_operation.expect("checked");
+    let mut challenge = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut challenge))
+        .map_err(|e| format!("enrollment challenge: {e}"))?;
+    if challenge == [0; 32] {
+        return Err("enrollment challenge is zero".into());
+    }
+    let read = |f: &str| {
+        std::fs::read_to_string(c.pki.join(f))
+            .map_err(|e| format!("{}: {e}", c.pki.join(f).display()))
+    };
+    let answer = flaminio_metaclient::call_blocking(
+        &flaminio_metaclient::Config {
+            endpoints: c.meta.clone(),
+            cert_pem: read("io.crt")?,
+            key_pem: read("io.key")?,
+            ca_pem: read("ca.crt")?,
+            timeout: Duration::from_secs(3),
+        },
+        flaminio_metaclient::Call::ObserveEnrollmentStore(
+            flaminio_metaclient::pb::ObserveEnrollmentStoreRequest {
+                operation: operation.to_vec(),
+                node: c.node.clone(),
+                store_uuid: uuid.to_string(),
+                challenge: challenge.to_vec(),
+            },
+        ),
+    )
+    .map_err(|e| format!("observe enrollment: {e}"))?;
+    match answer {
+        flaminio_metaclient::Answer::ObserveEnrollmentStore(r) => {
+            eprintln!(
+                "flaminio-io: enrollment observation recorded for store {uuid} revision {}",
+                r.revision
+            );
+            Ok(())
+        }
+        flaminio_metaclient::Answer::Failed { code, message } => {
+            Err(format!("observe enrollment refused: {code:?}: {message}"))
+        }
+        _ => Err("observe enrollment returned an unexpected answer".into()),
     }
 }
 

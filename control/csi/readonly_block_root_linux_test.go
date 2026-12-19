@@ -252,6 +252,7 @@ func (r *ublkRoot) startMeta(files pki.Files, tokenKey ed25519.PrivateKey) strin
 	t := r.t
 	t.Helper()
 	store := kv.NewMem(nil)
+	activateIdentity(t, store)
 	svc := service.New(store, service.Options{TokenKey: tokenKey, TrustDomain: rootUblkTD})
 	ctx, cancel := context.WithCancel(context.Background())
 	svc.StartCreateRecovery(ctx)

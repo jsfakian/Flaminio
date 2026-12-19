@@ -145,7 +145,7 @@ logged() {
     fi
 }
 
-meta_flags='^--server 10\.77\.0\.1:7400 --cert /etc/flaminio/pki/agent\.crt --key /etc/flaminio/pki/agent\.key --ca /etc/flaminio/pki/ca\.crt'
+meta_flags='^--server 10\.77\.0\.1:7400 --cert /etc/flaminio/pki/io\.crt --key /etc/flaminio/pki/io\.key --ca /etc/flaminio/pki/ca\.crt'
 
 # node.sh detach and delete: one line on stdout, distinct exits.
 fresh && echo "ok detached v" >"$s/answers" && guest node.sh detach && want "detach" 0 detached

@@ -137,6 +137,10 @@ pub fn main(cmd: &str, args: &[String]) -> Result<(), String> {
     let dev = open_device(&device, buffered)?;
     format_if_asked(&dev, &device, format, force)?;
     let store = Store::open(dev, StoreConfig::default()).map_err(|e| format!("open store: {e}"))?;
+    if store.superblock().disk_uuid.is_nil() {
+        return Err("opened store has a nil disk UUID".into());
+    }
+    eprintln!("flaminio-io: opened store {}", store.superblock().disk_uuid);
     match cmd {
         "replica" => {
             if listen.is_empty() {

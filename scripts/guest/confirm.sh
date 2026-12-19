@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The node-side steps of `lab.sh vol-confirm` (docs/issues/14, S7), which runs them in order:
 # confirming a volume's deletion for a data node without a sweep (fl-c), by hand, as the node's
-# agent. Never run them otherwise.
+# IO. Never run them otherwise.
 # Usage: confirm.sh check | delete | confirm
 #   VOLUME, NODE (this node), META (a metadata service, address:port), TRUST_DOMAIN; META_BIN,
 #   AGENT_BIN and DISK_TOOL override the paths of flaminio-meta, flaminio-agent and
@@ -26,10 +26,10 @@ if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
 fi
 unit=flaminio-node
 
-# flaminio-meta's client, as this node's agent.
+# flaminio-meta's client, as this node's IO.
 meta() {
     local p=/etc/flaminio/pki
-    sudo "$meta_bin" --server "$META" --cert $p/agent.crt --key $p/agent.key --ca $p/ca.crt "$@"
+    sudo "$meta_bin" --server "$META" --cert $p/io.crt --key $p/io.key --ca $p/ca.crt "$@"
 }
 
 # Exactly one confirmer per node: a node with a sweep confirms by itself.

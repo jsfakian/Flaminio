@@ -268,6 +268,7 @@ impl Runtime {
             || !entry.live.load(Ordering::SeqCst)
             || !proof.matches_target(volume, &entry.proof.claims().node, entry.proof.claims().epoch)
             || proof.claims().first_epoch != entry.proof.claims().first_epoch
+            || proof.claims().legacy_incarnation != entry.proof.claims().legacy_incarnation
             // Reserved recovery can reissue credentials for this same operation lifetime.
             || (authority.operation().is_none() && entry.proof.capability() != proof.capability())
         {
@@ -307,11 +308,17 @@ impl Runtime {
         let claims = proof.claims();
         if claims.volume != volume
             || claims.node != self.node_name
-            || claims.first_epoch == 0
             || !authority.matches_proof(&proof)
+            || (claims.first_epoch == 0 && claims.legacy_incarnation == [0; 16])
+            || (claims.first_epoch != 0 && claims.legacy_incarnation != [0; 16])
         {
             return Err(format!(
                 "{volume}: handoff volume, node or FirstEpoch mismatch"
+            ));
+        }
+        if authority.purpose() == Purpose::Initialization && claims.first_epoch == 0 {
+            return Err(format!(
+                "{volume}: FirstEpoch 0 cannot start a fresh filesystem initialization"
             ));
         }
         let mut registry = self.registry.lock().expect("registry");
@@ -506,8 +513,27 @@ impl Runtime {
                 "error: {volume}: private initialization requires exact operation status"
             );
         }
+        if entry.proof.claims().first_epoch == 0 {
+            return format!("error: {volume}: FirstEpoch 0 requires device-info-v2");
+        }
         let data = entry.data.lock().expect("entry");
         match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    pub(crate) fn device_info_v2(&self, volume: &str) -> String {
+        let r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume) else {
+            return "ok none".into();
+        };
+        if entry.authority.purpose() == Purpose::Initialization {
+            return format!(
+                "error: {volume}: private initialization requires exact operation status"
+            );
+        }
+        let data = entry.data.lock().expect("entry");
+        match self.identity_fields_v2(entry, &data) {
             Ok(fields) => format!("ok {fields}"),
             Err(error) => format!("error: {error}"),
         }
@@ -532,12 +558,40 @@ impl Runtime {
         if entry.authority.operation() != Some(operation) || entry.authority.purpose() != purpose {
             return format!("error: {volume}: stale attachment operation or purpose");
         }
+        if purpose == Purpose::Normal && entry.proof.claims().first_epoch == 0 {
+            return format!("error: {volume}: FirstEpoch 0 requires attachment-status-v2");
+        }
         let data = entry.data.lock().expect("entry");
         let epoch = entry.proof.claims().epoch;
         if data.state == State::Starting {
             return format!("ok starting {operation} {epoch}");
         }
         match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok bound {operation} {epoch} {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    pub(crate) fn operation_status_v2(&self, volume: &str, operation: &str) -> String {
+        if !crate::epochs::valid_volume(volume)
+            || !flaminio_repl::initialization::valid_operation(operation)
+        {
+            return "error: invalid attachment operation".into();
+        }
+        let r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume) else {
+            return "ok none".into();
+        };
+        if entry.authority.operation() != Some(operation)
+            || entry.authority.purpose() != Purpose::Normal
+        {
+            return format!("error: {volume}: stale attachment operation or purpose");
+        }
+        let data = entry.data.lock().expect("entry");
+        let epoch = entry.proof.claims().epoch;
+        if data.state == State::Starting {
+            return format!("ok starting {operation} {epoch}");
+        }
+        match self.identity_fields_v2(entry, &data) {
             Ok(fields) => format!("ok bound {operation} {epoch} {fields}"),
             Err(error) => format!("error: {error}"),
         }
@@ -560,9 +614,69 @@ impl Runtime {
         }
         Ok(fields)
     }
+    fn identity_fields_v2(&self, entry: &Entry, data: &EntryData) -> Result<String, String> {
+        let claims = entry.proof.claims();
+        let lid = if claims.first_epoch == 0 {
+            if claims.legacy_incarnation == [0; 16] {
+                return Err(format!(
+                    "{}: FirstEpoch 0 requires a nonzero LID",
+                    entry.volume
+                ));
+            }
+            flaminio_io::text::format_lid(claims.legacy_incarnation)
+        } else {
+            "-".into()
+        };
+        let mut fields = format!(
+            "{} {} {} {} {} {} {}",
+            entry.volume,
+            data.state.name(),
+            self.boot,
+            self.instance,
+            entry.generation,
+            claims.first_epoch,
+            lid,
+        );
+        if data.state != State::Starting {
+            let (Some(id), Some(held)) = (data.id, data.held.as_ref()) else {
+                return Err(format!("{}: device identity unavailable", entry.volume));
+            };
+            fields.push_str(&format!(" /dev/ublkb{id} {} {}", held.rdev, held.diskseq));
+        }
+        Ok(fields)
+    }
     /// Capture and compare under registry -> entry; the waiter holds this Arc, never a later V.
     pub(crate) fn detach(&self, volume: &str, identity: Option<&Identity>) -> String {
         self.detach_within(volume, identity, Duration::from_secs(30))
+    }
+    pub(crate) fn detach_v2(
+        &self,
+        volume: &str,
+        identity: &flaminio_io::text::IdentityV2,
+    ) -> String {
+        {
+            let registry = self.registry.lock().expect("registry");
+            if let Some(entry) = registry.entries.get(volume) {
+                let claims = entry.proof.claims();
+                let lid_ok = if claims.first_epoch == 0 {
+                    identity.lid == Some(claims.legacy_incarnation)
+                } else {
+                    identity.lid.is_none()
+                };
+                if claims.first_epoch != identity.first_epoch || !lid_ok {
+                    return format!("error: {volume}: identity: stale attachment");
+                }
+            }
+        }
+        let v1 = Identity {
+            boot: identity.boot.clone(),
+            instance: identity.instance,
+            generation: identity.generation,
+            first_epoch: identity.first_epoch,
+            rdev: identity.rdev,
+            diskseq: identity.diskseq,
+        };
+        self.detach_within(volume, Some(&v1), Duration::from_secs(30))
     }
     fn detach_within(&self, volume: &str, identity: Option<&Identity>, within: Duration) -> String {
         let (entry, already_stopped, held) = {
@@ -575,6 +689,12 @@ impl Runtime {
                 };
             };
             let mut data = entry.data.lock().expect("entry");
+            if identity.is_some()
+                && entry.proof.claims().first_epoch == 0
+                && identity.is_some_and(|id| id.first_epoch != 0)
+            {
+                return format!("error: {volume}: FirstEpoch 0 requires detach-device-v2");
+            }
             if let Some(expected) = identity
                 && !identity_matches(expected, self, &entry, &data)
             {
@@ -875,6 +995,7 @@ fn identity_matches(
         && identity.instance == runtime.instance
         && identity.generation == entry.generation
         && identity.first_epoch == entry.proof.claims().first_epoch
+        && (identity.first_epoch != 0 || entry.proof.claims().legacy_incarnation != [0; 16])
         && data
             .held
             .as_ref()

@@ -51,6 +51,11 @@ pub enum Call {
     FinishReplicaGrant(pb::FinishReplicaGrantRequest),
     CancelReplicaGrant(pb::CancelReplicaGrantRequest),
     CompleteInitialReplicas(pb::CompleteInitialReplicasRequest),
+    ReadIdentityVolumePage(pb::ReadIdentityVolumePageRequest),
+    AttachIdentityVolume(pb::AttachIdentityVolumeRequest),
+    ObserveEnrollmentStore(pb::ObserveEnrollmentStoreRequest),
+    ListTombstones(pb::ListTombstonesRequest),
+    ConfirmDeletion(pb::ConfirmDeletionRequest),
 }
 
 impl Call {
@@ -82,6 +87,11 @@ pub enum Answer {
     FinishReplicaGrant(pb::FinishReplicaGrantResponse),
     CancelReplicaGrant(pb::CancelReplicaGrantResponse),
     CompleteInitialReplicas(pb::CompleteInitialReplicasResponse),
+    ReadIdentityVolumePage(pb::ReadIdentityVolumePageResponse),
+    AttachIdentityVolume(pb::AttachIdentityVolumeResponse),
+    ObserveEnrollmentStore(pb::ObserveEnrollmentStoreResponse),
+    ListTombstones(pb::ListTombstonesResponse),
+    ConfirmDeletion(pb::ConfirmDeletionResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
         code: tonic::Code,
@@ -343,6 +353,21 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::CompleteInitialReplicas(r) => unary(ch, "CompleteInitialReplicas", r)
             .await
             .map(Answer::CompleteInitialReplicas),
+        Call::ReadIdentityVolumePage(r) => unary(ch, "ReadIdentityVolumePage", r)
+            .await
+            .map(Answer::ReadIdentityVolumePage),
+        Call::AttachIdentityVolume(r) => unary(ch, "AttachIdentityVolume", r)
+            .await
+            .map(Answer::AttachIdentityVolume),
+        Call::ObserveEnrollmentStore(r) => unary(ch, "ObserveEnrollmentStore", r)
+            .await
+            .map(Answer::ObserveEnrollmentStore),
+        Call::ListTombstones(r) => unary(ch, "ListTombstones", r)
+            .await
+            .map(Answer::ListTombstones),
+        Call::ConfirmDeletion(r) => unary(ch, "ConfirmDeletion", r)
+            .await
+            .map(Answer::ConfirmDeletion),
     };
     r.unwrap_or_else(|s| Answer::Failed {
         code: s.code(),

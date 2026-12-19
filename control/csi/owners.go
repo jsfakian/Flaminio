@@ -136,36 +136,38 @@ type readonlyDevice struct {
 // readonly_device appears only on a readonly block publication; every other record
 // encodes as it did before the field existed, and an older reader refuses it (R15).
 type ownerRecord struct {
-	Schema           uint32           `json:"schema"`
-	Path             string           `json:"path"`
-	Kind             volumePathKind   `json:"kind"`
-	Volume           string           `json:"volume"`
-	Stage            string           `json:"stage"`
-	Capability       ownerCapability  `json:"capability"`
-	Readonly         bool             `json:"readonly"`
-	Phase            ownerPhase       `json:"phase"`
-	Created          bool             `json:"created"`
-	LeafDev          string           `json:"leaf_dev"`
-	LeafIno          uint64           `json:"leaf_ino"`
-	FirstEpoch       uint64           `json:"first_epoch"`
-	DaemonInstance   *uint64          `json:"daemon_instance"`
-	AttachGeneration *uint64          `json:"attach_generation"`
-	BootID           string           `json:"boot_id"`
-	MountNamespace   mountNamespace   `json:"mount_namespace"`
-	DevicePath       *string          `json:"device_path"`
-	DeviceRdev       *string          `json:"device_rdev"`
-	DeviceDiskseq    *uint64          `json:"device_diskseq"`
-	MountID          uint64           `json:"mount_id"`
-	MountRoot        string           `json:"mount_root"`
-	MountFS          string           `json:"mount_fs"`
-	MountOptions     []string         `json:"mount_options"`
-	SuperOptions     []string         `json:"super_options"`
-	SourceIno        uint64           `json:"source_ino"`
-	Operation        string           `json:"operation"`
-	AuthorityEpoch   uint64           `json:"authority_epoch"`
-	TargetNonce      stateNonce       `json:"target_nonce"`
-	Purpose          operationPurpose `json:"purpose"`
-	ReadonlyDevice   *readonlyDevice  `json:"readonly_device,omitempty"`
+	Schema            uint32           `json:"schema"`
+	Path              string           `json:"path"`
+	Kind              volumePathKind   `json:"kind"`
+	Volume            string           `json:"volume"`
+	Stage             string           `json:"stage"`
+	Capability        ownerCapability  `json:"capability"`
+	Readonly          bool             `json:"readonly"`
+	Phase             ownerPhase       `json:"phase"`
+	Created           bool             `json:"created"`
+	LeafDev           string           `json:"leaf_dev"`
+	LeafIno           uint64           `json:"leaf_ino"`
+	FirstEpoch        uint64           `json:"first_epoch"`
+	DaemonInstance    *uint64          `json:"daemon_instance"`
+	AttachGeneration  *uint64          `json:"attach_generation"`
+	BootID            string           `json:"boot_id"`
+	MountNamespace    mountNamespace   `json:"mount_namespace"`
+	DevicePath        *string          `json:"device_path"`
+	DeviceRdev        *string          `json:"device_rdev"`
+	DeviceDiskseq     *uint64          `json:"device_diskseq"`
+	MountID           uint64           `json:"mount_id"`
+	MountRoot         string           `json:"mount_root"`
+	MountFS           string           `json:"mount_fs"`
+	MountOptions      []string         `json:"mount_options"`
+	SuperOptions      []string         `json:"super_options"`
+	SourceIno         uint64           `json:"source_ino"`
+	Operation         string           `json:"operation"`
+	AuthorityEpoch    uint64           `json:"authority_epoch"`
+	TargetNonce       stateNonce       `json:"target_nonce"`
+	Purpose           operationPurpose `json:"purpose"`
+	IdentityProfile   string           `json:"identity_profile,omitempty"`
+	LegacyIncarnation *string          `json:"legacy_incarnation,omitempty"`
+	ReadonlyDevice    *readonlyDevice  `json:"readonly_device,omitempty"`
 }
 
 // incarnationProfile is a corroborating per-incarnation cache. Its progress only
@@ -295,6 +297,13 @@ func (c ownerCapability) validate(readonly bool) error {
 
 func (r ownerRecord) block() bool { return r.Capability.AccessType == "block" }
 
+func sameLegacyIncarnationPtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
 func (r ownerRecord) bound() bool {
 	return r.DaemonInstance != nil || r.AttachGeneration != nil || r.DevicePath != nil || r.DeviceRdev != nil || r.DeviceDiskseq != nil
 }
@@ -310,7 +319,7 @@ func validAuthority(firstEpoch, epoch uint64, nonce stateNonce) bool {
 }
 
 func (r ownerRecord) validate() error {
-	if r.Schema != stateSchema {
+	if r.Schema != stateSchema && r.Schema != 2 {
 		return errors.New("unsupported owner schema")
 	}
 	if err := canonicalCSIPath(r.Path); err != nil {
@@ -344,8 +353,16 @@ func (r ownerRecord) validate() error {
 	if (leaf == deviceNumber{}) != (r.LeafIno == 0) || r.Created && r.LeafIno == 0 {
 		return errors.New("leaf evidence is partial, or a created leaf lacks it")
 	}
-	if r.FirstEpoch == 0 || !canonicalBootUUID(r.BootID) || r.MountNamespace.Device == 0 || r.MountNamespace.Inode == 0 {
-		return errors.New("owner requires FirstEpoch, boot identity and mount namespace")
+	if r.Schema == 1 && (r.FirstEpoch == 0 || r.IdentityProfile != "" || r.LegacyIncarnation != nil) {
+		return errors.New("schema1 owner requires a positive FirstEpoch and no legacy identity fields")
+	}
+	if r.Schema == 2 {
+		if r.FirstEpoch != 0 || r.IdentityProfile != "legacy-lid-v1" || r.LegacyIncarnation == nil || !canonicalBootUUID(*r.LegacyIncarnation) || r.Purpose != purposeNormal {
+			return errors.New("schema2 owner requires FirstEpoch 0, legacy-lid-v1, a nonzero LID and normal purpose")
+		}
+	}
+	if !canonicalBootUUID(r.BootID) || r.MountNamespace.Device == 0 || r.MountNamespace.Inode == 0 {
+		return errors.New("owner requires boot identity and mount namespace")
 	}
 	tuple := r.DaemonInstance != nil && r.AttachGeneration != nil && r.DevicePath != nil && r.DeviceRdev != nil && r.DeviceDiskseq != nil
 	if r.bound() && !tuple || tuple != (r.Phase != phaseReservedUnbound) {
@@ -595,6 +612,7 @@ func checkOwnerSuccessor(prev, next ownerRecord, bootID string, ns mountNamespac
 	switch {
 	case prev.Schema != next.Schema, prev.Path != next.Path, prev.Kind != next.Kind, prev.Volume != next.Volume, prev.Stage != next.Stage,
 		prev.Readonly != next.Readonly, prev.FirstEpoch != next.FirstEpoch, prev.BootID != next.BootID,
+		prev.IdentityProfile != next.IdentityProfile, !sameLegacyIncarnationPtr(prev.LegacyIncarnation, next.LegacyIncarnation),
 		prev.Capability.AccessType != next.Capability.AccessType, prev.Capability.AccessMode != next.Capability.AccessMode,
 		prev.Capability.FSType != next.Capability.FSType, !slices.Equal(prev.Capability.Flags, next.Capability.Flags):
 		return errors.New("owner identity is immutable")

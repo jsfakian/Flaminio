@@ -144,3 +144,30 @@ not new approvals. These corrections remain unapproved.
   queue behind reconciliation Settle and breaks held-group staging. The mark still starts
   Hello; `Attached` is published only after the local MEMBER session is Ready and that
   reconciliation is flushed.
+
+## Settled during U7 implementation
+
+- **Identity GetVolume omits legacy replica names:** budgets.md requires identity-enabled
+  responses to omit every legacy node projection. After activation, GetVolume therefore
+  returns `replica_refs`/`isr_refs` and empty `replicas`/`isr`. U6 left the engine reading
+  only the legacy name arrays, so a U7 attach cannot start a target. The engine now takes
+  membership from exact refs when `identity_schema=2`, and still accepts the legacy arrays
+  on pre-activation and test fixtures.
+- **Paged attach is assembled before the target starts:** GetVolume/Attach refuse
+  `paged_legacy` volumes. U7 CSI and the daemon therefore use AttachIdentityVolume and
+  ReadIdentityVolumePage, discard a conflicted candidate, and obtain a fresh Attach epoch.
+- **FE0 handoff verifies FLCTv3:** local-target-contract keeps unchanged FLCH134 over the
+  exact FLCTv3 hash. The previous strict handoff refused every first_epoch 0 token, which
+  would make proven FE0 attach impossible. Verification now accepts FLCTv3 with a nonzero
+  LID and still refuses first_epoch 0 without that profile.
+- **Proven FE0 Prepare/Attach use the enrolled LID:** #79 use snapshots treated FirstEpoch 0
+  as an unavailable incarnation, and PrepareVolumeUse rejected a zero first epoch. That
+  blocked local-target-contract's FE0 Prepare/normal Attach. Use snapshots now admit
+  FirstEpoch 0; Prepare and Attach still require the enrolled nonzero LID and still refuse
+  FE0 fresh-filesystem initialization.
+- **Identity cleanup is own-node IO or administrator:** contracts.md refuses agent
+  ListTombstones/ConfirmDeletion and node-only requests after activation. The CSI node
+  plugin authenticates as agent, so it cannot sweep. Own-node IO lists the opened
+  ReplicaRef, deletes local replicas, and confirms with the listed revisions. Administrator
+  CLI lists with generation 0; confirm uses own-node IO or administrator and the current
+  observed generation.

@@ -215,6 +215,9 @@ fn format(args: &[String]) -> Result<()> {
     write_all(&file, plan.metadata.iter().map(|(o, p)| (*o, &p[..])))?;
     write_all(&file, plan.superblocks.iter().map(|(o, p)| (*o, &p[..])))?;
 
+    if plan.superblock.disk_uuid.is_nil() {
+        return Err("format produced a nil disk UUID".into());
+    }
     println!("formatted {path}");
     print_superblock(&plan.superblock, SuperblockCopy::A);
     Ok(())
@@ -262,6 +265,9 @@ fn inspect(args: &[String]) -> Result<()> {
     let mut file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let size = device_size(&mut file)?;
     let (sb, copy) = read_superblock(&file, size)?;
+    if sb.disk_uuid.is_nil() {
+        return Err("disk UUID is nil".into());
+    }
     print_superblock(&sb, copy);
     if sb.requires_read_only() {
         println!("  note            unknown ro_compat features: read-only");

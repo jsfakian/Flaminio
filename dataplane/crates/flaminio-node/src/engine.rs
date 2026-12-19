@@ -397,7 +397,17 @@ fn validate_use(volume: &pb::Volume, first_epoch: u64) -> Result<&pb::Initializa
     let state = volume.initialization.as_ref().ok_or_else(invalid)?;
     let effective = Profile::try_from(state.effective_profile).map_err(|_| invalid())?;
     let phase = Phase::try_from(state.state).map_err(|_| invalid())?;
-    if first_epoch == 0 || state.first_epoch != first_epoch || first_epoch > volume.epoch {
+    if state.first_epoch != first_epoch || first_epoch > volume.epoch {
+        return Err(invalid());
+    }
+    if first_epoch == 0 {
+        if volume.legacy_incarnation.len() != 16
+            || volume.legacy_incarnation.iter().all(|&b| b == 0)
+            || volume.identity_schema != 2
+        {
+            return Err("FirstEpoch 0 requires the enrolled legacy incarnation profile".into());
+        }
+    } else if !volume.legacy_incarnation.is_empty() {
         return Err(invalid());
     }
     let history = !state.operation.is_empty() || !state.node.is_empty() || state.epoch != 0;
@@ -408,9 +418,12 @@ fn validate_use(volume: &pb::Volume, first_epoch: u64) -> Result<&pb::Initializa
     let valid = match phase {
         Phase::Unknown => effective == Profile::Unknown && !history,
         Phase::SealedRaw => effective == Profile::Raw && !history,
-        Phase::FreshFs => effective == Profile::Ext4 && desired == Profile::Ext4 && !history,
+        Phase::FreshFs => {
+            first_epoch != 0 && effective == Profile::Ext4 && desired == Profile::Ext4 && !history
+        }
         Phase::Reserved | Phase::Started => {
-            effective == Profile::Ext4
+            first_epoch != 0
+                && effective == Profile::Ext4
                 && desired == Profile::Ext4
                 && valid_history
                 && state.node == volume.target
@@ -690,6 +703,11 @@ struct TargetRt {
     /// The volume's first epoch, from the token: the local replica's session carries it, as a
     /// remote one's token does (docs/issues/30, S6).
     first_epoch: u64,
+    /// Signed FE0 LID from the verified token; zero when first_epoch is positive.
+    legacy_incarnation: [u8; 16],
+    /// Refresh uses ReadIdentityVolumePage when GetVolume refuses a paged volume.
+    paged: bool,
+    page: Option<PageAssembly>,
     size: u64,
     chunk_size: u64,
     replica_count: usize,
@@ -721,12 +739,14 @@ impl TargetRt {
     }
 
     fn chunk_meta(&mut self, c: &pb::ChunkMeta) -> ChunkMeta {
+        let (replicas, isr, moving_from, moving_to) = chunk_membership(c)
+            .unwrap_or_else(|| (Vec::new(), Vec::new(), String::new(), String::new()));
         ChunkMeta {
-            replicas: c.replicas.iter().map(|r| self.node_id(r)).collect(),
-            isr: c.isr.iter().map(|r| self.node_id(r)).collect(),
+            replicas: replicas.iter().map(|r| self.node_id(r)).collect(),
+            isr: isr.iter().map(|r| self.node_id(r)).collect(),
             isr_ver: c.isr_ver,
-            moving: (!c.moving_from.is_empty())
-                .then(|| (self.node_id(&c.moving_from), self.node_id(&c.moving_to))),
+            moving: (!moving_from.is_empty())
+                .then(|| (self.node_id(&moving_from), self.node_id(&moving_to))),
         }
     }
 
@@ -737,9 +757,12 @@ impl TargetRt {
         }
         let mut added = BTreeSet::new();
         for c in chunks {
-            for name in c.replicas.iter().chain([&c.moving_from, &c.moving_to]) {
+            let Some((replicas, _, moving_from, moving_to)) = chunk_membership(c) else {
+                return false;
+            };
+            for name in replicas.iter().chain([&moving_from, &moving_to]) {
                 if !name.is_empty() && !self.nodes.contains(name) {
-                    added.insert(name);
+                    added.insert(name.clone());
                 }
             }
         }
@@ -771,8 +794,10 @@ impl TargetRt {
             self.view.chunks[i] = meta;
         } else if new.isr_ver == version {
             // A requested move has no ISR version of its own.
-            let moving = (!new.moving_from.is_empty())
-                .then(|| (self.node_id(&new.moving_from), self.node_id(&new.moving_to)));
+            let (_, _, moving_from, moving_to) = chunk_membership(new)
+                .unwrap_or_else(|| (Vec::new(), Vec::new(), String::new(), String::new()));
+            let moving = (!moving_from.is_empty())
+                .then(|| (self.node_id(&moving_from), self.node_id(&moving_to)));
             self.view.chunks[i].moving = moving;
         }
     }
@@ -794,11 +819,149 @@ fn valid_node_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+fn volume_lid(v: &pb::Volume) -> [u8; 16] {
+    let mut lid = [0; 16];
+    if v.first_epoch == 0 && v.legacy_incarnation.len() == 16 {
+        lid.copy_from_slice(&v.legacy_incarnation);
+    }
+    lid
+}
+
+fn page_request(
+    volume: &str,
+    first_epoch: u64,
+    lid: &[u8],
+    next_chunk: u32,
+    header_revision: i64,
+    gate_revision: i64,
+) -> pb::ReadIdentityVolumePageRequest {
+    pb::ReadIdentityVolumePageRequest {
+        volume: volume.to_string(),
+        first_epoch,
+        next_chunk,
+        limit: 128,
+        expected_header_revision: header_revision,
+        expected_replica_gate_revision: gate_revision,
+        accepted_encryption_profile: String::new(),
+        accepted_snapshot_profile: String::new(),
+        accepted_dr_profile: String::new(),
+        legacy_incarnation: lid.to_vec(),
+    }
+}
+
+fn apply_page(
+    page: &mut PageAssembly,
+    r: pb::ReadIdentityVolumePageResponse,
+) -> Result<bool, String> {
+    let header = r.header.ok_or("paged volume page has no header")?;
+    if header.id != page.header.id && !page.header.id.is_empty() {
+        return Err("paged volume page names another volume".into());
+    }
+    if page.chunks.is_empty() {
+        if header.first_epoch != page.first_epoch || header.legacy_incarnation != page.lid {
+            return Err("paged volume page predicates changed".into());
+        }
+        page.header = header;
+        page.header_revision = r.header_revision;
+        page.gate_revision = r.replica_gate_revision;
+    } else if header.first_epoch != page.first_epoch
+        || header.legacy_incarnation != page.lid
+        || r.header_revision != page.header_revision
+        || r.replica_gate_revision != page.gate_revision
+    {
+        return Err("paged volume page predicates changed".into());
+    }
+    if r.header_revision == 0 || r.replica_gate_revision == 0 {
+        return Err("paged volume page has no committed revisions".into());
+    }
+    for row in r.chunks {
+        if row.index as usize != page.chunks.len() {
+            return Err("paged volume page is not contiguous".into());
+        }
+        let chunk = row.chunk.ok_or("paged volume page has an empty chunk")?;
+        page.chunks.push(chunk);
+    }
+    page.next_chunk = r.next_chunk;
+    if r.complete {
+        if page.chunks.len() != page.header.chunks.len() && !page.header.chunks.is_empty() {
+            return Err("paged volume page count does not match its header".into());
+        }
+        page.header.chunks = page.chunks.clone();
+        page.header.paged_legacy = true;
+        Ok(true)
+    } else if r.next_chunk as usize != page.chunks.len() {
+        Err("paged volume next chunk does not follow the assembled rows".into())
+    } else {
+        Ok(false)
+    }
+}
+
+fn valid_store_uuid(uuid: &str) -> bool {
+    uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+        && uuid.bytes().any(|b| b != b'0' && b != b'-')
+}
+
+fn chunk_membership(c: &pb::ChunkMeta) -> Option<(Vec<String>, Vec<String>, String, String)> {
+    if c.identity_schema == 2 || !c.replica_refs.is_empty() {
+        if !c.replicas.is_empty()
+            || !c.isr.is_empty()
+            || !c.moving_from.is_empty()
+            || !c.moving_to.is_empty()
+        {
+            return None;
+        }
+        let names = |refs: &[pb::ReplicaRef]| -> Option<Vec<String>> {
+            let mut out = Vec::with_capacity(refs.len());
+            for r in refs {
+                if !valid_node_name(&r.node) || !valid_store_uuid(&r.device_uuid) {
+                    return None;
+                }
+                if out.contains(&r.node) {
+                    return None;
+                }
+                out.push(r.node.clone());
+            }
+            Some(out)
+        };
+        let replicas = names(&c.replica_refs)?;
+        let isr = names(&c.isr_refs)?;
+        let (from, to) = match (&c.moving_from_ref, &c.moving_to_ref) {
+            (None, None) => (String::new(), String::new()),
+            (Some(a), Some(b))
+                if valid_node_name(&a.node)
+                    && valid_store_uuid(&a.device_uuid)
+                    && valid_node_name(&b.node)
+                    && valid_store_uuid(&b.device_uuid) =>
+            {
+                (a.node.clone(), b.node.clone())
+            }
+            _ => return None,
+        };
+        Some((replicas, isr, from, to))
+    } else {
+        Some((
+            c.replicas.clone(),
+            c.isr.clone(),
+            c.moving_from.clone(),
+            c.moving_to.clone(),
+        ))
+    }
+}
+
 fn valid_chunk_membership(chunks: &[pb::ChunkMeta], replica_count: usize, min_isr: usize) -> bool {
     chunks.len() <= geometry::MAX_CHUNKS as usize
         && chunks.iter().all(|c| {
-            let replicas = &c.replicas;
-            let moving = !c.moving_from.is_empty() || !c.moving_to.is_empty();
+            let Some((replicas, isr, moving_from, moving_to)) = chunk_membership(c) else {
+                return false;
+            };
+            let moving = !moving_from.is_empty() || !moving_to.is_empty();
             let unique = |names: &[String]| {
                 names
                     .iter()
@@ -807,17 +970,17 @@ fn valid_chunk_membership(chunks: &[pb::ChunkMeta], replica_count: usize, min_is
             };
             replicas.len() >= replica_count
                 && replicas.len() <= replica_count + usize::from(moving)
-                && unique(replicas)
-                && c.isr.len() >= min_isr
-                && c.isr.len() <= replicas.len()
-                && unique(&c.isr)
-                && c.isr.iter().all(|n| replicas.contains(n))
+                && unique(&replicas)
+                && isr.len() >= min_isr
+                && isr.len() <= replicas.len()
+                && unique(&isr)
+                && isr.iter().all(|n| replicas.contains(n))
                 && (!moving
-                    || (valid_node_name(&c.moving_from)
-                        && valid_node_name(&c.moving_to)
-                        && c.moving_from != c.moving_to
-                        && replicas.contains(&c.moving_from)
-                        && (replicas.contains(&c.moving_to)
+                    || (valid_node_name(&moving_from)
+                        && valid_node_name(&moving_to)
+                        && moving_from != moving_to
+                        && replicas.contains(&moving_from)
+                        && (replicas.contains(&moving_to)
                             == (replicas.len() == replica_count + 1))))
         })
 }
@@ -828,6 +991,12 @@ fn validate_volume(volume: &str, v: &pb::Volume) -> Result<Geometry, String> {
         .map_err(|e| format!("unsupported volume geometry: {e}"))?;
     if v.id != volume || !valid_node_name(&v.id) || !valid_node_name(&v.target) {
         return Err("invalid volume or target identity in metadata".into());
+    }
+    if v.identity_schema != 0 && v.identity_schema != 2 {
+        return Err("unsupported identity schema".into());
+    }
+    if v.identity_schema == 2 && v.first_epoch == 0 && v.legacy_incarnation.len() != 16 {
+        return Err("FirstEpoch 0 requires the enrolled legacy incarnation".into());
     }
     if v.chunks.len() != shape.chunks as usize {
         return Err("volume chunk-record count does not match its geometry".into());
@@ -857,6 +1026,17 @@ struct Attaching {
     authority: AttachmentAuthority,
     volume: Option<pb::Volume>,
     nodes: Option<Vec<pb::Node>>,
+    page: Option<PageAssembly>,
+}
+
+struct PageAssembly {
+    header: pb::Volume,
+    chunks: Vec<pb::ChunkMeta>,
+    header_revision: i64,
+    gate_revision: i64,
+    next_chunk: u32,
+    first_epoch: u64,
+    lid: Vec<u8>,
 }
 
 /// How long after a failed registration it is sent again.
@@ -919,6 +1099,17 @@ enum MetaWait {
         id: BootstrapId,
         action: u64,
     },
+    AttachPage {
+        volume: String,
+        attempt: u64,
+    },
+    RefreshPage {
+        volume: String,
+        generation: u64,
+        sm_req: u64,
+    },
+    ListTombstones,
+    ConfirmDeletion,
 }
 
 enum HelloSink {
@@ -1032,6 +1223,9 @@ pub struct Engine<D: BlockDevice> {
     draining: bool,
     pending_drain: std::collections::BTreeSet<String>,
     next_heartbeat: Instant,
+    next_tombstone: Instant,
+    tombstone_cursor: Vec<u8>,
+    tombstone_busy: bool,
     /// Whether the metadata service has this node's registration.
     registration: Registration,
     /// Successful registrations so far: a heartbeat's NotFound counts only if no registration
@@ -1046,7 +1240,10 @@ struct Deleting {
     volume: String,
     work: crate::replica::Deletion,
     reply: DeleteReply,
+    confirm: Option<pb::Tombstone>,
 }
+
+const TOMBSTONE_SWEEP: Duration = Duration::from_secs(5);
 
 // 16,384 chunks (4 TiB at 256 MiB/chunk) take 64 deletion commits at the default
 // journal budget. Each turn releases the engine between commits; disk timing is qualified
@@ -1115,6 +1312,9 @@ impl<D: BlockDevice> Engine<D> {
             draining: false,
             pending_drain: std::collections::BTreeSet::new(),
             next_heartbeat: now,
+            next_tombstone: now,
+            tombstone_cursor: Vec::new(),
+            tombstone_busy: false,
             deaf_until: None,
             registration: Registration::Needed,
             registrations: 0,
@@ -1209,6 +1409,7 @@ impl<D: BlockDevice> Engine<D> {
             || !proof.is_current(&self.nonce, authority.purpose())
             || !proof.matches_target(volume, &self.cfg.node, rt.view.epoch)
             || proof.claims().first_epoch != rt.first_epoch
+            || proof.claims().legacy_incarnation != rt.legacy_incarnation
             // An operation retry authorizes only this live lifetime, never a new session.
             || (authority.operation().is_none() && rt.token != proof.capability())
         {
@@ -1509,6 +1710,7 @@ impl<D: BlockDevice> Engine<D> {
                 authority,
                 volume: None,
                 nodes: None,
+                page: None,
             },
         );
         self.meta_call(
@@ -1629,6 +1831,7 @@ impl<D: BlockDevice> Engine<D> {
                                     volume,
                                     work,
                                     reply,
+                                    confirm: None,
                                 })
                             }
                             Err(why) => reply.send(Err(why)),
@@ -1694,6 +1897,7 @@ impl<D: BlockDevice> Engine<D> {
         }
         self.flush_local(now);
         self.delete_turn(now);
+        self.tombstone_turn(now);
         self.fail_store_targets();
     }
 
@@ -1733,9 +1937,91 @@ impl<D: BlockDevice> Engine<D> {
                 self.pending_delete.remove(&deleting.volume);
                 permit.consume();
                 deleting.reply.send(Ok(n));
+                if let Some(tombstone) = deleting.confirm {
+                    self.confirm_tombstone(tombstone);
+                }
             }
             Ok(None) => self.deleting = Some(deleting),
             Err(why) => deleting.reply.send(Err(why)),
+        }
+    }
+
+    fn tombstone_turn(&mut self, now: Instant) {
+        if self.tombstone_busy
+            || self.deleting.is_some()
+            || now < self.next_tombstone
+            || self.service.store_generation() == 0
+        {
+            return;
+        }
+        self.next_tombstone = now + TOMBSTONE_SWEEP;
+        self.tombstone_busy = true;
+        self.meta_call(
+            Call::ListTombstones(pb::ListTombstonesRequest {
+                node: self.cfg.node.clone(),
+                r#ref: Some(pb::ReplicaRef {
+                    node: self.cfg.node.clone(),
+                    device_uuid: self.service.store_uuid(),
+                }),
+                observed_store_generation: self.service.store_generation(),
+                limit: 32,
+                cursor: self.tombstone_cursor.clone(),
+            }),
+            MetaWait::ListTombstones,
+        );
+    }
+
+    fn confirm_tombstone(&mut self, tombstone: pb::Tombstone) {
+        self.tombstone_busy = true;
+        self.meta_call(
+            Call::ConfirmDeletion(pb::ConfirmDeletionRequest {
+                volume: tombstone.volume,
+                node: self.cfg.node.clone(),
+                r#ref: tombstone.r#ref,
+                first_epoch: tombstone.first_epoch,
+                observed_store_generation: self.service.store_generation(),
+                expected_root_revision: tombstone.root_revision,
+                expected_ref_revision: tombstone.ref_revision,
+                deletion_operation: tombstone.deletion_operation,
+                legacy_incarnation: tombstone.legacy_incarnation,
+            }),
+            MetaWait::ConfirmDeletion,
+        );
+    }
+
+    fn start_tombstone_delete(&mut self, now: Instant, tombstone: pb::Tombstone) {
+        let volume = tombstone.volume.clone();
+        if self.targets.contains_key(&volume)
+            || self.attaching.contains_key(&volume)
+            || self.prepared.contains_key(&volume)
+        {
+            self.tombstone_busy = false;
+            return;
+        }
+        if self.deleting.is_some() {
+            self.tombstone_busy = false;
+            return;
+        }
+        self.pending_delete.insert(volume.clone());
+        self.settle_local(now);
+        if !self.admit() {
+            self.tombstone_busy = false;
+            return;
+        }
+        match self.service.begin_delete(&volume) {
+            Ok(work) => {
+                let (reply, _) = mpsc::channel();
+                self.deleting = Some(Deleting {
+                    volume,
+                    work,
+                    reply: reply.into(),
+                    confirm: Some(tombstone),
+                });
+            }
+            Err(why) => {
+                eprintln!("flaminio-node: tombstone delete {volume}: {why}");
+                self.tombstone_busy = false;
+            }
         }
     }
 
@@ -2679,6 +2965,44 @@ impl<D: BlockDevice> Engine<D> {
                             return;
                         }
                     },
+                    (0, Answer::Failed { message, .. }) if message.contains("paged") => {
+                        let Some(a) = self.attaching.get_mut(&volume) else {
+                            return;
+                        };
+                        let first_epoch = a.proof.claims().first_epoch;
+                        let lid = if first_epoch == 0 {
+                            a.proof.claims().legacy_incarnation.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        a.page = Some(PageAssembly {
+                            header: pb::Volume {
+                                id: volume.clone(),
+                                ..Default::default()
+                            },
+                            chunks: Vec::new(),
+                            header_revision: 0,
+                            gate_revision: 0,
+                            next_chunk: 0,
+                            first_epoch,
+                            lid: lid.clone(),
+                        });
+                        self.meta_call(
+                            Call::ReadIdentityVolumePage(page_request(
+                                &volume,
+                                first_epoch,
+                                &lid,
+                                0,
+                                0,
+                                0,
+                            )),
+                            MetaWait::AttachPage {
+                                volume: volume.clone(),
+                                attempt,
+                            },
+                        );
+                        return;
+                    }
                     (1, Answer::ListNodes(r)) => {
                         self.remember_nodes(&r.nodes);
                         let Some(a) = self
@@ -2799,52 +3123,52 @@ impl<D: BlockDevice> Engine<D> {
                     return;
                 };
                 let us = sample.elapsed_us();
-                let Some(rt) = self
+                let Some(_rt) = self
                     .targets
-                    .get_mut(&volume)
+                    .get(&volume)
                     .filter(|rt| rt.generation == generation && rt.sm.accepts_meta_reply(sm_req))
                 else {
                     return;
                 };
                 // Without an answer the target's read times out, and it reads again later.
-                let Answer::GetVolume(r) = answer else { return };
-                let Some(v) = r.volume else { return };
-                if v.epoch > rt.view.epoch {
-                    let mut view = rt.view.clone();
-                    view.epoch = v.epoch;
-                    rt.sm
-                        .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
-                    self.drain(now, &volume);
-                    return;
-                }
-                if !rt.valid_refresh(&volume, &v) {
-                    return;
-                }
-                // Keep the newest view per chunk for Hello's chunk lists: the reply may be
-                // older than what an ISR change already showed.
-                if v.epoch == rt.view.epoch {
-                    for (i, new) in v.chunks.iter().enumerate() {
-                        rt.merge_chunk(i, new);
-                    }
-                }
-                let mut view = rt.view.clone();
-                view.epoch = v.epoch;
-                if rt.missing_addrs() {
+                if let Answer::Failed { message, .. } = &answer
+                    && message.contains("paged")
+                {
+                    let Some(rt) = self.targets.get_mut(&volume) else {
+                        return;
+                    };
+                    rt.paged = true;
+                    let first_epoch = rt.first_epoch;
+                    let lid = if first_epoch == 0 {
+                        rt.legacy_incarnation.to_vec()
+                    } else {
+                        Vec::new()
+                    };
                     self.meta_call(
-                        Call::ListNodes(pb::ListNodesRequest {}),
-                        MetaWait::Nodes {
-                            volume: volume.clone(),
+                        Call::ReadIdentityVolumePage(page_request(
+                            &volume,
+                            first_epoch,
+                            &lid,
+                            0,
+                            0,
+                            0,
+                        )),
+                        MetaWait::RefreshPage {
+                            volume,
                             generation,
+                            sm_req,
                         },
                     );
-                }
-                let Some(rt) = self.targets.get_mut(&volume) else {
                     return;
-                };
-                rt.sm
-                    .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
-                self.close_stale_role_sessions(now, &volume);
-                self.drain(now, &volume);
+                }
+                let Answer::GetVolume(r) = answer else { return };
+                let Some(v) = r.volume else { return };
+                if v.paged_legacy
+                    && let Some(rt) = self.targets.get_mut(&volume)
+                {
+                    rt.paged = true;
+                }
+                self.apply_refresh(now, us, &volume, generation, sm_req, v);
             }
             MetaWait::OwnLifetime => {
                 let Answer::ListNodes(r) = answer else { return };
@@ -2856,12 +3180,214 @@ impl<D: BlockDevice> Engine<D> {
                     self.net.set_store_generation(*generation);
                 }
             }
+            MetaWait::AttachPage { volume, attempt } => {
+                if self
+                    .attaching
+                    .get(&volume)
+                    .is_none_or(|a| a.attempt != attempt)
+                {
+                    return;
+                }
+                let fail = |engine: &mut Self, volume: String, why: String| {
+                    if let Some(a) = engine.attaching.remove(&volume) {
+                        engine.out.push(Output::AttachFailed {
+                            volume,
+                            generation: a.generation,
+                            why,
+                        });
+                    }
+                };
+                match answer {
+                    Answer::ReadIdentityVolumePage(r) => {
+                        let Some(a) = self.attaching.get_mut(&volume) else {
+                            return;
+                        };
+                        let Some(page) = a.page.as_mut() else {
+                            fail(self, volume, "paged attach lost its candidate view".into());
+                            return;
+                        };
+                        match apply_page(page, r) {
+                            Ok(true) => {
+                                a.volume = Some(page.header.clone());
+                                a.page = None;
+                            }
+                            Ok(false) => {
+                                let next = page.next_chunk;
+                                let first_epoch = page.first_epoch;
+                                let lid = page.lid.clone();
+                                let header_revision = page.header_revision;
+                                let gate_revision = page.gate_revision;
+                                self.meta_call(
+                                    Call::ReadIdentityVolumePage(page_request(
+                                        &volume,
+                                        first_epoch,
+                                        &lid,
+                                        next,
+                                        header_revision,
+                                        gate_revision,
+                                    )),
+                                    MetaWait::AttachPage {
+                                        volume: volume.clone(),
+                                        attempt,
+                                    },
+                                );
+                                return;
+                            }
+                            Err(why) => {
+                                fail(self, volume, why);
+                                return;
+                            }
+                        }
+                    }
+                    Answer::Failed { message, .. } => {
+                        fail(self, volume, message);
+                        return;
+                    }
+                    _ => return,
+                }
+                if self.attaching.get(&volume).is_some_and(|a| {
+                    a.attempt == attempt && a.volume.is_some() && a.nodes.is_some()
+                }) {
+                    let a = self.attaching.remove(&volume).expect("attaching");
+                    let generation = a.generation;
+                    match self.prepare_target(now, &volume, a) {
+                        Ok(rt) => {
+                            let epoch = rt.view.epoch;
+                            self.prepared.insert(volume.clone(), rt);
+                            self.out.push(Output::MarkEpoch {
+                                volume: volume.clone(),
+                                generation,
+                                epoch,
+                            })
+                        }
+                        Err(why) => self.out.push(Output::AttachFailed {
+                            volume: volume.clone(),
+                            generation,
+                            why,
+                        }),
+                    }
+                }
+            }
+            MetaWait::RefreshPage {
+                volume,
+                generation,
+                sm_req,
+            } => {
+                let Some(sample) = self.sample() else {
+                    return;
+                };
+                let us = sample.elapsed_us();
+                let Some(rt) = self
+                    .targets
+                    .get_mut(&volume)
+                    .filter(|rt| rt.generation == generation && rt.sm.accepts_meta_reply(sm_req))
+                else {
+                    return;
+                };
+                match answer {
+                    Answer::ReadIdentityVolumePage(r) => {
+                        if rt.page.is_none() {
+                            rt.page = Some(PageAssembly {
+                                header: pb::Volume {
+                                    id: volume.clone(),
+                                    ..Default::default()
+                                },
+                                chunks: Vec::new(),
+                                header_revision: 0,
+                                gate_revision: 0,
+                                next_chunk: 0,
+                                first_epoch: rt.first_epoch,
+                                lid: if rt.first_epoch == 0 {
+                                    rt.legacy_incarnation.to_vec()
+                                } else {
+                                    Vec::new()
+                                },
+                            });
+                        }
+                        let page = rt.page.as_mut().expect("page");
+                        match apply_page(page, r) {
+                            Ok(true) => {
+                                let v = page.header.clone();
+                                rt.page = None;
+                                self.apply_refresh(now, us, &volume, generation, sm_req, v);
+                            }
+                            Ok(false) => {
+                                let next = page.next_chunk;
+                                let first_epoch = page.first_epoch;
+                                let lid = page.lid.clone();
+                                let header_revision = page.header_revision;
+                                let gate_revision = page.gate_revision;
+                                self.meta_call(
+                                    Call::ReadIdentityVolumePage(page_request(
+                                        &volume,
+                                        first_epoch,
+                                        &lid,
+                                        next,
+                                        header_revision,
+                                        gate_revision,
+                                    )),
+                                    MetaWait::RefreshPage {
+                                        volume,
+                                        generation,
+                                        sm_req,
+                                    },
+                                );
+                            }
+                            Err(_) => {
+                                rt.page = None;
+                            }
+                        }
+                    }
+                    _ => {
+                        rt.page = None;
+                    }
+                }
+            }
             MetaWait::OpenGrant { id } => self.on_grant_open(id, answer),
             MetaWait::GrantPage { id } => self.on_grant_page(id, answer),
             MetaWait::FinishGrant { id } => self.on_grant_finish(id, answer),
             MetaWait::CancelGrant { .. } => {}
             MetaWait::CompleteInitial { id, action } => {
                 self.on_initial_complete(id, action, answer)
+            }
+            MetaWait::ListTombstones => {
+                self.tombstone_busy = false;
+                match answer {
+                    Answer::ListTombstones(page) => {
+                        if let Some(tombstone) = page.tombstones.into_iter().find(|t| {
+                            !t.volume.is_empty()
+                                && t.r#ref.as_ref().is_some_and(|r| {
+                                    r.node == self.cfg.node
+                                        && r.device_uuid == self.service.store_uuid()
+                                })
+                                && !self.targets.contains_key(&t.volume)
+                                && !self.attaching.contains_key(&t.volume)
+                                && !self.prepared.contains_key(&t.volume)
+                        }) {
+                            self.start_tombstone_delete(now, tombstone);
+                        } else if page.complete {
+                            self.tombstone_cursor.clear();
+                        } else if !page.next_cursor.is_empty()
+                            && page.next_cursor != self.tombstone_cursor
+                        {
+                            self.tombstone_cursor = page.next_cursor;
+                            self.next_tombstone = now;
+                        } else {
+                            self.tombstone_cursor.clear();
+                        }
+                    }
+                    Answer::Failed { code, message } => {
+                        eprintln!("flaminio-node: tombstone list failed: {code:?}: {message}");
+                        self.tombstone_cursor.clear();
+                    }
+                    _ => self.tombstone_cursor.clear(),
+                }
+            }
+            MetaWait::ConfirmDeletion => {
+                self.tombstone_busy = false;
+                if let Answer::Failed { code, message } = answer {
+                    eprintln!("flaminio-node: tombstone confirm failed: {code:?}: {message}");
+                }
             }
             MetaWait::Nodes { volume, generation } => {
                 if self
@@ -2889,6 +3415,58 @@ impl<D: BlockDevice> Engine<D> {
                 }
             }
         }
+    }
+
+    fn apply_refresh(
+        &mut self,
+        now: Instant,
+        us: u64,
+        volume: &str,
+        generation: u64,
+        sm_req: u64,
+        v: pb::Volume,
+    ) {
+        let Some(rt) = self
+            .targets
+            .get_mut(volume)
+            .filter(|rt| rt.generation == generation && rt.sm.accepts_meta_reply(sm_req))
+        else {
+            return;
+        };
+        if v.epoch > rt.view.epoch {
+            let mut view = rt.view.clone();
+            view.epoch = v.epoch;
+            rt.sm
+                .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
+            self.drain(now, volume);
+            return;
+        }
+        if !rt.valid_refresh(volume, &v) {
+            return;
+        }
+        if v.epoch == rt.view.epoch {
+            for (i, new) in v.chunks.iter().enumerate() {
+                rt.merge_chunk(i, new);
+            }
+        }
+        let mut view = rt.view.clone();
+        view.epoch = v.epoch;
+        if rt.missing_addrs() {
+            self.meta_call(
+                Call::ListNodes(pb::ListNodesRequest {}),
+                MetaWait::Nodes {
+                    volume: volume.to_string(),
+                    generation,
+                },
+            );
+        }
+        let Some(rt) = self.targets.get_mut(volume) else {
+            return;
+        };
+        rt.sm
+            .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
+        self.close_stale_role_sessions(now, volume);
+        self.drain(now, volume);
     }
 
     fn prepare_target(
@@ -2921,6 +3499,13 @@ impl<D: BlockDevice> Engine<D> {
         }
         let claims = a.proof.claims();
         a.authority.admit(&v, claims.first_epoch)?;
+        if claims.legacy_incarnation != volume_lid(&v)
+            || (claims.first_epoch == 0) != (v.first_epoch == 0 && v.identity_schema == 2)
+        {
+            return Err(
+                "handoff legacy incarnation does not match the current metadata header".into(),
+            );
+        }
         if !flaminio_repl::admission::target_epoch_allowed(
             v.epoch,
             self.run_marks.get(volume).copied().unwrap_or(0),
@@ -2949,17 +3534,19 @@ impl<D: BlockDevice> Engine<D> {
             }
         };
         let local = id(&self.cfg.node, &mut nodes);
-        let chunks: Vec<ChunkMeta> = v
-            .chunks
-            .iter()
-            .map(|c| ChunkMeta {
-                replicas: c.replicas.iter().map(|r| id(r, &mut nodes)).collect(),
-                isr: c.isr.iter().map(|r| id(r, &mut nodes)).collect(),
+        let mut chunks = Vec::with_capacity(v.chunks.len());
+        for c in &v.chunks {
+            let Some((replicas, isr, moving_from, moving_to)) = chunk_membership(c) else {
+                return Err("invalid replica, ISR or move membership in metadata".into());
+            };
+            chunks.push(ChunkMeta {
+                replicas: replicas.iter().map(|r| id(r, &mut nodes)).collect(),
+                isr: isr.iter().map(|r| id(r, &mut nodes)).collect(),
                 isr_ver: c.isr_ver,
-                moving: (!c.moving_from.is_empty())
-                    .then(|| (id(&c.moving_from, &mut nodes), id(&c.moving_to, &mut nodes))),
-            })
-            .collect();
+                moving: (!moving_from.is_empty())
+                    .then(|| (id(&moving_from, &mut nodes), id(&moving_to, &mut nodes))),
+            });
+        }
         let all = a.nodes.unwrap_or_default();
         let addrs = nodes
             .iter()
@@ -2989,6 +3576,9 @@ impl<D: BlockDevice> Engine<D> {
             token: a.proof.capability().to_vec(),
             authority: a.authority,
             first_epoch: claims.first_epoch,
+            legacy_incarnation: claims.legacy_incarnation,
+            paged: v.paged_legacy,
+            page: None,
             size: v.size_bytes,
             chunk_size: v.chunk_bytes,
             replica_count: v.replicas as usize,
@@ -3134,16 +3724,43 @@ impl<D: BlockDevice> Engine<D> {
                 TOut::Meta {
                     req,
                     body: MetaRequest::Get { .. },
-                } => self.meta_call(
-                    Call::GetVolume(pb::GetVolumeRequest {
-                        id: volume.to_string(),
-                    }),
-                    MetaWait::Refresh {
-                        volume: volume.to_string(),
-                        generation,
-                        sm_req: req,
-                    },
-                ),
+                } => {
+                    let paged = self.targets.get(volume).is_some_and(|rt| rt.paged);
+                    if paged {
+                        let rt = self.targets.get(volume).expect("target");
+                        let lid = if rt.first_epoch == 0 {
+                            rt.legacy_incarnation.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        self.meta_call(
+                            Call::ReadIdentityVolumePage(page_request(
+                                volume,
+                                rt.first_epoch,
+                                &lid,
+                                0,
+                                0,
+                                0,
+                            )),
+                            MetaWait::RefreshPage {
+                                volume: volume.to_string(),
+                                generation,
+                                sm_req: req,
+                            },
+                        );
+                    } else {
+                        self.meta_call(
+                            Call::GetVolume(pb::GetVolumeRequest {
+                                id: volume.to_string(),
+                            }),
+                            MetaWait::Refresh {
+                                volume: volume.to_string(),
+                                generation,
+                                sm_req: req,
+                            },
+                        );
+                    }
+                }
                 TOut::Meta { req, body } => {
                     let MetaRequest::ChangeIsr { epoch, changes, .. } = body else {
                         continue;
@@ -3427,6 +4044,7 @@ impl<D: BlockDevice> Engine<D> {
         if let Request::Hello { chunks } = msg.body {
             if to == rt.local {
                 let first_epoch = rt.first_epoch;
+                let legacy_incarnation = rt.legacy_incarnation;
                 let size = rt.size;
                 let chunk_size = rt.chunk_size;
                 let token = rt.token.clone();
@@ -3451,7 +4069,7 @@ impl<D: BlockDevice> Engine<D> {
                     &chunks,
                     epoch,
                     first_epoch,
-                    [0; 16],
+                    legacy_incarnation,
                     &self.cfg.node,
                     &token,
                 ) {
@@ -4709,6 +5327,9 @@ mod metadata_tests {
                     token: vec![],
                     authority: AttachmentAuthority::Normal,
                     first_epoch: 7,
+                    legacy_incarnation: [0; 16],
+                    paged: false,
+                    page: None,
                     size: 2 << 20,
                     chunk_size: 1 << 20,
                     replica_count: 2,
@@ -5264,6 +5885,7 @@ mod metadata_tests {
                         authority: AttachmentAuthority::Normal,
                         volume: Some(initial.clone()),
                         nodes: Some(vec![]),
+                        page: None,
                     },
                 )
                 .err()
@@ -5335,6 +5957,7 @@ mod metadata_tests {
                     authority: AttachmentAuthority::Normal,
                     volume: Some(v),
                     nodes: Some(vec![]),
+                    page: None,
                 },
             );
             let error = result.err().expect("invalid target accepted");
@@ -5625,6 +6248,7 @@ mod metadata_tests {
                 node: "fl-a".into(),
                 issued_at: 0,
                 first_epoch: 1,
+                legacy_incarnation: [0; 16],
             },
             size: 2 << 20,
             chunk_size: 1 << 20,
@@ -5758,6 +6382,7 @@ mod metadata_tests {
                 node: "fl-b".into(),
                 issued_at: 0,
                 first_epoch: 1,
+                legacy_incarnation: [0; 16],
             },
             size: (DELETE_CHUNKS_PER_TURN as u64 + 1) << 20,
             chunk_size: 1 << 20,
@@ -5861,6 +6486,7 @@ mod metadata_tests {
                 node: "fl-b".into(),
                 issued_at: 0,
                 first_epoch: 1,
+                legacy_incarnation: [0; 16],
             },
             size: 2 << 20,
             chunk_size: 1 << 20,

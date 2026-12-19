@@ -279,6 +279,17 @@ impl MetaPort for Meta {
                     results: Vec::new(),
                 })
             }
+            Call::ReadIdentityVolumePage(_)
+            | Call::AttachIdentityVolume(_)
+            | Call::ObserveEnrollmentStore(_) => Answer::Failed {
+                code: flaminio_metaclient::Code::FailedPrecondition,
+                message: "identity page fixture is not used by this test".into(),
+            },
+            Call::ListTombstones(_) => Answer::ListTombstones(pb::ListTombstonesResponse {
+                complete: true,
+                ..Default::default()
+            }),
+            Call::ConfirmDeletion(_) => Answer::ConfirmDeletion(pb::ConfirmDeletionResponse {}),
         };
         self.sender.send(Input::Meta { id, answer }).unwrap();
     }

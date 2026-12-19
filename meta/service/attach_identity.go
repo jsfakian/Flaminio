@@ -55,6 +55,9 @@ func (s *Service) attachIdentity(ctx context.Context, r *metav1.AttachRequest) (
 		if h.PagedLegacy {
 			return nil, status.Error(codes.FailedPrecondition, "paged volume requires AttachIdentityVolume")
 		}
+		if h.FirstEpoch == 0 && (h.LegacyIncarnation == "" || !domain.ValidStoreUUID(h.LegacyIncarnation)) {
+			return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires the enrolled legacy incarnation")
+		}
 		if _, err := h.ChunkCount(); err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
 		}

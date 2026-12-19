@@ -82,7 +82,14 @@ func VerifyHandoff(pub ed25519.PublicKey, purpose HandoffPurpose, nonce, token, 
 		return Claims{}, ErrInvalidHandoff
 	}
 	claims, err := Verify(pub, token)
-	if err != nil || claims.FirstEpoch == 0 {
+	if err != nil {
+		return Claims{}, ErrInvalidHandoff
+	}
+	if claims.FirstEpoch == 0 {
+		if len(claims.LegacyIncarnation) != 16 {
+			return Claims{}, ErrInvalidHandoff
+		}
+	} else if len(claims.LegacyIncarnation) != 0 {
 		return Claims{}, ErrInvalidHandoff
 	}
 	digest := sha256.Sum256(token)

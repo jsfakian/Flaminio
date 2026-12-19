@@ -15,7 +15,22 @@ type HostProber struct {
 	DiskTool string
 }
 
+func validDevicePath(path string) error {
+	if path == "" || !strings.HasPrefix(path, "/dev/") || strings.ContainsAny(path, " \t\n\r'\"\\$`;&|<>(){}[]*?") {
+		return fmt.Errorf("invalid device path %q", path)
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, "/dev/"), "/") {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("invalid device path %q", path)
+		}
+	}
+	return nil
+}
+
 func (HostProber) Signature(path string) (string, error) {
+	if err := validDevicePath(path); err != nil {
+		return "", err
+	}
 	out, err := exec.Command("blkid", "-p", "-o", "export", path).Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 2 {
@@ -38,12 +53,18 @@ func (HostProber) Signature(path string) (string, error) {
 }
 
 func (h HostProber) Ours(path string) bool {
+	if validDevicePath(path) != nil {
+		return false
+	}
 	return exec.Command(h.DiskTool, "inspect", path).Run() == nil
 }
 
 const edge = 1 << 20
 
 func (HostProber) Blank(path string, size uint64) (bool, error) {
+	if err := validDevicePath(path); err != nil {
+		return false, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -80,9 +101,17 @@ func (HostProber) Holders(name string) ([]string, error) {
 // Format makes a claimable device a Flaminio disk. The disk tool refuses an existing Flaminio
 // disk on its own; the claim policy has already refused everything else.
 func Format(diskTool, path, label string) error {
+	if err := validDevicePath(path); err != nil {
+		return err
+	}
 	out, err := exec.Command(diskTool, "format", path, "--label", label).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s format %s: %w: %s", diskTool, path, err, bytes.TrimSpace(out))
 	}
+	inspect, err := exec.Command(diskTool, "inspect", path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s inspect %s: %w: %s", diskTool, path, err, bytes.TrimSpace(inspect))
+	}
+	fmt.Fprintf(os.Stderr, "formatted %s\n%s", path, inspect)
 	return nil
 }

@@ -191,7 +191,7 @@ func (s *Service) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeU
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	if !domain.ValidID(r.GetVolume()) || !domain.ValidID(r.GetNode()) || r.GetFirstEpoch() == 0 {
+	if !domain.ValidID(r.GetVolume()) || !domain.ValidID(r.GetNode()) {
 		return nil, errStatus(fmt.Errorf("%w: prepare identity", domain.ErrInvalid))
 	}
 	if _, _, err := s.requireActive(ctx); err != nil {
@@ -203,6 +203,18 @@ func (s *Service) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeU
 	}
 	if h.FirstEpoch != r.GetFirstEpoch() {
 		return nil, errStatus(domain.ErrUseConflict)
+	}
+	if h.FirstEpoch == 0 {
+		ih, _, herr := s.readIdentityHeader(ctx, h.ID)
+		if herr != nil {
+			return nil, errStatus(herr)
+		}
+		if ih.LegacyIncarnation == "" || !domain.ValidStoreUUID(ih.LegacyIncarnation) {
+			return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires the enrolled legacy incarnation")
+		}
+		if h.Use != nil && (h.Use.State == domain.UseFreshFs || h.Use.State == domain.UseReserved || h.Use.State == domain.UseStarted) {
+			return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 cannot start a fresh filesystem initialization")
+		}
 	}
 	p, err := domain.PlanPrepareUse(snapshot, snapshot, r.GetNode(), profile)
 	if err != nil {

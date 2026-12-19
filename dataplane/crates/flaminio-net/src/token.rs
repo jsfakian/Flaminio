@@ -25,8 +25,10 @@ pub struct Claims {
     pub issued_at: i64,
     /// The volume's first epoch, below `epoch`; 0 for a volume without one (a version 1 token).
     /// A replica fenced below it holds only what earlier volumes of the name left
-    /// (docs/issues/30, S5).
+    /// (docs/issues/30, S5). Version 3 proven FE0 tokens also use 0, with a nonzero LID.
     pub first_epoch: u64,
+    /// Nonzero only for a version-3 FE0 token.
+    pub legacy_incarnation: [u8; 16],
 }
 
 /// Claims of a token accepted by an identity session. Version 1 is refused.
@@ -83,7 +85,7 @@ impl TokenKey {
     /// Checks the signature and decodes the claims. The epoch and node are for the caller to
     /// check: they depend on replica state and on the peer's certificate.
     pub fn verify(&self, tok: &[u8]) -> Result<Claims, TokenError> {
-        if tok.len() > MAX_LEN || tok.len() < SIG {
+        if tok.len() > MAX_LEN_V3 || tok.len() < SIG {
             return Err(TokenError::Invalid);
         }
         let (body, sig) = tok.split_at(tok.len() - SIG);
@@ -123,7 +125,7 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         return Err(TokenError::Invalid);
     }
     let version = take(1)?[0];
-    if version != 1 && version != 2 {
+    if version != 1 && version != 2 && version != 3 {
         return Err(TokenError::Invalid);
     }
     let n = u16::from_be_bytes(take(2)?.try_into().expect("2")) as usize;
@@ -137,9 +139,19 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         .to_string();
     let issued_at = i64::from_be_bytes(take(8)?.try_into().expect("8"));
     let mut first_epoch = 0;
+    let mut legacy_incarnation = [0; 16];
     if version == 2 {
         first_epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
         if first_epoch == 0 || first_epoch >= epoch {
+            return Err(TokenError::Invalid);
+        }
+    } else if version == 3 {
+        first_epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
+        if first_epoch != 0 {
+            return Err(TokenError::Invalid);
+        }
+        legacy_incarnation.copy_from_slice(take(16)?);
+        if legacy_incarnation == [0; 16] {
             return Err(TokenError::Invalid);
         }
     }
@@ -152,6 +164,7 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         node,
         issued_at,
         first_epoch,
+        legacy_incarnation,
     })
 }
 

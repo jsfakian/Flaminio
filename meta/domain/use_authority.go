@@ -163,7 +163,7 @@ func (s UseSnapshot) validate() error {
 	if !ValidID(s.Volume) || (s.Target != "" && !ValidID(s.Target)) || s.CreateProfile > UseProfileExt4 {
 		return fmt.Errorf("%w: use snapshot identity", ErrInvalid)
 	}
-	if s.FirstEpoch == 0 || s.Epoch < s.FirstEpoch || s.Revision <= 0 || s.Creating || s.Deleting || s.Tombstoned {
+	if s.Epoch < s.FirstEpoch || s.Revision <= 0 || s.Creating || s.Deleting || s.Tombstoned {
 		return fmt.Errorf("%w: unavailable use incarnation", ErrUseConflict)
 	}
 	u := s.authority()

@@ -41,7 +41,7 @@ func sweepTombstonesOnce(ctx context.Context, meta *Meta, dp Dataplane, nodeID s
 			slog.Warn("tombstone delete", "node", nodeID, "volume", t.GetVolume(), "error", err)
 			continue
 		}
-		if err := meta.ConfirmDeletion(ctx, t.GetVolume(), nodeID); err != nil {
+		if err := meta.ConfirmDeletion(ctx, t, nodeID); err != nil {
 			slog.Warn("tombstone confirm", "node", nodeID, "volume", t.GetVolume(), "error", err)
 		}
 	}

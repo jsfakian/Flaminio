@@ -415,6 +415,48 @@ pub struct ReadIdentityVolumePageResponse {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+pub struct AttachIdentityVolumeRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(bool, tag = "3")]
+    pub unless_target: bool,
+    #[prost(bool, tag = "4")]
+    pub only_if_target: bool,
+    #[prost(enumeration = "UseProfile", tag = "5")]
+    pub use_profile: i32,
+    #[prost(uint64, tag = "6")]
+    pub expected_first_epoch: u64,
+    #[prost(string, tag = "7")]
+    pub accepted_identity_profile: String,
+    #[prost(string, tag = "8")]
+    pub accepted_encryption_profile: String,
+    #[prost(string, tag = "9")]
+    pub accepted_snapshot_profile: String,
+    #[prost(string, tag = "10")]
+    pub accepted_dr_profile: String,
+    #[prost(bytes = "vec", tag = "11")]
+    pub legacy_incarnation: Vec<u8>,
+    #[prost(bytes = "vec", tag = "12")]
+    pub target_nonce: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AttachIdentityVolumeResponse {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<Volume>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub token: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    pub header_revision: i64,
+    #[prost(int64, tag = "4")]
+    pub replica_gate_revision: i64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub target_handoff: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct InitialCompletion {
     #[prost(uint32, tag = "1")]
     pub chunk: u32,
@@ -619,3 +661,76 @@ pub struct ObserveEnrollmentStoreResponse {
     #[prost(uint64, tag = "2")]
     pub revision: u64,
 }
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Tombstone {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(message, optional, tag = "20")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "21")]
+    pub charged_bytes: u64,
+    #[prost(uint64, tag = "22")]
+    pub charged_slots: u64,
+    #[prost(uint64, tag = "23")]
+    pub first_epoch: u64,
+    #[prost(int64, tag = "24")]
+    pub root_revision: i64,
+    #[prost(bytes = "vec", tag = "25")]
+    pub deletion_operation: Vec<u8>,
+    #[prost(bytes = "vec", tag = "26")]
+    pub legacy_incarnation: Vec<u8>,
+    #[prost(int64, tag = "27")]
+    pub ref_revision: i64,
+    #[prost(bool, tag = "28")]
+    pub pending_ref: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListTombstonesRequest {
+    #[prost(string, tag = "1")]
+    pub node: String,
+    #[prost(message, optional, tag = "20")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "21")]
+    pub observed_store_generation: u64,
+    #[prost(uint32, tag = "22")]
+    pub limit: u32,
+    #[prost(bytes = "vec", tag = "23")]
+    pub cursor: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListTombstonesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tombstones: Vec<Tombstone>,
+    #[prost(bytes = "vec", tag = "20")]
+    pub next_cursor: Vec<u8>,
+    #[prost(bool, tag = "21")]
+    pub complete: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConfirmDeletionRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(message, optional, tag = "20")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "21")]
+    pub first_epoch: u64,
+    #[prost(uint64, tag = "22")]
+    pub observed_store_generation: u64,
+    #[prost(int64, tag = "23")]
+    pub expected_root_revision: i64,
+    #[prost(int64, tag = "24")]
+    pub expected_ref_revision: i64,
+    #[prost(bytes = "vec", tag = "25")]
+    pub deletion_operation: Vec<u8>,
+    #[prost(bytes = "vec", tag = "26")]
+    pub legacy_incarnation: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConfirmDeletionResponse {}
