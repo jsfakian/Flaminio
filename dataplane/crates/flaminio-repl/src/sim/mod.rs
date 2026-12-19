@@ -21,6 +21,8 @@
 
 pub mod check;
 pub mod create_recovery;
+#[cfg(test)]
+pub mod identity;
 pub mod initialization;
 pub mod lease_clock;
 #[cfg(test)]

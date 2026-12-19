@@ -1965,3 +1965,157 @@ fn run_marks_are_independent_per_node_and_volume_and_precede_output() {
         .is_err()
     );
 }
+
+fn identity_clean() {
+    crate::sim::identity::run_clean().unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn identity_caught(
+    name: &str,
+    bugs: crate::sim::identity::IdentityBugs,
+    witness: fn(crate::sim::identity::IdentityBugs) -> Result<(), String>,
+) {
+    identity_clean();
+    let err = witness(bugs).expect_err(name);
+    assert!(
+        !err.is_empty(),
+        "{name}: mutant produced an empty counterexample"
+    );
+}
+
+#[test]
+fn identity_clean_witnesses_pass() {
+    identity_clean();
+}
+
+#[test]
+fn catches_earn_before_initial_durable() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.meta.earn_before_initial_durable = true;
+    identity_caught(
+        "earn_before_initial_durable",
+        bugs,
+        crate::sim::identity::witness_initial_durable,
+    );
+}
+
+#[test]
+fn catches_reissue_consumed_initial() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.meta.reissue_consumed_initial = true;
+    identity_caught(
+        "reissue_consumed_initial",
+        bugs,
+        crate::sim::identity::witness_consumed_never_reissued,
+    );
+}
+
+#[test]
+fn catches_identity_alias() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.identity_alias = true;
+    identity_caught(
+        "identity_alias",
+        bugs,
+        crate::sim::identity::witness_earned_ref_only,
+    );
+}
+
+#[test]
+fn catches_transfer_old_ack_lease() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.target.transfer_old_ack_lease = true;
+    identity_caught(
+        "transfer_old_ack_lease",
+        bugs,
+        crate::sim::identity::witness_ack_lease_isolation,
+    );
+}
+
+#[test]
+fn catches_bootstrap_old_token() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.bootstrap_old_token = true;
+    identity_caught(
+        "bootstrap_old_token",
+        bugs,
+        crate::sim::identity::witness_bootstrap_authority,
+    );
+}
+
+#[test]
+fn catches_ready_before_fence() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.ready_before_fence = true;
+    identity_caught(
+        "ready_before_fence",
+        bugs,
+        crate::sim::identity::witness_fence_before_ready,
+    );
+}
+
+#[test]
+fn catches_begin_without_grant() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.begin_without_grant = true;
+    identity_caught(
+        "begin_without_grant",
+        bugs,
+        crate::sim::identity::witness_grant_before_create,
+    );
+}
+
+#[test]
+fn catches_accept_cancelled_grant() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.accept_cancelled_grant = true;
+    identity_caught(
+        "accept_cancelled_grant",
+        bugs,
+        crate::sim::identity::witness_callbacks,
+    );
+}
+
+#[test]
+fn catches_replace_without_version() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.meta.replace_without_version = true;
+    identity_caught(
+        "replace_without_version",
+        bugs,
+        crate::sim::identity::witness_replacement_version,
+    );
+}
+
+#[test]
+fn catches_replacement_dirty_only() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.target.replacement_dirty_only = true;
+    identity_caught(
+        "replacement_dirty_only",
+        bugs,
+        crate::sim::identity::witness_full_range,
+    );
+}
+
+#[test]
+fn catches_promote_blank_source() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.target.promote_blank_source = true;
+    identity_caught(
+        "promote_blank_source",
+        bugs,
+        crate::sim::identity::witness_no_source,
+    );
+}
+
+#[test]
+fn catches_accept_unsupported_profile() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.meta.accept_unsupported_profile = true;
+    identity_caught(
+        "accept_unsupported_profile",
+        bugs,
+        crate::sim::identity::witness_unsupported_profiles,
+    );
+}

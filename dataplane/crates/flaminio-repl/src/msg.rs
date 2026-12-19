@@ -4,7 +4,10 @@
 //! plane uses handles to buffers.
 
 use crate::extent::Extent;
-use crate::types::{Block, ChunkIdx, Epoch, Version, VolumeId};
+use crate::types::{
+    Block, BootstrapId, ChunkIdx, Epoch, LegacyIncarnation, Profile, ReplicaRef, Role, SessionRef,
+    StoreGeneration, Version, VolumeId,
+};
 
 /// Most blocks one [`Request::Mapped`] covers: its reply then holds at most half as many
 /// extents, which fits a frame. A target probes a larger chunk in pieces.
@@ -101,4 +104,56 @@ pub enum Response<P> {
     Stale {
         fenced: Epoch,
     },
+}
+
+/// One immutable grant row installed for a Hello session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionAssignment {
+    pub chunk: ChunkIdx,
+    pub role: Role,
+    pub ref_: ReplicaRef,
+    pub operation: [u8; 16],
+    pub chunk_version: u64,
+    pub snapshot_generation: u64,
+    pub root_set_digest: [u8; 32],
+    pub pending_initial_count: u32,
+}
+
+/// Identity Hello accepted by the adapter after local shape checks. The core never
+/// activates a session merely because TLS or a token passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloIdentity {
+    pub id: BootstrapId,
+    pub peer: ReplicaRef,
+    pub expected: ReplicaRef,
+    pub generation: StoreGeneration,
+    pub first_epoch: Epoch,
+    pub epoch: Epoch,
+    pub session: u64,
+    pub profile: Profile,
+    pub legacy_incarnation: LegacyIncarnation,
+    pub chunks: Vec<ChunkIdx>,
+    pub token_epoch: Epoch,
+    pub token_first_epoch: Epoch,
+}
+
+/// Finish proof returned by metadata. Opaque to the target; the replica checks it
+/// against the accepted Hello before any store action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaGrantProof {
+    pub grant: [u8; 32],
+    pub request_digest: [u8; 32],
+    pub floor_epoch: Epoch,
+    pub store_generation: StoreGeneration,
+    pub snapshot_revision: u64,
+    pub replica_gate: u64,
+    pub profile: Profile,
+    pub legacy_incarnation: LegacyIncarnation,
+}
+
+/// Fenced reply bound to the exact store identity of the Ready session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedIdentity {
+    pub session: SessionRef,
+    pub uncertain: Vec<(ChunkIdx, Vec<Extent>)>,
 }

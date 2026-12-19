@@ -14,7 +14,10 @@ use crate::extent::{Extent, ExtentSet};
 use crate::meta::{IsrChange, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
 use crate::msg::{FromReplica, MAX_DIGEST_BLOCKS, MAX_MAPPED_BLOCKS, Request, Response, ToReplica};
 use crate::replica::UNCERTAINTY_BUDGET;
-use crate::types::{Block, ChunkIdx, Epoch, NodeId, Time, Timing, Version, VolumeId};
+use crate::types::{
+    Block, ChunkIdx, CompletionFrontier, Epoch, NodeId, OperationId, ReplicaRef, Role, SessionRef,
+    Time, Timing, Version, VolumeId,
+};
 
 /// A client operation on one extent of one chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +113,14 @@ pub struct Bugs {
     /// Not a bug: each newly fenced chunk's digests go to the queue's front as it fences, as
     /// before docs/issues/11, so the last chunk fenced in a progress pass goes first (S1).
     pub today_queue_order: bool,
+    /// Credit an acknowledgement or lease confirmation from a previous ref/session.
+    pub transfer_old_ack_lease: bool,
+    /// Reconstruct a replacement from the dirty set only.
+    pub replacement_dirty_only: bool,
+    /// Join a replacement on a frontier that is no longer current.
+    pub join_stale_frontier: bool,
+    /// Reconstruct or join from a non-ISR or empty store.
+    pub promote_blank_source: bool,
 }
 
 /// What the target counted, for the simulator's reports (docs/issues/11).
@@ -3045,6 +3056,219 @@ impl<P: Clone + Debug> Target<P> {
                 })
                 .collect(),
         })
+    }
+}
+
+/// Identity-aware target rules used by the ordinary identity simulator. The existing
+/// node-id target remains the cluster simulator's machine until adapters switch Hellos.
+#[derive(Debug, Clone)]
+pub struct IdentityTarget {
+    pub vol: VolumeId,
+    pub epoch: Epoch,
+    pub first_epoch: Epoch,
+    pub node: NodeId,
+    pub local: ReplicaRef,
+    earned: BTreeMap<ChunkIdx, BTreeSet<ReplicaRef>>,
+    pending: BTreeMap<ChunkIdx, u32>,
+    sessions: BTreeMap<ReplicaRef, SessionRef>,
+    acks: BTreeMap<(ChunkIdx, u64), (ReplicaRef, SessionRef)>,
+    leases: BTreeMap<ReplicaRef, SessionRef>,
+    reconstruction: BTreeMap<ChunkIdx, Reconstruction>,
+    frontier: BTreeMap<ChunkIdx, CompletionFrontier>,
+    #[cfg(test)]
+    pub bugs: Bugs,
+}
+
+#[derive(Debug, Clone)]
+struct Reconstruction {
+    copied: BTreeSet<u32>,
+    holes: BTreeSet<u32>,
+    required: BTreeSet<u32>,
+    dirty_only: bool,
+}
+
+impl IdentityTarget {
+    pub fn new(
+        node: NodeId,
+        vol: VolumeId,
+        local: ReplicaRef,
+        first_epoch: Epoch,
+        epoch: Epoch,
+    ) -> Self {
+        Self {
+            vol,
+            epoch,
+            first_epoch,
+            node,
+            local,
+            earned: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            acks: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            reconstruction: BTreeMap::new(),
+            frontier: BTreeMap::new(),
+            #[cfg(test)]
+            bugs: Bugs::default(),
+        }
+    }
+
+    pub fn set_earned(&mut self, chunk: ChunkIdx, refs: BTreeSet<ReplicaRef>) {
+        self.earned.insert(chunk, refs);
+    }
+
+    pub fn set_pending(&mut self, chunk: ChunkIdx, count: u32) {
+        self.pending.insert(chunk, count);
+    }
+
+    pub fn open_session(&mut self, r: ReplicaRef, session: SessionRef) {
+        self.sessions.insert(r, session);
+        self.leases.insert(r, session);
+    }
+
+    pub fn close_session(&mut self, r: ReplicaRef) {
+        self.sessions.remove(&r);
+        self.leases.remove(&r);
+    }
+
+    fn pending_blocked(&self, chunk: ChunkIdx) -> bool {
+        self.pending.get(&chunk).copied().unwrap_or(0) > 0
+    }
+
+    fn earned_source(&self, chunk: ChunkIdx, candidate: ReplicaRef) -> bool {
+        #[cfg(test)]
+        if self.bugs.promote_blank_source {
+            return true;
+        }
+        self.earned
+            .get(&chunk)
+            .is_some_and(|refs| refs.contains(&candidate))
+            && self.sessions.contains_key(&candidate)
+    }
+
+    /// Client I/O and repair sources require earned membership and an empty pending set.
+    pub fn source(&self, chunk: ChunkIdx) -> Option<ReplicaRef> {
+        if self.pending_blocked(chunk) {
+            return None;
+        }
+        let refs = self.earned.get(&chunk)?;
+        if refs.contains(&self.local) && self.sessions.contains_key(&self.local) {
+            return Some(self.local);
+        }
+        refs.iter().copied().find(|r| self.earned_source(chunk, *r))
+    }
+
+    pub fn admit_client(&self, chunk: ChunkIdx) -> bool {
+        self.source(chunk).is_some()
+    }
+
+    pub fn record_write(&mut self, chunk: ChunkIdx, seq: u64, r: ReplicaRef, session: SessionRef) {
+        self.acks.insert((chunk, seq), (r, session));
+    }
+
+    /// Credits an acknowledgement only for the exact pending ref and session.
+    pub fn credit_ack(
+        &self,
+        chunk: ChunkIdx,
+        seq: u64,
+        r: ReplicaRef,
+        session: SessionRef,
+    ) -> bool {
+        #[cfg(test)]
+        if self.bugs.transfer_old_ack_lease {
+            return self.acks.contains_key(&(chunk, seq));
+        }
+        self.acks.get(&(chunk, seq)) == Some(&(r, session))
+            && self.sessions.get(&r) == Some(&session)
+            && self
+                .earned
+                .get(&chunk)
+                .is_some_and(|refs| refs.contains(&r))
+    }
+
+    pub fn credit_lease(&self, r: ReplicaRef, session: SessionRef) -> bool {
+        #[cfg(test)]
+        if self.bugs.transfer_old_ack_lease {
+            return self.leases.contains_key(&r) || !self.leases.is_empty();
+        }
+        self.leases.get(&r) == Some(&session) && self.sessions.get(&r) == Some(&session)
+    }
+
+    pub fn begin_replacement(
+        &mut self,
+        chunk: ChunkIdx,
+        source: ReplicaRef,
+        required: BTreeSet<u32>,
+        frontier: CompletionFrontier,
+    ) -> Result<(), &'static str> {
+        if !self.earned_source(chunk, source) {
+            return Err("source");
+        }
+        #[cfg(test)]
+        let dirty_only = self.bugs.replacement_dirty_only;
+        #[cfg(not(test))]
+        let dirty_only = false;
+        self.reconstruction.insert(
+            chunk,
+            Reconstruction {
+                copied: BTreeSet::new(),
+                holes: BTreeSet::new(),
+                required,
+                dirty_only,
+            },
+        );
+        self.frontier.insert(chunk, frontier);
+        Ok(())
+    }
+
+    pub fn copy_block(&mut self, chunk: ChunkIdx, block: u32, hole: bool) {
+        if let Some(recon) = self.reconstruction.get_mut(&chunk) {
+            if hole {
+                recon.holes.insert(block);
+            } else {
+                recon.copied.insert(block);
+            }
+        }
+    }
+
+    pub fn reconstruction_complete(&self, chunk: ChunkIdx) -> bool {
+        let Some(recon) = self.reconstruction.get(&chunk) else {
+            return false;
+        };
+        if recon.dirty_only {
+            return !recon.copied.is_empty() || !recon.holes.is_empty();
+        }
+        recon
+            .required
+            .iter()
+            .all(|block| recon.copied.contains(block) || recon.holes.contains(block))
+    }
+
+    pub fn join_frontier(
+        &self,
+        chunk: ChunkIdx,
+        evidence: CompletionFrontier,
+        current: CompletionFrontier,
+    ) -> Result<CompletionFrontier, &'static str> {
+        if !self.reconstruction_complete(chunk) {
+            return Err("incomplete");
+        }
+        #[cfg(test)]
+        if self.bugs.join_stale_frontier {
+            return Ok(evidence);
+        }
+        if evidence != current || self.frontier.get(&chunk) != Some(&current) {
+            return Err("frontier");
+        }
+        Ok(current)
+    }
+
+    pub fn role_allows_source(role: Role) -> bool {
+        role == Role::Member
+    }
+
+    pub fn destination_operation(role: Role, operation: OperationId) -> bool {
+        role.destination() && operation != [0; 16]
     }
 }
 
