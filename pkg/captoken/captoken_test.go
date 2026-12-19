@@ -27,7 +27,8 @@ func TestSignVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != c {
+	if got.Volume != c.Volume || got.Epoch != c.Epoch || got.Node != c.Node || got.IssuedAt != c.IssuedAt ||
+		got.FirstEpoch != c.FirstEpoch || !bytes.Equal(got.LegacyIncarnation, c.LegacyIncarnation) {
 		t.Fatalf("got %+v want %+v", got, c)
 	}
 	tok[10] ^= 1
@@ -106,8 +107,12 @@ func testVectors(t *testing.T) (ed25519.PublicKey, []vector) {
 	tok2 := sign(good2)
 	long255 := string(bytes.Repeat([]byte{'v'}, 255))
 	longest := sign(Claims{Volume: long255, Epoch: 1<<64 - 1, Node: long255, IssuedAt: -1, FirstEpoch: 1<<64 - 2})
-	if len(longest) != MaxLen {
-		t.Fatalf("longest version 2 token: %d bytes, MaxLen %d", len(longest), MaxLen)
+	if len(longest) != MaxLen-16 {
+		t.Fatalf("longest version 2 token: %d bytes, want %d", len(longest), MaxLen-16)
+	}
+	longest3 := sign(Claims{Volume: long255, Epoch: 1, Node: long255, IssuedAt: -1, LegacyIncarnation: bytes.Repeat([]byte{1}, 16)})
+	if len(longest3) != MaxLen {
+		t.Fatalf("longest version 3 token: %d bytes, MaxLen %d", len(longest3), MaxLen)
 	}
 	// A version 2 body with the first epoch given, signed: Sign refuses to make these.
 	v2 := func(first uint64) string {

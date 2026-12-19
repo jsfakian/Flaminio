@@ -99,3 +99,10 @@ not new approvals. These corrections remain unapproved.
   released message already has `repeated string pending = 3`. Protobuf field names must be
   unique, and a released field is never renamed. Tag 28 stays `bool`; the protobuf name is
   `pending_ref`.
+
+## Settled during U3 implementation
+
+- **identity-mode `operation:null`:** migration.md stores `{mode,operation:uuid16|null,generation}`.
+  U2 `DecodeIdentityMode` used the shared strict decoder that rejects every JSON null, so the
+  encoded LEGACY/ACTIVE record could not be read back. The decoder now accepts `operation:null`
+  and still requires the field; ENROLLING still requires a canonical operation UUID.

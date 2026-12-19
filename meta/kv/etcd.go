@@ -51,6 +51,9 @@ type Etcd struct {
 	// One lease per TTL key, renewed by PutTTL.
 	mu     sync.Mutex
 	leases map[string]clientv3.LeaseID
+
+	snapMu    sync.Mutex
+	snapshots map[string]etcdSnapshot
 }
 
 // NewEtcd wraps a connected client. The KV owns it from now on.

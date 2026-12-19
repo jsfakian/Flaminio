@@ -19,7 +19,7 @@ import (
 func TestCreateRecoveryResumesAdmittedCreate(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		cs := domain.CreateSpec{SizeBytes: 2 * mib, ChunkBytes: mib, Replicas: 2, MinISR: 1}
 		op := "ffffffffffffffffffffffffffffffff"
@@ -36,20 +36,18 @@ func TestCreateRecoveryResumesAdmittedCreate(t *testing.T) {
 		}
 		for i := uint32(0); i < 2; i++ {
 			ch := domain.Chunk{Replicas: []string{"a", "b"}, ISR: []string{"a", "b"}, ISRVer: 1}
-			pb, _ := encodeRecord(ch)
-			if _, err := store.Txn(ctx, nil, []kv.Op{{Key: createPlanKey(op, i), Value: pb}}); err != nil {
-				t.Fatal(err)
-			}
+			writePlanChunk(t, store, op, i, ch)
 		}
 		h := domain.Header{
 			ID: "rec", SizeBytes: 2 * mib, ChunkBytes: mib, Replicas: 2, MinISR: 1,
 			Creating: true, CreateOperation: op, CreateSpec: &cs,
 		}
-		hb, _ := encodeRecord(h)
-		claim, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey("rec"), Rev: 0}}, []kv.Op{{Key: volumeKey("rec"), Value: hb}})
+		writeCreatingHeader(t, store, h)
+		he, ok, err := store.Get(ctx, volumeKey("rec"))
 		if err != nil || !ok {
 			t.Fatal(err)
 		}
+		claim := he.Rev
 		if err := s.RunCreateRecovery(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +62,7 @@ func TestCreateRecoveryResumesAdmittedCreate(t *testing.T) {
 func TestCreateRecoveryGCsOrphanPlans(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		op := "11111111111111111111111111111111"
 		for i := 0; i < 5; i++ {
 			if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: createPlanKey(op, uint32(i)), Value: []byte(`{"replicas":["a"],"isr":["a"],"isr_ver":1}`)}}); err != nil || !ok {
@@ -88,7 +86,7 @@ func TestCreateRecoveryGCsOrphanPlans(t *testing.T) {
 func TestCreateRecoveryGCsAbandonedPreparing(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		op := "22222222222222222222222222222222"
 		root := createRoot{
 			Schema: createRootSchema, Volume: "prep", Spec: domain.CreateSpec{SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1},
@@ -117,17 +115,14 @@ func TestCreateRecoveryGCsAbandonedPreparing(t *testing.T) {
 func TestCreateMissingRootFailsClosed(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		cs := domain.CreateSpec{SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinISR: 1}
 		h := domain.Header{
 			ID: "miss", SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinISR: 1,
 			Creating: true, CreateOperation: "33333333333333333333333333333333", CreateSpec: &cs,
 		}
-		hb, _ := encodeRecord(h)
-		if _, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey("miss"), Rev: 0}}, []kv.Op{{Key: volumeKey("miss"), Value: hb}}); err != nil || !ok {
-			t.Fatal(err)
-		}
+		writeCreatingHeader(t, store, h)
 		_, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "miss", SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1})
 		if err == nil {
 			t.Fatal("create succeeded despite missing root")
@@ -195,7 +190,7 @@ func (c *countingKV) reset() {
 func TestCreateRecoveryRespectsPageTailBudget(t *testing.T) {
 	store := kv.NewMem(nil)
 	ctx := context.Background()
-	s := New(store, Options{})
+	s := newTestService(t, store, Options{})
 	const n = recoveryPageSize
 	chunkJSON := []byte(`{"replicas":["a"],"isr":["a"],"isr_ver":1}`)
 
@@ -221,24 +216,16 @@ func TestCreateRecoveryRespectsPageTailBudget(t *testing.T) {
 		if _, err := store.Txn(ctx, nil, []kv.Op{{Key: createRootKey(rootOp), Value: rb}}); err != nil {
 			t.Fatal(err)
 		}
-		rh := domain.Header{
+		writeTestHeader(t, store, domain.Header{
 			ID: vol, SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1,
-			CreateOperation: rootOp, Epoch: 1,
-		}
-		rhb, _ := encodeRecord(rh)
-		if _, err := store.Txn(ctx, nil, []kv.Op{{Key: volumeKey(vol), Value: rhb}}); err != nil {
-			t.Fatal(err)
-		}
+			CreateOperation: rootOp, Epoch: 1, FirstEpoch: 1,
+		})
 		// srcHeaders: never-published Creating+Deleting → unpublished rollback.
 		hid := fmt.Sprintf("uh%03d", i)
-		uh := domain.Header{
+		writeCreatingHeader(t, store, domain.Header{
 			ID: hid, SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1,
 			Creating: true, Deleting: true, Epoch: 0,
-		}
-		uhb, _ := encodeRecord(uh)
-		if _, err := store.Txn(ctx, nil, []kv.Op{{Key: volumeKey(hid), Value: uhb}}); err != nil {
-			t.Fatal(err)
-		}
+		})
 	}
 
 	sawPendingTail := false
@@ -300,7 +287,7 @@ func TestCreateRecoveryLargeInventoryBounds(t *testing.T) {
 	inner := kv.NewMem(nil)
 	store := &countingKV{KV: inner}
 	ctx := context.Background()
-	s := New(store, Options{})
+	s := newTestService(t, store, Options{})
 
 	chunkJSON := []byte(`{"replicas":["a"],"isr":["a"],"isr_ver":1}`)
 	ops := make([]kv.Op, 0, kv.MaxTxnOps)
@@ -334,11 +321,7 @@ func TestCreateRecoveryLargeInventoryBounds(t *testing.T) {
 		if _, err := inner.Txn(ctx, nil, []kv.Op{{Key: createRootKey(op), Value: rb}}); err != nil {
 			t.Fatal(err)
 		}
-		h := domain.Header{ID: fmt.Sprintf("bh%03d", i), SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Creating: true, Epoch: 0}
-		hb, _ := encodeRecord(h)
-		if _, err := inner.Txn(ctx, nil, []kv.Op{{Key: volumeKey(h.ID), Value: hb}}); err != nil {
-			t.Fatal(err)
-		}
+		writeCreatingHeader(t, inner, domain.Header{ID: fmt.Sprintf("bh%03d", i), SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Creating: true, Epoch: 0})
 		if _, err := inner.Txn(ctx, nil, []kv.Op{{Key: chunkKey(fmt.Sprintf("bc%03d", i), 0), Value: chunkJSON}}); err != nil {
 			t.Fatal(err)
 		}
@@ -383,19 +366,15 @@ func TestCreateRecoveryDoesNotCallDeleteVolumeByName(t *testing.T) {
 
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
+		addNodes(t, s, "a", "b")
 		// Published Deleting shape: recovery must leave the conservative public path in charge.
 		h := domain.Header{
 			ID: "pubdel", SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinISR: 1,
-			Deleting: true, Epoch: 7, Target: "a",
+			Deleting: true, Epoch: 7, FirstEpoch: 7, Target: "a",
 		}
-		hb, _ := encodeRecord(h)
-		if _, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey("pubdel"), Rev: 0}}, []kv.Op{
-			{Key: volumeKey("pubdel"), Value: hb},
-			{Key: chunkKey("pubdel", 0), Value: []byte(`{"replicas":["a","b"],"isr":["a"],"isr_ver":1}`)},
-		}); err != nil || !ok {
-			t.Fatal(err)
-		}
+		writeCreatingHeader(t, store, h)
+		writeTestChunk(t, store, "pubdel", 0, domain.Chunk{Replicas: []string{"a", "b"}, ISR: []string{"a"}, ISRVer: 1})
 		for i := 0; i < 4; i++ {
 			if err := s.RunCreateRecovery(ctx); err != nil {
 				t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -56,7 +57,7 @@ func TestAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := New(kv.NewMem(nil), Options{TrustDomain: td, TokenKey: key})
+	svc := newTestService(t, kv.NewMem(nil), Options{TrustDomain: td, TokenKey: key})
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(scfg)), grpc.UnaryInterceptor(svc.Authorize))
 	metav1.RegisterMetadataServiceServer(srv, svc)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -102,9 +103,9 @@ func TestAuthorization(t *testing.T) {
 		client metav1.MetadataServiceClient
 		node   string
 	}{{nodeA, "fl-a"}, {nodeB, "fl-b"}} {
-		_, err := c.client.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: c.node, Address: c.node + ":7410"}})
+		_, err := c.client.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: c.node, Address: c.node + ":7410", StoreUuid: testStoreUUID(c.node)}})
 		expect("register self", err, codes.OK)
-		_, err = c.client.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: c.node})
+		_, err = c.client.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: c.node, StoreUuid: testStoreUUID(c.node), StoreGeneration: 1})
 		expect("heartbeat self", err, codes.OK)
 	}
 	_, err = nodeA.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "fl-b", Address: "evil:1"}})
@@ -122,6 +123,7 @@ func TestAuthorization(t *testing.T) {
 	expect("node creates a volume", err, codes.PermissionDenied)
 	created, err := admin.CreateVolume(ctx, req)
 	expect("admin creates a volume", err, codes.OK)
+	earnInitialChunks(t, svc, "v")
 	first := created.GetVolume().GetEpoch()
 	// CheckCreateVolume is explicitly admin-only, even for identities allowed scalar reads.
 	check := &metav1.CheckCreateVolumeRequest{Desired: req, RequiredBytes: mib}
@@ -209,33 +211,39 @@ func TestAuthorization(t *testing.T) {
 	expect("admin deletes", err, codes.OK)
 	_, err = agentB.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-a"})
 	expect("agent lists another node's tombstones", err, codes.PermissionDenied)
-	_, err = nodeA.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-a"})
-	expect("data plane lists tombstones", err, codes.PermissionDenied)
-	_, err = agentA.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-a"})
-	expect("agent lists its tombstones", err, codes.OK)
+	listedA, err := nodeA.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-a", Ref: &metav1.ReplicaRef{Node: "fl-a", DeviceUuid: testStoreUUID("fl-a")}, ObservedStoreGeneration: 1, Limit: 32})
+	expect("data plane lists tombstones", err, codes.OK)
+	_, err = agentA.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-a", Ref: &metav1.ReplicaRef{Node: "fl-a", DeviceUuid: testStoreUUID("fl-a")}, ObservedStoreGeneration: 1, Limit: 32})
+	expect("agent lists its tombstones", err, codes.PermissionDenied)
 	_, err = agentB.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "fl-a"})
 	expect("agent confirms for another node", err, codes.PermissionDenied)
-	_, err = nodeA.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "fl-a"})
-	expect("data plane confirms its deletion", err, codes.PermissionDenied)
+	if len(listedA.GetTombstones()) != 1 {
+		t.Fatalf("data plane listing for fl-a: %v", listedA)
+	}
+	tbA := listedA.GetTombstones()[0]
+	_, err = nodeA.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "fl-a", Ref: tbA.Ref, FirstEpoch: tbA.FirstEpoch, ObservedStoreGeneration: 1, ExpectedRootRevision: tbA.RootRevision, ExpectedRefRevision: tbA.RefRevision, DeletionOperation: tbA.DeletionOperation, LegacyIncarnation: tbA.LegacyIncarnation})
+	expect("data plane confirms its deletion", err, codes.OK)
 	_, err = agentA.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "fl-a"})
-	expect("agent confirms its deletion", err, codes.OK)
-	listed, err := admin.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-b"})
+	expect("agent confirms its deletion", err, codes.PermissionDenied)
+	listed, err := admin.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: "fl-b", Ref: &metav1.ReplicaRef{Node: "fl-b", DeviceUuid: testStoreUUID("fl-b")}, ObservedStoreGeneration: 0, Limit: 32})
 	expect("admin lists a node's tombstones", err, codes.OK)
 	if len(listed.GetTombstones()) != 1 || listed.GetTombstones()[0].GetVolume() != "v" {
 		t.Fatalf("admin's listing for fl-b: %v", listed)
 	}
-	_, err = admin.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "fl-b"})
+	tbB := listed.GetTombstones()[0]
+	_, err = admin.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "fl-b", Ref: tbB.Ref, FirstEpoch: tbB.FirstEpoch, ObservedStoreGeneration: 1, ExpectedRootRevision: tbB.RootRevision, ExpectedRefRevision: tbB.RefRevision, DeletionOperation: tbB.DeletionOperation, LegacyIncarnation: tbB.LegacyIncarnation})
 	expect("admin confirms for a node", err, codes.OK)
 
 	// Recreate for the ISR checks below.
 	_, err = admin.CreateVolume(ctx, req)
 	expect("admin recreates", err, codes.OK)
+	earnInitialChunks(t, svc, "v")
 	att, err = admin.Attach(ctx, &metav1.AttachRequest{Volume: "v", Node: "fl-a"})
 	expect("admin attaches after recreate", err, codes.OK)
 
 	// Only the target's data plane changes the ISR, even with the right epoch and version.
 	c0 := att.Volume.Chunks[0]
-	change := &metav1.ChangeIsrRequest{Volume: "v", Epoch: att.Volume.Epoch, Changes: []*metav1.IsrChange{{Chunk: 0, ExpectedVer: c0.IsrVer, NewIsr: c0.Replicas[:1]}}}
+	change := &metav1.ChangeIsrRequest{Volume: "v", Epoch: att.Volume.Epoch, Changes: []*metav1.IsrChange{isrChange(0, c0.IsrVer, chunkNodes(c0)[0])}}
 	r, err := nodeB.ChangeIsr(ctx, change)
 	if err != nil || r.Applied {
 		t.Fatalf("non-target changed the ISR: %v %v", r, err)
@@ -260,6 +268,7 @@ func TestAuthorization(t *testing.T) {
 			Id: volume, SizeBytes: uint64(2*limit+1) * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1,
 		})
 		expect("create multi-batch volume", err, codes.OK)
+		earnInitialChunks(t, svc, volume)
 		attached, err := admin.Attach(ctx, &metav1.AttachRequest{Volume: volume, Node: "fl-a"})
 		expect("attach multi-batch volume", err, codes.OK)
 		view := attached.Volume
@@ -267,9 +276,7 @@ func TestAuthorization(t *testing.T) {
 			batch := &metav1.ChangeIsrRequest{Volume: volume, Epoch: view.Epoch}
 			for i := start; i < min(start+limit, len(view.Chunks)); i++ {
 				c := view.Chunks[i]
-				batch.Changes = append(batch.Changes, &metav1.IsrChange{
-					Chunk: uint32(i), ExpectedVer: c.IsrVer, NewIsr: c.Replicas[:1],
-				})
+				batch.Changes = append(batch.Changes, isrChange(uint32(i), c.IsrVer, chunkNodes(c)[0]))
 			}
 			refused, err := nodeB.ChangeIsr(ctx, batch)
 			expect("non-target submits a bounded batch", err, codes.OK)
@@ -297,7 +304,7 @@ func TestAuthorization(t *testing.T) {
 			}
 			want := proto.Clone(view).(*metav1.Volume)
 			for i, change := range batch.Changes {
-				want.Chunks[change.Chunk].Isr = []string{change.NewIsr[0]}
+				want.Chunks[change.Chunk].IsrRefs = slices.Clone(change.NewIsrRefs)
 				want.Chunks[change.Chunk].IsrVer++
 				if !proto.Equal(applied.Chunks[i], want.Chunks[change.Chunk]) {
 					t.Fatalf("target reply item %d does not describe requested chunk %d", i, change.Chunk)

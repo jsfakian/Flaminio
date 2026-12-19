@@ -118,8 +118,36 @@ type KV interface {
 	TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (rev int64, ok bool, err error)
 	// PutTTL writes a key that disappears ttl after its last PutTTL.
 	PutTTL(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// BeginSnapshot linearizably selects one current revision after expiring TTL keys.
+	BeginSnapshot(ctx context.Context, ttl time.Duration) (Snapshot, error)
+	// GetAt returns key at the snapshot revision. A raw revision or unknown handle fails.
+	GetAt(ctx context.Context, snapshot Snapshot, key string) (Entry, bool, error)
+	// ListPage returns a sorted prefix page at the snapshot revision.
+	ListPage(ctx context.Context, snapshot Snapshot, prefix, afterExclusive string, limit, maxBytes int) (entries []Entry, next string, complete bool, err error)
+	// EndSnapshot releases a snapshot handle.
+	EndSnapshot(ctx context.Context, handle string)
+	// Check is a linearizable read-only compare transaction with zero writes.
+	Check(ctx context.Context, cmps []Cmp) (bool, error)
 	Close() error
 }
+
+// Snapshot is one pinned metadata revision used by bootstrap grants.
+type Snapshot struct {
+	Revision int64
+	Handle   string
+}
+
+const (
+	// SnapshotMaxTTL is the longest grant snapshot lifetime.
+	SnapshotMaxTTL = 30 * time.Second
+	// MemSnapshotMaxBytes bounds Mem snapshot images.
+	MemSnapshotMaxBytes = 64 << 20
+	// MemSnapshotMaxHandles bounds concurrent Mem snapshot handles.
+	MemSnapshotMaxHandles = 128
+)
+
+// ErrSnapshotGone is returned when a snapshot expired, compacted or was released.
+var ErrSnapshotGone = errors.New("snapshot unavailable")
 
 type workBudgetKey struct{}
 

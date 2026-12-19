@@ -97,13 +97,27 @@ func EncodeIdentityMode(m IdentityMode) ([]byte, error) {
 	return marshalBound(m, MaxModeRecordBytes, "identity mode")
 }
 
-// DecodeIdentityMode strictly reads the identity barrier.
+// DecodeIdentityMode strictly reads the identity barrier. operation may be JSON null
+// in LEGACY and ACTIVE, as migration.md requires.
 func DecodeIdentityMode(b []byte) (IdentityMode, error) {
-	var m IdentityMode
-	if _, err := decodeStrict(b, MaxModeRecordBytes, "identity mode",
-		[]string{"schema", "mode", "operation", "generation"},
-		[]string{"schema", "mode", "operation", "generation"}, &m); err != nil {
+	if err := checkRecordBound(b, MaxModeRecordBytes, "identity mode"); err != nil {
 		return IdentityMode{}, err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return IdentityMode{}, fmt.Errorf("identity mode: data loss: %w", err)
+	}
+	for _, name := range []string{"schema", "mode", "operation", "generation"} {
+		if _, ok := raw[name]; !ok {
+			return IdentityMode{}, fmt.Errorf("identity mode: data loss: missing field %s", name)
+		}
+	}
+	if len(raw) != 4 {
+		return IdentityMode{}, fmt.Errorf("identity mode: data loss: unknown field")
+	}
+	var m IdentityMode
+	if err := json.Unmarshal(b, &m); err != nil {
+		return IdentityMode{}, fmt.Errorf("identity mode: data loss: %w", err)
 	}
 	if err := m.Validate(); err != nil {
 		return IdentityMode{}, err

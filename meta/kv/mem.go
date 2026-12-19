@@ -18,6 +18,10 @@ type Mem struct {
 	keys    []string // sorted index for ScanKeys; seek O(log N)
 	expires map[string]time.Time
 	now     func() time.Time
+
+	snapMu    sync.Mutex
+	snapshots map[string]*memSnapshot
+	snapBytes int
 }
 
 // NewMem returns an empty in-memory KV. now is the clock for TTL keys (nil: time.Now). Its

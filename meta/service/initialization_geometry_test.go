@@ -11,27 +11,25 @@ import (
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/testdata/geometry-interop/fixture"
-	"github.com/flaminio/flaminio/pkg/geometry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 )
 
+// B90 maxima from docs/issues/90/budgets.md. fixture.Caps are the retired #80 scalar maxima.
+var identityCaps = [...]int{2955, 2364, 1970, 1688, 1477}
+
 func TestInitializationMaximumMetadataReplies(t *testing.T) {
-	for rf, n := range fixture.Caps {
+	for rf, n := range identityCaps {
 		t.Run(fmt.Sprintf("rf%d", rf+1), func(t *testing.T) {
 			ctx := context.Background()
 			b := kv.NewMem(nil)
-			s := New(b, Options{TokenKey: initKey})
-			v := fixture.InitializationVolume(rf + 1)
+			s := newTestService(t, b, Options{TokenKey: initKey})
+			v := identityInitializationVolume(rf+1, n)
 			writeTestHeader(t, b, v.Header)
 			for i, c := range v.Chunks {
-				raw, e := json.Marshal(c)
-				if e != nil {
-					t.Fatal(e)
-				}
-				writeTestOps(t, b, kv.Op{Key: chunkKey(v.ID, uint32(i)), Value: raw})
+				writeTestChunk(t, b, v.ID, uint32(i), c)
 			}
-			bound, e := geometry.MetadataBound(uint64(n), uint32(rf+1))
+			bound, e := domain.IdentityBound(uint64(n), uint32(rf+1))
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -49,11 +47,11 @@ func TestInitializationMaximumMetadataReplies(t *testing.T) {
 					t.Fatalf("incomplete authority view: %+v", p.GetInitialization())
 				}
 				for _, c := range p.Chunks {
-					if len(c.Replicas) != rf+2 || len(c.Isr) != rf+2 || c.IsrVer != ^uint64(0) || len(c.MovingFrom) != 128 || len(c.MovingTo) != 128 {
+					if len(c.ReplicaRefs) != rf+2 || len(c.IsrRefs) != rf+2 || c.IsrVer != ^uint64(0) || c.MovingFromRef == nil || c.MovingToRef == nil || len(c.MovingFromRef.Node) != 128 || len(c.MovingToRef.Node) != 128 {
 						t.Fatal("incomplete chunk shape")
 					}
-					for _, id := range c.Replicas {
-						if len(id) != 128 {
+					for _, ref := range c.ReplicaRefs {
+						if len(ref.Node) != 128 || len(ref.DeviceUuid) != 36 {
 							t.Fatal("short member")
 						}
 					}
@@ -105,13 +103,13 @@ func TestInitializationMaximumMetadataReplies(t *testing.T) {
 			}
 			checkSize("Finish", finish)
 			h := header(t, b, v.ID)
-			hb, _ := json.Marshal(h)
+			he, _, _ := b.Get(ctx, volumeKey(v.ID))
 			ub, _ := json.Marshal(h.Use)
 			ib, _ := json.Marshal(h.CreateSpec)
-			if len(hb) > 8192 || len(ub) > 1024 || len(ib) > 1024 || h.AdmissionGeneration != 1<<63-1 || len(h.CreateSpec.PreferNode) != 128 || len(h.Use.TargetNonce) != 32 || len(h.CreateOperation) != 32 || h.Use.State != domain.UseReadyFs {
+			if len(he.Value) > domain.MaxIdentityHeaderBytes || len(ub) > 1024 || len(ib) > 1024 || h.AdmissionGeneration != 1<<63-1 || len(h.CreateSpec.PreferNode) != 128 || len(h.Use.TargetNonce) != 32 || len(h.CreateOperation) != 32 || h.Use.State != domain.UseReadyFs {
 				t.Fatal("incomplete/big stored fixture")
 			}
-			if _, e := decodeHeaderBounded(hb); e != nil {
+			if _, e := domain.DecodeIdentityHeader(he.Value); e != nil {
 				t.Fatal(e)
 			}
 			att, e := s.Attach(ctx, &metav1.AttachRequest{Volume: v.ID, Node: v.Target, UseProfile: 2, TargetNonce: r.TargetNonce})
@@ -134,6 +132,28 @@ func TestInitializationMaximumMetadataReplies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func identityInitializationVolume(r, n int) *domain.Volume {
+	members := make([]string, r+1)
+	for i := range members {
+		members[i] = fixture.NodeID(i)
+	}
+	spec := domain.Spec{ID: fixture.InitializationVolumeID(r), SizeBytes: uint64(n) << 30, ChunkBytes: 1 << 30, Replicas: uint32(r), MinISR: uint32(r)}
+	identity := domain.CreateSpecFrom(spec)
+	identity.UseProfile = domain.UseProfileExt4
+	identity.PreferNode = fixture.NodeID(0)
+	identity.Domain, identity.Policy = domain.DomainZone, domain.PolicyBestEffort
+	v := &domain.Volume{Header: domain.Header{
+		ID: spec.ID, SizeBytes: spec.SizeBytes, ChunkBytes: spec.ChunkBytes, Replicas: spec.Replicas, MinISR: spec.MinISR,
+		Epoch: ^uint64(0) - 2, FirstEpoch: ^uint64(0) - 3, Target: members[0],
+		CreateOperation: fmt.Sprintf("%032x", r), CreateSpec: &identity, AdmissionGeneration: 1<<63 - 1,
+		Use: &domain.UseAuthority{Schema: 1, Profile: domain.UseProfileExt4, State: domain.UseFreshFs},
+	}, Chunks: make([]domain.Chunk, n)}
+	for i := range v.Chunks {
+		v.Chunks[i] = domain.Chunk{Replicas: members, ISR: members, ISRVer: ^uint64(0), Moving: &domain.Move{From: members[0], To: members[r]}}
+	}
+	return v
 }
 
 func TestInitializationOversizedStoredReply(t *testing.T) {

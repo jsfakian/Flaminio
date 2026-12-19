@@ -221,28 +221,10 @@ func (s *Service) createVolume(ctx context.Context, spec domain.Spec) (*domain.V
 	if _, err := s.ensurePlacementGate(ctx); err != nil {
 		return nil, err
 	}
-
-	// Classify any existing raw header before planning.
-	if v, err := s.resumeOrRefuse(ctx, spec.ID, cs); err != nil || v != nil {
-		return v, err
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, err
-			}
-			if v, err := s.resumeOrRefuse(ctx, spec.ID, cs); err != nil || v != nil {
-				return v, err
-			}
-		}
-		v, err := s.createVolumeAttempt(ctx, spec, cs)
-		if errors.Is(err, errGateConflict) {
-			continue
-		}
-		return v, err
-	}
-	return nil, status.Error(codes.Aborted, "too much contention")
+	return s.createIdentityVolume(ctx, spec)
 }
 
 func (s *Service) createVolumeAttempt(ctx context.Context, spec domain.Spec, cs domain.CreateSpec) (*domain.Volume, error) {
@@ -353,7 +335,7 @@ func truncID(op string) string {
 // resumeOrRefuse returns an existing volume when an identical create is already admitted or
 // complete, AlreadyExists on conflict, Aborted for deleting/published cases, or (nil,nil) to plan.
 func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.CreateSpec) (*domain.Volume, error) {
-	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxCreateRecordBytes)
+	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxIdentityHeaderBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -365,9 +347,39 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		}
 		return nil, nil
 	}
-	h, err := decodeHeaderBounded(e.Value)
+	ih, identity, err := decodeStoredHeader(id, e.Value)
 	if err != nil {
 		return nil, err
+	}
+	h := ih.Header
+	if s.identityActive(ctx) && !identity {
+		return nil, status.Error(codes.FailedPrecondition, "legacy volume requires identity inventory")
+	}
+	if s.identityActive(ctx) && !h.Creating && !h.Deleting {
+		ih, chunks, _, err := s.readIdentityVolume(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ih.CreateSpec != nil {
+			if !ih.CreateSpec.Equal(want) {
+				return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
+			}
+		} else if _, err := compatibleCreateIdentity(ih.Header, want); err != nil {
+			return nil, err
+		}
+		v := &domain.Volume{Header: ih.Header}
+		for _, c := range chunks {
+			nodes := make([]string, len(c.ReplicaRefs))
+			isr := make([]string, len(c.ISRRefs))
+			for i, r := range c.ReplicaRefs {
+				nodes[i] = r.Node
+			}
+			for i, r := range c.ISRRefs {
+				isr[i] = r.Node
+			}
+			v.Chunks = append(v.Chunks, domain.Chunk{Replicas: nodes, ISR: isr, ISRVer: c.ISRVer})
+		}
+		return v, nil
 	}
 	// Deleting before Creating / missing-root (S6/S7).
 	if h.Deleting {
@@ -395,6 +407,9 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		}
 		if !h.CreateSpec.Equal(want) {
 			return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
+		}
+		if identity {
+			return s.helpIdentityCreate(ctx, h.CreateOperation, e.Rev, ih)
 		}
 		return s.helpCreate(ctx, h.CreateOperation, e.Rev, h)
 	}
@@ -461,6 +476,25 @@ func (s *Service) replicaLoad(ctx context.Context) (map[string]int, error) {
 				return nil, err
 			}
 			if !ok {
+				continue
+			}
+			var probe struct {
+				IdentitySchema uint32 `json:"identity_schema"`
+			}
+			_ = json.Unmarshal(e.Value, &probe)
+			if probe.IdentitySchema == domain.IdentitySchema {
+				c, err := domain.DecodeIdentityChunk(e.Value, 5)
+				if err != nil {
+					continue
+				}
+				seen := map[string]bool{}
+				for _, r := range c.ReplicaRefs {
+					if !seen[r.Node] {
+						load[r.Node]++
+						seen[r.Node] = true
+					}
+				}
+				after = kr.Key
 				continue
 			}
 			c, err := decodeChunkBounded(e.Value)

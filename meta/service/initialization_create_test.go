@@ -21,7 +21,7 @@ func TestCreateUseAuthorityAtomic(t *testing.T) {
 		for _, profile := range []metav1.UseProfile{0, 1, 2} {
 			t.Run(fmt.Sprint(profile), func(t *testing.T) {
 				store := &scheduledKV{KV: b}
-				s := New(store, Options{TokenKey: initKey})
+				s := newTestService(t, store, Options{TokenKey: initKey})
 				addNodes(t, s, "a")
 				id := fmt.Sprintf("create%d", profile)
 				claims := 0
@@ -31,10 +31,11 @@ func TestCreateUseAuthorityAtomic(t *testing.T) {
 					if ok && e == nil {
 						for _, op := range o {
 							if op.Key == volumeKey(id) && !op.Delete {
-								var h domain.Header
-								if e := json.Unmarshal(op.Value, &h); e != nil {
+								ih, _, e := decodeStoredHeader(id, op.Value)
+								if e != nil {
 									t.Fatal(e)
 								}
+								h := ih.Header
 								if h.Creating {
 									claims++
 									original = h
@@ -101,17 +102,17 @@ func TestCreateUseAuthorityAtomic(t *testing.T) {
 func TestCreateUseAuthorityRecovery(t *testing.T) {
 	backends(t, func(t *testing.T, b kv.KV) {
 		ctx := context.Background()
-		s := New(b, Options{})
+		s := newTestService(t, b, Options{})
 		addNodes(t, s, "a")
 		cs := domain.CreateSpec{SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, UseProfile: 2}
 		op := strings.Repeat("d", 32)
 		u := domain.UseAuthority{Schema: 1, Profile: 2, State: domain.UseFreshFs}
 		root := createRoot{Schema: createRootSchema, Volume: "recover-use", Spec: cs, State: rootCopying, ChunkCount: 1, Staged: 1}
 		rb, _ := encodeRecord(root)
-		cb, _ := encodeRecord(domain.Chunk{Replicas: []string{"a"}, ISR: []string{"a"}, ISRVer: 1})
 		h := domain.Header{ID: root.Volume, SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Creating: true, CreateOperation: op, CreateSpec: &cs, AdmissionGeneration: 1, Use: &u}
-		hb, _ := encodeRecord(h)
-		writeTestOps(t, b, kv.Op{Key: createRootKey(op), Value: rb}, kv.Op{Key: createBirthKey(h.ID), Value: []byte("1")}, kv.Op{Key: createPlanKey(op, 0), Value: cb}, kv.Op{Key: volumeKey(h.ID), Value: hb})
+		writeTestOps(t, b, kv.Op{Key: createRootKey(op), Value: rb}, kv.Op{Key: createBirthKey(h.ID), Value: []byte("1")})
+		writePlanChunk(t, b, op, 0, domain.Chunk{Replicas: []string{"a"}, ISR: []string{"a"}, ISRVer: 1})
+		writeCreatingHeader(t, b, h)
 		if e := s.RunCreateRecovery(ctx); e != nil {
 			t.Fatal(e)
 		}
@@ -131,9 +132,7 @@ func TestLegacyUseProfileCompatibility(t *testing.T) {
 		h := header(t, b, r.Volume)
 		h.CreateSpec.UseProfile = 0
 		h.Use = nil
-		raw, _ := json.Marshal(h)
-		raw = bytes.Replace(raw, []byte(`,"use_profile":0`), nil, 1)
-		writeTestOps(t, b, kv.Op{Key: volumeKey(h.ID), Value: raw})
+		writeTestHeader(t, b, h)
 		for _, legacy := range []bool{false, true} {
 			if legacy {
 				h.CreateOperation = ""
@@ -180,7 +179,7 @@ func TestNonfreshUseRPCSealing(t *testing.T) {
 						if e != nil || p.Volume.Epoch != h.Epoch || p.Volume.UseProfile != metav1.UseProfile(desired) {
 							t.Fatalf("nonfresh Prepare: %+v %v", p, e)
 						}
-						att, e := New(b, Options{TokenKey: initKey}).Attach(context.Background(), &metav1.AttachRequest{Volume: h.ID, Node: "b", UseProfile: mode})
+						att, e := newTestService(t, b, Options{TokenKey: initKey}).Attach(context.Background(), &metav1.AttachRequest{Volume: h.ID, Node: "b", UseProfile: mode})
 						if e != nil || att.Volume.UseProfile != metav1.UseProfile(desired) {
 							t.Fatalf("fresh service Attach: %+v %v", att, e)
 						}

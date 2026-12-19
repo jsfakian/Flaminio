@@ -31,17 +31,18 @@ func useSnapshot(h domain.Header, revision int64, tombstoned bool) domain.UseSna
 // readUseHeader retains lifecycle information for the planner. Every subsequent admission
 // compares this exact header revision and tombstone absence, including unchanged replays.
 func (s *Service) readUseHeader(ctx context.Context, id string) (domain.Header, domain.UseSnapshot, error) {
-	e, found, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxCreateRecordBytes)
+	e, found, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxIdentityHeaderBytes)
 	if err != nil {
 		return domain.Header{}, domain.UseSnapshot{}, err
 	}
 	if !found {
 		return domain.Header{}, domain.UseSnapshot{}, fmt.Errorf("%w: volume %q", domain.ErrNotFound, id)
 	}
-	h, err := decodeHeaderBounded(e.Value)
+	ih, _, err := decodeStoredHeader(id, e.Value)
 	if err != nil {
 		return domain.Header{}, domain.UseSnapshot{}, err
 	}
+	h := ih.Header
 	if h.ID != id || !domain.ValidID(h.ID) || (h.CreateOperation == "") != (h.CreateSpec == nil) {
 		return domain.Header{}, domain.UseSnapshot{}, status.Error(codes.DataLoss, "volume header identity is inconsistent")
 	}
@@ -64,7 +65,22 @@ func (s *Service) commitUsePlan(ctx context.Context, h domain.Header, p domain.U
 		return h, 0, err
 	}
 	if !p.Changed {
-		ok, err := s.kv.Txn(ctx, useComparisons(p), nil)
+		cmps := useComparisons(p)
+		if s.identityActive(ctx) {
+			_, modeRev, merr := s.requireActive(ctx)
+			if merr != nil {
+				return h, 0, merr
+			}
+			_, grev, ok, gerr := s.readGate(ctx, h.ID)
+			if gerr != nil {
+				return h, 0, gerr
+			}
+			if !ok {
+				return h, 0, status.Error(codes.FailedPrecondition, "replica gate missing")
+			}
+			cmps = append(cmps, kv.Cmp{Key: replicaGateKey(h.ID), Rev: grev}, kv.Cmp{Key: identityModeKey(), Rev: modeRev})
+		}
+		ok, err := s.kv.Txn(ctx, cmps, nil)
 		if err != nil {
 			return h, 0, err
 		}
@@ -75,11 +91,45 @@ func (s *Service) commitUsePlan(ctx context.Context, h domain.Header, p domain.U
 		return h, p.Before.Revision, nil
 	}
 	h.Epoch, h.Target, h.Use = p.After.Epoch, p.After.Target, p.After.Use
-	b, err := encodeRecord(h)
-	if err != nil {
-		return h, 0, err
+	var b []byte
+	var err error
+	cmps := useComparisons(p)
+	ops := []kv.Op{}
+	if s.identityActive(ctx) {
+		_, modeRev, merr := s.requireActive(ctx)
+		if merr != nil {
+			return h, 0, merr
+		}
+		ih, _, rerr := s.readIdentityHeader(ctx, h.ID)
+		if rerr != nil {
+			return h, 0, rerr
+		}
+		ih.Epoch, ih.Target, ih.Use = h.Epoch, h.Target, h.Use
+		b, err = domain.EncodeIdentityHeader(ih)
+		if err != nil {
+			return h, 0, err
+		}
+		g, grev, ok, gerr := s.readGate(ctx, h.ID)
+		if gerr != nil {
+			return h, 0, gerr
+		}
+		if !ok {
+			return h, 0, status.Error(codes.FailedPrecondition, "replica gate missing")
+		}
+		gop, gerr := bumpGateOp(h.ID, g)
+		if gerr != nil {
+			return h, 0, gerr
+		}
+		cmps = append(cmps, kv.Cmp{Key: replicaGateKey(h.ID), Rev: grev}, kv.Cmp{Key: identityModeKey(), Rev: modeRev})
+		ops = []kv.Op{{Key: volumeKey(h.ID), Value: b}, gop}
+	} else {
+		b, err = encodeRecord(h)
+		if err != nil {
+			return h, 0, err
+		}
+		ops = []kv.Op{{Key: volumeKey(h.ID), Value: b}}
 	}
-	revision, ok, err := s.kv.TxnRev(ctx, useComparisons(p), []kv.Op{{Key: volumeKey(h.ID), Value: b}})
+	revision, ok, err := s.kv.TxnRev(ctx, cmps, ops)
 	if err != nil {
 		return h, 0, err
 	}
@@ -99,6 +149,28 @@ func useResponseError(h domain.Header, revision int64, changed bool, err error) 
 }
 
 func (s *Service) pinnedUseVolume(ctx context.Context, h domain.Header, revision int64) (*domain.Volume, error) {
+	if s.identityActive(ctx) {
+		ih, chunks, rev, err := s.readIdentityVolumeView(ctx, h.ID, revision)
+		if err != nil {
+			return nil, err
+		}
+		if rev != revision {
+			return nil, status.Errorf(codes.Aborted, "volume %q: committed attach revision %d superseded", h.ID, revision)
+		}
+		v := &domain.Volume{Header: ih.Header}
+		for _, c := range chunks {
+			nodes := make([]string, len(c.ReplicaRefs))
+			isr := make([]string, len(c.ISRRefs))
+			for i, r := range c.ReplicaRefs {
+				nodes[i] = r.Node
+			}
+			for i, r := range c.ISRRefs {
+				isr[i] = r.Node
+			}
+			v.Chunks = append(v.Chunks, domain.Chunk{Replicas: nodes, ISR: isr, ISRVer: c.ISRVer})
+		}
+		return v, nil
+	}
 	v, _, err := s.readVolumeView(ctx, h.ID, revision)
 	if err != nil {
 		return nil, err
@@ -122,6 +194,9 @@ func (s *Service) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeU
 	if !domain.ValidID(r.GetVolume()) || !domain.ValidID(r.GetNode()) || r.GetFirstEpoch() == 0 {
 		return nil, errStatus(fmt.Errorf("%w: prepare identity", domain.ErrInvalid))
 	}
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
+	}
 	h, snapshot, err := s.readUseHeader(ctx, r.GetVolume())
 	if err != nil {
 		return nil, errStatus(err)
@@ -141,7 +216,7 @@ func (s *Service) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeU
 	if err != nil {
 		return nil, useResponseError(h, revision, p.Changed, err)
 	}
-	return &metav1.VolumeResponse{Volume: volumePB(v)}, nil
+	return &metav1.VolumeResponse{Volume: s.volumeResponse(ctx, v)}, nil
 }
 
 func initializationInput(r *metav1.InitializationRequest) domain.InitializationInput {
@@ -176,8 +251,8 @@ func (s *Service) initializationTransition(ctx context.Context, r domain.Initial
 	return v, p, revision, nil
 }
 
-func initializationResponse(v *domain.Volume) *metav1.InitializationResponse {
-	return &metav1.InitializationResponse{Volume: volumePB(v), Operation: v.Use.Operation, Epoch: v.Epoch}
+func (s *Service) initializationResponse(ctx context.Context, v *domain.Volume) *metav1.InitializationResponse {
+	return &metav1.InitializationResponse{Volume: s.volumeResponse(ctx, v), Operation: v.Use.Operation, Epoch: v.Epoch}
 }
 
 func (s *Service) ReserveInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
@@ -217,7 +292,7 @@ func (s *Service) ReserveInitialization(ctx context.Context, r *metav1.Initializ
 	if err := ctx.Err(); err != nil {
 		return nil, useResponseError(v.Header, revision, p.Changed, err)
 	}
-	out := initializationResponse(v)
+	out := s.initializationResponse(ctx, v)
 	out.Credentials = &metav1.InitializationCredentials{ReplicaToken: token, InitializerTicket: ticket, TargetHandoff: handoff}
 	return out, nil
 }
@@ -231,7 +306,7 @@ func (s *Service) GetInitialization(ctx context.Context, r *metav1.Initializatio
 	if err != nil {
 		return nil, err
 	}
-	return initializationResponse(v), nil
+	return s.initializationResponse(ctx, v), nil
 }
 
 func (s *Service) StartInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
@@ -243,7 +318,7 @@ func (s *Service) StartInitialization(ctx context.Context, r *metav1.Initializat
 	if err != nil {
 		return nil, err
 	}
-	return initializationResponse(v), nil // Only the winning CAS returns Start permission.
+	return s.initializationResponse(ctx, v), nil // Only the winning CAS returns Start permission.
 }
 
 func (s *Service) FinishInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.VolumeResponse, error) {
@@ -255,5 +330,5 @@ func (s *Service) FinishInitialization(ctx context.Context, r *metav1.Initializa
 	if err != nil {
 		return nil, err
 	}
-	return &metav1.VolumeResponse{Volume: volumePB(v)}, nil
+	return &metav1.VolumeResponse{Volume: s.volumeResponse(ctx, v)}, nil
 }

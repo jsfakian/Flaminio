@@ -10,12 +10,13 @@
 // it:
 //
 //	"FLCT"  magic
-//	u8      version (1 or 2)
+//	u8      version (1, 2 or 3)
 //	u16     length of the volume id, then the id
 //	u64     epoch
 //	u16     length of the node id, then the id
 //	i64     issue time, Unix seconds (for audit only: validity comes from the epoch)
-//	u64     version 2 only: the volume's first epoch, above 0 and below the epoch
+//	u64     version 2 and 3: the volume's first epoch; version 2 requires it above 0 and below the epoch
+//	16      version 3 only: the proven FE0 legacy incarnation
 //
 // Version 2 carries the volume's first epoch (docs/issues/30): a replica fenced below it holds
 // only what earlier volumes of the name left, and deletes it. A volume without a first epoch
@@ -36,8 +37,9 @@ const (
 	// version1 has no first epoch; version2 adds it.
 	version1 = 1
 	version2 = 2
+	version3 = 3
 	// MaxLen bounds a token, so a peer cannot make a replica buffer without limit.
-	MaxLen = 4 + 1 + 2 + 255 + 8 + 2 + 255 + 8 + 8 + ed25519.SignatureSize
+	MaxLen = 4 + 1 + 2 + 255 + 8 + 2 + 255 + 8 + 8 + 16 + ed25519.SignatureSize
 )
 
 // Claims are what a token grants: I/O on Volume, as Epoch's target running on Node.
@@ -49,6 +51,8 @@ type Claims struct {
 	// FirstEpoch is the volume's first epoch, below Epoch; 0 for a volume without one, whose
 	// tokens are version 1.
 	FirstEpoch uint64
+	// LegacyIncarnation is the exact 16-byte FE0 identity carried by FLCTv3.
+	LegacyIncarnation []byte
 }
 
 // Sign encodes and signs claims.
@@ -59,10 +63,16 @@ func Sign(key ed25519.PrivateKey, c Claims) ([]byte, error) {
 	if c.FirstEpoch != 0 && c.FirstEpoch >= c.Epoch {
 		return nil, fmt.Errorf("first epoch %d is not below epoch %d", c.FirstEpoch, c.Epoch)
 	}
+	if len(c.LegacyIncarnation) != 0 && (c.FirstEpoch != 0 || len(c.LegacyIncarnation) != 16) {
+		return nil, errors.New("legacy incarnation requires first epoch 0 and 16 bytes")
+	}
 	b := []byte(magic)
-	if c.FirstEpoch == 0 {
+	switch {
+	case len(c.LegacyIncarnation) == 16:
+		b = append(b, version3)
+	case c.FirstEpoch == 0:
 		b = append(b, version1)
-	} else {
+	default:
 		b = append(b, version2)
 	}
 	b = binary.BigEndian.AppendUint16(b, uint16(len(c.Volume)))
@@ -71,8 +81,11 @@ func Sign(key ed25519.PrivateKey, c Claims) ([]byte, error) {
 	b = binary.BigEndian.AppendUint16(b, uint16(len(c.Node)))
 	b = append(b, c.Node...)
 	b = binary.BigEndian.AppendUint64(b, uint64(c.IssuedAt))
-	if c.FirstEpoch != 0 {
+	if c.FirstEpoch != 0 || len(c.LegacyIncarnation) == 16 {
 		b = binary.BigEndian.AppendUint64(b, c.FirstEpoch)
+	}
+	if len(c.LegacyIncarnation) == 16 {
+		b = append(b, c.LegacyIncarnation...)
 	}
 	return append(b, ed25519.Sign(key, b)...), nil
 }
@@ -96,7 +109,7 @@ func Verify(pub ed25519.PublicKey, tok []byte) (Claims, error) {
 		return Claims{}, ErrInvalid
 	}
 	v := r.u8()
-	if v != version1 && v != version2 {
+	if v != version1 && v != version2 && v != version3 {
 		return Claims{}, ErrInvalid
 	}
 	c.Volume = string(r.take(int(r.u16())))
@@ -106,6 +119,23 @@ func Verify(pub ed25519.PublicKey, tok []byte) (Claims, error) {
 	if v == version2 {
 		c.FirstEpoch = r.u64()
 		if c.FirstEpoch == 0 || c.FirstEpoch >= c.Epoch {
+			return Claims{}, ErrInvalid
+		}
+	}
+	if v == version3 {
+		c.FirstEpoch = r.u64()
+		c.LegacyIncarnation = append([]byte(nil), r.take(16)...)
+		if c.FirstEpoch != 0 || len(c.LegacyIncarnation) != 16 {
+			return Claims{}, ErrInvalid
+		}
+		zero := true
+		for _, b := range c.LegacyIncarnation {
+			if b != 0 {
+				zero = false
+				break
+			}
+		}
+		if zero {
 			return Claims{}, ErrInvalid
 		}
 	}
