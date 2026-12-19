@@ -290,6 +290,10 @@ impl MetaPort for Meta {
                 ..Default::default()
             }),
             Call::ConfirmDeletion(_) => Answer::ConfirmDeletion(pb::ConfirmDeletionResponse {}),
+            Call::ReplaceReplicaStore(_) => Answer::Failed {
+                code: flaminio_metaclient::Code::FailedPrecondition,
+                message: "replacement fixture is not used by this test".into(),
+            },
         };
         self.sender.send(Input::Meta { id, answer }).unwrap();
     }

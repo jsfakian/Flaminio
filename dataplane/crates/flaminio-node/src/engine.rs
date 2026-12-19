@@ -41,7 +41,7 @@ use flaminio_repl::initialization::{Profile, valid_operation};
 use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
 use flaminio_repl::target::{FastRead, Op, OpResult, Output as TOut, Target};
-use flaminio_repl::types::{Block, NodeId, Timing};
+use flaminio_repl::types::{Block, NodeId, Role, Timing};
 use flaminio_store::BlockDevice;
 use smol::channel;
 
@@ -49,7 +49,7 @@ use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
 use crate::replica::{ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32};
 use flaminio_repl::msg::ReplicaGrantProof;
 use flaminio_repl::replica::{BootstrapAction, GrantPage};
-use flaminio_repl::types::{BootstrapId, Profile as IdentityProfile, Role};
+use flaminio_repl::types::{BootstrapId, Profile as IdentityProfile};
 
 /// Data in flight.
 #[derive(Clone, PartialEq, Eq)]
@@ -708,6 +708,13 @@ struct TargetRt {
     /// Refresh uses ReadIdentityVolumePage when GetVolume refuses a paged volume.
     paged: bool,
     page: Option<PageAssembly>,
+    /// Exact identity rows. Empty on a pre-activation or test fixture volume.
+    identity_chunks: Vec<pb::ChunkMeta>,
+    identity: bool,
+    /// One in-flight ReplaceReplicaStore or replacement drop, owned by the engine.
+    replace_busy: bool,
+    /// Replacement operations whose dirty set was already dropped for a full copy.
+    replace_full: BTreeMap<u32, Vec<u8>>,
     size: u64,
     chunk_size: u64,
     replica_count: usize,
@@ -741,12 +748,14 @@ impl TargetRt {
     fn chunk_meta(&mut self, c: &pb::ChunkMeta) -> ChunkMeta {
         let (replicas, isr, moving_from, moving_to) = chunk_membership(c)
             .unwrap_or_else(|| (Vec::new(), Vec::new(), String::new(), String::new()));
+        // Same-node replacement is driven by the engine, not the name-based move steps.
+        let moving = (!moving_from.is_empty() && c.move_kind != pb::MoveKind::Replacement as i32)
+            .then(|| (self.node_id(&moving_from), self.node_id(&moving_to)));
         ChunkMeta {
             replicas: replicas.iter().map(|r| self.node_id(r)).collect(),
             isr: isr.iter().map(|r| self.node_id(r)).collect(),
             isr_ver: c.isr_ver,
-            moving: (!moving_from.is_empty())
-                .then(|| (self.node_id(&moving_from), self.node_id(&moving_to))),
+            moving,
         }
     }
 
@@ -792,13 +801,20 @@ impl TargetRt {
         if new.isr_ver > version {
             let meta = self.chunk_meta(new);
             self.view.chunks[i] = meta;
+            if i < self.identity_chunks.len() {
+                self.identity_chunks[i] = new.clone();
+            }
         } else if new.isr_ver == version {
             // A requested move has no ISR version of its own.
             let (_, _, moving_from, moving_to) = chunk_membership(new)
                 .unwrap_or_else(|| (Vec::new(), Vec::new(), String::new(), String::new()));
-            let moving = (!moving_from.is_empty())
+            let moving = (!moving_from.is_empty()
+                && new.move_kind != pb::MoveKind::Replacement as i32)
                 .then(|| (self.node_id(&moving_from), self.node_id(&moving_to)));
             self.view.chunks[i].moving = moving;
+            if i < self.identity_chunks.len() {
+                self.identity_chunks[i] = new.clone();
+            }
         }
     }
 
@@ -896,6 +912,137 @@ fn apply_page(
     }
 }
 
+fn refs_contain(refs: &[pb::ReplicaRef], node: &str, uuid: &str) -> bool {
+    refs.iter().any(|r| r.node == node && r.device_uuid == uuid)
+}
+
+fn ref_for_node<'a>(
+    refs: &'a [pb::ReplicaRef],
+    node: &str,
+    observed: Option<&str>,
+) -> Option<&'a pb::ReplicaRef> {
+    if let Some(uuid) = observed
+        && let Some(r) = refs
+            .iter()
+            .find(|r| r.node == node && r.device_uuid == uuid)
+    {
+        return Some(r);
+    }
+    refs.iter().find(|r| r.node == node)
+}
+
+fn uuid_text(uuid: [u8; 16]) -> String {
+    flaminio_format::Uuid(uuid).to_string()
+}
+
+fn new_operation() -> Option<Vec<u8>> {
+    let mut op = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut op).ok()?;
+    (op != [0; 16]).then_some(op.to_vec())
+}
+
+fn identity_change_isr(
+    rt: &TargetRt,
+    peers: &BTreeMap<String, ([u8; 16], u64, Option<SocketAddr>)>,
+    volume: &str,
+    epoch: u64,
+    changes: &[flaminio_repl::meta::IsrChange],
+) -> Option<pb::ChangeIsrRequest> {
+    let mut out = Vec::with_capacity(changes.len());
+    for change in changes {
+        let row = rt.identity_chunks.get(change.chunk as usize)?;
+        let observed = |node: &str| peers.get(node).map(|(u, _, _)| uuid_text(*u));
+        let replacement = row.move_kind == pb::MoveKind::Replacement as i32;
+        let dest = row.moving_to_ref.clone();
+        let joining_dest = replacement
+            && dest.as_ref().is_some_and(|to| {
+                change.new_isr.iter().any(|&n| {
+                    rt.nodes
+                        .get(n as usize)
+                        .is_some_and(|name| name == &to.node)
+                }) && !refs_contain(&row.isr_refs, &to.node, &to.device_uuid)
+            });
+        if joining_dest {
+            let to = dest.as_ref()?;
+            // Target proposes join only after its full resync finishes. Recheck the
+            // current replacement frontier: version, operation and observed dest UUID.
+            if row.isr_ver != change.expected_ver || row.move_operation.len() != 16 {
+                return None;
+            }
+            let observed_uuid = observed(&to.node)?;
+            if observed_uuid != to.device_uuid {
+                return None;
+            }
+        }
+        let mut new_isr_refs = Vec::new();
+        for &n in &change.new_isr {
+            let name = rt.nodes.get(n as usize)?;
+            if joining_dest && dest.as_ref().is_some_and(|to| to.node == *name) {
+                new_isr_refs.push(dest.clone()?);
+                continue;
+            }
+            let obs = observed(name);
+            new_isr_refs.push(
+                ref_for_node(&row.isr_refs, name, obs.as_deref())
+                    .cloned()
+                    .or_else(|| ref_for_node(&row.replica_refs, name, obs.as_deref()).cloned())?,
+            );
+        }
+        let mut change_replicas = change.new_replicas.is_some() || joining_dest;
+        let mut new_replica_refs = Vec::new();
+        if joining_dest {
+            new_replica_refs = row.replica_refs.clone();
+            if let Some(to) = &dest
+                && !refs_contain(&new_replica_refs, &to.node, &to.device_uuid)
+            {
+                new_replica_refs.push(to.clone());
+            }
+        } else if let Some(nodes) = &change.new_replicas {
+            for &n in nodes {
+                let name = rt.nodes.get(n as usize)?;
+                let obs = observed(name);
+                new_replica_refs.push(
+                    ref_for_node(&row.replica_refs, name, obs.as_deref())
+                        .cloned()
+                        .or_else(|| {
+                            row.moving_to_ref
+                                .as_ref()
+                                .filter(|r| r.node == *name)
+                                .cloned()
+                        })
+                        .or_else(|| {
+                            row.moving_from_ref
+                                .as_ref()
+                                .filter(|r| r.node == *name)
+                                .cloned()
+                        })?,
+                );
+            }
+        }
+        if replacement && !joining_dest && change.new_replicas.is_some() {
+            change_replicas = true;
+        }
+        out.push(pb::IsrChange {
+            chunk: change.chunk,
+            expected_ver: change.expected_ver,
+            change_replicas,
+            new_isr_refs,
+            new_replica_refs,
+            expected_move_operation: if row.move_operation.is_empty() {
+                Vec::new()
+            } else {
+                row.move_operation.clone()
+            },
+            ..Default::default()
+        });
+    }
+    Some(pb::ChangeIsrRequest {
+        volume: volume.to_string(),
+        epoch,
+        changes: out,
+    })
+}
+
 fn valid_store_uuid(uuid: &str) -> bool {
     uuid.len() == 36
         && uuid.bytes().enumerate().all(|(i, b)| {
@@ -908,8 +1055,12 @@ fn valid_store_uuid(uuid: &str) -> bool {
         && uuid.bytes().any(|b| b != b'0' && b != b'-')
 }
 
+fn identity_chunk(c: &pb::ChunkMeta) -> bool {
+    c.identity_schema == 2 || !c.replica_refs.is_empty()
+}
+
 fn chunk_membership(c: &pb::ChunkMeta) -> Option<(Vec<String>, Vec<String>, String, String)> {
-    if c.identity_schema == 2 || !c.replica_refs.is_empty() {
+    if identity_chunk(c) {
         if !c.replicas.is_empty()
             || !c.isr.is_empty()
             || !c.moving_from.is_empty()
@@ -917,21 +1068,28 @@ fn chunk_membership(c: &pb::ChunkMeta) -> Option<(Vec<String>, Vec<String>, Stri
         {
             return None;
         }
-        let names = |refs: &[pb::ReplicaRef]| -> Option<Vec<String>> {
+        let names = |refs: &[pb::ReplicaRef], unique_nodes: bool| -> Option<Vec<String>> {
             let mut out = Vec::with_capacity(refs.len());
+            let mut seen = BTreeSet::new();
             for r in refs {
                 if !valid_node_name(&r.node) || !valid_store_uuid(&r.device_uuid) {
                     return None;
                 }
-                if out.contains(&r.node) {
+                if !seen.insert((r.node.clone(), r.device_uuid.clone())) {
                     return None;
                 }
-                out.push(r.node.clone());
+                if unique_nodes && out.contains(&r.node) {
+                    return None;
+                }
+                if !out.contains(&r.node) {
+                    out.push(r.node.clone());
+                }
             }
             Some(out)
         };
-        let replicas = names(&c.replica_refs)?;
-        let isr = names(&c.isr_refs)?;
+        // Same-node replacement may temporarily keep old and new UUIDs in replica_refs.
+        let replicas = names(&c.replica_refs, false)?;
+        let isr = names(&c.isr_refs, true)?;
         let (from, to) = match (&c.moving_from_ref, &c.moving_to_ref) {
             (None, None) => (String::new(), String::new()),
             (Some(a), Some(b))
@@ -962,6 +1120,7 @@ fn valid_chunk_membership(chunks: &[pb::ChunkMeta], replica_count: usize, min_is
                 return false;
             };
             let moving = !moving_from.is_empty() || !moving_to.is_empty();
+            let replacement = c.move_kind == pb::MoveKind::Replacement as i32;
             let unique = |names: &[String]| {
                 names
                     .iter()
@@ -978,10 +1137,11 @@ fn valid_chunk_membership(chunks: &[pb::ChunkMeta], replica_count: usize, min_is
                 && (!moving
                     || (valid_node_name(&moving_from)
                         && valid_node_name(&moving_to)
-                        && moving_from != moving_to
+                        && (replacement || moving_from != moving_to)
                         && replicas.contains(&moving_from)
-                        && (replicas.contains(&moving_to)
-                            == (replicas.len() == replica_count + 1))))
+                        && (replacement
+                            || replicas.contains(&moving_to)
+                                == (replicas.len() == replica_count + 1))))
         })
 }
 
@@ -1110,6 +1270,16 @@ enum MetaWait {
     },
     ListTombstones,
     ConfirmDeletion,
+    Replace {
+        volume: String,
+        generation: u64,
+        chunk: u32,
+    },
+    ReplaceDrop {
+        volume: String,
+        generation: u64,
+        chunks: Vec<u32>,
+    },
 }
 
 enum HelloSink {
@@ -3389,6 +3559,77 @@ impl<D: BlockDevice> Engine<D> {
                     eprintln!("flaminio-node: tombstone confirm failed: {code:?}: {message}");
                 }
             }
+            MetaWait::Replace {
+                volume,
+                generation,
+                chunk,
+            } => {
+                let Some(rt) = self
+                    .targets
+                    .get_mut(&volume)
+                    .filter(|rt| rt.generation == generation)
+                else {
+                    return;
+                };
+                rt.replace_busy = false;
+                match answer {
+                    Answer::ReplaceReplicaStore(r) if r.applied => {
+                        if let Some(row) = r.chunk
+                            && (chunk as usize) < rt.identity_chunks.len()
+                        {
+                            rt.merge_chunk(chunk as usize, &row);
+                        }
+                        self.close_stale_role_sessions(now, &volume);
+                    }
+                    Answer::ReplaceReplicaStore(r) => {
+                        eprintln!(
+                            "flaminio-node: {volume}: replacement of chunk {chunk} refused: {}",
+                            r.reason
+                        );
+                    }
+                    Answer::Failed { code, message } => {
+                        eprintln!(
+                            "flaminio-node: {volume}: ReplaceReplicaStore failed: {code:?}: {message}"
+                        );
+                    }
+                    _ => {}
+                }
+                self.drain(now, &volume);
+            }
+            MetaWait::ReplaceDrop {
+                volume,
+                generation,
+                chunks,
+            } => {
+                let Some(rt) = self
+                    .targets
+                    .get_mut(&volume)
+                    .filter(|rt| rt.generation == generation)
+                else {
+                    return;
+                };
+                rt.replace_busy = false;
+                let Answer::ChangeIsr(r) = answer else {
+                    self.drain(now, &volume);
+                    return;
+                };
+                if r.epoch > rt.view.epoch {
+                    self.drain(now, &volume);
+                    return;
+                }
+                if r.applied
+                    && valid_isr_indices(&chunks, rt.view.chunks.len())
+                    && r.chunks.len() == chunks.len()
+                    && rt.valid_chunks(&r.chunks)
+                    && r.epoch == rt.view.epoch
+                {
+                    for (&c, m) in chunks.iter().zip(&r.chunks) {
+                        rt.merge_chunk(c as usize, m);
+                    }
+                }
+                self.close_stale_role_sessions(now, &volume);
+                self.drain(now, &volume);
+            }
             MetaWait::Nodes { volume, generation } => {
                 if self
                     .targets
@@ -3445,13 +3686,16 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         if v.epoch == rt.view.epoch {
+            if rt.identity {
+                rt.identity_chunks = v.chunks.clone();
+            }
             for (i, new) in v.chunks.iter().enumerate() {
                 rt.merge_chunk(i, new);
             }
         }
         let mut view = rt.view.clone();
         view.epoch = v.epoch;
-        if rt.missing_addrs() {
+        if rt.missing_addrs() || rt.identity {
             self.meta_call(
                 Call::ListNodes(pb::ListNodesRequest {}),
                 MetaWait::Nodes {
@@ -3543,7 +3787,8 @@ impl<D: BlockDevice> Engine<D> {
                 replicas: replicas.iter().map(|r| id(r, &mut nodes)).collect(),
                 isr: isr.iter().map(|r| id(r, &mut nodes)).collect(),
                 isr_ver: c.isr_ver,
-                moving: (!moving_from.is_empty())
+                moving: (!moving_from.is_empty()
+                    && c.move_kind != pb::MoveKind::Replacement as i32)
                     .then(|| (id(&moving_from, &mut nodes), id(&moving_to, &mut nodes))),
             });
         }
@@ -3569,6 +3814,7 @@ impl<D: BlockDevice> Engine<D> {
         let us = sample.elapsed_us();
         self.clock.admit(sample).map_err(|e| e.to_string())?;
         let sm = Target::new(local, 0, &view, self.cfg.timing, self.cfg.max_io, us);
+        let identity = v.identity_schema == 2;
         Ok(TargetRt {
             sm,
             view,
@@ -3579,6 +3825,14 @@ impl<D: BlockDevice> Engine<D> {
             legacy_incarnation: claims.legacy_incarnation,
             paged: v.paged_legacy,
             page: None,
+            identity_chunks: if identity {
+                v.chunks.clone()
+            } else {
+                Vec::new()
+            },
+            identity,
+            replace_busy: false,
+            replace_full: BTreeMap::new(),
             size: v.size_bytes,
             chunk_size: v.chunk_bytes,
             replica_count: v.replicas as usize,
@@ -3788,25 +4042,36 @@ impl<D: BlockDevice> Engine<D> {
                             isr.join("+")
                         );
                     }
-                    let call = pb::ChangeIsrRequest {
-                        volume: volume.to_string(),
-                        epoch,
-                        changes: changes
-                            .iter()
-                            .map(|c| pb::IsrChange {
-                                chunk: c.chunk,
-                                expected_ver: c.expected_ver,
-                                new_isr: names(&c.new_isr),
-                                change_replicas: c.new_replicas.is_some(),
-                                new_replicas: c
-                                    .new_replicas
-                                    .iter()
-                                    .flatten()
-                                    .map(|n| rt.nodes[*n as usize].clone())
-                                    .collect(),
-                                ..Default::default()
-                            })
-                            .collect(),
+                    let call = if rt.identity {
+                        let peers = self.peer_stores.clone();
+                        let Some(rt) = self.targets.get(volume) else {
+                            continue;
+                        };
+                        match identity_change_isr(rt, &peers, volume, epoch, &changes) {
+                            Some(call) => call,
+                            None => continue,
+                        }
+                    } else {
+                        pb::ChangeIsrRequest {
+                            volume: volume.to_string(),
+                            epoch,
+                            changes: changes
+                                .iter()
+                                .map(|c| pb::IsrChange {
+                                    chunk: c.chunk,
+                                    expected_ver: c.expected_ver,
+                                    new_isr: names(&c.new_isr),
+                                    change_replicas: c.new_replicas.is_some(),
+                                    new_replicas: c
+                                        .new_replicas
+                                        .iter()
+                                        .flatten()
+                                        .map(|n| rt.nodes[*n as usize].clone())
+                                        .collect(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                        }
                     };
                     self.meta_call(
                         Call::ChangeIsr(call),
@@ -3821,6 +4086,7 @@ impl<D: BlockDevice> Engine<D> {
                 TOut::Done { op: sub, result } => self.sub_done(volume, sub, result),
             }
         }
+        self.drive_replacement(now, volume);
         self.fail_store_targets();
         let deposed = self.targets.get(volume).and_then(|rt| {
             (rt.sm.is_deposed() && !rt.deposed_reported).then(|| {
@@ -4288,8 +4554,24 @@ impl<D: BlockDevice> Engine<D> {
 
     fn roles_for(rt: &TargetRt, node: NodeId) -> BTreeMap<u32, Role> {
         let mut roles = BTreeMap::new();
+        let name = rt
+            .nodes
+            .get(node as usize)
+            .map(String::as_str)
+            .unwrap_or("");
         for (i, chunk) in rt.view.chunks.iter().enumerate() {
-            let role = if chunk.moving.is_some_and(|(_, to)| to == node) {
+            let replacement = rt.identity_chunks.get(i).is_some_and(|c| {
+                c.move_kind == pb::MoveKind::Replacement as i32
+                    && c.moving_to_ref.as_ref().is_some_and(|r| r.node == name)
+                    && !c.isr_refs.iter().any(|r| {
+                        c.moving_to_ref
+                            .as_ref()
+                            .is_some_and(|to| r.node == to.node && r.device_uuid == to.device_uuid)
+                    })
+            });
+            let role = if replacement {
+                Role::ReplacementDest
+            } else if chunk.moving.is_some_and(|(_, to)| to == node) {
                 Role::MoveDest
             } else if chunk.isr.contains(&node) {
                 Role::Member
@@ -4335,6 +4617,169 @@ impl<D: BlockDevice> Engine<D> {
             if let Some(rt) = self.targets.get_mut(volume) {
                 rt.sessions.remove(&node);
                 rt.sm.rehello(us, node);
+            }
+        }
+        let _ = now;
+    }
+
+    /// After ordinary ISR removal, replace a lost store UUID and reconstruct the current
+    /// frontier before join. Snapshot and root profiles refuse at ReplaceReplicaStore.
+    fn drive_replacement(&mut self, now: Instant, volume: &str) {
+        let Some(rt) = self.targets.get(volume) else {
+            return;
+        };
+        if !rt.identity || rt.replace_busy || rt.sm.is_deposed() {
+            return;
+        }
+        let generation = rt.generation;
+        let epoch = rt.view.epoch;
+        let first_epoch = rt.first_epoch;
+        let lid = if first_epoch == 0 {
+            rt.legacy_incarnation.to_vec()
+        } else {
+            Vec::new()
+        };
+        let min_isr = rt.view.min_isr;
+        let nodes = rt.nodes.clone();
+        let chunks = rt.identity_chunks.clone();
+        let peers = self.peer_stores.clone();
+
+        // Drop the old ref only after the new ref has joined.
+        let mut drop_chunks = Vec::new();
+        let mut drop_changes = Vec::new();
+        for (i, row) in chunks.iter().enumerate() {
+            if row.move_kind != pb::MoveKind::Replacement as i32 {
+                continue;
+            }
+            let (Some(from), Some(to)) = (&row.moving_from_ref, &row.moving_to_ref) else {
+                continue;
+            };
+            if refs_contain(&row.isr_refs, &to.node, &to.device_uuid)
+                && refs_contain(&row.replica_refs, &from.node, &from.device_uuid)
+            {
+                drop_chunks.push(i as u32);
+                drop_changes.push(pb::IsrChange {
+                    chunk: i as u32,
+                    expected_ver: row.isr_ver,
+                    change_replicas: true,
+                    new_isr_refs: row.isr_refs.clone(),
+                    new_replica_refs: row
+                        .replica_refs
+                        .iter()
+                        .filter(|r| !(r.node == from.node && r.device_uuid == from.device_uuid))
+                        .cloned()
+                        .collect(),
+                    expected_move_operation: row.move_operation.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        if !drop_changes.is_empty() && drop_changes.len() <= MAX_CHANGES_PER_REQUEST {
+            if let Some(rt) = self.targets.get_mut(volume) {
+                rt.replace_busy = true;
+            }
+            self.meta_call(
+                Call::ChangeIsr(pb::ChangeIsrRequest {
+                    volume: volume.to_string(),
+                    epoch,
+                    changes: drop_changes,
+                }),
+                MetaWait::ReplaceDrop {
+                    volume: volume.to_string(),
+                    generation,
+                    chunks: drop_chunks,
+                },
+            );
+            return;
+        }
+
+        // Drop recorded full-copy marks once the replacement operation is gone.
+        if let Some(rt) = self.targets.get_mut(volume) {
+            rt.replace_full.retain(|chunk, op| {
+                chunks.get(*chunk as usize).is_some_and(|row| {
+                    row.move_kind == pb::MoveKind::Replacement as i32 && row.move_operation == *op
+                })
+            });
+        }
+
+        // A replacement destination is a new store. Copy the whole current chunk once,
+        // including holes and live writes, never the dirty set left by the old UUID.
+        for (i, row) in chunks.iter().enumerate() {
+            if row.move_kind != pb::MoveKind::Replacement as i32 {
+                continue;
+            }
+            let Some(to) = &row.moving_to_ref else {
+                continue;
+            };
+            let Some(node) = nodes.iter().position(|n| n == &to.node) else {
+                continue;
+            };
+            if row.move_operation.len() != 16 {
+                continue;
+            }
+            let Some(rt) = self.targets.get_mut(volume) else {
+                return;
+            };
+            if rt.replace_full.get(&(i as u32)) == Some(&row.move_operation) {
+                continue;
+            }
+            rt.sm.require_full_copy(i as u32, node as NodeId);
+            rt.replace_full.insert(i as u32, row.move_operation.clone());
+        }
+
+        // Start replacement only after the old ref is out of the ISR.
+        for (i, row) in chunks.iter().enumerate() {
+            if !row.initial_pending_refs.is_empty()
+                || row.moving_to_ref.is_some()
+                || row.isr_refs.len() < min_isr
+            {
+                continue;
+            }
+            for old in &row.replica_refs {
+                if refs_contain(&row.isr_refs, &old.node, &old.device_uuid) {
+                    continue;
+                }
+                let Some((uuid, generation_now, _)) = peers.get(&old.node).copied() else {
+                    continue;
+                };
+                let new_uuid = uuid_text(uuid);
+                if new_uuid == old.device_uuid || generation_now == 0 {
+                    continue;
+                }
+                let Some(operation) = new_operation() else {
+                    return;
+                };
+                if let Some(rt) = self.targets.get_mut(volume) {
+                    rt.replace_busy = true;
+                }
+                eprintln!(
+                    "flaminio-node: {volume}: replacing store {} of {} chunk {i}",
+                    old.device_uuid, old.node
+                );
+                self.meta_call(
+                    Call::ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest {
+                        volume: volume.to_string(),
+                        first_epoch,
+                        epoch,
+                        chunk: i as u32,
+                        expected_ver: row.isr_ver,
+                        old_ref: Some(old.clone()),
+                        new_ref: Some(pb::ReplicaRef {
+                            node: old.node.clone(),
+                            device_uuid: new_uuid,
+                        }),
+                        expected_store_generation: generation_now,
+                        operation,
+                        legacy_incarnation: lid.clone(),
+                    }),
+                    MetaWait::Replace {
+                        volume: volume.to_string(),
+                        generation,
+                        chunk: i as u32,
+                    },
+                );
+                let _ = now;
+                return;
             }
         }
         let _ = now;
@@ -5341,6 +5786,10 @@ mod metadata_tests {
                     subs: BTreeMap::new(),
                     reads: BTreeMap::new(),
                     deposed_reported: false,
+                    identity_chunks: Vec::new(),
+                    identity: false,
+                    replace_busy: false,
+                    replace_full: BTreeMap::new(),
                 },
             );
             engine.meta_waits.insert(

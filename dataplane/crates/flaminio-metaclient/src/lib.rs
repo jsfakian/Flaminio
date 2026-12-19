@@ -56,6 +56,7 @@ pub enum Call {
     ObserveEnrollmentStore(pb::ObserveEnrollmentStoreRequest),
     ListTombstones(pb::ListTombstonesRequest),
     ConfirmDeletion(pb::ConfirmDeletionRequest),
+    ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest),
 }
 
 impl Call {
@@ -92,6 +93,7 @@ pub enum Answer {
     ObserveEnrollmentStore(pb::ObserveEnrollmentStoreResponse),
     ListTombstones(pb::ListTombstonesResponse),
     ConfirmDeletion(pb::ConfirmDeletionResponse),
+    ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
         code: tonic::Code,
@@ -368,6 +370,9 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::ConfirmDeletion(r) => unary(ch, "ConfirmDeletion", r)
             .await
             .map(Answer::ConfirmDeletion),
+        Call::ReplaceReplicaStore(r) => unary(ch, "ReplaceReplicaStore", r)
+            .await
+            .map(Answer::ReplaceReplicaStore),
     };
     r.unwrap_or_else(|s| Answer::Failed {
         code: s.code(),

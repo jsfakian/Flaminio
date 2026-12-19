@@ -633,6 +633,7 @@ cmd_pki() {
 # one and of two etcd members.
 cmd_meta_smoke() {
     local vm vol out
+    ensure_identity_active
     vol="smoke-$(date +%s)"
     for vm in $(vms_of cluster); do
         local labels=()
@@ -646,12 +647,12 @@ cmd_meta_smoke() {
     done
     log "nodes: $(metactl "$VM_A" "$VM_A" nodes | jq -c '[.nodes[] | {id, alive, witness: (.labels // {} | has("flaminio.io/witness")), zone: .labels["topology.kubernetes.io/zone"]}]')"
     out=$(metactl "$VM_A" "$VM_A" create "$vol" 1G 2 1 256M)
-    log "created $vol: $(jq -c '[.volume.chunks[].replicas]' <<<"$out")"
+    log "created $vol: $(jq -c "[.volume.chunks[] | $chunk_replica_nodes]" <<<"$out")"
     # The volume's epochs start at its first epoch, the revision of its claim (docs/issues/30).
     local first
     first=$(jq -r .volume.epoch <<<"$out")
     [[ $first =~ ^[0-9]+$ ]] || die "the created volume has no epoch: $out"
-    if jq -e --arg w "$VM_W" '[.volume.chunks[].replicas[]] | index($w)' <<<"$out" >/dev/null; then
+    if jq -e --arg w "$VM_W" "[.volume.chunks[] | $chunk_replica_nodes | .[]] | index(\$w)" <<<"$out" >/dev/null; then
         die "a replica was placed on the witness $VM_W"
     fi
     out=$(metactl "$VM_A" "$VM_B" attach "$vol" "$VM_B")
@@ -753,6 +754,7 @@ cmd_node() {
     for vm in $selected; do
         case "$action" in
             up)
+                ensure_identity_active
                 env=$(node_env "$vm") || return
                 ENV_VARS=$env run_on_vm "$vm" "$SCRIPTS/guest/node.sh" up || return
                 ;;
@@ -772,8 +774,9 @@ cmd_vol() {
     local out vm rc env
     case "${1:-show}" in
         create)
+            ensure_identity_active
             out=$(metactl "$VM_A" "$VM_A" create "$VOL" "$VOL_SIZE" 2 1 "$VOL_CHUNK")
-            log "created $VOL: $(jq -r '[.volume.chunks[].replicas | join("+")] | group_by(.) | map("\(length)×\(.[0])") | join(", ")' <<<"$out")"
+            log "created $VOL: $(jq -r "[.volume.chunks[] | $chunk_replica_nodes | join(\"+\")] | group_by(.) | map(\"\(length)×\(.[0])\") | join(\", \")" <<<"$out")"
             ;;
         attach)
             valid_id "$VOL" || die "invalid volume id"
@@ -804,8 +807,8 @@ cmd_vol() {
             log "deleted $VOL, and its replicas on every data node"
             ;;
         show)
-            metactl "$VM_A" "$VM_A" get "$VOL" | jq -r '"epoch \(.volume.epoch), target \(.volume.target)",
-                ([.volume.chunks[] | (.isr | join("+"))] | group_by(.) | map("  ISR \(.[0]): \(length) chunks") | .[])'
+            metactl "$VM_A" "$VM_A" get "$VOL" | jq -r "\"epoch \(.volume.epoch), target \(.volume.target)\",
+                ([.volume.chunks[] | ($chunk_isr_nodes | join(\"+\"))] | group_by(.) | map(\"  ISR \(.[0]): \(length) chunks\") | .[])"
             ;;
         *) die "usage: vol create|attach VM|detach VM|show|delete" ;;
     esac
@@ -813,7 +816,7 @@ cmd_vol() {
 
 # Chunks whose ISR has fewer members than replicas.
 vol_degraded() {
-    metactl "$VM_A" "$VM_A" get "$VOL" | jq '[.volume.chunks[] | select((.isr | length) < (.replicas | length))] | length'
+    metactl "$VM_A" "$VM_A" get "$VOL" | jq "[.volume.chunks[] | select(($chunk_isr_nodes | length) < ($chunk_replica_nodes | length))] | length"
 }
 
 # Verified writes on the target while fl-b's node is stopped and restarted; then fl-b must
@@ -1418,7 +1421,7 @@ csi_test() {
     [[ $(data_pod_says) == "created on $first" ]] || die "unexpected first start: $(data_pod_says)"
     log "volume $(kubectl_lab get pvc -n flaminio-test data-data-0 -o jsonpath='{.spec.volumeName}'): $(
         metactl "$VM_A" "$VM_A" get "$(kubectl_lab get pvc -n flaminio-test data-data-0 -o jsonpath='{.spec.volumeName}')" |
-            jq -r '"epoch \(.volume.epoch), target \(.volume.target), replicas \([.volume.chunks[].replicas | join("+")] | unique | join(" "))"')"
+            jq -r "\"epoch \(.volume.epoch), target \(.volume.target), replicas \([.volume.chunks[] | $chunk_replica_nodes | join(\"+\")] | unique | join(\" \"))\"")"
 
     log "moving the pod off $first"
     kubectl_lab cordon "$first" >/dev/null
@@ -1650,6 +1653,7 @@ phys_node_up() {
         die "$p: unexpected data device '$out'"
     [[ $state == used ]] || format=1
     ((format == 0)) || log "$p: $dev is blank: formatting it"
+    ensure_identity_active
     phys_guarded "$p" "the data plane's start" \
         phys_node_sh "$(FORMAT=$format node_env "$p") $(guest_env "DEVICE=$dev" PHYS_NODE=1)" "$p" up
 }
@@ -1674,7 +1678,7 @@ phys_data_free() {
         valid_id "$v" || die "invalid volume id from the metadata service"
         # A volume that cannot be read is not one without replicas here.
         out=$(metactl "$VM_A" "$VM_A" get "$v") || die "cannot read volume $v: nothing removed"
-        n=$(jq --arg n "$p" 'if .volume then [.volume.chunks[]?.replicas[]? | select(. == $n)] | length else error("no volume") end' <<<"$out") ||
+        n=$(jq --arg n "$p" "if .volume then [.volume.chunks[]? | $chunk_replica_nodes | .[]? | select(. == \$n)] | length else error(\"no volume\") end" <<<"$out") ||
             die "cannot read volume $v's replicas: nothing removed"
         [[ $n == 0 ]] ||
             die "volume $v has replicas on $p: delete it, or drain $p (flaminio-meta drain), first; nothing removed"
@@ -1964,6 +1968,7 @@ cmd_data_node_up() {
     [[ $dev == /dev/* ]] || die "the node agent claimed no disk on $VM_C"
     log "$VM_C's data disk: $dev"
     vssh "$VM_C" "sudo modprobe ublk_drv"
+    ensure_identity_active
     ENV_VARS="$(node_env "$VM_C") DEVICE=$dev" run_on_vm "$VM_C" "$SCRIPTS/guest/node.sh" up
 }
 
@@ -1980,13 +1985,14 @@ ensure_node_c() {
             die "claiming $VM_C's disk failed (exit $rc)"
         }
         [[ $dev == /dev/* ]] || die "the node agent claimed no disk on $VM_C"
+        ensure_identity_active
         ENV_VARS="$(node_env "$VM_C") DEVICE=$dev" run_on_vm "$VM_C" "$SCRIPTS/guest/node.sh" up
     fi
 }
 
 # Chunks of the test volume with a replica on node $1.
 chunks_on() {
-    metactl "$VM_A" "$VM_A" get "$VOL" | jq --arg n "$1" '[.volume.chunks[] | select(.replicas | index($n))] | length'
+    metactl "$VM_A" "$VM_A" get "$VOL" | jq --arg n "$1" "[.volume.chunks[] | select($chunk_replica_nodes | index(\$n))] | length"
 }
 
 # Step 6: fio writes and verifies on the target (fl-a) while every replica on fl-b moves to
@@ -2095,7 +2101,7 @@ cmd_bench_pod() {
     local vol
     vol=$(kubectl_lab get pvc -n flaminio-bench bench -o jsonpath='{.spec.volumeName}')
     log "volume $vol: $(metactl "$VM_A" "$VM_A" get "$vol" | jq -r --arg n "$node" \
-        '"target \(.volume.target), \([.volume.chunks[] | select(.replicas | index($n))] | length) of \(.volume.chunks | length) chunks with a replica on \($n)"')"
+        "\"target \(.volume.target), \([.volume.chunks[] | select($chunk_replica_nodes | index(\$n))] | length) of \(.volume.chunks | length) chunks with a replica on \(\$n)\"")"
     fio_table "$log" >"$LOCAL_STATE_DIR/bench/pod.tsv"
     jq -r '.jobs[0].write | "fill: \(.io_bytes/1073741824|floor) GiB at \(.bw_bytes/1048576|floor) MiB/s (writes: indicative only)"' \
         "$LOCAL_STATE_DIR/bench/fill.json"
@@ -2371,8 +2377,154 @@ data_vms() {
 # A volume or node id (domain.ValidID): ids go into remote commands and control socket lines.
 valid_id() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]]; }
 
+# Canonical lowercase UUID, as enroll-store --operation requires.
+valid_uuid() {
+    [[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ &&
+        $1 != 00000000-0000-0000-0000-000000000000 ]]
+}
+
+# A SHA-256 digest in lowercase hex.
+valid_sha256() { [[ $1 =~ ^[0-9a-f]{64}$ ]]; }
+
 # The SHA-256 of stdin, in hex, on Linux or macOS.
 sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+
+# Node names of one chunk: identity refs after activation, otherwise the legacy name arrays.
+# GetVolume JSON is protojson, so the fields are replicaRefs/isrRefs.
+chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
+chunk_isr_nodes='if ((.isrRefs // []) | length) > 0 then [.isrRefs[].node] else (.isr // []) end'
+
+# etcdctl on fl-a, as the etcd member identity. KEY is a /flaminio/v1/ path.
+etcd_meta() {
+    local key=$1
+    [[ $key == /flaminio/v1/* && $key != *[$' \t\n']* ]] || die "invalid metadata key"
+    vssh "$VM_A" "sudo etcdctl --cacert /etc/flaminio/pki/etcd-ca.crt --cert /etc/flaminio/pki/etcd.crt \
+        --key /etc/flaminio/pki/etcd.key --endpoints=https://$VM_A_WG:2379 --command-timeout=5s \
+        get $(printf %q "$key") -w json"
+}
+
+etcd_meta_prefix() {
+    local prefix=$1
+    [[ $prefix == /flaminio/v1/*/ && $prefix != *[$' \t\n']* ]] || die "invalid metadata prefix"
+    vssh "$VM_A" "sudo etcdctl --cacert /etc/flaminio/pki/etcd-ca.crt --cert /etc/flaminio/pki/etcd.crt \
+        --key /etc/flaminio/pki/etcd.key --endpoints=https://$VM_A_WG:2379 --command-timeout=5s \
+        get $(printf %q "$prefix") --prefix --keys-only"
+}
+
+hex_operation_uuid() {
+    local hex=$1
+    [[ $hex =~ ^[0-9a-f]{32}$ && $hex != 00000000000000000000000000000000 ]] || return 1
+    printf '%s-%s-%s-%s-%s\n' "${hex:0:8}" "${hex:8:4}" "${hex:12:4}" "${hex:16:4}" "${hex:20:12}"
+}
+
+b64_to_hex() {
+    python3 -c 'import base64, sys
+raw = base64.b64decode(sys.argv[1], validate=True)
+assert len(raw) == 32
+print(raw.hex())' "$1"
+}
+
+# True when the identity inventory prefixes hold no records.
+identity_inventory_empty() {
+    local prefix keys
+    for prefix in nodes/ volumes/ create-plans/ chunks/ tombstones/ tombstone-refs/; do
+        keys=$(etcd_meta_prefix "/flaminio/v1/$prefix") || die "cannot list metadata $prefix"
+        [[ -z ${keys//[$'\n\r\t ']/} ]] || return 1
+    done
+}
+
+# Activate an empty metadata database. Existing records need the administrator enroll-store path.
+ensure_identity_active() {
+    local raw mode rev op evidence binary out state count gen inv ver steps=0
+    raw=$(etcd_meta /flaminio/v1/identity-mode) || die "cannot read identity mode from etcd"
+    if [[ $(jq '.kvs // [] | length' <<<"$raw") == 0 ]]; then
+        op=$(python3 -c 'import uuid; print(uuid.uuid4())')
+        valid_uuid "$op" || die "cannot make an enrollment operation id"
+        evidence=$(printf %s 'flaminio-lab-empty-cluster-enrollment' | sha256)
+        binary=$(printf %s 'flaminio-lab-empty-cluster-binaries' | sha256)
+        if ! valid_sha256 "$evidence" || ! valid_sha256 "$binary"; then
+            die "cannot hash enrollment evidence"
+        fi
+        metactl "$VM_A" "$VM_A" enroll-store begin --operation "$op" \
+            --evidence-sha256 "$evidence" --binary-inventory-sha256 "$binary" \
+            --expected-mode-revision 0 --active-profiles 0 >/dev/null 2>&1 || true
+        raw=$(etcd_meta /flaminio/v1/identity-mode) || die "cannot read identity mode from etcd"
+    fi
+    mode=$(jq -r '.kvs[0].value' <<<"$raw" | python3 -c 'import base64, json, sys
+print(json.loads(base64.b64decode(sys.stdin.read())).get("mode", ""))')
+    rev=$(jq -r '.kvs[0].mod_revision' <<<"$raw")
+    [[ $rev =~ ^[0-9]+$ ]] || die "identity mode has no revision"
+    case "$mode" in
+        ACTIVE) return 0 ;;
+        LEGACY | ENROLLING) ;;
+        *) die "identity mode is '$mode': enroll-store is required before create, attach or nodes" ;;
+    esac
+    evidence=$(printf %s 'flaminio-lab-empty-cluster-enrollment' | sha256)
+    binary=$(printf %s 'flaminio-lab-empty-cluster-binaries' | sha256)
+    if ! valid_sha256 "$evidence" || ! valid_sha256 "$binary"; then
+        die "cannot hash enrollment evidence"
+    fi
+    if [[ $mode == ENROLLING ]]; then
+        op=$(hex_operation_uuid "$(jq -r '.kvs[0].value' <<<"$raw" | python3 -c 'import base64, json, sys
+print(json.loads(base64.b64decode(sys.stdin.read())).get("operation") or "")')") ||
+            die "enrollment operation is not a UUID"
+    else
+        identity_inventory_empty ||
+            die "metadata already holds nodes or volumes: run the administrator enroll-store steps in docs/lab.md"
+        op=$(python3 -c 'import uuid; print(uuid.uuid4())')
+        valid_uuid "$op" || die "cannot make an enrollment operation id"
+        out=$(metactl "$VM_A" "$VM_A" enroll-store begin --operation "$op" \
+            --evidence-sha256 "$evidence" --binary-inventory-sha256 "$binary" \
+            --expected-mode-revision "$rev" --active-profiles 0) ||
+            die "enroll-store begin failed"
+        rev=$(jq -r .revision <<<"$out")
+        [[ $rev =~ ^[0-9]+$ ]] || die "enroll-store begin returned no revision"
+    fi
+    valid_uuid "$op" || die "invalid enrollment operation"
+    log "activating identity mode for an empty cluster (operation $op)"
+    while true; do
+        steps=$((steps + 1))
+        ((steps <= 64)) || die "enrollment did not finish"
+        out=$(metactl "$VM_A" "$VM_A" enroll-store status --operation "$op") || die "enroll-store status failed"
+        rev=$(jq -r .revision <<<"$out")
+        state=$(jq -r '.status.state // 0' <<<"$out")
+        count=$(jq -r '.status.inventoryCount // 0' <<<"$out")
+        [[ $rev =~ ^[0-9]+$ && $state =~ ^[0-9]+$ && $count =~ ^[0-9]+$ ]] || die "enroll-store status is not readable"
+        ((count == 0)) ||
+            die "enrollment inventory is not empty: run the administrator enroll-store steps in docs/lab.md"
+        case "$state" in
+            1)
+                out=$(metactl "$VM_A" "$VM_A" enroll-store inventory --operation "$op" \
+                    --expected-revision "$rev" --limit 16) || die "enroll-store inventory failed"
+                ;;
+            2)
+                out=$(metactl "$VM_A" "$VM_A" enroll-store verify --operation "$op" \
+                    --expected-revision "$rev" --limit 16) || die "enroll-store verify failed"
+                ;;
+            3)
+                out=$(metactl "$VM_A" "$VM_A" enroll-store verify --operation "$op" \
+                    --expected-revision "$rev" --limit 16) || die "enroll-store verify failed"
+                ;;
+            4)
+                gen=$(jq -r '.status.inventoryGeneration' <<<"$out")
+                inv=$(b64_to_hex "$(jq -r '.status.inventoryDigest' <<<"$out")") || die "inventory digest"
+                ver=$(b64_to_hex "$(jq -r '.status.verifyDigest' <<<"$out")") || die "verify digest"
+                if ! [[ $gen =~ ^[0-9]+$ ]] || ! valid_sha256 "$inv" || ! valid_sha256 "$ver" ||
+                    ! valid_sha256 "$binary"; then
+                    die "activation digests are incomplete"
+                fi
+                metactl "$VM_A" "$VM_A" enroll-store activate --operation "$op" \
+                    --expected-revision "$rev" --inventory-generation "$gen" \
+                    --inventory-sha256 "$inv" --verify-sha256 "$ver" \
+                    --binary-inventory-sha256 "$binary" >/dev/null || die "enroll-store activate failed"
+                log "identity mode ACTIVE"
+                return 0
+                ;;
+            5) return 0 ;;
+            *) die "unexpected enrollment state $state" ;;
+        esac
+    done
+}
 
 # A metadata service error that passes, as control/csi/meta.go retries it: Unavailable (an etcd
 # election), DeadlineExceeded, Canceled. transient ERRORS.
@@ -2642,8 +2794,8 @@ write_volume() {
         sleep 2
     done
     out=$(metactl "$VM_A" "$VM_A" create wbench 16G "$rf" 1 256M "$node") || return
-    jq -e --arg n "$node" 'all(.volume.chunks[]; .replicas | index($n))' <<<"$out" >/dev/null ||
-        die "wbench has chunks without a replica on $node: $(jq -c '[.volume.chunks[].replicas | join("+")] | unique' <<<"$out")"
+    jq -e --arg n "$node" "all(.volume.chunks[]; $chunk_replica_nodes | index(\$n))" <<<"$out" >/dev/null ||
+        die "wbench has chunks without a replica on $node: $(jq -c "[.volume.chunks[] | $chunk_replica_nodes | join(\"+\")] | unique" <<<"$out")"
     attach_wbench "$node"
 }
 
@@ -2895,7 +3047,7 @@ write_start() {
             found=1
         elif [[ $id != wbench ]]; then
             rc=0
-            jq -e --arg n "$node" 'any(.volume.chunks[]; (.replicas // []) + [.movingFrom, .movingTo] | index($n))' \
+            jq -e --arg n "$node" "any(.volume.chunks[]; ($chunk_replica_nodes) + [(.movingFromRef.node // .movingFrom // empty), (.movingToRef.node // .movingTo // empty)] | index(\$n))" \
                 <<<"$META_OUT" >/dev/null || rc=$?
             case $rc in
                 0) on+=("$id") ;;

@@ -461,8 +461,9 @@ epoch and chunk version, the currently observed new ref and lifetime, no conflic
 at least one surviving earned ISR source. The destination stays ineligible as a source until
 reconstruction and join. The identity simulator reconstructs the whole current chunk, including
 holes and live writes; a dirty-only reconstruction is a caught mutation. Snapshot-stage and
-root reconstruction are not implemented and refuse with those profiles. The running node
-target does not yet drive `ReplaceReplicaStore`.
+root reconstruction are not implemented and refuse with those profiles. After ordinary ISR
+removal the current target calls `ReplaceReplicaStore`, reconstructs the complete current
+chunk, rechecks that frontier and joins the new ref before dropping the old one.
 
 ## 8. Timing assumptions
 

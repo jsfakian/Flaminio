@@ -76,7 +76,8 @@ adversarial checks. Proposed ADRs 0007–0011 record the other design correction
 store UUID and a service-owned lifetime. Implementation is on
 `issue/90-store-incarnation-authority`. A new database starts in identity mode `LEGACY` and
 needs administrator `enroll-store` activation before create or attach. Snapshot and root
-identity profiles refuse. The running target does not yet drive `ReplaceReplicaStore`. Lab
+identity profiles refuse. After ordinary ISR removal the current target drives
+`ReplaceReplicaStore` and reconstructs the current chunk before join. Lab
 checks remain pending: shared VMs refuse #83 storage admission, and no physical
 store-replacement campaign has been run. #61 cloud policy and #45 recovery stages are not
 part of this issue. The issue-local ADR stays Proposed.

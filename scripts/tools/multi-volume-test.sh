@@ -12,6 +12,7 @@ source "$root/scripts/lib.sh"
 source "$root/scripts/lab-multi.sh"
 # shellcheck source=../lab-bench-ab.sh
 source "$root/scripts/lab-bench-ab.sh"
+ensure_identity_active() { :; }
 extract() {
     awk -v f="$1() {" 'index($0,f)==1 {on=1} on {print; if ($0=="}" || (index($0,f)==1 && /}$/)) on=0}' "$root/scripts/lab.sh"
 }

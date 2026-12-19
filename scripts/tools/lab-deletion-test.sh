@@ -12,6 +12,9 @@ trap 'rm -rf "${t:?}"' EXIT
 export LOCAL_STATE_DIR=$t/lab
 # shellcheck source=../lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
+export chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
+export chunk_isr_nodes='if ((.isrRefs // []) | length) > 0 then [.isrRefs[].node] else (.isr // []) end'
+ensure_identity_active() { :; }
 # The functions under test: lab.sh runs commands when sourced.
 extract() {
     awk -v f="$1() {" '

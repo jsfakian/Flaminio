@@ -717,8 +717,8 @@ resynced. If the node returns with a new UUID, the old membership stays named an
 The current target may remove that ref from the ISR only where the existing minimum permits.
 The new store is not a dirty-set rejoin and is not trusted as a source. Metadata
 `ReplaceReplicaStore` can admit a same-node replacement after that ordinary shrink; the running
-target does not yet drive that RPC. There is no automatic below-minimum recovery or force
-promotion.
+target then reconstructs the current chunk and joins the new ref. There is no automatic
+below-minimum recovery or force promotion.
 
 ### 10.2 Adding capacity
 

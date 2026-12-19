@@ -19,6 +19,8 @@ source "$root/scripts/lab-bench-ab.sh"
 extract() {
     awk -v f="$1() {" 'index($0,f)==1 {on=1} on {print; if ($0=="}" || (index($0,f)==1 && /}$/)) on=0}' "$root/scripts/lab.sh"
 }
+export chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
+ensure_identity_active() { :; }
 for f in valid_id node_device node_env meta_endpoints chunks_on write_metric steady_mean; do
     # shellcheck source=/dev/null
     source <(extract "$f")

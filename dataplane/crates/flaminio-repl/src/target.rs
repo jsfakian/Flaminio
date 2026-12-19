@@ -1408,6 +1408,18 @@ impl<P: Clone + Debug> Target<P> {
         }
     }
 
+    /// A replacement destination is a new store UUID. Drop any dirty set recorded for the
+    /// node name so the next resync copies the whole current chunk, including holes.
+    pub fn require_full_copy(&mut self, chunk: ChunkIdx, n: NodeId) {
+        if let Some(c) = self.chunks.get_mut(chunk as usize) {
+            c.dirty.remove(&n);
+            if c.resync.as_ref().is_some_and(|r| r.member == n) {
+                c.resync = None;
+                c.joining = c.joining.filter(|&j| j != n);
+            }
+        }
+    }
+
     /// A session failed: drop it, retry reads elsewhere, and handle the member's failure.
     fn fail_peer(&mut self, now: Time, n: NodeId) {
         self.drop_session(n);

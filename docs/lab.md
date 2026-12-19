@@ -217,7 +217,9 @@ identity mode `ACTIVE` after enrollment; that activation has not been run in the
 
 Ordinary create, attach and replica service refuse until identity mode is `ACTIVE`. Stop old
 metadata binaries, targets and provisioners first. Enrollment is administrator-only mutual TLS
-and is not a lab result.
+and is not a lab result. `make node-up` and `make meta-smoke` activate identity mode when the
+metadata inventory is empty; a database that already holds nodes or volumes still needs the
+administrator steps below.
 
 ```bash
 # Administrator credentials on the metadata client. Digests are operator-reviewed hashes.
@@ -934,7 +936,7 @@ From an empty lab, before the lab tests:
 ```bash
 make lab-up && make cluster-up             # VMs, overlay, identities, etcd, metadata service
 make deploy && FORMAT=1 make node-up       # nodes on fl-a and fl-b; FORMAT=1 writes a new store UUID
-# enroll-store begin/inventory/bind/verify/activate, then:
+                                          # node-up activates identity mode on an empty cluster
 make vol-create && make vol-attach VM=a    # the test volume; needs identity mode ACTIVE
 make k8s-up && make csi-deploy             # Kubernetes and the CSI driver
 ```

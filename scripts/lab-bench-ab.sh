@@ -1,6 +1,8 @@
 # shellcheck shell=bash
 # S12: operator-invoked A/B campaign. No work occurs when this file is sourced.
 declare -A BENCH_BIN=()
+# lab.sh assigns these before any campaign runs; keep a default for shellcheck -x.
+: "${chunk_replica_nodes:=if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end}"
 
 bench_revision() {
     local hash
@@ -28,6 +30,7 @@ bench_switch() {
         run_on_vm "$vm" "$SCRIPTS/guest/node.sh" down >/dev/null || return
     done
     BENCH_HASH=$next
+    ensure_identity_active
     for vm in "$VM_A" "$VM_C" "$VM_B"; do
         env=$(node_env "$vm") || return
         ENV_VARS=$env run_on_vm "$vm" "$SCRIPTS/guest/node.sh" up >/dev/null || return
@@ -55,8 +58,8 @@ bench_ab_topology() {
     VOL=wbench wait_isr_full || return
     metactl "$VM_A" "$VM_A" get wbench >"$out" || return
     jq -e --arg b "$VM_B" --arg a "$VM_A" --arg c "$VM_C" --argjson rf "$rf" \
-        'all(.volume.chunks[]; (.replicas|length)==$rf and (.replicas|index($b)) != null and
-            ($rf==1 or any(.replicas[]; .==$a or .==$c)))' "$out" >/dev/null || die "unexpected benchmark placement"
+        "all(.volume.chunks[]; ($chunk_replica_nodes | length) == \$rf and ($chunk_replica_nodes | index(\$b)) != null and
+            (\$rf == 1 or any(($chunk_replica_nodes)[]; . == \$a or . == \$c)))" "$out" >/dev/null || die "unexpected benchmark placement"
 }
 
 # One standard W1/W2 run, preserving empty-state guards, whole-disk write and steady window.
