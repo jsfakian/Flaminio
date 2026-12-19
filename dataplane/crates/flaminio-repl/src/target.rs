@@ -1379,15 +1379,55 @@ impl<P: Clone + Debug> Target<P> {
             .map(|s| s.id)
     }
 
+    /// A Hello in flight is not an open session, but the replica has not failed.
+    fn session_held(&self, n: NodeId) -> bool {
+        self.peers
+            .get(&n)
+            .and_then(|p| p.session.as_ref())
+            .is_some()
+    }
+
+    /// True while `n`'s current session is still waiting for its Hello reply.
+    pub fn hello_pending(&self, n: NodeId) -> bool {
+        self.peers
+            .get(&n)
+            .and_then(|p| p.session.as_ref())
+            .is_some_and(|s| !s.open)
+    }
+
+    /// Drops the current session and opens a new Hello without treating the replica as failed.
+    /// Immutable identity grants cannot change in place, so a membership or move that changes
+    /// roles uses this path instead of `fail_peer`.
+    pub fn rehello(&mut self, now: Time, n: NodeId) {
+        if self.deposed {
+            return;
+        }
+        self.drop_session(n);
+        if self.peers.contains_key(&n) {
+            self.open_session(now, n);
+        }
+    }
+
     /// A session failed: drop it, retry reads elsewhere, and handle the member's failure.
     fn fail_peer(&mut self, now: Time, n: NodeId) {
+        self.drop_session(n);
+        if let Some(peer) = self.peers.get_mut(&n) {
+            peer.retry_at = now + self.timing.reconnect;
+        }
+        for i in 0..self.chunks.len() {
+            if self.chunks[i].isr.contains(&n) {
+                self.member_failed(i, n);
+            }
+        }
+    }
+
+    fn drop_session(&mut self, n: NodeId) {
         let Some(peer) = self.peers.get_mut(&n) else {
             return;
         };
         let Some(s) = peer.session.take() else {
             return;
         };
-        peer.retry_at = now + self.timing.reconnect;
         for (_, kind) in s.inflight.into_values().rev() {
             if let ReqKind::Copy { .. } | ReqKind::Discard { .. } = kind {
                 self.release_bulk();
@@ -1430,9 +1470,6 @@ impl<P: Clone + Debug> Target<P> {
                 .is_some_and(|r| r.member == n)
             {
                 self.abort_resync(i);
-            }
-            if self.chunks[i].isr.contains(&n) {
-                self.member_failed(i, n);
             }
         }
     }
@@ -2518,18 +2555,16 @@ impl<P: Clone + Debug> Target<P> {
             return;
         };
         {
-            // ISR members without a session have failed.
+            // ISR members without a session have failed. A Hello still in flight is not a
+            // failure: identity role changes close the old session and Hello again.
             if self.chunks[i].phase != Phase::Fencing
-                && self.chunks[i]
-                    .isr
-                    .iter()
-                    .any(|&n| self.session_of(n).is_none())
+                && self.chunks[i].isr.iter().any(|&n| !self.session_held(n))
             {
                 let lost: Vec<NodeId> = self.chunks[i]
                     .isr
                     .iter()
                     .copied()
-                    .filter(|&n| self.session_of(n).is_none())
+                    .filter(|&n| !self.session_held(n))
                     .collect();
                 for n in lost {
                     self.member_failed(i, n);

@@ -34,8 +34,7 @@ use flaminio_net::BLOCK;
 use flaminio_net::frame::Frame;
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::initialization::VerifiedInitialization;
-use flaminio_net::session::Accepted;
-use flaminio_net::token::Claims;
+use flaminio_net::session::AcceptedIdentity;
 use flaminio_repl::extent::Extent;
 use flaminio_repl::geometry::{self, Geometry};
 use flaminio_repl::initialization::{Profile, valid_operation};
@@ -47,7 +46,10 @@ use flaminio_store::BlockDevice;
 use smol::channel;
 
 use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
-use crate::replica::{ReplicaService, Reply, SessionRef};
+use crate::replica::{ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32};
+use flaminio_repl::msg::ReplicaGrantProof;
+use flaminio_repl::replica::{BootstrapAction, GrantPage};
+use flaminio_repl::types::{BootstrapId, Profile as IdentityProfile, Role};
 
 /// Data in flight.
 #[derive(Clone, PartialEq, Eq)]
@@ -663,14 +665,18 @@ struct ClientOp {
     direct: bool,
 }
 
+#[derive(Clone)]
 enum Sess {
     Local {
         session: u64,
         sref: Option<SessionRef>,
+        roles: BTreeMap<u32, Role>,
+        assignment_bytes: usize,
     },
     Remote {
         session: u64,
         key: Key,
+        roles: BTreeMap<u32, Role>,
     },
 }
 
@@ -869,7 +875,9 @@ enum MetaWait {
     /// The node's registration.
     Register,
     /// A node heartbeat, sent under the registration numbered `registered`.
-    Heartbeat { registered: u64 },
+    Heartbeat {
+        registered: u64,
+    },
     Attach {
         volume: String,
         part: u8,
@@ -888,7 +896,58 @@ enum MetaWait {
         sm_req: u64,
     },
     /// Addresses of nodes the target learned of after it started (a move's destination).
-    Nodes { volume: String, generation: u64 },
+    Nodes {
+        volume: String,
+        generation: u64,
+    },
+    /// Own store lifetime after registration.
+    OwnLifetime,
+    OpenGrant {
+        id: BootstrapId,
+    },
+    GrantPage {
+        id: BootstrapId,
+    },
+    FinishGrant {
+        id: BootstrapId,
+    },
+    CancelGrant {
+        #[allow(dead_code)]
+        id: BootstrapId,
+    },
+    CompleteInitial {
+        id: BootstrapId,
+        action: u64,
+    },
+}
+
+enum HelloSink {
+    Remote {
+        conn: ConnId,
+        replies: channel::Sender<Reply>,
+    },
+    Local {
+        volume: String,
+        session: u64,
+        #[allow(dead_code)]
+        req: u64,
+    },
+}
+
+struct LiveConn {
+    session: SessionRef,
+    replies: channel::Sender<Reply>,
+    peer: String,
+    volume: String,
+    assignment_bytes: usize,
+}
+
+struct PendingHello {
+    sink: HelloSink,
+    volume: String,
+    peer: String,
+    grant: [u8; 32],
+    cursor: u32,
 }
 
 /// Where a reply from the local replica goes.
@@ -911,11 +970,16 @@ pub struct Engine<D: BlockDevice> {
     nonce: [u8; 32],
     run_marks: BTreeMap<String, u64>,
     quarantined: bool,
-    conns: BTreeMap<ConnId, (SessionRef, channel::Sender<Reply>)>,
+    conns: BTreeMap<ConnId, LiveConn>,
+    pending_hello: BTreeMap<BootstrapId, PendingHello>,
+    next_bootstrap: u64,
+    peer_stores: BTreeMap<String, ([u8; 16], u64, Option<SocketAddr>)>,
     targets: BTreeMap<String, TargetRt>,
     attaching: BTreeMap<String, Attaching>,
     /// Validated targets whose first output is held until the driver's durable mark.
     prepared: BTreeMap<String, TargetRt>,
+    /// Marked targets whose `Attached` waits for the local identity Hello to become Ready.
+    pending_attached: BTreeMap<String, (u64, u64, u64)>,
     /// Retained after a failed delete; only finishing deletion clears this admission bar.
     pending_delete: BTreeSet<String>,
     deleting: Option<Deleting>,
@@ -1015,9 +1079,13 @@ impl<D: BlockDevice> Engine<D> {
             run_marks: BTreeMap::new(),
             quarantined: false,
             conns: BTreeMap::new(),
+            pending_hello: BTreeMap::new(),
+            next_bootstrap: 1,
+            peer_stores: BTreeMap::new(),
             targets: BTreeMap::new(),
             attaching: BTreeMap::new(),
             prepared: BTreeMap::new(),
+            pending_attached: BTreeMap::new(),
             pending_delete: BTreeSet::new(),
             deleting: None,
             next_attempt: 1,
@@ -1065,6 +1133,7 @@ impl<D: BlockDevice> Engine<D> {
             node: Some(pb::Node {
                 id: self.cfg.node.clone(),
                 address: self.cfg.address.clone(),
+                store_uuid: self.service.store_uuid(),
                 ..Default::default()
             }),
         };
@@ -1247,6 +1316,13 @@ impl<D: BlockDevice> Engine<D> {
             self.out.push(Output::AttachFailed {
                 volume,
                 generation: rt.generation,
+                why: "clock quarantined; operator restart required".into(),
+            });
+        }
+        for (volume, (generation, _, _)) in std::mem::take(&mut self.pending_attached) {
+            self.out.push(Output::AttachFailed {
+                volume,
+                generation,
                 why: "clock quarantined; operator restart required".into(),
             });
         }
@@ -1495,13 +1571,27 @@ impl<D: BlockDevice> Engine<D> {
                     self.run_marks.insert(volume.clone(), epoch);
                     let size = rt.size;
                     self.targets.insert(volume.clone(), rt);
-                    self.out.push(Output::Attached {
-                        volume: volume.clone(),
-                        generation,
-                        epoch,
-                        size,
-                    });
                     self.drain(now, &volume);
+                    let local_hello = self.pending_hello.values().any(|pending| {
+                        pending.volume == volume && matches!(pending.sink, HelloSink::Local { .. })
+                    }) || self.targets.get(&volume).is_some_and(|rt| {
+                        matches!(
+                            rt.sessions.get(&rt.local),
+                            Some(Sess::Local { sref: Some(_), .. })
+                        )
+                    });
+                    if local_hello {
+                        // Client I/O waits until the local identity Hello earns membership.
+                        self.pending_attached
+                            .insert(volume.clone(), (generation, epoch, size));
+                    } else {
+                        self.out.push(Output::Attached {
+                            volume: volume.clone(),
+                            generation,
+                            epoch,
+                            size,
+                        });
+                    }
                 }
             }
             Input::Io {
@@ -1577,13 +1667,17 @@ impl<D: BlockDevice> Engine<D> {
         {
             self.next_heartbeat = now + every;
             // Sent whatever the registration's state: a node whose record exists stays live
-            // while a registration that keeps failing is retried.
-            let hb = pb::NodeHeartbeatRequest {
-                node: self.cfg.node.clone(),
-                ..Default::default()
-            };
-            let registered = self.registrations;
-            self.meta_call(Call::NodeHeartbeat(hb), MetaWait::Heartbeat { registered });
+            // while a registration that keeps failing is retried. Generation 0 is not a
+            // lifetime yet: wait until ListNodes reports the registered store.
+            if self.service.store_generation() != 0 {
+                let hb = pb::NodeHeartbeatRequest {
+                    node: self.cfg.node.clone(),
+                    store_uuid: self.service.store_uuid(),
+                    store_generation: self.service.store_generation(),
+                };
+                let registered = self.registrations;
+                self.meta_call(Call::NodeHeartbeat(hb), MetaWait::Heartbeat { registered });
+            }
         } else if self.cfg.heartbeat.is_none() {
             self.next_heartbeat = now + Duration::from_secs(3600);
         }
@@ -1715,10 +1809,23 @@ impl<D: BlockDevice> Engine<D> {
                 if !self.admit() {
                     return;
                 }
-                match self.service.hello(&accepted) {
-                    Ok((s, reply)) => {
-                        let _ = replies.try_send(Reply::Send(reply));
-                        self.conns.insert(conn, (s, replies));
+                let id = self.next_bootstrap_id(conn);
+                match self.service.begin_remote_hello(&accepted, id, 0, 1) {
+                    Ok(actions) => {
+                        self.pending_hello.insert(
+                            id,
+                            PendingHello {
+                                sink: HelloSink::Remote {
+                                    conn,
+                                    replies: replies.clone(),
+                                },
+                                volume: accepted.volume.clone(),
+                                peer: accepted.peer_node.clone(),
+                                grant: [0; 32],
+                                cursor: 0,
+                            },
+                        );
+                        self.drive_bootstrap(now, id, actions, Some(&accepted));
                     }
                     Err(why) => {
                         let _ = replies.try_send(Reply::Close(why));
@@ -1729,18 +1836,52 @@ impl<D: BlockDevice> Engine<D> {
                 if deaf {
                     return;
                 }
-                if let Some((s, _)) = self.conns.get(&conn) {
-                    self.local.push((LocalFrom::Conn(conn), *s, frame));
+                if let Some(live) = self.conns.get(&conn) {
+                    self.local
+                        .push((LocalFrom::Conn(conn), live.session, frame));
+                } else if self
+                    .pending_hello
+                    .values()
+                    .any(|p| matches!(p.sink, HelloSink::Remote { conn: c, .. } if c == conn))
+                {
+                    // No request is accepted before Ready.
+                    self.cancel_conn_hello(conn, "not ready");
                 }
             }
             NetEvent::Closed { conn } => {
                 self.settle_local(now);
-                self.conns.remove(&conn);
+                if let Some(live) = self.conns.remove(&conn) {
+                    self.net.admission().close_active(
+                        &live.peer,
+                        &live.volume,
+                        live.assignment_bytes,
+                    );
+                }
+                self.cancel_conn_hello(conn, "disconnect");
             }
             NetEvent::Reply { key, frame } => {
                 let Some((vol, node, session)) = self.keys.get(&key).cloned() else {
                     return;
                 };
+                if let Frame::FencedIdentity {
+                    actual_device_uuid,
+                    actual_store_generation,
+                    epoch,
+                    session: reply_session,
+                    ..
+                } = &frame
+                {
+                    let expect = self.peer_stores.get(&self.node_name(&vol, node));
+                    let target_epoch = self.targets.get(&vol).map(|rt| rt.sm.epoch()).unwrap_or(0);
+                    if expect.is_none_or(|(uuid, generation, _)| {
+                        uuid != actual_device_uuid
+                            || generation != actual_store_generation
+                            || *epoch != target_epoch
+                            || *reply_session != session
+                    }) {
+                        return;
+                    }
+                }
                 self.reply_to_target(now, &vol, node, session, frame);
                 self.drain(now, &vol);
             }
@@ -1750,6 +1891,16 @@ impl<D: BlockDevice> Engine<D> {
                         "flaminio-node: {vol}: session to {} lost: {why}",
                         self.node_name(&vol, node)
                     );
+                    // INITIAL completion refuses the first Hello and requires a new one.
+                    // Retry immediately instead of waiting for the request timeout.
+                    if why.contains("initial_complete_reopen")
+                        && self
+                            .targets
+                            .get(&vol)
+                            .is_some_and(|rt| rt.sm.hello_pending(node))
+                    {
+                        self.retry_hello(now, &vol, node);
+                    }
                 }
             }
         }
@@ -2389,8 +2540,8 @@ impl<D: BlockDevice> Engine<D> {
         for (from, reply) in from.into_iter().zip(replies) {
             match from {
                 LocalFrom::Conn(c) => {
-                    if let Some((_, tx)) = self.conns.get(&c) {
-                        let _ = tx.try_send(reply);
+                    if let Some(live) = self.conns.get(&c) {
+                        let _ = live.replies.try_send(reply);
                     }
                 }
                 LocalFrom::Target {
@@ -2428,8 +2579,8 @@ impl<D: BlockDevice> Engine<D> {
             },
             None => {
                 // Not a target here: find a replica session of the volume.
-                let (s, _) = self.conns.values().next()?;
-                (self.service.chunk_size_of(s.vol)?, *s)
+                let live = self.conns.values().next()?;
+                (self.service.chunk_size_of(live.session.vol)?, live.session)
             }
         };
         let mut out = Vec::with_capacity(len as usize);
@@ -2472,6 +2623,10 @@ impl<D: BlockDevice> Engine<D> {
                     self.registrations += 1;
                     // Live at once: the first heartbeat goes out at the next turn.
                     self.next_heartbeat = now;
+                    self.meta_call(
+                        Call::ListNodes(pb::ListNodesRequest {}),
+                        MetaWait::OwnLifetime,
+                    );
                 }
             },
             MetaWait::Heartbeat { registered } => {
@@ -2495,16 +2650,20 @@ impl<D: BlockDevice> Engine<D> {
             } => {
                 // An answer to an attach dropped since, whether data or a failure, must neither
                 // fill in nor end the attach that holds the volume now (docs/issues/6, S3).
-                let Some(a) = self
+                if self
                     .attaching
-                    .get_mut(&volume)
-                    .filter(|a| a.attempt == attempt)
-                else {
+                    .get(&volume)
+                    .is_none_or(|a| a.attempt != attempt)
+                {
                     return;
-                };
+                }
                 match (part, answer) {
                     (0, Answer::GetVolume(r)) => match r.volume {
-                        Some(v) => a.volume = Some(v),
+                        Some(v) => {
+                            if let Some(a) = self.attaching.get_mut(&volume) {
+                                a.volume = Some(v);
+                            }
+                        }
                         // An empty answer would leave the attach waiting for good.
                         None => {
                             let generation = self
@@ -2520,7 +2679,17 @@ impl<D: BlockDevice> Engine<D> {
                             return;
                         }
                     },
-                    (1, Answer::ListNodes(r)) => a.nodes = Some(r.nodes),
+                    (1, Answer::ListNodes(r)) => {
+                        self.remember_nodes(&r.nodes);
+                        let Some(a) = self
+                            .attaching
+                            .get_mut(&volume)
+                            .filter(|a| a.attempt == attempt)
+                        else {
+                            return;
+                        };
+                        a.nodes = Some(r.nodes);
+                    }
                     (_, Answer::Failed { message, .. }) => {
                         let generation = self
                             .attaching
@@ -2536,7 +2705,9 @@ impl<D: BlockDevice> Engine<D> {
                     }
                     _ => return,
                 }
-                if a.volume.is_some() && a.nodes.is_some() {
+                if self.attaching.get(&volume).is_some_and(|a| {
+                    a.attempt == attempt && a.volume.is_some() && a.nodes.is_some()
+                }) {
                     let a = self.attaching.remove(&volume).expect("attaching");
                     let generation = a.generation;
                     match self.prepare_target(now, &volume, a) {
@@ -2616,6 +2787,7 @@ impl<D: BlockDevice> Engine<D> {
                     MetaReply::Rejected { vol: 0, view }
                 };
                 rt.sm.on_meta(us, sm_req, &reply);
+                self.close_stale_role_sessions(now, &volume);
                 self.drain(now, &volume);
             }
             MetaWait::Refresh {
@@ -2671,9 +2843,36 @@ impl<D: BlockDevice> Engine<D> {
                 };
                 rt.sm
                     .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
+                self.close_stale_role_sessions(now, &volume);
                 self.drain(now, &volume);
             }
+            MetaWait::OwnLifetime => {
+                let Answer::ListNodes(r) = answer else { return };
+                self.remember_nodes(&r.nodes);
+                if let Some((_, generation, _)) = self.peer_stores.get(&self.cfg.node)
+                    && *generation != 0
+                {
+                    self.service.set_store_generation(*generation);
+                    self.net.set_store_generation(*generation);
+                }
+            }
+            MetaWait::OpenGrant { id } => self.on_grant_open(id, answer),
+            MetaWait::GrantPage { id } => self.on_grant_page(id, answer),
+            MetaWait::FinishGrant { id } => self.on_grant_finish(id, answer),
+            MetaWait::CancelGrant { .. } => {}
+            MetaWait::CompleteInitial { id, action } => {
+                self.on_initial_complete(id, action, answer)
+            }
             MetaWait::Nodes { volume, generation } => {
+                if self
+                    .targets
+                    .get(&volume)
+                    .is_none_or(|rt| rt.generation != generation)
+                {
+                    return;
+                }
+                let Answer::ListNodes(r) = answer else { return };
+                self.remember_nodes(&r.nodes);
                 let Some(rt) = self
                     .targets
                     .get_mut(&volume)
@@ -2681,7 +2880,6 @@ impl<D: BlockDevice> Engine<D> {
                 else {
                     return;
                 };
-                let Answer::ListNodes(r) = answer else { return };
                 for (i, name) in rt.nodes.iter().enumerate() {
                     if rt.addrs[i].is_none()
                         && let Some(n) = r.nodes.iter().find(|n| &n.id == name)
@@ -3007,21 +3205,29 @@ impl<D: BlockDevice> Engine<D> {
             }
         }
         self.fail_store_targets();
-        let Some(rt) = self.targets.get_mut(volume) else {
-            return;
-        };
-        if rt.sm.is_deposed() && !rt.deposed_reported {
-            rt.deposed_reported = true;
-            for key in rt.sessions.values().filter_map(|s| match s {
-                Sess::Remote { key, .. } => Some(*key),
-                _ => None,
-            }) {
-                self.net.send(NetCommand::Close { key });
+        let deposed = self.targets.get(volume).and_then(|rt| {
+            (rt.sm.is_deposed() && !rt.deposed_reported).then(|| {
+                (
+                    rt.generation,
+                    rt.sessions.values().cloned().collect::<Vec<_>>(),
+                )
+            })
+        });
+        if let Some((generation, sessions)) = deposed {
+            if let Some(rt) = self.targets.get_mut(volume) {
+                rt.deposed_reported = true;
+            }
+            for sess in &sessions {
+                self.release_local_admission(volume, sess);
+                if let Sess::Remote { key, .. } = sess {
+                    self.net.send(NetCommand::Close { key: *key });
+                }
             }
             self.out.push(Output::Deposed {
                 volume: volume.to_string(),
-                generation: rt.generation,
+                generation,
             });
+            self.pending_attached.remove(volume);
             self.targets.remove(volume);
         }
     }
@@ -3051,6 +3257,14 @@ impl<D: BlockDevice> Engine<D> {
                 why: IoError::StoreFailed.to_string(),
             });
         }
+        let unpublished = std::mem::take(&mut self.pending_attached);
+        for (volume, (generation, _, _)) in &unpublished {
+            self.out.push(Output::AttachFailed {
+                volume: volume.clone(),
+                generation: *generation,
+                why: IoError::StoreFailed.to_string(),
+            });
+        }
         let targets: Vec<_> = self
             .targets
             .iter()
@@ -3059,7 +3273,9 @@ impl<D: BlockDevice> Engine<D> {
         for (volume, generation) in targets {
             eprintln!("flaminio-node: {volume}: {}", IoError::StoreFailed);
             self.remove_target(&volume, generation, IoError::StoreFailed);
-            self.out.push(Output::TargetFailed { volume, generation });
+            if !unpublished.contains_key(&volume) {
+                self.out.push(Output::TargetFailed { volume, generation });
+            }
         }
     }
 
@@ -3097,12 +3313,20 @@ impl<D: BlockDevice> Engine<D> {
             self.prepared.remove(volume);
         }
         if self
+            .pending_attached
+            .get(volume)
+            .is_some_and(|(g, _, _)| *g == generation)
+        {
+            self.pending_attached.remove(volume);
+        }
+        if self
             .targets
             .get(volume)
             .is_some_and(|rt| rt.generation == generation)
         {
             let rt = self.targets.remove(volume).expect("target");
             for s in rt.sessions.values() {
+                self.release_local_admission(volume, s);
                 if let Sess::Remote { key, .. } = s {
                     self.net.send(NetCommand::Close { key: *key });
                 }
@@ -3202,52 +3426,74 @@ impl<D: BlockDevice> Engine<D> {
         }
         if let Request::Hello { chunks } = msg.body {
             if to == rt.local {
-                let a = Accepted {
-                    peer_node: self.cfg.node.clone(),
-                    req: msg.req,
-                    epoch: msg.epoch,
-                    session: msg.session,
-                    claims: Claims {
-                        volume: volume.to_string(),
-                        epoch: msg.epoch,
-                        node: self.cfg.node.clone(),
-                        issued_at: 0,
-                        first_epoch: rt.first_epoch,
-                    },
-                    size: rt.size,
-                    chunk_size: rt.chunk_size,
-                    chunks,
-                };
+                let first_epoch = rt.first_epoch;
+                let size = rt.size;
+                let chunk_size = rt.chunk_size;
+                let token = rt.token.clone();
+                let req = msg.req;
+                let epoch = msg.epoch;
+                let session = msg.session;
                 // A Hello fences the store, which settles it: a held group starts first.
                 self.settle_local(now);
                 if !self.admit() {
                     return;
                 }
-                let Some(rt) = self.targets.get_mut(volume) else {
-                    return;
-                };
-                match self.service.hello(&a) {
-                    Ok((sref, frame)) => {
-                        rt.sessions.insert(
-                            rt.local,
-                            Sess::Local {
-                                session: msg.session,
-                                sref: Some(sref),
+                let id = self.next_bootstrap_id(0);
+                match self.service.begin_local_hello(
+                    id,
+                    req,
+                    epoch,
+                    session,
+                    first_epoch,
+                    volume,
+                    size,
+                    chunk_size,
+                    &chunks,
+                    epoch,
+                    first_epoch,
+                    [0; 16],
+                    &self.cfg.node,
+                    &token,
+                ) {
+                    Ok(actions) => {
+                        if let Some(old) = self
+                            .targets
+                            .get(volume)
+                            .and_then(|rt| rt.sessions.get(&rt.local).cloned())
+                        {
+                            self.release_local_admission(volume, &old);
+                        }
+                        if let Some(rt) = self.targets.get_mut(volume) {
+                            let roles = Self::roles_for(rt, rt.local);
+                            rt.sessions.insert(
+                                rt.local,
+                                Sess::Local {
+                                    session,
+                                    sref: None,
+                                    roles,
+                                    assignment_bytes: 0,
+                                },
+                            );
+                        }
+                        self.pending_hello.insert(
+                            id,
+                            PendingHello {
+                                sink: HelloSink::Local {
+                                    volume: volume.to_string(),
+                                    session,
+                                    req,
+                                },
+                                volume: volume.to_string(),
+                                peer: self.cfg.node.clone(),
+                                grant: [0; 32],
+                                cursor: 0,
                             },
                         );
-                        let local = rt.local;
-                        self.reply_to_target(now, volume, local, msg.session, frame);
+                        self.drive_bootstrap(now, id, actions, None);
                     }
                     Err(why) => {
                         eprintln!(
                             "flaminio-node: {volume}: local replica refused the session: {why}"
-                        );
-                        rt.sessions.insert(
-                            rt.local,
-                            Sess::Local {
-                                session: msg.session,
-                                sref: None,
-                            },
                         );
                     }
                 }
@@ -3258,22 +3504,38 @@ impl<D: BlockDevice> Engine<D> {
             };
             let key = self.next_key;
             self.next_key += 1;
+            let roles = Self::roles_for(rt, to);
             if let Some(Sess::Remote { key: old, .. }) = rt.sessions.insert(
                 to,
                 Sess::Remote {
                     session: msg.session,
                     key,
+                    roles,
                 },
             ) {
                 self.keys.remove(&old);
                 self.net.send(NetCommand::Close { key: old });
             }
             self.keys.insert(key, (volume.to_string(), to, msg.session));
-            let hello = Frame::Hello {
+            let receiver = rt.nodes[to as usize].clone();
+            let Some((uuid, store_generation, _)) = self.peer_stores.get(&receiver).copied() else {
+                return;
+            };
+            if uuid == [0; 16] || store_generation == 0 {
+                return;
+            }
+            let hello = Frame::HelloIdentity {
+                version: 4,
+                profile: 0,
+                mode: 0,
                 req: msg.req,
                 epoch: msg.epoch,
                 session: msg.session,
+                first_epoch: rt.first_epoch,
                 volume: volume.to_string(),
+                receiver_node: receiver,
+                expected_device_uuid: uuid,
+                expected_store_generation: store_generation,
                 token: rt.token.clone(),
                 size: rt.size,
                 chunk_size: rt.chunk_size,
@@ -3295,6 +3557,7 @@ impl<D: BlockDevice> Engine<D> {
             && let Some(Sess::Local {
                 session,
                 sref: Some(sref),
+                ..
             }) = rt.sessions.get(&to)
             && *session == msg.session
             && let Some(sub) = rt.sm.client_read_of(to, msg.req)
@@ -3346,6 +3609,7 @@ impl<D: BlockDevice> Engine<D> {
             Some(Sess::Local {
                 session,
                 sref: Some(sref),
+                ..
             }) if *session == msg.session => {
                 let sref = *sref;
                 self.local.push((
@@ -3358,7 +3622,7 @@ impl<D: BlockDevice> Engine<D> {
                     frame,
                 ));
             }
-            Some(Sess::Remote { session, key }) if *session == msg.session => {
+            Some(Sess::Remote { session, key, .. }) if *session == msg.session => {
                 self.net.send(NetCommand::Send {
                     generation,
                     key: *key,
@@ -3403,6 +3667,461 @@ impl<D: BlockDevice> Engine<D> {
         };
         rt.sm.on_reply(us, from, &m);
     }
+
+    fn roles_for(rt: &TargetRt, node: NodeId) -> BTreeMap<u32, Role> {
+        let mut roles = BTreeMap::new();
+        for (i, chunk) in rt.view.chunks.iter().enumerate() {
+            let role = if chunk.moving.is_some_and(|(_, to)| to == node) {
+                Role::MoveDest
+            } else if chunk.isr.contains(&node) {
+                Role::Member
+            } else if chunk.replicas.contains(&node) {
+                Role::Rejoin
+            } else {
+                continue;
+            };
+            roles.insert(i as u32, role);
+        }
+        roles
+    }
+
+    /// Cached grants are immutable. A membership or move that changes a session's roles
+    /// closes it so the next Hello authorizes the new set.
+    fn close_stale_role_sessions(&mut self, now: Instant, volume: &str) {
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        let us = sample.elapsed_us();
+        let Some(rt) = self.targets.get(volume) else {
+            return;
+        };
+        let stale: Vec<(NodeId, Sess)> = rt
+            .sessions
+            .iter()
+            .filter_map(|(&node, sess)| {
+                let current = Self::roles_for(rt, node);
+                let held = match sess {
+                    Sess::Local { roles, sref, .. } if sref.is_some() => roles,
+                    Sess::Remote { roles, .. } => roles,
+                    _ => return None,
+                };
+                (held != &current).then_some((node, sess.clone()))
+            })
+            .collect();
+        for (node, sess) in stale {
+            self.release_local_admission(volume, &sess);
+            if let Sess::Remote { key, .. } = sess {
+                self.keys.remove(&key);
+                self.net.send(NetCommand::Close { key });
+            }
+            if let Some(rt) = self.targets.get_mut(volume) {
+                rt.sessions.remove(&node);
+                rt.sm.rehello(us, node);
+            }
+        }
+        let _ = now;
+    }
+
+    fn retry_hello(&mut self, now: Instant, volume: &str, node: NodeId) {
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        let us = sample.elapsed_us();
+        if let Some(sess) = self
+            .targets
+            .get(volume)
+            .and_then(|rt| rt.sessions.get(&node).cloned())
+        {
+            self.release_local_admission(volume, &sess);
+        }
+        if let Some(rt) = self.targets.get_mut(volume) {
+            rt.sessions.remove(&node);
+            rt.sm.rehello(us, node);
+        }
+        self.drain(now, volume);
+    }
+
+    fn release_local_admission(&self, volume: &str, sess: &Sess) {
+        if let Sess::Local {
+            sref: Some(_),
+            assignment_bytes,
+            ..
+        } = sess
+        {
+            self.net
+                .admission()
+                .close_active(&self.cfg.node, volume, *assignment_bytes);
+        }
+    }
+
+    fn next_bootstrap_id(&mut self, connection_id: u64) -> BootstrapId {
+        let attempt = self.next_bootstrap;
+        self.next_bootstrap = self.next_bootstrap.saturating_add(1);
+        BootstrapId {
+            process_generation: 1,
+            connection_id,
+            attempt,
+        }
+    }
+
+    fn remember_nodes(&mut self, nodes: &[pb::Node]) {
+        for n in nodes {
+            let uuid = crate::replica::parse_uuid(&n.store_uuid).unwrap_or([0; 16]);
+            self.peer_stores.insert(
+                n.id.clone(),
+                (uuid, n.store_generation, n.address.parse().ok()),
+            );
+        }
+    }
+
+    fn drive_bootstrap(
+        &mut self,
+        now: Instant,
+        id: BootstrapId,
+        actions: Vec<BootstrapAction>,
+        accepted: Option<&AcceptedIdentity>,
+    ) {
+        for action in actions {
+            match action {
+                BootstrapAction::OpenGrant { hello, session, .. } => {
+                    let Some(pending) = self.pending_hello.get(&id) else {
+                        return;
+                    };
+                    let token = accepted
+                        .map(|a| a.token.clone())
+                        .or_else(|| self.targets.get(&pending.volume).map(|rt| rt.token.clone()))
+                        .unwrap_or_default();
+                    self.meta_call(
+                        Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest {
+                            node: self.cfg.node.clone(),
+                            store_uuid: self.service.store_uuid(),
+                            store_generation: self.service.store_generation(),
+                            volume: pending.volume.clone(),
+                            first_epoch: hello.first_epoch,
+                            epoch: hello.epoch,
+                            session: hello.session,
+                            token,
+                            chunks: hello.chunks,
+                            profile: hello.profile as u32,
+                            legacy_incarnation: if hello.legacy_incarnation == [0; 16] {
+                                Vec::new()
+                            } else {
+                                hello.legacy_incarnation.to_vec()
+                            },
+                        }),
+                        MetaWait::OpenGrant { id },
+                    );
+                    let _ = session;
+                }
+                BootstrapAction::ReadGrantPage { grant, cursor, .. } => {
+                    if let Some(pending) = self.pending_hello.get_mut(&id) {
+                        pending.grant = grant;
+                        pending.cursor = cursor;
+                    }
+                    self.meta_call(
+                        Call::ReadReplicaGrantPage(pb::ReadReplicaGrantPageRequest {
+                            grant: grant.to_vec(),
+                            cursor,
+                        }),
+                        MetaWait::GrantPage { id },
+                    );
+                }
+                BootstrapAction::FinishGrant { grant, digest, .. } => {
+                    self.meta_call(
+                        Call::FinishReplicaGrant(pb::FinishReplicaGrantRequest {
+                            grant: grant.to_vec(),
+                            request_digest: digest.to_vec(),
+                        }),
+                        MetaWait::FinishGrant { id },
+                    );
+                }
+                BootstrapAction::CompleteInitialReplicas {
+                    action,
+                    grant,
+                    operation,
+                    rows,
+                    ..
+                } => {
+                    if let Some(req) = self.service.initial_request(id, grant, operation, &rows) {
+                        self.meta_call(
+                            Call::CompleteInitialReplicas(req),
+                            MetaWait::CompleteInitial { id, action },
+                        );
+                    } else {
+                        self.fail_hello(now, id, "initial");
+                    }
+                }
+                BootstrapAction::FencedIdentity { .. } => {
+                    self.finish_hello(now, id);
+                }
+                BootstrapAction::CancelGrant { grant, .. } => {
+                    self.meta_call(
+                        Call::CancelReplicaGrant(pb::CancelReplicaGrantRequest {
+                            grant: grant.to_vec(),
+                        }),
+                        MetaWait::CancelGrant { id },
+                    );
+                }
+                BootstrapAction::Refused { reason, .. } => {
+                    self.fail_hello(now, id, reason);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_grant_open(&mut self, id: BootstrapId, answer: Answer) {
+        let now = Instant::now();
+        let Answer::OpenReplicaGrant(r) = answer else {
+            self.fail_hello(now, id, "grant");
+            return;
+        };
+        let (Some(grant), Some(digest)) = (bytes32(&r.grant), bytes32(&r.request_digest)) else {
+            self.fail_hello(now, id, "grant");
+            return;
+        };
+        if let Some(pending) = self.pending_hello.get_mut(&id) {
+            pending.grant = grant;
+            pending.cursor = r.cursor;
+        }
+        let actions = self.service.grant_opened(id, grant, digest, r.cursor);
+        self.drive_bootstrap(now, id, actions, None);
+    }
+
+    fn on_grant_page(&mut self, id: BootstrapId, answer: Answer) {
+        let now = Instant::now();
+        let Answer::ReadReplicaGrantPage(r) = answer else {
+            self.fail_hello(now, id, "grant");
+            return;
+        };
+        let Some(digest) = bytes32(&r.request_digest) else {
+            self.fail_hello(now, id, "grant");
+            return;
+        };
+        if self.service.hello_attempt(id).is_none() {
+            return;
+        }
+        let store = self.service.store_id();
+        let mut rows = Vec::new();
+        for row in &r.assignments {
+            match assignment_from_pb(row, 0, store) {
+                Ok(row) => rows.push(row),
+                Err(_) => {
+                    self.fail_hello(now, id, "row");
+                    return;
+                }
+            }
+        }
+        let Some(pending) = self.pending_hello.get(&id) else {
+            return;
+        };
+        let grant_id = pending.grant;
+        let cursor = pending.cursor;
+        let actions = self.service.grant_page(
+            id,
+            GrantPage {
+                grant: grant_id,
+                cursor,
+                rows,
+                next: r.next_cursor,
+                complete: r.complete,
+                digest,
+            },
+        );
+        self.drive_bootstrap(now, id, actions, None);
+    }
+
+    fn on_grant_finish(&mut self, id: BootstrapId, answer: Answer) {
+        let now = Instant::now();
+        let Answer::FinishReplicaGrant(r) = answer else {
+            self.fail_hello(now, id, "grant");
+            return;
+        };
+        let Some(proof) = r.proof else {
+            self.fail_hello(now, id, "proof");
+            return;
+        };
+        let (Some(grant), Some(digest)) = (bytes32(&proof.grant), bytes32(&proof.request_digest))
+        else {
+            self.fail_hello(now, id, "proof");
+            return;
+        };
+        let Some(profile) = IdentityProfile::from_wire(proof.profile) else {
+            self.fail_hello(now, id, "profile");
+            return;
+        };
+        let mut lid = [0u8; 16];
+        if proof.legacy_incarnation.len() == 16 {
+            lid.copy_from_slice(&proof.legacy_incarnation);
+        }
+        let actions = self.service.grant_finished(
+            id,
+            ReplicaGrantProof {
+                grant,
+                request_digest: digest,
+                floor_epoch: proof.floor_epoch,
+                store_generation: proof.store_generation,
+                snapshot_revision: proof.snapshot_revision,
+                replica_gate: proof.replica_gate,
+                profile,
+                legacy_incarnation: lid,
+            },
+        );
+        self.drive_bootstrap(now, id, actions, None);
+    }
+
+    fn on_initial_complete(&mut self, id: BootstrapId, action: u64, answer: Answer) {
+        let now = Instant::now();
+        let ok = matches!(answer, Answer::CompleteInitialReplicas(_));
+        let actions = self.service.initial_completed(id, action, ok);
+        self.drive_bootstrap(now, id, actions, None);
+    }
+
+    fn finish_hello(&mut self, now: Instant, id: BootstrapId) {
+        let Some(pending) = self.pending_hello.remove(&id) else {
+            return;
+        };
+        let Some((sref, frame, allowed)) = self.service.take_ready(id) else {
+            self.fail_hello(now, id, "ready");
+            return;
+        };
+        let bytes = allowed.len().saturating_mul(64);
+        if self
+            .net
+            .admission()
+            .activate(&pending.peer, &pending.volume, bytes)
+            .is_err()
+        {
+            match pending.sink {
+                HelloSink::Remote { replies, .. } => {
+                    let _ = replies.try_send(Reply::Close("admission".into()));
+                }
+                HelloSink::Local { volume, .. } => {
+                    eprintln!(
+                        "flaminio-node: {volume}: local replica refused the session: admission"
+                    );
+                }
+            }
+            return;
+        }
+        match pending.sink {
+            HelloSink::Remote { conn, replies } => {
+                let _ = replies.try_send(Reply::Send(frame));
+                self.conns.insert(
+                    conn,
+                    LiveConn {
+                        session: sref,
+                        replies,
+                        peer: pending.peer,
+                        volume: pending.volume,
+                        assignment_bytes: bytes,
+                    },
+                );
+            }
+            HelloSink::Local {
+                volume,
+                session,
+                req: _,
+            } => {
+                if let Some(rt) = self.targets.get_mut(&volume) {
+                    let local = rt.local;
+                    let roles = Self::roles_for(rt, local);
+                    rt.sessions.insert(
+                        local,
+                        Sess::Local {
+                            session,
+                            sref: Some(sref),
+                            roles,
+                            assignment_bytes: bytes,
+                        },
+                    );
+                    let fenced = match frame {
+                        Frame::FencedIdentity { req, uncertain, .. } => {
+                            Frame::Fenced { req, uncertain }
+                        }
+                        other => other,
+                    };
+                    self.reply_to_target(now, &volume, local, session, fenced);
+                    self.drain(now, &volume);
+                    self.flush_local(now);
+                    if let Some((generation, epoch, size)) = self.pending_attached.remove(&volume) {
+                        self.out.push(Output::Attached {
+                            volume,
+                            generation,
+                            epoch,
+                            size,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn fail_hello(&mut self, now: Instant, id: BootstrapId, reason: &str) {
+        let actions = self.service.cancel_hello(id, "refused");
+        for action in actions {
+            if let BootstrapAction::CancelGrant { grant, .. } = action {
+                self.meta_call(
+                    Call::CancelReplicaGrant(pb::CancelReplicaGrantRequest {
+                        grant: grant.to_vec(),
+                    }),
+                    MetaWait::CancelGrant { id },
+                );
+            }
+        }
+        let req = self.service.hello_attempt(id).map(|attempt| attempt.req);
+        let Some(pending) = self.pending_hello.remove(&id) else {
+            return;
+        };
+        let stale = matches!(reason, "stale" | "fence");
+        let fenced = self.service.volume_fence(&pending.volume);
+        match pending.sink {
+            HelloSink::Remote { replies, .. } => {
+                if stale && let Some(req) = req {
+                    let _ = replies.try_send(Reply::Send(Frame::Stale { req, fenced }));
+                } else {
+                    let _ = replies.try_send(Reply::Close(reason.into()));
+                }
+            }
+            HelloSink::Local {
+                volume, session, ..
+            } => {
+                eprintln!("flaminio-node: {volume}: local replica refused the session: {reason}");
+                if stale
+                    && let Some(req) = req
+                    && let Some(local) = self.targets.get(&volume).map(|rt| rt.local)
+                {
+                    self.reply_to_target(
+                        now,
+                        &volume,
+                        local,
+                        session,
+                        Frame::Stale { req, fenced },
+                    );
+                    self.drain(now, &volume);
+                } else if reason == "initial_complete_reopen"
+                    && let Some(local) = self.targets.get(&volume).map(|rt| rt.local)
+                {
+                    self.retry_hello(now, &volume, local);
+                }
+            }
+        }
+    }
+
+    fn cancel_conn_hello(&mut self, conn: ConnId, reason: &'static str) {
+        let ids: Vec<_> = self
+            .pending_hello
+            .iter()
+            .filter_map(|(id, p)| match p.sink {
+                HelloSink::Remote { conn: c, .. } if c == conn => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let now = Instant::now();
+        for id in ids {
+            self.fail_hello(now, id, reason);
+        }
+    }
 }
 
 impl<D: BlockDevice> Engine<D> {
@@ -3436,6 +4155,7 @@ impl<D: BlockDevice> Engine<D> {
         let Some(Sess::Local {
             session,
             sref: Some(sref),
+            ..
         }) = rt.sessions.get(&rt.local)
         else {
             return None;
@@ -3756,6 +4476,7 @@ fn to_frame(m: &ToReplica<Payload>) -> Frame {
 fn from_frame(f: Frame) -> Option<(u64, Response<Payload>)> {
     Some(match f {
         Frame::Fenced { req, uncertain } => (req, Response::Fenced { uncertain }),
+        Frame::FencedIdentity { req, uncertain, .. } => (req, Response::Fenced { uncertain }),
         Frame::Ok { req } => (req, Response::Ok),
         Frame::Data { req, data } => (req, Response::Data(Payload::Bytes(Bytes::from(data)))),
         Frame::Digests { req, sums } => (req, Response::Digests(sums)),
@@ -3771,6 +4492,9 @@ mod metadata_tests {
     use flaminio_format::Uuid;
     use flaminio_format::layout::LayoutParams;
     use flaminio_format::mkfs::FormatOptions;
+    use flaminio_net::session::{Accepted, AcceptedIdentity};
+    use flaminio_net::token::{Claims, IdentityClaims};
+    use flaminio_repl::types::Profile;
     use flaminio_store::{MemDevice, Store, StoreConfig};
 
     const ISR: u64 = 100;
@@ -3833,6 +4557,7 @@ mod metadata_tests {
         isr_req: u64,
         refresh_req: u64,
         clock: Arc<TestClock>,
+        earned: BTreeSet<u32>,
     }
 
     impl Fixture {
@@ -3943,6 +4668,9 @@ mod metadata_tests {
                 crate::net::NetConfig {
                     clock: domain.clone(),
                     trust_domain: "test".into(),
+                    local_node: "fl-a".into(),
+                    opened_store: [81; 16],
+                    store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     server: None,
                     client: None,
                 },
@@ -3962,6 +4690,15 @@ mod metadata_tests {
                 Box::new(NoMeta),
                 domain,
                 [83; 32],
+            );
+            engine.service.set_store_generation(1);
+            engine.net.set_store_generation(1);
+            engine
+                .peer_stores
+                .insert("fl-a".into(), ([81; 16], 1, None));
+            engine.peer_stores.insert(
+                "fl-b".into(),
+                ([81; 16], 1, Some("127.0.0.1:1".parse().unwrap())),
             );
             engine.targets.insert(
                 "v".into(),
@@ -4032,6 +4769,7 @@ mod metadata_tests {
                 isr_req,
                 refresh_req,
                 clock,
+                earned: BTreeSet::new(),
             }
         }
 
@@ -4058,6 +4796,109 @@ mod metadata_tests {
                     volume: Some(volume),
                 }),
             );
+        }
+
+        fn finish_hellos(&mut self) {
+            for _ in 0..32 {
+                let waits: Vec<_> = self
+                    .engine
+                    .meta_waits
+                    .iter()
+                    .filter_map(|(&id, wait)| match wait {
+                        MetaWait::OpenGrant { .. }
+                        | MetaWait::GrantPage { .. }
+                        | MetaWait::FinishGrant { .. }
+                        | MetaWait::CompleteInitial { .. }
+                        | MetaWait::CancelGrant { .. } => Some((id, wait)),
+                        _ => None,
+                    })
+                    .map(|(id, wait)| (id, matches!(wait, MetaWait::CompleteInitial { .. })))
+                    .collect();
+                if waits.is_empty() {
+                    return;
+                }
+                for (id, complete) in waits {
+                    let answer = if complete {
+                        if self.engine.pending_hello.values().next().is_some() {
+                            for chunk in 0..self.volume.chunks.len() as u32 {
+                                self.earned.insert(chunk);
+                            }
+                        }
+                        Answer::CompleteInitialReplicas(pb::CompleteInitialReplicasResponse {
+                            results: Vec::new(),
+                        })
+                    } else {
+                        self.grant_answer(id)
+                    };
+                    self.engine.handle(Input::Meta { id, answer });
+                }
+            }
+        }
+
+        fn grant_answer(&self, id: u64) -> Answer {
+            match self.engine.meta_waits.get(&id) {
+                Some(MetaWait::OpenGrant { .. }) => {
+                    Answer::OpenReplicaGrant(pb::OpenReplicaGrantResponse {
+                        grant: vec![1; 32],
+                        cursor: 0,
+                        request_digest: vec![2; 32],
+                        expires_in_ms: 30_000,
+                    })
+                }
+                Some(MetaWait::GrantPage { id: boot }) => {
+                    let chunks = self
+                        .engine
+                        .service
+                        .hello_attempt(*boot)
+                        .map(|a| a.hello.chunks.clone())
+                        .unwrap_or_default();
+                    Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
+                        assignments: chunks
+                            .iter()
+                            .map(|&chunk| pb::SessionAssignment {
+                                chunk,
+                                role: if self.earned.contains(&chunk) {
+                                    pb::Role::Member as i32
+                                } else {
+                                    pb::Role::Initial as i32
+                                },
+                                r#ref: Some(pb::ReplicaRef {
+                                    node: "fl-a".into(),
+                                    device_uuid: flaminio_format::Uuid([81; 16]).to_string(),
+                                }),
+                                operation: if self.earned.contains(&chunk) {
+                                    Vec::new()
+                                } else {
+                                    vec![7; 16]
+                                },
+                                chunk_version: 1,
+                                snapshot_generation: 0,
+                                root_set_digest: Vec::new(),
+                                pending_initial_count: u32::from(!self.earned.contains(&chunk)),
+                            })
+                            .collect(),
+                        next_cursor: chunks.len() as u32,
+                        complete: true,
+                        request_digest: vec![2; 32],
+                    })
+                }
+                Some(MetaWait::FinishGrant { id: boot }) => {
+                    let attempt = self.engine.service.hello_attempt(*boot);
+                    Answer::FinishReplicaGrant(pb::FinishReplicaGrantResponse {
+                        proof: Some(pb::ReplicaGrantProof {
+                            grant: vec![1; 32],
+                            request_digest: vec![2; 32],
+                            floor_epoch: attempt.map(|a| a.hello.epoch).unwrap_or(7),
+                            store_generation: 1,
+                            snapshot_revision: 1,
+                            replica_gate: 1,
+                            profile: 0,
+                            legacy_incarnation: Vec::new(),
+                        }),
+                    })
+                }
+                _ => Answer::CancelReplicaGrant(pb::CancelReplicaGrantResponse {}),
+            }
         }
 
         fn shrunk(&self, version: u64) -> Vec<pb::ChunkMeta> {
@@ -4730,23 +5571,26 @@ mod metadata_tests {
             assert!(rt.view.chunks.iter().all(|c| c.replicas.contains(&peer)));
             f.engine.send_from_target(Instant::now(), "v", peer, hello);
             if peer == 0 {
-                let inventory: Vec<_> = f
+                let pending = f
+                    .engine
+                    .pending_hello
+                    .values()
+                    .next()
+                    .expect("local Hello starts identity bootstrap");
+                let attempt = f
                     .engine
                     .service
-                    .store()
-                    .chunks()
-                    .into_iter()
-                    .map(|info| info.key.index)
-                    .collect();
+                    .hello_attempt(*f.engine.pending_hello.keys().next().expect("bootstrap id"))
+                    .expect("local attempt");
                 assert_eq!(
-                    inventory,
-                    vec![1],
-                    "local Accepted must preserve the captured set"
+                    attempt.hello.chunks, captured,
+                    "local Hello must preserve the captured set"
                 );
-                assert!(matches!(
-                    f.engine.targets["v"].sessions.get(&0),
-                    Some(Sess::Local { sref: Some(_), .. })
-                ));
+                assert_eq!(pending.volume, "v");
+                assert!(
+                    f.engine.service.store().chunks().is_empty(),
+                    "authorization precedes create"
+                );
                 assert!(
                     commands.try_recv().is_err(),
                     "local Hello does not use the network"
@@ -4759,7 +5603,7 @@ mod metadata_tests {
                 };
                 assert_eq!(node, "fl-b");
                 assert!(
-                    matches!(*hello, Frame::Hello { req, epoch, session, size, chunk_size, ref chunks, .. }
+                    matches!(*hello, Frame::HelloIdentity { req, epoch, session, size, chunk_size, ref chunks, .. }
                     if (req, epoch, session) == ids && size == 2 << 20 && chunk_size == 1 << 20 && *chunks == captured)
                 );
                 assert!(commands.try_recv().is_err());
@@ -4786,12 +5630,18 @@ mod metadata_tests {
             chunk_size: 1 << 20,
             chunks: vec![0],
         };
+        let (sref, _) = f.engine.service.hello(&accepted).unwrap();
         let (tx, _rx) = channel::unbounded();
-        f.engine.handle(Input::Net(NetEvent::Opened {
-            conn: 90,
-            accepted: Box::new(accepted.clone()),
-            replies: tx,
-        }));
+        f.engine.conns.insert(
+            90,
+            LiveConn {
+                session: sref,
+                replies: tx,
+                peer: "fl-a".into(),
+                volume: "v".into(),
+                assignment_bytes: 0,
+            },
+        );
         f.engine.handle(Input::Net(NetEvent::Request {
             conn: 90,
             frame: Frame::Read {
@@ -4806,7 +5656,15 @@ mod metadata_tests {
         let (tx, _rx) = channel::unbounded();
         f.engine.handle(Input::Net(NetEvent::Opened {
             conn: 91,
-            accepted: Box::new(accepted),
+            accepted: Box::new(opened_identity(
+                "v",
+                "fl-a",
+                8,
+                1,
+                2 << 20,
+                1 << 20,
+                vec![0],
+            )),
             replies: tx,
         }));
         assert!(!f.engine.clock.status().is_healthy());
@@ -4942,7 +5800,15 @@ mod metadata_tests {
         let (replies, peer) = channel::unbounded();
         f.engine.handle(Input::Net(NetEvent::Opened {
             conn: 900,
-            accepted: Box::new(accepted),
+            accepted: Box::new(opened_identity(
+                "w",
+                "fl-b",
+                7,
+                1,
+                (DELETE_CHUNKS_PER_TURN as u64 + 1) << 20,
+                1 << 20,
+                (0..=DELETE_CHUNKS_PER_TURN as u32).collect(),
+            )),
             replies,
         }));
         assert!(
@@ -5027,7 +5893,15 @@ mod metadata_tests {
         let (replies, peer) = channel::unbounded();
         f.engine.handle(Input::Net(NetEvent::Opened {
             conn: 901,
-            accepted: Box::new(accepted),
+            accepted: Box::new(opened_identity(
+                "w",
+                "fl-b",
+                7,
+                1,
+                2 << 20,
+                1 << 20,
+                vec![0, 1],
+            )),
             replies,
         }));
         assert!(
@@ -5153,12 +6027,51 @@ mod metadata_tests {
                         .map(|id| pb::Node {
                             id: id.into(),
                             address: "127.0.0.1:1".into(),
+                            store_uuid: flaminio_format::Uuid([81; 16]).to_string(),
+                            store_generation: 1,
                             ..Default::default()
                         })
                         .collect(),
                 })
             };
             f.engine.handle(Input::Meta { id, answer });
+        }
+    }
+
+    fn opened_identity(
+        volume: &str,
+        peer: &str,
+        epoch: u64,
+        session: u64,
+        size: u64,
+        chunk_size: u64,
+        chunks: Vec<u32>,
+    ) -> AcceptedIdentity {
+        AcceptedIdentity {
+            peer_node: peer.into(),
+            req: 1,
+            epoch,
+            session,
+            first_epoch: 1,
+            profile: Profile::Ordinary,
+            mode: 0,
+            claims: IdentityClaims {
+                volume: volume.into(),
+                epoch,
+                node: peer.into(),
+                issued_at: 0,
+                first_epoch: 1,
+                legacy_incarnation: [0; 16],
+                version: 2,
+            },
+            size,
+            chunk_size,
+            chunks,
+            receiver_node: "fl-a".into(),
+            store: [81; 16],
+            store_generation: 1,
+            volume: volume.into(),
+            token: Vec::new(),
         }
     }
 
@@ -5522,6 +6435,7 @@ mod metadata_tests {
                 volume: "v".into(),
                 generation: 15,
             });
+            f.finish_hellos();
             if detach_first {
                 assert!(f.engine.targets.is_empty());
                 assert!(f.engine.keys.is_empty());

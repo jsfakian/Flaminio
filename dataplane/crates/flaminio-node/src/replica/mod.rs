@@ -14,23 +14,79 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use flaminio_format::Uuid;
+use flaminio_metaclient::pb;
 use flaminio_net::BLOCK;
 use flaminio_net::frame::Frame;
-use flaminio_net::session::Accepted;
+use flaminio_net::session::{Accepted, AcceptedIdentity};
 use flaminio_repl::extent::Extent;
-use flaminio_repl::msg::{Request, Response, ToReplica};
-use flaminio_repl::replica::{Action, ChunkError, ReplicaCore, UNCERTAINTY_BUDGET};
-use flaminio_repl::types::{Block, VolumeId};
+use flaminio_repl::msg::{
+    HelloIdentity, ReplicaGrantProof, Request, Response, SessionAssignment, ToReplica,
+};
+use flaminio_repl::replica::{
+    Action, Bootstrap, BootstrapAction, BootstrapState, ChunkError, GrantPage, ReplicaCore,
+    UNCERTAINTY_BUDGET,
+};
+use flaminio_repl::types::{
+    Block, BootstrapId, Profile, ReplicaRef as CoreRef, Role, SessionRef as CoreSession, StoreId,
+    VolumeId,
+};
 use flaminio_store::{BlockDevice, ChunkKey, ReadReq, Started, Store, StoreError, WriteReq};
 
 use crate::volume_uuid;
 
-/// The session a request arrived on, as established by its `Hello`.
+/// The session a request arrived on, as established by its identity `Hello`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRef {
     pub vol: VolumeId,
+    pub store: StoreId,
+    pub store_generation: u64,
+    pub first_epoch: u64,
+    pub legacy_incarnation: [u8; 16],
     pub epoch: u64,
     pub session: u64,
+    pub bootstrap: BootstrapId,
+}
+
+impl SessionRef {
+    fn from_core(vol: VolumeId, session: CoreSession) -> Self {
+        Self {
+            vol,
+            store: session.store,
+            store_generation: session.store_generation,
+            first_epoch: session.first_epoch,
+            legacy_incarnation: session.legacy_incarnation,
+            epoch: session.epoch,
+            session: session.session,
+            bootstrap: session.bootstrap,
+        }
+    }
+
+    fn core(self) -> CoreSession {
+        CoreSession {
+            store: self.store,
+            store_generation: self.store_generation,
+            first_epoch: self.first_epoch,
+            legacy_incarnation: self.legacy_incarnation,
+            epoch: self.epoch,
+            session: self.session,
+            bootstrap: self.bootstrap,
+        }
+    }
+}
+
+/// One in-flight identity Hello. Remote and synthetic local adapters share this state.
+pub struct HelloAttempt {
+    pub boot: Bootstrap,
+    pub volume: String,
+    pub uuid: Uuid,
+    pub vol: VolumeId,
+    pub req: u64,
+    pub size: u64,
+    pub chunk_size: u64,
+    pub hello: HelloIdentity,
+    pub token: Vec<u8>,
+    pub peer_node: String,
+    pub receiver_node: String,
 }
 
 /// The outcome of [`ReplicaService::admit_read`].
@@ -77,6 +133,11 @@ pub struct ReplicaService<D: BlockDevice> {
     /// Unsupported held inventories retain their durable chunks/fences, but open no session.
     unsupported: BTreeMap<Uuid, &'static str>,
     next_id: VolumeId,
+    store_id: StoreId,
+    store_generation: u64,
+    attempts: BTreeMap<BootstrapId, HelloAttempt>,
+    next_hello: u64,
+    last_create_error: Option<String>,
     /// The group commits in flight, oldest first (several with pipelined commits). A group
     /// whose requests were all answered without a commit waits here too, for its turn.
     flying: std::collections::VecDeque<Flying>,
@@ -140,6 +201,7 @@ impl<D: BlockDevice> ReplicaService<D> {
     }
 
     pub(crate) fn with_budget(store: Store<D>, budget: u32) -> Self {
+        let store_id = store.superblock().disk_uuid.0;
         let mut s = Self {
             store,
             #[cfg(test)]
@@ -148,6 +210,11 @@ impl<D: BlockDevice> ReplicaService<D> {
             vols: BTreeMap::new(),
             unsupported: BTreeMap::new(),
             next_id: 1,
+            store_id,
+            store_generation: 0,
+            attempts: BTreeMap::new(),
+            next_hello: 1,
+            last_create_error: None,
             flying: std::collections::VecDeque::new(),
             staged: None,
             hold_staged: false,
@@ -218,6 +285,25 @@ impl<D: BlockDevice> ReplicaService<D> {
         &self.store
     }
 
+    /// Opened superblock UUID. Zero is never a valid store identity.
+    pub fn store_id(&self) -> StoreId {
+        self.store_id
+    }
+
+    /// Canonical lowercase UUID of the opened store.
+    pub fn store_uuid(&self) -> String {
+        Uuid(self.store_id).to_string()
+    }
+
+    pub fn store_generation(&self) -> u64 {
+        self.store_generation
+    }
+
+    /// Service-owned lifetime learned after registration. Zero refuses new Hellos.
+    pub fn set_store_generation(&mut self, generation: u64) {
+        self.store_generation = generation;
+    }
+
     /// Revoke sessions without dropping in-flight commits, pins, fences or data.
     pub fn invalidate_clock(&mut self) {
         self.core.invalidate_clock();
@@ -245,31 +331,131 @@ impl<D: BlockDevice> ReplicaService<D> {
         id
     }
 
-    /// Opens an accepted session (its token already checked by the transport). Returns the
-    /// session and the reply to send, or a reason to close the connection. The caller settles a
-    /// held group first (docs/issues/10, S5): the store may land it here.
-    pub fn hello(&mut self, a: &Accepted) -> Result<(SessionRef, Frame), String> {
-        let (size, chunk_size) = (a.size, a.chunk_size);
+    /// Starts identity bootstrap for an accepted remote Hello. No store mutation happens
+    /// until a complete current grant authorizes cleanup, fence and create.
+    pub fn begin_remote_hello(
+        &mut self,
+        accepted: &AcceptedIdentity,
+        id: BootstrapId,
+        local: u32,
+        peer: u32,
+    ) -> Result<Vec<BootstrapAction>, String> {
+        self.begin_hello(
+            id,
+            accepted.req,
+            accepted.epoch,
+            accepted.session,
+            accepted.first_epoch,
+            accepted.profile,
+            accepted.claims.legacy_incarnation,
+            &accepted.volume,
+            accepted.size,
+            accepted.chunk_size,
+            &accepted.chunks,
+            accepted.store,
+            accepted.store_generation,
+            accepted.claims.epoch,
+            accepted.claims.first_epoch,
+            &accepted.peer_node,
+            &accepted.receiver_node,
+            NodeIds { local, peer },
+            &accepted.token,
+        )
+    }
+
+    /// Starts the same bootstrap for a synthetic local Hello.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_local_hello(
+        &mut self,
+        id: BootstrapId,
+        req: u64,
+        epoch: u64,
+        session: u64,
+        first_epoch: u64,
+        volume: &str,
+        size: u64,
+        chunk_size: u64,
+        chunks: &[u32],
+        token_epoch: u64,
+        token_first_epoch: u64,
+        legacy_incarnation: [u8; 16],
+        local_node: &str,
+        token: &[u8],
+    ) -> Result<Vec<BootstrapAction>, String> {
+        let profile = if first_epoch == 0 {
+            Profile::LegacyOrdinary
+        } else {
+            Profile::Ordinary
+        };
+        self.begin_hello(
+            id,
+            req,
+            epoch,
+            session,
+            first_epoch,
+            profile,
+            legacy_incarnation,
+            volume,
+            size,
+            chunk_size,
+            chunks,
+            self.store_id,
+            self.store_generation,
+            token_epoch,
+            token_first_epoch,
+            local_node,
+            local_node,
+            NodeIds { local: 0, peer: 0 },
+            token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_hello(
+        &mut self,
+        id: BootstrapId,
+        req: u64,
+        epoch: u64,
+        session: u64,
+        first_epoch: u64,
+        profile: Profile,
+        legacy_incarnation: [u8; 16],
+        volume: &str,
+        size: u64,
+        chunk_size: u64,
+        chunks: &[u32],
+        expected_store: StoreId,
+        expected_generation: u64,
+        token_epoch: u64,
+        token_first_epoch: u64,
+        peer_node: &str,
+        receiver_node: &str,
+        nodes: NodeIds,
+        token: &[u8],
+    ) -> Result<Vec<BootstrapAction>, String> {
+        if !profile.supported() {
+            return Err("unsupported identity profile".into());
+        }
+        if self.store_id == [0; 16] || self.store_generation == 0 {
+            return Err("opened store identity is not registered".into());
+        }
         let geometry = flaminio_repl::geometry::validate_scalar(size, chunk_size)
             .map_err(|e| format!("unsupported volume geometry: {e}"))?;
-        if a.chunks.len() > geometry.chunks as usize
-            || a.chunks.iter().any(|&c| c >= geometry.chunks)
-            || a.chunks.iter().copied().collect::<BTreeSet<_>>().len() != a.chunks.len()
+        if chunks.len() > geometry.chunks as usize
+            || chunks.iter().any(|&c| c >= geometry.chunks)
+            || chunks.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err("placed chunks must be unique and within the volume".into());
         }
-        let uuid = volume_uuid(&a.claims.volume);
-        // MAX is the permanent-delete sentinel, including for a Hello at MAX itself.
-        // Test this before older-incarnation cleanup can forget any retained evidence.
-        if flaminio_repl::replica::permanently_fenced(self.volume_fence(&a.claims.volume)) {
+        let uuid = volume_uuid(volume);
+        if flaminio_repl::replica::permanently_fenced(self.volume_fence(volume)) {
             return Err("epoch: volume is permanently fenced for deletion".into());
         }
         if let Some(reason) = self.unsupported.get(&uuid) {
             return Err(format!("volume unsupported on this node: {reason}"));
         }
-        let first = a.claims.first_epoch;
         if let Some(v) = self.vols.get(&uuid)
-            && (first == 0 || self.core.fenced(v.id) >= first)
+            && (first_epoch == 0 || self.core.fenced(v.id) >= first_epoch)
             && (v.chunk_size != chunk_size || v.size != size)
         {
             return Err(format!(
@@ -277,115 +463,790 @@ impl<D: BlockDevice> ReplicaService<D> {
                 v.size, v.chunk_size
             ));
         }
-        let keys: Vec<_> = a
+        let vol = self.vol_id(uuid, size, chunk_size);
+        let hello = HelloIdentity {
+            id,
+            peer: CoreRef::new(nodes.peer, self.store_id),
+            expected: CoreRef::new(nodes.local, expected_store),
+            generation: expected_generation,
+            first_epoch,
+            epoch,
+            session,
+            profile,
+            legacy_incarnation,
+            chunks: chunks.to_vec(),
+            token_epoch,
+            token_first_epoch,
+        };
+        let mut boot = Bootstrap::new(self.store_id, self.store_generation);
+        boot.set_held(self.held_chunks(uuid));
+        boot.set_durable_fence(self.volume_fence(volume).max(self.core.fenced(vol)));
+        let actions = boot.hello_accepted(hello.clone());
+        self.attempts.insert(
+            id,
+            HelloAttempt {
+                boot,
+                volume: volume.to_string(),
+                uuid,
+                vol,
+                req,
+                size,
+                chunk_size,
+                hello,
+                token: token.to_vec(),
+                peer_node: peer_node.to_string(),
+                receiver_node: receiver_node.to_string(),
+            },
+        );
+        Ok(self.drive_store(id, actions))
+    }
+
+    /// Applies metadata grant answers and returns the next bootstrap actions.
+    pub fn grant_opened(
+        &mut self,
+        id: BootstrapId,
+        grant: [u8; 32],
+        digest: [u8; 32],
+        cursor: u32,
+    ) -> Vec<BootstrapAction> {
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Vec::new();
+        };
+        let actions = attempt.boot.grant_opened(id, grant, digest, cursor);
+        self.drive_store(id, actions)
+    }
+
+    pub fn grant_page(&mut self, id: BootstrapId, page: GrantPage) -> Vec<BootstrapAction> {
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Vec::new();
+        };
+        let actions = attempt.boot.grant_page(id, page);
+        self.drive_store(id, actions)
+    }
+
+    pub fn grant_finished(
+        &mut self,
+        id: BootstrapId,
+        proof: ReplicaGrantProof,
+    ) -> Vec<BootstrapAction> {
+        let Some(volume) = self.attempts.get(&id).map(|attempt| attempt.volume.clone()) else {
+            return Vec::new();
+        };
+        let fence = self.volume_fence(&volume);
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Vec::new();
+        };
+        let actions = attempt.boot.grant_finished(id, proof, fence);
+        self.drive_store(id, actions)
+    }
+
+    pub fn initial_completed(
+        &mut self,
+        id: BootstrapId,
+        action: u64,
+        ok: bool,
+    ) -> Vec<BootstrapAction> {
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Vec::new();
+        };
+        let actions = attempt.boot.initial_completed(id, action, ok);
+        self.drive_store(id, actions)
+    }
+
+    pub fn cancel_hello(&mut self, id: BootstrapId, reason: &'static str) -> Vec<BootstrapAction> {
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Vec::new();
+        };
+        attempt.boot.cancel(id, reason)
+    }
+
+    pub fn hello_attempt(&self, id: BootstrapId) -> Option<&HelloAttempt> {
+        self.attempts.get(&id)
+    }
+
+    pub fn take_ready(
+        &mut self,
+        id: BootstrapId,
+    ) -> Option<(SessionRef, Frame, Vec<SessionAssignment>)> {
+        let attempt = self.attempts.get(&id)?;
+        if attempt.boot.state() != BootstrapState::Ready {
+            return None;
+        }
+        let session = attempt.boot.session()?;
+        let allowed = attempt.boot.allowed().to_vec();
+        let vol = attempt.vol;
+        let req = attempt.req;
+        let sref = SessionRef::from_core(vol, session);
+        let frame = Frame::FencedIdentity {
+            req,
+            actual_device_uuid: session.store,
+            actual_store_generation: session.store_generation,
+            epoch: session.epoch,
+            session: session.session,
+            uncertain: self.core.report(vol),
+        };
+        self.attempts.remove(&id);
+        Some((sref, frame, allowed))
+    }
+
+    /// Carry out store actions emitted by Bootstrap. Metadata actions stay with the engine.
+    fn drive_store(
+        &mut self,
+        _id: BootstrapId,
+        mut actions: Vec<BootstrapAction>,
+    ) -> Vec<BootstrapAction> {
+        let mut pending = Vec::new();
+        while let Some(action) = actions.pop() {
+            match action {
+                BootstrapAction::DeleteEarlierIncarnation {
+                    id,
+                    action,
+                    first_epoch,
+                    ..
+                } => match self.cleanup_earlier(id, first_epoch) {
+                    Ok(()) => {
+                        if let Some(attempt) = self.attempts.get_mut(&id) {
+                            actions.extend(attempt.boot.cleanup_done(id, action, true));
+                        }
+                    }
+                    Err(why) => {
+                        self.last_create_error = Some(why);
+                        if let Some(attempt) = self.attempts.get_mut(&id) {
+                            actions.extend(attempt.boot.cleanup_done(id, action, false));
+                        }
+                    }
+                },
+                BootstrapAction::PersistFence {
+                    id,
+                    session,
+                    action,
+                    epoch,
+                    ..
+                } => {
+                    let ok = self.persist_fence(id, epoch);
+                    if ok {
+                        if let Some(attempt) = self.attempts.get_mut(&id) {
+                            actions.extend(attempt.boot.fence_durable(id, action, epoch, session));
+                        }
+                    } else if let Some(attempt) = self.attempts.get_mut(&id) {
+                        actions.extend(attempt.boot.cancel(id, "fence"));
+                        pending.push(BootstrapAction::Refused {
+                            id,
+                            reason: "fence",
+                        });
+                    }
+                }
+                BootstrapAction::CreateAuthorizedChunk {
+                    id,
+                    session,
+                    action,
+                    chunk,
+                    role,
+                    operation,
+                } => match self.create_authorized(id, chunk, session.epoch) {
+                    Ok(()) => {
+                        if let Some(attempt) = self.attempts.get_mut(&id) {
+                            actions.extend(
+                                attempt
+                                    .boot
+                                    .chunk_durable(id, action, chunk, role, operation, session),
+                            );
+                        }
+                    }
+                    Err(why) => {
+                        self.last_create_error = Some(why);
+                        if let Some(attempt) = self.attempts.get_mut(&id) {
+                            actions.extend(attempt.boot.cancel(id, "create"));
+                        }
+                        pending.push(BootstrapAction::Refused {
+                            id,
+                            reason: "create",
+                        });
+                    }
+                },
+                BootstrapAction::FencedIdentity {
+                    id,
+                    session,
+                    allowed,
+                } => {
+                    if let Some(attempt) = self.attempts.get(&id) {
+                        let vol = attempt.vol;
+                        self.core.raise_fence(vol, session.epoch);
+                        let map = allowed.iter().map(|row| (row.chunk, *row)).collect();
+                        self.core.install_session(vol, session, map);
+                    }
+                    pending.push(BootstrapAction::FencedIdentity {
+                        id,
+                        session,
+                        allowed,
+                    });
+                }
+                other => pending.push(other),
+            }
+        }
+        pending
+    }
+
+    fn cleanup_earlier(&mut self, id: BootstrapId, first_epoch: u64) -> Result<(), String> {
+        let Some(attempt) = self.attempts.get(&id) else {
+            return Err("attempt".into());
+        };
+        let uuid = attempt.uuid;
+        let volume = attempt.volume.clone();
+        if first_epoch == 0 {
+            return Ok(());
+        }
+        self.store
+            .delete_volume(uuid, Some(first_epoch))
+            .map_err(|e| e.to_string())?;
+        if let Some(v) = self.vols.get(&uuid)
+            && self.core.fenced(v.id) < first_epoch
+        {
+            let vol = v.id;
+            self.vols.remove(&uuid);
+            self.core.remove_volume(vol);
+        }
+        if let Some(attempt) = self.attempts.get_mut(&id) {
+            attempt
+                .boot
+                .set_held(held_of(&self.store, uuid, &self.vols));
+            let _ = volume;
+        }
+        Ok(())
+    }
+
+    fn persist_fence(&mut self, id: BootstrapId, epoch: u64) -> bool {
+        let Some(attempt) = self.attempts.get(&id) else {
+            return false;
+        };
+        let uuid = attempt.uuid;
+        let vol = attempt.vol;
+        if self.store.fence(uuid, epoch).is_err() {
+            return false;
+        }
+        self.core.raise_fence(vol, epoch);
+        if let Some(attempt) = self.attempts.get_mut(&id) {
+            attempt.boot.set_durable_fence(epoch);
+        }
+        true
+    }
+
+    fn create_authorized(&mut self, id: BootstrapId, chunk: u32, epoch: u64) -> Result<(), String> {
+        let Some(attempt) = self.attempts.get(&id) else {
+            return Err("attempt".into());
+        };
+        let uuid = attempt.uuid;
+        let vol = attempt.vol;
+        let size = attempt.size;
+        let chunk_size = attempt.chunk_size;
+        self.core
+            .can_add_chunk(vol, chunk)
+            .map_err(|error| match error {
+                ChunkError::TooManyChunks => format!(
+                    "volume would hold more than {} chunks on this node",
+                    self.core.budget()
+                ),
+                ChunkError::Exists => "chunk already exists in replica core".into(),
+            })?;
+        let key = ChunkKey {
+            volume: uuid,
+            index: u64::from(chunk),
+        };
+        self.store
+            .create_chunk(key, chunk_size, size, epoch)
+            .map_err(|e| e.to_string())?;
+        let blocks = (chunk_size / BLOCK as u64) as Block;
+        self.core
+            .add_chunk(vol, chunk, blocks)
+            .map_err(|error| format!("add chunk to replica core: {error:?}"))?;
+        self.vols
+            .entry(uuid)
+            .or_insert(Vol {
+                id: vol,
+                size,
+                chunk_size,
+                chunks: BTreeSet::new(),
+            })
             .chunks
+            .insert(chunk);
+        if let Some(attempt) = self.attempts.get_mut(&id) {
+            attempt
+                .boot
+                .set_held(held_of(&self.store, uuid, &self.vols));
+        }
+        Ok(())
+    }
+
+    fn held_chunks(&self, uuid: Uuid) -> BTreeSet<u32> {
+        held_of(&self.store, uuid, &self.vols)
+    }
+
+    /// Completes INITIAL rows after durable create and fence. Evidence is the adapter attestation.
+    pub fn initial_request(
+        &self,
+        id: BootstrapId,
+        grant: [u8; 32],
+        operation: [u8; 16],
+        rows: &[(u32, u64)],
+    ) -> Option<pb::CompleteInitialReplicasRequest> {
+        let attempt = self.attempts.get(&id)?;
+        let session = attempt.boot.session()?;
+        let fence = self.volume_fence(&attempt.volume);
+        Some(pb::CompleteInitialReplicasRequest {
+            volume: attempt.volume.clone(),
+            first_epoch: session.first_epoch,
+            epoch: session.epoch,
+            r#ref: Some(pb::ReplicaRef {
+                node: attempt.receiver_node.clone(),
+                device_uuid: Uuid(self.store_id).to_string(),
+            }),
+            store_generation: session.store_generation,
+            grant: grant.to_vec(),
+            initial_operation: operation.to_vec(),
+            rows: rows
+                .iter()
+                .map(|&(chunk, version)| pb::InitialCompletion {
+                    chunk,
+                    expected_version: version,
+                    durable_evidence: initial_evidence(
+                        self.store_id,
+                        session.first_epoch,
+                        session.epoch,
+                        session.store_generation,
+                        operation,
+                        chunk,
+                        fence,
+                    )
+                    .to_vec(),
+                })
+                .collect(),
+        })
+    }
+
+    /// Synchronous identity Hello for existing tests. Production sessions use metadata grants.
+    pub fn hello(&mut self, a: &Accepted) -> Result<(SessionRef, Frame), String> {
+        if self.store_generation == 0 {
+            self.store_generation = 1;
+        }
+        let first = if a.claims.first_epoch == 0 {
+            1
+        } else {
+            a.claims.first_epoch
+        };
+        let fence = self.volume_fence(&a.claims.volume);
+        if fence > a.epoch && !flaminio_repl::replica::permanently_fenced(fence) {
+            let uuid = volume_uuid(&a.claims.volume);
+            let vol = self.vol_id(uuid, a.size, a.chunk_size);
+            return Ok((
+                SessionRef {
+                    vol,
+                    store: self.store_id,
+                    store_generation: self.store_generation,
+                    first_epoch: first,
+                    legacy_incarnation: [0; 16],
+                    epoch: a.epoch,
+                    session: a.session,
+                    bootstrap: BootstrapId {
+                        process_generation: 1,
+                        connection_id: 1,
+                        attempt: 0,
+                    },
+                },
+                Frame::Stale {
+                    req: a.req,
+                    fenced: fence,
+                },
+            ));
+        }
+        let attempt = self.next_hello;
+        self.next_hello = self.next_hello.saturating_add(1);
+        let id = BootstrapId {
+            process_generation: 1,
+            connection_id: 1,
+            attempt,
+        };
+        let chunks = a.chunks.clone();
+        let uuid = volume_uuid(&a.claims.volume);
+        let keys: Vec<_> = chunks
             .iter()
             .map(|&index| ChunkKey {
                 volume: uuid,
                 index: u64::from(index),
             })
             .collect();
-        // Count occupied older-incarnation slots conservatively before any cleanup/fence.
         self.store
-            .preflight_chunks(&keys, chunk_size)
+            .preflight_chunks(&keys, a.chunk_size)
             .map_err(|e| e.to_string())?;
-        if first > 0 {
-            // Chunks of the name fenced below the volume's first epoch are an earlier volume's:
-            // every epoch the volume's sessions fence and create at is above it, and every epoch
-            // an earlier volume reached is below it (docs/issues/30, S5). The store decides, and
-            // lands the commits in flight and staged first; a held group is the caller's to
-            // settle before (docs/issues/10, S5). Memory changes only once the store has
-            // succeeded, so a failure leaves the rest for the next Hello.
-            self.store
-                .delete_volume(uuid, Some(first))
-                .map_err(|e| format!("delete an earlier volume's chunks: {e}"))?;
-            if let Some(v) = self.vols.get(&uuid)
-                && self.core.fenced(v.id) < first
-            {
-                // Its fence and sessions were an earlier volume's: they end here.
-                let id = v.id;
-                self.vols.remove(&uuid);
-                self.core.remove_volume(id);
-            }
-        }
-        if let Some(v) = self.vols.get(&uuid)
-            && (v.chunk_size != chunk_size || v.size != size)
-        {
-            return Err(format!(
-                "volume exists here with {} bytes in {}-byte chunks",
-                v.size, v.chunk_size
-            ));
-        }
-        let missing: BTreeSet<u32> = a
-            .chunks
-            .iter()
-            .copied()
-            .filter(|chunk| {
-                self.vols
-                    .get(&uuid)
-                    .is_none_or(|v| !v.chunks.contains(chunk))
-            })
-            .collect();
-        let held = self.vols.get(&uuid).map_or(0, |v| v.chunks.len());
-        if missing.len() > (self.core.budget() as usize).saturating_sub(held) {
-            return Err(format!(
-                "volume would hold more than {} chunks on this node",
-                self.core.budget()
-            ));
-        }
-        let vol = self.vol_id(uuid, size, chunk_size);
-        let session = SessionRef {
-            vol,
-            epoch: a.epoch,
-            session: a.session,
-        };
-        let msg = ToReplica {
-            vol,
-            epoch: a.epoch,
-            session: a.session,
-            req: a.req,
-            body: Request::<()>::Hello {
-                chunks: a.chunks.clone(),
-            },
-        };
-        let reply = match self.core.handle(&msg) {
-            Action::Fence { epoch, .. } => {
-                // Create the chunks placed here that do not exist yet, fenced at this epoch,
-                // then fence the others: durable before the reply.
-                let blocks = geometry.blocks_per_chunk;
-                for c in missing {
-                    self.core
-                        .can_add_chunk(vol, c)
-                        .map_err(|error| match error {
-                            ChunkError::TooManyChunks => format!(
-                                "volume would hold more than {} chunks on this node",
-                                self.core.budget()
-                            ),
-                            ChunkError::Exists => "chunk already exists in replica core".into(),
-                        })?;
-                    let key = ChunkKey {
-                        volume: uuid,
-                        index: u64::from(c),
-                    };
-                    self.store
-                        .create_chunk(key, chunk_size, size, epoch)
-                        .map_err(|e| e.to_string())?;
-                    self.core
-                        .add_chunk(vol, c, blocks)
-                        .map_err(|error| format!("add chunk to replica core: {error:?}"))?;
-                    self.vols.get_mut(&uuid).expect("volume").chunks.insert(c);
-                }
-                self.store.fence(uuid, epoch).map_err(|e| e.to_string())?;
-                Response::Fenced {
-                    uncertain: self.core.report(vol),
-                }
-            }
-            Action::Reply(r) => r,
-            other => return Err(format!("unexpected action for Hello: {other:?}")),
-        };
-        Ok((session, response_frame(a.req, reply)))
+        let actions = self.begin_local_hello(
+            id,
+            a.req,
+            a.epoch,
+            a.session,
+            first,
+            &a.claims.volume,
+            a.size,
+            a.chunk_size,
+            &chunks,
+            a.epoch,
+            first,
+            [0; 16],
+            &a.peer_node,
+            &[],
+        )?;
+        self.finish_test_hello(id, actions, &chunks)
     }
 
+    fn finish_test_hello(
+        &mut self,
+        id: BootstrapId,
+        mut actions: Vec<BootstrapAction>,
+        chunks: &[u32],
+    ) -> Result<(SessionRef, Frame), String> {
+        let mut grant = [0u8; 32];
+        grant[0] = 1;
+        let digest = [2u8; 32];
+        loop {
+            if actions
+                .iter()
+                .any(|a| matches!(a, BootstrapAction::FencedIdentity { .. }))
+            {
+                let (sref, frame, _) = self.take_ready(id).ok_or("ready")?;
+                return Ok((sref, fenced_as_legacy(frame)));
+            }
+            if let Some(BootstrapAction::Refused { reason, .. }) = actions
+                .iter()
+                .find(|a| matches!(a, BootstrapAction::Refused { .. }))
+            {
+                if *reason == "initial_complete_reopen" {
+                    let attempt = self.hello_attempt(id).ok_or("attempt")?;
+                    let hello = attempt.hello.clone();
+                    let req = attempt.req;
+                    let size = attempt.size;
+                    let chunk_size = attempt.chunk_size;
+                    let volume = attempt.volume.clone();
+                    let peer = attempt.peer_node.clone();
+                    self.attempts.remove(&id);
+                    if flaminio_repl::replica::permanently_fenced(self.volume_fence(&volume)) {
+                        return self.install_test_member(&volume, req, &hello, chunks);
+                    }
+                    let attempt_n = self.next_hello;
+                    self.next_hello = self.next_hello.saturating_add(1);
+                    let next = BootstrapId {
+                        process_generation: 1,
+                        connection_id: 1,
+                        attempt: attempt_n,
+                    };
+                    let actions = self.begin_local_hello(
+                        next,
+                        req,
+                        hello.epoch,
+                        hello.session,
+                        hello.first_epoch,
+                        &volume,
+                        size,
+                        chunk_size,
+                        chunks,
+                        hello.epoch,
+                        hello.first_epoch,
+                        hello.legacy_incarnation,
+                        &peer,
+                        &[],
+                    )?;
+                    return self.finish_test_hello(next, actions, chunks);
+                }
+                if (*reason == "create" || *reason == "cleanup")
+                    && let Some(why) = self.last_create_error.take()
+                {
+                    return Err(why);
+                }
+                if *reason == "stale" {
+                    let attempt = self.hello_attempt(id).ok_or("attempt")?;
+                    return Ok((
+                        SessionRef::from_core(
+                            attempt.vol,
+                            attempt.boot.session().unwrap_or(CoreSession {
+                                store: self.store_id,
+                                store_generation: self.store_generation,
+                                first_epoch: attempt.hello.first_epoch,
+                                legacy_incarnation: attempt.hello.legacy_incarnation,
+                                epoch: attempt.hello.epoch,
+                                session: attempt.hello.session,
+                                bootstrap: id,
+                            }),
+                        ),
+                        Frame::Stale {
+                            req: attempt.req,
+                            fenced: self.volume_fence(&attempt.volume),
+                        },
+                    ));
+                }
+                return Err((*reason).into());
+            }
+            let Some(action) = actions.pop() else {
+                return Err("bootstrap stalled".into());
+            };
+            match action {
+                BootstrapAction::OpenGrant { id, .. } => {
+                    actions.extend(self.grant_opened(id, grant, digest, 0));
+                }
+                BootstrapAction::ReadGrantPage { id, grant, cursor } => {
+                    let attempt = self.hello_attempt(id).ok_or("attempt")?;
+                    let uuid = attempt.uuid;
+                    let expected = attempt.hello.expected;
+                    let first = attempt.hello.first_epoch;
+                    let held = held_after_cleanup(&self.store, uuid, first);
+                    let rows = test_rows(chunks, expected, &held);
+                    actions.extend(self.grant_page(
+                        id,
+                        GrantPage {
+                            grant,
+                            cursor,
+                            rows,
+                            next: chunks.len() as u32,
+                            complete: true,
+                            digest,
+                        },
+                    ));
+                }
+                BootstrapAction::FinishGrant { id, grant, digest } => {
+                    let attempt = self.hello_attempt(id).ok_or("attempt")?;
+                    let uuid = attempt.uuid;
+                    let first = attempt.hello.first_epoch;
+                    let held = held_after_cleanup(&self.store, uuid, first);
+                    let missing = chunks.iter().filter(|c| !held.contains(c)).count();
+                    if missing > (self.core.budget() as usize).saturating_sub(held.len()) {
+                        if first > 0 {
+                            let _ = self.store.delete_volume(uuid, Some(first));
+                            if let Some(v) = self.vols.get(&uuid)
+                                && self.core.fenced(v.id) < first
+                            {
+                                let vol = v.id;
+                                self.vols.remove(&uuid);
+                                self.core.remove_volume(vol);
+                            }
+                        }
+                        return Err(format!(
+                            "volume would hold more than {} chunks on this node",
+                            self.core.budget()
+                        ));
+                    }
+                    let proof = ReplicaGrantProof {
+                        grant,
+                        request_digest: digest,
+                        floor_epoch: attempt.hello.epoch,
+                        store_generation: self.store_generation,
+                        snapshot_revision: 1,
+                        replica_gate: 1,
+                        profile: attempt.hello.profile,
+                        legacy_incarnation: attempt.hello.legacy_incarnation,
+                    };
+                    actions.extend(self.grant_finished(id, proof));
+                }
+                BootstrapAction::CompleteInitialReplicas { id, action, .. } => {
+                    actions.extend(self.initial_completed(id, action, true));
+                }
+                BootstrapAction::CancelGrant { .. } => {}
+                other => actions.push(other),
+            }
+        }
+    }
+
+    fn install_test_member(
+        &mut self,
+        volume: &str,
+        req: u64,
+        hello: &HelloIdentity,
+        chunks: &[u32],
+    ) -> Result<(SessionRef, Frame), String> {
+        let uuid = volume_uuid(volume);
+        let vol = self.vols.get(&uuid).ok_or("volume")?.id;
+        let session = CoreSession {
+            store: self.store_id,
+            store_generation: self.store_generation,
+            first_epoch: hello.first_epoch,
+            legacy_incarnation: hello.legacy_incarnation,
+            epoch: hello.epoch,
+            session: hello.session,
+            bootstrap: hello.id,
+        };
+        let allowed = chunks
+            .iter()
+            .map(|&chunk| {
+                (
+                    chunk,
+                    SessionAssignment {
+                        chunk,
+                        role: Role::Member,
+                        ref_: hello.expected,
+                        operation: [0; 16],
+                        chunk_version: 1,
+                        snapshot_generation: 0,
+                        root_set_digest: [0; 32],
+                        pending_initial_count: 0,
+                    },
+                )
+            })
+            .collect();
+        self.core.raise_fence(vol, hello.epoch);
+        self.core.install_session(vol, session, allowed);
+        Ok((
+            SessionRef::from_core(vol, session),
+            Frame::Fenced {
+                req,
+                uncertain: self.core.report(vol),
+            },
+        ))
+    }
+}
+
+/// Local node ids used only to fill HelloIdentity refs. Grant rows reuse the same ids.
+#[derive(Clone, Copy)]
+struct NodeIds {
+    local: u32,
+    peer: u32,
+}
+
+fn held_of<D: BlockDevice>(
+    store: &Store<D>,
+    uuid: Uuid,
+    vols: &BTreeMap<Uuid, Vol>,
+) -> BTreeSet<u32> {
+    let mut held = vols
+        .get(&uuid)
+        .map(|v| v.chunks.clone())
+        .unwrap_or_default();
+    for chunk in store.chunks() {
+        if chunk.key.volume == uuid {
+            held.insert(chunk.key.index as u32);
+        }
+    }
+    held
+}
+
+fn held_after_cleanup<D: BlockDevice>(store: &Store<D>, uuid: Uuid, first: u64) -> BTreeSet<u32> {
+    store
+        .chunks()
+        .into_iter()
+        .filter(|chunk| chunk.key.volume == uuid && (first == 0 || chunk.fenced_epoch >= first))
+        .map(|chunk| chunk.key.index as u32)
+        .collect()
+}
+
+fn test_rows(chunks: &[u32], expected: CoreRef, held: &BTreeSet<u32>) -> Vec<SessionAssignment> {
+    chunks
+        .iter()
+        .map(|&chunk| SessionAssignment {
+            chunk,
+            role: if held.contains(&chunk) {
+                Role::Member
+            } else {
+                Role::Initial
+            },
+            ref_: expected,
+            operation: if held.contains(&chunk) {
+                [0; 16]
+            } else {
+                [7; 16]
+            },
+            chunk_version: 1,
+            snapshot_generation: 0,
+            root_set_digest: [0; 32],
+            pending_initial_count: u32::from(!held.contains(&chunk)),
+        })
+        .collect()
+}
+
+fn fenced_as_legacy(frame: Frame) -> Frame {
+    match frame {
+        Frame::FencedIdentity { req, uncertain, .. } => Frame::Fenced { req, uncertain },
+        other => other,
+    }
+}
+
+fn initial_evidence(
+    uuid: StoreId,
+    first_epoch: u64,
+    epoch: u64,
+    generation: u64,
+    operation: [u8; 16],
+    chunk: u32,
+    fence: u64,
+) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"FLINITIAL1");
+    ctx.update(&uuid);
+    ctx.update(&first_epoch.to_be_bytes());
+    ctx.update(&epoch.to_be_bytes());
+    ctx.update(&generation.to_be_bytes());
+    ctx.update(&operation);
+    ctx.update(&chunk.to_be_bytes());
+    ctx.update(&fence.to_be_bytes());
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Converts a metadata grant row into the core assignment. The receiver ref is the
+/// opened store; grant rows that name another UUID refuse later in Bootstrap.
+pub fn assignment_from_pb(
+    row: &pb::SessionAssignment,
+    local: u32,
+    store: StoreId,
+) -> Result<SessionAssignment, String> {
+    let role = Role::from_wire(row.role as u8).ok_or("role")?;
+    let mut operation = [0u8; 16];
+    if !row.operation.is_empty() {
+        if row.operation.len() != 16 {
+            return Err("operation".into());
+        }
+        operation.copy_from_slice(&row.operation);
+    }
+    let mut root = [0u8; 32];
+    if row.root_set_digest.len() == 32 {
+        root.copy_from_slice(&row.root_set_digest);
+    } else if !row.root_set_digest.is_empty() {
+        return Err("root digest".into());
+    }
+    if let Some(r) = &row.r#ref
+        && parse_uuid(&r.device_uuid) != Some(store)
+    {
+        return Err("grant ref".into());
+    }
+    Ok(SessionAssignment {
+        chunk: row.chunk,
+        role,
+        ref_: CoreRef::new(local, store),
+        operation,
+        chunk_version: row.chunk_version,
+        snapshot_generation: row.snapshot_generation,
+        root_set_digest: root,
+        pending_initial_count: row.pending_initial_count,
+    })
+}
+
+pub fn parse_uuid(text: &str) -> Option<StoreId> {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    (out != [0; 16]).then_some(out)
+}
+
+pub fn bytes32(bytes: &[u8]) -> Option<[u8; 32]> {
+    (bytes.len() == 32).then(|| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(bytes);
+        out
+    })
+}
+
+impl<D: BlockDevice> ReplicaService<D> {
     /// Creates an empty chunk replica for a replica moving here, fenced at `epoch`.
     fn create_moved_chunk(
         &mut self,
@@ -475,8 +1336,17 @@ impl<D: BlockDevice> ReplicaService<D> {
                 replies[i] = Some(Reply::Close("unknown volume".into()));
                 continue;
             };
+            if !self.session_current(*s) {
+                replies[i] = Some(Reply::Nothing);
+                continue;
+            }
             let mut action = self.core.handle(&msg);
             if let Action::CreateChunk { chunk } = action {
+                // MEMBER/REJOIN never recreate a missing chunk. Identity sessions drop it.
+                if self.core.session_identity(s.vol).is_some() {
+                    replies[i] = Some(Reply::Nothing);
+                    continue;
+                }
                 // A replica moving here: create the chunk, empty, then handle the request again.
                 if let Err(e) = self.create_moved_chunk(uuid, s.vol, chunk, s.epoch) {
                     replies[i] = Some(Reply::Close(format!("create chunk {chunk}: {e}")));
@@ -640,6 +1510,17 @@ impl<D: BlockDevice> ReplicaService<D> {
             let at = offset(*ext);
             if !self.store.can_stage(key, at, payload(f).len() as u64) {
                 break;
+            }
+            if !self.session_current(*s) {
+                // The write is taken and answered without store I/O: a superseded session
+                // must not stage, and a held group with nothing to commit is launched later.
+                let st = self.staged.get_or_insert_with(|| Flying {
+                    replies: Vec::new(),
+                    writes: Vec::new(),
+                });
+                st.replies.push(Some(Reply::Nothing));
+                taken += 1;
+                continue;
             }
             let (req, body) = (*req, to_request(f).expect("a write").1);
             let msg = ToReplica {
@@ -892,6 +1773,9 @@ impl<D: BlockDevice> ReplicaService<D> {
         let Some(uuid) = self.uuid_of(s.vol) else {
             return Admit::Reply(Reply::Close("unknown volume".into()));
         };
+        if !self.session_current(s) {
+            return Admit::Reply(Reply::Nothing);
+        }
         let msg = ToReplica {
             vol: s.vol,
             epoch: s.epoch,
@@ -934,7 +1818,13 @@ impl<D: BlockDevice> ReplicaService<D> {
     /// admitted on `s` and performed later counts only if this holds after it: a newer target
     /// writes only to replicas it has fenced (spec §5, fast reads).
     pub fn still_fenced_at(&self, s: SessionRef) -> bool {
-        self.fenced_epoch(s) == s.epoch
+        self.session_current(s) && self.fenced_epoch(s) == s.epoch
+    }
+
+    fn session_current(&self, s: SessionRef) -> bool {
+        s.store == self.store_id
+            && s.store_generation == self.store_generation
+            && self.core.session_identity(s.vol) == Some(s.core())
     }
 
     /// Durably fences all remaining chunks before listing them or forgetting any volatile

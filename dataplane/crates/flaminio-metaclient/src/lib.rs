@@ -31,6 +31,13 @@ pub struct Config {
     pub timeout: Duration,
 }
 
+/// Control-class queue depth. Heartbeats, registration, ISR and initial completion share it.
+pub const CONTROL_QUEUE: usize = 128;
+/// Bootstrap-class queue depth. Grant open/page/finish/cancel share it.
+pub const BOOTSTRAP_QUEUE: usize = 128;
+/// One metadata RPC, including endpoint attempts, stays within this bound.
+pub const RPC_BUDGET: Duration = Duration::from_secs(6);
+
 /// A call to the metadata service.
 #[derive(Debug, Clone)]
 pub enum Call {
@@ -39,6 +46,24 @@ pub enum Call {
     RegisterNode(pb::RegisterNodeRequest),
     NodeHeartbeat(pb::NodeHeartbeatRequest),
     ListNodes(pb::ListNodesRequest),
+    OpenReplicaGrant(pb::OpenReplicaGrantRequest),
+    ReadReplicaGrantPage(pb::ReadReplicaGrantPageRequest),
+    FinishReplicaGrant(pb::FinishReplicaGrantRequest),
+    CancelReplicaGrant(pb::CancelReplicaGrantRequest),
+    CompleteInitialReplicas(pb::CompleteInitialReplicasRequest),
+}
+
+impl Call {
+    /// Grant paging is bootstrap work; completion and ordinary metadata stay control.
+    pub fn bootstrap(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenReplicaGrant(_)
+                | Self::ReadReplicaGrantPage(_)
+                | Self::FinishReplicaGrant(_)
+                | Self::CancelReplicaGrant(_)
+        )
+    }
 }
 
 /// The answer to a call.
@@ -52,6 +77,11 @@ pub enum Answer {
     RegisterNode(pb::RegisterNodeResponse),
     NodeHeartbeat(pb::NodeHeartbeatResponse),
     ListNodes(pb::ListNodesResponse),
+    OpenReplicaGrant(pb::OpenReplicaGrantResponse),
+    ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse),
+    FinishReplicaGrant(pb::FinishReplicaGrantResponse),
+    CancelReplicaGrant(pb::CancelReplicaGrantResponse),
+    CompleteInitialReplicas(pb::CompleteInitialReplicasResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
         code: tonic::Code,
@@ -71,7 +101,9 @@ pub enum ClientError {
 
 /// A running client. Dropping it stops its thread once queued calls are done.
 pub struct MetaClient {
-    tx: mpsc::Sender<(u64, Call)>,
+    control: mpsc::SyncSender<(u64, Call)>,
+    bootstrap: mpsc::SyncSender<(u64, Call)>,
+    busy: mpsc::Sender<(u64, Answer)>,
 }
 
 const SERVICE: &str = "/flaminio.meta.v1.MetadataService/";
@@ -109,7 +141,9 @@ impl MetaClient {
                 .connect_timeout(cfg.timeout);
             channels.push(ep);
         }
-        let (tx, rx) = mpsc::channel::<(u64, Call)>();
+        let (control, control_rx) = mpsc::sync_channel::<(u64, Call)>(CONTROL_QUEUE);
+        let (bootstrap, bootstrap_rx) = mpsc::sync_channel::<(u64, Call)>(BOOTSTRAP_QUEUE);
+        let (busy, busy_rx) = mpsc::channel::<(u64, Answer)>();
         thread::Builder::new()
             .name("flaminio-meta".into())
             .spawn(move || {
@@ -121,29 +155,94 @@ impl MetaClient {
                 let chans: Vec<Channel> =
                     rt.block_on(async { channels.into_iter().map(|e| e.connect_lazy()).collect() });
                 let mut preferred = 0;
-                while let Ok((id, call)) = rx.recv() {
+                let mut control_streak = 0u8;
+                loop {
+                    while let Ok((id, answer)) = busy_rx.try_recv() {
+                        on_answer(id, answer);
+                    }
                     if !admit() {
                         break;
                     }
-                    let answer = rt.block_on(call_any(
-                        &chans,
-                        &mut preferred,
-                        cfg.timeout,
-                        call,
-                        &mut admit,
-                    ));
+                    let next = take_fair(&control_rx, &bootstrap_rx, &mut control_streak);
+                    let Some((id, call)) = next else {
+                        break;
+                    };
+                    let timeout = cfg.timeout.min(RPC_BUDGET);
+                    let answer =
+                        rt.block_on(call_any(&chans, &mut preferred, timeout, call, &mut admit));
                     if !admit() {
                         break;
                     }
                     on_answer(id, answer);
                 }
             })?;
-        Ok(Self { tx })
+        Ok(Self {
+            control,
+            bootstrap,
+            busy,
+        })
     }
 
-    /// Queues a call. Its answer goes to the callback, with `id`.
+    /// Queues a call. Its answer goes to the callback, with `id`. A full class queue
+    /// answers Busy immediately so the engine never blocks on metadata.
     pub fn call(&self, id: u64, call: Call) {
-        let _ = self.tx.send((id, call));
+        let queued = if call.bootstrap() {
+            self.bootstrap.try_send((id, call))
+        } else {
+            self.control.try_send((id, call))
+        };
+        if queued.is_err() {
+            let _ = self.busy.send((
+                id,
+                Answer::Failed {
+                    code: tonic::Code::ResourceExhausted,
+                    message: "metadata queue is full".into(),
+                },
+            ));
+        }
+    }
+}
+
+/// Weighted 4 control : 1 bootstrap when both classes are ready. Control never waits
+/// behind a full bootstrap drain.
+fn take_fair(
+    control: &mpsc::Receiver<(u64, Call)>,
+    bootstrap: &mpsc::Receiver<(u64, Call)>,
+    control_streak: &mut u8,
+) -> Option<(u64, Call)> {
+    loop {
+        let prefer_control = *control_streak < 4;
+        if prefer_control {
+            if let Ok(item) = control.try_recv() {
+                *control_streak = control_streak.saturating_add(1);
+                return Some(item);
+            }
+            if let Ok(item) = bootstrap.try_recv() {
+                *control_streak = 0;
+                return Some(item);
+            }
+        } else if let Ok(item) = bootstrap.try_recv() {
+            *control_streak = 0;
+            return Some(item);
+        } else if let Ok(item) = control.try_recv() {
+            *control_streak = 1;
+            return Some(item);
+        }
+        match control.recv_timeout(Duration::from_millis(5)) {
+            Ok(item) => {
+                *control_streak = control_streak.saturating_add(1);
+                return Some(item);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(item) = bootstrap.try_recv() {
+                    *control_streak = 0;
+                    return Some(item);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return bootstrap.try_recv().ok();
+            }
+        }
     }
 }
 
@@ -229,6 +328,21 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
             .await
             .map(Answer::NodeHeartbeat),
         Call::ListNodes(r) => unary(ch, "ListNodes", r).await.map(Answer::ListNodes),
+        Call::OpenReplicaGrant(r) => unary(ch, "OpenReplicaGrant", r)
+            .await
+            .map(Answer::OpenReplicaGrant),
+        Call::ReadReplicaGrantPage(r) => unary(ch, "ReadReplicaGrantPage", r)
+            .await
+            .map(Answer::ReadReplicaGrantPage),
+        Call::FinishReplicaGrant(r) => unary(ch, "FinishReplicaGrant", r)
+            .await
+            .map(Answer::FinishReplicaGrant),
+        Call::CancelReplicaGrant(r) => unary(ch, "CancelReplicaGrant", r)
+            .await
+            .map(Answer::CancelReplicaGrant),
+        Call::CompleteInitialReplicas(r) => unary(ch, "CompleteInitialReplicas", r)
+            .await
+            .map(Answer::CompleteInitialReplicas),
     };
     r.unwrap_or_else(|s| Answer::Failed {
         code: s.code(),

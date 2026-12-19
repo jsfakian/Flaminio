@@ -12,12 +12,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use flaminio_net::frame::Frame;
-use flaminio_net::session::{self, Accepted, SessionError};
+use flaminio_net::session::{self, AcceptedIdentity, Admission, PreReadyQueue, SessionError};
 use flaminio_net::token::TokenKey;
+use flaminio_repl::types::StoreId;
 use futures_rustls::rustls::{ClientConfig, ServerConfig};
 use futures_rustls::{TlsAcceptor, TlsConnector};
 use smol::channel;
@@ -32,11 +34,11 @@ pub type Key = u64;
 
 /// From the network thread to the engine.
 pub enum NetEvent {
-    /// Replica side: a session passed its certificate and token checks. The engine answers on
-    /// `replies`, in order.
+    /// Replica side: a session passed its certificate, token and store checks. The engine
+    /// answers on `replies`, in order, after identity bootstrap.
     Opened {
         conn: ConnId,
-        accepted: Box<Accepted>,
+        accepted: Box<AcceptedIdentity>,
         replies: channel::Sender<Reply>,
     },
     /// Replica side: a request on an open session.
@@ -82,6 +84,12 @@ pub struct ServerSide {
 pub struct NetConfig {
     pub clock: Arc<ClockDomain>,
     pub trust_domain: String,
+    /// This node's name, checked against HelloIdentity.receiver_node.
+    pub local_node: String,
+    /// Opened store UUID. Zero refuses identity sessions.
+    pub opened_store: StoreId,
+    /// Service-owned lifetime. The engine stores the registered generation here.
+    pub store_generation: Arc<AtomicU64>,
     /// None: this node accepts no sessions.
     pub server: Option<ServerSide>,
     /// None: this node opens no sessions.
@@ -100,6 +108,8 @@ pub type Sink = Arc<dyn Fn(NetEvent) + Send + Sync>;
 pub struct Net {
     cmds: channel::Sender<NetCommand>,
     clock: Arc<ClockDomain>,
+    admission: Arc<Admission>,
+    store_generation: Arc<AtomicU64>,
     /// Shared so every clone keeps the worker alive; the last drop joins it.
     #[allow(dead_code)] // held for Arc drop → NetWorker::drop → join
     worker: Arc<NetWorker>,
@@ -127,6 +137,14 @@ impl Net {
         let _ = self.cmds.try_send(c);
     }
 
+    pub fn admission(&self) -> &Admission {
+        &self.admission
+    }
+
+    pub fn set_store_generation(&self, generation: u64) {
+        self.store_generation.store(generation, Ordering::Release);
+    }
+
     /// Inspect engine adapter commands without starting a network worker in unit tests.
     #[cfg(test)]
     pub(crate) fn test_channel(clock: Arc<ClockDomain>) -> (Self, channel::Receiver<NetCommand>) {
@@ -135,6 +153,8 @@ impl Net {
             Self {
                 cmds,
                 clock,
+                admission: Arc::new(Admission::new()),
+                store_generation: Arc::new(AtomicU64::new(0)),
                 worker: Arc::new(NetWorker {
                     join: Mutex::new(None),
                 }),
@@ -149,6 +169,10 @@ pub fn spawn(cfg: NetConfig, sink: Sink) -> std::io::Result<Net> {
     let (cmds, rx) = channel::unbounded::<NetCommand>();
     let cancellation = cfg.clock.subscribe();
     let clock = cfg.clock.clone();
+    let admission = Arc::new(Admission::new());
+    let store_generation = cfg.store_generation.clone();
+    let admission_worker = admission.clone();
+    let store_generation_worker = store_generation.clone();
     let listener = match &cfg.server {
         Some(s) => Some(smol::Async::new(s.listener.try_clone()?)?),
         None => None,
@@ -165,6 +189,12 @@ pub fn spawn(cfg: NetConfig, sink: Sink) -> std::io::Result<Net> {
                         let (td, key) = (cfg.trust_domain.clone(), server.token_key.clone());
                         // Weak: a strong Rc in a task the executor holds is a cycle, and the
                         // executor, the listener and the TLS config would never be freed.
+                        let identity = AcceptIdentity {
+                            local_node: cfg.local_node.clone(),
+                            opened_store: cfg.opened_store,
+                            store_generation: store_generation_worker.clone(),
+                            admission: admission_worker.clone(),
+                        };
                         ex.spawn(accept_loop(
                             Rc::downgrade(&ex),
                             listener,
@@ -173,6 +203,7 @@ pub fn spawn(cfg: NetConfig, sink: Sink) -> std::io::Result<Net> {
                             key,
                             sink.clone(),
                             observer.clone(),
+                            identity,
                         ))
                         .detach();
                     }
@@ -246,12 +277,23 @@ pub fn spawn(cfg: NetConfig, sink: Sink) -> std::io::Result<Net> {
     Ok(Net {
         cmds,
         clock,
+        admission,
+        store_generation,
         worker: Arc::new(NetWorker {
             join: Mutex::new(Some(join)),
         }),
     })
 }
 
+#[derive(Clone)]
+struct AcceptIdentity {
+    local_node: String,
+    opened_store: StoreId,
+    store_generation: Arc<AtomicU64>,
+    admission: Arc<Admission>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     ex: Weak<smol::LocalExecutor<'_>>,
     listener: smol::Async<TcpListener>,
@@ -260,6 +302,7 @@ async fn accept_loop(
     key: TokenKey,
     sink: Sink,
     observer: Rc<RefCell<ClockObserver>>,
+    identity: AcceptIdentity,
 ) {
     let mut next: ConnId = 1;
     loop {
@@ -273,6 +316,9 @@ async fn accept_loop(
         if !admit(&observer) {
             return;
         }
+        if identity.admission.begin_prehello(None).is_err() {
+            continue;
+        }
         let _ = io.get_ref().set_nodelay(true);
         let conn = next;
         next += 1;
@@ -283,10 +329,25 @@ async fn accept_loop(
             sink.clone(),
         );
         // The executor runs this task, so it is alive whenever this runs.
-        let Some(ex) = ex.upgrade() else { return };
+        let Some(ex) = ex.upgrade() else {
+            identity.admission.end_prehello(None);
+            return;
+        };
         let observer = observer.clone();
+        let identity = identity.clone();
         ex.spawn(async move {
-            if let Err(e) = serve_conn(conn, io, &acceptor, &td, &key, sink, observer).await {
+            let result = serve_conn(
+                conn,
+                io,
+                &acceptor,
+                &td,
+                &key,
+                sink,
+                observer,
+                identity.clone(),
+            )
+            .await;
+            if let Err(e) = result {
                 eprintln!("flaminio-net: session from {peer}: {e}");
             }
         })
@@ -294,6 +355,7 @@ async fn accept_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_conn(
     conn: ConnId,
     io: smol::Async<TcpStream>,
@@ -302,26 +364,71 @@ async fn serve_conn(
     key: &TokenKey,
     sink: Sink,
     observer: Rc<RefCell<ClockObserver>>,
+    identity: AcceptIdentity,
 ) -> Result<(), SessionError> {
-    let (accepted, stream) = session::accept(io, acceptor, trust_domain, key).await?;
+    let generation = identity.store_generation.load(Ordering::Acquire);
+    let accepted = async {
+        session::accept_identity(
+            io,
+            acceptor,
+            trust_domain,
+            key,
+            &identity.local_node,
+            identity.opened_store,
+            generation,
+        )
+        .await
+    };
+    let timed = async {
+        smol::Timer::after(session::TLS_DEADLINE + session::HELLO_DEADLINE).await;
+        Err(SessionError::Refused("identity Hello deadline".into()))
+    };
+    let hello = futures_lite::future::or(accepted, timed).await;
+    identity.admission.end_prehello(None);
+    let (accepted, stream) = hello?;
     require_admission(&observer)?;
+    if identity
+        .admission
+        .begin_pending(&accepted.peer_node, &accepted.volume)
+        .is_err()
+    {
+        return Err(SessionError::Refused(
+            "too many pending identity attempts".into(),
+        ));
+    }
+    // Pre-Ready replies stay bounded; after Fenced the session uses an unbounded queue so
+    // ordinary I/O and resync cannot stall on a four-entry cap.
     let (tx, rx) = channel::unbounded();
     let peer = accepted.peer_node.clone();
+    let volume = accepted.volume.clone();
+    let profile = accepted.profile;
     sink(NetEvent::Opened {
         conn,
         accepted: Box::new(accepted),
         replies: tx,
     });
     let (reader, writer) = futures_lite::io::split(stream.into_inner());
-    let mut reader = session::Conn::new(reader);
-    let mut writer = session::Conn::new(writer);
+    let mut reader = session::Conn::identity(reader);
+    let mut writer = session::Conn::identity(writer);
     // Replies go out in the order the engine produced them. Whichever direction ends first
     // ends the connection.
     let out = async {
+        let mut ready = false;
+        let mut pre = PreReadyQueue::new();
         while let Ok(reply) = rx.recv().await {
             require_admission(&observer)?;
             match reply {
-                Reply::Send(f) => writer.send(&f).await?,
+                Reply::Send(f) => {
+                    if !ready {
+                        let becomes_ready =
+                            matches!(f, Frame::FencedIdentity { .. } | Frame::Stale { .. });
+                        if pre.try_push(f.clone()).is_err() {
+                            return Err(SessionError::Refused("pre-Ready queue is full".into()));
+                        }
+                        ready = becomes_ready;
+                    }
+                    writer.send(&f).await?;
+                }
                 Reply::Nothing => {}
                 Reply::Close(reason) => {
                     writer.send(&Frame::Refused { reason }).await?;
@@ -335,13 +442,14 @@ async fn serve_conn(
         loop {
             let frame = reader.recv().await?;
             require_admission(&observer)?;
-            if let Err(why) = session::check_request(&frame) {
+            if let Err(why) = session::check_request_identity(profile, &frame) {
                 return Err(SessionError::Refused(format!("{why} (from {peer})")));
             }
             sink(NetEvent::Request { conn, frame });
         }
     };
     let result = futures_lite::future::or(inp, out).await;
+    identity.admission.end_pending(&peer, &volume);
     sink(NetEvent::Closed { conn });
     match result {
         Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
@@ -362,21 +470,28 @@ async fn outgoing_session(
     observer: Rc<RefCell<ClockObserver>>,
 ) {
     let result: Result<(), SessionError> = async {
-        let io = smol::Async::<TcpStream>::connect(addr).await?;
-        let _ = io.get_ref().set_nodelay(true);
-        let conn = session::connect_with_admission(
-            io,
-            &connector,
-            addr.ip(),
-            &trust_domain,
-            &node,
-            &hello,
-            || admit(&observer),
-        )
-        .await?;
+        let connect = async {
+            let io = smol::Async::<TcpStream>::connect(addr).await?;
+            let _ = io.get_ref().set_nodelay(true);
+            session::connect_identity(
+                io,
+                &connector,
+                addr.ip(),
+                &trust_domain,
+                &node,
+                &hello,
+                || admit(&observer),
+            )
+            .await
+        };
+        let timed = async {
+            smol::Timer::after(session::TLS_DEADLINE + session::HELLO_DEADLINE).await;
+            Err(SessionError::Refused("identity Hello deadline".into()))
+        };
+        let conn = futures_lite::future::or(connect, timed).await?;
         let (reader, writer) = futures_lite::io::split(conn.into_inner());
-        let mut reader = session::Conn::new(reader);
-        let mut writer = session::Conn::new(writer);
+        let mut reader = session::Conn::identity(reader);
+        let mut writer = session::Conn::identity(writer);
         let out = async {
             while let Ok(f) = frames.recv().await {
                 require_admission(&observer)?;

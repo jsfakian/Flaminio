@@ -2311,7 +2311,7 @@ mod tests {
             core.handle(Input::Net(NetEvent::Reply {
                 key: 1,
                 frame: Frame::Data {
-                    req: 6,
+                    req: 7,
                     data: vec![0x77; 4096],
                 },
             }));
@@ -3652,8 +3652,9 @@ mod tests {
     #[test]
     fn deletion_turns_preserve_two_targets_io_heartbeats_and_renewed_leases() {
         use flaminio_metaclient::Call;
-        use flaminio_net::{frame::Frame, session::Accepted, token::Claims};
+        use flaminio_net::{session::AcceptedIdentity, token::IdentityClaims};
         use flaminio_node::{engine::Io, net::NetEvent};
+        use flaminio_repl::types::Profile;
         const CHUNKS: usize = 1025;
         // Five actual bounded deletion turns, on a sparse memory store with enough slots.
         // Logical elapsed time exceeds the original lease. No physical timing is claimed.
@@ -3683,27 +3684,56 @@ mod tests {
         f.engine.handle(Input::Net(NetEvent::Opened {
             conn: 500,
             replies,
-            accepted: Box::new(Accepted {
+            accepted: Box::new(AcceptedIdentity {
                 peer_node: "fl-b".into(),
                 req: 1,
                 epoch: 5,
                 session: 1,
-                claims: Claims {
+                first_epoch: 1,
+                profile: Profile::Ordinary,
+                mode: 0,
+                claims: IdentityClaims {
                     volume: "x".into(),
                     epoch: 5,
                     node: "fl-b".into(),
                     issued_at: 0,
                     first_epoch: 1,
+                    legacy_incarnation: [0; 16],
+                    version: 2,
                 },
                 size: (CHUNKS as u64) << 20,
                 chunk_size: 1 << 20,
                 chunks: (0..CHUNKS as u32).collect(),
+                receiver_node: "fl-a".into(),
+                store: f.engine.service().store_id(),
+                store_generation: 1,
+                volume: "x".into(),
+                token: Vec::new(),
             }),
         }));
-        assert!(matches!(
-            peer.try_recv(),
-            Ok(flaminio_node::replica::Reply::Send(Frame::Fenced { .. }))
-        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(i) = f.rx.try_recv() {
+                f.engine.handle(i);
+            }
+            let held = f
+                .engine
+                .service()
+                .store()
+                .chunks()
+                .iter()
+                .filter(|c| c.key.volume == flaminio_node::volume_uuid("x"))
+                .count();
+            if held == CHUNKS {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "identity Hello did not materialize volume x"
+            );
+            f.engine.turn();
+        }
+        let _ = peer.try_recv();
         let (reply, answer) = mpsc::channel();
         f.engine.handle(Input::DeleteReplicas {
             volume: "x".into(),

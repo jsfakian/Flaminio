@@ -75,6 +75,9 @@ fn make_engine(
         NetConfig {
             clock: domain.clone(),
             trust_domain: "lab".into(),
+            local_node: node.into(),
+            opened_store: [1; 16],
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
                 tls: files.server_config().unwrap(),
@@ -1293,6 +1296,9 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
             NetConfig {
                 clock: domain.clone(),
                 trust_domain: "lab".into(),
+                local_node: "fl-b".into(),
+                opened_store: [1; 16],
+                store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 server: Some(ServerSide {
                     listener,
                     tls: files("fl-b").server_config().unwrap(),
@@ -1340,6 +1346,9 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
         NetConfig {
             clock: domain.clone(),
             trust_domain: "lab".into(),
+            local_node: "fl-b".into(),
+            opened_store: [1; 16],
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
                 tls: files("fl-b").server_config().unwrap(),
@@ -1410,6 +1419,9 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
         NetConfig {
             clock: domain.clone(),
             trust_domain: "lab".into(),
+            local_node: "fl-a".into(),
+            opened_store: [1; 16],
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: None,
             client: Some(files("fl-a").client_config().unwrap()),
         },

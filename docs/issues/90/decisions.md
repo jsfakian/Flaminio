@@ -106,3 +106,41 @@ not new approvals. These corrections remain unapproved.
   U2 `DecodeIdentityMode` used the shared strict decoder that rejects every JSON null, so the
   encoded LEGACY/ACTIVE record could not be read back. The decoder now accepts `operation:null`
   and still requires the field; ENROLLING still requires a canonical operation UUID.
+
+## Settled during U6 implementation
+
+- **ReplicaCore fence after identity Ready:** core-design requires a durable fence before
+  Fenced/Ready, and `still_fenced_at` reads `ReplicaCore::fenced`. U4 `install_session` records
+  the identity session and grants but does not raise `CoreVol.fenced`, and identity Hello is
+  dropped by `handle`. The node adapter therefore calls a new `ReplicaCore::raise_fence` after
+  the store fence is durable, before installing the Ready session.
+- **AcceptedIdentity retains the Hello token:** OpenReplicaGrant requires the raw capability
+  token. U5 `AcceptedIdentity` kept only verified claims, so U6 adds the token bytes to that
+  accepted session. The token is still not a grant and is never reused across processes.
+- **REJOIN dirty resync needs Digest, Write and Settle:** core-design allows ordinary dirty
+  resync on a REJOIN grant and reserves Read/Digest/Mapped *as authority* for earned
+  membership. U4 `ReplicaCore::handle` admitted Digest, Write and Settle only for MEMBER, so
+  a rejoining replica dropped the Digest compare, live writes and Settle that protocol §7
+  sends to the joiner. Those requests now follow the REJOIN/destination grant; client Read
+  remains MEMBER-only.
+- **Role change re-Hellos without failing the replica:** core-design closes a session whose
+  allowed roles change and opens a new Hello. `Target::fail_peer` would shrink the ISR, so
+  U6 adds `Target::rehello` to drop the session and Hello again without treating the replica
+  as failed. An ISR member whose Hello is still in flight is not a lost replica: the existing
+  "no open session" shrink would otherwise remove a joiner as soon as its REJOIN grant is
+  replaced by MEMBER.
+- **INITIAL reopen retries Hello immediately:** Bootstrap refuses the first Hello with
+  `initial_complete_reopen`. The target must Hello again for MEMBER. Waiting for the request
+  timeout would stall attach, especially under the tests' quiet timing, so a refused Hello
+  that never became Ready re-Hellos at once.
+- **A higher durable fence still answers Stale:** Bootstrap refuses `stale`/`fence` before
+  mutation. The replica adapter answers `Frame::Stale` with the durable fence so the target
+  deposes, matching the previous Hello path and wire-contracts.
+- **Local Ready sessions release admission:** synthetic local Hello activates the same
+  per-peer/volume caps as a remote Ready session. Closing, replacing or re-Helloing that
+  local session releases the reservation; otherwise role refresh exhausts the peer cap.
+- **Attached waits for local MEMBER Ready:** identity Hello is asynchronous. Publishing
+  `Attached` on the durable mark, before INITIAL reopen and MEMBER Ready, lets client writes
+  queue behind reconciliation Settle and breaks held-group staging. The mark still starts
+  Hello; `Attached` is published only after the local MEMBER session is Ready and that
+  reconciliation is flushed.

@@ -280,6 +280,8 @@ pub struct AcceptedIdentity {
     pub store: StoreId,
     pub store_generation: StoreGeneration,
     pub volume: String,
+    /// Raw capability token, required by OpenReplicaGrant. Never a bearer grant.
+    pub token: Vec<u8>,
 }
 
 /// Checks a HelloIdentity against the local opened store and authenticated peers.
@@ -433,6 +435,7 @@ where
             store: expected_device_uuid,
             store_generation: expected_store_generation,
             volume,
+            token,
         },
         conn,
     ))

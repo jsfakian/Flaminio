@@ -311,12 +311,15 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         NetConfig {
             clock: admission.domain.clone(),
             trust_domain: c.trust_domain.clone(),
+            local_node: c.node.clone(),
+            opened_store: service.store_id(),
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
-                tls: files.server_config().map_err(|e| e.to_string())?,
+                tls: files.identity_server_config().map_err(|e| e.to_string())?,
                 token_key,
             }),
-            client: Some(files.client_config().map_err(|e| e.to_string())?),
+            client: Some(files.identity_client_config().map_err(|e| e.to_string())?),
         },
         Arc::new(move |e| {
             let _ = net_tx.lock().expect("sink").send(Input::Net(e));

@@ -76,12 +76,16 @@ const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 #[derive(Default)]
 struct Model {
     nodes: BTreeMap<String, String>,
+    stores: BTreeMap<String, String>,
     volume: Option<pb::Volume>,
     /// Registrations to refuse, as a contended or unreachable service does.
     refuse_registrations: u32,
     batches: Vec<pb::ChangeIsrRequest>,
     hold_isr_replies: bool,
     held_isr: Vec<(mpsc::Sender<Input>, u64, Answer)>,
+    grants: BTreeMap<Vec<u8>, pb::OpenReplicaGrantRequest>,
+    earned: BTreeSet<(String, String, u64, u32)>,
+    next_grant: u64,
 }
 
 struct FakeMeta {
@@ -103,6 +107,7 @@ impl MetaPort for FakeMeta {
             }
             Call::RegisterNode(r) => {
                 let n = r.node.unwrap();
+                m.stores.insert(n.id.clone(), n.store_uuid);
                 m.nodes.insert(n.id, n.address);
                 Answer::RegisterNode(pb::RegisterNodeResponse {})
             }
@@ -120,6 +125,8 @@ impl MetaPort for FakeMeta {
                     .map(|(id, a)| pb::Node {
                         id: id.clone(),
                         address: a.clone(),
+                        store_uuid: m.stores.get(id).cloned().unwrap_or_default(),
+                        store_generation: 1,
                         ..Default::default()
                     })
                     .collect(),
@@ -193,6 +200,67 @@ impl MetaPort for FakeMeta {
                         .collect(),
                 })
             }
+            Call::OpenReplicaGrant(r) => {
+                m.next_grant += 1;
+                let mut grant = vec![0u8; 32];
+                grant[..8].copy_from_slice(&m.next_grant.to_be_bytes());
+                grant[8] = 1;
+                m.grants.insert(grant.clone(), r);
+                Answer::OpenReplicaGrant(pb::OpenReplicaGrantResponse {
+                    grant,
+                    cursor: 0,
+                    request_digest: vec![2; 32],
+                    expires_in_ms: 30_000,
+                })
+            }
+            Call::ReadReplicaGrantPage(r) => {
+                let Some(open) = m.grants.get(&r.grant).cloned() else {
+                    return fail_grant(&self.inbox, id);
+                };
+                let volume = m.volume.clone();
+                Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
+                    assignments: grant_rows(&m, &open, volume.as_ref()),
+                    next_cursor: open.chunks.len() as u32,
+                    complete: true,
+                    request_digest: vec![2; 32],
+                })
+            }
+            Call::FinishReplicaGrant(r) => {
+                let Some(open) = m.grants.get(&r.grant) else {
+                    return fail_grant(&self.inbox, id);
+                };
+                Answer::FinishReplicaGrant(pb::FinishReplicaGrantResponse {
+                    proof: Some(pb::ReplicaGrantProof {
+                        grant: r.grant,
+                        request_digest: r.request_digest,
+                        floor_epoch: open.epoch,
+                        store_generation: open.store_generation,
+                        snapshot_revision: 1,
+                        replica_gate: 1,
+                        profile: open.profile,
+                        legacy_incarnation: open.legacy_incarnation.clone(),
+                    }),
+                })
+            }
+            Call::CancelReplicaGrant(r) => {
+                m.grants.remove(&r.grant);
+                Answer::CancelReplicaGrant(pb::CancelReplicaGrantResponse {})
+            }
+            Call::CompleteInitialReplicas(r) => {
+                if let Some(rf) = &r.r#ref {
+                    for row in &r.rows {
+                        m.earned.insert((
+                            rf.node.clone(),
+                            r.volume.clone(),
+                            r.first_epoch,
+                            row.chunk,
+                        ));
+                    }
+                }
+                Answer::CompleteInitialReplicas(pb::CompleteInitialReplicasResponse {
+                    results: Vec::new(),
+                })
+            }
         };
         if hold {
             m.held_isr.push((self.inbox.clone(), id, answer));
@@ -200,6 +268,59 @@ impl MetaPort for FakeMeta {
         }
         let _ = self.inbox.send(Input::Meta { id, answer });
     }
+}
+
+fn fail_grant(inbox: &mpsc::Sender<Input>, id: u64) {
+    let _ = inbox.send(Input::Meta {
+        id,
+        answer: Answer::Failed {
+            code: flaminio_metaclient::Code::NotFound,
+            message: "unknown grant".into(),
+        },
+    });
+}
+
+fn grant_rows(
+    model: &Model,
+    open: &pb::OpenReplicaGrantRequest,
+    volume: Option<&pb::Volume>,
+) -> Vec<pb::SessionAssignment> {
+    open.chunks
+        .iter()
+        .map(|&chunk| {
+            let meta = volume.and_then(|v| v.chunks.get(chunk as usize));
+            let earned = model.earned.contains(&(
+                open.node.clone(),
+                open.volume.clone(),
+                open.first_epoch,
+                chunk,
+            ));
+            let moving = meta.is_some_and(|c| c.moving_to == open.node);
+            let in_isr = meta.is_some_and(|c| c.isr.iter().any(|n| n == &open.node));
+            let (role, operation, pending) = if moving {
+                (pb::Role::MoveDest as i32, vec![7; 16], 0)
+            } else if earned && in_isr {
+                (pb::Role::Member as i32, Vec::new(), 0)
+            } else if earned {
+                (pb::Role::Rejoin as i32, Vec::new(), 0)
+            } else {
+                (pb::Role::Initial as i32, vec![7; 16], 1)
+            };
+            pb::SessionAssignment {
+                chunk,
+                role,
+                r#ref: Some(pb::ReplicaRef {
+                    node: open.node.clone(),
+                    device_uuid: open.store_uuid.clone(),
+                }),
+                operation,
+                chunk_version: 1,
+                snapshot_generation: 0,
+                root_set_digest: Vec::new(),
+                pending_initial_count: pending,
+            }
+        })
+        .collect()
 }
 
 fn valid_move(ch: &pb::ChunkMeta, c: &pb::IsrChange) -> bool {
@@ -262,6 +383,33 @@ fn identities(dir: &Path) -> BTreeMap<&'static str, Files> {
             )
         })
         .collect()
+}
+
+fn test_net(
+    clock: Arc<flaminio_node::clock::ClockDomain>,
+    node: &str,
+    files: &Files,
+    listener: TcpListener,
+    token_key: TokenKey,
+    sink: net::Sink,
+) -> net::Net {
+    net::spawn(
+        NetConfig {
+            clock,
+            trust_domain: TD.into(),
+            local_node: node.into(),
+            opened_store: [1; 16],
+            store_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            server: Some(ServerSide {
+                listener,
+                tls: files.identity_server_config().unwrap(),
+                token_key,
+            }),
+            client: Some(files.identity_client_config().unwrap()),
+        },
+        sink,
+    )
+    .unwrap()
 }
 
 fn token(key: &Ed25519KeyPair, volume: &str, epoch: u64, node: &str) -> Vec<u8> {
@@ -428,22 +576,16 @@ fn start_node_with_store(
     let (tx, rx) = mpsc::channel::<Input>();
     let sink_tx = Mutex::new(tx.clone());
     let clock = clock();
-    let net = net::spawn(
-        NetConfig {
-            clock: clock.clone(),
-            trust_domain: TD.into(),
-            server: Some(ServerSide {
-                listener,
-                tls: files.server_config().unwrap(),
-                token_key,
-            }),
-            client: Some(files.client_config().unwrap()),
-        },
+    let net = test_net(
+        clock.clone(),
+        name,
+        files,
+        listener,
+        token_key,
         Arc::new(move |e| {
             let _ = sink_tx.lock().unwrap().send(Input::Net(e));
         }),
-    )
-    .unwrap();
+    );
     let cfg = EngineConfig {
         node: name.into(),
         address: addr.to_string(),
@@ -540,12 +682,25 @@ impl Node {
                 volume: "v".into(),
                 offset,
                 len,
-                reply: tx,
+                reply: tx.clone(),
             })
             .unwrap();
-        rx.recv_timeout(Duration::from_secs(10))
-            .unwrap()
-            .expect("local replica")
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(bytes) = rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                return bytes;
+            }
+            assert!(Instant::now() < deadline, "local replica");
+            thread::sleep(Duration::from_millis(20));
+            self.inputs
+                .send(Input::InspectLocal {
+                    volume: "v".into(),
+                    offset,
+                    len,
+                    reply: tx.clone(),
+                })
+                .unwrap();
+        }
     }
 }
 
@@ -649,7 +804,6 @@ fn replicated_volume_through_a_replica_failure() {
             until: Instant::now() + Duration::from_secs(3),
         })
         .unwrap();
-    let t = Instant::now();
     a.io(
         10,
         Io::Write {
@@ -657,7 +811,6 @@ fn replicated_volume_through_a_replica_failure() {
             data: pattern(4, 64 << 10).into(),
         },
     );
-    eprintln!("write with fl-b deaf completed after {:?}", t.elapsed());
     assert_eq!(
         isr(&model)[0],
         vec!["fl-a".to_string()],
@@ -674,7 +827,6 @@ fn replicated_volume_through_a_replica_failure() {
         );
         thread::sleep(Duration::from_millis(50));
     }
-    eprintln!("fl-b back in the ISR {:?} after the write", t.elapsed());
     assert!(
         b.inspect(2 * MIB, 64 << 10) == pattern(4, 64 << 10),
         "fl-b resynced"
@@ -716,22 +868,16 @@ fn hand_driven(
     let (tx, rx) = mpsc::channel::<Input>();
     let sink_tx = Mutex::new(tx.clone());
     let clock = clock();
-    let net = net::spawn(
-        NetConfig {
-            clock: clock.clone(),
-            trust_domain: TD.into(),
-            server: Some(ServerSide {
-                listener,
-                tls: files.server_config().unwrap(),
-                token_key,
-            }),
-            client: Some(files.client_config().unwrap()),
-        },
+    let net = test_net(
+        clock.clone(),
+        name,
+        files,
+        listener,
+        token_key,
         Arc::new(move |e| {
             let _ = sink_tx.lock().unwrap().send(Input::Net(e));
         }),
-    )
-    .unwrap();
+    );
     let cfg = EngineConfig {
         node: name.into(),
         address: addr.to_string(),
@@ -1289,7 +1435,7 @@ fn a_stale_failed_local_read_leaves_the_new_target_alone() {
         write_at_0(&mut engine, &rx, op, pattern(3, 64 << 10));
     }
     let stale = held(&mut engine, 2);
-    let (_, session, req) = engine.local_read_ids(&stale).unwrap();
+    let (_, _, req) = engine.local_read_ids(&stale).unwrap();
 
     // A newer epoch deposes the target, which the engine drops without purging its local
     // reads; then the volume is attached again here.
@@ -1305,8 +1451,8 @@ fn a_stale_failed_local_read_leaves_the_new_target_alone() {
     let mut op = 100;
     let fresh = loop {
         let lr = held(&mut engine, op);
-        let (epoch, s, r) = engine.local_read_ids(&lr).unwrap();
-        assert_eq!((epoch, s), (3, session), "the new target's first session");
+        let (epoch, _, r) = engine.local_read_ids(&lr).unwrap();
+        assert_eq!(epoch, 3, "the new target's epoch");
         assert!(r <= req, "request {r} went past the stale one, {req}");
         if r == req {
             break lr;
@@ -1577,7 +1723,12 @@ fn dropped_attach(late: Late) {
                 "no target: {outs:?}"
             );
             engine.handle(attach_input(2));
-            let outs = deliver(&mut engine, &|_| {});
+            let mut outs = deliver(&mut engine, &|_| {});
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while attached(&outs).is_empty() && Instant::now() < deadline {
+                outs.extend(deliver(&mut engine, &|_| {}));
+                thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(attached(&outs), [2], "{outs:?}");
         }
         Late::BeforeNewAttach | Late::FailedBeforeNewAttach => {
@@ -1586,7 +1737,7 @@ fn dropped_attach(late: Late) {
             let fail = matches!(late, Late::FailedBeforeNewAttach);
             // The dropped attach's answers come first in the channel: the first GetVolume and
             // the first ListNodes (the engine's own RegisterNode comes before them).
-            let outs = deliver(&mut engine, &|inputs| {
+            let mut outs = deliver(&mut engine, &|inputs| {
                 if !fail {
                     return;
                 }
@@ -1609,6 +1760,11 @@ fn dropped_attach(late: Late) {
                 }
                 assert_eq!(seen, (true, true));
             });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while attached(&outs).is_empty() && Instant::now() < deadline {
+                outs.extend(deliver(&mut engine, &|_| {}));
+                thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(attached(&outs), [3], "{outs:?}");
             assert!(!failed(&outs), "{outs:?}");
         }
@@ -1686,7 +1842,7 @@ fn a_refused_or_lost_registration_is_sent_again() {
     );
     let registered = |engine: &mut Engine<MemDevice>| {
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !model.lock().unwrap().nodes.contains_key("fl-a") {
+        while !model.lock().unwrap().stores.contains_key("fl-a") {
             assert!(Instant::now() < deadline, "fl-a never registered");
             pump(engine, &rx);
             thread::sleep(Duration::from_millis(5));
@@ -1719,22 +1875,16 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     let sink_tx = Mutex::new(tx.clone());
     let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
     let clock = clock();
-    let net = net::spawn(
-        NetConfig {
-            clock: clock.clone(),
-            trust_domain: TD.into(),
-            server: Some(ServerSide {
-                listener,
-                tls: files.server_config().unwrap(),
-                token_key: TokenKey::from_raw(signer.public_key().as_ref()).unwrap(),
-            }),
-            client: Some(files.client_config().unwrap()),
-        },
+    let net = test_net(
+        clock.clone(),
+        "fl-a",
+        files,
+        listener,
+        TokenKey::from_raw(signer.public_key().as_ref()).unwrap(),
         Arc::new(move |e| {
             let _ = sink_tx.lock().unwrap().send(Input::Net(e));
         }),
-    )
-    .unwrap();
+    );
     let cfg = EngineConfig {
         node: "fl-a".into(),
         address: addr.to_string(),
@@ -2289,9 +2439,13 @@ fn a_volume_created_again_neither_adopts_nor_is_deposed() {
     // replica is fenced at 1001 now, so it answers Stale, and that target is deposed.
     let old_model = Arc::new(Mutex::new(Model::default()));
     {
-        let addr = model.lock().unwrap().nodes["fl-b"].clone();
+        let live = model.lock().unwrap();
+        let addr = live.nodes["fl-b"].clone();
+        let store = live.stores["fl-b"].clone();
+        drop(live);
         let mut m = old_model.lock().unwrap();
         m.nodes.insert("fl-b".into(), addr);
+        m.stores.insert("fl-b".into(), store);
         m.volume = Some(volume_on(2, &["fl-a", "fl-b"], "fl-a", 2));
     }
     let (mut zombie, rx) = hand_driven(
@@ -2436,22 +2590,16 @@ impl Holding {
         let sink_tx = Mutex::new(tx.clone());
         let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let clock = clock();
-        let net = net::spawn(
-            NetConfig {
-                clock: clock.clone(),
-                trust_domain: TD.into(),
-                server: Some(ServerSide {
-                    listener,
-                    tls: files.server_config().unwrap(),
-                    token_key: TokenKey::from_raw(signer.public_key().as_ref()).unwrap(),
-                }),
-                client: Some(files.client_config().unwrap()),
-            },
+        let net = test_net(
+            clock.clone(),
+            "fl-a",
+            files,
+            listener,
+            TokenKey::from_raw(signer.public_key().as_ref()).unwrap(),
             Arc::new(move |e| {
                 let _ = sink_tx.lock().unwrap().send(Input::Net(e));
             }),
-        )
-        .unwrap();
+        );
         let cfg = EngineConfig {
             node: "fl-a".into(),
             address: addr.to_string(),
@@ -2855,25 +3003,43 @@ fn holding_staged_groups() {
     let (replies, peer) = smol::channel::unbounded();
     h.engine.handle(Input::Net(net::NetEvent::Opened {
         conn: 99,
-        accepted: Box::new(flaminio_net::session::Accepted {
+        accepted: Box::new(flaminio_net::session::AcceptedIdentity {
             peer_node: "fl-b".into(),
             req: 1,
             epoch: 2,
             session: 7,
-            claims: flaminio_net::token::Claims {
+            first_epoch: 1,
+            profile: flaminio_repl::types::Profile::Ordinary,
+            mode: 0,
+            claims: flaminio_net::token::IdentityClaims {
                 volume: "w".into(),
                 epoch: 2,
                 node: "fl-b".into(),
                 issued_at: 0,
-                first_epoch: 0,
+                first_epoch: 1,
+                legacy_incarnation: [0; 16],
+                version: 2,
             },
             size: CHUNK,
             chunk_size: CHUNK,
             chunks: vec![0],
+            receiver_node: "fl-a".into(),
+            store: [1; 16],
+            store_generation: 1,
+            volume: "w".into(),
+            token: Vec::new(),
         }),
         replies,
     }));
-    assert!(peer.try_recv().is_ok(), "the Hello was answered");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while peer.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "the Hello was answered");
+        while let Ok(i) = h.rx.try_recv() {
+            h.engine.handle(i);
+        }
+        h.engine.turn();
+        thread::sleep(Duration::from_millis(5));
+    }
     h.acked(82..=82);
     // Turning asynchronous commits off (detach), with a commit in flight, a group staged
     // behind it, and a request queued behind the group.

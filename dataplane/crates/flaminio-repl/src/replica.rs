@@ -562,6 +562,13 @@ impl ReplicaCore {
         self.vols.get(&vol).map_or(0, |v| v.fenced)
     }
 
+    /// Records a durable identity fence. Bootstrap raises the store first; the core
+    /// must observe that epoch before Ready so later requests can stale a deposed target.
+    pub fn raise_fence(&mut self, vol: VolumeId, epoch: Epoch) {
+        let v = self.vols.entry(vol).or_default();
+        v.fenced = v.fenced.max(epoch);
+    }
+
     /// Installs the immutable grants of a Ready identity session. Later Hellos replace them.
     pub fn install_session(
         &mut self,
@@ -648,18 +655,18 @@ impl ReplicaCore {
             };
             if let Some(chunk) = chunk {
                 let role = v.allowed.get(&chunk).map(|row| row.role);
+                // Read as authority stays MEMBER-only. REJOIN and destinations still answer
+                // Digest/Mapped of their own bytes and take live writes during ordinary resync.
+                let own_state = role.is_some_and(|role| {
+                    role == Role::Member || role == Role::Rejoin || role.destination()
+                });
                 let allowed = match &m.body {
-                    Request::Read { .. } | Request::Digest { .. } | Request::Mapped { .. } => {
-                        role == Some(Role::Member)
-                    }
-                    Request::Write { .. } | Request::Settle { .. } => role == Some(Role::Member),
+                    Request::Read { .. } => role == Some(Role::Member),
+                    Request::Digest { .. } | Request::Mapped { .. } => own_state,
+                    Request::Write { .. } | Request::Settle { .. } => own_state,
                     Request::BeginResync { .. }
                     | Request::Copy { .. }
-                    | Request::Discard { .. } => {
-                        role.is_some_and(|role| {
-                            role == Role::Member || role == Role::Rejoin || role.destination()
-                        }) || begin_without_grant
-                    }
+                    | Request::Discard { .. } => own_state || begin_without_grant,
                     Request::Hello { .. } | Request::Heartbeat => true,
                 };
                 if !allowed {
