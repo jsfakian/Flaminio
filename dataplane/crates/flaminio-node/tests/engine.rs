@@ -19,8 +19,9 @@ use flaminio_net::token::TokenKey;
 use flaminio_node::engine::{Engine, EngineConfig, Input, Io, MetaPort, Output};
 use flaminio_node::net::{self, NetConfig, ServerSide};
 use flaminio_node::replica::ReplicaService;
-use flaminio_repl::meta::MAX_CHANGES_PER_REQUEST;
-use flaminio_repl::types::Timing;
+use flaminio_repl::meta::{IdentityMetadata, MAX_CHANGES_PER_REQUEST, ReplaceRequest};
+use flaminio_repl::replacement::Change;
+use flaminio_repl::types::{NodeId, Profile, ReplicaRef, Role, Timing};
 use flaminio_store::{MemDevice, Store, StoreConfig};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
@@ -86,6 +87,8 @@ struct Model {
     grants: BTreeMap<Vec<u8>, pb::OpenReplicaGrantRequest>,
     earned: BTreeSet<(String, String, u64, u32)>,
     next_grant: u64,
+    /// Volume "v" by exact store: the model that the Go service's rules are checked against.
+    exact: Option<IdentityMetadata>,
 }
 
 struct FakeMeta {
@@ -96,6 +99,10 @@ struct FakeMeta {
 impl MetaPort for FakeMeta {
     fn call(&self, id: u64, call: Call) {
         let mut m = self.model.lock().unwrap();
+        if let Some(answer) = exact_call(&mut m, &call) {
+            let _ = self.inbox.send(Input::Meta { id, answer });
+            return;
+        }
         let hold = m.hold_isr_replies && matches!(&call, Call::ChangeIsr(_));
         let answer = match call {
             Call::RegisterNode(_) if m.refuse_registrations > 0 => {
@@ -317,10 +324,11 @@ fn grant_rows(
             ));
             let moving = meta.is_some_and(|c| c.moving_to == open.node);
             let in_isr = meta.is_some_and(|c| c.isr.iter().any(|n| n == &open.node));
-            let (role, operation, pending) = if moving {
-                (pb::Role::MoveDest as i32, vec![7; 16], 0)
-            } else if earned && in_isr {
+            // As the service does (`assignmentFor`).
+            let (role, operation, pending) = if earned && in_isr {
                 (pb::Role::Member as i32, Vec::new(), 0)
+            } else if moving {
+                (pb::Role::MoveDest as i32, vec![7; 16], 0)
             } else if earned {
                 (pb::Role::Rejoin as i32, Vec::new(), 0)
             } else {
@@ -413,12 +421,24 @@ fn test_net(
     token_key: TokenKey,
     sink: net::Sink,
 ) -> net::Net {
+    test_net_on([1; 16], clock, node, files, listener, token_key, sink)
+}
+
+fn test_net_on(
+    opened_store: [u8; 16],
+    clock: Arc<flaminio_node::clock::ClockDomain>,
+    node: &str,
+    files: &Files,
+    listener: TcpListener,
+    token_key: TokenKey,
+    sink: net::Sink,
+) -> net::Net {
     net::spawn(
         NetConfig {
             clock,
             trust_domain: TD.into(),
             local_node: node.into(),
-            opened_store: [1; 16],
+            opened_store,
             store_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
@@ -451,11 +471,15 @@ fn store() -> Store<MemDevice> {
 }
 
 fn store_of_size(size: u64) -> Store<MemDevice> {
+    store_with_uuid(size, [1; 16])
+}
+
+fn store_with_uuid(size: u64, uuid: [u8; 16]) -> Store<MemDevice> {
     let dev = MemDevice::new(size);
     Store::format(
         &dev,
         &FormatOptions {
-            disk_uuid: Uuid([1; 16]),
+            disk_uuid: Uuid(uuid),
             cluster_uuid: Uuid::NIL,
             format_nonce: 1,
             created_unix_secs: 0,
@@ -593,11 +617,24 @@ fn start_node_with_store(
     store: Store<MemDevice>,
 ) -> Node {
     let listener = TcpListener::bind((LOCALHOST, 0)).unwrap();
+    start_node_at(listener, [1; 16], name, files, token_key, model, store)
+}
+
+fn start_node_at(
+    listener: TcpListener,
+    opened_store: [u8; 16],
+    name: &str,
+    files: &Files,
+    token_key: TokenKey,
+    model: Arc<Mutex<Model>>,
+    store: Store<MemDevice>,
+) -> Node {
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel::<Input>();
     let sink_tx = Mutex::new(tx.clone());
     let clock = clock();
-    let net = test_net(
+    let net = test_net_on(
+        opened_store,
         clock.clone(),
         name,
         files,
@@ -4169,4 +4206,296 @@ fn identity_tls_and_hello_deadlines_are_separate() {
     );
     let _ = net;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+const EXACT: u32 = 1;
+const EXACT_NODES: [&str; 3] = ["fl-a", "fl-b", "fl-c"];
+
+fn exact_ref(r: &pb::ReplicaRef) -> ReplicaRef {
+    let node = EXACT_NODES.iter().position(|n| *n == r.node).unwrap();
+    ReplicaRef::new(
+        node as NodeId,
+        flaminio_node::replica::parse_uuid(&r.device_uuid).unwrap(),
+    )
+}
+
+fn exact_pb(r: ReplicaRef) -> pb::ReplicaRef {
+    pb::ReplicaRef {
+        node: EXACT_NODES[r.node as usize].into(),
+        device_uuid: Uuid(r.store).to_string(),
+    }
+}
+
+fn exact_chunk(m: &IdentityMetadata, chunk: u32) -> pb::ChunkMeta {
+    let c = &m.volume(EXACT).unwrap().chunks[chunk as usize];
+    let refs = |refs: &[ReplicaRef]| refs.iter().copied().map(exact_pb).collect::<Vec<_>>();
+    let moving = c.moving_to.is_some();
+    pb::ChunkMeta {
+        isr_ver: c.isr_ver,
+        replica_refs: refs(&c.replica_refs),
+        isr_refs: refs(&c.isr_refs),
+        moving_from_ref: c.moving_from.map(exact_pb),
+        moving_to_ref: c.moving_to.map(exact_pb),
+        released_refs: refs(&c.released),
+        move_operation: if moving {
+            c.move_operation.to_vec()
+        } else {
+            Vec::new()
+        },
+        move_kind: match (moving, c.replacement) {
+            (false, _) => 0,
+            (true, false) => pb::MoveKind::Move as i32,
+            (true, true) => pb::MoveKind::Replacement as i32,
+        },
+        identity_schema: 2,
+        initial_pending_refs: refs(&c.initial_pending),
+        initial_operation: c.initial_operation.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
+    let exact = m.exact.as_mut()?;
+    let refused = |why: &str| Answer::Failed {
+        code: flaminio_metaclient::Code::FailedPrecondition,
+        message: why.into(),
+    };
+    Some(match call {
+        Call::RegisterNode(r) => {
+            let n = r.node.as_ref().unwrap();
+            let store = exact_ref(&pb::ReplicaRef {
+                node: n.id.clone(),
+                device_uuid: n.store_uuid.clone(),
+            });
+            exact.register_store(store.node, store.store).unwrap();
+            m.stores.insert(n.id.clone(), n.store_uuid.clone());
+            m.nodes.insert(n.id.clone(), n.address.clone());
+            Answer::RegisterNode(pb::RegisterNodeResponse {})
+        }
+        Call::ListNodes(_) => Answer::ListNodes(pb::ListNodesResponse {
+            nodes: (0..)
+                .zip(EXACT_NODES)
+                .filter_map(|(i, id)| {
+                    Some(pb::Node {
+                        id: id.into(),
+                        address: m.nodes.get(id)?.clone(),
+                        store_uuid: m.stores[id].clone(),
+                        store_generation: exact.lifetime(i)?.generation,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+        }),
+        Call::GetVolume(_) => {
+            let v = exact.volume(EXACT)?;
+            Answer::GetVolume(pb::GetVolumeResponse {
+                volume: Some(pb::Volume {
+                    epoch: v.epoch,
+                    first_epoch: v.first_epoch,
+                    target: "fl-a".into(),
+                    min_isr: v.min_isr as u32,
+                    identity_schema: 2,
+                    chunks: (0..v.chunks.len() as u32)
+                        .map(|i| exact_chunk(exact, i))
+                        .collect(),
+                    ..volume_on(v.chunks.len() as u64, &["fl-a", "fl-b"], "fl-a", v.epoch)
+                }),
+            })
+        }
+        Call::ChangeIsr(r) => {
+            let refs = |refs: &[pb::ReplicaRef]| refs.iter().map(exact_ref).collect::<Vec<_>>();
+            let changes: Vec<Change> = (r.changes.iter())
+                .map(|c| Change {
+                    chunk: c.chunk,
+                    expected_ver: c.expected_ver,
+                    isr: refs(&c.new_isr_refs),
+                    replicas: c.change_replicas.then(|| refs(&c.new_replica_refs)),
+                    operation: c.expected_move_operation.as_slice().try_into().ok(),
+                })
+                .collect();
+            Answer::ChangeIsr(pb::ChangeIsrResponse {
+                applied: exact.change_isr(EXACT, r.epoch, &changes),
+                epoch: exact.volume(EXACT)?.epoch,
+                chunks: changes
+                    .iter()
+                    .map(|c| exact_chunk(exact, c.chunk))
+                    .collect(),
+            })
+        }
+        Call::ReplaceReplicaStore(r) => {
+            let done = exact.replace_store(ReplaceRequest {
+                vol: EXACT,
+                chunk: r.chunk,
+                old: exact_ref(r.old_ref.as_ref().unwrap()),
+                new: exact_ref(r.new_ref.as_ref().unwrap()),
+                expected_ver: r.expected_ver,
+                expected_generation: r.expected_store_generation,
+                operation: r.operation.as_slice().try_into().unwrap(),
+                profile: Profile::Ordinary,
+            });
+            Answer::ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse {
+                applied: done.is_ok(),
+                chunk: Some(exact_chunk(exact, r.chunk)),
+                reason: done.err().unwrap_or_default().into(),
+            })
+        }
+        Call::ReadReplicaGrantPage(r) => {
+            let open = m.grants.get(&r.grant)?;
+            let store = exact_ref(&pb::ReplicaRef {
+                node: open.node.clone(),
+                device_uuid: open.store_uuid.clone(),
+            });
+            let rows: Result<Vec<_>, _> = (open.chunks.iter())
+                .map(|&chunk| {
+                    let row = exact.select_role(EXACT, chunk, store)?;
+                    let earned = matches!(row.role, Role::Member | Role::Rejoin);
+                    Ok::<_, &'static str>(pb::SessionAssignment {
+                        chunk,
+                        role: row.role as i32,
+                        r#ref: Some(exact_pb(store)),
+                        operation: if earned {
+                            Vec::new()
+                        } else {
+                            row.operation.to_vec()
+                        },
+                        chunk_version: row.chunk_version,
+                        pending_initial_count: row.pending_initial_count,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            match rows {
+                Err(why) => refused(why),
+                Ok(rows) => Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
+                    next_cursor: rows.len() as u32,
+                    assignments: rows,
+                    complete: true,
+                    request_digest: vec![2; 32],
+                }),
+            }
+        }
+        Call::CompleteInitialReplicas(r) => {
+            let rows: Vec<_> = (r.rows.iter())
+                .map(|row| (row.chunk, row.expected_version))
+                .collect();
+            let operation = r.initial_operation.as_slice().try_into().unwrap();
+            let store = exact_ref(r.r#ref.as_ref().unwrap());
+            match exact.complete_initial(EXACT, store, operation, &rows, true) {
+                Err(why) => refused(why),
+                Ok(_) => Answer::CompleteInitialReplicas(Default::default()),
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// A node comes back with an empty store: every chunk is copied to it whole, holes and blocks
+/// written before and after the loss, and the lost store is released. Then a move: its
+/// destination creates its copy although the target made it a replica first.
+#[test]
+fn a_lost_store_is_rebuilt_and_a_replica_moves() {
+    let dir = std::env::temp_dir().join(format!("flaminio-lost-store-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[90; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        exact: Some(IdentityMetadata::default()),
+        ..Default::default()
+    }));
+    let start = |name: &str| start_node(name, &ids[name], key.clone(), model.clone());
+    let (a, b, c) = (start("fl-a"), start("fl-b"), start("fl-c"));
+    wait_model(&model, "three registered nodes", |m| m.nodes.len() == 3);
+    let [on_a, on_b, on_c] = [0, 1, 2].map(|n| ReplicaRef::new(n, [1; 16]));
+    {
+        let mut m = model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        exact
+            .create_volume(
+                EXACT,
+                1,
+                1,
+                Profile::Ordinary,
+                vec![vec![on_a, on_b]; 4],
+                [7; 16],
+            )
+            .unwrap();
+        exact.attach(EXACT, 0).unwrap();
+    }
+    assert_eq!(
+        attach_result(&a, &signer, token(&signer, "v", 2, "fl-a")),
+        Ok(2)
+    );
+    let write = |op: u64, chunk: u64, byte: u8| {
+        let io = Io::Write {
+            offset: chunk * CHUNK + 4096,
+            data: vec![byte; 4096].into(),
+        };
+        a.io(op, io);
+    };
+    write(1, 0, 10);
+    write(2, 1, 11);
+    let chunks = |m: &Model| {
+        m.exact
+            .as_ref()
+            .unwrap()
+            .volume(EXACT)
+            .unwrap()
+            .chunks
+            .clone()
+    };
+    // Losing the only member of an ISR would lose the chunk.
+    wait_model(&model, "both nodes in sync", |m| {
+        chunks(m).iter().all(|c| c.isr_refs == [on_a, on_b])
+    });
+    let address = model.lock().unwrap().nodes["fl-b"].clone();
+    drop(b);
+    // The last chunk stays unwritten.
+    write(3, 1, 21);
+    write(4, 2, 22);
+
+    let new_b = ReplicaRef::new(1, [9; 16]);
+    let b = start_node_at(
+        TcpListener::bind(&address).unwrap(),
+        new_b.store,
+        "fl-b",
+        &ids["fl-b"],
+        key.clone(),
+        model.clone(),
+        store_with_uuid(256 * MIB, new_b.store),
+    );
+    wait_model(&model, "the lost store to be replaced", |m| {
+        chunks(m).iter().all(|c| {
+            c.moving_to.is_none()
+                && c.replica_refs == [on_a, new_b]
+                && c.isr_refs == [on_a, new_b]
+                && c.released == [on_b]
+        })
+    });
+    let expect = |node: &Node, chunk: u64, byte: u8| {
+        let mut bytes = vec![0; 12288];
+        bytes[4096..8192].fill(byte);
+        assert_eq!(node.inspect(chunk * CHUNK, 12288), bytes, "chunk {chunk}");
+    };
+    for (chunk, byte) in [(0, 10), (1, 21), (2, 22), (3, 0)] {
+        expect(&b, chunk, byte);
+    }
+
+    model
+        .lock()
+        .unwrap()
+        .exact
+        .as_mut()
+        .unwrap()
+        .begin_move(EXACT, 0, new_b, on_c, [8; 16])
+        .unwrap();
+    wait_model(&model, "the move", |m| {
+        let c = &chunks(m)[0];
+        c.moving_to.is_none() && c.isr_refs == [on_a, on_c]
+    });
+    expect(&c, 0, 10);
+    write(5, 0, 30);
+    expect(&c, 0, 30);
+    drop((a, b, c));
+    std::fs::remove_dir_all(dir).unwrap();
 }

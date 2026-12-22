@@ -143,44 +143,6 @@ impl Profile {
     }
 }
 
-/// Join evidence bound to the replacement operation and the frontier used by ChangeIsr.
-/// Snapshot catalog and root-set fields stay representable; unsupported profiles refuse
-/// before allocation rather than filling them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompletionFrontier {
-    pub first_epoch: Epoch,
-    pub epoch: Epoch,
-    pub new_ref: ReplicaRef,
-    pub operation: OperationId,
-    pub chunk_version: u64,
-    pub snapshot_generation: u64,
-    pub catalog_revision: u64,
-    pub root_set_digest: [u8; 32],
-    pub current_generation: u64,
-}
-
-impl CompletionFrontier {
-    pub fn ordinary(
-        first_epoch: Epoch,
-        epoch: Epoch,
-        new_ref: ReplicaRef,
-        operation: OperationId,
-        chunk_version: u64,
-    ) -> Self {
-        Self {
-            first_epoch,
-            epoch,
-            new_ref,
-            operation,
-            chunk_version,
-            snapshot_generation: 0,
-            catalog_revision: 0,
-            root_set_digest: [0; 32],
-            current_generation: 0,
-        }
-    }
-}
-
 /// Version of a write: the target's epoch and its sequence number within that epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {

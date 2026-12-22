@@ -2022,17 +2022,6 @@ fn catches_identity_alias() {
 }
 
 #[test]
-fn catches_transfer_old_ack_lease() {
-    let mut bugs = crate::sim::identity::IdentityBugs::default();
-    bugs.target.transfer_old_ack_lease = true;
-    identity_caught(
-        "transfer_old_ack_lease",
-        bugs,
-        crate::sim::identity::witness_ack_lease_isolation,
-    );
-}
-
-#[test]
 fn catches_bootstrap_old_token() {
     let mut bugs = crate::sim::identity::IdentityBugs::default();
     bugs.replica.bootstrap_old_token = true;
@@ -2088,28 +2077,6 @@ fn catches_replace_without_version() {
 }
 
 #[test]
-fn catches_replacement_dirty_only() {
-    let mut bugs = crate::sim::identity::IdentityBugs::default();
-    bugs.target.replacement_dirty_only = true;
-    identity_caught(
-        "replacement_dirty_only",
-        bugs,
-        crate::sim::identity::witness_full_range,
-    );
-}
-
-#[test]
-fn catches_promote_blank_source() {
-    let mut bugs = crate::sim::identity::IdentityBugs::default();
-    bugs.target.promote_blank_source = true;
-    identity_caught(
-        "promote_blank_source",
-        bugs,
-        crate::sim::identity::witness_no_source,
-    );
-}
-
-#[test]
 fn catches_accept_unsupported_profile() {
     let mut bugs = crate::sim::identity::IdentityBugs::default();
     bugs.meta.accept_unsupported_profile = true;
@@ -2126,28 +2093,6 @@ fn ordinary_identity_refuses_snapshot_and_root_reconstruction() {
         crate::sim::identity::IdentityBugs::default(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-}
-
-#[test]
-fn catches_join_stale_frontier() {
-    let mut bugs = crate::sim::identity::IdentityBugs::default();
-    bugs.target.join_stale_frontier = true;
-    identity_caught(
-        "join_stale_frontier",
-        bugs,
-        crate::sim::identity::witness_frontier_current_at_join,
-    );
-}
-
-#[test]
-fn catches_admit_pending_io() {
-    let mut bugs = crate::sim::identity::IdentityBugs::default();
-    bugs.replica.admit_pending_io = true;
-    identity_caught(
-        "admit_pending_io",
-        bugs,
-        crate::sim::identity::witness_pending_initial_io,
-    );
 }
 
 #[test]

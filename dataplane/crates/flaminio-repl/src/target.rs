@@ -14,10 +14,7 @@ use crate::extent::{Extent, ExtentSet};
 use crate::meta::{IsrChange, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
 use crate::msg::{FromReplica, MAX_DIGEST_BLOCKS, MAX_MAPPED_BLOCKS, Request, Response, ToReplica};
 use crate::replica::UNCERTAINTY_BUDGET;
-use crate::types::{
-    Block, ChunkIdx, CompletionFrontier, Epoch, NodeId, OperationId, ReplicaRef, Role, SessionRef,
-    Time, Timing, Version, VolumeId,
-};
+use crate::types::{Block, ChunkIdx, Epoch, NodeId, Time, Timing, Version, VolumeId};
 
 /// A client operation on one extent of one chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,14 +110,11 @@ pub struct Bugs {
     /// Not a bug: each newly fenced chunk's digests go to the queue's front as it fences, as
     /// before docs/issues/11, so the last chunk fenced in a progress pass goes first (S1).
     pub today_queue_order: bool,
-    /// Credit an acknowledgement or lease confirmation from a previous ref/session.
+    /// Keep a finished resync of a store that is being replaced: its join is proposed for the new
+    /// store.
+    pub join_for_lost_store: bool,
+    /// Credit a member with the writes its previous session left unanswered.
     pub transfer_old_ack_lease: bool,
-    /// Reconstruct a replacement from the dirty set only.
-    pub replacement_dirty_only: bool,
-    /// Join a replacement on a frontier that is no longer current.
-    pub join_stale_frontier: bool,
-    /// Reconstruct or join from a non-ISR or empty store.
-    pub promote_blank_source: bool,
     /// Admit client read/write/repair while initial copies are still pending.
     pub admit_pending_io: bool,
 }
@@ -449,6 +443,8 @@ pub struct Target<P> {
     #[cfg(test)]
     fenced_work: FencedWork,
     next_session: u64,
+    /// Chunks left out of each node's Hello ([`Target::withhold`]).
+    withheld: BTreeMap<NodeId, BTreeSet<ChunkIdx>>,
     next_req: u64,
     next_seq: u64,
     next_read: u64,
@@ -552,6 +548,7 @@ impl<P: Clone + Debug> Target<P> {
             #[cfg(test)]
             fenced_work: FencedWork::default(),
             next_session: 1,
+            withheld: BTreeMap::new(),
             next_req: 1,
             next_seq: 0,
             next_read: 0,
@@ -1341,8 +1338,13 @@ impl<P: Clone + Debug> Target<P> {
             .enumerate()
             .filter(|(_, c)| c.replicas.contains(&to))
             .map(|(i, _)| i as ChunkIdx)
+            .filter(|&i| !self.is_withheld(to, i))
             .collect();
         let peer = self.peers.get_mut(&to).expect("known peer");
+        if chunks.is_empty() && self.withheld.contains_key(&to) {
+            peer.retry_at = now + self.timing.reconnect;
+            return;
+        }
         peer.session = Some(Session {
             id,
             open: false,
@@ -1350,6 +1352,22 @@ impl<P: Clone + Debug> Target<P> {
             inflight: BTreeMap::new(),
         });
         self.send(now, to, Request::Hello { chunks }, ReqKind::Hello);
+    }
+
+    /// Leaves `chunks` out of the next Hellos to `n`: `n` is out of their ISR, and lost the store
+    /// that held them. Its new store is granted nothing on them until they are replaced, and one
+    /// such chunk would have the whole Hello refused: two nodes that each wait for the other's
+    /// replacement would never open a session.
+    pub fn withhold(&mut self, n: NodeId, chunks: BTreeSet<ChunkIdx>) {
+        if chunks.is_empty() {
+            self.withheld.remove(&n);
+        } else {
+            self.withheld.insert(n, chunks);
+        }
+    }
+
+    pub fn is_withheld(&self, n: NodeId, chunk: ChunkIdx) -> bool {
+        self.withheld.get(&n).is_some_and(|c| c.contains(&chunk))
     }
 
     /// Sends a request on the peer's session. Only `Hello` may go on a session that is not
@@ -1414,15 +1432,27 @@ impl<P: Clone + Debug> Target<P> {
         }
     }
 
-    /// A replacement destination is a new store UUID. Drop any dirty set recorded for the
-    /// node name so the next resync copies the whole current chunk, including holes.
+    /// Node `n`, out of the ISR, holds the chunk on a new, empty store now. Forgets what the old
+    /// one had: its dirty set, so that the next resync copies the whole chunk, holes included;
+    /// the writes it acknowledged; and its resync, even if finished. The expansion proposed
+    /// after a finished one names the old store, and the service refuses it: the chunk's
+    /// replacement was recorded since.
     pub fn require_full_copy(&mut self, chunk: ChunkIdx, n: NodeId) {
-        if let Some(c) = self.chunks.get_mut(chunk as usize) {
-            c.dirty.remove(&n);
-            if c.resync.as_ref().is_some_and(|r| r.member == n) {
-                c.resync = None;
-                c.joining = c.joining.filter(|&j| j != n);
-            }
+        let Some(c) = self.chunks.get_mut(chunk as usize) else {
+            return;
+        };
+        c.dirty.remove(&n);
+        #[cfg(test)]
+        if self.bugs.join_for_lost_store {
+            return;
+        }
+        c.joining = c.joining.filter(|&j| j != n);
+        if c.resync.as_ref().is_some_and(|r| r.member == n) {
+            c.resync = None;
+        }
+        for w in self.writes.values_mut().filter(|w| w.chunk == chunk) {
+            w.acked.remove(&n);
+            w.sent.remove(&n);
         }
     }
 
@@ -1446,6 +1476,16 @@ impl<P: Clone + Debug> Target<P> {
         let Some(s) = peer.session.take() else {
             return;
         };
+        #[cfg(test)]
+        if self.bugs.transfer_old_ack_lease {
+            for (_, kind) in s.inflight.values() {
+                if let ReqKind::Write { seq, .. } = kind
+                    && let Some(w) = self.writes.get_mut(seq)
+                {
+                    w.acked.insert(n);
+                }
+            }
+        }
         for (_, kind) in s.inflight.into_values().rev() {
             if let ReqKind::Copy { .. } | ReqKind::Discard { .. } = kind {
                 self.release_bulk();
@@ -2739,11 +2779,12 @@ impl<P: Clone + Debug> Target<P> {
             .moving
             .filter(|(_, to)| c.replicas.contains(to))
             .map(|(from, _)| from);
-        let Some(member) =
-            c.replicas.iter().copied().find(|n| {
-                !c.isr.contains(n) && Some(*n) != leaving && self.session_of(*n).is_some()
-            })
-        else {
+        let Some(member) = c.replicas.iter().copied().find(|n| {
+            !c.isr.contains(n)
+                && Some(*n) != leaving
+                && self.session_of(*n).is_some()
+                && !self.is_withheld(*n, i as ChunkIdx)
+        }) else {
             return;
         };
         let Some(from) = self.source(i, Some(member)) else {
@@ -2987,7 +3028,10 @@ impl<P: Clone + Debug> Target<P> {
                 }
                 let c = &mut self.chunks[i];
                 c.removing.remove(&r);
-                if during_io {
+                // A move's destination may have no copy (its grant allows it to create an empty
+                // one), so nothing recorded about it is trusted: it is copied in full.
+                let destination = c.moving.is_some_and(|(_, to)| to == r);
+                if during_io && !destination {
                     c.dirty.insert(r, std::mem::take(&mut d));
                 }
             }
@@ -3136,223 +3180,6 @@ impl<P: Clone + Debug> Target<P> {
                 })
                 .collect(),
         })
-    }
-}
-
-/// Identity-aware target rules used by the ordinary identity simulator. The existing
-/// node-id target remains the cluster simulator's machine until adapters switch Hellos.
-#[derive(Debug, Clone)]
-pub struct IdentityTarget {
-    pub vol: VolumeId,
-    pub epoch: Epoch,
-    pub first_epoch: Epoch,
-    pub node: NodeId,
-    pub local: ReplicaRef,
-    earned: BTreeMap<ChunkIdx, BTreeSet<ReplicaRef>>,
-    pending: BTreeMap<ChunkIdx, u32>,
-    sessions: BTreeMap<ReplicaRef, SessionRef>,
-    acks: BTreeMap<(ChunkIdx, u64), (ReplicaRef, SessionRef)>,
-    leases: BTreeMap<ReplicaRef, SessionRef>,
-    reconstruction: BTreeMap<ChunkIdx, Reconstruction>,
-    frontier: BTreeMap<ChunkIdx, CompletionFrontier>,
-    #[cfg(test)]
-    pub bugs: Bugs,
-}
-
-#[derive(Debug, Clone)]
-struct Reconstruction {
-    copied: BTreeSet<u32>,
-    holes: BTreeSet<u32>,
-    required: BTreeSet<u32>,
-    dirty_only: bool,
-}
-
-impl IdentityTarget {
-    pub fn new(
-        node: NodeId,
-        vol: VolumeId,
-        local: ReplicaRef,
-        first_epoch: Epoch,
-        epoch: Epoch,
-    ) -> Self {
-        Self {
-            vol,
-            epoch,
-            first_epoch,
-            node,
-            local,
-            earned: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            acks: BTreeMap::new(),
-            leases: BTreeMap::new(),
-            reconstruction: BTreeMap::new(),
-            frontier: BTreeMap::new(),
-            #[cfg(test)]
-            bugs: Bugs::default(),
-        }
-    }
-
-    pub fn set_earned(&mut self, chunk: ChunkIdx, refs: BTreeSet<ReplicaRef>) {
-        self.earned.insert(chunk, refs);
-    }
-
-    pub fn set_pending(&mut self, chunk: ChunkIdx, count: u32) {
-        self.pending.insert(chunk, count);
-    }
-
-    pub fn open_session(&mut self, r: ReplicaRef, session: SessionRef) {
-        self.sessions.insert(r, session);
-        self.leases.insert(r, session);
-    }
-
-    pub fn close_session(&mut self, r: ReplicaRef) {
-        self.sessions.remove(&r);
-        self.leases.remove(&r);
-    }
-
-    fn pending_blocked(&self, chunk: ChunkIdx) -> bool {
-        #[cfg(test)]
-        if self.bugs.admit_pending_io {
-            return false;
-        }
-        self.pending.get(&chunk).copied().unwrap_or(0) > 0
-    }
-
-    fn earned_source(&self, chunk: ChunkIdx, candidate: ReplicaRef) -> bool {
-        #[cfg(test)]
-        if self.bugs.promote_blank_source {
-            return true;
-        }
-        self.earned
-            .get(&chunk)
-            .is_some_and(|refs| refs.contains(&candidate))
-            && self.sessions.contains_key(&candidate)
-    }
-
-    /// Client I/O and repair sources require earned membership and an empty pending set.
-    pub fn source(&self, chunk: ChunkIdx) -> Option<ReplicaRef> {
-        if self.pending_blocked(chunk) {
-            return None;
-        }
-        let refs = self.earned.get(&chunk)?;
-        if refs.contains(&self.local) && self.sessions.contains_key(&self.local) {
-            return Some(self.local);
-        }
-        refs.iter().copied().find(|r| self.earned_source(chunk, *r))
-    }
-
-    pub fn admit_client(&self, chunk: ChunkIdx) -> bool {
-        self.source(chunk).is_some()
-    }
-
-    pub fn record_write(&mut self, chunk: ChunkIdx, seq: u64, r: ReplicaRef, session: SessionRef) {
-        self.acks.insert((chunk, seq), (r, session));
-    }
-
-    /// Credits an acknowledgement only for the exact pending ref and session.
-    pub fn credit_ack(
-        &self,
-        chunk: ChunkIdx,
-        seq: u64,
-        r: ReplicaRef,
-        session: SessionRef,
-    ) -> bool {
-        #[cfg(test)]
-        if self.bugs.transfer_old_ack_lease {
-            return self.acks.contains_key(&(chunk, seq));
-        }
-        self.acks.get(&(chunk, seq)) == Some(&(r, session))
-            && self.sessions.get(&r) == Some(&session)
-            && self
-                .earned
-                .get(&chunk)
-                .is_some_and(|refs| refs.contains(&r))
-    }
-
-    pub fn credit_lease(&self, r: ReplicaRef, session: SessionRef) -> bool {
-        #[cfg(test)]
-        if self.bugs.transfer_old_ack_lease {
-            return self.leases.contains_key(&r) || !self.leases.is_empty();
-        }
-        self.leases.get(&r) == Some(&session) && self.sessions.get(&r) == Some(&session)
-    }
-
-    pub fn begin_replacement(
-        &mut self,
-        chunk: ChunkIdx,
-        source: ReplicaRef,
-        required: BTreeSet<u32>,
-        frontier: CompletionFrontier,
-    ) -> Result<(), &'static str> {
-        if !self.earned_source(chunk, source) {
-            return Err("source");
-        }
-        #[cfg(test)]
-        let dirty_only = self.bugs.replacement_dirty_only;
-        #[cfg(not(test))]
-        let dirty_only = false;
-        self.reconstruction.insert(
-            chunk,
-            Reconstruction {
-                copied: BTreeSet::new(),
-                holes: BTreeSet::new(),
-                required,
-                dirty_only,
-            },
-        );
-        self.frontier.insert(chunk, frontier);
-        Ok(())
-    }
-
-    pub fn copy_block(&mut self, chunk: ChunkIdx, block: u32, hole: bool) {
-        if let Some(recon) = self.reconstruction.get_mut(&chunk) {
-            if hole {
-                recon.holes.insert(block);
-            } else {
-                recon.copied.insert(block);
-            }
-        }
-    }
-
-    pub fn reconstruction_complete(&self, chunk: ChunkIdx) -> bool {
-        let Some(recon) = self.reconstruction.get(&chunk) else {
-            return false;
-        };
-        if recon.dirty_only {
-            return !recon.copied.is_empty() || !recon.holes.is_empty();
-        }
-        recon
-            .required
-            .iter()
-            .all(|block| recon.copied.contains(block) || recon.holes.contains(block))
-    }
-
-    pub fn join_frontier(
-        &self,
-        chunk: ChunkIdx,
-        evidence: CompletionFrontier,
-        current: CompletionFrontier,
-    ) -> Result<CompletionFrontier, &'static str> {
-        if !self.reconstruction_complete(chunk) {
-            return Err("incomplete");
-        }
-        #[cfg(test)]
-        if self.bugs.join_stale_frontier {
-            return Ok(evidence);
-        }
-        if evidence != current || self.frontier.get(&chunk) != Some(&current) {
-            return Err("frontier");
-        }
-        Ok(current)
-    }
-
-    pub fn role_allows_source(role: Role) -> bool {
-        role == Role::Member
-    }
-
-    pub fn destination_operation(role: Role, operation: OperationId) -> bool {
-        role.destination() && operation != [0; 16]
     }
 }
 
@@ -5044,6 +4871,45 @@ mod tests {
         }
         b.until("retry destination joined", |b| b.isr().contains(&2));
         assert_eq!(b.replicas[&2].block(VOL, 0, 0), Some(42));
+    }
+
+    /// A write waits on node 1. Node 2 acknowledged it, then lost its store, and a new one takes
+    /// its place: it holds the write once it acknowledges it itself.
+    #[test]
+    fn a_new_store_starts_without_the_lost_ones_acknowledgements() {
+        let mut b = Bench::new(&[1, 2, 3], 1);
+        b.out_of_isr(0, 2);
+        b.until("node 2 back in the ISR", |b| b.isr().contains(&2));
+        b.hold.insert(TARGET, is_write);
+        let op = b.submit(Op::Write {
+            chunk: 0,
+            ext: Extent::new(0, 1),
+            data: vec![42],
+        });
+        assert_eq!((b.held.len(), b.done.get(&op)), (1, None));
+        assert!(b.t.writes.values().any(|w| w.acked.contains(&2)));
+        b.t.chunks[0].joining = Some(2);
+        b.t.require_full_copy(0, 2);
+        assert!(!b.t.writes.values().any(|w| w.acked.contains(&2)));
+        assert_eq!(b.t.chunks[0].joining, None);
+        assert!(!b.t.chunks[0].dirty.contains_key(&2));
+    }
+
+    /// A move's destination that leaves the ISR again is copied in full: its grant would have
+    /// it create an empty copy if it had none.
+    #[test]
+    fn a_destination_out_of_the_isr_is_copied_in_full() {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        b.hold_meta_if = Some(drops_node_2);
+        b.request_move(2, 3);
+        b.until("node 3 in the ISR", |b| b.isr().contains(&3));
+        b.hold_meta_if = Some(|_| true);
+        b.out_of_isr(0, 3);
+        let view = b.meta.volume(VOL).unwrap().clone();
+        b.t.apply_view(b.now, &view);
+        assert!(!b.t.chunks[0].isr.contains(&3));
+        assert_eq!(b.t.chunks[0].dirty.get(&3), None, "no partial copy");
     }
 
     /// S11: node 2's replica acknowledges a write that waits on node 1, a move drops it, and

@@ -41,8 +41,9 @@ use flaminio_repl::initialization::{Profile, valid_operation};
 use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
 use flaminio_repl::release::Listed;
+use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
 use flaminio_repl::target::{FastRead, Op, OpResult, Output as TOut, Target};
-use flaminio_repl::types::{Block, NodeId, Role, Timing};
+use flaminio_repl::types::{Block, NodeId, ReplicaRef as CoreRef, Role, Timing};
 use flaminio_store::BlockDevice;
 use smol::channel;
 
@@ -709,13 +710,11 @@ struct TargetRt {
     /// Refresh uses ReadIdentityVolumePage when GetVolume refuses a paged volume.
     paged: bool,
     page: Option<PageAssembly>,
-    /// Exact identity rows. Empty on a pre-activation or test fixture volume.
-    identity_chunks: Vec<pb::ChunkMeta>,
+    /// Exact stores of every chunk. Empty on a pre-activation or test fixture volume.
+    members: Membership,
     identity: bool,
     /// One in-flight ReplaceReplicaStore or replacement drop, owned by the engine.
     replace_busy: bool,
-    /// Replacement operations whose dirty set was already dropped for a full copy.
-    replace_full: BTreeMap<u32, Vec<u8>>,
     size: u64,
     chunk_size: u64,
     replica_count: usize,
@@ -796,37 +795,65 @@ impl TargetRt {
             && self.valid_chunks(&v.chunks)
     }
 
+    /// The exact stores of a chunk record that [`TargetRt::valid_chunks`] accepted.
+    fn row(&mut self, c: &pb::ChunkMeta) -> Row {
+        let refs = |rt: &mut Self, refs: &[pb::ReplicaRef]| {
+            refs.iter().filter_map(|r| rt.exact(r)).collect::<Vec<_>>()
+        };
+        Row {
+            replicas: refs(self, &c.replica_refs),
+            isr: refs(self, &c.isr_refs),
+            version: c.isr_ver,
+            moving: match (&c.moving_from_ref, &c.moving_to_ref) {
+                (Some(from), Some(to)) => {
+                    self.exact(from).zip(self.exact(to)).map(|(from, to)| Move {
+                        from,
+                        to,
+                        operation: c.move_operation.as_slice().try_into().unwrap_or_default(),
+                        replacement: c.move_kind == pb::MoveKind::Replacement as i32,
+                    })
+                }
+                _ => None,
+            },
+            pending_initial: c.initial_pending_refs.len() as u32,
+        }
+    }
+
+    fn exact(&mut self, r: &pb::ReplicaRef) -> Option<CoreRef> {
+        let store = crate::replica::parse_uuid(&r.device_uuid)?;
+        Some(CoreRef::new(self.node_id(&r.node), store))
+    }
+
+    /// Keeps chunks out of the Hellos to the stores that are not assigned them.
+    fn withhold(&mut self, peers: &PeerStores) {
+        for (n, name) in self.nodes.iter().enumerate().filter(|_| self.identity) {
+            let store = peers.get(name).map(|&(store, ..)| store);
+            if let Some(store) = store.filter(|store| *store != [0; 16]) {
+                let n = n as NodeId;
+                self.sm.withhold(n, self.members.withheld(n, store));
+            }
+        }
+    }
+
     /// Retain per-chunk monotonicity when refresh and ISR replies cross in flight.
     fn merge_chunk(&mut self, i: usize, new: &pb::ChunkMeta) {
+        if self.identity {
+            let row = self.row(new);
+            if let Some(node) = self.members.merge(i as u32, row) {
+                self.sm.require_full_copy(i as u32, node);
+            }
+            if let Some(row) = self.members.rows().get(i) {
+                self.view.chunks[i] = row.view();
+            }
+            return;
+        }
         let version = self.view.chunks[i].isr_ver;
-        if new.isr_ver > version {
+        if new.isr_ver >= version {
             let meta = self.chunk_meta(new);
-            self.view.chunks[i] = meta;
-            if i < self.identity_chunks.len() {
-                self.identity_chunks[i] = new.clone();
-            }
-        } else if new.isr_ver == version {
-            // A requested move has no ISR version of its own. It ends only with an ISR change, so
-            // a row without the one held here was read before it.
-            if new.move_operation.is_empty()
-                && self
-                    .identity_chunks
-                    .get(i)
-                    .is_some_and(|row| !row.move_operation.is_empty())
-            {
-                return;
-            }
-            let (_, _, moving_from, moving_to) = chunk_membership(new)
-                .unwrap_or_else(|| (Vec::new(), Vec::new(), String::new(), String::new()));
-            let moving = (!moving_from.is_empty()
-                && new.move_kind != pb::MoveKind::Replacement as i32)
-                .then(|| (self.node_id(&moving_from), self.node_id(&moving_to)));
-            self.view.chunks[i].moving = moving;
-            // Pending initial copies are only ever consumed, so a row with more of them is older.
-            if let Some(row) = self.identity_chunks.get_mut(i)
-                && new.initial_pending_refs.len() <= row.initial_pending_refs.len()
-            {
-                *row = new.clone();
+            if new.isr_ver > version {
+                self.view.chunks[i] = meta;
+            } else {
+                self.view.chunks[i].moving = meta.moving;
             }
         }
     }
@@ -933,25 +960,6 @@ fn apply_page(
     }
 }
 
-fn refs_contain(refs: &[pb::ReplicaRef], node: &str, uuid: &str) -> bool {
-    refs.iter().any(|r| r.node == node && r.device_uuid == uuid)
-}
-
-fn ref_for_node<'a>(
-    refs: &'a [pb::ReplicaRef],
-    node: &str,
-    observed: Option<&str>,
-) -> Option<&'a pb::ReplicaRef> {
-    if let Some(uuid) = observed
-        && let Some(r) = refs
-            .iter()
-            .find(|r| r.node == node && r.device_uuid == uuid)
-    {
-        return Some(r);
-    }
-    refs.iter().find(|r| r.node == node)
-}
-
 fn uuid_text(uuid: [u8; 16]) -> String {
     flaminio_format::Uuid(uuid).to_string()
 }
@@ -962,110 +970,48 @@ fn new_operation() -> Option<Vec<u8>> {
     (op != [0; 16]).then_some(op.to_vec())
 }
 
-fn identity_change_isr(
-    rt: &TargetRt,
-    peers: &BTreeMap<String, ([u8; 16], u64, Option<SocketAddr>)>,
-    volume: &str,
-    epoch: u64,
-    changes: &[flaminio_repl::meta::IsrChange],
-) -> Option<pb::ChangeIsrRequest> {
-    let mut out = Vec::with_capacity(changes.len());
-    for change in changes {
-        let row = rt.identity_chunks.get(change.chunk as usize)?;
-        // Refs of another version may name a store this change was not decided for.
-        if row.isr_ver != change.expected_ver {
-            return None;
-        }
-        let observed = |node: &str| peers.get(node).map(|(u, _, _)| uuid_text(*u));
-        let replacement = row.move_kind == pb::MoveKind::Replacement as i32;
-        let dest = row.moving_to_ref.clone();
-        let joining_dest = replacement
-            && dest.as_ref().is_some_and(|to| {
-                change.new_isr.iter().any(|&n| {
-                    rt.nodes
-                        .get(n as usize)
-                        .is_some_and(|name| name == &to.node)
-                }) && !refs_contain(&row.isr_refs, &to.node, &to.device_uuid)
-            });
-        if joining_dest {
-            let to = dest.as_ref()?;
-            // Target proposes join only after its full resync finishes. Recheck the
-            // current replacement frontier: operation and observed dest UUID.
-            if row.move_operation.len() != 16 {
-                return None;
-            }
-            let observed_uuid = observed(&to.node)?;
-            if observed_uuid != to.device_uuid {
-                return None;
-            }
-        }
-        let mut new_isr_refs = Vec::new();
-        for &n in &change.new_isr {
-            let name = rt.nodes.get(n as usize)?;
-            if joining_dest && dest.as_ref().is_some_and(|to| to.node == *name) {
-                new_isr_refs.push(dest.clone()?);
-                continue;
-            }
-            let obs = observed(name);
-            new_isr_refs.push(
-                ref_for_node(&row.isr_refs, name, obs.as_deref())
-                    .cloned()
-                    .or_else(|| ref_for_node(&row.replica_refs, name, obs.as_deref()).cloned())?,
-            );
-        }
-        let mut change_replicas = change.new_replicas.is_some() || joining_dest;
-        let mut new_replica_refs = Vec::new();
-        if joining_dest {
-            new_replica_refs = row.replica_refs.clone();
-            if let Some(to) = &dest
-                && !refs_contain(&new_replica_refs, &to.node, &to.device_uuid)
-            {
-                new_replica_refs.push(to.clone());
-            }
-        } else if let Some(nodes) = &change.new_replicas {
-            for &n in nodes {
-                let name = rt.nodes.get(n as usize)?;
-                let obs = observed(name);
-                new_replica_refs.push(
-                    ref_for_node(&row.replica_refs, name, obs.as_deref())
-                        .cloned()
-                        .or_else(|| {
-                            row.moving_to_ref
-                                .as_ref()
-                                .filter(|r| r.node == *name)
-                                .cloned()
-                        })
-                        .or_else(|| {
-                            row.moving_from_ref
-                                .as_ref()
-                                .filter(|r| r.node == *name)
-                                .cloned()
-                        })?,
-                );
-            }
-        }
-        if replacement && !joining_dest && change.new_replicas.is_some() {
-            change_replicas = true;
-        }
-        out.push(pb::IsrChange {
-            chunk: change.chunk,
-            expected_ver: change.expected_ver,
-            change_replicas,
-            new_isr_refs,
-            new_replica_refs,
-            expected_move_operation: if row.move_operation.is_empty() {
-                Vec::new()
-            } else {
-                row.move_operation.clone()
-            },
-            ..Default::default()
-        });
+type PeerStores = BTreeMap<String, ([u8; 16], u64, Option<SocketAddr>)>;
+
+/// The store each node of a target last registered, and its generation.
+fn observed<'a>(
+    nodes: &'a [String],
+    peers: &'a PeerStores,
+) -> impl Fn(NodeId) -> Option<([u8; 16], u64)> + 'a {
+    |n| {
+        let (store, generation, _) = peers.get(nodes.get(n as usize)?)?;
+        Some((*store, *generation))
     }
-    Some(pb::ChangeIsrRequest {
-        volume: volume.to_string(),
-        epoch,
-        changes: out,
-    })
+}
+
+/// The role of node `n` in a chunk of a volume without store identities.
+fn view_role(c: &ChunkMeta, n: NodeId) -> Option<Role> {
+    if c.moving.is_some_and(|(_, to)| to == n) {
+        Some(Role::MoveDest)
+    } else if c.isr.contains(&n) {
+        Some(Role::Member)
+    } else {
+        c.replicas.contains(&n).then_some(Role::Rejoin)
+    }
+}
+
+fn change_pb(nodes: &[String], c: Change) -> pb::IsrChange {
+    let refs = |refs: &[CoreRef]| refs.iter().map(|&r| ref_pb(nodes, r)).collect::<Vec<_>>();
+    pb::IsrChange {
+        chunk: c.chunk,
+        expected_ver: c.expected_ver,
+        change_replicas: c.replicas.is_some(),
+        new_isr_refs: refs(&c.isr),
+        new_replica_refs: refs(c.replicas.as_deref().unwrap_or_default()),
+        expected_move_operation: c.operation.map(|op| op.to_vec()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+fn ref_pb(nodes: &[String], r: CoreRef) -> pb::ReplicaRef {
+    pb::ReplicaRef {
+        node: nodes[r.node as usize].clone(),
+        device_uuid: uuid_text(r.store),
+    }
 }
 
 fn valid_store_uuid(uuid: &str) -> bool {
@@ -3719,7 +3665,8 @@ impl<D: BlockDevice> Engine<D> {
                 match answer {
                     Answer::ReplaceReplicaStore(r) if r.applied => {
                         if let Some(row) = r.chunk
-                            && (chunk as usize) < rt.identity_chunks.len()
+                            && (chunk as usize) < rt.members.rows().len()
+                            && rt.valid_chunks(std::slice::from_ref(&row))
                         {
                             rt.merge_chunk(chunk as usize, &row);
                         }
@@ -3799,6 +3746,10 @@ impl<D: BlockDevice> Engine<D> {
                         rt.addrs[i] = n.address.parse().ok();
                     }
                 }
+                if rt.identity {
+                    self.close_stale_role_sessions(now, &volume);
+                    self.drain(now, &volume);
+                }
             }
         }
     }
@@ -3864,8 +3815,8 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         let mut changed = false;
-        for (i, chunk) in rt.identity_chunks.iter().enumerate() {
-            let count = chunk.initial_pending_refs.len() as u32;
+        for (i, chunk) in rt.members.rows().iter().enumerate() {
+            let count = chunk.pending_initial;
             if rt.sm.pending_initial(i as u32) != count {
                 changed = true;
             }
@@ -4014,7 +3965,7 @@ impl<D: BlockDevice> Engine<D> {
                 sm.set_pending_initial(i as u32, chunk.initial_pending_refs.len() as u32);
             }
         }
-        Ok(TargetRt {
+        let mut rt = TargetRt {
             sm,
             view,
             generation: a.generation,
@@ -4024,14 +3975,9 @@ impl<D: BlockDevice> Engine<D> {
             legacy_incarnation: claims.legacy_incarnation,
             paged: v.paged_legacy,
             page: None,
-            identity_chunks: if identity {
-                v.chunks.clone()
-            } else {
-                Vec::new()
-            },
+            members: Membership::default(),
             identity,
             replace_busy: false,
-            replace_full: BTreeMap::new(),
             size: v.size_bytes,
             chunk_size: v.chunk_bytes,
             replica_count: v.replicas as usize,
@@ -4043,7 +3989,13 @@ impl<D: BlockDevice> Engine<D> {
             subs: BTreeMap::new(),
             reads: BTreeMap::new(),
             deposed_reported: false,
-        })
+        };
+        if identity {
+            let rows = v.chunks.iter().map(|c| rt.row(c)).collect();
+            rt.members = Membership::new(rows);
+            rt.withhold(&self.peer_stores);
+        }
+        Ok(rt)
     }
 
     fn submit(&mut self, now: Instant, volume: &str, generation: u64, op: u64, io: Io) {
@@ -4241,14 +4193,20 @@ impl<D: BlockDevice> Engine<D> {
                             isr.join("+")
                         );
                     }
+                    let mut chunks = chunks;
                     let call = if rt.identity {
-                        let peers = self.peer_stores.clone();
-                        let Some(rt) = self.targets.get(volume) else {
+                        let stores = observed(&rt.nodes, &self.peer_stores);
+                        let named = rt
+                            .members
+                            .name_changes(&changes, |n| stores(n).map(|(store, _)| store));
+                        if named.is_empty() {
                             continue;
-                        };
-                        match identity_change_isr(rt, &peers, volume, epoch, &changes) {
-                            Some(call) => call,
-                            None => continue,
+                        }
+                        chunks = named.iter().map(|c| c.chunk).collect();
+                        pb::ChangeIsrRequest {
+                            volume: volume.to_string(),
+                            epoch,
+                            changes: named.into_iter().map(|c| change_pb(&rt.nodes, c)).collect(),
                         }
                     } else {
                         pb::ChangeIsrRequest {
@@ -4285,7 +4243,7 @@ impl<D: BlockDevice> Engine<D> {
                 TOut::Done { op: sub, result } => self.sub_done(volume, sub, result),
             }
         }
-        self.drive_replacement(now, volume);
+        self.drive_replacement(volume);
         self.fail_store_targets();
         let deposed = self.targets.get(volume).and_then(|rt| {
             (rt.sm.is_deposed() && !rt.deposed_reported).then(|| {
@@ -4769,36 +4727,16 @@ impl<D: BlockDevice> Engine<D> {
     }
 
     fn roles_for(rt: &TargetRt, node: NodeId) -> BTreeMap<u32, Role> {
-        let mut roles = BTreeMap::new();
-        let name = rt
-            .nodes
-            .get(node as usize)
-            .map(String::as_str)
-            .unwrap_or("");
-        for (i, chunk) in rt.view.chunks.iter().enumerate() {
-            let replacement = rt.identity_chunks.get(i).is_some_and(|c| {
-                c.move_kind == pb::MoveKind::Replacement as i32
-                    && c.moving_to_ref.as_ref().is_some_and(|r| r.node == name)
-                    && !c.isr_refs.iter().any(|r| {
-                        c.moving_to_ref
-                            .as_ref()
-                            .is_some_and(|to| r.node == to.node && r.device_uuid == to.device_uuid)
-                    })
-            });
-            let role = if replacement {
-                Role::ReplacementDest
-            } else if chunk.moving.is_some_and(|(_, to)| to == node) {
-                Role::MoveDest
-            } else if chunk.isr.contains(&node) {
-                Role::Member
-            } else if chunk.replicas.contains(&node) {
-                Role::Rejoin
-            } else {
-                continue;
-            };
-            roles.insert(i as u32, role);
-        }
-        roles
+        (0..rt.view.chunks.len())
+            .filter(|&i| !rt.sm.is_withheld(node, i as u32))
+            .filter_map(|i| {
+                let role = match rt.members.rows().get(i) {
+                    Some(row) => row.role(node),
+                    None => view_role(&rt.view.chunks[i], node),
+                };
+                Some((i as u32, role?))
+            })
+            .collect()
     }
 
     /// Cached grants are immutable. A membership or move that changes a session's roles
@@ -4808,9 +4746,10 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         let us = sample.elapsed_us();
-        let Some(rt) = self.targets.get(volume) else {
+        let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
+        rt.withhold(&self.peer_stores);
         let stale: Vec<(NodeId, Sess)> = rt
             .sessions
             .iter()
@@ -4840,165 +4779,76 @@ impl<D: BlockDevice> Engine<D> {
 
     /// After ordinary ISR removal, replace a lost store UUID and reconstruct the current
     /// frontier before join. Snapshot and root profiles refuse at ReplaceReplicaStore.
-    fn drive_replacement(&mut self, now: Instant, volume: &str) {
-        let Some(rt) = self.targets.get(volume) else {
+    fn drive_replacement(&mut self, volume: &str) {
+        let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
         if !rt.identity || rt.replace_busy || rt.sm.is_deposed() {
             return;
         }
-        let generation = rt.generation;
-        let epoch = rt.view.epoch;
-        let first_epoch = rt.first_epoch;
-        let lid = if first_epoch == 0 {
-            rt.legacy_incarnation.to_vec()
-        } else {
-            Vec::new()
+        let stores = observed(&rt.nodes, &self.peer_stores);
+        let Some(step) = rt.members.next_step(rt.view.min_isr, stores) else {
+            return;
         };
-        let min_isr = rt.view.min_isr;
-        let nodes = rt.nodes.clone();
-        let chunks = rt.identity_chunks.clone();
-        let peers = self.peer_stores.clone();
-
-        // Drop the old ref only after the new ref has joined.
-        let mut drop_chunks = Vec::new();
-        let mut drop_changes = Vec::new();
-        for (i, row) in chunks.iter().enumerate() {
-            if row.move_kind != pb::MoveKind::Replacement as i32 {
-                continue;
-            }
-            let (Some(from), Some(to)) = (&row.moving_from_ref, &row.moving_to_ref) else {
-                continue;
-            };
-            if refs_contain(&row.isr_refs, &to.node, &to.device_uuid)
-                && refs_contain(&row.replica_refs, &from.node, &from.device_uuid)
-            {
-                drop_chunks.push(i as u32);
-                drop_changes.push(pb::IsrChange {
-                    chunk: i as u32,
-                    expected_ver: row.isr_ver,
-                    change_replicas: true,
-                    new_isr_refs: row.isr_refs.clone(),
-                    new_replica_refs: row
-                        .replica_refs
-                        .iter()
-                        .filter(|r| !(r.node == from.node && r.device_uuid == from.device_uuid))
-                        .cloned()
-                        .collect(),
-                    expected_move_operation: row.move_operation.clone(),
-                    ..Default::default()
-                });
-            }
-        }
-        if !drop_changes.is_empty() && drop_changes.len() <= MAX_CHANGES_PER_REQUEST {
-            if let Some(rt) = self.targets.get_mut(volume) {
-                rt.replace_busy = true;
-            }
-            self.meta_call(
+        let (generation, epoch) = (rt.generation, rt.view.epoch);
+        let volume = volume.to_string();
+        let (call, wait) = match step {
+            Step::Drop(changes) => (
                 Call::ChangeIsr(pb::ChangeIsrRequest {
-                    volume: volume.to_string(),
+                    volume: volume.clone(),
                     epoch,
-                    changes: drop_changes,
+                    changes: (changes.iter().cloned())
+                        .map(|c| change_pb(&rt.nodes, c))
+                        .collect(),
                 }),
                 MetaWait::ReplaceDrop {
-                    volume: volume.to_string(),
+                    volume,
                     generation,
-                    chunks: drop_chunks,
+                    chunks: changes.iter().map(|c| c.chunk).collect(),
                 },
-            );
-            return;
-        }
-
-        // Drop recorded full-copy marks once the replacement operation is gone.
-        if let Some(rt) = self.targets.get_mut(volume) {
-            rt.replace_full.retain(|chunk, op| {
-                chunks.get(*chunk as usize).is_some_and(|row| {
-                    row.move_kind == pb::MoveKind::Replacement as i32 && row.move_operation == *op
-                })
-            });
-        }
-
-        // A replacement destination is a new store. Copy the whole current chunk once,
-        // including holes and live writes, never the dirty set left by the old UUID.
-        for (i, row) in chunks.iter().enumerate() {
-            if row.move_kind != pb::MoveKind::Replacement as i32 {
-                continue;
-            }
-            let Some(to) = &row.moving_to_ref else {
-                continue;
-            };
-            let Some(node) = nodes.iter().position(|n| n == &to.node) else {
-                continue;
-            };
-            if row.move_operation.len() != 16 {
-                continue;
-            }
-            let Some(rt) = self.targets.get_mut(volume) else {
-                return;
-            };
-            if rt.replace_full.get(&(i as u32)) == Some(&row.move_operation) {
-                continue;
-            }
-            rt.sm.require_full_copy(i as u32, node as NodeId);
-            rt.replace_full.insert(i as u32, row.move_operation.clone());
-        }
-
-        // Start replacement only after the old ref is out of the ISR.
-        for (i, row) in chunks.iter().enumerate() {
-            if !row.initial_pending_refs.is_empty()
-                || row.moving_to_ref.is_some()
-                || row.isr_refs.len() < min_isr
-            {
-                continue;
-            }
-            for old in &row.replica_refs {
-                if refs_contain(&row.isr_refs, &old.node, &old.device_uuid) {
-                    continue;
-                }
-                let Some((uuid, generation_now, _)) = peers.get(&old.node).copied() else {
-                    continue;
-                };
-                let new_uuid = uuid_text(uuid);
-                if new_uuid == old.device_uuid || generation_now == 0 {
-                    continue;
-                }
+            ),
+            Step::Start {
+                chunk,
+                expected_ver,
+                old,
+                new,
+                generation: store_generation,
+            } => {
                 let Some(operation) = new_operation() else {
                     return;
                 };
-                if let Some(rt) = self.targets.get_mut(volume) {
-                    rt.replace_busy = true;
-                }
+                let old = ref_pb(&rt.nodes, old);
                 eprintln!(
-                    "flaminio-node: {volume}: replacing store {} of {} chunk {i}",
+                    "flaminio-node: {volume}: replacing store {} of {} chunk {chunk}",
                     old.device_uuid, old.node
                 );
-                self.meta_call(
+                (
                     Call::ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest {
-                        volume: volume.to_string(),
-                        first_epoch,
+                        volume: volume.clone(),
+                        first_epoch: rt.first_epoch,
                         epoch,
-                        chunk: i as u32,
-                        expected_ver: row.isr_ver,
-                        old_ref: Some(old.clone()),
-                        new_ref: Some(pb::ReplicaRef {
-                            node: old.node.clone(),
-                            device_uuid: new_uuid,
-                        }),
-                        expected_store_generation: generation_now,
+                        chunk,
+                        expected_ver,
+                        old_ref: Some(old),
+                        new_ref: Some(ref_pb(&rt.nodes, new)),
+                        expected_store_generation: store_generation,
                         operation,
-                        legacy_incarnation: lid.clone(),
+                        legacy_incarnation: if rt.first_epoch == 0 {
+                            rt.legacy_incarnation.to_vec()
+                        } else {
+                            Vec::new()
+                        },
                     }),
                     MetaWait::Replace {
-                        volume: volume.to_string(),
+                        volume,
                         generation,
-                        chunk: i as u32,
+                        chunk,
                     },
-                );
-                let _ = now;
-                return;
+                )
             }
-        }
-        let _ = now;
+        };
+        rt.replace_busy = true;
+        self.meta_call(call, wait);
     }
 
     fn retry_hello(&mut self, now: Instant, volume: &str, node: NodeId) {
@@ -5945,6 +5795,22 @@ mod metadata_tests {
         earned: BTreeSet<u32>,
     }
 
+    fn store_of(node: &str, uuid: u8) -> pb::ReplicaRef {
+        pb::ReplicaRef {
+            node: node.into(),
+            device_uuid: Uuid([uuid; 16]).to_string(),
+        }
+    }
+
+    /// Requests the replacement of fl-b's store.
+    fn replacing(mut row: pb::ChunkMeta) -> pb::ChunkMeta {
+        row.move_kind = pb::MoveKind::Replacement as i32;
+        row.move_operation = vec![7; 16];
+        row.moving_from_ref = Some(store_of("fl-b", 81));
+        row.moving_to_ref = Some(store_of("fl-b", 91));
+        row
+    }
+
     impl Fixture {
         fn new(generation: u64) -> Self {
             let timing = Timing {
@@ -6108,10 +5974,9 @@ mod metadata_tests {
                     subs: BTreeMap::new(),
                     reads: BTreeMap::new(),
                     deposed_reported: false,
-                    identity_chunks: Vec::new(),
+                    members: Membership::default(),
                     identity: false,
                     replace_busy: false,
-                    replace_full: BTreeMap::new(),
                 },
             );
             engine.meta_waits.insert(
@@ -6163,6 +6028,22 @@ mod metadata_tests {
                 clock,
                 earned: BTreeSet::new(),
             }
+        }
+
+        /// Makes "v" an identity volume, its rows naming the stores of [`Fixture::new`].
+        fn identity(&mut self) {
+            for c in &mut self.volume.chunks {
+                c.identity_schema = 2;
+                c.replica_refs = c.replicas.drain(..).map(|n| store_of(&n, 81)).collect();
+                c.isr_refs = c.isr.drain(..).map(|n| store_of(&n, 81)).collect();
+            }
+            self.volume.identity_schema = 2;
+            self.volume.first_epoch = 1;
+            let rows = self.volume.chunks.clone();
+            let rt = self.engine.targets.get_mut("v").unwrap();
+            rt.identity = true;
+            let rows = rows.iter().map(|c| rt.row(c)).collect();
+            rt.members = Membership::new(rows);
         }
 
         fn answer(&mut self, id: u64, answer: Answer) {
@@ -8029,11 +7910,14 @@ mod metadata_tests {
 
     #[test]
     fn answers_read_before_a_replacement_do_not_undo_it() {
+        let moving = |f: &Fixture| {
+            let row = &f.engine.targets["v"].members.rows()[0];
+            row.moving.map(|m| m.operation)
+        };
         let mut f = Fixture::new(1);
+        f.identity();
         let rt = f.engine.targets.get_mut("v").unwrap();
-        rt.identity = true;
         rt.replace_busy = true;
-        rt.identity_chunks = f.volume.chunks.clone();
         rt.page = Some(PageAssembly {
             header: pb::Volume::default(),
             chunks: vec![f.volume.chunks[0].clone()],
@@ -8043,9 +7927,7 @@ mod metadata_tests {
             first_epoch: 1,
             lid: Vec::new(),
         });
-        let mut row = f.volume.chunks[0].clone();
-        row.move_kind = pb::MoveKind::Replacement as i32;
-        row.move_operation = vec![7; 16];
+        let row = replacing(f.volume.chunks[0].clone());
         f.engine.meta_waits.insert(
             9_001,
             MetaWait::RefreshPage {
@@ -8070,7 +7952,7 @@ mod metadata_tests {
                 ..Default::default()
             }),
         );
-        assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
+        assert_eq!(moving(&f), Some([7; 16]));
         // The refresh in flight is kept: a run of replacements must not hold off every one.
         assert!(f.engine.meta_waits.contains_key(&REFRESH));
         assert!(f.engine.meta_waits.contains_key(&9_001), "paged refresh");
@@ -8084,38 +7966,34 @@ mod metadata_tests {
                 chunks: f.volume.chunks.clone(),
             }),
         );
-        assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
-        let mut older = f.volume.clone();
-        older.identity_schema = 2;
-        older.first_epoch = 1;
+        assert_eq!(moving(&f), Some([7; 16]));
+        let older = f.volume.clone();
         f.refresh(older);
-        assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
+        assert_eq!(moving(&f), Some([7; 16]));
         // The change that ends the replacement has a version of its own.
         let mut done = f.volume.chunks[0].clone();
         done.isr_ver += 1;
         let rt = f.engine.targets.get_mut("v").unwrap();
         rt.merge_chunk(0, &done);
-        assert_eq!(rt.identity_chunks[0], done);
+        assert_eq!(moving(&f), None);
     }
 
     #[test]
     fn row_read_before_a_move_does_not_undo_it() {
         let mut f = Fixture::new(1);
+        f.identity();
         let older = f.volume.chunks[0].clone();
         let mut row = older.clone();
-        row.moving_from = "fl-b".into();
-        row.moving_to = "fl-a".into();
+        row.moving_from_ref = Some(store_of("fl-b", 81));
+        row.moving_to_ref = Some(store_of("fl-c", 93));
         row.move_kind = pb::MoveKind::Move as i32;
         row.move_operation = vec![7; 16];
         let rt = f.engine.targets.get_mut("v").unwrap();
-        rt.identity = true;
-        rt.identity_chunks = f.volume.chunks.clone();
         rt.merge_chunk(0, &row);
-        let moving = rt.view.chunks[0].moving;
-        assert!(moving.is_some());
+        assert_eq!(rt.view.chunks[0].moving, Some((1, 2)));
         rt.merge_chunk(0, &older);
-        assert_eq!(rt.view.chunks[0].moving, moving);
-        assert_eq!(rt.identity_chunks[0], row);
+        assert_eq!(rt.view.chunks[0].moving, Some((1, 2)));
+        assert_eq!(rt.members.rows()[0].view(), rt.view.chunks[0]);
     }
 
     /// Volume "w", with chunks 0 to 2 held here for a session of fl-b.
@@ -8268,10 +8146,8 @@ mod metadata_tests {
                 f.engine.close_stale_role_sessions(Instant::now(), "v");
             }),
             ("initial copies", |f| {
-                let rt = f.engine.targets.get_mut("v").unwrap();
-                rt.identity = true;
-                rt.identity_chunks = f.volume.chunks.clone();
-                rt.identity_chunks[0].initial_pending_refs = vec![pb::ReplicaRef::default()];
+                f.volume.chunks[0].initial_pending_refs = vec![store_of("fl-b", 81)];
+                f.identity();
                 f.engine.refresh_pending_initial(Instant::now(), "v");
             }),
             ("deposed target", |f| {
@@ -8315,29 +8191,24 @@ mod metadata_tests {
     #[test]
     fn stale_refresh_does_not_regress_identity_rows() {
         let mut f = Fixture::new(1);
-        let row = |version, pending: usize| pb::ChunkMeta {
-            isr_ver: version,
-            initial_pending_refs: vec![pb::ReplicaRef::default(); pending],
-            ..f.volume.chunks[0].clone()
+        f.identity();
+        let mut change = |version, pending: usize| {
+            let row = pb::ChunkMeta {
+                isr_ver: version,
+                initial_pending_refs: vec![store_of("fl-b", 81); pending],
+                ..f.volume.chunks[0].clone()
+            };
+            let rt = f.engine.targets.get_mut("v").unwrap();
+            rt.merge_chunk(0, &row);
+            let held = &rt.members.rows()[0];
+            assert_eq!(rt.view.chunks[0].isr_ver, held.version);
+            (held.version, held.pending_initial)
         };
-        let (newer, earned, pending) = (row(5, 0), row(1, 0), row(1, 1));
-        let older = row(0, 1);
-        let rt = f.engine.targets.get_mut("v").unwrap();
-        rt.identity = true;
-        rt.identity_chunks = vec![newer.clone(), earned.clone()];
-        rt.view.chunks[0].isr_ver = 5;
-        rt.view.chunks[1].isr_ver = 1;
-        rt.merge_chunk(0, &older);
-        rt.merge_chunk(1, &pending);
-        assert_eq!(rt.identity_chunks, vec![newer, earned]);
-        // A change decided at another version than the row's names no refs.
-        let change = flaminio_repl::meta::IsrChange {
-            chunk: 0,
-            expected_ver: 4,
-            new_isr: [0].into(),
-            new_replicas: None,
-        };
-        assert!(identity_change_isr(rt, &BTreeMap::new(), "v", 7, &[change]).is_none());
+        assert_eq!(change(1, 1), (1, 1));
+        assert_eq!(change(1, 0), (1, 0));
+        assert_eq!(change(1, 1), (1, 0));
+        assert_eq!(change(5, 0), (5, 0));
+        assert_eq!(change(1, 1), (5, 0));
     }
 
     #[test]
@@ -8479,18 +8350,9 @@ mod metadata_tests {
     fn pending_initial_refresh_rehellos_when_the_count_changes() {
         let mut f = Fixture::new(1);
         {
+            f.volume.chunks[0].initial_pending_refs = vec![store_of("fl-a", 81)];
+            f.identity();
             let rt = f.engine.targets.get_mut("v").unwrap();
-            rt.identity = true;
-            rt.identity_chunks = vec![
-                pb::ChunkMeta {
-                    initial_pending_refs: vec![pb::ReplicaRef {
-                        node: "fl-a".into(),
-                        device_uuid: Uuid([81; 16]).to_string(),
-                    }],
-                    ..Default::default()
-                },
-                pb::ChunkMeta::default(),
-            ];
             rt.sm.set_pending_initial(0, 1);
         }
         f.engine.targets.get_mut("v").unwrap().sessions.insert(
@@ -8503,8 +8365,7 @@ mod metadata_tests {
             },
         );
         let mut v = f.volume.clone();
-        v.identity_schema = 2;
-        v.first_epoch = 1;
+        v.chunks[0].initial_pending_refs.clear();
         f.refresh(v);
         assert_eq!(f.engine.targets["v"].sm.pending_initial(0), 0);
         assert!(
@@ -8513,32 +8374,85 @@ mod metadata_tests {
         );
     }
 
+    /// What the engine sends as a store that held both chunks is replaced: one request at a
+    /// time, the exact stores in each, and the old store dropped only once the new one joined.
     #[test]
-    fn replacement_join_requires_a_full_copy() {
+    fn a_lost_store_is_replaced_chunk_by_chunk() {
         let mut f = Fixture::new(1);
-        {
-            let rt = f.engine.targets.get_mut("v").unwrap();
-            rt.identity = true;
-            rt.identity_chunks = f
-                .volume
-                .chunks
-                .iter()
-                .cloned()
-                .map(|mut c| {
-                    c.move_kind = pb::MoveKind::Replacement as i32;
-                    c.move_operation = vec![7; 16];
-                    c.moving_to_ref = Some(pb::ReplicaRef {
-                        node: "fl-b".into(),
-                        device_uuid: Uuid([81; 16]).to_string(),
-                    });
-                    c
-                })
-                .collect();
+        f.identity();
+        f.engine.peer_stores.insert(
+            "fl-b".into(),
+            ([91; 16], 2, Some("127.0.0.1:1".parse().unwrap())),
+        );
+        let sent = |f: &Fixture| waiting(f, |w| matches!(w, MetaWait::Replace { .. }));
+        f.engine.drive_replacement("v");
+        assert_eq!(sent(&f), None, "the lost store is still in the ISR");
+
+        let mut rows = f.volume.chunks.clone();
+        for row in &mut rows {
+            row.isr_ver = 1;
+            row.isr_refs = vec![store_of("fl-a", 81)];
         }
-        f.engine.drive_replacement(Instant::now(), "v");
-        assert!(
-            f.engine.targets["v"].replace_full.contains_key(&0),
-            "replacement destination must drop dirty state for a full copy"
+        let merge = |f: &mut Fixture, rows: &[pb::ChunkMeta]| {
+            let rt = f.engine.targets.get_mut("v").unwrap();
+            for (i, row) in rows.iter().enumerate() {
+                rt.merge_chunk(i, row);
+            }
+        };
+        merge(&mut f, &rows);
+        for (chunk, row) in rows.iter_mut().enumerate() {
+            f.engine.drive_replacement("v");
+            f.engine.drive_replacement("v");
+            let id = sent(&f).expect("no replacement requested");
+            assert!(matches!(
+                f.engine.meta_waits[&id],
+                MetaWait::Replace { chunk: c, .. } if c as usize == chunk
+            ));
+            *row = replacing(row.clone());
+            f.answer(
+                id,
+                Answer::ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse {
+                    applied: true,
+                    chunk: Some(row.clone()),
+                    ..Default::default()
+                }),
+            );
+        }
+        assert_eq!(sent(&f), None);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        assert_eq!(
+            Engine::<MemDevice>::roles_for(rt, 1),
+            [(0, Role::ReplacementDest), (1, Role::ReplacementDest)].into()
+        );
+
+        for row in &mut rows {
+            row.isr_ver = 2;
+            row.isr_refs.push(store_of("fl-b", 91));
+            row.replica_refs.push(store_of("fl-b", 91));
+        }
+        merge(&mut f, &rows);
+        f.engine.drive_replacement("v");
+        let id = waiting(&f, |w| matches!(w, MetaWait::ReplaceDrop { .. })).expect("no drop");
+        assert!(matches!(
+            &f.engine.meta_waits[&id],
+            MetaWait::ReplaceDrop { chunks, .. } if *chunks == [0, 1]
+        ));
+        let rt = &f.engine.targets["v"];
+        let Some(Step::Drop(drops)) = rt.members.next_step(1, |_| None) else {
+            panic!("no drop");
+        };
+        let sent = change_pb(&rt.nodes, drops[0].clone());
+        assert_eq!(
+            sent,
+            pb::IsrChange {
+                chunk: 0,
+                expected_ver: 2,
+                change_replicas: true,
+                new_isr_refs: vec![store_of("fl-a", 81), store_of("fl-b", 91)],
+                new_replica_refs: vec![store_of("fl-a", 81), store_of("fl-b", 91)],
+                expected_move_operation: vec![7; 16],
+                ..Default::default()
+            }
         );
     }
 }

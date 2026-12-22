@@ -13,9 +13,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::msg::{HelloIdentity, ReplicaGrantProof, SessionAssignment};
+use crate::replacement::{Change, Move, Row};
 use crate::types::{
-    Block, ChunkIdx, CompletionFrontier, Epoch, NodeId, OperationId, Profile, ReplicaRef, Role,
-    StoreGeneration, StoreId, VolumeId,
+    Block, ChunkIdx, Epoch, NodeId, OperationId, Profile, ReplicaRef, Role, StoreGeneration,
+    StoreId, VolumeId,
 };
 
 /// Maximum number of chunk changes accepted by one metadata-service ISR transaction.
@@ -267,6 +268,52 @@ pub struct IdentityChunk {
     pub replacement: bool,
     pub initial_pending: Vec<ReplicaRef>,
     pub initial_operation: OperationId,
+    /// Stores that hold a copy to delete: the sources of ended moves.
+    pub released: Vec<ReplicaRef>,
+    /// The record's revision: every change of it, versioned or not.
+    pub revision: u64,
+}
+
+/// Most stores a chunk releases at once.
+pub const MAX_RELEASED: usize = 2;
+
+impl IdentityChunk {
+    /// The record as the target reads it.
+    pub fn row(&self) -> Row {
+        Row {
+            replicas: self.replica_refs.clone(),
+            isr: self.isr_refs.clone(),
+            version: self.isr_ver,
+            moving: self.moving_from.zip(self.moving_to).map(|(from, to)| Move {
+                from,
+                to,
+                operation: self.move_operation,
+                replacement: self.replacement,
+            }),
+            pending_initial: self.initial_pending.len() as u32,
+        }
+    }
+
+    fn end_move(&mut self) {
+        self.moving_from = None;
+        self.moving_to = None;
+        self.move_operation = [0; 16];
+        self.replacement = false;
+    }
+
+    /// A replica-set change carries out the requested move: it adds the destination, or removes
+    /// the source once the destination is in the new ISR.
+    fn valid_move(&self, replicas: &BTreeSet<ReplicaRef>, isr: &BTreeSet<ReplicaRef>) -> bool {
+        let Some((from, to)) = self.moving_from.zip(self.moving_to) else {
+            return false;
+        };
+        let held: BTreeSet<ReplicaRef> = self.replica_refs.iter().copied().collect();
+        let mut add = held.clone();
+        let adds = add.insert(to);
+        let mut left = held;
+        let removes = left.remove(&from);
+        (adds && *replicas == add) || (removes && isr.contains(&to) && *replicas == left)
+    }
 }
 
 /// Identity volume header used by bootstrap grants and replacement.
@@ -336,6 +383,12 @@ pub struct IdentityBugs {
     pub reissue_consumed_initial: bool,
     pub replace_without_version: bool,
     pub accept_unsupported_profile: bool,
+    /// Apply an ISR change decided at another version, or for another move.
+    pub join_stale_frontier: bool,
+    /// Confirm a release listed before the chunk's record last changed.
+    pub confirm_without_revision: bool,
+    /// Grant a move's destination REJOIN once it is a replica, though it has no copy yet.
+    pub placed_destination_rejoins: bool,
 }
 
 impl IdentityMetadata {
@@ -404,6 +457,8 @@ impl IdentityMetadata {
                 } else {
                     initial_operation
                 },
+                released: Vec::new(),
+                revision: 1,
             })
             .collect();
         self.volumes.insert(
@@ -461,6 +516,10 @@ impl IdentityMetadata {
             && placed;
         #[cfg(not(test))]
         let reissue = false;
+        #[cfg(test)]
+        let rejoins = self.bugs.placed_destination_rejoins;
+        #[cfg(not(test))]
+        let rejoins = false;
         let (role, operation) = if reissue || (pending && c.initial_operation != [0; 16]) {
             if v.first_epoch == 0 {
                 return Err("legacy_initial");
@@ -468,7 +527,7 @@ impl IdentityMetadata {
             (Role::Initial, c.initial_operation)
         } else if in_isr {
             (Role::Member, [0; 16])
-        } else if placed {
+        } else if placed && (c.replacement || c.moving_to != Some(r) || rejoins) {
             (Role::Rejoin, [0; 16])
         } else if c.moving_to == Some(r) {
             (
@@ -611,6 +670,7 @@ impl IdentityMetadata {
             }
             c.initial_pending.retain(|pending| *pending != r);
             c.isr_ver = c.isr_ver.saturating_add(1);
+            c.revision += 1;
             out.push(InitialResult::Applied);
         }
         v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
@@ -618,26 +678,90 @@ impl IdentityMetadata {
         Ok(out)
     }
 
-    pub fn shrink_isr(
+    /// Changes ISRs atomically, under the current epoch and the expected versions. It also carries
+    /// out requested moves. The Go service follows the same table (`isr-identity-vectors.jsonl`).
+    pub fn change_isr(&mut self, vol: VolumeId, epoch: Epoch, changes: &[Change]) -> bool {
+        #[cfg(test)]
+        let stale = self.bugs.join_stale_frontier;
+        #[cfg(not(test))]
+        let stale = false;
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            return false;
+        };
+        if v.epoch != epoch {
+            return false;
+        }
+        let set = |refs: &[ReplicaRef]| refs.iter().copied().collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::new();
+        for change in changes {
+            let Some(c) = v.chunks.get(change.chunk as usize) else {
+                return false;
+            };
+            let isr = set(&change.isr);
+            let current = c.isr_ver == change.expected_ver
+                && change.operation == c.moving_to.map(|_| c.move_operation);
+            if !seen.insert(change.chunk)
+                || !c.initial_pending.is_empty()
+                || !(current || stale)
+                || isr.len() < v.min_isr
+            {
+                return false;
+            }
+            let replicas = match &change.replicas {
+                Some(refs) if !c.valid_move(&set(refs), &isr) => return false,
+                Some(refs) => set(refs),
+                None => set(&c.replica_refs),
+            };
+            if !isr.is_subset(&replicas) {
+                return false;
+            }
+        }
+        for change in changes {
+            let c = &mut v.chunks[change.chunk as usize];
+            c.isr_refs = set(&change.isr).into_iter().collect();
+            c.isr_ver = c.isr_ver.saturating_add(1);
+            c.revision += 1;
+            if let Some(refs) = &change.replicas {
+                if let Some(from) = c.moving_from.filter(|from| !refs.contains(from)) {
+                    c.end_move();
+                    if !c.released.contains(&from) {
+                        c.released.push(from);
+                    }
+                }
+                c.replica_refs = set(refs).into_iter().collect();
+            }
+        }
+        v.replica_gate = v.replica_gate.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// Forgets the release of a copy its store has deleted, if the chunk's record is still the
+    /// one listed.
+    pub fn confirm_release(
         &mut self,
         vol: VolumeId,
         chunk: ChunkIdx,
-        remove: ReplicaRef,
-    ) -> Result<(), &'static str> {
-        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
-        let min_isr = v.min_isr;
-        let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
-        if !c.isr_refs.contains(&remove) {
-            return Ok(());
+        store: ReplicaRef,
+        revision: u64,
+    ) -> bool {
+        #[cfg(test)]
+        let any_revision = self.bugs.confirm_without_revision;
+        #[cfg(not(test))]
+        let any_revision = false;
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            return false;
+        };
+        let Some(c) = v.chunks.get_mut(chunk as usize) else {
+            return false;
+        };
+        if (c.revision != revision && !any_revision) || !c.released.contains(&store) {
+            return false;
         }
-        if c.isr_refs.len() <= min_isr {
-            return Err("minimum");
-        }
-        c.isr_refs.retain(|r| *r != remove);
-        c.isr_ver = c.isr_ver.saturating_add(1);
-        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
-        self.revision = self.revision.saturating_add(1);
-        Ok(())
+        c.released.retain(|r| *r != store);
+        c.revision += 1;
+        v.replica_gate = v.replica_gate.saturating_add(1);
+        true
     }
 
     pub fn replace_store(&mut self, req: ReplaceRequest) -> Result<(), &'static str> {
@@ -679,8 +803,11 @@ impl IdentityMetadata {
         if !c.replica_refs.contains(&old) || c.isr_refs.contains(&old) {
             return Err("old_ref");
         }
-        if c.replica_refs.contains(&new) {
+        if c.replica_refs.contains(&new) || c.released.contains(&new) {
             return Err("new_ref");
+        }
+        if c.released.len() >= MAX_RELEASED {
+            return Err("released");
         }
         if c.isr_refs.len() < v.min_isr {
             return Err("source");
@@ -691,63 +818,10 @@ impl IdentityMetadata {
         c.moving_to = Some(new);
         c.move_operation = operation;
         c.replacement = true;
+        c.revision += 1;
         v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
         self.revision = self.revision.saturating_add(1);
         Ok(())
-    }
-
-    pub fn join_replacement(
-        &mut self,
-        vol: VolumeId,
-        chunk: ChunkIdx,
-        frontier: CompletionFrontier,
-        current: CompletionFrontier,
-    ) -> Result<(), &'static str> {
-        if frontier != current {
-            return Err("frontier");
-        }
-        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
-        if frontier.epoch != v.epoch || frontier.first_epoch != v.first_epoch {
-            return Err("epoch");
-        }
-        let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
-        if c.moving_to != Some(frontier.new_ref) || c.move_operation != frontier.operation {
-            return Err("operation");
-        }
-        if c.isr_ver != frontier.chunk_version {
-            return Err("version");
-        }
-        if !c.replica_refs.contains(&frontier.new_ref) {
-            c.replica_refs.push(frontier.new_ref);
-        }
-        if !c.isr_refs.contains(&frontier.new_ref) {
-            c.isr_refs.push(frontier.new_ref);
-        }
-        c.moving_from = None;
-        c.moving_to = None;
-        c.move_operation = [0; 16];
-        c.replacement = false;
-        c.isr_ver = c.isr_ver.saturating_add(1);
-        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
-        self.revision = self.revision.saturating_add(1);
-        Ok(())
-    }
-
-    pub fn frontier(
-        &self,
-        vol: VolumeId,
-        chunk: ChunkIdx,
-        new_ref: ReplicaRef,
-    ) -> Result<CompletionFrontier, &'static str> {
-        let v = self.volumes.get(&vol).ok_or("volume")?;
-        let c = v.chunks.get(chunk as usize).ok_or("chunk")?;
-        Ok(CompletionFrontier::ordinary(
-            v.first_epoch,
-            v.epoch,
-            new_ref,
-            c.move_operation,
-            c.isr_ver,
-        ))
     }
 
     /// Records a requested move so a pre-move MEMBER session cannot BeginResync.
@@ -761,7 +835,11 @@ impl IdentityMetadata {
     ) -> Result<(), &'static str> {
         let v = self.volumes.get_mut(&vol).ok_or("volume")?;
         let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
-        if !c.replica_refs.contains(&from) || c.replica_refs.contains(&to) || c.moving_to.is_some()
+        if !c.replica_refs.contains(&from)
+            || c.replica_refs.iter().any(|r| r.node == to.node)
+            || c.moving_to.is_some()
+            || c.released.contains(&to)
+            || c.released.len() >= MAX_RELEASED
         {
             return Err("move");
         }
@@ -772,9 +850,7 @@ impl IdentityMetadata {
         c.moving_to = Some(to);
         c.move_operation = operation;
         c.replacement = false;
-        if !c.replica_refs.contains(&to) {
-            c.replica_refs.push(to);
-        }
+        c.revision += 1;
         v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
         self.revision = self.revision.saturating_add(1);
         Ok(())

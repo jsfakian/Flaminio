@@ -136,6 +136,7 @@ proto: ## Regenerate Go code from api/proto (buf and plugins run at pinned versi
 
 meta-vectors: ## Regenerate metadata transition and initialization vectors from the Rust model
 	cd $(DATAPLANE) && $(CARGO) run -q -p flaminio-repl --example meta_vectors > ../meta/testdata/isr-vectors.jsonl
+	cd $(DATAPLANE) && $(CARGO) run -q -p flaminio-repl --example identity_vectors > ../meta/testdata/isr-identity-vectors.jsonl
 	cd $(DATAPLANE) && $(CARGO) run -q -p flaminio-repl --example initialization_vectors > ../meta/testdata/initialization-v1.json
 
 geometry-vectors: ## Check shared volume-geometry admission vectors in Go and Rust

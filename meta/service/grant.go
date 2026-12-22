@@ -355,6 +355,10 @@ func assignmentFor(h domain.IdentityHeader, c domain.IdentityChunk, chunk uint32
 			break
 		}
 	}
+	// A move adds its destination to the replica set before the first Hello, so a placed one may
+	// have no copy yet. Its target copies the whole chunk to it whenever it is out of the ISR. A
+	// replacement places the new store only as it joins: placed, it has a copy.
+	destination := c.MovingToRef != nil && *c.MovingToRef == ref
 	switch {
 	case pending && c.InitialOperation != "":
 		if h.FirstEpoch == 0 {
@@ -364,9 +368,9 @@ func assignmentFor(h domain.IdentityHeader, c domain.IdentityChunk, chunk uint32
 		row.Operation = mustHex(c.InitialOperation)
 	case inISR:
 		row.Role = metav1.Role_ROLE_MEMBER
-	case placed:
+	case placed && !(destination && c.MoveKind == domain.MoveKindMove):
 		row.Role = metav1.Role_ROLE_REJOIN
-	case c.MovingToRef != nil && *c.MovingToRef == ref:
+	case destination:
 		if c.MoveKind == domain.MoveKindReplacement {
 			row.Role = metav1.Role_ROLE_REPLACEMENT_DEST
 		} else {

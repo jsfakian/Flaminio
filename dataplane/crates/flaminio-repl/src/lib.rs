@@ -24,6 +24,7 @@ pub mod initialization;
 pub mod meta;
 pub mod msg;
 pub mod release;
+pub mod replacement;
 pub mod replica;
 pub mod sim;
 pub mod target;

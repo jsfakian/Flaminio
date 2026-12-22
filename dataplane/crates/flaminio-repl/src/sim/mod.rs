@@ -29,6 +29,8 @@ pub mod lease_clock;
 mod permanent_delete;
 pub mod placement_admission;
 pub mod process_handoff;
+#[cfg(test)]
+mod replacement;
 pub mod run_marks;
 
 use std::cmp::Reverse;
