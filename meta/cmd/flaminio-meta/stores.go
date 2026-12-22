@@ -93,7 +93,7 @@ func readChunksOnce(ctx context.Context, c metav1.MetadataServiceClient, id stri
 	r := &metav1.ReadIdentityVolumePageRequest{Volume: id, Limit: 128}
 	for {
 		page, pageErr := c.ReadIdentityVolumePage(ctx, r)
-		if pageErr != nil && len(chunks) == 0 {
+		if pageErr != nil && len(chunks) == 0 && status.Code(pageErr) != codes.Aborted {
 			return nil, err
 		}
 		if pageErr != nil {

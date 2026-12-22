@@ -307,6 +307,32 @@ to delete a copy in use, to bypass authorization, or for an empty store to becom
 New simulator mutants: `catches_new_store_stands_for_lost`, `catches_refused_first`,
 `catches_keep_lost_joiner`. The fixes of this round have not been reviewed.
 
+### Round 8
+
+Reviewed `b217f72..acaf47e`: the round 7 fixes, and the tests the conformance check asked for. Code
+review: needs_fix (2 Medium, 3 Low, 1 Nit). Security review: needs_fix (2 Medium, 1 Low). All fixed:
+
+- **R8-C-1 (Medium)** an unreachable member that failed first could leave the ISR before one whose
+  store is lost, and with it the only copy. `member_failed` now removes the lost store in its
+  place, and an ISR of lost stores alone is never asked for. Scenario
+  `loss_beside_an_unreachable_member`, bug `remove_lost_like_others`.
+- **R8-S-1 (Medium)** a chunk with initial copies pending had the service refuse the ISR changes of
+  every chunk in its request. The target leaves it out. Scenario `failure_beside_missing_copies`,
+  bug `admit_pending_io`.
+- **R8-S-2 (Medium), R8-S-3 (Low)** an old store put back during its replacement stopped the chunk's
+  ISR changes, or could stand for the new one. It is withheld. Scenario `old_store_returns`, bug
+  `old_store_stands`.
+- **R8-C-2 (Medium)** guards without a test. Each guard of a lost store was removed in turn, in a
+  copy: 13 mutations, each now fails a test.
+- **R8-C-3 (Low)** `Settle` went to a joiner whose store was lost. **R8-C-4 (Low)**
+  `flaminio-meta stores` did not start again when the first page was refused. **R8-C-5 (Low)**
+  refused chunks of low index could take every turn. **R8-C-6 (Nit)** budgets.md's ConfirmRelease
+  row.
+
+Not changed: a refused ISR change is made again without a pause (R8-S-1's last suggestion). Its
+answer carries the current rows, so the next request differs, and the one known refusal that
+repeats is no longer sent.
+
 ## Conformance
 
 Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:

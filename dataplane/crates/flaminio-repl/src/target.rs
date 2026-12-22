@@ -115,6 +115,8 @@ pub struct Bugs {
     pub join_for_lost_store: bool,
     /// Let a node's new store stand for the lost one that a chunk's ISR names.
     pub new_store_stands_for_lost: bool,
+    /// Remove failed members in the order they failed, whether or not their store is lost.
+    pub remove_lost_like_others: bool,
     /// Go on asking for the join of a store that was lost since.
     pub keep_lost_joiner: bool,
     /// Credit a member with the writes its previous session left unanswered.
@@ -1626,14 +1628,47 @@ impl<P: Clone + Debug> Target<P> {
 
     /// An ISR member failed. Remove it if the ISR stays at or above the minimum; otherwise
     /// writes wait for it to come back (spec §4 step 4).
+    ///
+    /// Members whose store is lost go first, in place of a removal already decided if need be:
+    /// the others may come back with the only copy left.
     fn member_failed(&mut self, i: usize, n: NodeId) {
-        let min = self.min_isr;
-        let c = &mut self.chunks[i];
+        let c = &self.chunks[i];
         if c.phase == Phase::Fencing || c.removing.contains(&n) {
             return;
         }
-        if c.isr.len() - c.removing.len() > min {
-            c.removing.insert(n);
+        #[cfg(test)]
+        if self.bugs.remove_lost_like_others {
+            if c.isr.len() - c.removing.len() > self.min_isr {
+                self.chunks[i].removing.insert(n);
+            }
+            return;
+        }
+        self.chunks[i].removing.insert(n);
+        self.trim_removals(i, Some(n));
+    }
+
+    /// Takes back removals of chunk `i` until the members left are as many as the minimum and
+    /// one of them still has its store: `last` first, then the highest node, and lost stores
+    /// only when no other is left. Writes wait for a member that cannot be removed (spec §4);
+    /// it is proposed again, if still failed, once that is possible.
+    fn trim_removals(&mut self, i: usize, last: Option<NodeId>) {
+        loop {
+            let c = &self.chunks[i];
+            let mut left = c.isr.difference(&c.removing).peekable();
+            let intact = left.peek().is_none() || left.any(|&n| !self.lost(i, n));
+            let enough = c.isr.len() - c.removing.len() >= self.min_isr.min(c.isr.len());
+            if enough && intact {
+                return;
+            }
+            let back = c
+                .removing
+                .iter()
+                .copied()
+                .max_by_key(|&n| (!self.lost(i, n), Some(n) == last, n));
+            let Some(n) = back else {
+                return;
+            };
+            self.chunks[i].removing.remove(&n);
         }
     }
 
@@ -2672,14 +2707,10 @@ impl<P: Clone + Debug> Target<P> {
         };
         {
             // ISR members without a session have failed. A Hello still in flight is not a
-            // failure: identity role changes close the old session and Hello again. Lost
-            // stores go first: the minimum may not allow every removal, and only the others
-            // can come back.
+            // failure: identity role changes close the old session and Hello again.
             let failed = |n: &NodeId| self.lost(i, *n) || !self.session_held(*n);
             if self.chunks[i].phase != Phase::Fencing && self.chunks[i].isr.iter().any(failed) {
-                let mut gone: Vec<NodeId> =
-                    self.chunks[i].isr.iter().copied().filter(failed).collect();
-                gone.sort_by_key(|&n| !self.lost(i, n));
+                let gone: Vec<NodeId> = self.chunks[i].isr.iter().copied().filter(failed).collect();
                 for n in gone {
                     self.member_failed(i, n);
                 }
@@ -2906,7 +2937,10 @@ impl<P: Clone + Debug> Target<P> {
                 }
             }
         }
-        if !self.chunks.iter().any(Chunk::change_pending) {
+        // The service refuses a request that names a chunk whose initial copies are pending, and
+        // with it the changes of every other chunk.
+        let ready = |i: usize, c: &Chunk| c.change_pending() && !self.pending_blocked(i);
+        if !self.chunks.iter().enumerate().any(|(i, c)| ready(i, c)) {
             return;
         }
         #[cfg(test)]
@@ -2925,7 +2959,7 @@ impl<P: Clone + Debug> Target<P> {
         let changes: Vec<IsrChange> = (0..count)
             .map(|offset| (self.next_meta_chunk + offset) % count)
             .map(|i| (i, &self.chunks[i]))
-            .filter(|(_, c)| c.change_pending())
+            .filter(|(i, c)| ready(*i, c))
             .take(batch_limit)
             .map(|(i, c)| {
                 let mut new_isr: BTreeSet<NodeId> =
@@ -3095,21 +3129,14 @@ impl<P: Clone + Debug> Target<P> {
             let isr = c.isr.clone();
             c.removing.retain(|n| isr.contains(n));
             // A move's drop may have shrunk the ISR under removals decided against the larger
-            // one: keep only as many as the minimum allows. Writes wait for the others, as
-            // for any member that cannot be removed (spec §4); they are proposed again if
-            // still failed once that is possible.
-            while c.isr.len() - c.removing.len() < self.min_isr.min(c.isr.len()) {
-                let last = *c
-                    .removing
-                    .iter()
-                    .next_back()
-                    .expect("removing is not empty");
-                c.removing.remove(&last);
-            }
+            // one.
+            self.trim_removals(i, None);
+            let c = &mut self.chunks[i];
             if m.replicas != c.replicas {
                 self.adopt_replicas(now, i, &m.replicas);
             }
-            if let Some(j) = joined {
+            // A joiner whose store was lost since has nothing to settle, and its new store no role.
+            if let Some(j) = joined.filter(|&j| !self.lost(i, j)) {
                 // The joiner holds what the ISR holds: its older entries are settled too.
                 let below = self.settled_below(i);
                 self.send(
@@ -6770,5 +6797,165 @@ mod tests {
             apply_isr_batch(&mut b, req, &body);
         }
         panic!("early source-removal mutation was not exposed");
+    }
+
+    /// Node `n` has a new, empty store; the chunk still names the old one.
+    fn lose_store(b: &mut Bench, n: NodeId) {
+        b.deposed_ok = true; // the chunk cannot settle: nothing replaces the store here
+        b.t.withhold(n, [0].into());
+    }
+
+    fn asked(b: &Bench, n: NodeId, f: Pred) -> usize {
+        b.held.iter().filter(|(to, m, _)| *to == n && f(m)).count()
+    }
+
+    #[test]
+    fn a_lost_store_leaves_the_isr_before_an_unreachable_member() {
+        // The replicas with the minimum, and the ISR without the lost store on node 2.
+        let cases: [(&[NodeId], usize, &[NodeId]); 2] =
+            [(&[2, 3], 1, &[3]), (&[2, 3, 4], 2, &[3, 4])];
+        for (replicas, min, left) in cases {
+            for lost_first in [true, false] {
+                let mut b = Bench::new(replicas, min);
+                let now = b.now;
+                b.down.insert(3);
+                if lost_first {
+                    lose_store(&mut b, 2);
+                    b.t.fail_peer(now, 3);
+                } else {
+                    b.t.fail_peer(now, 3);
+                    assert_eq!(b.t.chunks[0].removing, [3].into());
+                    lose_store(&mut b, 2);
+                }
+                b.until("without a member", |b| b.isr().len() < replicas.len());
+                let left = left.iter().copied().collect();
+                assert_eq!(b.isr(), left, "lost first: {lost_first}");
+                // A copy that is needed stays while its node is away.
+                b.advance(5_000 * MS);
+                assert_eq!(b.isr(), left);
+            }
+        }
+    }
+
+    #[test]
+    fn stores_that_are_all_lost_stay_in_the_isr() {
+        let mut b = Bench::new(&[2, 3], 1);
+        lose_store(&mut b, 2);
+        lose_store(&mut b, 3);
+        b.advance(5_000 * MS);
+        assert_eq!(b.isr(), [2, 3].into(), "either may come back");
+    }
+
+    #[test]
+    fn a_trimmed_removal_is_not_the_lost_members() {
+        let mut b = Bench::new(&[2, 3, 4], 1);
+        b.t.withhold(2, [0].into());
+        b.deposed_ok = true;
+        b.t.chunks[0].removing = [2, 3].into();
+        b.t.min_isr = 2;
+        b.t.trim_removals(0, None);
+        assert_eq!(b.t.chunks[0].removing, [2].into());
+    }
+
+    #[test]
+    fn a_new_store_is_not_fenced_for_the_lost_one() {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.hold.insert(2, is_hello);
+        b.restart(1);
+        lose_store(&mut b, 2);
+        b.deliver_from(2);
+        assert!(!b.t.chunks[0].fenced.contains(&2));
+        assert!(!b.serves(0), "the takeover went on without the old store");
+        b.until("serving", |b| b.serves(0));
+        assert_eq!(b.isr(), [1].into());
+    }
+
+    #[test]
+    fn a_fence_of_the_lost_store_does_not_count() {
+        let mut b = Bench::new(&[1, 2, 3], 3);
+        b.hold.insert(3, is_hello);
+        b.restart(1);
+        assert!(b.t.chunks[0].fenced.contains(&2));
+        lose_store(&mut b, 2);
+        b.deliver_from(3);
+        b.advance(10 * MS);
+        assert!(b.t.chunks[0].phase == Phase::Fencing);
+    }
+
+    #[test]
+    fn a_new_store_confirms_no_lease_for_the_lost_one() {
+        for lost in [false, true] {
+            let mut b = Bench::new(&[1, 2], 2);
+            if lost {
+                lose_store(&mut b, 2);
+            }
+            b.advance(100 * MS);
+            let op = b.read(0);
+            assert_eq!(b.done.contains_key(&op), !lost);
+        }
+    }
+
+    #[test]
+    fn a_new_store_is_asked_for_no_digest_or_write_of_the_lost_one() {
+        let mut b = Bench::new(&[1, 2], 2);
+        b.max_digest = 1;
+        b.max_bulk = 1;
+        b.hold.insert(2, is_digest);
+        b.restart(1);
+        assert_eq!(asked(&b, 2, is_digest), 1);
+        lose_store(&mut b, 2);
+        b.deliver_from(2);
+        b.advance(10 * MS);
+        assert_eq!(asked(&b, 2, is_digest), 0);
+
+        let mut b = Bench::new(&[1, 2], 2);
+        b.hold.insert(2, is_write);
+        lose_store(&mut b, 2);
+        let op = b.write_at(0, 0, 7);
+        b.advance(10 * MS);
+        assert_eq!(asked(&b, 2, is_write), 0);
+        assert!(!b.done.contains_key(&op), "acknowledged below the minimum");
+    }
+
+    #[test]
+    fn a_joiner_lost_as_its_join_applies_is_sent_nothing_to_settle() {
+        fn is_settle(m: &ToReplica<Vec<Value>>) -> bool {
+            matches!(m.body, Request::Settle { .. })
+        }
+        for lost in [false, true] {
+            let mut b = Bench::new(&[1, 2], 1);
+            b.out_of_isr(0, 2);
+            b.hold.insert(2, is_settle);
+            b.hold_meta_if = Some(|m| matches!(m, MetaRequest::ChangeIsr { .. }));
+            b.restart(1);
+            b.until("a join is asked for", |b| !b.held_meta.is_empty());
+            let before = asked(&b, 2, is_settle);
+            if lost {
+                lose_store(&mut b, 2);
+            }
+            b.release_meta();
+            assert!(b.isr().contains(&2));
+            assert_eq!(asked(&b, 2, is_settle) > before, !lost);
+        }
+    }
+
+    #[test]
+    fn a_chunk_with_initial_copies_pending_is_left_out_of_isr_changes() {
+        let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+        b.deposed_ok = true;
+        b.hold_meta = true;
+        b.t.set_pending_initial(0, 1);
+        b.down.insert(2);
+        b.t.fail_peer(b.now, 2);
+        b.t.tick(b.now);
+        let changes = b.t.take_output().into_iter().find_map(|o| match o {
+            Output::Meta {
+                body: MetaRequest::ChangeIsr { changes, .. },
+                ..
+            } => Some(changes),
+            _ => None,
+        });
+        let chunks: Vec<_> = changes.expect("a change").iter().map(|c| c.chunk).collect();
+        assert_eq!(chunks, [1]);
     }
 }

@@ -470,12 +470,16 @@ chunk, rechecks that frontier and joins the new ref before dropping the old one.
 - **Withheld chunks.** From the loss of a store until a chunk's replacement begins, its node's new
   store is left out of that chunk's sessions, and serves the node's others. For that chunk the
   node has failed, whatever its session: it is not fenced, confirms no lease, serves no read, and
-  leaves the ISR as soon as the minimum allows, before a member that is only unreachable. So a
-  chunk that cannot be replaced holds up no other, and an empty store never passes for a member.
+  leaves the ISR as soon as the minimum allows, before a member that is only unreachable: the
+  target never asks for an ISR of lost stores alone. So a chunk that cannot be replaced holds up
+  no other, and an empty store never passes for a member. Once a replacement has begun, only its new store will
+  do: the old one, put back, is left out too.
+- **Initial copies pending.** The service refuses every ISR change of such a chunk, and with it
+  the whole request, so the target leaves the chunk out of its requests.
 - **A join of a store lost since** is given up: the target makes the same change without it. Only
   the new version ends the join, as the request that named the store may still be applied.
-- **A refused request** is made again after the next refresh, and other chunks go first. A chunk
-  whose two release slots are full is not asked for.
+- **A refused request** is made again after the next refresh, and the chunks after it go first. A
+  chunk whose two release slots are full is not asked for.
 - **Every copy is full unless its store earned the data.** Dirty sets belong to the store that
   missed the writes. A store that is not in the ISR, and was not removed from it by this target,
   is copied in full, whatever its grant calls it.

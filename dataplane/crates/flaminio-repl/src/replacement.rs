@@ -130,6 +130,8 @@ pub struct Bugs {
     pub hello_names_lost_copies: bool,
     /// Ask again for a refused change at once, ahead of every other chunk's.
     pub refused_first: bool,
+    /// Let the old store stand for the chunk again when it returns during its replacement.
+    pub old_store_stands: bool,
 }
 
 /// Every chunk of a target's volume.
@@ -138,6 +140,9 @@ pub struct Membership {
     rows: Vec<Row>,
     /// Chunks whose last request failed, until [`Membership::retry_refused`].
     refused: BTreeSet<ChunkIdx>,
+    /// Where [`Membership::next_step`] starts: after the last refused chunk, so that many
+    /// refused ones do not take every turn.
+    next: usize,
     #[cfg(test)]
     pub bugs: Bugs,
 }
@@ -147,6 +152,7 @@ impl Membership {
         Self {
             rows,
             refused: BTreeSet::new(),
+            next: 0,
             #[cfg(test)]
             bugs: Bugs::default(),
         }
@@ -179,7 +185,8 @@ impl Membership {
     }
 
     /// The chunks that node `n`, whose store is `store` now, held on a store it lost, and whose
-    /// replacement has not begun ([`crate::target::Target::withhold`]).
+    /// replacement by the current one has not begun ([`crate::target::Target::withhold`]). Once
+    /// a replacement has begun only its new store will do: the old one, back, could join no more.
     pub fn withheld(&self, n: NodeId, store: StoreId) -> BTreeSet<ChunkIdx> {
         #[cfg(test)]
         if self.bugs.hello_names_lost_copies {
@@ -187,9 +194,12 @@ impl Membership {
         }
         let current = ReplicaRef::new(n, store);
         let lost = |row: &Row| {
+            let replacement = row.replacement().filter(|m| m.to.node == n);
+            #[cfg(test)]
+            let replacement = replacement.filter(|_| !self.bugs.old_store_stands);
             row.replicas.iter().any(|r| r.node == n)
-                && !row.replicas.contains(&current)
                 && row.moving.is_none_or(|m| m.to != current)
+                && (replacement.is_some() || !row.replicas.contains(&current))
         };
         (0..)
             .zip(&self.rows)
@@ -302,6 +312,7 @@ impl Membership {
             return;
         }
         self.refused.extend(chunks);
+        self.next = chunks.last().map_or(self.next, |&c| c as usize + 1);
     }
 
     /// The volume was read again: the refused requests may be made again.
@@ -315,8 +326,13 @@ impl Membership {
         min_isr: usize,
         observed: impl Fn(NodeId) -> Option<(StoreId, StoreGeneration)>,
     ) -> Option<Step> {
+        let in_turn = || {
+            let rows = self.rows.iter().enumerate();
+            let start = self.next.min(self.rows.len());
+            rows.clone().skip(start).chain(rows.take(start))
+        };
         let mut drops = Vec::new();
-        for (i, row) in self.rows.iter().enumerate() {
+        for (i, row) in in_turn() {
             let Some(m) = row
                 .replacement()
                 .filter(|_| !self.refused.contains(&(i as ChunkIdx)))
@@ -345,7 +361,7 @@ impl Membership {
             drops.truncate(MAX_CHANGES_PER_REQUEST);
             return Some(Step::Drop(drops));
         }
-        for (i, row) in self.rows.iter().enumerate() {
+        for (i, row) in in_turn() {
             if row.pending_initial > 0
                 || row.moving.is_some()
                 || row.isr.len() < min_isr
@@ -557,5 +573,44 @@ mod tests {
             panic!("nothing dropped");
         };
         assert_eq!(drops.len(), MAX_CHANGES_PER_REQUEST);
+    }
+
+    #[test]
+    fn many_refused_chunks_do_not_take_every_turn() {
+        let lost = row(&[r(0, 0), r(1, 1)], &[r(0, 0)]);
+        let mut m = Membership::new(vec![lost; 5]);
+        let mut asked = Vec::new();
+        // Two requests fit between refreshes.
+        for _ in 0..3 {
+            for _ in 0..2 {
+                let step = m.next_step(1, |n| (n == 1).then_some(([9; 16], 1)));
+                let Some(Step::Start { chunk, .. }) = step else {
+                    panic!("no request");
+                };
+                m.refuse(&[chunk]);
+                asked.push(chunk);
+            }
+            m.retry_refused();
+        }
+        assert_eq!(asked, [0, 1, 2, 3, 4, 0]);
+    }
+
+    #[test]
+    fn only_the_new_store_will_do_once_a_replacement_has_begun() {
+        let withheld = |row: &Row, store: u8| {
+            !Membership::new(vec![row.clone()])
+                .withheld(1, [store; 16])
+                .is_empty()
+        };
+        let lost = row(&[r(0, 0), r(1, 1)], &[r(0, 0)]);
+        assert!(!withheld(&lost, 1) && withheld(&lost, 9));
+        let begun = replacing(lost, r(1, 1), r(1, 9));
+        // Joined, and the old store not dropped yet.
+        let both = row(&[r(0, 0), r(1, 1), r(1, 9)], &[r(0, 0), r(1, 9)]);
+        let joined = replacing(both, r(1, 1), r(1, 9));
+        for row in [begun, joined] {
+            assert!(withheld(&row, 1), "the old store is back");
+            assert!(!withheld(&row, 9));
+        }
     }
 }

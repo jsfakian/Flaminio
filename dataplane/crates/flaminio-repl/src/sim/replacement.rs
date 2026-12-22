@@ -1437,6 +1437,99 @@ pub fn first_copies_missing(seed: u64, bugs: Bugs) -> Result<Report, String> {
     w.run()
 }
 
+/// The initial copies of chunks 0 and 1 stay pending on a node that cannot be reached, and
+/// another node fails. Chunk 2 does not name the first node: it goes on without the other.
+pub fn failure_beside_missing_copies(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::calm(seed, bugs);
+    w.cut.insert(HOLDER);
+    w.run_until(3 * SEC)?;
+    let c = &w.chunks()[2];
+    if !c.initial_pending.is_empty() || c.isr_refs.iter().any(|r| r.node == HOLDER) {
+        return Err(format!("chunk 2 is not apart: {c:?}"));
+    }
+    let target = w.targets.values().next_back().expect("a target").node;
+    let other = c.isr_refs.iter().find(|r| r.node != target);
+    let other = *other.expect("a member");
+    w.cut.insert(other.node);
+    w.break_links(other.node);
+    w.wait("the shrink of chunk 2", |w| !w.in_isr(2, other))?;
+    w.cut.clear();
+    w.run()
+}
+
+/// Of the two members left of chunk 0, one cannot be reached and then the other loses its store,
+/// under a target on a third node. The copy out of reach is the only one: it stays a member.
+pub fn loss_beside_an_unreachable_member(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let isr = w.chunks()[0].isr_refs.clone();
+    let left: Vec<ReplicaRef> = isr.iter().copied().filter(|r| r.node != 0).collect();
+    let alone = Change {
+        chunk: 0,
+        expected_ver: w.chunks()[0].isr_ver,
+        isr: left.clone(),
+        replicas: None,
+        operation: None,
+    };
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    w.attach(SPARE);
+    w.run_until(w.now + 2 * SEC)?;
+    let epoch = w.meta.volume(VOL).expect("volume").epoch;
+    if !w.meta.change_isr(VOL, epoch, &[alone]) {
+        return Err("the shrink was refused".into());
+    }
+    let zero = isr.iter().find(|r| r.node == 0).expect("a member").node;
+    w.cut.insert(zero);
+    w.break_links(zero);
+    w.run_until(w.now + 3 * SEC)?;
+    let (away, lost) = (left[0], left[1].node);
+    w.cut.insert(away.node);
+    w.break_links(away.node);
+    // The target decides to remove it, but gets no answer.
+    w.run_until(w.now + SEC)?;
+    w.lose(lost);
+    w.run_until(w.now + 3 * SEC)?;
+    w.unanswered = |_| false;
+    w.run_until(w.now + 10 * SEC)?;
+    if !w.in_isr(0, away) {
+        return Err("the only copy left the ISR".into());
+    }
+    w.cut.clear();
+    w.run()
+}
+
+/// A node's old store is put back after its replacement by a new one has begun, and another
+/// member of the chunk fails. The replacement cannot end, but the chunk goes on without both.
+pub fn old_store_returns(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let holder = &w.nodes[HOLDER as usize];
+    let blank = Node::blank(HOLDER, holder.generation, holder.inc, &w.bugs);
+    let mut old = std::mem::replace(&mut w.nodes[HOLDER as usize], blank);
+    w.lose(HOLDER);
+    w.wait("the replacement", |w| w.chunks()[0].moving_to.is_some())?;
+    let new = w.nodes[HOLDER as usize].me(HOLDER);
+    if w.in_isr(0, new) {
+        return Err("the new store joined at once".into());
+    }
+    old.generation = w.meta.register_store(HOLDER, old.store)?;
+    old.inc = w.nodes[HOLDER as usize].inc + 1;
+    old.sweeping = false;
+    old.replica.restart();
+    old.boot = Bootstrap::new(old.store, old.generation);
+    old.boot.bugs = w.bugs.replica;
+    w.nodes[HOLDER as usize] = old;
+    w.end_targets(|rt| rt.node == HOLDER);
+    w.run_until(w.now + 10 * SEC)?;
+    let target = w.targets.values().next_back().expect("a target").node;
+    let mut isr = w.chunks()[0].isr_refs.iter();
+    let other = isr.find(|r| r.node != target && r.node != HOLDER);
+    let other = *other.expect("a member");
+    w.cut.insert(other.node);
+    w.break_links(other.node);
+    w.wait("the shrink of chunk 0", |w| !w.in_isr(0, other))?;
+    w.cut.clear();
+    w.run()
+}
+
 /// Two nodes lose their stores, and two chunks on both each replace another one first. Neither
 /// replacement may wait for the other.
 pub fn crossed_replacements(seed: u64, bugs: Bugs) -> Result<Report, String> {
@@ -1638,8 +1731,11 @@ mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 10] = [
+    const SCRIPTED: [Run; 13] = [
         first_copies_missing,
+        failure_beside_missing_copies,
+        loss_beside_an_unreachable_member,
+        old_store_returns,
         crossed_replacements,
         rejoin_before_drop,
         lost_while_joining,
@@ -1745,6 +1841,12 @@ mod tests {
         catches_refused_first: members.refused_first, first_refused, "lacks replicas";
         catches_new_store_stands_for_lost: target.new_store_stands_for_lost, takeover_after_loss,
             "took the place";
+        catches_change_with_copies_pending: target.admit_pending_io, failure_beside_missing_copies,
+            "the shrink of chunk 2";
+        catches_remove_lost_like_others: target.remove_lost_like_others,
+            loss_beside_an_unreachable_member, "the only copy left the ISR";
+        catches_old_store_stands: members.old_store_stands, old_store_returns,
+            "the shrink of chunk 0";
         catches_keep_lost_joiner: target.keep_lost_joiner, lost_joiner_of_a_moving_chunk,
             "still moves";
         catches_join_for_lost_store: target.join_for_lost_store, lost_while_joining,

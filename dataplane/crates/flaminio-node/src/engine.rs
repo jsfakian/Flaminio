@@ -8226,6 +8226,69 @@ mod metadata_tests {
     }
 
     #[test]
+    fn a_refused_drop_waits_for_the_next_refresh() {
+        let refused = [
+            Answer::ChangeIsr(pb::ChangeIsrResponse {
+                applied: false,
+                epoch: 7,
+                chunks: Vec::new(),
+            }),
+            Answer::Failed {
+                code: flaminio_metaclient::Code::FailedPrecondition,
+                message: "refused".into(),
+            },
+        ];
+        for answer in refused {
+            let mut f = Fixture::new(1);
+            f.identity();
+            let mut v = f.volume.clone();
+            for row in &mut v.chunks {
+                *row = replacing(row.clone());
+                row.isr_ver = 1;
+                row.replica_refs.push(store_of("fl-b", 91));
+                row.isr_refs = vec![store_of("fl-a", 81), store_of("fl-b", 91)];
+            }
+            let rt = f.engine.targets.get_mut("v").unwrap();
+            for (i, row) in v.chunks.iter().enumerate() {
+                rt.merge_chunk(i, row);
+            }
+            let sent = |f: &Fixture| waiting(f, |w| matches!(w, MetaWait::ReplaceDrop { .. }));
+            f.engine.drive_replacement("v");
+            let id = sent(&f).expect("the old stores are not dropped");
+            f.answer(id, answer);
+            assert_eq!(sent(&f), None, "asked again at once");
+            f.refresh(v);
+            assert!(sent(&f).is_some(), "not asked again after a refresh");
+        }
+    }
+
+    #[test]
+    fn a_chunk_whose_release_slots_are_full_is_not_replaced() {
+        let mut f = Fixture::new(1);
+        f.identity();
+        f.engine.peer_stores.insert(
+            "fl-b".into(),
+            ([91; 16], 2, Some("127.0.0.1:1".parse().unwrap())),
+        );
+        let mut v = f.volume.clone();
+        for row in &mut v.chunks {
+            row.isr_ver = 1;
+            row.isr_refs = vec![store_of("fl-a", 81)];
+        }
+        v.chunks[0].released_refs = vec![store_of("fl-b", 71), store_of("fl-b", 72)];
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        for (i, row) in v.chunks.iter().enumerate() {
+            rt.merge_chunk(i, row);
+        }
+        f.engine.drive_replacement("v");
+        let id = waiting(&f, |w| matches!(w, MetaWait::Replace { .. })).expect("no request");
+        assert!(matches!(
+            f.engine.meta_waits[&id],
+            MetaWait::Replace { chunk: 1, .. }
+        ));
+    }
+
+    #[test]
     fn every_way_a_local_session_ends_closes_it_in_the_store() {
         type End = fn(&mut Fixture);
         let ends: [(&str, End); 5] = [
