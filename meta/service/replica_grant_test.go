@@ -3,7 +3,11 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
@@ -296,6 +300,164 @@ func TestReplicaGrantCapacityAndRows(t *testing.T) {
 			StoreGeneration: 1, Grant: bytes.Repeat([]byte{1}, 32), InitialOperation: bytes16(1), Rows: rows,
 		}); code(err) != codes.InvalidArgument {
 			t.Fatalf("33 completion rows: %v", err)
+		}
+	})
+}
+
+// completable creates volume "g" of n chunks on a and b, attached to a, and returns a finished
+// grant of node a with the completion of every row.
+func completable(t *testing.T, s *Service, n int) (*metav1.Volume, *metav1.CompleteInitialReplicasRequest) {
+	t.Helper()
+	ctx := context.Background()
+	addNodes(t, s, "a", "b")
+	if _, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "g", SizeBytes: uint64(n) * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1}); err != nil {
+		t.Fatal(err)
+	}
+	att, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "g", Node: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return att.Volume, completion(t, s, "a", att.Volume, att.Token)
+}
+
+// completion returns the completion of every chunk of vol by node, under a finished grant.
+func completion(t *testing.T, s *Service, node string, vol *metav1.Volume, token []byte) *metav1.CompleteInitialReplicasRequest {
+	t.Helper()
+	uuid, err := domain.StoreUUIDBytes(testStoreUUID(node))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &metav1.CompleteInitialReplicasRequest{
+		Volume: vol.Id, FirstEpoch: vol.FirstEpoch, Epoch: vol.Epoch, StoreGeneration: 1,
+		Ref:              &metav1.ReplicaRef{Node: node, DeviceUuid: testStoreUUID(node)},
+		InitialOperation: vol.Chunks[0].InitialOperation,
+	}
+	var chunks []uint32
+	for i, c := range vol.Chunks {
+		var op [16]byte
+		copy(op[:], c.InitialOperation)
+		ev := initialEvidence(uuid, vol.FirstEpoch, vol.Epoch, 1, op, uint32(i), vol.Epoch)
+		chunks = append(chunks, uint32(i))
+		r.Rows = append(r.Rows, &metav1.InitialCompletion{Chunk: uint32(i), ExpectedVersion: c.IsrVer, DurableEvidence: ev[:]})
+	}
+	open := openGrant(t, s, token, vol, node, chunks)
+	finishGrant(t, s, node, open)
+	r.Grant = open.Grant
+	return r
+}
+
+func pendingRefs(t *testing.T, s *Service) (pending []int, versions []uint64) {
+	t.Helper()
+	got, err := s.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range got.Volume.Chunks {
+		pending, versions = append(pending, len(c.InitialPendingRefs)), append(versions, c.IsrVer)
+	}
+	return pending, versions
+}
+
+// S3: the largest completion is one transaction of b+4 compares and b+1 writes.
+func TestCompleteInitialReplicasOf32Rows(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		const rows = 32
+		bounds := &txnBoundsKV{KV: store}
+		s, _ := keyedService(t, bounds)
+		vol, r := completable(t, s, rows)
+		done, err := s.CompleteInitialReplicas(identityIO("a"), r)
+		if err != nil || len(done.Results) != rows {
+			t.Fatalf("%d results: %v", len(done.GetResults()), err)
+		}
+		if cmps, ops := bounds.lastCmps.Load(), bounds.lastOps.Load(); cmps != rows+4 || ops != rows+1 {
+			t.Fatalf("%d compares, %d writes", cmps, ops)
+		}
+		pending, versions := pendingRefs(t, s)
+		for i := range rows {
+			if done.Results[i].Result != metav1.InitialResultCode_INITIAL_RESULT_CODE_APPLIED || pending[i] != 1 || versions[i] != vol.Chunks[i].IsrVer+1 {
+				t.Fatalf("chunk %d: %v, %d pending, version %d", i, done.Results[i], pending[i], versions[i])
+			}
+		}
+	})
+}
+
+// S3: an epoch or a chunk version that changes between a completion's reads and its transaction
+// refuses the whole batch.
+func TestCompleteInitialReplicasRaces(t *testing.T) {
+	for race, want := range map[string]string{"epoch": "completion epoch", "version": "chunk version"} {
+		t.Run(race, func(t *testing.T) {
+			backends(t, func(t *testing.T, store kv.KV) {
+				ctx := context.Background()
+				k := &interleaveKV{KV: store, key: chunkKey("g", 1)}
+				s, _ := keyedService(t, k)
+				_, r := completable(t, s, 2)
+				after := []int{2, 2}
+				hook := func() {
+					if _, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "g", Node: "a"}); err != nil {
+						t.Error(err)
+					}
+				}
+				if race == "version" {
+					// b earns its own copy of chunk 1 meanwhile.
+					att, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "g", Node: "a"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					r = completion(t, s, "a", att.Volume, att.Token)
+					other := completion(t, s, "b", att.Volume, att.Token)
+					other.Rows = other.Rows[1:]
+					after = []int{2, 1}
+					hook = func() {
+						if _, err := s.CompleteInitialReplicas(identityIO("b"), other); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+				k.hook.Store(&hook)
+				_, err := s.CompleteInitialReplicas(identityIO("a"), r)
+				if code(err) != codes.Aborted || !strings.Contains(err.Error(), want) {
+					t.Fatalf("raced completion: %v", err)
+				}
+				if k.hook.Load() != nil {
+					t.Fatal("the race did not run")
+				}
+				if pending, _ := pendingRefs(t, s); !slices.Equal(pending, after) {
+					t.Fatalf("a refused batch changed rows: %v", pending)
+				}
+			})
+		})
+	}
+}
+
+// S3: a grant past its lifetime is gone for every call that names it.
+func TestExpiredReplicaGrant(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s, _ := keyedService(t, store)
+		_, r := completable(t, s, 2)
+		ctx := identityIO("a")
+		table := s.grants()
+		table.mu.Lock()
+		g := table.records[hex.EncodeToString(r.Grant)]
+		g.deadline = time.Now().Add(-time.Millisecond)
+		digest := bytes.Clone(g.digest[:])
+		table.mu.Unlock()
+
+		if _, err := s.CompleteInitialReplicas(ctx, r); code(err) != codes.Aborted {
+			t.Fatalf("completion: %v", err)
+		}
+		if _, err := s.ReadReplicaGrantPage(ctx, &metav1.ReadReplicaGrantPageRequest{Grant: r.Grant}); code(err) != codes.Aborted {
+			t.Fatalf("page: %v", err)
+		}
+		if _, err := s.FinishReplicaGrant(ctx, &metav1.FinishReplicaGrantRequest{Grant: r.Grant, RequestDigest: digest}); code(err) != codes.Aborted {
+			t.Fatalf("finish: %v", err)
+		}
+		if pending, _ := pendingRefs(t, s); !slices.Equal(pending, []int{2, 2}) {
+			t.Fatalf("an expired grant completed rows: %v", pending)
+		}
+		table.mu.Lock()
+		defer table.mu.Unlock()
+		if len(table.records) != 0 || table.bytes != 0 {
+			t.Fatalf("the expired grant is still charged: %d records, %d bytes", len(table.records), table.bytes)
 		}
 	})
 }

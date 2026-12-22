@@ -510,3 +510,42 @@ func TestTombstoneListingPagesAndConfirmations(t *testing.T) {
 		}
 	})
 }
+
+// The node's challenge is signed into the handoff of a paged attach, as in an ordinary one.
+func TestPagedAttachSignsTheTargetNonce(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s, key := keyedService(t, store)
+		addNodes(t, s, "a", "b")
+		legacy := testStoreUUID("incarnation")
+		before := pagedVolume(t, s, "p", legacy)
+		nonce := bytes.Repeat([]byte{7}, captoken.TargetNonceLen)
+		attach := func(nonce []byte, unless bool) (*metav1.AttachIdentityVolumeResponse, error) {
+			return s.AttachIdentityVolume(identityIO("a"), &metav1.AttachIdentityVolumeRequest{
+				Volume: "p", Node: "a", AcceptedIdentityProfile: "identity-v4", LegacyIncarnation: uuidBytes(legacy),
+				UseProfile: metav1.UseProfile_USE_PROFILE_RAW, TargetNonce: nonce, UnlessTarget: unless,
+			})
+		}
+		for name, bad := range map[string][]byte{"short": nonce[1:], "long": append(nonce[:len(nonce):len(nonce)], 7), "zero": make([]byte, len(nonce))} {
+			if _, err := attach(bad, false); code(err) != codes.InvalidArgument {
+				t.Fatalf("%s nonce: %v", name, err)
+			}
+		}
+		if _, err := attach(nonce, true); code(err) != codes.InvalidArgument {
+			t.Fatalf("nonce with unless_target: %v", err)
+		}
+		if h, _, err := s.readIdentityHeader(context.Background(), "p"); err != nil || h.Epoch != before.Epoch {
+			t.Fatalf("a refused attach moved the epoch: %d %v", h.Epoch, err)
+		}
+		r, err := attach(nonce, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub := key.Public().(ed25519.PublicKey)
+		if _, err := captoken.VerifyHandoff(pub, captoken.HandoffNormal, nonce, r.Token, r.TargetHandoff); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := captoken.VerifyHandoff(pub, captoken.HandoffNormal, bytes.Repeat([]byte{8}, len(nonce)), r.Token, r.TargetHandoff); err == nil {
+			t.Fatal("the handoff verifies for another challenge")
+		}
+	})
+}

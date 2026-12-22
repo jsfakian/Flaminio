@@ -390,6 +390,8 @@ pub struct IdentityBugs {
     pub confirm_without_revision: bool,
     /// Grant a move's destination REJOIN once it is a replica, though it has no copy yet.
     pub placed_destination_rejoins: bool,
+    /// Apply an ISR change while initial copies are still pending.
+    pub change_while_pending: bool,
 }
 
 impl IdentityMetadata {
@@ -683,9 +685,12 @@ impl IdentityMetadata {
     /// out requested moves. The Go service follows the same table (`isr-identity-vectors.jsonl`).
     pub fn change_isr(&mut self, vol: VolumeId, epoch: Epoch, changes: &[Change]) -> bool {
         #[cfg(test)]
-        let stale = self.bugs.join_stale_frontier;
+        let (stale, unearned) = (
+            self.bugs.join_stale_frontier,
+            self.bugs.change_while_pending,
+        );
         #[cfg(not(test))]
-        let stale = false;
+        let (stale, unearned) = (false, false);
         let Some(v) = self.volumes.get_mut(&vol) else {
             return false;
         };
@@ -702,7 +707,7 @@ impl IdentityMetadata {
             let current = c.isr_ver == change.expected_ver
                 && change.operation == c.moving_to.map(|_| c.move_operation);
             if !seen.insert(change.chunk)
-                || !c.initial_pending.is_empty()
+                || !(c.initial_pending.is_empty() || unearned)
                 || !(current || stale)
                 || isr.len() < v.min_isr
             {

@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -294,5 +295,44 @@ func TestCapacityChargesEveryExactCopy(t *testing.T) {
 	}
 	if _, err := ChunkCharge(math.MaxUint64, 2, 1); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("overflow: %v", err)
+	}
+}
+
+// The largest legal tombstone records encode within their caps, and a reader refuses one byte
+// more than a cap before it decodes anything.
+func TestTombstoneRecordCaps(t *testing.T) {
+	root := TombstoneRoot{
+		Schema: TombstoneSchema, Volume: strings.Repeat("v", 128), LegacyIncarnation: storeRef("a", 1).DeviceUUID,
+		DeletionOperation: operation(1), Phase: TombstoneReclaiming, FrozenHeaderRevision: math.MaxUint64,
+		SourceCursor: math.MaxUint64, RefCount: math.MaxUint64, PendingCount: math.MaxUint64,
+		ReclaimCursor: math.MaxUint64, IdentityState: IdentityStateQuarantined, Quarantine: TombstoneQuarantineEnrollment,
+	}
+	b, err := EncodeTombstoneRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := EncodeTombstoneIndex(TombstoneIndex{Schema: TombstoneRowSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		record []byte
+		max    int
+		decode func([]byte) error
+	}{
+		{"root", b, MaxTombstoneRootBytes, func(b []byte) error { _, err := DecodeTombstoneRoot(b); return err }},
+		{"index", index, MaxTombstoneIndexBytes, func(b []byte) error { _, err := DecodeTombstoneIndex(b); return err }},
+	} {
+		if len(c.record) > c.max {
+			t.Fatalf("%s: %d bytes, cap %d", c.name, len(c.record), c.max)
+		}
+		full := append(c.record, bytes.Repeat([]byte(" "), c.max-len(c.record))...)
+		if err := c.decode(full); err != nil {
+			t.Fatalf("%s at its cap: %v", c.name, err)
+		}
+		if err := c.decode(append(full, ' ')); err == nil {
+			t.Fatalf("%s over its cap was decoded", c.name)
+		}
 	}
 }

@@ -8303,6 +8303,310 @@ mod metadata_tests {
         assert_eq!(change(1, 1), (5, 0));
     }
 
+    const LID: [u8; 16] = [9; 16];
+
+    /// Makes "v" what enrollment leaves of an old volume too large for one reply: of first epoch
+    /// 0, named by its incarnation, and read in pages.
+    fn paged(f: &mut Fixture) {
+        f.identity();
+        f.volume.first_epoch = 0;
+        f.volume.legacy_incarnation = LID.to_vec();
+        f.volume.initialization.as_mut().unwrap().first_epoch = 0;
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        (rt.first_epoch, rt.legacy_incarnation) = (0, LID);
+    }
+
+    fn legacy_proof() -> VerifiedHandoff {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+        let mut token = b"FLCT\x03\x00\x01v".to_vec();
+        token.extend_from_slice(&7u64.to_be_bytes());
+        token.extend_from_slice(b"\x00\x04fl-a");
+        token.extend_from_slice(&0i64.to_be_bytes());
+        token.extend_from_slice(&0u64.to_be_bytes());
+        token.extend_from_slice(&LID);
+        token.extend_from_slice(key.sign(&token).as_ref());
+        let mut handoff = b"FLCH\x01\x01".to_vec();
+        handoff.extend_from_slice(&[83; 32]);
+        handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+        handoff.extend_from_slice(key.sign(&handoff).as_ref());
+        flaminio_net::token::TokenKey::from_raw(key.public_key().as_ref())
+            .unwrap()
+            .verify_handoff(&token, &handoff, &[83; 32], Purpose::Normal)
+            .unwrap()
+    }
+
+    /// The page of one chunk that the service answers for "v" at header revision 40, gate 41.
+    fn page_of(f: &Fixture, chunk: u32) -> pb::ReadIdentityVolumePageResponse {
+        let mut header = f.volume.clone();
+        header.chunks.clear();
+        header.paged_legacy = true;
+        pb::ReadIdentityVolumePageResponse {
+            header: Some(header),
+            chunks: vec![pb::IndexedChunk {
+                index: chunk,
+                chunk: Some(f.volume.chunks[chunk as usize].clone()),
+            }],
+            next_chunk: chunk + 1,
+            complete: chunk as usize + 1 == f.volume.chunks.len(),
+            header_revision: 40,
+            replica_gate_revision: 41,
+        }
+    }
+
+    fn too_large() -> Answer {
+        Answer::Failed {
+            code: flaminio_metaclient::Code::FailedPrecondition,
+            message: "volume is paged_legacy: read it in pages".into(),
+        }
+    }
+
+    /// The page requests made since the last call: first chunk, header and gate revision.
+    fn pages_asked(calls: &Mutex<Vec<Call>>) -> Vec<(u32, i64, i64)> {
+        std::mem::take(&mut *calls.lock().unwrap())
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::ReadIdentityVolumePage(r) => {
+                    assert_eq!((r.first_epoch, &r.legacy_incarnation[..]), (0, &LID[..]));
+                    Some((
+                        r.next_chunk,
+                        r.expected_header_revision,
+                        r.expected_replica_gate_revision,
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wait_of(f: &Fixture, want: impl Fn(&MetaWait) -> bool) -> u64 {
+        *f.engine
+            .meta_waits
+            .iter()
+            .find(|(_, w)| want(w))
+            .expect("no such metadata call")
+            .0
+    }
+
+    /// Starts an attach of a volume whose GetVolume refuses as paged.
+    fn attach_in_pages() -> (Fixture, Arc<Mutex<Vec<Call>>>) {
+        let mut f = Fixture::new(1);
+        paged(&mut f);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        f.engine.meta = Box::new(RecMeta(calls.clone()));
+        f.engine.targets.clear();
+        f.engine.meta_waits.clear();
+        f.engine.out.clear();
+        f.engine.handle(Input::Attach {
+            volume: "v".into(),
+            generation: 15,
+            proof: legacy_proof(),
+        });
+        let nodes = wait_of(&f, |w| matches!(w, MetaWait::Attach { part: 1, .. }));
+        let volume = wait_of(&f, |w| matches!(w, MetaWait::Attach { part: 0, .. }));
+        f.answer(volume, too_large());
+        f.answer(
+            nodes,
+            Answer::ListNodes(pb::ListNodesResponse {
+                nodes: ["fl-a", "fl-b"]
+                    .map(|id| pb::Node {
+                        id: id.into(),
+                        address: "127.0.0.1:1".into(),
+                        store_uuid: Uuid([81; 16]).to_string(),
+                        store_generation: 1,
+                        ..Default::default()
+                    })
+                    .into(),
+            }),
+        );
+        (f, calls)
+    }
+
+    fn answer_attach_page(f: &mut Fixture, page: pb::ReadIdentityVolumePageResponse) {
+        let id = wait_of(f, |w| matches!(w, MetaWait::AttachPage { .. }));
+        f.answer(id, Answer::ReadIdentityVolumePage(page));
+    }
+
+    #[test]
+    fn a_paged_volume_starts_once_every_page_is_read() {
+        let (mut f, calls) = attach_in_pages();
+        assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
+        let page = page_of(&f, 0);
+        answer_attach_page(&mut f, page);
+        // The next page is of the same header and gate, or the service refuses it.
+        assert_eq!(pages_asked(&calls), [(1, 40, 41)]);
+        assert!(f.engine.prepared.is_empty(), "started on a partial read");
+        assert!(f.engine.take_output().is_empty());
+        let page = page_of(&f, 1);
+        answer_attach_page(&mut f, page);
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::MarkEpoch { volume, generation: 15, epoch: 7 }] if volume == "v"
+        ));
+        f.engine.handle(Input::Marked {
+            volume: "v".into(),
+            generation: 15,
+        });
+        assert_eq!(f.engine.attachment_generation("v"), Some(15));
+        let rt = &f.engine.targets["v"];
+        assert!(rt.paged && rt.identity);
+        assert_eq!((rt.first_epoch, rt.legacy_incarnation), (0, LID));
+        assert_eq!(rt.view.chunks.len(), 2);
+    }
+
+    #[test]
+    fn pages_that_do_not_make_one_view_fail_the_attach() {
+        type Change = fn(&mut pb::ReadIdentityVolumePageResponse);
+        let cases: [(&str, Change); 9] = [
+            ("header", |p| p.header_revision += 1),
+            ("gate", |p| p.replica_gate_revision += 1),
+            ("epoch", |p| p.header.as_mut().unwrap().first_epoch = 1),
+            ("incarnation", |p| {
+                p.header.as_mut().unwrap().legacy_incarnation = vec![8; 16]
+            }),
+            ("volume", |p| p.header.as_mut().unwrap().id = "w".into()),
+            ("gap", |p| p.chunks[0].index = 2),
+            ("repeat", |p| p.chunks[0].index = 0),
+            ("no row", |p| p.chunks[0].chunk = None),
+            ("short", |p| p.chunks.clear()),
+        ];
+        for (name, change) in cases {
+            let (mut f, calls) = attach_in_pages();
+            let page = page_of(&f, 0);
+            answer_attach_page(&mut f, page);
+            let mut page = page_of(&f, 1);
+            change(&mut page);
+            pages_asked(&calls);
+            answer_attach_page(&mut f, page);
+            assert!(
+                matches!(
+                    &f.engine.take_output()[..],
+                    [Output::AttachFailed { volume, generation: 15, .. }] if volume == "v"
+                ),
+                "{name}"
+            );
+            assert!(pages_asked(&calls).is_empty(), "{name}");
+            assert!(f.engine.attaching.is_empty() && f.engine.prepared.is_empty());
+        }
+        // The service refuses a page whose header or gate has moved on.
+        let (mut f, _) = attach_in_pages();
+        let id = wait_of(&f, |w| matches!(w, MetaWait::AttachPage { .. }));
+        f.answer(
+            id,
+            Answer::Failed {
+                code: flaminio_metaclient::Code::Aborted,
+                message: "page predicates changed".into(),
+            },
+        );
+        assert!(matches!(
+            &f.engine.take_output()[..],
+            [Output::AttachFailed { generation: 15, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_paged_refresh_applies_whole_or_not_at_all() {
+        let mut f = Fixture::new(1);
+        paged(&mut f);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        f.engine.meta = Box::new(RecMeta(calls.clone()));
+        for c in &mut f.volume.chunks {
+            c.isr_refs = vec![store_of("fl-a", 81)];
+            c.isr_ver = 5;
+        }
+        let versions = |f: &Fixture| {
+            let chunks = &f.engine.targets["v"].view.chunks;
+            chunks.iter().map(|c| c.isr_ver).collect::<Vec<_>>()
+        };
+        let answer = |f: &mut Fixture, page| {
+            let id = wait_of(f, |w| matches!(w, MetaWait::RefreshPage { .. }));
+            let answer = Answer::ReadIdentityVolumePage(page);
+            f.engine.on_meta(Instant::now(), id, answer);
+        };
+        f.answer(REFRESH, too_large());
+        assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
+        let first = page_of(&f, 0);
+        answer(&mut f, first.clone());
+        assert_eq!(pages_asked(&calls), [(1, 40, 41)]);
+        assert_eq!(versions(&f), [0, 0], "half a view was applied");
+        // The gate moved between the pages: what was read is dropped, and nothing asked again now.
+        let mut second = page_of(&f, 1);
+        second.replica_gate_revision += 1;
+        answer(&mut f, second);
+        assert_eq!(versions(&f), [0, 0]);
+        assert!(f.engine.targets["v"].page.is_none());
+        assert!(pages_asked(&calls).is_empty());
+        // The target's next read starts from the first page.
+        f.clock.0.store(1_100, Ordering::Relaxed);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        rt.sm.tick(1_100);
+        f.engine.drain(Instant::now(), "v");
+        assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
+        answer(&mut f, first);
+        let second = page_of(&f, 1);
+        answer(&mut f, second);
+        assert_eq!(versions(&f), [5, 5]);
+    }
+
+    /// Metadata that fails at any step of a Hello opens no session and keeps no slot or grant
+    /// memory, and a later Hello opens once metadata answers again.
+    #[test]
+    fn a_metadata_outage_during_bootstrap_opens_nothing_and_recovers() {
+        type Step = fn(&MetaWait) -> bool;
+        let steps: [(&str, Step); 4] = [
+            ("open", |w| matches!(w, MetaWait::OpenGrant { .. })),
+            ("page", |w| matches!(w, MetaWait::GrantPage { .. })),
+            ("finish", |w| matches!(w, MetaWait::FinishGrant { .. })),
+            ("complete", |w| {
+                matches!(w, MetaWait::CompleteInitial { .. })
+            }),
+        ];
+        for (failing, (name, step)) in steps.iter().enumerate() {
+            let mut f = Fixture::new(1);
+            local_hello(&mut f, 1);
+            for (_, step) in &steps[..failing] {
+                let id = wait_of(&f, step);
+                let answer = f.grant_answer(id);
+                f.answer(id, answer);
+            }
+            let id = wait_of(&f, step);
+            f.answer(
+                id,
+                Answer::Failed {
+                    code: flaminio_metaclient::Code::Unavailable,
+                    message: "metadata down".into(),
+                },
+            );
+            assert!(f.engine.pending_hello.is_empty(), "{name}");
+            let admission = f.engine.net.admission();
+            assert_eq!(admission.pending_count(), 0, "{name}");
+            assert_eq!(admission.active_count(), 0, "{name}");
+            assert!(
+                !matches!(
+                    f.engine.targets["v"].sessions.get(&0),
+                    Some(Sess::Local { sref: Some(_), .. })
+                ),
+                "{name}: opened without metadata"
+            );
+            // Copies appear only under a finished grant.
+            assert_eq!(
+                f.engine.service.store().chunks().is_empty(),
+                *name != "complete",
+                "{name}"
+            );
+            earn_local(&mut f);
+            local_hello(&mut f, 50);
+            f.finish_hellos();
+            assert!(
+                matches!(
+                    f.engine.targets["v"].sessions.get(&0),
+                    Some(Sess::Local { sref: Some(_), .. })
+                ),
+                "{name}: no session after the outage"
+            );
+        }
+    }
+
     #[test]
     fn late_grant_after_cancel_is_cancelled() {
         let mut f = Fixture::new(1);

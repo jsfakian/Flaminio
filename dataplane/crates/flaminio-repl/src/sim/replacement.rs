@@ -1373,10 +1373,15 @@ pub fn run_seed(seed: u64, bugs: Bugs) -> Result<Report, String> {
 /// a random one.
 impl World {
     fn scripted(seed: u64, bugs: Bugs) -> Result<Self, String> {
-        let mut w = World::placed(Rng::new(seed), bugs, 5, 1, [0; CHUNKS as usize]);
-        w.chaos = false;
+        let mut w = World::calm(seed, bugs);
         w.run_until(3 * SEC)?;
         Ok(w)
+    }
+
+    fn calm(seed: u64, bugs: Bugs) -> Self {
+        let mut w = World::placed(Rng::new(seed), bugs, 5, 1, [0; CHUNKS as usize]);
+        w.chaos = false;
+        w
     }
 
     fn wait(&mut self, what: &str, until: impl Fn(&Self) -> bool) -> Result<(), String> {
@@ -1418,6 +1423,19 @@ impl World {
 /// Nodes with a replica of chunk 0 of a scripted run, not the target's, and without one.
 const HOLDER: NodeId = 1;
 const SPARE: NodeId = 4;
+
+/// A node cannot be reached before it has made its first copies. Its chunks serve nothing until
+/// it has, and everything once it can be reached.
+pub fn first_copies_missing(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::calm(seed, bugs);
+    w.cut.insert(HOLDER);
+    w.run_until(3 * SEC)?;
+    if w.chunks()[0].initial_pending.is_empty() {
+        return Err("the first copies were made without their node".into());
+    }
+    w.cut.clear();
+    w.run()
+}
 
 /// Two nodes lose their stores, and two chunks on both each replace another one first. Neither
 /// replacement may wait for the other.
@@ -1620,7 +1638,8 @@ mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 9] = [
+    const SCRIPTED: [Run; 10] = [
+        first_copies_missing,
         crossed_replacements,
         rejoin_before_drop,
         lost_while_joining,
@@ -1737,5 +1756,16 @@ mod tests {
         catches_delete_by_old_listing: delete_by_old_listing, late_listing, "in use";
         catches_confirm_without_revision: meta.confirm_without_revision, late_confirmation,
             "unlike its record";
+    }
+
+    #[test]
+    fn catches_admit_pending_io() {
+        let mut bugs = Bugs::default();
+        // Target and replica refuse the request, and the service refuses to shrink the ISR to the
+        // copies that exist: any one of them keeps the rule.
+        bugs.target.admit_pending_io = true;
+        bugs.replica.admit_pending_io = true;
+        bugs.meta.change_while_pending = true;
+        caught(bugs, first_copies_missing, "pending_initial_blocks_io");
     }
 }

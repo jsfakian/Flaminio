@@ -2786,20 +2786,27 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        assert!(matches!(
-            core.handle(&msg(
-                4,
-                1,
-                Request::Read {
+        let requests = || {
+            let ext = Extent::new(0, 1);
+            let version = Version { epoch: 4, seq: 1 };
+            [
+                Request::Read { chunk: 0, ext },
+                Request::Write {
                     chunk: 0,
-                    ext: Extent::new(0, 1)
-                }
-            )),
-            Action::Drop
-        ));
-        assert!(matches!(
-            core.handle(&msg(4, 1, write(0, &[1], 1, None))),
-            Action::Drop
-        ));
+                    ext,
+                    data: vec![1],
+                    version,
+                    prune: None,
+                },
+            ]
+        };
+        for request in requests() {
+            assert!(matches!(core.handle(&msg(4, 1, request)), Action::Drop));
+        }
+        // The barrier is what refused them: without it both are served.
+        core.bugs.admit_pending_io = true;
+        for request in requests() {
+            assert!(!matches!(core.handle(&msg(4, 1, request)), Action::Drop));
+        }
     }
 }

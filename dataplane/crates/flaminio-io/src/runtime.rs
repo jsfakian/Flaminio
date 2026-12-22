@@ -4051,6 +4051,58 @@ mod tests {
         assert_eq!(detach(exact), "ok detached");
     }
 
+    /// The CSI driver's side of this exchange is TestFirstEpochZeroExchange, over the same file.
+    #[test]
+    fn first_epoch_zero_exchange_matches_the_csi_driver() {
+        let x: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../control/csi/testdata/first-epoch-zero-control.json"
+        ))
+        .unwrap();
+        let runtime = runtime();
+        let (ctl, _requests) = mpsc::channel();
+        let clock = crate::control::ClockControl {
+            domain: runtime.clock.clone(),
+            nonce: NONCE,
+            key: crate::test_support::token_key(),
+        };
+        let check = |step: &str| {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            writeln!(client, "{}", x[step]["command"].as_str().unwrap()).unwrap();
+            crate::control::serve(server, &ctl, &runtime, &clock);
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            assert_eq!(
+                answer.trim_end_matches('\n'),
+                x[step]["answer"].as_str().unwrap(),
+                "{step}"
+            );
+        };
+        let operation = x["operation"].as_str().unwrap();
+        let authority = AttachmentAuthority::Operation(operation.into());
+        let proof = proof_fe0("v", x["epoch"].as_u64().unwrap(), [1; 16], &NONCE);
+        let mut r = runtime.reserve_authorized("v", proof, authority).unwrap();
+        r.begun = true;
+        for step in ["device_info", "status_v1", "status_starting"] {
+            check(step);
+        }
+        {
+            let mut data = r.entry.data.lock().unwrap();
+            data.state = State::Running;
+            data.id = Some(83);
+            data.held = Some(held(83));
+        }
+        for step in ["device_info", "status_v1", "status_bound", "detach_stale"] {
+            check(step);
+        }
+        assert!(!r.entry.data.lock().unwrap().detach);
+        r.entry.data.lock().unwrap().stopped = true;
+        check("detach");
+    }
+
     #[test]
     fn delayed_old_lid_detach_does_not_stop_the_replacement() {
         let runtime = runtime();

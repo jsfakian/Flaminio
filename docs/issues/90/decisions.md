@@ -254,3 +254,12 @@ not new approvals. These corrections remain unapproved.
 - **Known limits:** a move or replacement whose destination store is lost before it joins cannot be
   cancelled, and a store that is gone never confirms its release (#13's `ForgetNode`).
   Both show in `flaminio-meta stores`.
+- **First epoch 0 across Go, Rust and CSI is tested in parts:** the service signs the token and
+  handoff of a paged attach, the engine attaches with such a proof page by page, and the daemon
+  and the CSI driver run one recorded control exchange (`first-epoch-zero-control.json`). One run
+  through all of them needs a converted volume and a `ublk` device, so it is left to the lab.
+- **A first copy that is missing is guarded three times:** by the target, the replica and the
+  service's refusal to change the ISR. The simulator's `catches_admit_pending_io` removes all
+  three, because any one of them keeps the rule.
+- **`no_authoritative_source_no_success` has no injected bug of its own:** an empty store can only
+  answer after it joins, and `full_range_before_join` reports that first.

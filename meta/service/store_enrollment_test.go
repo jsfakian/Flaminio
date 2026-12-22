@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -16,6 +18,7 @@ import (
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
+	"github.com/flaminio/flaminio/meta/kv/kvtest"
 )
 
 func mustOp(t *testing.T, op []byte) string {
@@ -604,5 +607,35 @@ func TestStoreEnrollmentOfALargeVolume(t *testing.T) {
 		if read != chunks {
 			t.Fatalf("read %d chunks", read)
 		}
+	})
+}
+
+// The adapter for a legacy source reads a record of 1.5 MiB, and refuses one byte more.
+func TestLegacySourceAdapterBound(t *testing.T) {
+	run := func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s := newTestService(t, store, Options{})
+		for size, fits := range map[int]bool{domain.LegacySourceMaxBytes: true, domain.LegacySourceMaxBytes + 1: false} {
+			key := tombstoneKey(fmt.Sprintf("size-%d", size))
+			value := bytes.Repeat([]byte("x"), size)
+			if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: key, Value: value}}); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			e, sum, err := s.readLegacySource(ctx, key)
+			if fits {
+				want := sha256.Sum256(value)
+				if err != nil || !bytes.Equal(e.Value, value) || !bytes.Equal(sum, want[:]) {
+					t.Fatalf("%d bytes: read %d: %v", size, len(e.Value), err)
+				}
+			} else if !errors.Is(err, kv.ErrOversized) {
+				t.Fatalf("%d bytes: %v", size, err)
+			}
+		}
+	}
+	t.Run("mem", func(t *testing.T) { run(t, kv.NewMem(nil)) })
+	t.Run("etcd", func(t *testing.T) {
+		e := kvtest.EtcdMaxRequest(t, 2<<20)
+		defer e.Close()
+		run(t, e)
 	})
 }

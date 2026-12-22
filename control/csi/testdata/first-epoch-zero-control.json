@@ -1,0 +1,31 @@
+{
+  "_comment": "One attachment of a volume of first epoch 0, as the control socket carries it: runtime.rs answers these commands and control/csi sends them and reads the answers.",
+  "volume": "v",
+  "operation": "00112233-4455-4677-8899-aabbccddeeff",
+  "legacy_incarnation": "01010101-0101-0101-0101-010101010101",
+  "epoch": 5,
+  "device_info": {
+    "command": "device-info v",
+    "answer": "error: v: FirstEpoch 0 requires device-info-v2"
+  },
+  "status_v1": {
+    "command": "attachment-status v 00112233-4455-4677-8899-aabbccddeeff",
+    "answer": "error: v: FirstEpoch 0 requires attachment-status-v2"
+  },
+  "status_starting": {
+    "command": "attachment-status-v2 v 00112233-4455-4677-8899-aabbccddeeff",
+    "answer": "ok starting 00112233-4455-4677-8899-aabbccddeeff 5"
+  },
+  "status_bound": {
+    "command": "attachment-status-v2 v 00112233-4455-4677-8899-aabbccddeeff",
+    "answer": "ok bound 00112233-4455-4677-8899-aabbccddeeff 5 v running 01234567-89ab-cdef-0123-456789abcdef 7 1 0 01010101-0101-0101-0101-010101010101 /dev/ublkb83 259:83 12"
+  },
+  "detach_stale": {
+    "command": "detach-device-v2 v 01234567-89ab-cdef-0123-456789abcdef 7 1 0 02010101-0101-0101-0101-010101010101 259:83 12",
+    "answer": "error: v: identity: stale attachment"
+  },
+  "detach": {
+    "command": "detach-device-v2 v 01234567-89ab-cdef-0123-456789abcdef 7 1 0 01010101-0101-0101-0101-010101010101 259:83 12",
+    "answer": "ok detached"
+  }
+}
