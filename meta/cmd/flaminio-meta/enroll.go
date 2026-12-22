@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,14 +22,16 @@ import (
 const enrollUsage = `usage: flaminio-meta enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
   Enrollment commands require mutual TLS administrator credentials. JSON bind/correct files are at most 256KiB.
   begin     --evidence-sha256 HEX --binary-inventory-sha256 HEX --expected-mode-revision N [--active-profiles 0[,3]]
-  inventory --expected-revision N [--cursor HEX] [--limit 1..16]
+  inventory --expected-revision N [--cursor KEY] [--limit 1..16]
   bind      --expected-revision N --inventory-generation N --batch UUID --file PATH
-  item      --item-key HEX
+  item      --item-key KEY
   correct   --expected-revision N --inventory-generation N --correction UUID
             --expected-current-revision N --expected-current-hash HEX --expected-conversion-revision N --file PATH
-  verify    --expected-revision N [--cursor HEX] [--limit 1..16]
+  verify    --expected-revision N [--cursor KEY] [--limit 1..16]
   activate  --expected-revision N --inventory-generation N --inventory-sha256 HEX --verify-sha256 HEX --binary-inventory-sha256 HEX
   status
+  bind may take only the first of its bindings: go on from the returned status.enrollCursor.
+  KEY is a returned nextCursor or item key, as printed. A HEX digest may also be given as printed.
   --active-profiles defaults to 0. Profiles 1, 2 and 4 refuse. A new database starts LEGACY;
   create, attach and replica sessions refuse until activate`
 
@@ -260,7 +263,11 @@ func parseUUID16(s string) ([]byte, error) {
 	return b, nil
 }
 
+// parseSHA256 reads a digest in hex, or in the base64 that the JSON replies print.
 func parseSHA256(s string) ([]byte, error) {
+	if b, err := base64.StdEncoding.Strict().DecodeString(s); err == nil && len(b) == 32 {
+		return b, nil
+	}
 	if len(s) != 64 || s != strings.ToLower(s) {
 		return nil, errors.New("64 lowercase hex characters required")
 	}
@@ -289,13 +296,14 @@ func parseLimit(s string) (uint32, error) {
 	return uint32(n), nil
 }
 
+// parseCursor reads a key as the JSON replies print it.
 func parseCursor(s string) ([]byte, error) {
 	if s == "" {
 		return nil, nil
 	}
-	b, err := hex.DecodeString(s)
+	b, err := base64.StdEncoding.Strict().DecodeString(s)
 	if err != nil || len(b) == 0 || len(b) > 512 {
-		return nil, errors.New("cursor must be the returned opaque hex key")
+		return nil, errors.New("the cursor must be a returned key, as printed")
 	}
 	return b, nil
 }

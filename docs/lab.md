@@ -238,12 +238,22 @@ flaminio-meta enroll-store activate --operation UUID --expected-revision N \
 flaminio-meta enroll-store status --operation UUID
 ```
 
+`inventory` and `verify` return at most 16 rows: repeat with `--cursor` set to the printed
+`nextCursor` until `complete`. Digests may be given as printed (base64) or in hex. `bind`'s file
+is a JSON list of up to 16 `{"item": …, "evidenceDigest": …, "knownOriginal": true, "refs": …}`, in
+inventory order; it may take only the first of them, so continue after the printed
+`status.enrollCursor` items, with a new `--batch`.
 `item` and `correct` inspect or repair a converted inventory row. `--active-profiles` defaults
 to `0` (ordinary). Profiles `1`, `2` and `4` refuse. A proven first-epoch-0 volume needs
 profile `3` and its enrolled legacy incarnation. An empty new cluster still inventories and
 activates. After activation, `flaminio-meta get VOLUME` reports `replicaRefs` and `isrRefs`;
 legacy `replicas` and `isr` name arrays are empty. `flaminio-meta nodes` includes each node's
 observed `storeUuid` and `storeGeneration`.
+
+`flaminio-meta stores [VOLUME]` prints one JSON line for each volume and chunk that needs
+attention: quarantined volumes, stores that the membership names but their nodes no longer have
+(`lost_isr`, `lost`), moves and replacements under way, released copies not yet deleted, and why a
+chunk is blocked. It prints nothing when every chunk is on the stores it names.
 
 ### Phase-1 nodes and a replicated volume
 

@@ -22,7 +22,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 10 | A faster first attach after a restart | Attach limits sized for what an attach does now (docs/issues/6); partition scanning goes off once libublk accepts the flag (ublk-org/libublk-rs#72) | With item 2 | [#6](https://github.com/jsfakian/Flaminio/issues/6) |
 | 11 | Draining volumes that are not attached | A drain moves only attached volumes: their target carries the moves out | With the operator | [#17](https://github.com/jsfakian/Flaminio/issues/17) |
 | 12 | Zero-copy local reads after an attach | With `--zero-copy`, local reads that waited for reconciliation fail with EINVAL, and the target drops the local replica for 3 s each time | Before the chaos run (step 8) | [#5](https://github.com/jsfakian/Flaminio/issues/5) |
-| 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | With the node agent (step 6) | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
+| 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | #90 deletes released copies; older ones that no record names, and `ForgetNode` for a store that is gone, remain | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
 | 14 | Tombstones on nodes outside Kubernetes | After #90 activation, own-node IO sweeps; the CSI agent cannot list or confirm. For a data node that must be confirmed by hand (fl-c), an operator uses `lab.sh vol-confirm` as that node's IO | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
 | 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 16 | Raw-block readonly | Implemented: each readonly raw-block publication binds a read-only ublk device of its own; the shipped-image root test passed; the lab step waits for a run on §18's hosts | A run of `make csi-test` on §18's hosts; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
@@ -77,7 +77,9 @@ store UUID and a service-owned lifetime. Implementation is on
 `issue/90-store-incarnation-authority`. A new database starts in identity mode `LEGACY` and
 needs administrator `enroll-store` activation before create or attach. Snapshot and root
 identity profiles refuse. After ordinary ISR removal the current target drives
-`ReplaceReplicaStore` and reconstructs the current chunk before join. Lab
+`ReplaceReplicaStore` and reconstructs the current chunk before join. Nodes delete the copies
+that moves and replacements release. Still open: a move or replacement whose destination store is
+lost again cannot be cancelled, and a store that is gone keeps its release slot (#13). Lab
 checks remain pending: shared VMs refuse #83 storage admission, and no physical
 store-replacement campaign has been run. #61 cloud policy and #45 recovery stages are not
 part of this issue. The issue-local ADR stays Proposed.

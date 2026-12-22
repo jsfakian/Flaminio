@@ -78,6 +78,26 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	store := kv.NewMem(nil)
+	activate(t, store)
+	f := serveFixture(t, store)
+	// Every node heartbeats before any create; fl-s is registered and stopped.
+	ctx := context.Background()
+	for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d", "fl-s"} {
+		if _, err := f.svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411", StoreUuid: testStoreUUID(n)}}); err != nil {
+			t.Fatal(err)
+		}
+		if n == "fl-s" {
+			continue
+		}
+		if _, err := f.svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func activate(t *testing.T, store kv.KV) {
+	t.Helper()
 	mode, err := domain.EncodeIdentityMode(domain.IdentityMode{Schema: domain.ModeSchema, Mode: domain.ModeActive, Generation: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +105,12 @@ func newFixture(t *testing.T) *fixture {
 	if applied, err := store.Txn(context.Background(), []kv.Cmp{{Key: domain.IdentityModeKey(), Rev: 0}}, []kv.Op{{Key: domain.IdentityModeKey(), Value: mode}}); err != nil || !applied {
 		t.Fatalf("activate identity: %v %v", applied, err)
 	}
+}
+
+// serveFixture serves store, whatever its identity mode, with no nodes.
+func serveFixture(t *testing.T, store kv.KV) *fixture {
+	t.Helper()
+	var err error
 	f := &fixture{t: t, dir: t.TempDir(), store: store, calls: map[string]int{}}
 	if f.ca, err = pki.NewCA("test", time.Hour); err != nil {
 		t.Fatal(err)
@@ -112,19 +138,6 @@ func newFixture(t *testing.T) *fixture {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	f.addr = lis.Addr().String()
-	// Every node heartbeats before any create; fl-s is registered and stopped.
-	ctx := context.Background()
-	for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d", "fl-s"} {
-		if _, err := f.svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411", StoreUuid: testStoreUUID(n)}}); err != nil {
-			t.Fatal(err)
-		}
-		if n == "fl-s" {
-			continue
-		}
-		if _, err := f.svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	return f
 }
 

@@ -74,9 +74,11 @@ the cached barrier can clear. No pending initial set coexists with move or
 released refs, preserving the response bound (3R refs <=2R+5 for RF<=5).
 
 Grant role selection is deterministic at each snapshot: exact placed ref in pending set plus
-matching published chunk initial_operation => INITIAL; otherwise exact ISR ref => MEMBER; exact placed
-non-ISR ref => REJOIN; otherwise exact current move/replacement destination => its destination
-role. Ref/lifetime mismatch or unsupported combination refuses. Finish's gate/header compares
+matching published chunk initial_operation => INITIAL; otherwise exact ISR ref => MEMBER; otherwise
+exact current move destination, placed or not => MOVE_DEST, and a replacement destination not yet
+placed => REPLACEMENT_DEST; otherwise exact placed ref => REJOIN. (Corrected in implementation:
+this said REJOIN for a placed destination, against protocol §7 "Add", so no move could finish;
+[decisions](decisions.md).) Ref/lifetime mismatch or unsupported combination refuses. Finish's gate/header compares
 revalidate that choice. INITIAL is forbidden for enrolled legacy chunks. A partially materialized
 pending chunk may resume only if its valid existing geometry, empty/zero map, no historical
 layers and durable fence match that original operation; never discard unexpected blocks/history.
@@ -240,8 +242,11 @@ precreate replacement chunks outside that machine. Scheduler can delay authoriza
 fence, create and metadata callbacks independently. Checker history retains acknowledged blocks,
 actual UUID/ref provenance and grant linearization records independently of target/core flags.
 
-Each row names an assertion in `sim/check.rs`, a `Bugs` mutation and a deterministic bounded
-case in `sim/tests.rs`; clean counterpart must pass and mutant must produce a counterexample.
+Each row names an assertion, a `Bugs` mutation and a deterministic bounded case. As built, they are
+in `sim/identity.rs` (cases in `sim/tests.rs`), `sim/replacement.rs`, which runs the production
+rules of `replacement.rs`, `sim/legacy.rs` and `sim/create_recovery.rs`. `replacement_current_only`
+and `replacement_skip_pinned_root` have no flag: those profiles refuse, which
+`accept_unsupported_profile` covers. Clean counterpart must pass and mutant must produce a counterexample.
 Existing write linearizability/lease/minimum checks stay enabled, not replaced by these checks.
 
 | Check / independently observed rule | Mutation | Bounded witness |

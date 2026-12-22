@@ -465,6 +465,26 @@ root reconstruction are not implemented and refuse with those profiles. After or
 removal the current target calls `ReplaceReplicaStore`, reconstructs the complete current
 chunk, rechecks that frontier and joins the new ref before dropping the old one.
 
+- **One implementation.** `flaminio-repl/src/replacement.rs` holds these rules. The node engine
+  and the simulator run the same code.
+- **Withheld chunks.** While a chunk's ISR still names a lost store, its node's new store takes no
+  part in that chunk, but it opens its session and serves its other chunks. Without this, two
+  nodes that each lose a store wait for each other for ever.
+- **Every copy is full unless its store earned the data.** Dirty sets belong to the store that
+  missed the writes. A store that is not in the ISR, and was not removed from it by this target,
+  is copied in full, whatever its grant calls it.
+- **A lost destination.** If the new store is lost too before it joins, the request stays
+  pending: there is no way to cancel it. `flaminio-meta stores` reports the chunk.
+
+### Released copies
+
+A drop leaves the old copy on its disk, and records its store in the chunk's `released_refs`,
+which holds two. Every 30 s a node lists the chunks its store was released from, deletes those
+copies, and confirms them against the exact header and replica-gate revisions it listed. A
+confirmation read before a later change to the chunk is refused, so a copy that was placed there
+again is never confirmed away. A chunk with two unconfirmed releases cannot move or be replaced
+again until one is confirmed; a store that is gone never confirms (#13).
+
 ## 8. Timing assumptions
 
 - **Delays:** none are bounded. Messages may be delayed arbitrarily or lost with their
@@ -591,6 +611,15 @@ on 2026-11-04 (docs/issues/11):
 | `BeginResync` without a grant (§7) | `catches_begin_without_grant` |
 | Accept a cancelled grant (§3) | `catches_accept_cancelled_grant` |
 | Replace a store without the chunk version | `catches_replace_without_version` |
+| Name the replica set again when a joined new store rejoins (§7) | `catches_rejoin_names_replicas` |
+| Name, in a Hello, chunks the new store is not assigned (§7) | `catches_hello_names_lost_copies` |
+| Join a store that was lost while its copy ran (§7) | `catches_join_for_lost_store` |
+| Join from a stale frontier (§7) | `catches_join_stale_frontier` |
+| Grant a placed move destination REJOIN (§7, moves) | `catches_placed_destination_rejoins` |
+| Delete a released copy from an old listing (§7) | `catches_delete_by_old_listing` |
+| Confirm a release without its revisions (§7) | `catches_confirm_without_revision` |
+| Clean up a first-epoch-0 volume's chunks (§3) | `catches_legacy_zero_epoch_cleanup` |
+| Collect a create plan that a live authority still names | `identity_gc_weak_classifier_is_required_counterexample` |
 | Reconstruct a replacement from the dirty set only | `catches_replacement_dirty_only` |
 | Promote a blank store as source (§6) | `catches_promote_blank_source` |
 | Accept an unsupported snapshot or root profile | `catches_accept_unsupported_profile` | |

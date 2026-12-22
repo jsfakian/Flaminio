@@ -9,6 +9,7 @@
 //	flaminio-meta [--server host:7400] [--target-nonce HEX] attach <volume> <node> [unless-target|only-if-target]
 //	flaminio-meta [--server host:7400] delete <volume>
 //	flaminio-meta [--server host:7400] volumes
+//	flaminio-meta [--server host:7400] stores [volume]     (lost stores, blocked chunks, quarantines)
 //	flaminio-meta [--server host:7400] move <volume> <chunk> <from> <to>
 //	flaminio-meta [--server host:7400] drain <node> [timeout]     (default 30m; waits until done)
 //	flaminio-meta [--server host:7400] undrain <node>
@@ -230,7 +231,7 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|delete|volumes|move|drain|undrain|tombstones|confirm|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|delete|volumes|stores|move|drain|undrain|tombstones|confirm|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   confirm <volume> <node> --replicas-deleted: only through lab.sh vol-confirm, which checks on the
@@ -510,6 +511,8 @@ func client(args []string, stdout, stderr io.Writer) error {
 		}
 	case "volumes":
 		out, err = c.ListVolumes(ctx, &metav1.ListVolumesRequest{})
+	case "stores":
+		return reportStores(ctx, c, argOr(args, 1, ""), stdout)
 	case "move":
 		if err = need(4); err == nil {
 			var chunk uint64

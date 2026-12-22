@@ -1,7 +1,7 @@
 # Issue #90: Bind replica membership to store identity — specification
 
 [Intent](intent.md) · [decisions](decisions.md) · [design](design.md).
-**Unapproved #90 draft; not implemented.** Historical #61 approvals apply only to the source
+**Approved 2026-11-20; implemented on the issue branch** ([report](report.md)). Historical #61 approvals apply only to the source
 snapshot at `5696573a126c0abe26347d3c9700e557489613cf`, not this moved/revised plan.
 
 ## Terms

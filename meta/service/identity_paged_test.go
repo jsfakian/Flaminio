@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -417,6 +418,95 @@ func TestTombstoneNamesEveryStoreOfAReplacedChunk(t *testing.T) {
 		}
 		if !slices.Equal(domain.SortRefs(got), want) {
 			t.Fatalf("stores %v, want %v", got, want)
+		}
+	})
+}
+
+// S7: one store's pending deletions are listed 32 at a time, and each ends on exact confirmations.
+func TestTombstoneListingPagesAndConfirmations(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s, _ := keyedService(t, store)
+		addNodes(t, s, "a", "b")
+		ctx := context.Background()
+		const volumes = 33
+		for i := range volumes {
+			id := fmt.Sprintf("v%02d", i)
+			if _, err := create(s, id, 1, 2, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list := func(node string, limit uint32, cursor []byte) (*metav1.ListTombstonesResponse, error) {
+			n := nodeOf(t, s, node)
+			return s.ListTombstones(identityIO(node), &metav1.ListTombstonesRequest{
+				Node: node, Ref: refsOfNodes(node)[0], ObservedStoreGeneration: n.StoreGeneration, Limit: limit, Cursor: cursor,
+			})
+		}
+		if _, err := list("a", 33, nil); code(err) != codes.InvalidArgument {
+			t.Fatalf("33 summaries: %v", err)
+		}
+		if _, err := list("a", 32, bytes.Repeat([]byte{'x'}, 1025)); code(err) != codes.InvalidArgument {
+			t.Fatalf("a cursor of 1025 bytes: %v", err)
+		}
+		all := func(node string) map[string]*metav1.Tombstone {
+			t.Helper()
+			out := map[string]*metav1.Tombstone{}
+			var cursor []byte
+			for {
+				page, err := list(node, 32, cursor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(page.Tombstones) > 32 || proto.Size(page) > 32<<10 {
+					t.Fatalf("page of %d, %d bytes", len(page.Tombstones), proto.Size(page))
+				}
+				for _, x := range page.Tombstones {
+					out[x.Volume] = x
+				}
+				if page.Complete {
+					return out
+				}
+				cursor = page.NextCursor
+			}
+		}
+		pending := all("a")
+		if len(pending) != volumes || len(all("b")) != volumes {
+			t.Fatalf("%d volumes", len(pending))
+		}
+		confirm := func(x *metav1.Tombstone, change func(*metav1.ConfirmDeletionRequest)) error {
+			r := &metav1.ConfirmDeletionRequest{
+				Volume: x.Volume, Node: "a", Ref: x.Ref, FirstEpoch: x.FirstEpoch, ObservedStoreGeneration: nodeOf(t, s, "a").StoreGeneration,
+				ExpectedRootRevision: x.RootRevision, ExpectedRefRevision: x.RefRevision, DeletionOperation: x.DeletionOperation,
+			}
+			if change != nil {
+				change(r)
+			}
+			_, err := s.ConfirmDeletion(identityIO("a"), r)
+			return err
+		}
+		x := pending["v07"]
+		for name, change := range map[string]func(*metav1.ConfirmDeletionRequest){
+			"another store": func(r *metav1.ConfirmDeletionRequest) {
+				r.Ref = &metav1.ReplicaRef{Node: "a", DeviceUuid: altUUID("a")}
+			},
+			"another operation": func(r *metav1.ConfirmDeletionRequest) { r.DeletionOperation = bytes16(9) },
+			"another volume":    func(r *metav1.ConfirmDeletionRequest) { r.FirstEpoch++ },
+			"another lifetime":  func(r *metav1.ConfirmDeletionRequest) { r.ObservedStoreGeneration++ },
+		} {
+			if confirm(x, change) == nil {
+				t.Errorf("%s confirmed the deletion", name)
+			}
+		}
+		if err := confirm(x, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := confirm(x, nil); err != nil {
+			t.Fatalf("a repeated confirmation: %v", err)
+		}
+		if left := all("a"); len(left) != volumes-1 || left["v07"] != nil || len(all("b")) != volumes {
+			t.Fatalf("%d left for a", len(left))
 		}
 	})
 }

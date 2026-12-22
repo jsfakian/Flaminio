@@ -5,13 +5,14 @@
 - **Spec:** approved by Ioannis Sfakianakis, 2026-11-20, of the published clear snapshot (`docs/issues/publication-2026-11-20.json`, content_sha256=`c8126d6e64c1c2d9f9be994e55656aa6689949e8a63165129adb2f03ec1bad54`).
 - **Design:** approved by Ioannis Sfakianakis, 2026-11-20, of the same published clear snapshot.
 
-The 2026-11-20 approval covers the published clear post-review text (including every plan-review fix recorded after the earlier 2026-11-13 approval, where present). Nothing is implemented yet.
+The 2026-11-20 approval covers the published clear post-review text (including every plan-review fix recorded after the earlier 2026-11-13 approval, where present).
 
 ## Current status
 
 The dedicated tracker move was authorized by the user; #90 exists. Spec and design of the
 published clear snapshot are approved 2026-11-20 (see Approvals). That approval is
-implementation permission for this issue's plan; accepting any ADR remains a separate
+implementation permission for this issue's plan, which is implemented on
+`issue/90-store-incarnation-authority` ([report](report.md)); accepting any ADR remains a separate
 ship-spec step. No #61 review round is relabeled as a #90 review.
 
 ## Historical source approvals — provenance only
@@ -219,3 +220,32 @@ not new approvals. These corrections remain unapproved.
 - **Shared wire fixture (R1-M-M9):** snapshot and root payloads belong to #51 and #58, which define
   their canonical bytes, and FLDT vectors stay with the handoff tests. Bootstrap refusals are
   checked by the engine and replica tests, not by the fixture.
+
+## Settled while fixing the conformance check
+
+- **Cleanup of released copies is part of #90,** as the user decided: a chunk's two release slots
+  would otherwise fill and stop its moves. The node sweeps every 30s, 64 chunks to a
+  confirmation. #13 keeps old copies that no record names, and `ForgetNode`.
+- **A release needs no age limit and no fence holder:** safety comes from the exact header and gate
+  revisions of the confirmation and from the replica's own open sessions, not from time.
+- **A quarantined tombstone is not cleanup authority:** it is not listed and cannot be confirmed.
+  Pending deletions must finish before enrollment; otherwise the volume's name stays blocked.
+- **A placed move destination is granted MOVE_DEST.** core-design.md said REJOIN, protocol §7
+  MOVE_DEST. REJOIN never creates a chunk, so no move could finish. The target copies such a
+  destination in full, so the wider role cannot promote an empty copy.
+- **Withheld chunks:** a chunk whose ISR still names a node's lost store is left out of the new
+  store's session, instead of refusing the whole session. Two nodes that both lost a store
+  otherwise deadlock.
+- **`initial_operation` is kept after the initial copies are earned;** only `initial_pending_refs`
+  forbids a move, replacement or release.
+- **Metadata calls take turns by volume** within their class, and in order within a volume.
+- **Memory snapshots of one revision share an image** when their key counts also match: expiry
+  removes keys without a new revision.
+- **Status is a client command:** `flaminio-meta stores` computes the report from the nodes and
+  volumes an administrator can already read. It adds no RPC and prints no token or grant.
+- **`enroll-store` reads keys and digests as it prints them (base64);** digests also in hex.
+  It read cursors in hex only, so an inventory of more than one page could not be finished from
+  its own output.
+- **Known limits:** a move or replacement whose destination store is lost before it joins cannot be
+  cancelled, and a store that is gone never confirms its release (#13's `ForgetNode`).
+  Both show in `flaminio-meta stores`.

@@ -6,7 +6,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -493,6 +495,114 @@ func TestStoreEnrollmentObservationUUIDChange(t *testing.T) {
 		}
 		if got.Status.VerificationGeneration < 2 {
 			t.Fatalf("uuid change did not restart verification: %+v", got.Status)
+		}
+	})
+}
+
+// S8: a legacy volume over the reply bound is converted whole, and served in pages only.
+func TestStoreEnrollmentOfALargeVolume(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s := enrollService(t, store)
+		if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:1"}}); err != nil {
+			t.Fatal(err)
+		}
+		const chunks = 2956 // One more than fits.
+		if _, err := domain.AdmitIdentity((chunks-1)*mib, mib, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		h, err := json.Marshal(domain.Header{ID: "big", SizeBytes: chunks * mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Epoch: 3, FirstEpoch: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := json.Marshal(domain.Chunk{Replicas: []string{"a"}, ISR: []string{"a"}, ISRVer: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops := []kv.Op{{Key: volumeKey("big"), Value: h}}
+		for i := range uint32(chunks) {
+			ops = append(ops, kv.Op{Key: chunkKey("big", i), Value: c})
+		}
+		for page := range slices.Chunk(ops, kv.MaxTxnOps) {
+			if ok, err := store.Txn(ctx, nil, page); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+		}
+		op, digest := bytes16(12), bytes.Repeat([]byte{1}, 32)
+		if _, err := s.BeginStoreEnrollment(ctx, &metav1.BeginStoreEnrollmentRequest{
+			Operation: op, EvidenceDigest: digest, BinaryInventoryDigest: digest, ActiveProfiles: []uint32{0}, ExpectedModeRevision: modeRevision(t, store, s),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ObserveEnrollmentStore(identityIO("a"), &metav1.ObserveEnrollmentStoreRequest{
+			Operation: op, Node: "a", StoreUuid: testStoreUUID("a"), Challenge: digest,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		status, rev, items := inventoryAll(t, s, op)
+		if len(items) < chunks {
+			t.Fatalf("%d items", len(items))
+		}
+		enroll := func(batch int, items []*metav1.InventoryItem) error {
+			var id [16]byte
+			binary.BigEndian.PutUint64(id[8:], uint64(batch+1))
+			r := &metav1.EnrollStoresRequest{Operation: op, InventoryGeneration: status.InventoryGeneration, ExpectedRevision: rev, BatchId: id[:]}
+			for _, item := range items {
+				b := bindItem(item, "a", true, "")
+				if item.Kind == uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_HEADER) {
+					b.Refs = nil
+				}
+				r.Bindings = append(r.Bindings, b)
+			}
+			got, err := s.EnrollStores(ctx, r)
+			if err == nil {
+				status, rev = got.Status, got.Revision
+			}
+			return err
+		}
+		if err := enroll(0, items[:17]); code(err) != codes.InvalidArgument {
+			t.Fatalf("17 bindings: %v", err)
+		}
+		// A batch takes the bindings that fit a transaction; the next one goes on after them.
+		for batch := 0; int(status.EnrollCursor) < len(items); batch++ {
+			next := int(status.EnrollCursor)
+			if err := enroll(batch, items[next:min(next+16, len(items))]); err != nil {
+				t.Fatalf("batch %d: %v", batch, err)
+			}
+			if int(status.EnrollCursor) <= next {
+				t.Fatalf("batch %d took nothing", batch)
+			}
+		}
+		status, rev = verifyAll(t, s, op, rev)
+		if _, err := s.ActivateStoreIdentity(ctx, &metav1.ActivateStoreIdentityRequest{
+			Operation: op, InventoryGeneration: status.InventoryGeneration, ExpectedRevision: rev,
+			InventoryDigest: status.InventoryDigest, VerifyDigest: status.VerifyDigest, BinaryInventoryDigest: status.BinaryInventoryDigest,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "big"}); code(err) != codes.FailedPrecondition {
+			t.Fatalf("whole read: %v", err)
+		}
+		read, r := 0, &metav1.ReadIdentityVolumePageRequest{Volume: "big", Limit: 128}
+		for {
+			page, err := s.ReadIdentityVolumePage(ctx, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range page.Chunks {
+				if int(c.Index) != read || c.Chunk.IsrRefs[0].DeviceUuid != testStoreUUID("a") {
+					t.Fatalf("chunk %d: %+v", read, c)
+				}
+				read++
+			}
+			if page.Complete {
+				break
+			}
+			r.FirstEpoch, r.NextChunk = 1, page.NextChunk
+			r.ExpectedHeaderRevision, r.ExpectedReplicaGateRevision = page.HeaderRevision, page.ReplicaGateRevision
+		}
+		if read != chunks {
+			t.Fatalf("read %d chunks", read)
 		}
 	})
 }

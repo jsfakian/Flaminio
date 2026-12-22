@@ -1,8 +1,8 @@
 # Issue #90: Store-bound replica membership — design
 
 [Issue](https://github.com/jsfakian/Flaminio/issues/90) · [spec](spec.md) ·
-[decisions](decisions.md) · [Proposed ADR](adr-proposal.md). **Unapproved draft; not implemented.**
-Moved from #61 at `5696573a126c0abe26347d3c9700e557489613cf`; its historical approvals are
+[decisions](decisions.md) · [Proposed ADR](adr-proposal.md). **Approved 2026-11-20;
+implemented on the issue branch** ([report](report.md)). Moved from #61 at `5696573a126c0abe26347d3c9700e557489613cf`; its historical approvals are
 provenance, not approval of #90 or of these corrections.
 
 The facts it starts from:
