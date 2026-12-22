@@ -279,3 +279,41 @@ The round 5 Nit was confirmed fixed, R5-D-1 partly:
 
 - **R6-D-1 Low (rest of R5-D-1):** the test did not check that the pages a paged refresh has already
   collected survive a replacement. Fixed as the reviewer proposed and tried; not reviewed again.
+
+## Conformance
+
+Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:
+
+- **B1:** a completed move adds its source to `released_refs`, which nothing ever removes from, and
+  which holds two. A chunk cannot move back to such a store, and its third move cannot finish.
+- **B2:** a pending deletion converted from the old format is quarantined but still listed, so the
+  node deletes its replicas and can never confirm.
+- **B3:** `IdentityTarget`, `IdentityMetadata` and `CompletionFrontier` are used by the simulator
+  only, so its replacement, source, ack and frontier mutants do not check the production rules.
+- **B4:** the planned legacy-cleanup and garbage-collection mutants do not exist.
+- **B5:** the paged read and attach, replacement reconstruction and the tables below lack tests.
+
+| Rule / commitment | Verdict | Evidence |
+|---|---|---|
+| S1 Record identity | PASS | `meta/service/register.go`, `engine.rs` registration; `identity_service_test.go:59` (both backends: A→B→A, label CAS, delayed heartbeat), `TestIdentityLifetimeSurvivesHeartbeatExpiryAndReregister`. ForgetNode deferred (decisions.md) |
+| S2 Exact session identity | FAIL (test) | Built: Hello binding `engine.rs:4506-4525`, grant `grant.go:120-240`; tests `identity_remote_tls_hello_refuses_wrong_uuid_and_old_token_before_mutation`, `fast_read_admission_and_completion_check_store_identity`. Old ack/lease non-transfer is tested only on the sim-only model (B3) |
+| S3 Authorized durable bootstrap | FAIL (partial test) | Built: `replica.rs` Bootstrap, `replica/mod.rs:481`, `grant.go`; tests `initial_hello_creates_then_member_reopen_and_fence_survives_restart`, `member_hello_never_recreates_a_missing_chunk`, `replica_grant_test.go:72`. Missing: etcd compaction, gate/mode change across pages, chunk-set substitution, 32-row accept and b+4/b+1 bounds, completion epoch/version races, expired grant, takeover and partial-creation restart, metadata-outage behaviour |
+| S4 Treat loss honestly | FAIL (test) | Built: registration never rewrites refs; grant refuses a mismatched ref. No adapter or engine test found where a member's UUID changes and the ISR shrinks or waits; old-ref credit is model-only (B3) |
+| S5 Replacement admission | FAIL | `isr_identity.go:277`, `identity_records.go` CheckReplace, `engine.rs:4727`; `identity_service_test.go:198` covers admission refusals only. B1, B3, B5 |
+| S6 Lost source and fencing | FAIL (test) | Built: CheckReplace needs a surviving ISR; MEMBER never creates. All-ISR-lost is tested only by `catches_promote_blank_source` on the model |
+| S7 Format, cleanup, contracts | FAIL | Native exact-ref cleanup tested (`identity_service_test.go:59`). B1, B2. Status shows refs and node store UUID only: a quarantined volume returns "volume is quarantined" (`service.go:309`), and no output shows observed/earned mismatch or blocked chunks. No budget+1 cleanup fixtures |
+| S8 Legacy activation | FAIL | Phases, quarantine, correction, FE0: `store_enrollment_test.go:139,254,341,459`. B2. No tests for tombstone projection, paged-legacy path, 16/+1 or 120/+1, lost replies per phase, activation races, CLI `enroll-store`, daemon Observe |
+| S9 Executable proof and scope | FAIL | B3, B4. Physical qualification: lab, pending |
+| Identity/registration design | PASS | As S1 |
+| Consumable INITIAL | PASS | `grant.go:440`; `catches_earn_before_initial_durable`, `catches_reissue_consumed_initial`, `replica_grant_test.go:170-210` |
+| Pinned KV snapshot | FAIL (partial) | `meta/kv/snapshot.go:80-90` clones the whole database per handle; core-design requires one image shared per revision. With the 64 MiB cap this limits concurrent grants as the database grows |
+| Wire v4 profile | PASS | `frame.rs:32`, `api/testdata/replica-identity-v4.json`; `identity_v4_shared_*`, `TestReplicaIdentityV4Fixture` |
+| Resource caps and metaclient | FAIL (partial) | Caps `session.rs:252-263,750-753`, `metaclient/src/lib.rs`; `tests/budget.rs`. Queues are FIFO: no round-robin by volume/peer |
+| B90 and transaction table | FAIL (test) | B90 caps: `initialization_geometry_test.go:18-32`. Most boundary fixtures in budgets.md "Planned both-backend boundary tests" are absent |
+| Paged legacy read/attach | FAIL (test) | `meta/service/paged.go`; B5 |
+| Cleanup schema3 | FAIL | `cleanup_identity.go`; B1, B2 |
+| FE0/LID local target and CSI | FAIL (partial test) | `runtime.rs:525-700`, `text.rs:214-260`, CSI `owners.go`; `delayed_old_lid_detach_does_not_stop_the_replacement`, `identity_r1*_test.go`. No parser or daemon tests for `device-info-v2` / `attachment-status-v2`, the 1024/+1 line cap or v1 FE0 refusal; no Go-Rust-CSI FE0 acceptance test |
+| Go/Rust interop for grants and replacement | FAIL (test) | `meta-interop` and `interop.rs` call no grant, initial completion, replacement or cleanup RPC (only the static wire fixture) |
+| NOSPACE delete-only exception | FAIL (test) | Existing #76 tests still pass the path (`create_test.go:523`, `create_nospace_etcd_test.go:19`); the #90 model check and mutant are missing (B4) |
+| Docs | FAIL (partial) | Protocol §§1/3/6/7/9, architecture §10.1, README, lab guide, follow-ups, Makefile help updated. See below |
+| Lab campaign | Pending | Not run; not counted as a failure |
