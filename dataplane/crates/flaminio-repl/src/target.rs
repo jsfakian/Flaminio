@@ -117,6 +117,10 @@ pub struct Bugs {
     pub new_store_stands_for_lost: bool,
     /// Remove failed members in the order they failed, whether or not their store is lost.
     pub remove_lost_like_others: bool,
+    /// A takeover's removals stand, whichever members lose their store or come back later.
+    pub keep_takeover_removals: bool,
+    /// Reads go to a member once its removal is taken back, though the request may still commit.
+    pub read_after_asked_removal: bool,
     /// Go on asking for the join of a store that was lost since.
     pub keep_lost_joiner: bool,
     /// Credit a member with the writes its previous session left unanswered.
@@ -277,8 +281,11 @@ impl Chunk {
         s
     }
 
+    /// A removal asked and then taken back is pending too: the next request, for the ISR as it is
+    /// now, either makes a newer version or is refused with the one that the removal made.
     fn change_pending(&self) -> bool {
         !self.removing.is_empty()
+            || !self.read_blocked.is_empty()
             || self.joining.is_some()
             || self.add_replica.is_some()
             || self.drop_replica.is_some()
@@ -1648,8 +1655,8 @@ impl<P: Clone + Debug> Target<P> {
     }
 
     /// Takes back removals of chunk `i` until the members left are as many as the minimum and
-    /// one of them still has its store: `last` first, then the highest node, and lost stores
-    /// only when no other is left. Writes wait for a member that cannot be removed (spec §4);
+    /// one of them still has its store: first one with an open session, then `last`, then the highest
+    /// node, and lost stores only when no other is left. Writes wait for a member that cannot be removed (spec §4);
     /// it is proposed again, if still failed, once that is possible.
     fn trim_removals(&mut self, i: usize, last: Option<NodeId>) {
         loop {
@@ -1660,11 +1667,14 @@ impl<P: Clone + Debug> Target<P> {
             if enough && intact {
                 return;
             }
-            let back = c
-                .removing
-                .iter()
-                .copied()
-                .max_by_key(|&n| (!self.lost(i, n), Some(n) == last, n));
+            let back = c.removing.iter().copied().max_by_key(|&n| {
+                (
+                    !self.lost(i, n),
+                    self.session_of(n).is_some(),
+                    Some(n) == last,
+                    n,
+                )
+            });
             let Some(n) = back else {
                 return;
             };
@@ -2720,6 +2730,12 @@ impl<P: Clone + Debug> Target<P> {
             match &c.phase {
                 Phase::Fencing => {
                     if c.isr.is_subset(&c.fenced) {
+                        #[cfg(test)]
+                        if !self.bugs.keep_takeover_removals {
+                            c.removing.clear();
+                        }
+                        #[cfg(not(test))]
+                        c.removing.clear();
                         let pending = c.uncertain.clone();
                         #[cfg(test)]
                         let pending = if self.bugs.no_reconcile {
@@ -2753,6 +2769,15 @@ impl<P: Clone + Debug> Target<P> {
                         #[cfg(test)]
                         let waited = waited || self.bugs.no_takeover_wait;
                         let fenced = c.isr.intersection(&c.fenced).count();
+                        #[cfg(test)]
+                        let keep = self.bugs.keep_takeover_removals;
+                        #[cfg(not(test))]
+                        let keep = false;
+                        // Decided anew at every pass, until the change is made: a member fenced
+                        // before may have lost its store, and one away may be back.
+                        if !keep {
+                            c.removing.clear();
+                        }
                         if waited && fenced >= min {
                             let unfenced: Vec<NodeId> =
                                 c.isr.difference(&c.fenced).copied().collect();
@@ -3000,18 +3025,23 @@ impl<P: Clone + Debug> Target<P> {
         }
         for change in &changes {
             let i = change.chunk as usize;
-            let c = &mut self.chunks[i];
-            if let Some(from) = c.drop_replica
-                && change
-                    .new_replicas
-                    .as_ref()
-                    .is_some_and(|replicas| !replicas.contains(&from))
-                && c.read_blocked.insert(from, change.expected_ver).is_none()
-            {
-                if from == self.node {
-                    c.local_gen += 1;
+            // Whoever this leaves out may be out of the service's ISR from now on, even if the
+            // removal is taken back before an answer (§5, read sources).
+            let c = &self.chunks[i];
+            let out: Vec<NodeId> = c.isr.difference(&change.new_isr).copied().collect();
+            #[cfg(test)]
+            let out: Vec<NodeId> = out
+                .into_iter()
+                .filter(|&n| !self.bugs.read_after_asked_removal || c.drop_replica == Some(n))
+                .collect();
+            for from in out {
+                let c = &mut self.chunks[i];
+                if c.read_blocked.insert(from, change.expected_ver).is_none() {
+                    if from == self.node {
+                        c.local_gen += 1;
+                    }
+                    self.retire_source_reads(i, from);
                 }
-                self.retire_source_reads(i, from);
             }
         }
         // Advance even if this batch is refused or its reply is lost, so retries of early
@@ -6835,6 +6865,113 @@ mod tests {
                 assert_eq!(b.isr(), left);
             }
         }
+    }
+
+    /// A new target of two chunks, both on nodes 2 and 3 or more: node 2 is fenced, and the
+    /// removal of the others, which are away, is asked and gets no answer.
+    fn takeover_without(replicas: &[NodeId]) -> Bench {
+        let mut b = Bench::with_chunks(&[replicas, &[5, 6]], 1);
+        b.down.extend(&replicas[1..]);
+        b.hold_meta_if = Some(|m| matches!(m, MetaRequest::ChangeIsr { .. }));
+        b.restart(2);
+        b.until("the removal is asked", |b| !b.held_meta.is_empty());
+        b
+    }
+
+    #[test]
+    fn a_takeover_removal_is_decided_anew_when_a_store_is_lost() {
+        for replicas in [&[2, 3][..], &[2, 3, 4]] {
+            // The others are still away when the first request is given up, or back already.
+            for back in [false, true] {
+                let mut b = takeover_without(replicas);
+                lose_store(&mut b, 2);
+                b.held_meta.clear();
+                b.hold_meta_if = None;
+                if !back {
+                    b.advance(10_000 * MS);
+                    assert_eq!(b.isr().len(), replicas.len(), "a copy left the ISR");
+                }
+                b.down.clear();
+                b.until("served from the others", |b| b.serves(0));
+                assert_eq!(b.isr(), replicas[1..].iter().copied().collect());
+                // Nothing asked in vain held up the other chunk.
+                b.down.insert(6);
+                b.until("chunk 1 without 6", |b| b.t.chunks[1].isr == [5].into());
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_with_a_session_is_kept_before_one_away() {
+        let mut b = Bench::new(&[2, 3, 4], 1);
+        b.hold_meta_if = Some(|m| matches!(m, MetaRequest::ChangeIsr { .. }));
+        b.down.extend([3, 4]);
+        let now = b.now;
+        b.t.fail_peer(now, 3);
+        b.t.fail_peer(now, 4);
+        b.advance(10 * MS);
+        assert_eq!(b.t.chunks[0].removing, [3, 4].into());
+        b.down.remove(&3);
+        b.until("3 is back", |b| b.t.session_of(3).is_some());
+        lose_store(&mut b, 2);
+        b.advance(10 * MS);
+        assert_eq!(b.t.chunks[0].removing, [2, 4].into());
+    }
+
+    #[test]
+    fn a_removal_asked_and_taken_back_blocks_reads_until_a_newer_version() {
+        let mut b = Bench::new(&[2, 3], 1);
+        b.hold_meta_if = Some(|m| matches!(m, MetaRequest::ChangeIsr { .. }));
+        b.down.insert(3);
+        let (now, ver) = (b.now, b.t.chunks[0].isr_ver);
+        b.t.fail_peer(now, 3);
+        b.advance(10 * MS);
+        assert_eq!(b.held_meta.len(), 1);
+        // 2 loses its store, which takes the removal of 3 back; then its disk returns, and 3.
+        lose_store(&mut b, 2);
+        b.advance(10 * MS);
+        assert_eq!(b.t.chunks[0].removing, [2].into());
+        b.t.withhold(2, BTreeSet::new());
+        b.down.clear();
+        b.until("3 is back", |b| b.t.session_of(3).is_some());
+        assert!(
+            !b.t.may_read_from(0, 3),
+            "the first request may still commit"
+        );
+        // Its answer is lost; the next request is made on the version it left.
+        b.held_meta.clear();
+        b.hold_meta_if = None;
+        b.until("reads from 3", |b| b.t.may_read_from(0, 3));
+        assert!(b.t.chunks[0].isr_ver > ver);
+    }
+
+    #[test]
+    fn a_takeover_removal_that_committed_unheard_is_learned() {
+        let mut b = takeover_without(&[2, 3]);
+        b.down.clear();
+        b.until("3 is fenced", |b| b.t.chunks[0].fenced.contains(&3));
+        // It commits, but its answer is lost; 3 has come back meanwhile.
+        let (_, body) = b.held_meta.remove(0);
+        assert!(matches!(b.meta.handle(&body), MetaReply::Applied { .. }));
+        b.held_meta.clear();
+        b.hold_meta_if = None;
+        let service = |b: &Bench| b.meta.volume(VOL).unwrap().chunks[0].isr.clone();
+        b.until("3 is a member again", |b| {
+            b.t.chunks[0].isr_ver > 1 && b.isr() == [2, 3].into()
+        });
+        assert_eq!(service(&b), [2, 3].into());
+    }
+
+    #[test]
+    fn reads_go_on_when_every_removal_asked_is_taken_back() {
+        let mut b = Bench::new(&[2, 3], 1);
+        let ver = b.t.chunks[0].isr_ver;
+        b.t.chunks[0].read_blocked = [(2, ver), (3, ver)].into();
+        let op = b.read(0);
+        assert!(!b.done.contains_key(&op));
+        b.until("the read", |b| b.done.contains_key(&op));
+        assert_eq!(b.isr(), [2, 3].into());
+        assert!(b.t.chunks[0].isr_ver > ver && !b.t.chunks[0].change_pending());
     }
 
     #[test]

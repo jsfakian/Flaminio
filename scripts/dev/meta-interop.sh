@@ -28,7 +28,8 @@ geometry_node=$(printf 'n0-%0125d' 0 | tr 0 x)
 geometry_node="n0-${geometry_node:3}"
 issue geometry-agent "spiffe://lab/flaminio/node/$geometry_node/agent" --client
 
-port=$((20000 + RANDOM % 20000))
+# Below the ephemeral range (32768), where any client may hold a port.
+port=$((20000 + RANDOM % 12000))
 enroll_port=$((port + 1))
 # The fixture activates identity, registers opened stores, creates earned volumes
 # and attaches them: create, attach and replica sessions refuse until ACTIVE.
@@ -36,7 +37,7 @@ enroll_port=$((port + 1))
 pid=$!
 admin() { "$dir/flaminio-meta" --server "127.0.0.1:$port" --cert "$dir/admin.crt" --key "$dir/admin.key" --ca "$dir/ca/ca.crt" "$@" >/dev/null; }
 for _ in $(seq 50); do admin nodes 2>/dev/null && break; sleep 0.1; done
-admin get v
+admin get v || { cat "$dir/server.log" >&2; exit 1; }
 admin get bounded-isr
 
 "$dir/geometry-interop" --dir "$dir" 2>"$dir/geometry.log" &

@@ -333,6 +333,29 @@ Not changed: a refused ISR change is made again without a pause (R8-S-1's last s
 answer carries the current rows, so the next request differs, and the one known refusal that
 repeats is no longer sent.
 
+### Round 9
+
+Reviewed `acaf47e..7963ee6`: the round 8 fixes and three new tests. Code review: needs_fix (1 High).
+Security review: needs_fix (2 Medium, 1 Low, 1 Nit). All fixed:
+
+- **R9-C-1 (High), R9-S-1 (Medium), one cause:** a takeover's removals stood when the fenced member
+  lost its store before they committed. The only copies could leave the ISR, or an empty ISR was asked
+  for without end, which held up the volume's other changes. They are now decided anew at each pass.
+  Scenario `loss_after_a_takeover_removal`, bug `keep_takeover_removals`.
+- **R9-S-2 (Medium)** taking back a removal already asked made its member readable while the request
+  could still commit: a deposed target could serve a stale read. Reads now wait for a newer ISR version,
+  as for a move's source. The simulator checks every read of a current target against the service's
+  ISR. Scenario `delayed_removal_commits`, bug `read_after_asked_removal`.
+- **R9-S-3 (Low)** a member away could be kept in place of one with an open session.
+- **R9-S-4 (Nit)** `meta-interop.sh`'s ports are below the ephemeral range, and a fixture that does not
+  start shows its log.
+
+The first version of the fix left a removal whose answer was lost unknown to the target (cluster
+simulator, seed 18204): it now asks until it learns the outcome. 40,000 seeds pass.
+
+The reviewer's six sequences were run again on the fixed code. The fixes of this round have not been
+reviewed.
+
 ## Conformance
 
 Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:

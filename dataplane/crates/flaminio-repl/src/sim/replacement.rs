@@ -598,6 +598,17 @@ impl World {
         };
         match o {
             Output::Send { to, msg } => {
+                // §5: the target of the current epoch reads only from the service's ISR.
+                if let Request::Read { chunk, .. } = msg.body
+                    && let Some(v) = self.meta.volume(VOL).filter(|v| v.epoch == rt.epoch)
+                    && !v.chunks[chunk as usize]
+                        .isr_refs
+                        .iter()
+                        .any(|r| r.node == to)
+                {
+                    self.fail(format!("read of chunk {chunk} from {to}, out of the ISR"));
+                    return;
+                }
                 let expected = matches!(msg.body, Request::Hello { .. }).then(|| {
                     self.newest.insert((id, to), msg.session);
                     rt.roles.insert(to, roles(&rt.members, &rt.sm, to));
@@ -1395,11 +1406,61 @@ impl World {
         Ok(())
     }
 
+    /// The node loses its store, which is returned as it was.
+    fn take_store(&mut self, node: NodeId) -> Node {
+        let n = &self.nodes[node as usize];
+        let blank = Node::blank(node, n.generation, n.inc, &self.bugs);
+        let old = std::mem::replace(&mut self.nodes[node as usize], blank);
+        self.lose(node);
+        old
+    }
+
+    /// The node starts again with a store it had before.
+    fn put_back(&mut self, node: NodeId, mut old: Node) -> Result<(), String> {
+        old.generation = self.meta.register_store(node, old.store)?;
+        old.inc = self.nodes[node as usize].inc + 1;
+        old.sweeping = false;
+        old.replica.restart();
+        old.boot = Bootstrap::new(old.store, old.generation);
+        old.boot.bugs = self.bugs.replica;
+        self.nodes[node as usize] = old;
+        self.end_targets(|rt| rt.node == node);
+        Ok(())
+    }
+
     fn break_links(&mut self, node: NodeId) {
         let ids: Vec<u64> = self.targets.keys().copied().collect();
         for id in ids {
             self.disconnect(id, node);
         }
+    }
+
+    /// The service applies a request for this ISR of chunk 0, and no answer arrives.
+    fn shrink(&mut self, isr: Vec<ReplicaRef>) -> Result<(), String> {
+        let change = Change {
+            chunk: 0,
+            expected_ver: self.chunks()[0].isr_ver,
+            isr,
+            replicas: None,
+            operation: None,
+        };
+        let epoch = self.meta.volume(VOL).expect("volume").epoch;
+        if !self.meta.change_isr(VOL, epoch, &[change]) {
+            return Err("the shrink was refused".into());
+        }
+        Ok(())
+    }
+
+    /// The service answers again, and `away`, the only copy of chunk 0, returns.
+    fn only_copy_stays(mut self, away: ReplicaRef) -> Result<Report, String> {
+        self.run_until(self.now + 3 * SEC)?;
+        self.unanswered = |_| false;
+        self.run_until(self.now + 10 * SEC)?;
+        if !self.in_isr(0, away) {
+            return Err("the only copy left the ISR".into());
+        }
+        self.cut.clear();
+        self.run()
     }
 
     fn in_isr(&self, chunk: ChunkIdx, r: ReplicaRef) -> bool {
@@ -1460,64 +1521,79 @@ pub fn failure_beside_missing_copies(seed: u64, bugs: Bugs) -> Result<Report, St
 /// Of the two members left of chunk 0, one cannot be reached and then the other loses its store,
 /// under a target on a third node. The copy out of reach is the only one: it stays a member.
 pub fn loss_beside_an_unreachable_member(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, away, lost) = two_left(seed, bugs)?;
+    // The target decides to remove it, but gets no answer.
+    w.run_until(w.now + SEC)?;
+    w.lose(lost.node);
+    w.only_copy_stays(away)
+}
+
+/// The same, but a new target decides at its takeover to go on without the unreachable member,
+/// before the other loses its store.
+pub fn loss_after_a_takeover_removal(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, away, lost) = two_left(seed, bugs)?;
+    w.attach(SPARE);
+    w.run_until(w.now + 10 * SEC)?;
+    w.lose(lost.node);
+    w.only_copy_stays(away)
+}
+
+/// Again the same, but the other member returns and the lost store is put back; then the request
+/// that left out the latter, delayed until now, commits, and its answer is lost.
+pub fn delayed_removal_commits(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, away, lost) = two_left(seed, bugs)?;
+    w.run_until(w.now + SEC)?;
+    // No replacement begins, so the old store will do when it returns.
+    w.unanswered = |call| matches!(call, Call::Change { .. } | Call::Replace(_));
+    let old = w.take_store(lost.node);
+    w.run_until(w.now + SEC)?;
+    w.cut.clear();
+    w.run_until(w.now + 2 * SEC)?;
+    w.put_back(lost.node, old)?;
+    w.run_until(w.now + 2 * SEC)?;
+    w.shrink(vec![lost])?;
+    let id = *w.targets.keys().next_back().expect("a target");
+    for block in 0..BLOCKS {
+        w.submit(id, 0, Extent::new(block, 1), false);
+    }
+    w.run_until(w.now + 100 * MS)?;
+    if w.in_isr(0, away) {
+        return Err("the delayed request did not commit".into());
+    }
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// Chunk 0 with two members left, under a target on a third node whose ISR changes get no
+/// answer: the first member cannot be reached any more, the second is still there.
+fn two_left(seed: u64, bugs: Bugs) -> Result<(World, ReplicaRef, ReplicaRef), String> {
     let mut w = World::scripted(seed, bugs)?;
     let isr = w.chunks()[0].isr_refs.clone();
     let left: Vec<ReplicaRef> = isr.iter().copied().filter(|r| r.node != 0).collect();
-    let alone = Change {
-        chunk: 0,
-        expected_ver: w.chunks()[0].isr_ver,
-        isr: left.clone(),
-        replicas: None,
-        operation: None,
-    };
     w.unanswered = |call| matches!(call, Call::Change { .. });
     w.attach(SPARE);
     w.run_until(w.now + 2 * SEC)?;
-    let epoch = w.meta.volume(VOL).expect("volume").epoch;
-    if !w.meta.change_isr(VOL, epoch, &[alone]) {
-        return Err("the shrink was refused".into());
-    }
+    w.shrink(left.clone())?;
     let zero = isr.iter().find(|r| r.node == 0).expect("a member").node;
     w.cut.insert(zero);
     w.break_links(zero);
     w.run_until(w.now + 3 * SEC)?;
-    let (away, lost) = (left[0], left[1].node);
-    w.cut.insert(away.node);
-    w.break_links(away.node);
-    // The target decides to remove it, but gets no answer.
-    w.run_until(w.now + SEC)?;
-    w.lose(lost);
-    w.run_until(w.now + 3 * SEC)?;
-    w.unanswered = |_| false;
-    w.run_until(w.now + 10 * SEC)?;
-    if !w.in_isr(0, away) {
-        return Err("the only copy left the ISR".into());
-    }
-    w.cut.clear();
-    w.run()
+    w.cut.insert(left[0].node);
+    w.break_links(left[0].node);
+    Ok((w, left[0], left[1]))
 }
 
 /// A node's old store is put back after its replacement by a new one has begun, and another
 /// member of the chunk fails. The replacement cannot end, but the chunk goes on without both.
 pub fn old_store_returns(seed: u64, bugs: Bugs) -> Result<Report, String> {
     let mut w = World::scripted(seed, bugs)?;
-    let holder = &w.nodes[HOLDER as usize];
-    let blank = Node::blank(HOLDER, holder.generation, holder.inc, &w.bugs);
-    let mut old = std::mem::replace(&mut w.nodes[HOLDER as usize], blank);
-    w.lose(HOLDER);
+    let old = w.take_store(HOLDER);
     w.wait("the replacement", |w| w.chunks()[0].moving_to.is_some())?;
     let new = w.nodes[HOLDER as usize].me(HOLDER);
     if w.in_isr(0, new) {
         return Err("the new store joined at once".into());
     }
-    old.generation = w.meta.register_store(HOLDER, old.store)?;
-    old.inc = w.nodes[HOLDER as usize].inc + 1;
-    old.sweeping = false;
-    old.replica.restart();
-    old.boot = Bootstrap::new(old.store, old.generation);
-    old.boot.bugs = w.bugs.replica;
-    w.nodes[HOLDER as usize] = old;
-    w.end_targets(|rt| rt.node == HOLDER);
+    w.put_back(HOLDER, old)?;
     w.run_until(w.now + 10 * SEC)?;
     let target = w.targets.values().next_back().expect("a target").node;
     let mut isr = w.chunks()[0].isr_refs.iter();
@@ -1731,10 +1807,12 @@ mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 13] = [
+    const SCRIPTED: [Run; 15] = [
         first_copies_missing,
         failure_beside_missing_copies,
         loss_beside_an_unreachable_member,
+        loss_after_a_takeover_removal,
+        delayed_removal_commits,
         old_store_returns,
         crossed_replacements,
         rejoin_before_drop,
@@ -1843,6 +1921,10 @@ mod tests {
             "took the place";
         catches_change_with_copies_pending: target.admit_pending_io, failure_beside_missing_copies,
             "the shrink of chunk 2";
+        catches_keep_takeover_removals: target.keep_takeover_removals,
+            loss_after_a_takeover_removal, "the only copy left the ISR";
+        catches_read_after_asked_removal: target.read_after_asked_removal,
+            delayed_removal_commits, "out of the ISR";
         catches_remove_lost_like_others: target.remove_lost_like_others,
             loss_beside_an_unreachable_member, "the only copy left the ISR";
         catches_old_store_stands: members.old_store_stands, old_store_returns,

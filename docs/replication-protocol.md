@@ -185,8 +185,9 @@ So the lease set always contains the ISR that the metadata service holds.
 
 **Read sources.** Reads go only to ISR members **whose removal is not in flight**. A member
 being removed may already be out of the metadata service's ISR, so a new target would not fence
-it (§6). Under this rule, an old target only ever reads from members of the metadata service's
-current ISR.
+it (§6). A removal the target takes back stays in flight for reads until a newer ISR version: the
+request may still commit, so the target asks for the ISR as it is now until it learns of one. Under this rule, an old target only ever reads from members of the
+metadata service's current ISR.
 
 **Failed local reads** (`Target::on_read_failed`, docs/issues/5). The data plane reads the local
 replica's store itself, so a local read can fail with no reply: a device read error, or a
@@ -471,9 +472,10 @@ chunk, rechecks that frontier and joins the new ref before dropping the old one.
   store is left out of that chunk's sessions, and serves the node's others. For that chunk the
   node has failed, whatever its session: it is not fenced, confirms no lease, serves no read, and
   leaves the ISR as soon as the minimum allows, before a member that is only unreachable: the
-  target never asks for an ISR of lost stores alone. So a chunk that cannot be replaced holds up
-  no other, and an empty store never passes for a member. Once a replacement has begun, only its new store will
-  do: the old one, put back, is left out too.
+  target never asks for an ISR of lost stores alone. A takeover's removals are decided anew at
+  each pass until one commits, as a fenced member may lose its store meanwhile. So a chunk that
+  cannot be replaced holds up no other, and an empty store never passes for a member. Once a
+  replacement has begun, only its new store will do: the old one, put back, is left out too.
 - **Initial copies pending.** The service refuses every ISR change of such a chunk, and with it
   the whole request, so the target leaves the chunk out of its requests.
 - **A join of a store lost since** is given up: the target makes the same change without it. Only
