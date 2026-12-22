@@ -280,6 +280,33 @@ The round 5 Nit was confirmed fixed, R5-D-1 partly:
 - **R6-D-1 Low (rest of R5-D-1):** the test did not check that the pages a paged refresh has already
   collected survive a replacement. Fixed as the reviewer proposed and tried; not reviewed again.
 
+### Round 7
+
+The one round the user asked for after the conformance check. Reviewed `81bebe1..b217f72`, code
+correctness (medium) and security: both needs_fix. R6-D-1 was confirmed fixed. Neither found a way
+to delete a copy in use, to bypass authorization, or for an empty store to become a member.
+
+- **R7-S-1 Medium, R7-C-2 High (one cause):** a chunk whose ISR names a lost store and cannot shrink
+  had every Hello to the node's new store refused, so none of the node's other chunks of the volume
+  was restored. Fixed: the chunk is withheld whether or not its ISR names the store, and the target
+  treats the node as failed for that chunk only. The simulator now checks progress chunk by chunk;
+  before, one stuck chunk ended the check for its whole run.
+- **R7-C-1 High:** a refused replacement was sent again at once, for ever, ahead of every later
+  chunk. Fixed: it waits for the next refresh, and a chunk with full release slots is not asked for.
+- **Found by the stricter check:** the join of a store lost since its resync, on a chunk that is
+  also moving, never ended, and its reads and writes hung. Fixed: the target makes the change
+  without that store.
+- **R7-S-2, R7-S-3 Low, R7-C-3 Medium:** protocol, decisions and contracts described withholding and
+  the release confirmation wrongly. Corrected to the code.
+- **R7-C-4 Medium:** nothing tested that a session being set up keeps a released copy. Test added; it
+  fails without the guard.
+- **R7-C-5 Low:** `stores` stopped at a large volume that changed while it was read. It starts that
+  volume again, up to 5 times, then reports it and goes on.
+- **Nits R7-S-4, R7-C-N1:** fixed.
+
+New simulator mutants: `catches_new_store_stands_for_lost`, `catches_refused_first`,
+`catches_keep_lost_joiner`. The fixes of this round have not been reviewed.
+
 ## Conformance
 
 Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:

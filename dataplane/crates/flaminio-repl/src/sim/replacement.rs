@@ -12,8 +12,8 @@
 //! lost. A loss never takes a chunk's last good copy. Then the run settles, and checks:
 //! - linearizability per block, final reads included;
 //! - no copy is deleted while the metadata service names it;
-//! - full, equal replicas on current stores, no move left, and no copy nobody names, unless a
-//!   chunk was left in a state that only an administrator can repair ([`World::stuck`]).
+//! - full, equal replicas on current stores, no move left, and no copy nobody names, for every
+//!   chunk but one left in a state that only an administrator can repair ([`World::stuck`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -111,6 +111,8 @@ struct Runtime {
     roles: BTreeMap<NodeId, BTreeMap<ChunkIdx, Role>>,
     /// Current session of each node, and those whose connection broke.
     busy: bool,
+    /// The chunks of the request under way, when `busy`.
+    asked: Vec<ChunkIdx>,
     wake_at: Option<Time>,
     /// Client operations in flight: target operation → history index.
     ops: BTreeMap<u64, usize>,
@@ -205,7 +207,8 @@ pub struct Report {
     pub deleted: u32,
     pub kept: u32,
     pub returned: u32,
-    pub stuck: bool,
+    /// Chunks left in a state that only an administrator can repair.
+    pub stuck: u32,
 }
 
 pub struct World {
@@ -232,6 +235,8 @@ pub struct World {
     spare: bool,
     /// Calls of a target that the service does not answer, in a scripted run.
     unanswered: fn(&Call) -> bool,
+    /// Nodes that nothing reaches.
+    cut: BTreeSet<NodeId>,
     released_before: BTreeSet<(ChunkIdx, ReplicaRef)>,
     /// When a chunk lost its last in-sync copy.
     no_source: BTreeMap<ChunkIdx, Time>,
@@ -298,6 +303,7 @@ impl World {
             min_isr,
             spare,
             unanswered: |_| false,
+            cut: BTreeSet::new(),
             released_before: BTreeSet::new(),
             no_source: BTreeMap::new(),
             report: Report::default(),
@@ -430,16 +436,19 @@ impl World {
             .collect()
     }
 
-    /// Why chunks can no longer reach their full replica set by themselves, if they cannot.
-    /// A store that is gone deletes nothing, so each lost store keeps its release; and a move
-    /// or replacement whose destination is lost cannot end. A Hello names all the node's
-    /// chunks, so one such chunk holds up the others.
-    fn stuck(&self) -> bool {
-        self.chunks().iter().any(|c| {
+    /// The chunks that can no longer reach their full replica set by themselves. A store that
+    /// is gone deletes nothing, so each lost store keeps its release; and a move or replacement
+    /// whose destination is lost cannot end. No such chunk holds up another.
+    fn stuck(&self) -> BTreeSet<ChunkIdx> {
+        let stuck = |c: &crate::meta::IdentityChunk| {
             c.isr_refs.iter().filter(|r| self.current(**r)).count() < self.min_isr
                 || c.moving_to.is_some_and(|to| !self.current(to))
                 || c.released.iter().filter(|r| !self.current(**r)).count() >= MAX_RELEASED
-        })
+        };
+        (0..)
+            .zip(self.chunks())
+            .filter_map(|(i, c)| stuck(c).then_some(i))
+            .collect()
     }
 
     // --- Network ---
@@ -503,6 +512,7 @@ impl World {
                 observed,
                 roles: BTreeMap::new(),
                 busy: false,
+                asked: Vec::new(),
                 wake_at: None,
                 ops: BTreeMap::new(),
             },
@@ -538,6 +548,10 @@ impl World {
                 .next_step(self.min_isr, |n| rt.observed.get(&n).copied());
             if let Some(step) = step {
                 rt.busy = true;
+                rt.asked = match &step {
+                    Step::Drop(changes) => changes.iter().map(|c| c.chunk).collect(),
+                    Step::Start { chunk, .. } => vec![*chunk],
+                };
                 let epoch = rt.epoch;
                 let call = match step {
                     Step::Drop(changes) => Call::Drop(changes),
@@ -647,7 +661,10 @@ impl World {
                 return;
             }
             Answer::Failed { req } => {
-                rt.busy &= req.is_some();
+                if req.is_none() {
+                    rt.busy = false;
+                    rt.members.refuse(&std::mem::take(&mut rt.asked));
+                }
                 self.drain(id);
                 return;
             }
@@ -655,8 +672,16 @@ impl World {
         };
         match req {
             Some(req) if !rt.sm.accepts_meta_reply(req) => return,
-            None => rt.busy = false,
-            _ => {}
+            // The engine reads the rows of an applied change only.
+            None => {
+                rt.busy = false;
+                let asked = std::mem::take(&mut rt.asked);
+                if rows.is_empty() {
+                    rt.members.refuse(&asked);
+                }
+            }
+            Some(_) if rows.len() == CHUNKS as usize => rt.members.retry_refused(),
+            Some(_) => {}
         }
         if epoch == rt.epoch {
             for (chunk, row) in rows {
@@ -1169,6 +1194,7 @@ impl World {
         let ((at, _), ev) = self.queue.pop_first().expect("periodic events");
         self.now = at;
         match ev {
+            Ev::ToReplica { to, .. } if self.cut.contains(&to) => {}
             Ev::ToReplica {
                 target,
                 to,
@@ -1231,9 +1257,12 @@ impl World {
         Ok(())
     }
 
-    fn check_settled(&self) -> Result<(), String> {
+    fn check_settled(&self, stuck: &BTreeSet<ChunkIdx>) -> Result<(), String> {
         for (i, c) in self.chunks().iter().enumerate() {
             let chunk = i as ChunkIdx;
+            if stuck.contains(&chunk) {
+                continue;
+            }
             let bad = |why: &str| Err(format!("chunk {i} {why} after settling: {c:?}"));
             if c.moving_to.is_some() {
                 return bad("still moves");
@@ -1291,7 +1320,8 @@ impl World {
         }
         self.chaos = false;
         self.run_until(CHAOS + SETTLE)?;
-        self.report.stuck = self.stuck();
+        let stuck = self.stuck();
+        self.report.stuck = stuck.len() as u32;
         let epoch = self.meta.volume(VOL).expect("volume").epoch;
         let id = *self
             .targets
@@ -1305,12 +1335,14 @@ impl World {
         }
         self.run_until(CHAOS + SETTLE + 5 * SEC)?;
         self.check_history()?;
-        if !self.report.stuck {
-            if self.history[first..].iter().any(|h| h.ret.is_none()) {
-                return Err("a final read did not complete".into());
-            }
-            self.check_settled()?;
+        let unread = |h: &&Hist| h.ret.is_none() && !stuck.contains(&h.chunk);
+        if let Some(h) = self.history[first..].iter().find(unread) {
+            return Err(format!(
+                "the final read of chunk {} did not complete",
+                h.chunk
+            ));
         }
+        self.check_settled(&stuck)?;
         Ok(self.report)
     }
 }
@@ -1492,17 +1524,112 @@ pub fn late_confirmation(seed: u64, bugs: Bugs) -> Result<Report, String> {
     w.run()
 }
 
+/// The only store with a chunk's current data is lost. Nothing can restore that chunk, and the
+/// node's others are replaced all the same.
+pub fn sole_source_lost(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let me = w.nodes[HOLDER as usize].me(HOLDER);
+    let alone = Change {
+        chunk: 0,
+        expected_ver: w.chunks()[0].isr_ver,
+        isr: vec![me],
+        replicas: None,
+        operation: None,
+    };
+    let epoch = w.meta.volume(VOL).expect("volume").epoch;
+    if !w.meta.change_isr(VOL, epoch, &[alone]) {
+        return Err("the shrink was refused".into());
+    }
+    w.lose(HOLDER);
+    let r = w.run()?;
+    if r.stuck != 1 {
+        return Err(format!("{} chunks are stuck, not one", r.stuck));
+    }
+    Ok(r)
+}
+
+/// A new target takes over right after a loss, when the other holders of chunk 0 cannot be
+/// reached. The empty store must not pass for the member that is left.
+pub fn takeover_after_loss(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let holders = w.chunks()[0].isr_refs.iter().map(|r| r.node);
+    w.cut = holders.filter(|&n| n != HOLDER).collect();
+    w.lose(HOLDER);
+    w.attach(SPARE);
+    w.run_until(w.now + 10 * SEC)?;
+    w.cut.clear();
+    let r = w.run()?;
+    if r.stuck != 0 {
+        return Err("a lost store took the place of the copies left".into());
+    }
+    Ok(r)
+}
+
+/// A replica is lost once its resync is done, while another move of its chunk is under way: no
+/// replacement can begin until the move ends, and the move waits for the join.
+pub fn lost_joiner_of_a_moving_chunk(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let old = w.nodes[HOLDER as usize].me(HOLDER);
+    w.break_links(HOLDER);
+    w.wait("the shrink", |w| !w.in_isr(0, old))?;
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    let joins = |ev: &Ev| match ev {
+        Ev::Call {
+            call: Call::Change { changes, .. },
+            ..
+        } => changes.iter().any(|c| c.chunk == 0 && c.isr.contains(&old)),
+        _ => false,
+    };
+    w.wait("the join's request", |w| w.queue.values().any(joins))?;
+    let isr = &w.chunks()[0].isr_refs;
+    let from = *isr.iter().find(|r| r.node != HOLDER).expect("a member");
+    let to = w.nodes[SPARE as usize].me(SPARE);
+    let operation = w.operation();
+    w.meta
+        .begin_move(VOL, 0, from, to, operation)
+        .map_err(|e| format!("move: {e}"))?;
+    w.lose(HOLDER);
+    w.run_until(w.now + 10 * MS)?;
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// The service never answers the requests to replace chunk 0. The node's others are replaced.
+pub fn first_refused(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    w.unanswered = |call| matches!(call, Call::Replace(r) if r.chunk == 0);
+    w.lose(HOLDER);
+    let new = w.nodes[HOLDER as usize].me(HOLDER);
+    let others = (1..CHUNKS).filter(|&c| {
+        w.chunks()[c as usize]
+            .replica_refs
+            .iter()
+            .any(|r| r.node == HOLDER)
+    });
+    let others: Vec<ChunkIdx> = others.collect();
+    w.run_until(w.now + 20 * SEC)?;
+    if others.is_empty() || !others.iter().all(|&c| w.in_isr(c, new)) {
+        return Err(format!("one of {others:?} lacks replicas"));
+    }
+    w.unanswered = |_| false;
+    w.run()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 5] = [
+    const SCRIPTED: [Run; 9] = [
         crossed_replacements,
         rejoin_before_drop,
         lost_while_joining,
         late_listing,
         late_confirmation,
+        sole_source_lost,
+        first_refused,
+        takeover_after_loss,
+        lost_joiner_of_a_moving_chunk,
     ];
 
     #[test]
@@ -1517,13 +1644,10 @@ mod tests {
             total.deleted += r.deleted;
             total.kept += r.kept;
             total.returned += r.returned;
-            stuck += u32::from(r.stuck);
+            stuck += r.stuck;
         }
         // The runs must have been through what they are for.
-        assert!(
-            stuck < 30,
-            "{stuck} runs stopped being checked for progress"
-        );
+        assert!(stuck < 30, "{stuck} chunks were not checked for progress");
         assert!(
             total.losses > 100
                 && total.replaced > 100
@@ -1599,6 +1723,11 @@ mod tests {
             "the first copies";
         catches_transfer_old_ack_lease: target.transfer_old_ack_lease, run_seed,
             "ack_lease_ref_isolation";
+        catches_refused_first: members.refused_first, first_refused, "lacks replicas";
+        catches_new_store_stands_for_lost: target.new_store_stands_for_lost, takeover_after_loss,
+            "took the place";
+        catches_keep_lost_joiner: target.keep_lost_joiner, lost_joiner_of_a_moving_chunk,
+            "still moves";
         catches_join_for_lost_store: target.join_for_lost_store, lost_while_joining,
             "full_range_before_join";
         catches_join_stale_frontier: meta.join_stale_frontier, run_seed,

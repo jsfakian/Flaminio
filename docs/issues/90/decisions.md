@@ -226,16 +226,21 @@ not new approvals. These corrections remain unapproved.
 - **Cleanup of released copies is part of #90,** as the user decided: a chunk's two release slots
   would otherwise fill and stop its moves. The node sweeps every 30s, 64 chunks to a
   confirmation. #13 keeps old copies that no record names, and `ForgetNode`.
-- **A release needs no age limit and no fence holder:** safety comes from the exact header and gate
-  revisions of the confirmation and from the replica's own open sessions, not from time.
+- **A release needs no age limit and no fence holder:** safety comes from the chunk records'
+  listed revisions, which the confirmation names, and from the replica's own sessions, not from
+  time. Header, gate, mode and lifetime are read by the confirmation and only guard its own
+  transaction, so the listing carries no header or gate revision (contracts.md corrected).
 - **A quarantined tombstone is not cleanup authority:** it is not listed and cannot be confirmed.
   Pending deletions must finish before enrollment; otherwise the volume's name stays blocked.
 - **A placed move destination is granted MOVE_DEST.** core-design.md said REJOIN, protocol §7
   MOVE_DEST. REJOIN never creates a chunk, so no move could finish. The target copies such a
   destination in full, so the wider role cannot promote an empty copy.
-- **Withheld chunks:** a chunk whose ISR still names a node's lost store is left out of the new
-  store's session, instead of refusing the whole session. Two nodes that both lost a store
-  otherwise deadlock.
+- **Withheld chunks:** a chunk on a node's lost store is left out of the new store's session until
+  its replacement begins, whether or not its ISR still names the store, instead of refusing the
+  whole session. For that chunk the target treats the node as failed. Otherwise two nodes that
+  both lost a store deadlock, and one chunk without a source stops the node's others (R7-S-1).
+- **A refused replacement waits for the next refresh,** 2s by default, behind the other chunks
+  (R7-C-1).
 - **`initial_operation` is kept after the initial copies are earned;** only `initial_pending_refs`
   forbids a move, replacement or release.
 - **Metadata calls take turns by volume** within their class, and in order within a volume.

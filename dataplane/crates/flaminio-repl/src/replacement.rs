@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::meta::{ChunkMeta, IsrChange, MAX_CHANGES_PER_REQUEST};
+use crate::meta::{ChunkMeta, IsrChange, MAX_CHANGES_PER_REQUEST, MAX_RELEASED};
 use crate::types::{ChunkIdx, NodeId, OperationId, ReplicaRef, Role, StoreGeneration, StoreId};
 
 /// A requested move of a chunk's replica: to another node, or (`replacement`) to the store that
@@ -32,6 +32,9 @@ pub struct Row {
     pub moving: Option<Move>,
     /// Initial replicas that have not confirmed their empty chunk yet.
     pub pending_initial: u32,
+    /// Stores that moves and replacements released, and that have not confirmed deleting their
+    /// copies.
+    pub released: usize,
 }
 
 impl Row {
@@ -125,12 +128,16 @@ pub struct Bugs {
     pub rejoin_names_replicas: bool,
     /// Name chunks in a Hello that the node's new store is not assigned.
     pub hello_names_lost_copies: bool,
+    /// Ask again for a refused change at once, ahead of every other chunk's.
+    pub refused_first: bool,
 }
 
 /// Every chunk of a target's volume.
 #[derive(Debug, Clone, Default)]
 pub struct Membership {
     rows: Vec<Row>,
+    /// Chunks whose last request failed, until [`Membership::retry_refused`].
+    refused: BTreeSet<ChunkIdx>,
     #[cfg(test)]
     pub bugs: Bugs,
 }
@@ -139,6 +146,7 @@ impl Membership {
     pub fn new(rows: Vec<Row>) -> Self {
         Self {
             rows,
+            refused: BTreeSet::new(),
             #[cfg(test)]
             bugs: Bugs::default(),
         }
@@ -170,8 +178,8 @@ impl Membership {
         (old.map(|m| m.operation) != Some(begun.operation)).then_some(begun.to.node)
     }
 
-    /// The chunks that node `n`, whose store is `store` now, held out of the ISR on a store it
-    /// lost, and whose replacement has not begun ([`crate::target::Target::withhold`]).
+    /// The chunks that node `n`, whose store is `store` now, held on a store it lost, and whose
+    /// replacement has not begun ([`crate::target::Target::withhold`]).
     pub fn withheld(&self, n: NodeId, store: StoreId) -> BTreeSet<ChunkIdx> {
         #[cfg(test)]
         if self.bugs.hello_names_lost_copies {
@@ -181,7 +189,6 @@ impl Membership {
         let lost = |row: &Row| {
             row.replicas.iter().any(|r| r.node == n)
                 && !row.replicas.contains(&current)
-                && !row.isr.iter().any(|r| r.node == n)
                 && row.moving.is_none_or(|m| m.to != current)
         };
         (0..)
@@ -286,6 +293,22 @@ impl Membership {
         })
     }
 
+    /// The metadata service did not apply the last request for these chunks. Leaves them out of
+    /// [`Membership::next_step`], so that one chunk that cannot be replaced neither holds up the
+    /// others nor has the target ask without a pause.
+    pub fn refuse(&mut self, chunks: &[ChunkIdx]) {
+        #[cfg(test)]
+        if self.bugs.refused_first {
+            return;
+        }
+        self.refused.extend(chunks);
+    }
+
+    /// The volume was read again: the refused requests may be made again.
+    pub fn retry_refused(&mut self) {
+        self.refused.clear();
+    }
+
     /// The next request that advances a replacement. One is outstanding at a time.
     pub fn next_step(
         &self,
@@ -294,7 +317,10 @@ impl Membership {
     ) -> Option<Step> {
         let mut drops = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
-            let Some(m) = row.replacement() else {
+            let Some(m) = row
+                .replacement()
+                .filter(|_| !self.refused.contains(&(i as ChunkIdx)))
+            else {
                 continue;
             };
             let change = |isr: Vec<ReplicaRef>, replicas: Vec<ReplicaRef>| Change {
@@ -320,7 +346,12 @@ impl Membership {
             return Some(Step::Drop(drops));
         }
         for (i, row) in self.rows.iter().enumerate() {
-            if row.pending_initial > 0 || row.moving.is_some() || row.isr.len() < min_isr {
+            if row.pending_initial > 0
+                || row.moving.is_some()
+                || row.isr.len() < min_isr
+                || row.released >= MAX_RELEASED
+                || self.refused.contains(&(i as ChunkIdx))
+            {
                 continue;
             }
             for &old in row.replicas.iter().filter(|r| !row.isr.contains(r)) {
@@ -412,6 +443,27 @@ mod tests {
         }
         assert_eq!(m.merge(9, base), None);
         assert_eq!(m.rows().len(), 1);
+    }
+
+    #[test]
+    fn a_chunk_that_cannot_be_replaced_waits_for_no_other() {
+        let lost = row(&[r(0, 0), r(1, 1)], &[r(0, 0)]);
+        let full = Row {
+            released: MAX_RELEASED,
+            ..lost.clone()
+        };
+        let mut m = Membership::new(vec![full, lost.clone(), lost]);
+        let next = |m: &Membership| match m.next_step(1, |n| (n == 1).then_some(([9; 16], 1))) {
+            Some(Step::Start { chunk, .. }) => Some(chunk),
+            _ => None,
+        };
+        assert_eq!(next(&m), Some(1));
+        m.refuse(&[1]);
+        assert_eq!(next(&m), Some(2));
+        m.refuse(&[2]);
+        assert_eq!(next(&m), None, "asked again before the volume was read");
+        m.retry_refused();
+        assert_eq!(next(&m), Some(1));
     }
 
     #[test]

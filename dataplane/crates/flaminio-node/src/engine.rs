@@ -816,6 +816,7 @@ impl TargetRt {
                 _ => None,
             },
             pending_initial: c.initial_pending_refs.len() as u32,
+            released: c.released_refs.len(),
         }
     }
 
@@ -3674,12 +3675,14 @@ impl<D: BlockDevice> Engine<D> {
                         self.close_stale_role_sessions(now, &volume);
                     }
                     Answer::ReplaceReplicaStore(r) => {
+                        rt.members.refuse(&[chunk]);
                         eprintln!(
                             "flaminio-node: {volume}: replacement of chunk {chunk} refused: {}",
                             r.reason
                         );
                     }
                     Answer::Failed { code, message } => {
+                        rt.members.refuse(&[chunk]);
                         eprintln!(
                             "flaminio-node: {volume}: ReplaceReplicaStore failed: {code:?}: {message}"
                         );
@@ -3701,6 +3704,9 @@ impl<D: BlockDevice> Engine<D> {
                     return;
                 };
                 rt.replace_busy = false;
+                if !matches!(&answer, Answer::ChangeIsr(r) if r.applied) {
+                    rt.members.refuse(&chunks);
+                }
                 let Answer::ChangeIsr(r) = answer else {
                     self.drain(now, &volume);
                     return;
@@ -3782,6 +3788,7 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         if v.epoch == rt.view.epoch {
+            rt.members.retry_refused();
             for (i, new) in v.chunks.iter().enumerate() {
                 rt.merge_chunk(i, new);
             }
@@ -8131,6 +8138,91 @@ mod metadata_tests {
             );
             assert_eq!(held_w(&f), [0, 2], "{name}, next sweep");
         }
+    }
+
+    /// A Hello that began before the listing and waits for its grant may be about to use a copy.
+    #[test]
+    fn released_chunks_are_kept_while_a_session_is_being_set_up() {
+        let mut f = Fixture::new(1);
+        hold_w(&mut f, 1, 7);
+        let id = BootstrapId {
+            process_generation: 1,
+            connection_id: 9,
+            attempt: 9,
+        };
+        let service = &mut f.engine.service;
+        service
+            .begin_local_hello(
+                id,
+                1,
+                7,
+                2,
+                1,
+                "w",
+                4 << 20,
+                1 << 20,
+                &[0, 1, 2],
+                7,
+                1,
+                [0; 16],
+                "fl-a",
+                b"token",
+            )
+            .unwrap();
+        for (setting_up, held) in [(true, vec![0, 1, 2]), (false, vec![0, 2])] {
+            if !setting_up {
+                f.engine.service.cancel_hello(id, "test");
+            }
+            let listing = ask_releases(&mut f);
+            f.answer(
+                listing,
+                Answer::ListReleases(pb::ListReleasesResponse {
+                    volumes: vec![released("w", &[1])],
+                    next_cursor: String::new(),
+                }),
+            );
+            assert_eq!(held_w(&f), held, "setting up: {setting_up}");
+        }
+    }
+
+    /// A refused replacement neither repeats at once nor holds up the next chunk's.
+    #[test]
+    fn a_refused_replacement_waits_for_the_next_refresh() {
+        let mut f = Fixture::new(1);
+        f.identity();
+        f.engine.peer_stores.insert(
+            "fl-b".into(),
+            ([91; 16], 2, Some("127.0.0.1:1".parse().unwrap())),
+        );
+        let mut v = f.volume.clone();
+        for row in &mut v.chunks {
+            row.isr_ver = 1;
+            row.isr_refs = vec![store_of("fl-a", 81)];
+        }
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        for (i, row) in v.chunks.iter().enumerate() {
+            rt.merge_chunk(i, row);
+        }
+        f.engine.drive_replacement("v");
+        let refused = [
+            Answer::ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse::default()),
+            Answer::Failed {
+                code: flaminio_metaclient::Code::FailedPrecondition,
+                message: "refused".into(),
+            },
+        ];
+        for (chunk, answer) in (0..).zip(refused) {
+            let id = waiting(&f, |w| matches!(w, MetaWait::Replace { .. })).expect("no request");
+            assert!(matches!(
+                f.engine.meta_waits[&id],
+                MetaWait::Replace { chunk: c, .. } if c == chunk
+            ));
+            f.answer(id, answer);
+        }
+        let sent = |f: &Fixture| waiting(f, |w| matches!(w, MetaWait::Replace { .. }));
+        assert_eq!(sent(&f), None, "asked again at once");
+        f.refresh(v);
+        assert!(sent(&f).is_some(), "not asked again after a refresh");
     }
 
     #[test]

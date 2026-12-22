@@ -467,9 +467,15 @@ chunk, rechecks that frontier and joins the new ref before dropping the old one.
 
 - **One implementation.** `flaminio-repl/src/replacement.rs` holds these rules. The node engine
   and the simulator run the same code.
-- **Withheld chunks.** While a chunk's ISR still names a lost store, its node's new store takes no
-  part in that chunk, but it opens its session and serves its other chunks. Without this, two
-  nodes that each lose a store wait for each other for ever.
+- **Withheld chunks.** From the loss of a store until a chunk's replacement begins, its node's new
+  store is left out of that chunk's sessions, and serves the node's others. For that chunk the
+  node has failed, whatever its session: it is not fenced, confirms no lease, serves no read, and
+  leaves the ISR as soon as the minimum allows, before a member that is only unreachable. So a
+  chunk that cannot be replaced holds up no other, and an empty store never passes for a member.
+- **A join of a store lost since** is given up: the target makes the same change without it. Only
+  the new version ends the join, as the request that named the store may still be applied.
+- **A refused request** is made again after the next refresh, and other chunks go first. A chunk
+  whose two release slots are full is not asked for.
 - **Every copy is full unless its store earned the data.** Dirty sets belong to the store that
   missed the writes. A store that is not in the ISR, and was not removed from it by this target,
   is copied in full, whatever its grant calls it.
@@ -480,8 +486,9 @@ chunk, rechecks that frontier and joins the new ref before dropping the old one.
 
 A drop leaves the old copy on its disk, and records its store in the chunk's `released_refs`,
 which holds two. Every 30 s a node lists the chunks its store was released from, deletes those
-copies, and confirms them against the exact header and replica-gate revisions it listed. A
-confirmation read before a later change to the chunk is refused, so a copy that was placed there
+copies, and confirms them. A confirmation names the revision of each chunk's record in that
+listing, with the exact store, its generation and the volume's first epoch. One listed before a
+later change to the chunk is refused, so a copy that was placed there
 again is never confirmed away. A chunk with two unconfirmed releases cannot move or be replaced
 again until one is confirmed; a store that is gone never confirms (#13).
 
@@ -614,6 +621,9 @@ on 2026-11-04 (docs/issues/11):
 | Name the replica set again when a joined new store rejoins (§7) | `catches_rejoin_names_replicas` |
 | Name, in a Hello, chunks the new store is not assigned (§7) | `catches_hello_names_lost_copies` |
 | Join a store that was lost while its copy ran (§7) | `catches_join_for_lost_store` |
+| Let a new store stand for the lost one the ISR names (§7) | `catches_new_store_stands_for_lost` |
+| Go on asking for the join of a lost store (§7) | `catches_keep_lost_joiner` |
+| Repeat a refused replacement ahead of the others (§7) | `catches_refused_first` |
 | Join from a stale frontier (§7) | `catches_join_stale_frontier` |
 | Grant a placed move destination REJOIN (§7, moves) | `catches_placed_destination_rejoins` |
 | Delete a released copy from an old listing (§7) | `catches_delete_by_old_listing` |

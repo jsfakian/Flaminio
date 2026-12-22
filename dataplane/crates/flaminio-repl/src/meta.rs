@@ -291,6 +291,7 @@ impl IdentityChunk {
                 replacement: self.replacement,
             }),
             pending_initial: self.initial_pending.len() as u32,
+            released: self.released.len(),
         }
     }
 

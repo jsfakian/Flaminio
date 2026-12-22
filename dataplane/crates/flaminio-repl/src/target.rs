@@ -113,6 +113,10 @@ pub struct Bugs {
     /// Keep a finished resync of a store that is being replaced: its join is proposed for the new
     /// store.
     pub join_for_lost_store: bool,
+    /// Let a node's new store stand for the lost one that a chunk's ISR names.
+    pub new_store_stands_for_lost: bool,
+    /// Go on asking for the join of a store that was lost since.
+    pub keep_lost_joiner: bool,
     /// Credit a member with the writes its previous session left unanswered.
     pub transfer_old_ack_lease: bool,
     /// Admit client read/write/repair while initial copies are still pending.
@@ -1354,20 +1358,35 @@ impl<P: Clone + Debug> Target<P> {
         self.send(now, to, Request::Hello { chunks }, ReqKind::Hello);
     }
 
-    /// Leaves `chunks` out of the next Hellos to `n`: `n` is out of their ISR, and lost the store
-    /// that held them. Its new store is granted nothing on them until they are replaced, and one
-    /// such chunk would have the whole Hello refused: two nodes that each wait for the other's
-    /// replacement would never open a session.
+    /// Leaves `chunks` out of the next Hellos to `n`, which lost the store that held them. Its
+    /// new store is granted nothing on them until they are replaced, and one such chunk would
+    /// have the whole Hello refused: a chunk that cannot be replaced would hold up the node's
+    /// others. For these chunks `n` has failed, whatever its session: the new store confirms no
+    /// lease, serves no read and counts as fenced for none of them.
     pub fn withhold(&mut self, n: NodeId, chunks: BTreeSet<ChunkIdx>) {
         if chunks.is_empty() {
             self.withheld.remove(&n);
         } else {
             self.withheld.insert(n, chunks);
         }
+        for i in 0..self.chunks.len() {
+            if self.lost(i, n) {
+                self.chunks[i].fenced.remove(&n);
+            }
+        }
     }
 
     pub fn is_withheld(&self, n: NodeId, chunk: ChunkIdx) -> bool {
         self.withheld.get(&n).is_some_and(|c| c.contains(&chunk))
+    }
+
+    /// Whether `n`'s store that chunk `i` names is lost, so its session says nothing about it.
+    fn lost(&self, i: usize, n: NodeId) -> bool {
+        #[cfg(test)]
+        if self.bugs.new_store_stands_for_lost {
+            return false;
+        }
+        self.is_withheld(n, i as ChunkIdx)
     }
 
     /// Sends a request on the peer's session. Only `Hello` may go on a session that is not
@@ -1690,6 +1709,7 @@ impl<P: Clone + Debug> Target<P> {
     }
 
     fn on_fenced(&mut self, now: Time, from: NodeId, uncertain: &[(ChunkIdx, Vec<Extent>)]) {
+        let lost: Vec<bool> = (0..self.chunks.len()).map(|i| self.lost(i, from)).collect();
         let mut rows = uncertain.iter().peekable();
         for (i, c) in self.chunks.iter_mut().enumerate() {
             #[cfg(test)]
@@ -1712,7 +1732,7 @@ impl<P: Clone + Debug> Target<P> {
                 }
                 *node == from
             });
-            if !placed {
+            if !placed || lost[i] {
                 continue;
             }
             c.fenced.insert(from);
@@ -1749,6 +1769,9 @@ impl<P: Clone + Debug> Target<P> {
 
     fn send_write(&mut self, now: Time, seq: u64, to: NodeId) {
         let w = &self.writes[&seq];
+        if self.lost(w.chunk as usize, to) {
+            return;
+        }
         let repair = w.client.is_none();
         #[cfg(test)]
         let repair = repair && !self.bugs.prune_reconcile;
@@ -2049,9 +2072,10 @@ impl<P: Clone + Debug> Target<P> {
                     .all(|n| self.peers.get(n).is_some_and(|p| p.confirmed_until > now));
             }
         }
-        c.required()
-            .iter()
-            .all(|n| self.peers.get(n).is_some_and(|p| p.confirmed_until > now))
+        c.required().iter().all(|n| {
+            !(c.isr.contains(n) && self.lost(i, *n))
+                && self.peers.get(n).is_some_and(|p| p.confirmed_until > now)
+        })
     }
 
     fn pending_blocked(&self, i: usize) -> bool {
@@ -2102,14 +2126,17 @@ impl<P: Clone + Debug> Target<P> {
     }
 
     /// Whether ISR member `n` of chunk `i` may serve reads: not while its removal is in flight
-    /// (§5, read sources).
+    /// (§5, read sources), nor once its store is lost.
     fn may_read_from(&self, i: usize, n: NodeId) -> bool {
         #[cfg(test)]
         if self.bugs.read_from_removing {
             return true;
         }
         let c = &self.chunks[i];
-        !c.removing.contains(&n) && c.drop_replica != Some(n) && !c.read_blocked.contains_key(&n)
+        !self.lost(i, n)
+            && !c.removing.contains(&n)
+            && c.drop_replica != Some(n)
+            && !c.read_blocked.contains_key(&n)
     }
 
     fn start_read(
@@ -2203,7 +2230,11 @@ impl<P: Clone + Debug> Target<P> {
                     return false;
                 }
                 let need: BTreeSet<NodeId> = c.isr.iter().copied().collect();
-                if need.is_empty() || need.iter().any(|&n| self.session_of(n).is_none()) {
+                if need.is_empty()
+                    || need
+                        .iter()
+                        .any(|&n| self.lost(i, n) || self.session_of(n).is_none())
+                {
                     return false;
                 }
                 let id = self.next_digest;
@@ -2641,17 +2672,15 @@ impl<P: Clone + Debug> Target<P> {
         };
         {
             // ISR members without a session have failed. A Hello still in flight is not a
-            // failure: identity role changes close the old session and Hello again.
-            if self.chunks[i].phase != Phase::Fencing
-                && self.chunks[i].isr.iter().any(|&n| !self.session_held(n))
-            {
-                let lost: Vec<NodeId> = self.chunks[i]
-                    .isr
-                    .iter()
-                    .copied()
-                    .filter(|&n| !self.session_held(n))
-                    .collect();
-                for n in lost {
+            // failure: identity role changes close the old session and Hello again. Lost
+            // stores go first: the minimum may not allow every removal, and only the others
+            // can come back.
+            let failed = |n: &NodeId| self.lost(i, *n) || !self.session_held(*n);
+            if self.chunks[i].phase != Phase::Fencing && self.chunks[i].isr.iter().any(failed) {
+                let mut gone: Vec<NodeId> =
+                    self.chunks[i].isr.iter().copied().filter(failed).collect();
+                gone.sort_by_key(|&n| !self.lost(i, n));
+                for n in gone {
                     self.member_failed(i, n);
                 }
             }
@@ -2901,7 +2930,13 @@ impl<P: Clone + Debug> Target<P> {
             .map(|(i, c)| {
                 let mut new_isr: BTreeSet<NodeId> =
                     c.isr.difference(&c.removing).copied().collect();
-                new_isr.extend(c.joining);
+                // A joiner lost since its resync is left out. The request that named it may still
+                // be applied, until this one makes the version it expects an old one: only then
+                // is the join over (`apply_view`).
+                let left_out = |j: NodeId| self.lost(i, j);
+                #[cfg(test)]
+                let left_out = |j: NodeId| left_out(j) && !self.bugs.keep_lost_joiner;
+                new_isr.extend(c.joining.filter(|&j| !left_out(j)));
                 let new_replicas = if let Some(to) = c.add_replica {
                     if skip_resync {
                         new_isr.insert(to);
@@ -2981,6 +3016,9 @@ impl<P: Clone + Debug> Target<P> {
         let below = self.settled_below(i);
         let members: Vec<NodeId> = self.chunks[i].isr.iter().copied().collect();
         for n in members {
+            if self.lost(i, n) {
+                continue;
+            }
             self.send(
                 now,
                 n,
@@ -3035,7 +3073,12 @@ impl<P: Clone + Debug> Target<P> {
                     c.dirty.insert(r, std::mem::take(&mut d));
                 }
             }
+            let gone = self.chunks[i].joining.filter(|&j| self.lost(i, j));
             let c = &mut self.chunks[i];
+            if let Some(j) = gone.filter(|j| !m.isr.contains(j)) {
+                c.joining = None;
+                c.dirty.remove(&j);
+            }
             let mut joined = None;
             if let Some(j) = c.joining
                 && m.isr.contains(&j)

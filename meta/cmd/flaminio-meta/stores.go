@@ -18,7 +18,7 @@ import (
 type storeReport struct {
 	Volume string  `json:"volume"`
 	Chunk  *uint32 `json:"chunk,omitempty"`
-	// Unreadable is why the service does not serve the volume, such as a quarantine.
+	// Unreadable is why the volume could not be read, such as a quarantine.
 	Unreadable string `json:"unreadable,omitempty"`
 	// Blocked is why the chunk serves no I/O, or none until its nodes act.
 	Blocked        string               `json:"blocked,omitempty"`
@@ -73,8 +73,18 @@ func chunkReport(present map[string]domain.ReplicaRef, generations map[string]ui
 	return r
 }
 
-// readChunks reads a volume's chunks, in pages if it is too large for one reply.
-func readChunks(ctx context.Context, c metav1.MetadataServiceClient, id string) ([]*metav1.ChunkMeta, error) {
+// readChunks reads a volume's chunks. Pages are of one revision: a change to a large volume starts
+// its reading again, a few times.
+func readChunks(ctx context.Context, c metav1.MetadataServiceClient, id string) (chunks []*metav1.ChunkMeta, err error) {
+	for range 5 {
+		if chunks, err = readChunksOnce(ctx, c, id); status.Code(err) != codes.Aborted {
+			break
+		}
+	}
+	return chunks, err
+}
+
+func readChunksOnce(ctx context.Context, c metav1.MetadataServiceClient, id string) ([]*metav1.ChunkMeta, error) {
 	v, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
 	if err == nil {
 		return v.GetVolume().GetChunks(), nil
@@ -125,7 +135,7 @@ func reportStores(ctx context.Context, c metav1.MetadataServiceClient, only stri
 		chunks, err := readChunks(ctx, c, id)
 		switch status.Code(err) {
 		case codes.OK:
-		case codes.FailedPrecondition, codes.DataLoss:
+		case codes.FailedPrecondition, codes.DataLoss, codes.Aborted:
 			if err := enc.Encode(storeReport{Volume: id, Unreadable: status.Convert(err).Message()}); err != nil {
 				return err
 			}
