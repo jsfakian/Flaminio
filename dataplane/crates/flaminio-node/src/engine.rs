@@ -805,7 +805,16 @@ impl TargetRt {
                 self.identity_chunks[i] = new.clone();
             }
         } else if new.isr_ver == version {
-            // A requested move has no ISR version of its own.
+            // A requested move has no ISR version of its own. It ends only with an ISR change, so
+            // a row without the one held here was read before it.
+            if new.move_operation.is_empty()
+                && self
+                    .identity_chunks
+                    .get(i)
+                    .is_some_and(|row| !row.move_operation.is_empty())
+            {
+                return;
+            }
             let (_, _, moving_from, moving_to) = chunk_membership(new)
                 .unwrap_or_else(|| (Vec::new(), Vec::new(), String::new(), String::new()));
             let moving = (!moving_from.is_empty()
@@ -3593,23 +3602,6 @@ impl<D: BlockDevice> Engine<D> {
                 rt.replace_busy = false;
                 match answer {
                     Answer::ReplaceReplicaStore(r) if r.applied => {
-                        // A replacement does not change the row's version, so a refresh sent
-                        // before this answer cannot be told from a newer one: drop its answer,
-                        // pages included. The target's read times out, and it reads again.
-                        rt.page = None;
-                        self.meta_waits.retain(|_, wait| match wait {
-                            MetaWait::Refresh {
-                                volume: v,
-                                generation: g,
-                                ..
-                            }
-                            | MetaWait::RefreshPage {
-                                volume: v,
-                                generation: g,
-                                ..
-                            } => (&*v, *g) != (&volume, generation),
-                            _ => true,
-                        });
                         if let Some(row) = r.chunk
                             && (chunk as usize) < rt.identity_chunks.len()
                         {
@@ -7920,7 +7912,7 @@ mod metadata_tests {
     }
 
     #[test]
-    fn refresh_sent_before_a_replacement_does_not_undo_it() {
+    fn answers_read_before_a_replacement_do_not_undo_it() {
         let mut f = Fixture::new(1);
         let rt = f.engine.targets.get_mut("v").unwrap();
         rt.identity = true;
@@ -7929,14 +7921,6 @@ mod metadata_tests {
         let mut row = f.volume.chunks[0].clone();
         row.move_kind = pb::MoveKind::Replacement as i32;
         row.move_operation = vec![7; 16];
-        f.engine.meta_waits.insert(
-            9_001,
-            MetaWait::RefreshPage {
-                volume: "v".into(),
-                generation: 1,
-                sm_req: 0,
-            },
-        );
         f.engine.meta_waits.insert(
             9_000,
             MetaWait::Replace {
@@ -7954,12 +7938,84 @@ mod metadata_tests {
             }),
         );
         assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
-        assert!(!f.engine.meta_waits.contains_key(&9_001), "paged refresh");
+        // A refused ISR change answers with the rows it read.
+        f.answer(
+            ISR,
+            Answer::ChangeIsr(pb::ChangeIsrResponse {
+                applied: false,
+                epoch: 7,
+                chunks: f.volume.chunks.clone(),
+            }),
+        );
+        assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
         let mut older = f.volume.clone();
         older.identity_schema = 2;
         older.first_epoch = 1;
         f.refresh(older);
         assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
+        // The change that ends the replacement has a version of its own.
+        let mut done = f.volume.chunks[0].clone();
+        done.isr_ver += 1;
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        rt.merge_chunk(0, &done);
+        assert_eq!(rt.identity_chunks[0], done);
+    }
+
+    #[test]
+    fn every_way_a_local_session_ends_closes_it_in_the_store() {
+        type End = fn(&mut Fixture);
+        let ends: [(&str, End); 5] = [
+            ("retried Hello", |f| {
+                f.engine.retry_hello(Instant::now(), "v", 0);
+            }),
+            ("changed roles", |f| {
+                let rt = f.engine.targets.get_mut("v").unwrap();
+                rt.view.chunks[0].isr.retain(|n| *n != 0);
+                f.engine.close_stale_role_sessions(Instant::now(), "v");
+            }),
+            ("initial copies", |f| {
+                let rt = f.engine.targets.get_mut("v").unwrap();
+                rt.identity = true;
+                rt.identity_chunks = f.volume.chunks.clone();
+                rt.identity_chunks[0].initial_pending_refs = vec![pb::ReplicaRef::default()];
+                f.engine.refresh_pending_initial(Instant::now(), "v");
+            }),
+            ("deposed target", |f| {
+                f.answer(
+                    ISR,
+                    Answer::ChangeIsr(pb::ChangeIsrResponse {
+                        applied: false,
+                        epoch: 8,
+                        chunks: f.volume.chunks.clone(),
+                    }),
+                );
+                assert!(!f.engine.targets.contains_key("v"), "not deposed");
+            }),
+            ("removed target", |f| {
+                f.engine.remove_target("v", 1, IoError::Deposed);
+            }),
+        ];
+        for (name, end) in ends {
+            let mut f = Fixture::new(1);
+            earn_local(&mut f);
+            local_hello(&mut f, 50);
+            f.finish_hellos();
+            let Some(Sess::Local {
+                sref: Some(sref), ..
+            }) = f.engine.targets["v"].sessions.get(&0)
+            else {
+                panic!("{name}: no local session");
+            };
+            let sref = *sref;
+            assert!(f.engine.service.still_fenced_at(sref), "{name}");
+            assert_eq!(f.engine.net.admission().active_count(), 1, "{name}");
+            end(&mut f);
+            assert!(
+                !f.engine.service.still_fenced_at(sref),
+                "{name}: still open"
+            );
+            assert_eq!(f.engine.net.admission().active_count(), 0, "{name}");
+        }
     }
 
     #[test]

@@ -245,3 +245,18 @@ the round 3 fix commit, with a test that fails without the fix:
 
 Nits: the misplaced comment and the drain documentation are fixed. An ISR change built from a row
 of another version waits for the next refresh instead of being refused at once: safe, kept.
+
+### Round 4
+
+Reviewed `0a26bfa..d6a1b8e`: code correctness (medium) and security. Status: needs_fix. R3-M-1,
+R3-M-2 and R3-D-2 were confirmed fixed. Each finding is fixed in the round 4 fix commit, with a
+test that fails without the fix:
+
+- **R4-D-1 Low (rest of R3-D-1):** a refused ISR change answered with rows read before a replacement
+  could still undo it. A move or replacement ends only with an ISR change, which raises the row's
+  version, so a row of the same version without the move held is older and is ignored.
+- **R4-D-2 Low:** dropping refresh answers after each replacement could hold off every refresh
+  during a run of them. The rule above makes that unnecessary: no answer is dropped.
+- **R4-D-3 Low:** four of the places that close a local session had no test.
+
+Nit kept: a new lease whose transaction loses its compare on the first attempt also waits to expire.
