@@ -89,12 +89,13 @@ type storedInventoryItem struct {
 }
 
 type conversionRecord struct {
-	OriginalHash      string `json:"original_hash"`
-	CurrentHash       string `json:"current_hash"`
-	Resolution        string `json:"resolution"`
-	Evidence          string `json:"evidence"`
-	Observation       string `json:"observation,omitempty"`
-	LegacyIncarnation string `json:"legacy_incarnation,omitempty"`
+	OriginalHash      string                    `json:"original_hash"`
+	CurrentHash       string                    `json:"current_hash"`
+	Resolution        string                    `json:"resolution"`
+	Evidence          string                    `json:"evidence"`
+	Observation       string                    `json:"observation,omitempty"`
+	LegacyIncarnation string                    `json:"legacy_incarnation,omitempty"`
+	Binding           *metav1.EnrollmentBinding `json:"binding,omitempty"`
 }
 
 func enrollmentKey(op string) string { return prefix + "store-enrollment/" + op }
@@ -107,6 +108,9 @@ func inventoryItemKey(op string, n uint64) string {
 func conversionKey(op, hash string) string { return prefix + "store-conversion/" + op + "/" + hash }
 func correctionKey(op, id string) string   { return prefix + "store-correction/" + op + "/" + id }
 func quarantineKey(op, hash string) string { return prefix + "store-quarantine/" + op + "/" + hash }
+func quarantineSrcKey(op, hash string) string {
+	return prefix + "store-quarantine-src/" + op + "/" + hash
+}
 
 func (s *Service) refuseInsecureEnrollment() error {
 	if s.opts.TrustDomain == "" {
@@ -228,6 +232,9 @@ func (s *Service) BeginStoreEnrollment(ctx context.Context, r *metav1.BeginStore
 }
 
 func (s *Service) ObserveEnrollmentStore(ctx context.Context, r *metav1.ObserveEnrollmentStoreRequest) (*metav1.ObserveEnrollmentStoreResponse, error) {
+	if err := s.refuseInsecureEnrollment(); err != nil {
+		return nil, err
+	}
 	op, err := operationHex(r.GetOperation())
 	if err != nil {
 		return nil, errStatus(err)
@@ -250,10 +257,10 @@ func (s *Service) ObserveEnrollmentStore(ctx context.Context, r *metav1.ObserveE
 		return nil, status.Error(codes.FailedPrecondition, "observation phase")
 	}
 	caller, authenticated := callerOf(ctx)
-	ioID := "insecure"
-	if authenticated {
-		ioID = caller.String()
+	if !authenticated || caller.Component != "io" || caller.Node != r.GetNode() {
+		return nil, status.Error(codes.PermissionDenied, "observation is own-node io only")
 	}
+	ioID := caller.String()
 	ne, _, _ := s.kv.Get(ctx, nodeKey(r.GetNode()))
 	sum := sha256.Sum256(append(append([]byte(r.GetStoreUuid()), r.GetChallenge()...), []byte(ioID)...))
 	obs := enrollmentObservation{
@@ -304,6 +311,7 @@ var inventoryPrefixes = []struct {
 	prefix string
 }{
 	{uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_NODE), prefix + "nodes/"},
+	{uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_NODE), prefix + "store-lifetime/"},
 	{uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_HEADER), prefix + "volumes/"},
 	{uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CREATE_PLAN), prefix + "create-plans/"},
 	{uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CHUNK), prefix + "chunks/"},
@@ -420,7 +428,6 @@ func (s *Service) InventoryStores(ctx context.Context, r *metav1.InventoryStores
 				return nil, err
 			}
 			if _, _, _, still := parseProjectionCursor(j.InventoryCursor); still {
-				after = j.InventoryCursor
 				break
 			}
 			after = j.InventoryCursor
@@ -447,7 +454,6 @@ func (s *Service) InventoryStores(ctx context.Context, r *metav1.InventoryStores
 						break
 					}
 					j.InventoryCursor = kr.Key
-					after = kr.Key
 					continue
 				}
 				j.LegacySourceKey = kr.Key
@@ -465,7 +471,6 @@ func (s *Service) InventoryStores(ctx context.Context, r *metav1.InventoryStores
 					}
 					j.InventoryCursor = kr.Key
 					j.LegacySourceKey, j.LegacySourceHash, j.LegacySourceRev = "", "", 0
-					after = kr.Key
 					continue
 				}
 				if err := s.appendLegacyProjections(ctx, &j, kr.Key, "", 0, int(limit)-len(pending), addItem); err != nil {
@@ -475,7 +480,6 @@ func (s *Service) InventoryStores(ctx context.Context, r *metav1.InventoryStores
 					stopped = true
 					break
 				}
-				after = kr.Key
 				continue
 			}
 			bound := sourceBound(p.kind)
@@ -492,7 +496,6 @@ func (s *Service) InventoryStores(ctx context.Context, r *metav1.InventoryStores
 						break
 					}
 					j.InventoryCursor = kr.Key
-					after = kr.Key
 					continue
 				}
 				return nil, errStatus(err)
@@ -516,7 +519,6 @@ func (s *Service) InventoryStores(ctx context.Context, r *metav1.InventoryStores
 				break
 			}
 			j.InventoryCursor = kr.Key
-			after = kr.Key
 		}
 		if stopped {
 			break
@@ -842,17 +844,24 @@ func (s *Service) GetEnrollmentItem(ctx context.Context, r *metav1.GetEnrollment
 			rev = e.Rev
 		}
 	}
-	ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(found)), 2048)
+	ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(found)), 8192)
 	if err != nil {
 		return nil, errStatus(err)
 	}
 	crev := int64(0)
+	var binding *metav1.EnrollmentBinding
 	if cok {
 		crev = ce.Rev
+		var conv conversionRecord
+		if err := json.Unmarshal(ce.Value, &conv); err != nil {
+			return nil, status.Error(codes.DataLoss, "conversion record")
+		}
+		binding = conv.Binding
 	}
 	found.Converted = cok
 	return &metav1.GetEnrollmentItemResponse{
 		Item:            inventoryPB(found),
+		Binding:         binding,
 		CurrentRevision: uint64(rev), CurrentHash: sum[:], ConversionRevision: uint64(crev), JobRevision: uint64(jrev),
 	}, nil
 }
@@ -929,7 +938,7 @@ func (s *Service) CorrectStoreEnrollment(ctx context.Context, r *metav1.CorrectS
 	if item.SourceRevision != r.GetItem().GetSourceRevision() || string(item.SourceHash) != string(r.GetItem().GetSourceHash()) {
 		return nil, status.Error(codes.Aborted, "frozen inventory identity")
 	}
-	ce, convOK, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), 2048)
+	ce, convOK, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), 8192)
 	if err != nil {
 		return nil, errStatus(err)
 	}

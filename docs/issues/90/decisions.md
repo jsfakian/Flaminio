@@ -185,3 +185,22 @@ not new approvals. These corrections remain unapproved.
   the generation. Permanent ForgetNode, its charge waiver and cleanup stay with #13.
   #90 does not invent that waiver. Lifetime retention across the existing expiry and
   re-register path is covered by `TestIdentityLifetimeSurvivesHeartbeatExpiryAndReregister`.
+
+## Settled while fixing implementation review round 1
+
+- **A failed endpoint loses the client's preference (R1-D-M1):** one metadata RPC tries at most
+  two endpoints within 6s (core-design.md). Preference used to move only on success, so with the
+  first two of three endpoints dead every call retried those two and never reached the third.
+  A failed endpoint now hands the preference to the next one; the per-call limits are unchanged.
+- **Idle metadata workers recheck admission every 50ms (R1-D-H3):** with several workers, one
+  waiting for a call would otherwise hold Busy answers and outlive a clock quarantine.
+- **First I/O on a new volume can wait for a refresh:** client I/O stays refused until a metadata
+  view shows no pending initial copy (R1-R-H3). The target learns that at its periodic refresh,
+  2s by default, not at the moment the last copy is earned. This is safe and bounded; an earlier
+  refresh would be an optimization and is not part of #90.
+- **Interop fixtures use store identity:** `make contracts` stopped before its interop steps, so
+  their pre-identity assumptions went unnoticed. The maximum-geometry fixtures use the B90 caps,
+  replies and ISR changes use exact refs, heartbeats name the opened store, and the clock-handoff
+  engines register their formatted store and create their initial copies.
+- **Name-based create, delete and tombstone helpers are removed:** identity replaced their only
+  callers, and `make hygiene` refuses unused code.

@@ -400,6 +400,8 @@ pub struct Bugs {
     pub accept_cancelled_grant: bool,
     /// Treat a different store UUID on the same node as the earned member.
     pub identity_alias: bool,
+    /// Admit client read/write/repair while initial copies are still pending.
+    pub admit_pending_io: bool,
 }
 
 /// The protocol rules of a replica node.
@@ -587,6 +589,15 @@ impl ReplicaCore {
         self.vols.get(&vol).and_then(|v| v.identity)
     }
 
+    /// Drops a Ready identity session that admission refused after install.
+    pub fn drop_session(&mut self, vol: VolumeId) {
+        if let Some(v) = self.vols.get_mut(&vol) {
+            v.session = None;
+            v.allowed.clear();
+            v.identity = None;
+        }
+    }
+
     pub fn allowed(&self, vol: VolumeId, chunk: ChunkIdx) -> Option<SessionAssignment> {
         self.vols
             .get(&vol)
@@ -615,6 +626,10 @@ impl ReplicaCore {
         let begin_without_grant = self.bugs.begin_without_grant;
         #[cfg(not(test))]
         let begin_without_grant = false;
+        #[cfg(test)]
+        let admit_pending = self.bugs.admit_pending_io;
+        #[cfg(not(test))]
+        let admit_pending = false;
         let v = self.vols.entry(m.vol).or_default();
         if m.epoch < v.fenced {
             return Action::Reply(Response::Stale { fenced: v.fenced });
@@ -654,19 +669,26 @@ impl ReplicaCore {
                 | Request::Discard { chunk, .. } => Some(*chunk),
             };
             if let Some(chunk) = chunk {
-                let role = v.allowed.get(&chunk).map(|row| row.role);
+                let row = v.allowed.get(&chunk);
+                let role = row.map(|row| row.role);
+                let pending =
+                    row.is_some_and(|row| row.pending_initial_count > 0) && !admit_pending;
                 // Read as authority stays MEMBER-only. REJOIN and destinations still answer
                 // Digest/Mapped of their own bytes and take live writes during ordinary resync.
                 let own_state = role.is_some_and(|role| {
                     role == Role::Member || role == Role::Rejoin || role.destination()
                 });
                 let allowed = match &m.body {
-                    Request::Read { .. } => role == Some(Role::Member),
+                    Request::Read { .. } => role == Some(Role::Member) && !pending,
                     Request::Digest { .. } | Request::Mapped { .. } => own_state,
-                    Request::Write { .. } | Request::Settle { .. } => own_state,
-                    Request::BeginResync { .. }
-                    | Request::Copy { .. }
-                    | Request::Discard { .. } => own_state || begin_without_grant,
+                    Request::Write { .. } | Request::Settle { .. } => own_state && !pending,
+                    Request::BeginResync { .. } => {
+                        role.is_some_and(|role| role == Role::Rejoin || role.destination())
+                            || begin_without_grant
+                    }
+                    Request::Copy { .. } | Request::Discard { .. } => {
+                        own_state || begin_without_grant
+                    }
                     Request::Hello { .. } | Request::Heartbeat => true,
                 };
                 if !allowed {
@@ -887,7 +909,7 @@ pub struct Bootstrap {
     digest: [u8; 32],
     cursor: u32,
     rows: Vec<SessionAssignment>,
-    last_page: Option<(u32, Vec<SessionAssignment>)>,
+    last_page: Option<(u32, Vec<SessionAssignment>, u32, bool)>,
     next_action: u64,
     pending_action: Option<u64>,
     created: BTreeSet<ChunkIdx>,
@@ -1088,13 +1110,13 @@ impl Bootstrap {
         if grant != self.grant || digest != self.digest {
             return self.refuse(id, "grant_mismatch");
         }
-        if let Some((prev, cached)) = &self.last_page
+        if let Some((prev, cached, cached_next, cached_complete)) = &self.last_page
             && *prev == cursor
         {
-            if cached != &rows {
+            if cached != &rows || *cached_next != next || *cached_complete != complete {
                 return self.refuse(id, "page_mismatch");
             }
-            return if complete {
+            return if *cached_complete {
                 vec![BootstrapAction::FinishGrant {
                     id,
                     grant,
@@ -1104,7 +1126,7 @@ impl Bootstrap {
                 vec![BootstrapAction::ReadGrantPage {
                     id,
                     grant,
-                    cursor: next,
+                    cursor: *cached_next,
                 }]
             };
         }
@@ -1133,7 +1155,7 @@ impl Bootstrap {
             }
             self.rows.push(*row);
         }
-        self.last_page = Some((cursor, rows));
+        self.last_page = Some((cursor, rows, next, complete));
         self.cursor = next;
         if complete {
             vec![BootstrapAction::FinishGrant {
@@ -1174,6 +1196,7 @@ impl Bootstrap {
             || proof.store_generation != hello.generation
             || proof.profile != hello.profile
             || proof.legacy_incarnation != hello.legacy_incarnation
+            || proof.floor_epoch != hello.epoch
         {
             return self.refuse(id, "proof");
         }
@@ -2594,5 +2617,183 @@ mod tests {
                 "a new session/fence is not write-completion evidence"
             );
         }
+    }
+
+    fn identity_hello() -> crate::msg::HelloIdentity {
+        crate::msg::HelloIdentity {
+            id: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+            peer: crate::types::ReplicaRef::new(0, [1; 16]),
+            expected: crate::types::ReplicaRef::new(1, [2; 16]),
+            generation: 1,
+            first_epoch: 1,
+            epoch: 4,
+            session: 1,
+            profile: crate::types::Profile::Ordinary,
+            legacy_incarnation: [0; 16],
+            chunks: vec![0],
+            token_epoch: 4,
+            token_first_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn grant_finished_refuses_a_mismatched_floor_epoch() {
+        let mut boot = Bootstrap::new([2; 16], 1);
+        let hello = identity_hello();
+        let actions = boot.hello_accepted(hello.clone());
+        let BootstrapAction::OpenGrant { .. } = actions[0] else {
+            panic!("{actions:?}");
+        };
+        let grant = [3; 32];
+        let digest = [4; 32];
+        let _ = boot.grant_opened(hello.id, grant, digest, 0);
+        let _ = boot.grant_page(
+            hello.id,
+            GrantPage {
+                grant,
+                cursor: 0,
+                rows: vec![crate::msg::SessionAssignment {
+                    chunk: 0,
+                    role: crate::types::Role::Member,
+                    ref_: hello.expected,
+                    operation: [0; 16],
+                    chunk_version: 1,
+                    snapshot_generation: 0,
+                    root_set_digest: [0; 32],
+                    pending_initial_count: 0,
+                }],
+                next: 1,
+                complete: true,
+                digest,
+            },
+        );
+        let refused = boot.grant_finished(
+            hello.id,
+            crate::msg::ReplicaGrantProof {
+                grant,
+                request_digest: digest,
+                floor_epoch: hello.epoch + 1,
+                store_generation: 1,
+                snapshot_revision: 1,
+                replica_gate: 1,
+                profile: hello.profile,
+                legacy_incarnation: [0; 16],
+            },
+            0,
+        );
+        assert!(refused.iter().any(|a| matches!(
+            a,
+            BootstrapAction::Refused {
+                reason: "proof",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn grant_page_retry_must_match_next_and_complete() {
+        let mut boot = Bootstrap::new([2; 16], 1);
+        let hello = identity_hello();
+        let _ = boot.hello_accepted(hello.clone());
+        let grant = [3; 32];
+        let digest = [4; 32];
+        let _ = boot.grant_opened(hello.id, grant, digest, 0);
+        let row = crate::msg::SessionAssignment {
+            chunk: 0,
+            role: crate::types::Role::Member,
+            ref_: hello.expected,
+            operation: [0; 16],
+            chunk_version: 1,
+            snapshot_generation: 0,
+            root_set_digest: [0; 32],
+            pending_initial_count: 0,
+        };
+        let _ = boot.grant_page(
+            hello.id,
+            GrantPage {
+                grant,
+                cursor: 0,
+                rows: vec![row],
+                next: 1,
+                complete: false,
+                digest,
+            },
+        );
+        let refused = boot.grant_page(
+            hello.id,
+            GrantPage {
+                grant,
+                cursor: 0,
+                rows: vec![row],
+                next: 1,
+                complete: true,
+                digest,
+            },
+        );
+        assert!(refused.iter().any(|a| matches!(
+            a,
+            BootstrapAction::Refused {
+                reason: "page_mismatch",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn pending_initial_refuses_member_read_and_write() {
+        let mut core = ReplicaCore::default();
+        core.add_chunk(1, 0, 8).unwrap();
+        let session = crate::types::SessionRef {
+            store: [2; 16],
+            store_generation: 1,
+            first_epoch: 1,
+            legacy_incarnation: [0; 16],
+            epoch: 4,
+            session: 1,
+            bootstrap: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+        };
+        core.raise_fence(1, 4);
+        core.install_session(
+            1,
+            session,
+            [(
+                0,
+                crate::msg::SessionAssignment {
+                    chunk: 0,
+                    role: crate::types::Role::Member,
+                    ref_: crate::types::ReplicaRef::new(1, [2; 16]),
+                    operation: [0; 16],
+                    chunk_version: 1,
+                    snapshot_generation: 0,
+                    root_set_digest: [0; 32],
+                    pending_initial_count: 1,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(matches!(
+            core.handle(&msg(
+                4,
+                1,
+                Request::Read {
+                    chunk: 0,
+                    ext: Extent::new(0, 1)
+                }
+            )),
+            Action::Drop
+        ));
+        assert!(matches!(
+            core.handle(&msg(4, 1, write(0, &[1], 1, None))),
+            Action::Drop
+        ));
     }
 }

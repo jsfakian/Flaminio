@@ -254,10 +254,10 @@ func TestProfileRecordStrictSchema(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := decodeProfile(profileKey("vol-1", 7), b); err != nil {
+		if _, err := decodeProfile(profileKey("vol-1", 7, ""), b); err != nil {
 			t.Fatalf("%s: %v", b, err)
 		}
-		if _, err := decodeProfile(profileKey("vol-1", 8), b); err == nil {
+		if _, err := decodeProfile(profileKey("vol-1", 8, ""), b); err == nil {
 			t.Fatal("profile accepted under another incarnation key")
 		}
 	}
@@ -265,7 +265,7 @@ func TestProfileRecordStrictSchema(t *testing.T) {
 	if string(b) != `{"schema":1,"volume":"vol-1","first_epoch":7,"profile":2,"operation":"","authority_epoch":0,"target_nonce":"","purpose":"","initialization_progress":"none"}` {
 		t.Fatalf("profile encoding %s", b)
 	}
-	if profileKey("vol-1", 7) != stateKey("vol-1:7") || !stateKeyName(profileKey("vol-1", 7)) {
+	if profileKey("vol-1", 7, "") != stateKey("vol-1:7") || !stateKeyName(profileKey("vol-1", 7, "")) {
 		t.Fatal("profile key is not lowercase SHA-256 of volume:FirstEpoch")
 	}
 	for name, raw := range map[string]string{
@@ -276,7 +276,7 @@ func TestProfileRecordStrictSchema(t *testing.T) {
 		"null purpose":   strings.Replace(string(b), `"purpose":""`, `"purpose":null`, 1),
 		"oversized":      string(b) + strings.Repeat(" ", maxProfileRecordBytes),
 	} {
-		if _, err := decodeProfile(profileKey("vol-1", 7), []byte(raw)); err == nil {
+		if _, err := decodeProfile(profileKey("vol-1", 7, ""), []byte(raw)); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
@@ -510,7 +510,7 @@ func TestOwnerRecordExactCanonicalBytes(t *testing.T) {
 		if _, err := decodeOwner(ownerKey(r.Path), []byte(strings.Replace(string(mustEncodeOwner(t, r)), `"purpose":`, extra+`"purpose":`, 1))); err == nil {
 			t.Errorf("owner accepted %s", extra)
 		}
-		if _, err := decodeProfile(profileKey("vol-1", 7), []byte(strings.Replace(want, `"purpose":`, extra+`"purpose":`, 1))); err == nil {
+		if _, err := decodeProfile(profileKey("vol-1", 7, ""), []byte(strings.Replace(want, `"purpose":`, extra+`"purpose":`, 1))); err == nil {
 			t.Errorf("profile accepted %s", extra)
 		}
 	}

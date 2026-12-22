@@ -19,7 +19,7 @@ service MetadataService {
   // NOT_FOUND. Caller: that node, or an administrator.
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   // Renews a node's liveness record. Liveness only decides when to fail over; it never grants
-  // permission to serve I/O (ARCHITECTURE §8.5). Caller: that node, or an administrator.
+  // permission to serve I/O (ARCHITECTURE §8.5). Caller: that node's data plane, or an administrator.
   rpc NodeHeartbeat(NodeHeartbeatRequest) returns (NodeHeartbeatResponse);
   // Caller: any authenticated identity.
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
@@ -48,10 +48,10 @@ service MetadataService {
   // confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
   // Tombstones for volumes this node still needs to delete replicas of. Caller: that node's
-  // agent, or an administrator.
+  // data plane, or an administrator.
   rpc ListTombstones(ListTombstonesRequest) returns (ListTombstonesResponse);
   // Confirms that this node has deleted its local replicas of a tombstoned volume. When every
-  // listed node has confirmed, the tombstone is removed. Caller: that node's agent, or an
+  // listed node has confirmed, the tombstone is removed. Caller: that node's data plane, or an
   // administrator.
   rpc ConfirmDeletion(ConfirmDeletionRequest) returns (ConfirmDeletionResponse);
 

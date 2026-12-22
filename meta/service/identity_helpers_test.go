@@ -165,11 +165,6 @@ func isrChange(chunk uint32, ver uint64, nodes ...string) *metav1.IsrChange {
 	return &metav1.IsrChange{Chunk: chunk, ExpectedVer: ver, NewIsrRefs: refsOfNodes(nodes...)}
 }
 
-func heartbeatNode(t *testing.T, s *Service, id string) {
-	t.Helper()
-	heartbeatStore(t, s, id)
-}
-
 func moveChunk(ctx context.Context, s *Service, volume string, chunk uint32, from, to string) (*metav1.MoveReplicaResponse, error) {
 	got, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: volume})
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -155,6 +156,12 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 	}
 	switch item.Kind {
 	case uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_NODE):
+		if strings.HasPrefix(item.SourceKey, prefix+"store-lifetime/") {
+			if err := plan.compare(item.SourceKey, e.Rev); err != nil {
+				return convertResult{}, err
+			}
+			break
+		}
 		if err := s.planNode(ctx, op, item, b, e, res.quarantine, plan); err != nil {
 			return convertResult{}, err
 		}
@@ -193,6 +200,7 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 		CurrentHash:  hex.EncodeToString(curHash[:]),
 		Resolution:   res.resolution,
 		Evidence:     hex.EncodeToString(b.GetEvidenceDigest()),
+		Binding:      b,
 	}
 	if h, err := domain.DecodeIdentityHeader(res.current); err == nil && h.LegacyIncarnation != "" {
 		conv.LegacyIncarnation = h.LegacyIncarnation
@@ -203,6 +211,9 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 	cb, err := json.Marshal(conv)
 	if err != nil {
 		return convertResult{}, err
+	}
+	if len(cb) > 8192 {
+		return convertResult{}, status.Error(codes.ResourceExhausted, "conversion record")
 	}
 	ck := conversionKey(op, itemHashOf(item))
 	if err := plan.compare(ck, convRev); err != nil {
@@ -234,8 +245,72 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 			return convertResult{}, err
 		}
 		plan.put(qk, qb)
+		if len(e.Value) > 0 {
+			sk := quarantineSrcKey(op, itemHashOf(item))
+			se, sok, serr := s.kv.GetBounded(ctx, sk, domain.MaxIdentityChunkBytes)
+			if serr != nil && !errorsIsOversized(serr) {
+				return convertResult{}, errStatus(serr)
+			}
+			srev := int64(0)
+			if sok {
+				srev = se.Rev
+			}
+			if err := plan.compare(sk, srev); err != nil {
+				return convertResult{}, err
+			}
+			plan.put(sk, e.Value)
+		}
 	}
 	return res, nil
+}
+
+func (s *Service) quarantineOriginal(ctx context.Context, item storedInventoryItem) ([]byte, error) {
+	e, ok, err := s.kv.GetBounded(ctx, quarantineSrcKey(itemKeyOp(item), itemHashOf(item)), domain.MaxIdentityChunkBytes)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	if !ok {
+		return nil, status.Error(codes.FailedPrecondition, "quarantined chunk has no original source")
+	}
+	return e.Value, nil
+}
+
+func itemKeyOp(item storedInventoryItem) string {
+	// store-inventory/<op>/<n>
+	rest := strings.TrimPrefix(string(item.Key), prefix+"store-inventory/")
+	op, _, _ := strings.Cut(rest, "/")
+	return op
+}
+
+func (s *Service) quarantineHeaderInPlan(ctx context.Context, vol string, plan *txnPlan) error {
+	e, ok, err := s.kv.GetBounded(ctx, volumeKey(vol), domain.MaxIdentityHeaderBytes)
+	if err != nil {
+		return errStatus(err)
+	}
+	if !ok {
+		return nil
+	}
+	h, _, err := decodeStoredHeader(vol, e.Value)
+	if err != nil {
+		return err
+	}
+	if h.IdentityState == domain.IdentityStateQuarantined {
+		return plan.compare(volumeKey(vol), e.Rev)
+	}
+	h.IdentitySchema = domain.IdentitySchema
+	h.IdentityState = domain.IdentityStateQuarantined
+	if h.ID == "" {
+		h.ID = vol
+	}
+	hb, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	if err := plan.compare(volumeKey(vol), e.Rev); err != nil {
+		return err
+	}
+	plan.put(volumeKey(vol), hb)
+	return nil
 }
 
 func (s *Service) planNode(ctx context.Context, op string, item storedInventoryItem, b *metav1.EnrollmentBinding, e kv.Entry, quarantine bool, plan *txnPlan) error {
@@ -405,22 +480,66 @@ func (s *Service) planHeader(ctx context.Context, item storedInventoryItem, b *m
 func (s *Service) planChunk(ctx context.Context, item storedInventoryItem, b *metav1.EnrollmentBinding, e kv.Entry, quarantine bool, plan *txnPlan) ([]byte, error) {
 	if quarantine {
 		c := domain.IdentityChunk{IdentitySchema: domain.IdentitySchema, IdentityState: domain.IdentityStateQuarantined}
+		if prev, err := domain.DecodeIdentityChunk(e.Value, 5); err == nil {
+			c = prev
+			c.IdentityState = domain.IdentityStateQuarantined
+		} else if legacy, lerr := decodeChunkBounded(e.Value); lerr == nil {
+			c.ISRVer = legacy.ISRVer
+		}
+		if c.ReplicaRefs == nil {
+			c.ReplicaRefs = []domain.ReplicaRef{}
+		}
+		if c.ISRRefs == nil {
+			c.ISRRefs = []domain.ReplicaRef{}
+		}
 		cb, err := json.Marshal(c)
 		if err != nil {
 			return nil, err
 		}
 		plan.put(item.SourceKey, cb)
+		if vol := volumeFromChunkKey(item.SourceKey); vol != "" {
+			if err := s.quarantineHeaderInPlan(ctx, vol, plan); err != nil {
+				return nil, err
+			}
+		}
 		return cb, nil
 	}
+	src := e.Value
+	quarantined := false
 	if c, err := domain.DecodeIdentityChunk(e.Value, 5); err == nil {
-		_ = c
-		return e.Value, nil
+		if c.IdentityState != domain.IdentityStateQuarantined {
+			return e.Value, nil
+		}
+		quarantined = true
+	} else {
+		var probe struct {
+			IdentitySchema uint32 `json:"identity_schema"`
+			IdentityState  string `json:"identity_state"`
+		}
+		if json.Unmarshal(e.Value, &probe) == nil && probe.IdentitySchema == domain.IdentitySchema && probe.IdentityState == domain.IdentityStateQuarantined {
+			quarantined = true
+		}
+	}
+	if quarantined {
+		orig, oerr := s.quarantineOriginal(ctx, item)
+		if oerr != nil {
+			return nil, oerr
+		}
+		src = orig
+		if origChunk, err := domain.DecodeIdentityChunk(src, 5); err == nil && origChunk.IdentityState != domain.IdentityStateQuarantined {
+			cb, err := domain.EncodeIdentityChunk(origChunk)
+			if err != nil {
+				return nil, err
+			}
+			plan.put(item.SourceKey, cb)
+			return cb, nil
+		}
 	}
 	refs, err := refsFromPB(b.GetRefs())
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	legacy, err := decodeChunkBounded(e.Value)
+	legacy, err := decodeChunkBounded(src)
 	if err != nil {
 		return nil, err
 	}

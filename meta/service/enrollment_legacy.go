@@ -49,10 +49,6 @@ func itemHashOf(item storedInventoryItem) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func projectionItemKey(sourceKey, field string, ordinal uint32) []byte {
-	return []byte(sourceKey + "#p/" + field + "/" + strconv.FormatUint(uint64(ordinal), 10))
-}
-
 func projectionCursor(sourceKey, field string, next uint32) string {
 	return "P\x00" + sourceKey + "\x00" + field + "\x00" + strconv.FormatUint(uint64(next), 10)
 }
@@ -256,28 +252,6 @@ func streamLegacyTombstone(raw []byte, startField string, startOrdinal uint32, l
 func validateLegacyTombstone(raw []byte) error {
 	_, _, _, err := streamLegacyTombstone(raw, "", 0, int(^uint(0)>>1), func(legacyProjEntry) error { return nil })
 	return err
-}
-
-func findLegacyProjection(raw []byte, field string, ordinal uint32) (legacyProjEntry, error) {
-	var found legacyProjEntry
-	ok := false
-	_, _, _, err := streamLegacyTombstone(raw, field, ordinal, 1, func(e legacyProjEntry) error {
-		if e.Field == field && e.Ordinal == ordinal {
-			found = e
-			ok = true
-		}
-		return nil
-	})
-	if err != nil {
-		return legacyProjEntry{}, err
-	}
-	if field == legacyProjFieldRoot {
-		return legacyProjEntry{Field: legacyProjFieldRoot}, nil
-	}
-	if !ok {
-		return legacyProjEntry{}, fmt.Errorf("legacy projection missing")
-	}
-	return found, nil
 }
 
 func isSchema3Tombstone(raw []byte) bool {

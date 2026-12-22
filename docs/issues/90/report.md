@@ -89,3 +89,101 @@ Full real reviewer artifacts: audit `review-inputs/90-r3-code.json`, audit `revi
 Resolution: The required fresh review scopes returned zero comments including Nits. No approval is inferred. Historical approvals remain separate; subsequent revisions unapproved. No runtime/dependency/lab changes.
 
 Status: clear.
+
+## Implementation review
+
+Issue base: `43c0d99bf27d8277b2ace39b627287d51a5e2f26`.
+Implementation and tests landed through `641542af5ea7d49f2613af8acb58b92784e1f238`.
+
+### Code/security round 1 — reviewed `641542af5ea7d49f2613af8acb58b92784e1f238`
+
+Four parts, code and security each. Built-in review skills were unavailable; reviewers
+inspected the frozen diffs directly. Round is **not clear**.
+
+| Part | Code | Security |
+|---|---|---|
+| metadata (`api/proto`, `api/testdata`, `meta/`, `pkg/captoken/`) | 2 High, 8 Medium, 4 Low | 2 High, 3 Medium, 2 Low |
+| replication core (`flaminio-repl/`, `dataplane/fuzz/`) | 2 High, 4 Medium, 3 Low | 2 High, 2 Medium, 2 Low |
+| data plane (`flaminio-net/`, `flaminio-node/`, `flaminio-io/`, `flaminio-metaclient/`, `flaminio-disktool/`) | 3 High, 10 Medium, 3 Low | 4 High, 4 Medium, 2 Low |
+| CSI, agent, scripts, docs | 1 High, 5 Medium, 4 Low | 2 Medium, 3 Low |
+
+Merged Low-or-worse findings (overlaps collapsed):
+
+**Metadata**
+- **R1-M-H1 High:** heartbeat `PutTTL` after a compare-only txn can restore `alive` after a UUID change.
+- **R1-M-H2 High:** grant records are mutated without the table lock.
+- **R1-M-H3 High:** chunk quarantine-to-exact correction is a no-op; Attach can issue a token for empty refs.
+- **R1-M-M1 Medium:** `RegisterNode` still mutates while ENROLLING.
+- **R1-M-M2 Medium:** Mem `BeginSnapshot` clones before the 64MiB cap.
+- **R1-M-M3 Medium:** new RPC auth matrix and proto caller comments are incomplete.
+- **R1-M-M4 Medium:** tombstone build charges every header fence holder on every chunk.
+- **R1-M-M5 Medium:** ConfirmDeletion lost-reply retry returns Aborted.
+- **R1-M-M6 Medium:** `GetEnrollmentItem` never returns the stored binding.
+- **R1-M-M7 Medium:** inventory does not freeze `store-lifetime` records.
+- **R1-M-M8 Medium:** CheckDrain is unavailable before activation.
+- **R1-M-M9 Medium:** identity-v4 fixture is only the four literal frames.
+- **R1-M-L1 Low:** ObserveEnrollmentStore skips insecure-mode and own-node re-check.
+- **R1-M-L2 Low:** `Sign` accepts an all-zero FLCTv3 LID.
+- **R1-M-L3 Low:** creating-volume missing-chunk tombstone step omits the replica gate.
+- **R1-M-L4 Low:** post-publish chunk drop is unbounded and ungated.
+- **R1-M-L5 Low:** ListTombstones 32KiB accounting can skip an unreturned row.
+- **R1-M-L6 Low:** identity `volumeResponse` falls back to legacy protobuf.
+
+**Replication core**
+- **R1-R-H1 High:** `join_stale_frontier` has no caught-mutant test.
+- **R1-R-H2 High:** `identity_alias` test forges the counterexample.
+- **R1-R-H3 High:** client I/O is admitted while initial copies are still pending.
+- **R1-R-M1 Medium:** several named identity checkers do not observe their rules.
+- **R1-R-M2 Medium:** `finish_grant` picks a volume by epoch, not volume id.
+- **R1-R-M3 Medium:** `GrantFinished` does not check `proof.floor_epoch`.
+- **R1-R-M4 Medium:** grant-before-create witness does not run post-move `BeginResync`.
+- **R1-R-M5 Medium:** `bootstrap_current_authority` accepts a fence with no grant at that epoch.
+- **R1-R-L1 Low:** v4 fuzz ignores `encode_checked` failure.
+- **R1-R-L2 Low:** identity simulator cannot delay cleanup/fence/create callbacks independently.
+- **R1-R-L3 Low:** `witness_bootstrap_authority` records a fence that never happened.
+- **R1-R-L4 Low:** duplicate grant-page retry does not require an identical page.
+
+**Data plane**
+- **R1-D-H1 High:** remote Hello always sends profile 0, so proven FE0 replicas cannot open.
+- **R1-D-H2 High:** Ready sessions keep the pending admission slot until disconnect.
+- **R1-D-H3 High:** metaclient is one serial worker; a stalled bootstrap RPC blocks control.
+- **R1-D-H4 High:** one authenticated peer can fill the pre-Hello pool.
+- **R1-D-M1 Medium:** one metadata RPC can exceed 6s and try every endpoint.
+- **R1-D-M2 Medium:** cancel before Open returns never cancels the metadata grant.
+- **R1-D-M3 Medium:** failed Hellos leak `HelloAttempt` state.
+- **R1-D-M4 Medium:** admission failure after Ready leaves an installed replica session.
+- **R1-D-M5 Medium:** TLS/Hello share one 8s timer; 5s/3s deadlines are not separate.
+- **R1-D-M6 Medium:** grant pages and authorization storage are uncapped / uncharged before Open.
+- **R1-D-M7 Medium:** a grant row with no replica ref is treated as this store.
+- **R1-D-M8 Medium:** named adapter tests for FE0 Hello, flood, stalled metadata, replacement, and FE0 detach/LID are missing.
+- **R1-D-L1 Low:** synthetic local Hello never takes a pending slot.
+- **R1-D-L2 Low:** `detach-device-v2` checks LID, then drops the lock before v1 detach.
+- **R1-D-L3 Low:** test helper `ReplicaService::hello` rewrites `first_epoch` 0 to 1.
+- **R1-D-L4 Low:** legacy `verify()` now accepts FLCTv3.
+
+**CSI, agent, scripts, docs**
+- **R1-C-H1 High:** `make meta-smoke` activates identity, then registers nodes with no store UUID.
+- **R1-C-M1 Medium:** CSI FE0/LID/v2/paged local-target rules have almost no tests.
+- **R1-C-M2 Medium:** FE0 skips the CSI incarnation profile cache.
+- **R1-C-M3 Medium:** paged CSI attach reassembles with discovery paging, not the attach summary.
+- **R1-C-M4 Medium:** volume deletion still waits on the CSI sweep.
+- **R1-C-M5 Medium:** empty-cluster identity activation has no script test.
+- **R1-C-M6 Medium:** paged GetVolume assembly is unbounded and can hang.
+- **R1-C-L1 Low:** empty-inventory check omits identity prefixes.
+- **R1-C-L2 Low:** `vol-confirm` still treats CSI and the agent as sweepers.
+- **R1-C-L3 Low:** CSI tombstone helpers remain; tests still use an insecure client.
+- **R1-C-L4 Low:** agent device-path checks are untested.
+- **R1-C-L5 Low:** `device-info-v2` decoder has no fuzz target.
+- **R1-C-L6 Low:** paged assembly accepts a 16-byte zero LID.
+
+Status: needs_fix.
+
+Resolution: every finding above has a fix in the round 1 fix commit, with regression tests in
+`review_r1_test.go`, `identity_r1*_test.go`, `host_path_test.go`, `device_info_v2_fuzz_test.go`,
+`tests/budget.rs`, `identity-activation-test.sh` and the crates' own test modules. None is
+declared closed here: round 2 dispositions them against the fix.
+
+Found while running the gates, also fixed and in round 2's scope (reasons in `decisions.md`):
+the metadata client never reached a third endpoint after two dead ones; idle metadata workers
+did not recheck admission; `make contracts` had a quoting error and pre-identity interop
+fixtures; `make hygiene` failed on code that identity left unused.

@@ -80,7 +80,7 @@ fn accepted_in(volume: &str, count: u64, epoch: u64, session: u64, chunks: &[u32
             epoch,
             node: "fl-a".into(),
             issued_at: 0,
-            first_epoch: 0,
+            first_epoch: 1,
             legacy_incarnation: [0; 16],
         },
         size: count * CHUNK,
@@ -184,7 +184,7 @@ fn unsupported_volume_is_refused_and_kept() {
     );
     assert_eq!(s.vols.len(), 1, "the healthy volume remains supported");
     let before = s.store().chunks();
-    for (epoch, first_epoch) in [(10, 0), (21, 20)] {
+    for (epoch, first_epoch) in [(10, 1), (21, 20)] {
         let mut a = accepted_in("over-budget", 6, epoch, epoch, &[0]);
         a.claims.first_epoch = first_epoch;
         assert_eq!(
@@ -255,7 +255,7 @@ fn unsupported_chunk_index_is_refused_and_kept() {
         s.vols.is_empty(),
         "unsupported indices are not narrowed into core IDs"
     );
-    for (epoch, first_epoch) in [(10, 0), (21, 20)] {
+    for (epoch, first_epoch) in [(10, 1), (21, 20)] {
         let mut a = accepted_in("wide-index", 6, epoch, epoch, &[0]);
         a.claims.first_epoch = first_epoch;
         assert_eq!(
@@ -528,7 +528,17 @@ fn old_sessions_are_ignored() {
 #[test]
 fn copies_skip_blocks_with_live_writes() {
     let mut s = service();
-    let (sess, _) = s.hello(&accepted(1, 1, &[0])).unwrap();
+    s.hello(&accepted(1, 1, &[0])).unwrap();
+    let (id, actions) = start_local(&mut s, 2, 2, 2, &[0]).unwrap();
+    let store = s.store_id();
+    let (sess, _) = drive_local(
+        &mut s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Rejoin, store)],
+        2,
+    )
+    .unwrap();
     let copy = Frame::Copy {
         req: 4,
         chunk: 0,
@@ -542,10 +552,11 @@ fn copies_skip_blocks_with_live_writes() {
         (sess, Frame::BeginResync { req: 2, chunk: 0 }),
         (sess, write(sess, 3, 0, 1, &[1, 2], 0)),
         (sess, copy),
-        (sess, read(5, 0, 0, 4)),
     ]);
     assert_eq!(r[2], Reply::Send(Frame::Ok { req: 4 }));
-    assert_eq!(blocks(&r[3]), vec![5, 1, 2, 8]);
+    let (member, _) = s.hello(&accepted(3, 1, &[0])).unwrap();
+    let r = s.handle(&[(member, read(5, 0, 0, 4))]);
+    assert_eq!(blocks(&r[0]), vec![5, 1, 2, 8]);
 }
 
 #[test]
@@ -1669,4 +1680,81 @@ fn snapshot_and_root_profiles_refuse_before_allocation() {
         .unwrap_err();
     assert!(err.contains("unsupported"), "{err}");
     assert!(s.store().chunks().is_empty());
+}
+
+#[test]
+fn hello_helper_keeps_first_epoch_zero() {
+    let mut s = service();
+    s.set_store_generation(1);
+    let mut a = accepted(3, 1, &[0]);
+    a.claims.first_epoch = 0;
+    a.claims.legacy_incarnation = [4; 16];
+    let err = s.hello(&a).unwrap_err();
+    assert!(
+        err.contains("legacy")
+            || err.contains("grant")
+            || err.contains("token")
+            || err == "profile",
+        "{err}"
+    );
+    let (id, actions) = {
+        let id = boot_id(9);
+        let actions = s
+            .begin_local_hello(
+                id,
+                1,
+                3,
+                1,
+                0,
+                "pvc-1",
+                4 * CHUNK,
+                CHUNK,
+                &[0],
+                3,
+                0,
+                [4; 16],
+                "fl-a",
+                &[],
+            )
+            .unwrap();
+        (id, actions)
+    };
+    let attempt = s.hello_attempt(id).unwrap();
+    assert_eq!(attempt.hello.first_epoch, 0);
+    assert_eq!(
+        attempt.hello.profile,
+        flaminio_repl::types::Profile::LegacyOrdinary
+    );
+    let _ = actions;
+}
+
+#[test]
+fn missing_or_noncanonical_grant_ref_is_refused() {
+    let store = [0xab; 16];
+    let mut row = pb::SessionAssignment {
+        chunk: 0,
+        role: pb::Role::Member as i32,
+        r#ref: None,
+        ..Default::default()
+    };
+    assert!(assignment_from_pb(&row, 0, store).is_err());
+    row.r#ref = Some(pb::ReplicaRef {
+        node: "fl-a".into(),
+        device_uuid: "abababababababababababababababab".into(),
+    });
+    assert!(assignment_from_pb(&row, 0, store).is_err());
+    row.r#ref = Some(pb::ReplicaRef {
+        node: "fl-a".into(),
+        device_uuid: flaminio_format::Uuid(store).to_string().to_uppercase(),
+    });
+    assert!(assignment_from_pb(&row, 0, store).is_err());
+}
+
+#[test]
+fn cancelled_hello_drops_the_attempt() {
+    let mut s = service();
+    let (id, _) = start_local(&mut s, 1, 3, 3, &[0]).unwrap();
+    assert!(s.hello_attempt(id).is_some());
+    s.cancel_hello(id, "refused");
+    assert!(s.hello_attempt(id).is_none());
 }

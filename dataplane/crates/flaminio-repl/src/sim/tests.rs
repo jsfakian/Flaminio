@@ -2127,3 +2127,31 @@ fn ordinary_identity_refuses_snapshot_and_root_reconstruction() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn catches_join_stale_frontier() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.target.join_stale_frontier = true;
+    identity_caught(
+        "join_stale_frontier",
+        bugs,
+        crate::sim::identity::witness_frontier_current_at_join,
+    );
+}
+
+#[test]
+fn catches_admit_pending_io() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.admit_pending_io = true;
+    identity_caught(
+        "admit_pending_io",
+        bugs,
+        crate::sim::identity::witness_pending_initial_io,
+    );
+}
+
+#[test]
+fn delayed_metadata_callback_is_dropped_on_crash() {
+    crate::sim::identity::witness_delayed_callbacks(crate::sim::identity::IdentityBugs::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+}

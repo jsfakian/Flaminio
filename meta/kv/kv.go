@@ -43,11 +43,13 @@ type Cmp struct {
 	Rev int64
 }
 
-// Op writes or deletes one key.
+// Op writes or deletes one key. TTL > 0 writes a key that disappears ttl after
+// this put, in the same compared transaction (docs/issues/90 heartbeat).
 type Op struct {
 	Key    string
 	Value  []byte
 	Delete bool
+	TTL    time.Duration
 }
 
 // MaxTxnOps is the most compares or operations one transaction may carry: etcd's default

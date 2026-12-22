@@ -729,7 +729,7 @@ func TestOwnedLifecycleFreshFilesystemEndToEnd(t *testing.T) {
 	if e := h.daemon.entries[v.id]; e == nil || e.purpose != purposeNormal || e.operation != rec.Operation || h.daemon.detaches != 1 {
 		t.Fatalf("daemon entries %+v detaches %d", h.daemon.entries, h.daemon.detaches)
 	}
-	if p, _, _ := h.store.profile(v.id, rec.FirstEpoch); p.InitializationProgress != progressToolSucceeded || p.Operation != init.GetOperation() {
+	if p, _, _ := h.store.profile(v.id, rec.FirstEpoch, ""); p.InitializationProgress != progressToolSucceeded || p.Operation != init.GetOperation() {
 		t.Fatalf("profile %+v", p)
 	}
 	h.checkNoLeakedPins()
@@ -962,7 +962,7 @@ func TestOwnedInitializationNonblankFreshVolumeRefusedWithoutStart(t *testing.T)
 	if h.meta.starts != 0 || h.kernel.formats != 0 || h.init(v.id).GetState() != metav1.InitializationPhase_INITIALIZATION_PHASE_RESERVED {
 		t.Fatalf("starts %d formats %d", h.meta.starts, h.kernel.formats)
 	}
-	if p, _, _ := h.store.profile(v.id, h.init(v.id).GetFirstEpoch()); p.InitializationProgress != progressNone {
+	if p, _, _ := h.store.profile(v.id, h.init(v.id).GetFirstEpoch(), ""); p.InitializationProgress != progressNone {
 		t.Fatalf("profile %+v", p)
 	}
 }

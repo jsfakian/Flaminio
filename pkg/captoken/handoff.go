@@ -68,9 +68,10 @@ func SignHandoff(key ed25519.PrivateKey, purpose HandoffPurpose, nonce, token []
 }
 
 // VerifyHandoff checks both signatures, the exact capability digest and the current process
-// nonce/purpose. Strict targets require a nonlegacy incarnation. The caller must also match
-// the returned volume/node/epoch against its identity and current metadata view; metadata's
-// birth/epoch fence identifies the incarnation, whose first epoch comes from these claims.
+// nonce/purpose. Strict targets accept a proven FE0 FLCTv3 with a nonzero legacy incarnation.
+// The caller must also match the returned volume/node/epoch against its identity and current
+// metadata view; metadata's birth/epoch fence identifies the incarnation, whose first epoch
+// comes from these claims.
 func VerifyHandoff(pub ed25519.PublicKey, purpose HandoffPurpose, nonce, token, handoff []byte) (Claims, error) {
 	if len(pub) != ed25519.PublicKeySize || len(handoff) != HandoffLen ||
 		!ValidTargetNonce(nonce) || !validHandoffPurpose(purpose) {

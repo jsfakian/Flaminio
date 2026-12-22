@@ -219,10 +219,46 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 	for i, c := range cmps {
 		cs[i] = clientv3.Compare(clientv3.ModRevision(c.Key), "=", c.Rev)
 	}
+	var ttlKey string
+	var ttl time.Duration
+	for _, o := range ops {
+		if o.TTL > 0 && !o.Delete {
+			ttlKey, ttl = o.Key, o.TTL
+			break
+		}
+	}
+	var lease clientv3.LeaseID
+	granted := false
+	if ttlKey != "" {
+		e.mu.Lock()
+		id, ok := e.leases[ttlKey]
+		e.mu.Unlock()
+		if ok {
+			if _, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseKeepAliveResponse, error) {
+				return e.c.KeepAliveOnce(ctx, id)
+			}); err == nil {
+				lease = id
+			}
+		}
+		if lease == 0 {
+			secs := int64(ttl / time.Second)
+			if secs < 1 {
+				secs = 1
+			}
+			g, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseGrantResponse, error) { return e.c.Grant(ctx, secs) })
+			if err != nil {
+				return 0, false, err
+			}
+			lease = g.ID
+			granted = true
+		}
+	}
 	os := make([]clientv3.Op, len(ops))
 	for i, o := range ops {
 		if o.Delete {
 			os[i] = clientv3.OpDelete(o.Key)
+		} else if o.TTL > 0 {
+			os[i] = clientv3.OpPut(o.Key, string(o.Value), clientv3.WithLease(lease))
 		} else {
 			os[i] = clientv3.OpPut(o.Key, string(o.Value))
 		}
@@ -231,10 +267,21 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 		return e.c.Txn(ctx).If(cs...).Then(os...).Commit()
 	})
 	if err != nil {
+		if granted {
+			_, _ = e.c.Revoke(ctx, lease)
+		}
 		return 0, false, err
 	}
 	if !r.Succeeded {
+		if granted {
+			_, _ = e.c.Revoke(ctx, lease)
+		}
 		return 0, false, nil // nothing written: no revision to give
+	}
+	if ttlKey != "" {
+		e.mu.Lock()
+		e.leases[ttlKey] = lease
+		e.mu.Unlock()
 	}
 	return r.Header.GetRevision(), true, nil
 }

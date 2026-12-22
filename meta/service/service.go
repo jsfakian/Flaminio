@@ -31,7 +31,6 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -75,54 +74,6 @@ func chunkKey(id string, i uint32) string { return fmt.Sprintf("%s%08d", chunkPr
 func nodeKey(id string) string            { return prefix + "nodes/" + id }
 func aliveKey(id string) string           { return prefix + "alive/" + id }
 func tombstoneKey(id string) string       { return prefix + "tombstones/" + id }
-
-// tombstoneRecord is the etcd value for a deleted volume until every node that held its
-// chunks has confirmed local deletion (docs/followups.md §8).
-type tombstoneRecord struct {
-	Nodes     []string        `json:"nodes"`
-	Confirmed map[string]bool `json:"confirmed,omitempty"`
-}
-
-func (t tombstoneRecord) pending() []string {
-	var out []string
-	for _, n := range t.Nodes {
-		if !t.Confirmed[n] {
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
-func tombstonePB(id string, t tombstoneRecord) *metav1.Tombstone {
-	return &metav1.Tombstone{Volume: id, Nodes: append([]string{}, t.Nodes...), Pending: t.pending()}
-}
-
-// replicaNodes returns every node that held (or was moving) a replica of the volume's chunks.
-func replicaNodes(chunks []domain.Chunk) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	add := func(n string) {
-		if n == "" {
-			return
-		}
-		if _, ok := seen[n]; ok {
-			return
-		}
-		seen[n] = struct{}{}
-		out = append(out, n)
-	}
-	for _, c := range chunks {
-		for _, n := range c.Replicas {
-			add(n)
-		}
-		if c.Moving != nil {
-			add(c.Moving.From)
-			add(c.Moving.To)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
 
 // Service is the metadata service.
 type Service struct {
@@ -201,11 +152,15 @@ func (s *Service) RegisterNode(ctx context.Context, r *metav1.RegisterNodeReques
 	if n.GetStoreUuid() != "" && !domain.ValidStoreUUID(n.GetStoreUuid()) {
 		return nil, errStatus(fmt.Errorf("%w: store uuid", domain.ErrInvalid))
 	}
-	if _, _, err := s.ensureIdentityMode(ctx); err != nil {
+	mode, _, err := s.ensureIdentityMode(ctx)
+	if err != nil {
 		return nil, errStatus(err)
 	}
-	if s.identityActive(ctx) {
+	if mode.Mode == domain.ModeActive {
 		return s.registerIdentityNode(ctx, n)
+	}
+	if mode.Mode != domain.ModeLegacy {
+		return nil, status.Error(codes.FailedPrecondition, "RegisterNode is refused while enrolling; observe the store through ObserveEnrollmentStore")
 	}
 	if n.GetStoreUuid() != "" {
 		return nil, status.Error(codes.FailedPrecondition, "store identity is reported through ObserveEnrollmentStore until activation")
@@ -351,6 +306,9 @@ func (s *Service) readHeader(ctx context.Context, id string) (domain.Header, int
 		}
 		if identity {
 			h := ih.Header
+			if ih.IdentityState == domain.IdentityStateQuarantined {
+				return h, e.Rev, status.Error(codes.FailedPrecondition, "volume is quarantined")
+			}
 			if h.Creating || h.Deleting {
 				return h, 0, fmt.Errorf("%w: volume %q", domain.ErrNotFound, id)
 			}
@@ -466,6 +424,9 @@ func (s *Service) readVolumeView(ctx context.Context, id string, expectedRevisio
 				if err != nil {
 					return nil, 0, status.Error(codes.DataLoss, err.Error())
 				}
+				if c.IdentityState == domain.IdentityStateQuarantined {
+					return nil, 0, status.Error(codes.FailedPrecondition, "chunk is quarantined")
+				}
 				for _, r := range c.ReplicaRefs {
 					v.Chunks[i].Replicas = append(v.Chunks[i].Replicas, r.Node)
 				}
@@ -580,30 +541,11 @@ func (s *Service) CreateVolume(ctx context.Context, r *metav1.CreateVolumeReques
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	return &metav1.CreateVolumeResponse{Volume: s.volumeResponse(ctx, v)}, nil
-}
-
-// deleteChunks deletes a volume's chunk records, in batches, each conditional on `cmps`: a
-// creation's claim, or a deleted header still being absent. It stops, reporting false, when the
-// condition fails: the chunk records are someone else's by then (a newer creation's).
-func (s *Service) deleteChunks(ctx context.Context, id string, cmps []kv.Cmp) (bool, error) {
-	entries, err := s.kv.List(ctx, chunkPrefix(id))
+	vol, err := s.volumeResponse(ctx, v)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	for len(entries) > 0 {
-		n := min(len(entries), kv.MaxTxnOps)
-		ops := make([]kv.Op, n)
-		for i := range n {
-			ops[i] = kv.Op{Key: entries[i].Key, Delete: true}
-		}
-		ok, err := s.kv.Txn(ctx, cmps, ops)
-		if err != nil || !ok {
-			return false, err
-		}
-		entries = entries[n:]
-	}
-	return true, nil
+	return &metav1.CreateVolumeResponse{Volume: vol}, nil
 }
 
 func (s *Service) GetVolume(ctx context.Context, r *metav1.GetVolumeRequest) (*metav1.GetVolumeResponse, error) {

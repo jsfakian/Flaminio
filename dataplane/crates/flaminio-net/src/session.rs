@@ -359,6 +359,28 @@ pub async fn accept_identity<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    let (mut conn, peer_node) = accept_identity_tls(io, acceptor, trust_domain).await?;
+    let accepted = finish_accept_identity(
+        &mut conn,
+        key,
+        local_node,
+        opened_store,
+        opened_generation,
+        peer_node,
+    )
+    .await?;
+    Ok((accepted, conn))
+}
+
+/// Completes TLS and ALPN, returning the authenticated IO peer. Hello is a later deadline.
+pub async fn accept_identity_tls<IO>(
+    io: IO,
+    acceptor: &TlsAcceptor,
+    trust_domain: &str,
+) -> Result<(Conn<futures_rustls::server::TlsStream<IO>>, String), SessionError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let tls = acceptor.accept(io).await?;
     if !identity_alpn_ok(tls.get_ref().1.alpn_protocol()) {
         return Err(SessionError::Refused(
@@ -378,6 +400,21 @@ where
         },
         Err(e) => return Err(conn.refuse(e.to_string()).await),
     };
+    Ok((conn, peer_node))
+}
+
+/// Reads and checks HelloIdentity after TLS. The caller applies the 3s Hello deadline.
+pub async fn finish_accept_identity<IO>(
+    conn: &mut Conn<IO>,
+    key: &TokenKey,
+    local_node: &str,
+    opened_store: StoreId,
+    opened_generation: StoreGeneration,
+    peer_node: String,
+) -> Result<AcceptedIdentity, SessionError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let hello = conn.recv().await?;
     let Frame::HelloIdentity {
         req,
@@ -418,27 +455,24 @@ where
     let Some(profile) = Profile::from_wire(u32::from(profile)) else {
         return Err(conn.refuse("unknown identity profile".into()).await);
     };
-    Ok((
-        AcceptedIdentity {
-            peer_node,
-            req,
-            epoch,
-            session,
-            first_epoch,
-            profile,
-            mode,
-            claims,
-            size,
-            chunk_size,
-            chunks,
-            receiver_node,
-            store: expected_device_uuid,
-            store_generation: expected_store_generation,
-            volume,
-            token,
-        },
-        conn,
-    ))
+    Ok(AcceptedIdentity {
+        peer_node,
+        req,
+        epoch,
+        session,
+        first_epoch,
+        profile,
+        mode,
+        claims,
+        size,
+        chunk_size,
+        chunks,
+        receiver_node,
+        store: expected_device_uuid,
+        store_generation: expected_store_generation,
+        volume,
+        token,
+    })
 }
 
 /// Connects to a replica and opens a version-4 identity session.
@@ -460,6 +494,22 @@ where
             "HelloIdentity receiver must name the replica node".into(),
         ));
     }
+    let mut conn = connect_identity_tls(io, connector, ip, trust_domain, node).await?;
+    finish_connect_identity(&mut conn, hello, node, admit).await?;
+    Ok(conn)
+}
+
+/// Completes TLS and ALPN to the named replica. Hello is a later deadline.
+pub async fn connect_identity_tls<IO>(
+    io: IO,
+    connector: &TlsConnector,
+    ip: IpAddr,
+    trust_domain: &str,
+    node: &str,
+) -> Result<Conn<futures_rustls::client::TlsStream<IO>>, SessionError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     let tls = connector
         .connect(ServerName::IpAddress(ip.into()), io)
         .await?;
@@ -474,14 +524,30 @@ where
             "expected the data plane of {node}, reached {id}"
         )));
     }
-    let mut conn = Conn::identity(tls);
+    Ok(Conn::identity(tls))
+}
+
+/// Sends HelloIdentity after TLS. The caller applies the 3s Hello deadline.
+pub async fn finish_connect_identity<IO>(
+    conn: &mut Conn<IO>,
+    hello: &Frame,
+    node: &str,
+    admit: impl FnOnce() -> bool,
+) -> Result<(), SessionError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    if !matches!(hello, Frame::HelloIdentity { receiver_node, .. } if receiver_node == node) {
+        return Err(SessionError::Refused(
+            "HelloIdentity receiver must name the replica node".into(),
+        ));
+    }
     if !admit() {
         return Err(SessionError::Refused(
             "clock quarantined; operator restart required".into(),
         ));
     }
-    conn.send(hello).await?;
-    Ok(conn)
+    conn.send(hello).await
 }
 
 /// Refuses requests that cannot appear after an identity Hello.
@@ -585,6 +651,12 @@ impl Admission {
         Ok(())
     }
 
+    /// After TLS, charge the authenticated peer against the 8-per-peer pre-Hello cap.
+    pub fn charge_prehello_peer(&self, peer: &str) -> Result<(), &'static str> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::bump(&mut state.prehello_peer, peer, MAX_PREHELLO_PER_PEER)
+    }
+
     pub fn end_prehello(&self, peer: Option<&str>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.prehello = state.prehello.saturating_sub(1);
@@ -654,6 +726,62 @@ impl Admission {
         Self::drop_count(&mut state.active_peer, peer);
         Self::drop_count(&mut state.active_volume, volume);
     }
+
+    pub fn pending_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    pub fn prehello_peer_count(&self, peer: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prehello_peer
+            .get(peer)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Grant-page and pending-authorization caps from the composed budget.
+pub const MAX_GRANT_ROWS: usize = 256;
+pub const MAX_GRANT_PAGE_BYTES: usize = 136 << 10;
+pub const MAX_GRANT_BYTES: usize = 33 << 20;
+pub const MAX_GRANT_BYTES_TOTAL: usize = 64 << 20;
+
+/// Pending grant reservations charged before Open and released on Ready/cancel/expiry.
+#[derive(Default)]
+pub struct GrantReservations {
+    total: Mutex<usize>,
+}
+
+impl GrantReservations {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reserve(&self, bytes: usize) -> Result<(), &'static str> {
+        if bytes > MAX_GRANT_BYTES {
+            return Err("grant reservation exceeds 33MiB");
+        }
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let next = total
+            .checked_add(bytes)
+            .ok_or("grant reservation overflow")?;
+        if next > MAX_GRANT_BYTES_TOTAL {
+            return Err("grant reservation storage exhausted");
+        }
+        *total = next;
+        Ok(())
+    }
+
+    pub fn release(&self, bytes: usize) {
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        *total = total.saturating_sub(bytes);
+    }
 }
 
 /// Pre-Ready reply/event queue: 4 entries and 512 KiB. A full queue closes the attempt.
@@ -697,5 +825,62 @@ impl PreReadyQueue {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_sessions_release_pending_while_pending_hellos_stay_capped() {
+        let admission = Admission::new();
+        for i in 0..MAX_PENDING {
+            admission
+                .begin_pending(&format!("p{}", i % 16), &format!("v{}", i % 64))
+                .unwrap();
+        }
+        assert!(
+            admission.begin_pending("overflow", "v").is_err(),
+            "129th pending Hello must refuse"
+        );
+        for i in 0..MAX_PENDING {
+            admission.end_pending(&format!("p{}", i % 16), &format!("v{}", i % 64));
+        }
+        for i in 0..129 {
+            let peer = format!("ready-{}", i % 16);
+            let volume = format!("vol-{}", i % 8);
+            admission.begin_pending(&peer, &volume).unwrap();
+            admission.end_pending(&peer, &volume);
+            admission.activate(&peer, &volume, 64).unwrap();
+        }
+        assert_eq!(admission.pending_count(), 0);
+        assert_eq!(admission.active_count(), 129);
+    }
+
+    #[test]
+    fn authenticated_peer_cannot_fill_the_prehello_pool() {
+        let admission = Admission::new();
+        for _ in 0..MAX_PREHELLO_PER_PEER {
+            admission.begin_prehello(None).unwrap();
+            admission.charge_prehello_peer("fl-a").unwrap();
+        }
+        admission.begin_prehello(None).unwrap();
+        assert!(admission.charge_prehello_peer("fl-a").is_err());
+        assert_eq!(admission.prehello_peer_count("fl-a"), MAX_PREHELLO_PER_PEER);
+        admission.end_prehello(None);
+    }
+
+    #[test]
+    fn grant_reservation_refuses_over_caps() {
+        let grants = GrantReservations::new();
+        assert!(grants.reserve(MAX_GRANT_BYTES + 1).is_err());
+        grants.reserve(MAX_GRANT_BYTES).unwrap();
+        grants
+            .reserve(MAX_GRANT_BYTES_TOTAL - MAX_GRANT_BYTES)
+            .unwrap();
+        assert!(grants.reserve(1).is_err());
+        grants.release(MAX_GRANT_BYTES);
+        grants.reserve(1).unwrap();
     }
 }

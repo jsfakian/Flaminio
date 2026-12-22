@@ -85,7 +85,14 @@ pub enum IdentityObs {
     ClientIo {
         ok: bool,
     },
+    PendingCount {
+        chunk: ChunkIdx,
+        count: u32,
+    },
     ProfileRefused {
+        profile: Profile,
+    },
+    ProfileAccepted {
         profile: Profile,
     },
     Lost {
@@ -170,9 +177,28 @@ pub fn initial_consumed_never_reissued(history: &[IdentityObs]) -> Result<(), St
 /// Read/source/repair success comes from the exact earned ref.
 pub fn earned_ref_only(history: &[IdentityObs]) -> Result<(), String> {
     let mut lost = Vec::new();
+    let mut earned = Vec::new();
+    let mut last_role = Vec::new();
     for obs in history {
         match obs {
-            IdentityObs::Lost { node, old, .. } => lost.push((*node, *old)),
+            IdentityObs::Lost { node, old, .. } => {
+                lost.push((*node, *old));
+                earned.retain(|(n, u)| !(*n == *node && *u == *old));
+            }
+            IdentityObs::GrantChecked {
+                node, uuid, role, ..
+            } => {
+                last_role.retain(|(n, u, _)| !(*n == *node && *u == *uuid));
+                last_role.push((*node, *uuid, *role));
+            }
+            IdentityObs::Ready { node, uuid, .. } => {
+                let member = last_role
+                    .iter()
+                    .any(|(n, u, role)| *n == *node && *u == *uuid && *role == Role::Member);
+                if member && !earned.iter().any(|(n, u)| *n == *node && *u == *uuid) {
+                    earned.push((*node, *uuid));
+                }
+            }
             IdentityObs::Read {
                 source_node,
                 source_uuid,
@@ -186,7 +212,10 @@ pub fn earned_ref_only(history: &[IdentityObs]) -> Result<(), String> {
             } if lost
                 .iter()
                 .any(|(node, uuid)| node == source_node && uuid == source_uuid)
-                || *source_uuid == [0; 16] =>
+                || *source_uuid == [0; 16]
+                || !earned
+                    .iter()
+                    .any(|(node, uuid)| node == source_node && uuid == source_uuid) =>
             {
                 return Err("earned_ref_only: read/repair from a lost or blank store".into());
             }
@@ -224,9 +253,9 @@ pub fn ack_lease_ref_isolation(history: &[IdentityObs]) -> Result<(), String> {
 
 /// Every cleanup/create/fence has a complete grant current at its Check point.
 pub fn bootstrap_current_authority(history: &[IdentityObs]) -> Result<(), String> {
-    for obs in history {
+    for (index, obs) in history.iter().enumerate() {
         if let IdentityObs::DurableFence { node, uuid, epoch } = obs {
-            let granted = history.iter().any(|other| {
+            let granted = history[..index].iter().any(|other| {
                 matches!(
                     other,
                     IdentityObs::GrantChecked {
@@ -238,20 +267,7 @@ pub fn bootstrap_current_authority(history: &[IdentityObs]) -> Result<(), String
                 )
             });
             if !granted && *epoch > 0 {
-                // INITIAL bootstrap fences at the attach epoch; grant is recorded first.
-                let any_grant = history.iter().any(|other| {
-                    matches!(
-                        other,
-                        IdentityObs::GrantChecked {
-                            node: n,
-                            uuid: u,
-                            ..
-                        } if n == node && u == uuid
-                    )
-                });
-                if !any_grant {
-                    return Err("bootstrap_current_authority: fence without a current grant".into());
-                }
+                return Err("bootstrap_current_authority: fence without a current grant".into());
             }
         }
     }
@@ -281,21 +297,17 @@ pub fn fence_before_ready(history: &[IdentityObs]) -> Result<(), String> {
 pub fn grant_role_before_create(history: &[IdentityObs]) -> Result<(), String> {
     for (index, obs) in history.iter().enumerate() {
         if let IdentityObs::DurableChunk { node, uuid, .. } = obs {
-            let granted = history[..index].iter().any(|other| {
-                matches!(
-                    other,
-                    IdentityObs::GrantChecked {
-                        node: n,
-                        uuid: u,
-                        role,
-                        ..
-                    } if n == node
-                        && u == uuid
-                        && matches!(
-                            role,
-                            Role::Initial | Role::MoveDest | Role::ReplacementDest
-                        )
-                )
+            let granted = history[..index].iter().rev().find_map(|other| match other {
+                IdentityObs::GrantChecked {
+                    node: n,
+                    uuid: u,
+                    role,
+                    ..
+                } if n == node && u == uuid => Some(*role),
+                _ => None,
+            });
+            let granted = granted.is_some_and(|role| {
+                matches!(role, Role::Initial | Role::MoveDest | Role::ReplacementDest)
             });
             if !granted {
                 return Err(
@@ -363,7 +375,19 @@ pub fn history_before_join(history: &[IdentityObs]) -> Result<(), String> {
 
 /// Join evidence equals the catalog/root frontier used by the winning CAS.
 pub fn frontier_current_at_join(history: &[IdentityObs]) -> Result<(), String> {
-    replacement_current_version(history)
+    for obs in history {
+        if let IdentityObs::Join {
+            complete: true,
+            frontier_match: false,
+            ..
+        } = obs
+        {
+            return Err(
+                "frontier_current_at_join: join evidence is not the winning frontier".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Committed and pinned roots exist on the joiner. Unsupported profiles refuse.
@@ -374,56 +398,67 @@ pub fn roots_receipts_before_join(history: &[IdentityObs]) -> Result<(), String>
 fn unsupported_profile_refused(history: &[IdentityObs], profile: Profile) -> Result<(), String> {
     if history
         .iter()
-        .any(|obs| matches!(obs, IdentityObs::ProfileRefused { profile: p } if *p == profile))
+        .any(|obs| matches!(obs, IdentityObs::ProfileAccepted { profile: p } if *p == profile))
     {
-        return Ok(());
-    }
-    if history
-        .iter()
-        .any(|obs| matches!(obs, IdentityObs::Join { .. }))
-    {
-        return Ok(());
+        return Err(format!(
+            "unsupported_profile_refused: {profile:?} was accepted"
+        ));
     }
     Ok(())
 }
 
 /// No reconstruction/ISR join from a non-ISR or empty store.
 pub fn no_authoritative_source_no_success(history: &[IdentityObs]) -> Result<(), String> {
-    let lost_nodes: Vec<_> = history
-        .iter()
-        .filter_map(|obs| match obs {
-            IdentityObs::Lost { node, .. } => Some(*node),
-            _ => None,
-        })
-        .collect();
-    if lost_nodes.len() >= 2 {
-        for obs in history {
-            if let IdentityObs::ClientIo { ok: true } = obs {
-                // A successful client I/O after every store was lost is a violation only
-                // when it appears after the second loss.
-            }
-            if let IdentityObs::Read {
-                ok: true, value, ..
-            } = obs
-                && *value != 0
-                && history
-                    .iter()
-                    .filter(|o| matches!(o, IdentityObs::Lost { .. }))
-                    .count()
-                    >= 2
-            {
-                let last_loss = history
-                    .iter()
-                    .rposition(|o| matches!(o, IdentityObs::Lost { .. }))
-                    .unwrap_or(0);
-                let read_at = history.iter().position(|o| o == obs).unwrap_or(0);
-                if read_at > last_loss {
-                    return Err(
-                        "no_authoritative_source_no_success: read after every ISR store was lost"
-                            .into(),
-                    );
+    let mut live = Vec::new();
+    let mut lost_all = false;
+    for obs in history {
+        match obs {
+            IdentityObs::Ready { node, uuid, .. } => {
+                if !live.iter().any(|(n, u)| n == node && u == uuid) {
+                    live.push((*node, *uuid));
                 }
             }
+            IdentityObs::Lost { node, old, .. } => {
+                live.retain(|(n, u)| !(*n == *node && *u == *old));
+                if live.is_empty() {
+                    lost_all = true;
+                }
+            }
+            IdentityObs::Read { ok: true, .. } | IdentityObs::Repair { ok: true, .. }
+                if lost_all =>
+            {
+                return Err(
+                    "no_authoritative_source_no_success: read after every ISR store was lost"
+                        .into(),
+                );
+            }
+            IdentityObs::ClientIo { ok: true } if lost_all => {
+                return Err(
+                    "no_authoritative_source_no_success: write after every ISR store was lost"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Client read/write/repair stays refused while any initial ref is still pending.
+pub fn pending_initial_blocks_io(history: &[IdentityObs]) -> Result<(), String> {
+    let mut pending = 0u32;
+    for obs in history {
+        match obs {
+            IdentityObs::PendingCount { count, .. } => pending = *count,
+            IdentityObs::ClientIo { ok: true } | IdentityObs::Read { ok: true, .. }
+                if pending > 0 =>
+            {
+                return Err(
+                    "pending_initial_blocks_io: client I/O succeeded while initial copies were pending"
+                        .into(),
+                );
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -445,6 +480,7 @@ pub fn check_identity(history: &[IdentityObs]) -> Result<(), String> {
     frontier_current_at_join(history)?;
     roots_receipts_before_join(history)?;
     no_authoritative_source_no_success(history)?;
+    pending_initial_blocks_io(history)?;
     Ok(())
 }
 

@@ -130,6 +130,26 @@ pub fn proof(volume: &str, epoch: u64, nonce: &[u8; 32]) -> VerifiedHandoff {
         .verify_handoff(&token, &handoff, nonce, Purpose::Normal)
         .unwrap()
 }
+pub fn proof_fe0(volume: &str, epoch: u64, lid: [u8; 16], nonce: &[u8; 32]) -> VerifiedHandoff {
+    let key = signer();
+    let mut token = b"FLCT\x03".to_vec();
+    token.extend_from_slice(&(volume.len() as u16).to_be_bytes());
+    token.extend_from_slice(volume.as_bytes());
+    token.extend_from_slice(&epoch.to_be_bytes());
+    token.extend_from_slice(&("fl-a".len() as u16).to_be_bytes());
+    token.extend_from_slice(b"fl-a");
+    token.extend_from_slice(&0i64.to_be_bytes());
+    token.extend_from_slice(&0u64.to_be_bytes());
+    token.extend_from_slice(&lid);
+    token.extend_from_slice(key.sign(&token).as_ref());
+    let mut handoff = b"FLCH\x01\x01".to_vec();
+    handoff.extend_from_slice(nonce);
+    handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
+    handoff.extend_from_slice(key.sign(&handoff).as_ref());
+    token_key()
+        .verify_handoff(&token, &handoff, nonce, Purpose::Normal)
+        .unwrap()
+}
 pub fn token_key() -> TokenKey {
     TokenKey::from_raw(signer().public_key().as_ref()).unwrap()
 }
@@ -199,9 +219,10 @@ impl MetaPort for Meta {
                         .unwrap();
                 };
                 let earned = self.earned.lock().unwrap();
+                let start = r.cursor as usize;
+                let end = start.saturating_add(256).min(open.chunks.len());
                 Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
-                    assignments: open
-                        .chunks
+                    assignments: open.chunks[start.min(open.chunks.len())..end]
                         .iter()
                         .map(|&chunk| {
                             let held = earned.contains(&(
@@ -228,8 +249,8 @@ impl MetaPort for Meta {
                             }
                         })
                         .collect(),
-                    next_cursor: open.chunks.len() as u32,
-                    complete: true,
+                    next_cursor: end as u32,
+                    complete: end == open.chunks.len(),
                     request_digest: vec![2; 32],
                 })
             }

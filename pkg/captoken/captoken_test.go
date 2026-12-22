@@ -15,6 +15,14 @@ import (
 // high-entropy tokens are never committed (GitGuardian).
 var seed = bytes.Repeat([]byte{7}, ed25519.SeedSize)
 
+func TestSignRejectsZeroLegacyIncarnation(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(seed)
+	_, err := Sign(key, Claims{Volume: "v", Epoch: 1, Node: "n", IssuedAt: 1, LegacyIncarnation: make([]byte, 16)})
+	if err == nil {
+		t.Fatal("all-zero FLCTv3 LID accepted")
+	}
+}
+
 func TestSignVerify(t *testing.T) {
 	key := ed25519.NewKeyFromSeed(seed)
 	pub := key.Public().(ed25519.PublicKey)

@@ -654,20 +654,6 @@ impl Runtime {
         volume: &str,
         identity: &flaminio_io::text::IdentityV2,
     ) -> String {
-        {
-            let registry = self.registry.lock().expect("registry");
-            if let Some(entry) = registry.entries.get(volume) {
-                let claims = entry.proof.claims();
-                let lid_ok = if claims.first_epoch == 0 {
-                    identity.lid == Some(claims.legacy_incarnation)
-                } else {
-                    identity.lid.is_none()
-                };
-                if claims.first_epoch != identity.first_epoch || !lid_ok {
-                    return format!("error: {volume}: identity: stale attachment");
-                }
-            }
-        }
         let v1 = Identity {
             boot: identity.boot.clone(),
             instance: identity.instance,
@@ -676,9 +662,23 @@ impl Runtime {
             rdev: identity.rdev,
             diskseq: identity.diskseq,
         };
-        self.detach_within(volume, Some(&v1), Duration::from_secs(30))
+        self.detach_within_lid(
+            volume,
+            Some(&v1),
+            Some(identity.lid),
+            Duration::from_secs(30),
+        )
     }
     fn detach_within(&self, volume: &str, identity: Option<&Identity>, within: Duration) -> String {
+        self.detach_within_lid(volume, identity, None, within)
+    }
+    fn detach_within_lid(
+        &self,
+        volume: &str,
+        identity: Option<&Identity>,
+        lid: Option<Option<[u8; 16]>>,
+        within: Duration,
+    ) -> String {
         let (entry, already_stopped, held) = {
             let mut r = self.registry.lock().expect("registry");
             let Some(entry) = r.entries.get(volume).cloned() else {
@@ -694,6 +694,17 @@ impl Runtime {
                 && identity.is_some_and(|id| id.first_epoch != 0)
             {
                 return format!("error: {volume}: FirstEpoch 0 requires detach-device-v2");
+            }
+            if let Some(expected_lid) = lid {
+                let claims = entry.proof.claims();
+                let lid_ok = if claims.first_epoch == 0 {
+                    expected_lid == Some(claims.legacy_incarnation)
+                } else {
+                    expected_lid.is_none()
+                };
+                if identity.is_some_and(|id| claims.first_epoch != id.first_epoch) || !lid_ok {
+                    return format!("error: {volume}: identity: stale attachment");
+                }
             }
             if let Some(expected) = identity
                 && !identity_matches(expected, self, &entry, &data)
@@ -1391,7 +1402,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Fixture, NONCE, proof};
+    use crate::test_support::{Fixture, NONCE, proof, proof_fe0};
 
     fn runtime() -> Arc<Runtime> {
         runtime_with_inputs().0
@@ -3972,5 +3983,83 @@ mod tests {
         assert_eq!(answer.try_recv().unwrap().unwrap(), CHUNKS);
         assert_eq!(f.engine.attachment_generation("v"), Some(1));
         assert_eq!(f.engine.attachment_generation("w"), Some(2));
+    }
+
+    #[test]
+    fn delayed_old_lid_detach_does_not_stop_the_replacement() {
+        let runtime = runtime();
+        let old = proof_fe0("v", 5, [1; 16], &NONCE);
+        let mut reservation = runtime.reserve("v", old).unwrap();
+        reservation.begun = true;
+        let entry = reservation.entry.clone();
+        {
+            let mut data = entry.data.lock().unwrap();
+            data.id = Some(83);
+            data.state = State::Running;
+            data.held = Some(HeldDevice {
+                _file: std::fs::File::open("/dev/null").unwrap(),
+                rdev: Rdev {
+                    major: 259,
+                    minor: 83,
+                },
+                diskseq: 12,
+            });
+        }
+        drop(reservation);
+        {
+            let mut registry = runtime.registry.lock().unwrap();
+            registry.entries.remove("v");
+        }
+        let new = proof_fe0("v", 6, [2; 16], &NONCE);
+        let mut replacement = runtime.reserve("v", new).unwrap();
+        replacement.begun = true;
+        {
+            let mut data = replacement.entry.data.lock().unwrap();
+            data.id = Some(84);
+            data.state = State::Running;
+            data.held = Some(HeldDevice {
+                _file: std::fs::File::open("/dev/null").unwrap(),
+                rdev: Rdev {
+                    major: 259,
+                    minor: 84,
+                },
+                diskseq: 13,
+            });
+        }
+        let stale = flaminio_io::text::IdentityV2 {
+            boot: runtime.boot.clone(),
+            instance: runtime.instance,
+            generation: entry.generation,
+            first_epoch: 0,
+            lid: Some([1; 16]),
+            rdev: Rdev {
+                major: 259,
+                minor: 83,
+            },
+            diskseq: 12,
+        };
+        assert_eq!(
+            runtime.detach_v2("v", &stale),
+            "error: v: identity: stale attachment"
+        );
+        assert!(!replacement.entry.data.lock().unwrap().detach);
+        let current = flaminio_io::text::IdentityV2 {
+            boot: runtime.boot.clone(),
+            instance: runtime.instance,
+            generation: replacement.entry.generation,
+            first_epoch: 0,
+            lid: Some([2; 16]),
+            rdev: Rdev {
+                major: 259,
+                minor: 84,
+            },
+            diskseq: 13,
+        };
+        {
+            let mut data = replacement.entry.data.lock().unwrap();
+            data.state = State::Stopping;
+            data.stopped = true;
+        }
+        assert_eq!(runtime.detach_v2("v", &current), "ok detached");
     }
 }

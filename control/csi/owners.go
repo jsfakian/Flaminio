@@ -182,6 +182,7 @@ type incarnationProfile struct {
 	TargetNonce            stateNonce        `json:"target_nonce"`
 	Purpose                operationPurpose  `json:"purpose"`
 	InitializationProgress initProgress      `json:"initialization_progress"`
+	LegacyIncarnation      string            `json:"legacy_incarnation,omitempty"`
 }
 
 // stateStore is the private durable store. Production opens it only from a
@@ -209,7 +210,10 @@ func stateKey(s string) string {
 
 func ownerKey(path string) string { return stateKey(path) }
 
-func profileKey(volume string, firstEpoch uint64) string {
+func profileKey(volume string, firstEpoch uint64, lid string) string {
+	if firstEpoch == 0 {
+		return stateKey(volume + ":0:" + lid)
+	}
 	return stateKey(volume + ":" + strconv.FormatUint(firstEpoch, 10))
 }
 
@@ -480,8 +484,12 @@ func (p incarnationProfile) validate() error {
 	switch {
 	case p.Schema != stateSchema:
 		return errors.New("unsupported profile schema")
-	case !domain.ValidID(p.Volume) || p.FirstEpoch == 0:
+	case !domain.ValidID(p.Volume):
 		return errors.New("profile requires a volume and FirstEpoch")
+	case p.FirstEpoch == 0 && !canonicalBootUUID(p.LegacyIncarnation):
+		return errors.New("FE0 profile requires a canonical nonzero legacy incarnation")
+	case p.FirstEpoch != 0 && p.LegacyIncarnation != "":
+		return errors.New("positive FirstEpoch profile cannot carry a legacy incarnation")
 	case p.Profile != domain.UseProfileRaw && p.Profile != domain.UseProfileExt4:
 		return errors.New("profile mode must be Raw or Ext4")
 	}
@@ -491,6 +499,9 @@ func (p incarnationProfile) validate() error {
 			return errors.New("profile without progress has no initialization binding")
 		}
 	case progressStarted, progressToolSucceeded:
+		if p.FirstEpoch == 0 {
+			return errors.New("FE0 profile cannot record filesystem initialization")
+		}
 		if p.Profile != domain.UseProfileExt4 || !domain.ValidInitializationOperation(p.Operation) || p.Purpose != purposeInitialization ||
 			p.AuthorityEpoch == 0 || !validAuthority(p.FirstEpoch, p.AuthorityEpoch, p.TargetNonce) {
 			return errors.New("initialization progress requires Ext4 and its exact initialization binding")
@@ -578,7 +589,7 @@ func decodeProfile(key string, b []byte) (incarnationProfile, error) {
 	if err := decodeState(b, maxProfileRecordBytes, &p, func() ([]byte, error) { return encodeProfile(p) }); err != nil {
 		return incarnationProfile{}, err
 	}
-	if profileKey(p.Volume, p.FirstEpoch) != key {
+	if profileKey(p.Volume, p.FirstEpoch, p.LegacyIncarnation) != key {
 		return incarnationProfile{}, errors.New("profile record does not match its key")
 	}
 	return p, nil

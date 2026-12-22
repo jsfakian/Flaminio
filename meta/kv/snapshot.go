@@ -64,26 +64,29 @@ func (m *Mem) BeginSnapshot(ctx context.Context, ttl time.Duration) (Snapshot, e
 	m.mu.Lock()
 	m.expireAll()
 	rev := m.rev
-	data := make(map[string]Entry, len(m.data))
 	bytes := 0
 	for k, e := range m.data {
-		e.Value = append([]byte(nil), e.Value...)
-		data[k] = e
 		bytes += len(k) + len(e.Value) + 16
 	}
-	m.mu.Unlock()
-
 	m.snapMu.Lock()
-	defer m.snapMu.Unlock()
 	if m.snapshots == nil {
 		m.snapshots = map[string]*memSnapshot{}
 	}
 	m.expireSnapshotsLocked()
 	if len(m.snapshots) >= MemSnapshotMaxHandles || m.snapBytes+bytes > MemSnapshotMaxBytes {
+		m.snapMu.Unlock()
+		m.mu.Unlock()
 		return Snapshot{}, fmt.Errorf("snapshot capacity exhausted")
+	}
+	data := make(map[string]Entry, len(m.data))
+	for k, e := range m.data {
+		e.Value = append([]byte(nil), e.Value...)
+		data[k] = e
 	}
 	m.snapshots[handle] = &memSnapshot{rev: rev, data: data, expires: m.now().Add(snapshotTTL(ttl)), bytes: bytes}
 	m.snapBytes += bytes
+	m.snapMu.Unlock()
+	m.mu.Unlock()
 	return Snapshot{Revision: rev, Handle: handle}, nil
 }
 

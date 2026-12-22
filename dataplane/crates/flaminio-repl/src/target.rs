@@ -121,6 +121,8 @@ pub struct Bugs {
     pub join_stale_frontier: bool,
     /// Reconstruct or join from a non-ISR or empty store.
     pub promote_blank_source: bool,
+    /// Admit client read/write/repair while initial copies are still pending.
+    pub admit_pending_io: bool,
 }
 
 /// What the target counted, for the simulator's reports (docs/issues/11).
@@ -264,6 +266,8 @@ struct Chunk {
     /// replica stayed in the ISR throughout: a replica dropped and added again in between holds
     /// different data (possibly a chunk recreated empty), though the lease may hold.
     local_gen: u64,
+    /// Initial refs still unearned. Client I/O and repair stay refused while this is nonzero.
+    pending_initial: u32,
 }
 
 impl Chunk {
@@ -525,6 +529,7 @@ impl<P: Clone + Debug> Target<P> {
                 drop_replica: None,
                 read_blocked: BTreeMap::new(),
                 local_gen: 0,
+                pending_initial: 0,
             })
             .collect();
         let peers = chunks
@@ -751,6 +756,7 @@ impl<P: Clone + Debug> Target<P> {
             || ext.end() > self.blocks_per_chunk
             || c.phase != Phase::Ready
             || c.locks.overlaps(&ext)
+            || self.pending_blocked(i)
             || self.source(i, None) != Some(self.node)
         {
             return None;
@@ -2008,8 +2014,34 @@ impl<P: Clone + Debug> Target<P> {
             .all(|n| self.peers.get(n).is_some_and(|p| p.confirmed_until > now))
     }
 
+    fn pending_blocked(&self, i: usize) -> bool {
+        #[cfg(test)]
+        if self.bugs.admit_pending_io {
+            return false;
+        }
+        self.chunks.get(i).is_some_and(|c| c.pending_initial > 0)
+    }
+
+    /// Records the snapshot pending-initial count. A change requires a new Hello before
+    /// the cached barrier can clear.
+    pub fn set_pending_initial(&mut self, chunk: ChunkIdx, count: u32) {
+        if let Some(c) = self.chunks.get_mut(chunk as usize) {
+            c.pending_initial = count;
+        }
+    }
+
+    /// Snapshot pending-initial count last installed for `chunk`.
+    pub fn pending_initial(&self, chunk: ChunkIdx) -> u32 {
+        self.chunks
+            .get(chunk as usize)
+            .map_or(0, |c| c.pending_initial)
+    }
+
     /// An ISR member to read from: this node if possible, else the lowest id.
     fn source(&self, i: usize, exclude: Option<NodeId>) -> Option<NodeId> {
+        if self.pending_blocked(i) {
+            return None;
+        }
         let c = &self.chunks[i];
         let usable = |n: &NodeId| {
             self.may_read_from(i, *n) && Some(*n) != exclude && self.session_of(*n).is_some()
@@ -2079,7 +2111,7 @@ impl<P: Clone + Debug> Target<P> {
                 let (chunk, ext) = kind.key();
                 let i = chunk as usize;
                 let c = &self.chunks[i];
-                if c.phase != Phase::Ready || c.locks.overlaps(&ext) {
+                if c.phase != Phase::Ready || c.locks.overlaps(&ext) || self.pending_blocked(i) {
                     return false;
                 }
                 match kind {
@@ -2164,6 +2196,7 @@ impl<P: Clone + Debug> Target<P> {
                 if !matches!(c.phase, Phase::Reconciling { .. })
                     || c.locks.overlaps(&ext)
                     || self.bulk >= self.max_bulk
+                    || self.pending_blocked(i)
                 {
                     return false;
                 }
@@ -3179,6 +3212,10 @@ impl IdentityTarget {
     }
 
     fn pending_blocked(&self, chunk: ChunkIdx) -> bool {
+        #[cfg(test)]
+        if self.bugs.admit_pending_io {
+            return false;
+        }
         self.pending.get(&chunk).copied().unwrap_or(0) > 0
     }
 

@@ -123,6 +123,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/csi-install-check-test.sh
 	@bash scripts/tools/csi-mount-test-guards-test.sh
 	@bash scripts/tools/csi-admission-test-guards-test.sh
+	@bash scripts/tools/identity-activation-test.sh
 	$(ACTIONLINT)
 
 fmt: ## Format Rust and Go code
@@ -162,6 +163,7 @@ contracts: ## Generated code, shared vectors, fuzz lockfile and Rust/Go interop
 	$(MAKE) --no-print-directory proto meta-vectors geometry-vectors
 	git diff --exit-code -- api/gen meta/testdata
 	cd $(DATAPLANE)/fuzz && $(CARGO) metadata --locked --format-version 1 >/dev/null
+	$(GO) test ./meta/service -count=1 -run '^TestReplicaIdentityV4Fixture$$'
 	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop
 
 miri: ## Miri (nightly) on the data plane's unsafe code that runs without system calls

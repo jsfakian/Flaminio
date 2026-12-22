@@ -629,11 +629,16 @@ name = "flaminio-metaclient"
 version = "0.1.0"
 dependencies = [
  "flaminio-repl",
+ "http",
  "prost",
+ "rcgen",
+ "rustls",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
+ "tower",
 ]
 
 [[package]]

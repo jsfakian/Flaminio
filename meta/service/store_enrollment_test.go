@@ -206,7 +206,7 @@ func TestStoreEnrollmentAuthPhaseAndActivation(t *testing.T) {
 		if status.InventoryCount != uint64(len(items)) {
 			t.Fatalf("inventory count %d items %d", status.InventoryCount, len(items))
 		}
-		status, jobRev = enrollAll(t, s, op, status, jobRev, items, "a", true, "")
+		status, _ = enrollAll(t, s, op, status, jobRev, items, "a", true, "")
 		if status.EnrollCursor != status.InventoryCount {
 			t.Fatalf("enroll cursor %d want %d", status.EnrollCursor, status.InventoryCount)
 		}
@@ -278,7 +278,7 @@ func TestStoreEnrollmentKnownOriginalAndQuarantine(t *testing.T) {
 			t.Fatal(err)
 		}
 		status, jobRev, items := inventoryAll(t, s, op)
-		status, jobRev = enrollAll(t, s, op, status, jobRev, items, "a", true, "")
+		_, jobRev = enrollAll(t, s, op, status, jobRev, items, "a", true, "")
 		status, jobRev = verifyAll(t, s, op, jobRev)
 		if _, err := s.ActivateStoreIdentity(ctx, &metav1.ActivateStoreIdentityRequest{
 			Operation: op, InventoryGeneration: status.InventoryGeneration, ExpectedRevision: jobRev,
@@ -427,7 +427,7 @@ func TestStoreEnrollmentFE0PreservationAndCorrection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		status, jobRev = enrollAll(t, s, op, got.Status, got.Revision, items, "a", true, "")
+		_, jobRev = enrollAll(t, s, op, got.Status, got.Revision, items, "a", true, "")
 		status, jobRev = verifyAll(t, s, op, jobRev)
 		if _, err := s.ActivateStoreIdentity(ctx, &metav1.ActivateStoreIdentityRequest{
 			Operation: op, InventoryGeneration: status.InventoryGeneration, ExpectedRevision: jobRev,

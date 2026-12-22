@@ -173,8 +173,8 @@ func TestIdentityRegistrationLifetimeAndCleanup(t *testing.T) {
 			Volume: tb.Volume, Node: "a", Ref: tb.Ref, FirstEpoch: tb.FirstEpoch, ObservedStoreGeneration: 3,
 			ExpectedRootRevision: tb.RootRevision, ExpectedRefRevision: tb.RefRevision, DeletionOperation: tb.DeletionOperation,
 			LegacyIncarnation: tb.LegacyIncarnation,
-		}); code(err) != codes.Aborted {
-			t.Fatalf("stale root revision replay: %v", err)
+		}); err != nil {
+			t.Fatalf("confirmed retry: %v", err)
 		}
 		relisted, err := s.ListTombstones(ioA, &metav1.ListTombstonesRequest{Node: "a", Ref: &metav1.ReplicaRef{Node: "a", DeviceUuid: testStoreUUID("a")}, ObservedStoreGeneration: 3, Limit: 32})
 		if err != nil {

@@ -835,6 +835,14 @@ fn valid_node_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+fn grant_reservation_bytes(chunks: usize, token: usize) -> usize {
+    chunks
+        .max(1)
+        .saturating_mul(512)
+        .saturating_add(token)
+        .saturating_add(512)
+}
+
 fn volume_lid(v: &pb::Volume) -> [u8; 16] {
     let mut lid = [0; 16];
     if v.first_epoch == 0 && v.legacy_incarnation.len() == 16 {
@@ -1309,6 +1317,8 @@ struct PendingHello {
     peer: String,
     grant: [u8; 32],
     cursor: u32,
+    grant_bytes: usize,
+    local_pending: bool,
 }
 
 /// Where a reply from the local replica goes.
@@ -2279,6 +2289,8 @@ impl<D: BlockDevice> Engine<D> {
                                 peer: accepted.peer_node.clone(),
                                 grant: [0; 32],
                                 cursor: 0,
+                                grant_bytes: 0,
+                                local_pending: false,
                             },
                         );
                         self.drive_bootstrap(now, id, actions, Some(&accepted));
@@ -3579,6 +3591,7 @@ impl<D: BlockDevice> Engine<D> {
                         {
                             rt.merge_chunk(chunk as usize, &row);
                         }
+                        self.refresh_pending_initial(now, &volume);
                         self.close_stale_role_sessions(now, &volume);
                     }
                     Answer::ReplaceReplicaStore(r) => {
@@ -3709,7 +3722,59 @@ impl<D: BlockDevice> Engine<D> {
         };
         rt.sm
             .on_meta(us, sm_req, &MetaReply::Applied { vol: 0, view });
+        self.refresh_pending_initial(now, volume);
         self.close_stale_role_sessions(now, volume);
+        self.drain(now, volume);
+    }
+
+    fn refresh_pending_initial(&mut self, now: Instant, volume: &str) {
+        let Some(rt) = self.targets.get_mut(volume) else {
+            return;
+        };
+        if !rt.identity {
+            return;
+        }
+        let mut changed = false;
+        for (i, chunk) in rt.identity_chunks.iter().enumerate() {
+            let count = chunk.initial_pending_refs.len() as u32;
+            if rt.sm.pending_initial(i as u32) != count {
+                changed = true;
+            }
+            rt.sm.set_pending_initial(i as u32, count);
+        }
+        if !changed {
+            return;
+        }
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        let us = sample.elapsed_us();
+        let nodes: Vec<NodeId> = self
+            .targets
+            .get(volume)
+            .map(|rt| rt.sessions.keys().copied().collect())
+            .unwrap_or_default();
+        for node in nodes {
+            if let Some(sess) = self
+                .targets
+                .get(volume)
+                .and_then(|rt| rt.sessions.get(&node).cloned())
+            {
+                self.release_local_admission(volume, &sess);
+            }
+            if let Some(Sess::Remote { key, .. }) = self
+                .targets
+                .get(volume)
+                .and_then(|rt| rt.sessions.get(&node).cloned())
+            {
+                self.keys.remove(&key);
+                self.net.send(NetCommand::Close { key });
+            }
+            if let Some(rt) = self.targets.get_mut(volume) {
+                rt.sessions.remove(&node);
+                rt.sm.rehello(us, node);
+            }
+        }
         self.drain(now, volume);
     }
 
@@ -3813,8 +3878,13 @@ impl<D: BlockDevice> Engine<D> {
             .ok_or("clock quarantined; operator restart required")?;
         let us = sample.elapsed_us();
         self.clock.admit(sample).map_err(|e| e.to_string())?;
-        let sm = Target::new(local, 0, &view, self.cfg.timing, self.cfg.max_io, us);
+        let mut sm = Target::new(local, 0, &view, self.cfg.timing, self.cfg.max_io, us);
         let identity = v.identity_schema == 2;
+        if identity {
+            for (i, chunk) in v.chunks.iter().enumerate() {
+                sm.set_pending_initial(i as u32, chunk.initial_pending_refs.len() as u32);
+            }
+        }
         Ok(TargetRt {
             sm,
             view,
@@ -4323,6 +4393,17 @@ impl<D: BlockDevice> Engine<D> {
                     return;
                 }
                 let id = self.next_bootstrap_id(0);
+                if self
+                    .net
+                    .admission()
+                    .begin_pending(&self.cfg.node, volume)
+                    .is_err()
+                {
+                    eprintln!(
+                        "flaminio-node: {volume}: local replica refused the session: pending"
+                    );
+                    return;
+                }
                 match self.service.begin_local_hello(
                     id,
                     req,
@@ -4371,11 +4452,14 @@ impl<D: BlockDevice> Engine<D> {
                                 peer: self.cfg.node.clone(),
                                 grant: [0; 32],
                                 cursor: 0,
+                                grant_bytes: 0,
+                                local_pending: true,
                             },
                         );
                         self.drive_bootstrap(now, id, actions, None);
                     }
                     Err(why) => {
+                        self.net.admission().end_pending(&self.cfg.node, volume);
                         eprintln!(
                             "flaminio-node: {volume}: local replica refused the session: {why}"
                         );
@@ -4410,7 +4494,7 @@ impl<D: BlockDevice> Engine<D> {
             }
             let hello = Frame::HelloIdentity {
                 version: 4,
-                profile: 0,
+                profile: if rt.first_epoch == 0 { 3 } else { 0 },
                 mode: 0,
                 req: msg.req,
                 epoch: msg.epoch,
@@ -4804,6 +4888,12 @@ impl<D: BlockDevice> Engine<D> {
         self.drain(now, volume);
     }
 
+    fn release_grant_reservation(&self, bytes: usize) {
+        if bytes > 0 {
+            self.net.grants().release(bytes);
+        }
+    }
+
     fn release_local_admission(&self, volume: &str, sess: &Sess) {
         if let Sess::Local {
             sref: Some(_),
@@ -4847,19 +4937,27 @@ impl<D: BlockDevice> Engine<D> {
         for action in actions {
             match action {
                 BootstrapAction::OpenGrant { hello, session, .. } => {
-                    let Some(pending) = self.pending_hello.get(&id) else {
+                    let Some(volume) = self.pending_hello.get(&id).map(|p| p.volume.clone()) else {
                         return;
                     };
                     let token = accepted
                         .map(|a| a.token.clone())
-                        .or_else(|| self.targets.get(&pending.volume).map(|rt| rt.token.clone()))
+                        .or_else(|| self.targets.get(&volume).map(|rt| rt.token.clone()))
                         .unwrap_or_default();
+                    let bytes = grant_reservation_bytes(hello.chunks.len(), token.len());
+                    if self.net.grants().reserve(bytes).is_err() {
+                        self.fail_hello(now, id, "grant");
+                        return;
+                    }
+                    if let Some(pending) = self.pending_hello.get_mut(&id) {
+                        pending.grant_bytes = bytes;
+                    }
                     self.meta_call(
                         Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest {
                             node: self.cfg.node.clone(),
                             store_uuid: self.service.store_uuid(),
                             store_generation: self.service.store_generation(),
-                            volume: pending.volume.clone(),
+                            volume,
                             first_epoch: hello.first_epoch,
                             epoch: hello.epoch,
                             session: hello.session,
@@ -4940,9 +5038,20 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         let (Some(grant), Some(digest)) = (bytes32(&r.grant), bytes32(&r.request_digest)) else {
-            self.fail_hello(now, id, "grant");
+            if self.pending_hello.contains_key(&id) {
+                self.fail_hello(now, id, "grant");
+            }
             return;
         };
+        if !self.pending_hello.contains_key(&id) || self.service.hello_attempt(id).is_none() {
+            self.meta_call(
+                Call::CancelReplicaGrant(pb::CancelReplicaGrantRequest {
+                    grant: grant.to_vec(),
+                }),
+                MetaWait::CancelGrant { id },
+            );
+            return;
+        }
         if let Some(pending) = self.pending_hello.get_mut(&id) {
             pending.grant = grant;
             pending.cursor = r.cursor;
@@ -4961,6 +5070,13 @@ impl<D: BlockDevice> Engine<D> {
             self.fail_hello(now, id, "grant");
             return;
         };
+        if r.assignments.len() > flaminio_net::session::MAX_GRANT_ROWS
+            || flaminio_metaclient::grant_page_encoded_len(&r)
+                > flaminio_net::session::MAX_GRANT_PAGE_BYTES
+        {
+            self.fail_hello(now, id, "grant");
+            return;
+        }
         if self.service.hello_attempt(id).is_none() {
             return;
         }
@@ -5045,6 +5161,12 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         let Some((sref, frame, allowed)) = self.service.take_ready(id) else {
+            self.release_grant_reservation(pending.grant_bytes);
+            if pending.local_pending {
+                self.net
+                    .admission()
+                    .end_pending(&pending.peer, &pending.volume);
+            }
             self.fail_hello(now, id, "ready");
             return;
         };
@@ -5055,6 +5177,13 @@ impl<D: BlockDevice> Engine<D> {
             .activate(&pending.peer, &pending.volume, bytes)
             .is_err()
         {
+            self.service.drop_session(sref);
+            self.release_grant_reservation(pending.grant_bytes);
+            if pending.local_pending {
+                self.net
+                    .admission()
+                    .end_pending(&pending.peer, &pending.volume);
+            }
             match pending.sink {
                 HelloSink::Remote { replies, .. } => {
                     let _ = replies.try_send(Reply::Close("admission".into()));
@@ -5066,6 +5195,12 @@ impl<D: BlockDevice> Engine<D> {
                 }
             }
             return;
+        }
+        self.release_grant_reservation(pending.grant_bytes);
+        if pending.local_pending {
+            self.net
+                .admission()
+                .end_pending(&pending.peer, &pending.volume);
         }
         match pending.sink {
             HelloSink::Remote { conn, replies } => {
@@ -5121,6 +5256,7 @@ impl<D: BlockDevice> Engine<D> {
     }
 
     fn fail_hello(&mut self, now: Instant, id: BootstrapId, reason: &str) {
+        let req = self.service.hello_attempt(id).map(|attempt| attempt.req);
         let actions = self.service.cancel_hello(id, "refused");
         for action in actions {
             if let BootstrapAction::CancelGrant { grant, .. } = action {
@@ -5132,10 +5268,15 @@ impl<D: BlockDevice> Engine<D> {
                 );
             }
         }
-        let req = self.service.hello_attempt(id).map(|attempt| attempt.req);
         let Some(pending) = self.pending_hello.remove(&id) else {
             return;
         };
+        self.release_grant_reservation(pending.grant_bytes);
+        if pending.local_pending {
+            self.net
+                .admission()
+                .end_pending(&pending.peer, &pending.volume);
+        }
         let stale = matches!(reason, "stale" | "fence");
         let fenced = self.service.volume_fence(&pending.volume);
         match pending.sink {
@@ -5559,6 +5700,7 @@ mod metadata_tests {
     use flaminio_net::token::{Claims, IdentityClaims};
     use flaminio_repl::types::Profile;
     use flaminio_store::{MemDevice, Store, StoreConfig};
+    use std::sync::Mutex;
 
     const ISR: u64 = 100;
     const REFRESH: u64 = 101;
@@ -5612,6 +5754,13 @@ mod metadata_tests {
     struct NoMeta;
     impl MetaPort for NoMeta {
         fn call(&self, _: u64, _: Call) {}
+    }
+
+    struct RecMeta(Arc<Mutex<Vec<Call>>>);
+    impl MetaPort for RecMeta {
+        fn call(&self, _: u64, call: Call) {
+            self.0.lock().unwrap().push(call);
+        }
     }
 
     struct Fixture {
@@ -5922,8 +6071,16 @@ mod metadata_tests {
                         .hello_attempt(*boot)
                         .map(|a| a.hello.chunks.clone())
                         .unwrap_or_default();
+                    let cursor = self
+                        .engine
+                        .pending_hello
+                        .get(boot)
+                        .map(|p| p.cursor)
+                        .unwrap_or(0);
+                    let start = (cursor as usize).min(chunks.len());
+                    let end = start.saturating_add(256).min(chunks.len());
                     Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
-                        assignments: chunks
+                        assignments: chunks[start..end]
                             .iter()
                             .map(|&chunk| pb::SessionAssignment {
                                 chunk,
@@ -5947,8 +6104,8 @@ mod metadata_tests {
                                 pending_initial_count: u32::from(!self.earned.contains(&chunk)),
                             })
                             .collect(),
-                        next_cursor: chunks.len() as u32,
-                        complete: true,
+                        next_cursor: end as u32,
+                        complete: end == chunks.len(),
                         request_digest: vec![2; 32],
                     })
                 }
@@ -7553,5 +7710,270 @@ mod metadata_tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn remote_fe0_hello_uses_profile_3_and_keeps_the_enrolled_lid() {
+        let mut f = Fixture::new(1);
+        let (net, commands) = crate::net::Net::test_channel(f.engine.clock_domain().clone());
+        f.engine.net = net;
+        {
+            let rt = f.engine.targets.get_mut("v").unwrap();
+            rt.first_epoch = 0;
+            rt.legacy_incarnation = [5; 16];
+            rt.token = vec![3, 5, 7];
+        }
+        let hello = f.engine.targets.get_mut("v").unwrap().sm.take_output();
+        let _ = hello;
+        f.engine.send_from_target(
+            Instant::now(),
+            "v",
+            1,
+            ToReplica {
+                vol: 0,
+                epoch: 7,
+                session: 9,
+                req: 3,
+                body: Request::Hello { chunks: vec![0] },
+            },
+        );
+        let NetCommand::Connect { hello, .. } = commands.try_recv().expect("FE0 Connect") else {
+            panic!("not Connect");
+        };
+        match *hello {
+            Frame::HelloIdentity {
+                profile,
+                first_epoch,
+                token,
+                ..
+            } => {
+                assert_eq!(profile, 3);
+                assert_eq!(first_epoch, 0);
+                assert_eq!(token, vec![3, 5, 7]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_hello_takes_and_releases_a_pending_slot() {
+        let mut f = Fixture::new(1);
+        f.engine.send_from_target(
+            Instant::now(),
+            "v",
+            0,
+            ToReplica {
+                vol: 0,
+                epoch: 7,
+                session: 1,
+                req: 1,
+                body: Request::Hello { chunks: vec![0] },
+            },
+        );
+        assert_eq!(f.engine.net.admission().pending_count(), 1);
+        f.finish_hellos();
+        assert_eq!(f.engine.net.admission().pending_count(), 0);
+    }
+
+    #[test]
+    fn late_grant_after_cancel_is_cancelled() {
+        let mut f = Fixture::new(1);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        f.engine.meta = Box::new(RecMeta(calls.clone()));
+        let (tx, _rx) = channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 7,
+            accepted: Box::new(opened_identity(
+                "v",
+                "fl-b",
+                7,
+                1,
+                2 << 20,
+                1 << 20,
+                vec![0],
+            )),
+            replies: tx,
+        }));
+        let open_id = *f
+            .engine
+            .meta_waits
+            .iter()
+            .find(|(_, wait)| matches!(wait, MetaWait::OpenGrant { .. }))
+            .map(|(id, _)| id)
+            .expect("OpenGrant");
+        f.engine.handle(Input::Net(NetEvent::Closed { conn: 7 }));
+        f.engine.handle(Input::Meta {
+            id: open_id,
+            answer: Answer::OpenReplicaGrant(pb::OpenReplicaGrantResponse {
+                grant: vec![9; 32],
+                cursor: 0,
+                request_digest: vec![2; 32],
+                expires_in_ms: 30_000,
+            }),
+        });
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, Call::CancelReplicaGrant(r) if r.grant == vec![9; 32])),
+            "late grant id must be cancelled"
+        );
+    }
+
+    #[test]
+    fn oversized_grant_page_is_refused_before_bootstrap() {
+        let mut f = Fixture::new(1);
+        let (tx, rx) = channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 8,
+            accepted: Box::new(opened_identity(
+                "v",
+                "fl-b",
+                7,
+                1,
+                2 << 20,
+                1 << 20,
+                vec![0],
+            )),
+            replies: tx,
+        }));
+        let open_id = *f
+            .engine
+            .meta_waits
+            .iter()
+            .find(|(_, wait)| matches!(wait, MetaWait::OpenGrant { .. }))
+            .map(|(id, _)| id)
+            .unwrap();
+        f.engine.handle(Input::Meta {
+            id: open_id,
+            answer: f.grant_answer(open_id),
+        });
+        let page_id = *f
+            .engine
+            .meta_waits
+            .iter()
+            .find(|(_, wait)| matches!(wait, MetaWait::GrantPage { .. }))
+            .map(|(id, _)| id)
+            .unwrap();
+        f.engine.handle(Input::Meta {
+            id: page_id,
+            answer: Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
+                assignments: (0..257)
+                    .map(|chunk| pb::SessionAssignment {
+                        chunk,
+                        role: pb::Role::Member as i32,
+                        r#ref: Some(pb::ReplicaRef {
+                            node: "fl-a".into(),
+                            device_uuid: Uuid([81; 16]).to_string(),
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                next_cursor: 257,
+                complete: true,
+                request_digest: vec![2; 32],
+            }),
+        });
+        assert!(f.engine.pending_hello.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(crate::replica::Reply::Close(_))));
+    }
+
+    #[test]
+    fn admission_failure_after_ready_uninstalls_the_session() {
+        let mut f = Fixture::new(1);
+        for i in 0..flaminio_net::session::MAX_ACTIVE_PER_PEER {
+            f.engine
+                .net
+                .admission()
+                .activate("fl-b", &format!("other-{i}"), 0)
+                .unwrap();
+        }
+        let (tx, rx) = channel::unbounded();
+        f.engine.handle(Input::Net(NetEvent::Opened {
+            conn: 9,
+            accepted: Box::new(opened_identity(
+                "v",
+                "fl-b",
+                7,
+                1,
+                2 << 20,
+                1 << 20,
+                vec![0],
+            )),
+            replies: tx,
+        }));
+        f.finish_hellos();
+        assert!(f.engine.conns.is_empty());
+        assert!(f.engine.pending_hello.is_empty());
+        assert_eq!(f.engine.net.admission().pending_count(), 0);
+        assert!(matches!(rx.try_recv(), Ok(crate::replica::Reply::Close(_))));
+    }
+
+    #[test]
+    fn pending_initial_refresh_rehellos_when_the_count_changes() {
+        let mut f = Fixture::new(1);
+        {
+            let rt = f.engine.targets.get_mut("v").unwrap();
+            rt.identity = true;
+            rt.identity_chunks = vec![
+                pb::ChunkMeta {
+                    initial_pending_refs: vec![pb::ReplicaRef {
+                        node: "fl-a".into(),
+                        device_uuid: Uuid([81; 16]).to_string(),
+                    }],
+                    ..Default::default()
+                },
+                pb::ChunkMeta::default(),
+            ];
+            rt.sm.set_pending_initial(0, 1);
+        }
+        f.engine.targets.get_mut("v").unwrap().sessions.insert(
+            0,
+            Sess::Local {
+                session: 1,
+                sref: None,
+                roles: BTreeMap::new(),
+                assignment_bytes: 0,
+            },
+        );
+        let mut v = f.volume.clone();
+        v.identity_schema = 2;
+        v.first_epoch = 1;
+        f.refresh(v);
+        assert_eq!(f.engine.targets["v"].sm.pending_initial(0), 0);
+        assert!(
+            !f.engine.pending_hello.is_empty(),
+            "a pending-count change must Hello again"
+        );
+    }
+
+    #[test]
+    fn replacement_join_requires_a_full_copy() {
+        let mut f = Fixture::new(1);
+        {
+            let rt = f.engine.targets.get_mut("v").unwrap();
+            rt.identity = true;
+            rt.identity_chunks = f
+                .volume
+                .chunks
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    c.move_kind = pb::MoveKind::Replacement as i32;
+                    c.move_operation = vec![7; 16];
+                    c.moving_to_ref = Some(pb::ReplicaRef {
+                        node: "fl-b".into(),
+                        device_uuid: Uuid([81; 16]).to_string(),
+                    });
+                    c
+                })
+                .collect();
+        }
+        f.engine.drive_replacement(Instant::now(), "v");
+        assert!(
+            f.engine.targets["v"].replace_full.contains_key(&0),
+            "replacement destination must drop dirty state for a full copy"
+        );
     }
 }

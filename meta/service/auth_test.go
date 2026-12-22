@@ -344,6 +344,89 @@ func TestAuthorization(t *testing.T) {
 	}
 	_, err = admin.ReplaceReplicaStore(ctx, &metav1.ReplaceReplicaStoreRequest{Volume: "v"})
 	expect("admin replaces a store", err, codes.PermissionDenied)
+	_, err = nodeB.ReadIdentityVolumePage(ctx, &metav1.ReadIdentityVolumePageRequest{Volume: "v", Limit: 1})
+	if code(err) == codes.PermissionDenied || code(err) == codes.Unauthenticated {
+		t.Fatalf("authenticated page read refused by auth: %v", err)
+	}
+	_, err = nodeA.AttachIdentityVolume(ctx, &metav1.AttachIdentityVolumeRequest{Volume: "v", Node: "fl-a"})
+	expect("io attaches a paged volume", err, codes.PermissionDenied)
+	_, err = agentB.AttachIdentityVolume(ctx, &metav1.AttachIdentityVolumeRequest{Volume: "v", Node: "fl-a", OnlyIfTarget: true})
+	expect("agent attaches another node's paged volume", err, codes.PermissionDenied)
+	_, err = nodeA.CompleteInitialReplicas(ctx, &metav1.CompleteInitialReplicasRequest{Volume: "v", Ref: &metav1.ReplicaRef{Node: "fl-a", DeviceUuid: testStoreUUID("fl-a")}})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("own-node completion refused by auth: %v", err)
+	}
+	_, err = nodeA.ReadReplicaGrantPage(ctx, &metav1.ReadReplicaGrantPageRequest{Grant: make([]byte, 32)})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("own-node grant page refused by auth: %v", err)
+	}
+	_, err = agentA.ReadReplicaGrantPage(ctx, &metav1.ReadReplicaGrantPageRequest{Grant: make([]byte, 32)})
+	expect("agent reads a grant page", err, codes.PermissionDenied)
+	_, err = nodeB.FinishReplicaGrant(ctx, &metav1.FinishReplicaGrantRequest{Grant: make([]byte, 32)})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("io finish grant refused by auth: %v", err)
+	}
+	_, err = admin.FinishReplicaGrant(ctx, &metav1.FinishReplicaGrantRequest{Grant: make([]byte, 32)})
+	expect("admin finishes a grant", err, codes.PermissionDenied)
+	_, err = nodeA.CancelReplicaGrant(ctx, &metav1.CancelReplicaGrantRequest{Grant: make([]byte, 32)})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("own-node cancel grant refused by auth: %v", err)
+	}
+	_, err = agentA.CancelReplicaGrant(ctx, &metav1.CancelReplicaGrantRequest{Grant: make([]byte, 32)})
+	expect("agent cancels a grant", err, codes.PermissionDenied)
+	_, err = admin.ObserveEnrollmentStore(ctx, &metav1.ObserveEnrollmentStoreRequest{Operation: bytes16(1), Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), Challenge: make([]byte, 32)})
+	expect("admin observes a store", err, codes.PermissionDenied)
+	_, err = nodeA.ObserveEnrollmentStore(ctx, &metav1.ObserveEnrollmentStoreRequest{Operation: bytes16(1), Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), Challenge: make([]byte, 32)})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("own-node observation refused by auth: %v", err)
+	}
+	for _, call := range []struct {
+		name string
+		fn   func(metav1.MetadataServiceClient) error
+	}{
+		{"BeginStoreEnrollment", func(c metav1.MetadataServiceClient) error {
+			_, err := c.BeginStoreEnrollment(ctx, &metav1.BeginStoreEnrollmentRequest{Operation: bytes16(1), EvidenceDigest: make([]byte, 32), BinaryInventoryDigest: make([]byte, 32)})
+			return err
+		}},
+		{"InventoryStores", func(c metav1.MetadataServiceClient) error {
+			_, err := c.InventoryStores(ctx, &metav1.InventoryStoresRequest{Operation: bytes16(1), Limit: 1})
+			return err
+		}},
+		{"EnrollStores", func(c metav1.MetadataServiceClient) error {
+			_, err := c.EnrollStores(ctx, &metav1.EnrollStoresRequest{Operation: bytes16(1)})
+			return err
+		}},
+		{"GetEnrollmentItem", func(c metav1.MetadataServiceClient) error {
+			_, err := c.GetEnrollmentItem(ctx, &metav1.GetEnrollmentItemRequest{Operation: bytes16(1), ItemKey: []byte("x")})
+			return err
+		}},
+		{"CorrectStoreEnrollment", func(c metav1.MetadataServiceClient) error {
+			_, err := c.CorrectStoreEnrollment(ctx, &metav1.CorrectStoreEnrollmentRequest{Operation: bytes16(1)})
+			return err
+		}},
+		{"VerifyStoreEnrollment", func(c metav1.MetadataServiceClient) error {
+			_, err := c.VerifyStoreEnrollment(ctx, &metav1.VerifyStoreEnrollmentRequest{Operation: bytes16(1), Limit: 1})
+			return err
+		}},
+		{"ActivateStoreIdentity", func(c metav1.MetadataServiceClient) error {
+			_, err := c.ActivateStoreIdentity(ctx, &metav1.ActivateStoreIdentityRequest{Operation: bytes16(1)})
+			return err
+		}},
+		{"GetStoreEnrollment", func(c metav1.MetadataServiceClient) error {
+			_, err := c.GetStoreEnrollment(ctx, &metav1.GetStoreEnrollmentRequest{Operation: bytes16(1)})
+			return err
+		}},
+	} {
+		expect("io "+call.name, call.fn(nodeA), codes.PermissionDenied)
+		expect("agent "+call.name, call.fn(agentA), codes.PermissionDenied)
+		if err := call.fn(admin); code(err) == codes.PermissionDenied || code(err) == codes.Unauthenticated {
+			t.Fatalf("admin %s refused by auth: %v", call.name, err)
+		}
+	}
+	_, err = admin.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-a"})
+	if code(err) == codes.PermissionDenied {
+		t.Fatalf("admin heartbeat refused by auth: %v", err)
+	}
 
 	// No client certificate at all: the handshake fails.
 	scfgNoCert, _ := server.ClientConfig()

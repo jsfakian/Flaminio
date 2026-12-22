@@ -66,6 +66,18 @@ func Sign(key ed25519.PrivateKey, c Claims) ([]byte, error) {
 	if len(c.LegacyIncarnation) != 0 && (c.FirstEpoch != 0 || len(c.LegacyIncarnation) != 16) {
 		return nil, errors.New("legacy incarnation requires first epoch 0 and 16 bytes")
 	}
+	if len(c.LegacyIncarnation) == 16 {
+		zero := true
+		for _, b := range c.LegacyIncarnation {
+			if b != 0 {
+				zero = false
+				break
+			}
+		}
+		if zero {
+			return nil, errors.New("legacy incarnation must be nonzero")
+		}
+	}
 	b := []byte(magic)
 	switch {
 	case len(c.LegacyIncarnation) == 16:

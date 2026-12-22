@@ -635,6 +635,15 @@ cmd_meta_smoke() {
     local vm vol out
     ensure_identity_active
     vol="smoke-$(date +%s)"
+    # After activation, each data node's IO must register its opened store before create.
+    # Administrator label registration cannot invent a store.
+    for vm in $(data_vms); do
+        cmd_node up "$vm" || die "starting $vm's node so it can register its store"
+    done
+    for vm in $(data_vms); do
+        wait_for "$vm to register its opened store" 60 bash -c \
+            "metactl $(printf %q "$VM_A") $(printf %q "$VM_A") nodes | jq -e --arg n $(printf %q "$vm") '.nodes[] | select(.id == \$n) | .storeUuid != null and .storeUuid != \"\"'"
+    done
     for vm in $(vms_of cluster); do
         local labels=()
         [[ $vm == "$VM_W" ]] && labels=(flaminio.io/witness=)
@@ -642,6 +651,9 @@ cmd_meta_smoke() {
         # The lab is not physically independent (one switch; fl-w shares a server with fl-a).
         [[ $vm == "$VM_A" ]] && labels+=(topology.kubernetes.io/zone=lab-a "flaminio.io/rack=rack-a")
         [[ $vm == "$VM_B" ]] && labels+=(topology.kubernetes.io/zone=lab-b "flaminio.io/rack=rack-b")
+        if [[ $vm == "$VM_W" ]]; then
+            continue
+        fi
         metactl "$VM_A" "$vm" register "$vm" "$(vmvar "$vm" WG):$REPL_PORT" "${labels[@]}" >/dev/null
         metactl "$VM_A" "$vm" heartbeat "$vm" >/dev/null
     done
@@ -1671,7 +1683,7 @@ phys_data_free() {
     local p=$1 out v ids n
     out=$(metactl "$VM_A" "$VM_A" tombstones "$p") || die "cannot list $p's tombstones: nothing removed"
     [[ $(jq '.tombstones // [] | length' <<<"$out") == 0 ]] ||
-        die "$p must still confirm deletions ($(jq -r '[.tombstones[].volume] | join(" ")' <<<"$out")): wait for its CSI sweep; nothing removed"
+        die "$p must still confirm deletions ($(jq -r '[.tombstones[].volume] | join(" ")' <<<"$out")): wait for its IO sweep; nothing removed"
     out=$(metactl "$VM_A" "$VM_A" volumes) || die "cannot list the volumes: nothing removed"
     ids=$(jq -r '.ids // [] | .[]' <<<"$out") || die "cannot read the volume list: nothing removed"
     for v in $ids; do
@@ -2427,7 +2439,7 @@ print(raw.hex())' "$1"
 # True when the identity inventory prefixes hold no records.
 identity_inventory_empty() {
     local prefix keys
-    for prefix in nodes/ volumes/ create-plans/ chunks/ tombstones/ tombstone-refs/; do
+    for prefix in nodes/ volumes/ create-plans/ chunks/ tombstones/ tombstone-refs/ store-lifetime/ replica-gate/ tombstone-index/ create-roots/; do
         keys=$(etcd_meta_prefix "/flaminio/v1/$prefix") || die "cannot list metadata $prefix"
         [[ -z ${keys//[$'\n\r\t ']/} ]] || return 1
     done
@@ -2613,12 +2625,12 @@ detached_everywhere() {
 }
 
 # delete_volume VOLUME [FORMAT_NODE]: deletes VOLUME, then its replicas on every data node, and
-# waits for its tombstone to go (docs/issues/14, S5). It never confirms a deletion: the CSI node
-# plugins of fl-a and fl-b do, and an operator, through vol-confirm, for a node without a sweep
+# waits for its tombstone to go (docs/issues/14, S5). It never confirms a deletion: each data
+# node's IO sweep does, and an operator, through vol-confirm, for a node without a sweep
 # (fl-c). A stopped node is started first, so that its replicas are deleted too: FORMAT_NODE (the
 # campaign's node, which the campaign formats anyway) with its store formatted, any other as it
 # is. Callers run it before stopping or formatting a node: a stopped node's sweep cannot delete.
-# It waits TOMBSTONE_WAIT seconds (120) for the sweeps. It exits 255 when ssh loses its
+# It waits TOMBSTONE_WAIT seconds (120) for the IO sweeps. It exits 255 when ssh loses its
 # connection (a campaign resumes), 1 on any other stop; RERUN is the command to run again after
 # a confirmation by hand.
 delete_volume() {
@@ -2656,7 +2668,7 @@ delete_volume() {
         [[ $rc == 0 && $out =~ ^deleted\ [0-9]+$ ]] || die "deleting $vol's replicas on $vm: ${out:-exit $rc}"
         log "$vm: ${out#deleted } replicas of $vol deleted"
     done
-    # The sweeps of fl-a and fl-b confirm; a node without one stops it at once.
+    # The IO sweeps of fl-a and fl-b confirm; a node without one stops it at once.
     start=$SECONDS
     while true; do
         rc=0
@@ -2684,21 +2696,21 @@ delete_volume() {
     done
     ((rc != 255)) || lost "$VM_A"
     ((rc == 0)) || warn "the last listing of the tombstones failed: $META_ERR"
-    die "$vol still pending for ${pending:-(unknown: the last listing failed)} after ${TOMBSTONE_WAIT:-120} s: are the CSI node plugins running? (make csi-deploy)"
+    die "$vol still pending for ${pending:-(unknown: the last listing failed)} after ${TOMBSTONE_WAIT:-120} s: are the data nodes' IO sweeps running? (make node-up)"
 }
 
 # vol-confirm VOLUME NODE: confirms VOLUME's deletion for NODE, a data node without a sweep (fl-c),
-# by hand, as NODE's agent, once its replicas there are deleted (docs/issues/14, S7). It is the
+# by hand, as NODE's IO, once its replicas there are deleted (docs/issues/14, S7). It is the
 # only supported way to confirm by hand, run by an operator, with no campaign or vol command
 # running. It checks, in this order, and confirms nothing before its last step:
 #   1. NODE is one data node, not a metadata cluster member;
 #   2. NODE's tombstones list VOLUME (else there is nothing to do);
-#   3. nothing on NODE can sweep: no CSI plugin, agent or Kubernetes agent (confirm.sh check);
+#   3. nothing on NODE can sweep: the IO sweep is the confirmer, not CSI or the agent (confirm.sh check);
 #   4. VOLUME is attached nowhere, and no stopped node's data plane still runs;
 #   5. NODE's data plane is its flaminio-node unit, on the disk the claim policy calls ours; then
 #      NODE's replicas of VOLUME are deleted (confirm.sh delete);
 #   6. VOLUME is still attached nowhere;
-#   7. a second delete finds none, and NODE's agent confirms (confirm.sh confirm).
+#   7. a second delete finds none, and NODE's IO confirms (confirm.sh confirm).
 cmd_vol_confirm() {
     (($# == 2)) || die "usage: vol-confirm VOLUME NODE"
     local vol=$1 node bin="$LOCAL_STATE_DIR/bin/flaminio-meta" here there env out rc

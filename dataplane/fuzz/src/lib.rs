@@ -176,9 +176,8 @@ pub fn repl_frame(data: &[u8]) {
         && !matches!(f, Frame::Refused { .. })
     {
         let encoded = f.encode_checked();
-        if let Ok(b) = encoded {
-            assert_eq!(&b[4..], data);
-        }
+        let b = encoded.expect("accepted v4 frames must pass checked encoding");
+        assert_eq!(&b[4..], data);
     }
 }
 

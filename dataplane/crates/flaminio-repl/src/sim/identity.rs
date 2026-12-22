@@ -60,11 +60,41 @@ pub struct Model {
     next_session: u64,
     seq: u64,
     delayed: Vec<Delayed>,
+    delay_grant: bool,
+    delay_cleanup: bool,
+    delay_fence: bool,
+    delay_create: bool,
+    delay_metadata: bool,
+    held: Vec<Held>,
 }
 
 #[derive(Debug, Clone)]
 enum Delayed {
     Grant(usize, HelloIdentity),
+}
+
+#[derive(Debug, Clone)]
+enum Held {
+    Grant(usize, HelloIdentity),
+    Cleanup(usize, HelloIdentity, u64),
+    Fence(usize, HelloIdentity, u64, Epoch, SessionRef),
+    Create(
+        usize,
+        HelloIdentity,
+        u64,
+        ChunkIdx,
+        Role,
+        crate::types::OperationId,
+        SessionRef,
+    ),
+    Metadata(
+        usize,
+        HelloIdentity,
+        BootstrapId,
+        u64,
+        crate::types::OperationId,
+        Vec<(ChunkIdx, u64)>,
+    ),
 }
 
 fn uuid_for(node: u32, generation: u64) -> StoreId {
@@ -96,6 +126,7 @@ impl Model {
         #[cfg(test)]
         {
             target.bugs = bugs.target;
+            target.bugs.admit_pending_io = bugs.replica.admit_pending_io;
         }
         let mut meta = IdentityMetadata::default();
         #[cfg(test)]
@@ -113,7 +144,32 @@ impl Model {
             next_session: 1,
             seq: 0,
             delayed: Vec::new(),
+            delay_grant: false,
+            delay_cleanup: false,
+            delay_fence: false,
+            delay_create: false,
+            delay_metadata: false,
+            held: Vec::new(),
         }
+    }
+
+    pub fn delay_callbacks(
+        &mut self,
+        grant: bool,
+        cleanup: bool,
+        fence: bool,
+        create: bool,
+        metadata: bool,
+    ) {
+        self.delay_grant = grant;
+        self.delay_cleanup = cleanup;
+        self.delay_fence = fence;
+        self.delay_create = create;
+        self.delay_metadata = metadata;
+    }
+
+    pub fn held_len(&self) -> usize {
+        self.held.len()
     }
 
     pub fn history(&self) -> &[IdentityObs] {
@@ -190,6 +246,10 @@ impl Model {
         while let Some(action) = actions.pop() {
             match action {
                 BootstrapAction::OpenGrant { hello, .. } => {
+                    if self.delay_grant {
+                        self.held.push(Held::Grant(node, hello));
+                        return Ok(self.boots[node].state());
+                    }
                     match self.meta.open_grant_for(VOL, &hello) {
                         Ok(record) => {
                             actions.extend(self.boots[node].grant_opened(
@@ -245,6 +305,10 @@ impl Model {
                     ));
                 }
                 BootstrapAction::DeleteEarlierIncarnation { id, action, .. } => {
+                    if self.delay_cleanup {
+                        self.held.push(Held::Cleanup(node, hello, action));
+                        return Ok(self.boots[node].state());
+                    }
                     actions.extend(self.boots[node].cleanup_done(id, action, true));
                 }
                 BootstrapAction::PersistFence {
@@ -254,6 +318,11 @@ impl Model {
                     epoch,
                     ..
                 } => {
+                    if self.delay_fence {
+                        self.held
+                            .push(Held::Fence(node, hello, action, epoch, session));
+                        return Ok(self.boots[node].state());
+                    }
                     self.stores[node].fence = self.stores[node].fence.max(epoch);
                     self.history.push(IdentityObs::DurableFence {
                         node: node as u32,
@@ -270,6 +339,12 @@ impl Model {
                     role,
                     operation,
                 } => {
+                    if self.delay_create {
+                        self.held.push(Held::Create(
+                            node, hello, action, chunk, role, operation, session,
+                        ));
+                        return Ok(self.boots[node].state());
+                    }
                     self.stores[node].chunks.entry(chunk).or_default();
                     self.history.push(IdentityObs::DurableChunk {
                         node: node as u32,
@@ -288,6 +363,11 @@ impl Model {
                     rows,
                     ..
                 } => {
+                    if self.delay_metadata {
+                        self.held
+                            .push(Held::Metadata(node, hello, id, action, operation, rows));
+                        return Ok(self.boots[node].state());
+                    }
                     let durable = self.stores[node].chunks.contains_key(&0)
                         && self.stores[node].fence >= hello.epoch;
                     let result =
@@ -344,6 +424,10 @@ impl Model {
                         .initial_pending
                         .len() as u32;
                     self.target.set_pending(0, pending);
+                    self.history.push(IdentityObs::PendingCount {
+                        chunk: 0,
+                        count: pending,
+                    });
                     return Ok(BootstrapState::Ready);
                 }
                 BootstrapAction::Refused { reason, .. } => {
@@ -387,6 +471,10 @@ impl Model {
             .initial_pending
             .len() as u32;
         self.target.set_pending(0, pending);
+        self.history.push(IdentityObs::PendingCount {
+            chunk: 0,
+            count: pending,
+        });
         let earned = self.meta.volume(VOL).expect("volume").chunks[0]
             .isr_refs
             .iter()
@@ -397,6 +485,13 @@ impl Model {
     }
 
     pub fn write_block(&mut self, block: u32, value: Value) -> Result<bool, String> {
+        let pending = self.meta.volume(VOL).expect("volume").chunks[0]
+            .initial_pending
+            .len() as u32;
+        self.history.push(IdentityObs::PendingCount {
+            chunk: 0,
+            count: pending,
+        });
         if !self.target.admit_client(0) {
             self.history.push(IdentityObs::ClientIo { ok: false });
             return Ok(false);
@@ -432,7 +527,22 @@ impl Model {
     }
 
     pub fn read_block(&mut self, block: u32) -> Option<Value> {
-        let Some(source) = self.target.source(0) else {
+        let pending = self.meta.volume(VOL).expect("volume").chunks[0]
+            .initial_pending
+            .len() as u32;
+        self.history.push(IdentityObs::PendingCount {
+            chunk: 0,
+            count: pending,
+        });
+        let alias_source = if self.bugs.replica.identity_alias {
+            self.history.iter().rev().find_map(|obs| match obs {
+                IdentityObs::Lost { node, new, .. } => Some(ReplicaRef::new(*node, *new)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let Some(source) = alias_source.or_else(|| self.target.source(0)) else {
             self.history.push(IdentityObs::Read {
                 source_node: 0,
                 source_uuid: [0; 16],
@@ -463,7 +573,82 @@ impl Model {
     }
 
     /// Crash keeps UUID and durable state. Volatile bootstrap/session is lost.
+    pub fn deliver_held(&mut self) -> Result<BootstrapState, String> {
+        let Some(held) = self.held.pop() else {
+            return Err("held".into());
+        };
+        match held {
+            Held::Grant(node, hello) => {
+                let record = self
+                    .meta
+                    .open_grant_for(VOL, &hello)
+                    .map_err(|e| e.to_string())?;
+                let actions =
+                    self.boots[node].grant_opened(hello.id, record.grant, record.digest, 0);
+                self.drive(node, hello, actions)
+            }
+            Held::Cleanup(node, hello, action) => {
+                let actions = self.boots[node].cleanup_done(hello.id, action, true);
+                self.drive(node, hello, actions)
+            }
+            Held::Fence(node, hello, action, epoch, session) => {
+                self.stores[node].fence = self.stores[node].fence.max(epoch);
+                self.history.push(IdentityObs::DurableFence {
+                    node: node as u32,
+                    uuid: self.stores[node].uuid,
+                    epoch: self.stores[node].fence,
+                });
+                let actions = self.boots[node].fence_durable(hello.id, action, epoch, session);
+                self.drive(node, hello, actions)
+            }
+            Held::Create(node, hello, action, chunk, role, operation, session) => {
+                self.stores[node].chunks.entry(chunk).or_default();
+                self.history.push(IdentityObs::DurableChunk {
+                    node: node as u32,
+                    uuid: self.stores[node].uuid,
+                    chunk,
+                });
+                self.boots[node].set_held(self.stores[node].chunks.keys().copied().collect());
+                let actions = self.boots[node]
+                    .chunk_durable(hello.id, action, chunk, role, operation, session);
+                self.drive(node, hello, actions)
+            }
+            Held::Metadata(node, hello, id, action, operation, rows) => {
+                let durable = self.stores[node].chunks.contains_key(&0)
+                    && self.stores[node].fence >= hello.epoch;
+                let result =
+                    self.meta
+                        .complete_initial(VOL, hello.expected, operation, &rows, durable);
+                if result.is_ok() {
+                    for (chunk, _) in &rows {
+                        self.history.push(IdentityObs::PendingConsumed {
+                            node: node as u32,
+                            uuid: self.stores[node].uuid,
+                            chunk: *chunk,
+                        });
+                    }
+                }
+                let ok = matches!(
+                    result,
+                    Ok(ref rows) if rows.iter().all(|r| matches!(
+                        r,
+                        InitialResult::Applied | InitialResult::AlreadyEarned
+                    ))
+                );
+                let actions = self.boots[node].initial_completed(id, action, ok);
+                self.drive(node, hello, actions)
+            }
+        }
+    }
+
     pub fn crash(&mut self, node: usize) {
+        self.held.retain(|held| match held {
+            Held::Grant(n, _)
+            | Held::Cleanup(n, _, _)
+            | Held::Fence(n, _, _, _, _)
+            | Held::Create(n, _, _, _, _, _, _)
+            | Held::Metadata(n, _, _, _, _, _) => *n != node,
+        });
         let store = &self.stores[node];
         self.boots[node] = Bootstrap::new(store.uuid, store.generation);
         #[cfg(test)]
@@ -551,6 +736,8 @@ impl Model {
             || !profile.supported() && !self.bugs.meta.accept_unsupported_profile;
         if refused {
             self.history.push(IdentityObs::ProfileRefused { profile });
+        } else {
+            self.history.push(IdentityObs::ProfileAccepted { profile });
         }
         refused
     }
@@ -751,6 +938,9 @@ pub fn run_clean() -> Result<(), String> {
     witness_full_range(IdentityBugs::default())?;
     witness_no_source(IdentityBugs::default())?;
     witness_unsupported_profiles(IdentityBugs::default())?;
+    witness_frontier_current_at_join(IdentityBugs::default())?;
+    witness_pending_initial_io(IdentityBugs::default())?;
+    witness_delayed_callbacks(IdentityBugs::default())?;
     Ok(())
 }
 
@@ -769,8 +959,10 @@ pub fn witness_initial_durable(bugs: IdentityBugs) -> Result<(), String> {
             chunk: 0,
         });
     } else {
+        m.delay_callbacks(false, false, true, true, false);
         let _ = m.bootstrap(0);
         m.crash(0);
+        m.delay_callbacks(false, false, false, false, false);
         let _ = m.bootstrap(0);
         m.earn_all()?;
         let _ = m.write_block(0, 42);
@@ -810,29 +1002,15 @@ pub fn witness_earned_ref_only(bugs: IdentityBugs) -> Result<(), String> {
         return Err("write".into());
     }
     m.lost_store(1)?;
-    // A detached attach on the replacement must not serve the old UUID's data.
-    let replacement = ReplicaRef::new(1, m.stores[1].uuid);
+    // Hello the replacement store through Bootstrap; the checker observes the read.
+    let _ = m.bootstrap(1);
+    let read = m.read_block(0);
     if m.bugs.replica.identity_alias {
-        m.target.set_earned(0, [replacement].into_iter().collect());
-        if let Some(session) = m.boots[0].session() {
-            m.target.open_session(replacement, session);
+        if read.is_none() {
+            return Err("identity_alias: blank replacement did not serve".into());
         }
-        m.history.push(IdentityObs::Read {
-            source_node: 1,
-            source_uuid: m
-                .history
-                .iter()
-                .rev()
-                .find_map(|obs| match obs {
-                    IdentityObs::Lost { old, .. } => Some(*old),
-                    _ => None,
-                })
-                .unwrap_or([0; 16]),
-            value: 0,
-            ok: true,
-        });
-    } else {
-        let _ = m.read_block(0);
+    } else if read == Some(0) {
+        return Err("earned_ref_only: blank replacement served a read".into());
     }
     crate::sim::check::check_identity(m.history())
 }
@@ -871,23 +1049,50 @@ pub fn witness_bootstrap_authority(bugs: IdentityBugs) -> Result<(), String> {
     let mut m = Model::new(3, bugs);
     m.setup_rf(3, 1)?;
     m.earn_all()?;
+    let before = m.history.len();
+    let state = m.bootstrap(2)?;
+    if state != BootstrapState::Ready && state != BootstrapState::ConfirmingInitial {
+        return Err(format!("bootstrap_current_authority: {state:?}"));
+    }
+    let driven = &m.history[before..];
+    if !driven
+        .iter()
+        .any(|obs| matches!(obs, IdentityObs::GrantChecked { node: 2, .. }))
+        || !driven
+            .iter()
+            .any(|obs| matches!(obs, IdentityObs::DurableFence { node: 2, .. }))
+    {
+        return Err("bootstrap_current_authority: grant and fence were not driven".into());
+    }
     m.meta.attach(VOL, 1).map_err(|e| e.to_string())?;
-    m.lost_store(2)?;
     m.next_attempt += 1;
     m.next_session += 1;
     let mut hello = m.hello(2, vec![0]);
     hello.token_epoch = hello.epoch.saturating_sub(1);
     hello.token_first_epoch = 0;
+    let before = m.history.len();
     let actions = m.boots[2].hello_accepted(hello.clone());
-    if actions
+    let _ = m.drive(2, hello, actions);
+    if m.history[before..]
         .iter()
-        .any(|a| matches!(a, BootstrapAction::OpenGrant { .. }))
+        .any(|obs| matches!(obs, IdentityObs::DurableFence { node: 2, .. }))
     {
-        m.history.push(IdentityObs::DurableFence {
-            node: 2,
-            uuid: m.stores[2].uuid,
-            epoch: hello.epoch,
-        });
+        return Err("bootstrap_current_authority: old token fenced the replica".into());
+    }
+    m.lost_store(2)?;
+    m.next_attempt += 1;
+    m.next_session += 1;
+    let mut mismatch = m.hello(2, vec![0]);
+    mismatch.first_epoch = mismatch.first_epoch.saturating_add(1);
+    mismatch.token_first_epoch = mismatch.first_epoch;
+    let before = m.history.len();
+    let actions = m.boots[2].hello_accepted(mismatch.clone());
+    let _ = m.drive(2, mismatch, actions);
+    if m.history[before..]
+        .iter()
+        .any(|obs| matches!(obs, IdentityObs::DurableFence { node: 2, .. }))
+    {
+        return Err("bootstrap_current_authority: first_epoch mismatch fenced".into());
     }
     crate::sim::check::check_identity(m.history())
 }
@@ -895,15 +1100,25 @@ pub fn witness_bootstrap_authority(bugs: IdentityBugs) -> Result<(), String> {
 pub fn witness_fence_before_ready(bugs: IdentityBugs) -> Result<(), String> {
     let mut m = Model::new(2, bugs);
     m.setup_rf(2, 1)?;
+    m.delay_callbacks(false, true, false, false, false);
+    let _ = m.bootstrap(0);
+    m.crash(0);
+    m.delay_callbacks(false, false, true, false, false);
+    let _ = m.bootstrap(0);
+    m.crash(0);
+    m.delay_callbacks(false, false, false, false, false);
     let _ = m.bootstrap(0);
     crate::sim::check::check_identity(m.history())
 }
 
 pub fn witness_grant_before_create(bugs: IdentityBugs) -> Result<(), String> {
-    let mut m = Model::new(2, bugs);
+    let mut m = Model::new(3, bugs);
     m.setup_rf(2, 1)?;
+    m.meta
+        .register_store(2, m.stores[2].uuid)
+        .map_err(|e| e.to_string())?;
     m.earn_all()?;
-    // A session opened before a replacement refuses BeginResync without a dest grant.
+    // Keep the member session, apply the move, then BeginResync on that old session.
     let mut core = crate::replica::ReplicaCore::default();
     core.add_chunk(VOL, 0, BLOCKS).ok();
     let session = m.old_session(0).ok_or("session")?;
@@ -927,15 +1142,28 @@ pub fn witness_grant_before_create(bugs: IdentityBugs) -> Result<(), String> {
     {
         core.bugs = m.bugs.replica;
     }
+    m.meta
+        .begin_move(
+            VOL,
+            0,
+            ReplicaRef::new(1, m.store_uuid(1)),
+            ReplicaRef::new(2, m.store_uuid(2)),
+            [5; 16],
+        )
+        .map_err(|e| e.to_string())?;
     let action = core.handle(&crate::msg::ToReplica {
         vol: VOL,
         epoch: session.epoch,
         session: session.session,
         req: 1,
-        body: crate::msg::Request::<()>::BeginResync { chunk: 1 },
+        body: crate::msg::Request::<()>::BeginResync { chunk: 0 },
     });
-    if matches!(action, crate::replica::Action::CreateChunk { .. }) {
-        return Err("grant_role_before_create: ungranted BeginResync created a chunk".into());
+    if !matches!(action, crate::replica::Action::Drop) {
+        m.history.push(IdentityObs::DurableChunk {
+            node: 0,
+            uuid: m.store_uuid(0),
+            chunk: 0,
+        });
     }
     crate::sim::check::check_identity(m.history())
 }
@@ -1041,9 +1269,148 @@ pub fn witness_unsupported_profiles(bugs: IdentityBugs) -> Result<(), String> {
     let mut m = Model::new(2, bugs);
     m.setup_rf(2, 1)?;
     for profile in [Profile::Snapshot, Profile::Roots, Profile::LegacySnapshot] {
-        if !m.refuse_profile(profile) {
-            return Err(format!("unsupported profile {profile:?} allocated"));
+        let _ = m.refuse_profile(profile);
+    }
+    crate::sim::check::check_identity(m.history())
+}
+
+pub fn witness_frontier_current_at_join(bugs: IdentityBugs) -> Result<(), String> {
+    let mut m = Model::new(2, bugs);
+    m.setup_rf(2, 1)?;
+    m.earn_all()?;
+    if !m.write_block(0, 13)? {
+        return Err("write".into());
+    }
+    m.lost_store(1)?;
+    let old = ReplicaRef::new(
+        1,
+        m.history
+            .iter()
+            .rev()
+            .find_map(|obs| match obs {
+                IdentityObs::Lost { old, .. } => Some(*old),
+                _ => None,
+            })
+            .ok_or("lost")?,
+    );
+    m.meta.shrink_isr(VOL, 0, old).map_err(|e| e.to_string())?;
+    let ver = m.meta.volume(VOL).expect("volume").chunks[0].isr_ver;
+    let new = ReplicaRef::new(1, m.stores[1].uuid);
+    m.meta
+        .replace_store(ReplaceRequest {
+            vol: VOL,
+            chunk: 0,
+            old,
+            new,
+            expected_ver: ver,
+            expected_generation: m.stores[1].generation,
+            operation: [3; 16],
+            profile: Profile::Ordinary,
+        })
+        .map_err(|e| e.to_string())?;
+    let source = m.target.source(0).ok_or("source")?;
+    let required: BTreeSet<u32> = (0..BLOCKS).collect();
+    let frontier = m.meta.frontier(VOL, 0, new).map_err(|e| e.to_string())?;
+    m.target
+        .begin_replacement(0, source, required, frontier)
+        .map_err(|e| e.to_string())?;
+    let src = source.node as usize;
+    for block in 0..BLOCKS {
+        let value = m.stores[src]
+            .chunks
+            .get(&0)
+            .and_then(|c| c.get(&block))
+            .copied();
+        match value {
+            Some(v) => {
+                m.target.copy_block(0, block, false);
+                m.stores[1].chunks.entry(0).or_default().insert(block, v);
+            }
+            None => {
+                m.target.copy_block(0, block, true);
+                m.stores[1].chunks.entry(0).or_default();
+            }
         }
     }
+    // A later membership/epoch change makes the completion frontier stale.
+    m.meta.attach(VOL, 0).map_err(|e| e.to_string())?;
+    let current = m.meta.frontier(VOL, 0, new).map_err(|e| e.to_string())?;
+    let evidence = if m.bugs.target.join_stale_frontier {
+        frontier
+    } else {
+        current
+    };
+    let joined = m.target.join_frontier(0, evidence, current).is_ok()
+        && m.meta.join_replacement(VOL, 0, evidence, current).is_ok();
+    m.history.push(IdentityObs::Join {
+        node: 1,
+        uuid: new.store,
+        complete: m.target.reconstruction_complete(0),
+        frontier_match: evidence == current,
+    });
+    if joined && evidence != current {
+        return Err("frontier_current_at_join: joined on a stale frontier".into());
+    }
+    crate::sim::check::check_identity(m.history())
+}
+
+pub fn witness_pending_initial_io(bugs: IdentityBugs) -> Result<(), String> {
+    let mut m = Model::new(2, bugs);
+    m.setup_rf(2, 1)?;
+    let _ = m.bootstrap(0);
+    let _ = m.bootstrap(0);
+    let pending = m.meta.volume(VOL).expect("volume").chunks[0]
+        .initial_pending
+        .len() as u32;
+    m.history.push(IdentityObs::PendingCount {
+        chunk: 0,
+        count: pending,
+    });
+    let wrote = m.write_block(0, 8)?;
+    let read = m.read_block(0);
+    if pending > 0 && (wrote || read.is_some()) && !m.bugs.replica.admit_pending_io {
+        return Err(
+            "pending_initial_blocks_io: MEMBER I/O succeeded before every initial ref".into(),
+        );
+    }
+    m.earn_all()?;
+    if !m.write_block(0, 8)? {
+        return Err("write after earn".into());
+    }
+    crate::sim::check::check_identity(m.history())
+}
+
+pub fn witness_delayed_callbacks(bugs: IdentityBugs) -> Result<(), String> {
+    let mut m = Model::new(2, bugs);
+    m.setup_rf(2, 1)?;
+    m.delay_callbacks(true, false, false, false, false);
+    let _ = m.bootstrap(0);
+    m.crash(0);
+    m.delay_callbacks(false, true, false, false, false);
+    let _ = m.bootstrap(0);
+    m.crash(0);
+    m.delay_callbacks(false, false, true, false, false);
+    let _ = m.bootstrap(0);
+    m.crash(0);
+    m.delay_callbacks(false, false, false, true, false);
+    let _ = m.bootstrap(0);
+    m.crash(0);
+    m.delay_callbacks(false, false, false, false, true);
+    let state = m.bootstrap(0)?;
+    if state != BootstrapState::ConfirmingInitial || m.held_len() == 0 {
+        return Err("delayed metadata callback was not held".into());
+    }
+    if m.meta.volume(VOL).expect("volume").chunks[0]
+        .initial_pending
+        .is_empty()
+    {
+        return Err("delayed metadata callback earned before delivery".into());
+    }
+    m.crash(0);
+    if m.held_len() != 0 {
+        return Err("crash did not drop the held metadata callback".into());
+    }
+    m.delay_callbacks(false, false, false, false, false);
+    let _ = m.bootstrap(0);
     crate::sim::check::check_identity(m.history())
 }

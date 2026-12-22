@@ -30,7 +30,7 @@ const enrollUsage = `usage: flaminio-meta enroll-store begin|inventory|bind|item
   activate  --expected-revision N --inventory-generation N --inventory-sha256 HEX --verify-sha256 HEX --binary-inventory-sha256 HEX
   status
   --active-profiles defaults to 0. Profiles 1, 2 and 4 refuse. A new database starts LEGACY;
-  create, attach and replica sessions refuse until activate.`
+  create, attach and replica sessions refuse until activate`
 
 func enrollStore(ctx context.Context, c metav1.MetadataServiceClient, files pki.Files, args []string, stdout io.Writer) error {
 	if files.Cert == "" || files.Key == "" || files.CA == "" {

@@ -9,6 +9,7 @@ trap 'kill "${pid:-}" "${geometry_pid:-}" 2>/dev/null || true; rm -rf "$dir"' EX
 go build -o "$dir/flaminio-meta" ./meta/cmd/flaminio-meta
 go build -o "$dir/flaminio-ca" ./control/cmd/flaminio-ca
 go build -o "$dir/geometry-interop" ./meta/testdata/geometry-interop
+go build -o "$dir/meta-interop" ./meta/testdata/meta-interop
 "$dir/flaminio-ca" init "$dir/ca" "interop CA"
 "$dir/flaminio-ca" token-key "$dir/token.key"
 issue() { # name spiffe-id flags...
@@ -27,20 +28,14 @@ geometry_node="n0-${geometry_node:3}"
 issue geometry-agent "spiffe://lab/flaminio/node/$geometry_node/agent" --client
 
 port=$((20000 + RANDOM % 20000))
-"$dir/flaminio-meta" serve --store memory --listen "127.0.0.1:$port" --trust-domain lab \
-    --token-key "$dir/token.key" --tls-cert "$dir/server.crt" --tls-key "$dir/server.key" \
-    --tls-ca "$dir/ca/ca.crt" 2>"$dir/server.log" &
+# The fixture activates identity, registers opened stores, creates earned volumes
+# and attaches them: create, attach and replica sessions refuse until ACTIVE.
+"$dir/meta-interop" --dir "$dir" --listen "127.0.0.1:$port" 2>"$dir/server.log" &
 pid=$!
 admin() { "$dir/flaminio-meta" --server "127.0.0.1:$port" --cert "$dir/admin.crt" --key "$dir/admin.key" --ca "$dir/ca/ca.crt" "$@" >/dev/null; }
 for _ in $(seq 50); do admin nodes 2>/dev/null && break; sleep 0.1; done
-for n in fl-a fl-b; do
-    admin register "$n" "$n:7410"
-    admin heartbeat "$n"
-done
-admin create v 2M 2 1 1M
-admin attach v fl-a
-admin create bounded-isr 129M 2 1 1M
-admin attach bounded-isr fl-a
+admin get v
+admin get bounded-isr
 
 "$dir/geometry-interop" --dir "$dir" 2>"$dir/geometry.log" &
 geometry_pid=$!

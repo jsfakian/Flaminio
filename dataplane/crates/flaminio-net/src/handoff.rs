@@ -99,7 +99,17 @@ impl TokenKey {
         }
         self.verify_signature(body, signature)
             .map_err(|_| HandoffError::Invalid)?;
-        let claims = self.verify(capability).map_err(|_| HandoffError::Invalid)?;
+        let identity = self
+            .verify_identity(capability)
+            .map_err(|_| HandoffError::Invalid)?;
+        let claims = crate::token::Claims {
+            volume: identity.volume,
+            epoch: identity.epoch,
+            node: identity.node,
+            issued_at: identity.issued_at,
+            first_epoch: identity.first_epoch,
+            legacy_incarnation: identity.legacy_incarnation,
+        };
         if &body[6 + NONCE_LEN..] != digest(&SHA256, capability).as_ref() {
             return Err(HandoffError::Invalid);
         }

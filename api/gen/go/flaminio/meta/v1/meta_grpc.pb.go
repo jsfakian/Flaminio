@@ -77,7 +77,7 @@ type MetadataServiceClient interface {
 	// NOT_FOUND. Caller: that node, or an administrator.
 	RegisterNode(ctx context.Context, in *RegisterNodeRequest, opts ...grpc.CallOption) (*RegisterNodeResponse, error)
 	// Renews a node's liveness record. Liveness only decides when to fail over; it never grants
-	// permission to serve I/O (ARCHITECTURE §8.5). Caller: that node, or an administrator.
+	// permission to serve I/O (ARCHITECTURE §8.5). Caller: that node's data plane, or an administrator.
 	NodeHeartbeat(ctx context.Context, in *NodeHeartbeatRequest, opts ...grpc.CallOption) (*NodeHeartbeatResponse, error)
 	// Caller: any authenticated identity.
 	ListNodes(ctx context.Context, in *ListNodesRequest, opts ...grpc.CallOption) (*ListNodesResponse, error)
@@ -105,10 +105,10 @@ type MetadataServiceClient interface {
 	// confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
 	DeleteVolume(ctx context.Context, in *DeleteVolumeRequest, opts ...grpc.CallOption) (*DeleteVolumeResponse, error)
 	// Tombstones for volumes this node still needs to delete replicas of. Caller: that node's
-	// agent, or an administrator.
+	// data plane, or an administrator.
 	ListTombstones(ctx context.Context, in *ListTombstonesRequest, opts ...grpc.CallOption) (*ListTombstonesResponse, error)
 	// Confirms that this node has deleted its local replicas of a tombstoned volume. When every
-	// listed node has confirmed, the tombstone is removed. Caller: that node's agent, or an
+	// listed node has confirmed, the tombstone is removed. Caller: that node's data plane, or an
 	// administrator.
 	ConfirmDeletion(ctx context.Context, in *ConfirmDeletionRequest, opts ...grpc.CallOption) (*ConfirmDeletionResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
@@ -580,7 +580,7 @@ type MetadataServiceServer interface {
 	// NOT_FOUND. Caller: that node, or an administrator.
 	RegisterNode(context.Context, *RegisterNodeRequest) (*RegisterNodeResponse, error)
 	// Renews a node's liveness record. Liveness only decides when to fail over; it never grants
-	// permission to serve I/O (ARCHITECTURE §8.5). Caller: that node, or an administrator.
+	// permission to serve I/O (ARCHITECTURE §8.5). Caller: that node's data plane, or an administrator.
 	NodeHeartbeat(context.Context, *NodeHeartbeatRequest) (*NodeHeartbeatResponse, error)
 	// Caller: any authenticated identity.
 	ListNodes(context.Context, *ListNodesRequest) (*ListNodesResponse, error)
@@ -608,10 +608,10 @@ type MetadataServiceServer interface {
 	// confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
 	DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error)
 	// Tombstones for volumes this node still needs to delete replicas of. Caller: that node's
-	// agent, or an administrator.
+	// data plane, or an administrator.
 	ListTombstones(context.Context, *ListTombstonesRequest) (*ListTombstonesResponse, error)
 	// Confirms that this node has deleted its local replicas of a tombstoned volume. When every
-	// listed node has confirmed, the tombstone is removed. Caller: that node's agent, or an
+	// listed node has confirmed, the tombstone is removed. Caller: that node's data plane, or an
 	// administrator.
 	ConfirmDeletion(context.Context, *ConfirmDeletionRequest) (*ConfirmDeletionResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.

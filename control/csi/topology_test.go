@@ -41,7 +41,7 @@ func TestRegisterTopologyKeepsTheDataPlanesAddress(t *testing.T) {
 		t.Fatalf("before the data plane registered: %v", err)
 	}
 	for _, addr := range []string{"n1:1", "n1:2"} {
-		if err := m.RegisterNode(ctx, &metav1.Node{Id: "n1", Address: addr}); err != nil {
+		if err := m.RegisterNode(ctx, &metav1.Node{Id: "n1", Address: addr, StoreUuid: testStoreUUID("n1")}); err != nil {
 			t.Fatal(err)
 		}
 		if err := registerTopology(ctx, m, "n1", topo); err != nil {

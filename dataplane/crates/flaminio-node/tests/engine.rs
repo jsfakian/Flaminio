@@ -218,10 +218,13 @@ impl MetaPort for FakeMeta {
                     return fail_grant(&self.inbox, id);
                 };
                 let volume = m.volume.clone();
+                let rows = grant_rows(&m, &open, volume.as_ref());
+                let start = (r.cursor as usize).min(rows.len());
+                let end = start.saturating_add(256).min(rows.len());
                 Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
-                    assignments: grant_rows(&m, &open, volume.as_ref()),
-                    next_cursor: open.chunks.len() as u32,
-                    complete: true,
+                    assignments: rows[start..end].to_vec(),
+                    next_cursor: end as u32,
+                    complete: end == rows.len(),
                     request_digest: vec![2; 32],
                 })
             }
@@ -493,7 +496,7 @@ fn authenticated_malformed_hello_cannot_erase_or_fence_old_incarnation() {
                 epoch: 9,
                 node: "fl-a".into(),
                 issued_at: 0,
-                first_epoch: 0,
+                first_epoch: 1,
                 legacy_incarnation: [0; 16],
             },
             size: 4 * CHUNK,
@@ -3918,5 +3921,250 @@ fn identity_local_hello_fences_after_grant_and_refuses_missing_member() {
     attach(&mut engine, &rx, &signer, 2);
     assert_eq!(engine.service().volume_fence("v"), 2);
     assert!(!engine.service().store().chunks().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn identity_token(key: &Ed25519KeyPair, volume: &str, epoch: u64) -> Vec<u8> {
+    let mut b = b"FLCT\x02".to_vec();
+    b.extend_from_slice(&(volume.len() as u16).to_be_bytes());
+    b.extend_from_slice(volume.as_bytes());
+    b.extend_from_slice(&epoch.to_be_bytes());
+    b.extend_from_slice(&4u16.to_be_bytes());
+    b.extend_from_slice(b"fl-a");
+    b.extend_from_slice(&0i64.to_be_bytes());
+    b.extend_from_slice(&1u64.to_be_bytes());
+    let sig = key.sign(&b);
+    b.extend_from_slice(sig.as_ref());
+    b
+}
+
+fn identity_hello(volume: &str, token: Vec<u8>, store: [u8; 16]) -> flaminio_net::frame::Frame {
+    flaminio_net::frame::Frame::HelloIdentity {
+        version: 4,
+        profile: 0,
+        mode: 0,
+        req: 1,
+        epoch: 4,
+        session: 1,
+        first_epoch: 1,
+        volume: volume.into(),
+        receiver_node: "fl-b".into(),
+        expected_device_uuid: store,
+        expected_store_generation: 1,
+        token,
+        size: 4 * CHUNK,
+        chunk_size: CHUNK,
+        chunks: vec![0],
+    }
+}
+
+#[test]
+fn ready_session_releases_pending_while_pending_hellos_stay_capped() {
+    use flaminio_net::frame::Frame;
+    use flaminio_net::session::{self};
+    use futures_rustls::TlsConnector;
+    use smol::Async;
+
+    let dir = std::env::temp_dir().join(format!("flaminio-pending-ready-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[84; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let listener = TcpListener::bind((LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let net = test_net(
+        clock(),
+        "fl-b",
+        &ids["fl-b"],
+        listener,
+        key,
+        Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    );
+    net.set_store_generation(1);
+    let connector = TlsConnector::from(ids["fl-a"].identity_client_config().unwrap());
+    let store = [1; 16];
+    let hello = identity_hello("ready", identity_token(&signer, "ready", 4), store);
+    let mut ready = smol::block_on(async {
+        let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+        session::connect_identity(io, &connector, LOCALHOST, TD, "fl-b", &hello, || true)
+            .await
+            .unwrap()
+    });
+    let replies = loop {
+        if let net::NetEvent::Opened { replies, .. } =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        {
+            break replies;
+        }
+    };
+    assert_eq!(net.admission().pending_count(), 1);
+    replies
+        .try_send(flaminio_node::replica::Reply::Send(Frame::FencedIdentity {
+            req: 1,
+            actual_device_uuid: store,
+            actual_store_generation: 1,
+            epoch: 4,
+            session: 1,
+            uncertain: vec![],
+        }))
+        .unwrap();
+    smol::block_on(ready.recv()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while net.admission().pending_count() != 0 {
+        assert!(Instant::now() < deadline, "Ready kept the pending slot");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut held = Vec::new();
+    let mut pending_replies = Vec::new();
+    for i in 0..flaminio_net::session::MAX_PENDING {
+        let volume = format!("p{}", i / 2);
+        let hello = identity_hello(&volume, identity_token(&signer, &volume, 4), store);
+        let conn = smol::block_on(async {
+            let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+            session::connect_identity(io, &connector, LOCALHOST, TD, "fl-b", &hello, || true)
+                .await
+                .unwrap()
+        });
+        held.push(conn);
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            net::NetEvent::Opened { replies, .. } => pending_replies.push(replies),
+            net::NetEvent::Closed { .. } => panic!("pending Hello {i} closed"),
+            _ => panic!("pending Hello {i} was not opened"),
+        }
+        assert_eq!(net.admission().pending_count(), i + 1);
+    }
+    assert_eq!(
+        net.admission().pending_count(),
+        flaminio_net::session::MAX_PENDING
+    );
+    let overflow = identity_hello("overflow", identity_token(&signer, "overflow", 4), store);
+    let refused = smol::block_on(async {
+        let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+        match session::connect_identity(io, &connector, LOCALHOST, TD, "fl-b", &overflow, || true)
+            .await
+        {
+            Err(_) => true,
+            Ok(mut conn) => conn.recv().await.is_err(),
+        }
+    });
+    assert!(refused, "129th pending Hello must refuse");
+    assert_eq!(
+        net.admission().pending_count(),
+        flaminio_net::session::MAX_PENDING
+    );
+    let _ = held;
+    let _ = pending_replies;
+    let _ = ready;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn valid_token_flood_is_bounded_per_authenticated_peer() {
+    use flaminio_net::session;
+    use futures_rustls::TlsConnector;
+    use smol::Async;
+
+    let dir = std::env::temp_dir().join(format!("flaminio-peer-flood-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[85; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let listener = TcpListener::bind((LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let net = test_net(
+        clock(),
+        "fl-b",
+        &ids["fl-b"],
+        listener,
+        key,
+        Arc::new(|_| {}),
+    );
+    net.set_store_generation(1);
+    let connector = TlsConnector::from(ids["fl-a"].identity_client_config().unwrap());
+    let mut held = Vec::new();
+    for _ in 0..flaminio_net::session::MAX_PREHELLO_PER_PEER {
+        let conn = smol::block_on(async {
+            let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+            session::connect_identity_tls(io, &connector, LOCALHOST, TD, "fl-b")
+                .await
+                .unwrap()
+        });
+        held.push(conn);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while net.admission().prehello_peer_count("fl-a") < flaminio_net::session::MAX_PREHELLO_PER_PEER
+    {
+        assert!(Instant::now() < deadline, "peer pre-Hello charge missing");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let ninth = smol::block_on(async {
+        let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+        session::connect_identity_tls(io, &connector, LOCALHOST, TD, "fl-b").await
+    });
+    if let Ok(mut conn) = ninth {
+        let hello = identity_hello("v", identity_token(&signer, "v", 4), [1; 16]);
+        assert!(smol::block_on(conn.send(&hello)).is_err() || smol::block_on(conn.recv()).is_err());
+    }
+    assert_eq!(
+        net.admission().prehello_peer_count("fl-a"),
+        flaminio_net::session::MAX_PREHELLO_PER_PEER
+    );
+    let _ = held;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn identity_tls_and_hello_deadlines_are_separate() {
+    use flaminio_net::session;
+    use futures_rustls::TlsConnector;
+    use smol::Async;
+
+    let dir = std::env::temp_dir().join(format!("flaminio-deadlines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[86; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let listener = TcpListener::bind((LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let net = test_net(
+        clock(),
+        "fl-b",
+        &ids["fl-b"],
+        listener,
+        key,
+        Arc::new(|_| {}),
+    );
+    net.set_store_generation(1);
+
+    let start = Instant::now();
+    let stalled_tls = std::net::TcpStream::connect(addr).unwrap();
+    let mut buf = [0u8; 1];
+    let _ = stalled_tls.set_read_timeout(Some(Duration::from_secs(7)));
+    let _ = std::io::Read::read(&mut &stalled_tls, &mut buf);
+    let tls_elapsed = start.elapsed();
+    assert!(
+        tls_elapsed >= Duration::from_secs(4) && tls_elapsed < Duration::from_secs(7),
+        "TLS deadline {tls_elapsed:?}"
+    );
+
+    let connector = TlsConnector::from(ids["fl-a"].identity_client_config().unwrap());
+    let start = Instant::now();
+    let mut conn = smol::block_on(async {
+        let io = Async::<std::net::TcpStream>::connect(addr).await.unwrap();
+        session::connect_identity_tls(io, &connector, LOCALHOST, TD, "fl-b")
+            .await
+            .unwrap()
+    });
+    let _ = smol::block_on(conn.recv());
+    let hello_elapsed = start.elapsed();
+    assert!(
+        hello_elapsed >= Duration::from_secs(2) && hello_elapsed < Duration::from_secs(5),
+        "Hello deadline {hello_elapsed:?}"
+    );
+    let _ = net;
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -58,24 +58,6 @@ func (s *Service) ensureIdentityMode(ctx context.Context) (domain.IdentityMode, 
 	return domain.IdentityMode{}, 0, status.Error(codes.Aborted, "too much contention")
 }
 
-func (s *Service) requireActiveReadOnly(ctx context.Context) error {
-	e, ok, err := s.kv.Get(ctx, identityModeKey())
-	if err != nil {
-		return errStatus(err)
-	}
-	if !ok {
-		return status.Error(codes.FailedPrecondition, "identity mode is not active")
-	}
-	m, err := domain.DecodeIdentityMode(e.Value)
-	if err != nil {
-		return status.Error(codes.DataLoss, err.Error())
-	}
-	if m.Mode != domain.ModeActive {
-		return status.Error(codes.FailedPrecondition, "identity mode is not active")
-	}
-	return nil
-}
-
 func (s *Service) requireActive(ctx context.Context) (domain.IdentityMode, int64, error) {
 	m, rev, err := s.ensureIdentityMode(ctx)
 	if err != nil {
@@ -223,21 +205,6 @@ func (s *Service) readIdentityHeader(ctx context.Context, id string) (domain.Ide
 	return h, e.Rev, nil
 }
 
-func decodeStoredChunk(b []byte, replicas uint32, identity bool) (domain.IdentityChunk, error) {
-	if identity {
-		c, err := domain.DecodeIdentityChunk(b, replicas)
-		if err != nil {
-			return domain.IdentityChunk{}, status.Error(codes.DataLoss, err.Error())
-		}
-		return c, nil
-	}
-	var c domain.Chunk
-	if err := json.Unmarshal(b, &c); err != nil {
-		return domain.IdentityChunk{}, status.Errorf(codes.DataLoss, "chunk record: %v", err)
-	}
-	return domain.IdentityChunk{}, nil
-}
-
 func (s *Service) readIdentityVolume(ctx context.Context, id string) (domain.IdentityHeader, []domain.IdentityChunk, int64, error) {
 	return s.readIdentityVolumeView(ctx, id, 0)
 }
@@ -310,6 +277,9 @@ func (s *Service) readIdentityVolumeView(ctx context.Context, id string, expecte
 				c, err := domain.DecodeIdentityChunk(e.Value, h.Replicas)
 				if err != nil {
 					return h, nil, 0, status.Error(codes.DataLoss, err.Error())
+				}
+				if c.IdentityState == domain.IdentityStateQuarantined {
+					return h, nil, 0, status.Error(codes.FailedPrecondition, "chunk is quarantined")
 				}
 				chunks[i] = c
 				continue
@@ -406,17 +376,18 @@ func identityVolumePB(h domain.IdentityHeader, chunks []domain.IdentityChunk) *m
 	return out
 }
 
-func (s *Service) volumeResponse(ctx context.Context, v *domain.Volume) *metav1.Volume {
+func (s *Service) volumeResponse(ctx context.Context, v *domain.Volume) (*metav1.Volume, error) {
 	if v == nil {
-		return nil
+		return nil, nil
 	}
 	if s.identityActive(ctx) {
 		h, chunks, _, err := s.readIdentityVolume(ctx, v.ID)
-		if err == nil {
-			return identityVolumePB(h, chunks)
+		if err != nil {
+			return nil, errStatus(err)
 		}
+		return identityVolumePB(h, chunks), nil
 	}
-	return volumePB(v)
+	return volumePB(v), nil
 }
 
 func operationHex(b []byte) (string, error) {

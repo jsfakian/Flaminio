@@ -573,3 +573,47 @@ fn identity_tls_hello_accepts_exact_store_and_refuses_wrong_uuid_old_token_and_l
         "unsupported",
     );
 }
+
+fn token_v3(key: &Ed25519KeyPair, volume: &str, epoch: u64, node: &str, lid: [u8; 16]) -> Vec<u8> {
+    let mut b = b"FLCT\x03".to_vec();
+    b.extend_from_slice(&(volume.len() as u16).to_be_bytes());
+    b.extend_from_slice(volume.as_bytes());
+    b.extend_from_slice(&epoch.to_be_bytes());
+    b.extend_from_slice(&(node.len() as u16).to_be_bytes());
+    b.extend_from_slice(node.as_bytes());
+    b.extend_from_slice(&1_791_500_000i64.to_be_bytes());
+    b.extend_from_slice(&0u64.to_be_bytes());
+    b.extend_from_slice(&lid);
+    let sig = key.sign(&b);
+    b.extend_from_slice(sig.as_ref());
+    b
+}
+
+#[test]
+fn remote_tls_fe0_hello_uses_profile_3_and_enrolled_lid() {
+    let s = setup("identity-fe0");
+    let client = s.ca.issue("client", &node_id("fl-a", "io"), &s.ca.bundle());
+    let store = {
+        let mut u = [0; 16];
+        u[15] = 1;
+        u
+    };
+    let lid = [7; 16];
+    let mut hello = hello_identity(token_v3(&s.signer, "pvc-1", 4, "fl-a", lid), store, 1);
+    if let Frame::HelloIdentity {
+        profile,
+        first_epoch,
+        ..
+    } = &mut hello
+    {
+        *profile = 3;
+        *first_epoch = 0;
+    }
+    let accepted = run_identity(&s, &client, hello, store, 1).unwrap();
+    assert_eq!(
+        accepted.profile,
+        flaminio_repl::types::Profile::LegacyOrdinary
+    );
+    assert_eq!(accepted.first_epoch, 0);
+    assert_eq!(accepted.claims.legacy_incarnation, lid);
+}

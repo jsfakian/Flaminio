@@ -83,6 +83,9 @@ func (s *Service) ReadIdentityVolumePage(ctx context.Context, r *metav1.ReadIden
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
 		}
+		if c.IdentityState == domain.IdentityStateQuarantined {
+			return nil, status.Error(codes.FailedPrecondition, "chunk is quarantined")
+		}
 		out.Chunks = append(out.Chunks, &metav1.IndexedChunk{Index: uint32(i), Chunk: identityChunkPB(c)})
 	}
 	out.NextChunk = uint32(end)

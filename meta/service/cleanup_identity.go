@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
@@ -216,7 +217,15 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 			if err != nil {
 				return err
 			}
-			ok, err := s.kv.Txn(ctx, []kv.Cmp{{Key: volumeKey(h.ID), Rev: headerRev}, {Key: rootKey, Rev: rootRev}, {Key: chunkKey(h.ID, i), Rev: 0}, {Key: identityModeKey(), Rev: modeRev}}, []kv.Op{{Key: rootKey, Value: rb}})
+			g, grev, _, err := s.readGate(ctx, h.ID)
+			if err != nil {
+				return err
+			}
+			gop, err := bumpGateOp(h.ID, g)
+			if err != nil {
+				return err
+			}
+			ok, err := s.kv.Txn(ctx, []kv.Cmp{{Key: volumeKey(h.ID), Rev: headerRev}, {Key: rootKey, Rev: rootRev}, {Key: chunkKey(h.ID, i), Rev: 0}, {Key: replicaGateKey(h.ID), Rev: grev}, {Key: identityModeKey(), Rev: modeRev}}, []kv.Op{{Key: rootKey, Value: rb}, gop})
 			if err != nil {
 				return err
 			}
@@ -238,7 +247,7 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 		if err != nil {
 			return status.Error(codes.DataLoss, err.Error())
 		}
-		refs := domain.CopyRefs(c, h.FencedRefs)
+		refs := domain.CopyRefs(c, nil)
 		charge, err := domain.ChunkCharge(h.ChunkBytes, 1, 1)
 		if err != nil {
 			return err
@@ -326,6 +335,93 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 		}
 		rootRev = rev
 	}
+	count64 := uint64(count)
+	for root.Phase == domain.TombstoneBuilding && root.SourceCursor >= count64 && int(root.SourceCursor-count64) < len(h.FencedRefs) {
+		ref := h.FencedRefs[root.SourceCursor-count64]
+		charge, err := domain.ChunkCharge(h.ChunkBytes, 1, 1)
+		if err != nil {
+			return err
+		}
+		g, grev, _, err := s.readGate(ctx, h.ID)
+		if err != nil {
+			return err
+		}
+		gop, err := bumpGateOp(h.ID, g)
+		if err != nil {
+			return err
+		}
+		cmps := []kv.Cmp{
+			{Key: volumeKey(h.ID), Rev: headerRev},
+			{Key: rootKey, Rev: rootRev},
+			{Key: replicaGateKey(h.ID), Rev: grev},
+			{Key: identityModeKey(), Rev: modeRev},
+		}
+		ops := []kv.Op{gop}
+		newRefs := uint64(0)
+		rowKey := domain.TombstoneRefKey(h.ID, root.DeletionOperation, ref.Node, ref.DeviceUUID)
+		idxKey := domain.TombstoneIndexKey(ref.Node, ref.DeviceUUID, h.ID, root.DeletionOperation)
+		rowE, rok, err := s.kv.GetBounded(ctx, rowKey, domain.MaxTombstoneRefBytes)
+		if err != nil {
+			return err
+		}
+		var row domain.TombstoneRefRow
+		rowRev := int64(0)
+		if rok {
+			row, err = domain.DecodeTombstoneRefRow(rowE.Value)
+			if err != nil {
+				return status.Error(codes.DataLoss, err.Error())
+			}
+			rowRev = rowE.Rev
+		} else {
+			newRefs++
+		}
+		if err := domain.AddTombstoneCharge(&row, ref, charge.Bytes, charge.Slots); err != nil {
+			return err
+		}
+		rb, err := domain.EncodeTombstoneRefRow(row)
+		if err != nil {
+			return err
+		}
+		ib, err := domain.EncodeTombstoneIndex(domain.TombstoneIndex{Schema: domain.TombstoneRowSchema})
+		if err != nil {
+			return err
+		}
+		ie, iok, err := s.kv.GetBounded(ctx, idxKey, domain.MaxTombstoneIndexBytes)
+		if err != nil {
+			return err
+		}
+		if rok {
+			if !iok {
+				return status.Error(codes.DataLoss, "tombstone index missing for existing row")
+			}
+			cmps = append(cmps, kv.Cmp{Key: rowKey, Rev: rowRev}, kv.Cmp{Key: idxKey, Rev: ie.Rev})
+		} else {
+			if iok {
+				return status.Error(codes.DataLoss, "tombstone index exists without its row")
+			}
+			cmps = append(cmps, kv.Cmp{Key: rowKey, Rev: 0}, kv.Cmp{Key: idxKey, Rev: 0})
+		}
+		ops = append(ops, kv.Op{Key: rowKey, Value: rb}, kv.Op{Key: idxKey, Value: ib})
+		if err := domain.AdvanceTombstoneBuild(&root, newRefs); err != nil {
+			return err
+		}
+		rootB, err := domain.EncodeTombstoneRoot(root)
+		if err != nil {
+			return err
+		}
+		ops = append(ops, kv.Op{Key: rootKey, Value: rootB})
+		if err := kv.CheckTxnBudget(cmps, ops, kv.CleanupTxnMaxBytes); err != nil {
+			return status.Error(codes.ResourceExhausted, err.Error())
+		}
+		rev, applied, err := s.kv.TxnRev(ctx, cmps, ops)
+		if err != nil {
+			return err
+		}
+		if !applied {
+			return status.Error(codes.Aborted, "tombstone build conflict")
+		}
+		rootRev = rev
+	}
 	return s.publishIdentityTombstone(ctx, h, headerRev, root, rootRev)
 }
 
@@ -366,8 +462,54 @@ func (s *Service) publishIdentityTombstone(ctx context.Context, h domain.Identit
 }
 
 func (s *Service) dropDeletedChunks(ctx context.Context, id string) error {
-	_, err := s.deleteChunks(ctx, id, []kv.Cmp{{Key: volumeKey(id), Rev: 0}})
-	return err
+	_, modeRev, err := s.requireActive(ctx)
+	if err != nil {
+		return err
+	}
+	after := ""
+	for {
+		page, err := s.kv.ScanKeys(ctx, chunkPrefix(id), after, createBatchSize)
+		if err != nil {
+			return err
+		}
+		if len(page.Entries) == 0 {
+			if page.Done {
+				return nil
+			}
+			after = page.Next
+			continue
+		}
+		g, grev, _, err := s.readGate(ctx, id)
+		if err != nil {
+			return err
+		}
+		gop, err := bumpGateOp(id, g)
+		if err != nil {
+			return err
+		}
+		cmps := []kv.Cmp{{Key: volumeKey(id), Rev: 0}, {Key: replicaGateKey(id), Rev: grev}, {Key: identityModeKey(), Rev: modeRev}}
+		ops := []kv.Op{gop}
+		for _, kr := range page.Entries {
+			cmps = append(cmps, kv.Cmp(kr))
+			ops = append(ops, kv.Op{Key: kr.Key, Delete: true})
+		}
+		ok, err := s.kv.Txn(ctx, cmps, ops)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, present, gerr := s.kv.Get(ctx, volumeKey(id)); gerr != nil {
+				return gerr
+			} else if present {
+				return status.Errorf(codes.Aborted, "volume %q reappeared with leftover chunks", id)
+			}
+			continue
+		}
+		after = page.Entries[len(page.Entries)-1].Key
+		if page.Done && len(page.Entries) < createBatchSize {
+			return nil
+		}
+	}
 }
 
 func (s *Service) deleteDamagedIdentityVolume(ctx context.Context, id string, headerRev int64) error {
@@ -628,6 +770,7 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 	}
 	out := &metav1.ListTombstonesResponse{}
 	var last string
+	stopped := false
 	cmps := []kv.Cmp{{Key: identityModeKey(), Rev: modeRev}}
 	ne, nok, err := s.kv.Get(ctx, nodeKey(ref.Node))
 	if err != nil {
@@ -637,9 +780,9 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 		cmps = append(cmps, kv.Cmp{Key: nodeKey(ref.Node), Rev: ne.Rev})
 	}
 	for _, kr := range page.Entries {
-		last = kr.Key
 		volume, op, ok := parseTombstoneIndexKey(kr.Key, ref)
 		if !ok {
+			last = kr.Key
 			continue
 		}
 		re, rok, err := s.kv.GetBounded(ctx, domain.TombstoneRootKey(volume), domain.MaxTombstoneRootBytes)
@@ -647,6 +790,7 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 			return nil, errStatus(err)
 		}
 		if !rok {
+			last = kr.Key
 			continue
 		}
 		root, err := domain.DecodeTombstoneRoot(re.Value)
@@ -654,6 +798,7 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 			return nil, status.Error(codes.DataLoss, err.Error())
 		}
 		if !domain.TombstoneCleanupAuthority(root) || root.DeletionOperation != op {
+			last = kr.Key
 			continue
 		}
 		rowE, rowOK, err := s.kv.GetBounded(ctx, domain.TombstoneRefKey(volume, op, ref.Node, ref.DeviceUUID), domain.MaxTombstoneRefBytes)
@@ -661,6 +806,7 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 			return nil, errStatus(err)
 		}
 		if !rowOK {
+			last = kr.Key
 			continue
 		}
 		row, err := domain.DecodeTombstoneRefRow(rowE.Value)
@@ -668,6 +814,7 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 			return nil, status.Error(codes.DataLoss, err.Error())
 		}
 		if row.State != domain.RefPending {
+			last = kr.Key
 			continue
 		}
 		item := &metav1.Tombstone{
@@ -683,11 +830,13 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 			LegacyIncarnation: uuidBytes(root.LegacyIncarnation),
 		}
 		out.Tombstones = append(out.Tombstones, item)
-		cmps = append(cmps, kv.Cmp{Key: re.Key, Rev: re.Rev}, kv.Cmp{Key: rowE.Key, Rev: rowE.Rev})
-		if protoSizeTombstones(out) > 32<<10 {
+		if proto.Size(out)+1024 > 32<<10 {
 			out.Tombstones = out.Tombstones[:len(out.Tombstones)-1]
+			stopped = true
 			break
 		}
+		cmps = append(cmps, kv.Cmp{Key: re.Key, Rev: re.Rev}, kv.Cmp{Key: rowE.Key, Rev: rowE.Rev})
+		last = kr.Key
 	}
 	ok, err := s.kv.Check(ctx, cmps)
 	if err != nil {
@@ -696,26 +845,22 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 	if !ok {
 		return nil, status.Error(codes.Aborted, "tombstone list raced a mutation")
 	}
-	if last != "" && !page.Done {
+	if last != "" && (!page.Done || stopped) {
 		cur, err := s.signTombstoneCursor(caller, ref, gen, last)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		out.NextCursor = cur
 		out.Complete = false
+	} else if stopped {
+		out.Complete = false
 	} else {
 		out.Complete = page.Done
 	}
-	return out, nil
-}
-
-func protoSizeTombstones(out *metav1.ListTombstonesResponse) int {
-	n := 0
-	for _, t := range out.Tombstones {
-		n += 512
-		_ = t
+	if proto.Size(out) > 32<<10 {
+		return nil, status.Error(codes.ResourceExhausted, "tombstone list exceeds bound")
 	}
-	return n + len(out.NextCursor)
+	return out, nil
 }
 
 func parseTombstoneIndexKey(key string, ref domain.ReplicaRef) (volume, op string, ok bool) {
@@ -845,9 +990,6 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 		if !rok {
 			return &metav1.ConfirmDeletionResponse{}, nil
 		}
-		if re.Rev != r.GetExpectedRootRevision() {
-			return nil, status.Error(codes.Aborted, "tombstone root revision")
-		}
 		root, err := domain.DecodeTombstoneRoot(re.Value)
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
@@ -863,16 +1005,18 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 		if !rowOK {
 			return nil, status.Error(codes.Aborted, "tombstone row missing")
 		}
-		if rowE.Rev != r.GetExpectedRefRevision() {
-			row, err := domain.DecodeTombstoneRefRow(rowE.Value)
-			if err == nil && row.State == domain.RefConfirmed {
-				return &metav1.ConfirmDeletionResponse{}, nil
-			}
-			return nil, status.Error(codes.Aborted, "tombstone row revision")
-		}
 		row, err := domain.DecodeTombstoneRefRow(rowE.Value)
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
+		}
+		if row.State == domain.RefConfirmed {
+			return &metav1.ConfirmDeletionResponse{}, nil
+		}
+		if re.Rev != r.GetExpectedRootRevision() {
+			return nil, status.Error(codes.Aborted, "tombstone root revision")
+		}
+		if rowE.Rev != r.GetExpectedRefRevision() {
+			return nil, status.Error(codes.Aborted, "tombstone row revision")
 		}
 		already, err := domain.ConfirmTombstoneRef(&root, &row)
 		if err != nil {

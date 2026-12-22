@@ -288,6 +288,7 @@ pub struct IdentityVolume {
 pub struct GrantRecord {
     pub grant: [u8; 32],
     pub digest: [u8; 32],
+    pub vol: VolumeId,
     pub hello: HelloIdentity,
     pub rows: Vec<SessionAssignment>,
     pub finished: Option<ReplicaGrantProof>,
@@ -533,6 +534,7 @@ impl IdentityMetadata {
         let record = GrantRecord {
             grant,
             digest,
+            vol,
             hello: hello.clone(),
             rows,
             finished: None,
@@ -548,11 +550,7 @@ impl IdentityMetadata {
         if let Some(proof) = record.finished {
             return Ok(proof);
         }
-        let v = self
-            .volumes
-            .values()
-            .find(|volume| volume.epoch == record.hello.epoch)
-            .ok_or("volume")?;
+        let v = self.volumes.get(&record.vol).ok_or("volume")?;
         if v.replica_gate != record.gate {
             return Err("gate");
         }
@@ -752,6 +750,36 @@ impl IdentityMetadata {
         ))
     }
 
+    /// Records a requested move so a pre-move MEMBER session cannot BeginResync.
+    pub fn begin_move(
+        &mut self,
+        vol: VolumeId,
+        chunk: ChunkIdx,
+        from: ReplicaRef,
+        to: ReplicaRef,
+        operation: OperationId,
+    ) -> Result<(), &'static str> {
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
+        if !c.replica_refs.contains(&from) || c.replica_refs.contains(&to) || c.moving_to.is_some()
+        {
+            return Err("move");
+        }
+        if !c.initial_pending.is_empty() {
+            return Err("pending");
+        }
+        c.moving_from = Some(from);
+        c.moving_to = Some(to);
+        c.move_operation = operation;
+        c.replacement = false;
+        if !c.replica_refs.contains(&to) {
+            c.replica_refs.push(to);
+        }
+        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
     pub fn pending_blocks_io(&self, vol: VolumeId, chunk: ChunkIdx) -> bool {
         self.volumes
             .get(&vol)
@@ -889,5 +917,48 @@ mod tests {
         );
         // No move pending: replica sets are fixed again.
         assert!(!applied(m.handle(&change(3, &[2, 3], &[2, 3]))));
+    }
+
+    #[test]
+    fn finish_grant_uses_the_recorded_volume_not_a_matching_epoch() {
+        let mut meta = IdentityMetadata::default();
+        let a = [1; 16];
+        let b = [2; 16];
+        meta.register_store(0, a).unwrap();
+        meta.register_store(1, b).unwrap();
+        let place = vec![vec![
+            crate::types::ReplicaRef::new(0, a),
+            crate::types::ReplicaRef::new(1, b),
+        ]];
+        meta.create_volume(1, 1, 1, Profile::Ordinary, place.clone(), [7; 16])
+            .unwrap();
+        meta.create_volume(2, 1, 1, Profile::Ordinary, place, [8; 16])
+            .unwrap();
+        meta.attach(1, 0).unwrap();
+        meta.attach(2, 0).unwrap();
+        assert_eq!(meta.volume(1).unwrap().epoch, meta.volume(2).unwrap().epoch);
+        let hello = HelloIdentity {
+            id: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+            peer: crate::types::ReplicaRef::new(0, a),
+            expected: crate::types::ReplicaRef::new(0, a),
+            generation: 1,
+            first_epoch: 1,
+            epoch: meta.volume(1).unwrap().epoch,
+            session: 1,
+            profile: Profile::Ordinary,
+            legacy_incarnation: [0; 16],
+            chunks: vec![0],
+            token_epoch: meta.volume(1).unwrap().epoch,
+            token_first_epoch: 1,
+        };
+        let record = meta.open_grant_for(1, &hello).unwrap();
+        meta.attach(2, 0).unwrap();
+        let proof = meta.finish_grant(record.grant).unwrap();
+        assert_eq!(proof.floor_epoch, hello.epoch);
+        assert_eq!(meta.grant(record.grant).unwrap().vol, 1);
     }
 }

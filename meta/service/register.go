@@ -170,9 +170,6 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 		if authenticated && !admin {
 			return nil, errStatus(fmt.Errorf("%w: heartbeat requires the opened store lifetime", domain.ErrInvalid))
 		}
-		if lifeOK && life.LastUUID != nil {
-			uuid, gen = *life.LastUUID, life.Generation
-		}
 	} else {
 		if !domain.ValidStoreUUID(uuid) || gen == 0 {
 			return nil, errStatus(fmt.Errorf("%w: heartbeat requires the opened store lifetime", domain.ErrInvalid))
@@ -183,16 +180,13 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 	}
 	applied, err := s.kv.Txn(ctx,
 		[]kv.Cmp{{Key: nodeKey(r.GetNode()), Rev: ne.Rev}, {Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev}, {Key: identityModeKey(), Rev: modeRev}},
-		nil,
+		[]kv.Op{{Key: aliveKey(r.GetNode()), Value: []byte("1"), TTL: s.opts.TTL}},
 	)
 	if err != nil {
 		return nil, errStatus(err)
 	}
 	if !applied {
 		return nil, status.Error(codes.Aborted, "heartbeat raced a registration")
-	}
-	if err := s.kv.PutTTL(ctx, aliveKey(r.GetNode()), []byte("1"), s.opts.TTL); err != nil {
-		return nil, errStatus(err)
 	}
 	return &metav1.NodeHeartbeatResponse{TtlSeconds: uint32(s.opts.TTL / time.Second)}, nil
 }

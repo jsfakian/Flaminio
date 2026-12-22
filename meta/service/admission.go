@@ -146,14 +146,15 @@ func (s *Service) CheckDrain(ctx context.Context, r *metav1.CheckDrainRequest) (
 		return nil, status.Error(codes.DataLoss, "invalid drain marker")
 	}
 
-	if err := s.requireActiveReadOnly(ctx); err != nil {
-		return nil, err
-	}
-	pending, err := s.countPendingCreations(ctx, d)
+	mode, _, err := s.ensureIdentityMode(ctx)
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	placement, incoming, err := s.countDrainChunks(ctx, node)
+	pending, err := s.countPendingCreations(ctx, d, mode.Mode == domain.ModeActive)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	placement, incoming, err := s.countDrainChunks(ctx, node, mode.Mode == domain.ModeActive)
 	if err != nil {
 		return nil, errStatus(err)
 	}
@@ -174,7 +175,7 @@ func (s *Service) CheckDrain(ctx context.Context, r *metav1.CheckDrainRequest) (
 	}, nil
 }
 
-func (s *Service) countPendingCreations(ctx context.Context, d int64) (uint64, error) {
+func (s *Service) countPendingCreations(ctx context.Context, d int64, identity bool) (uint64, error) {
 	entries, err := s.kv.List(ctx, prefix+"volumes/")
 	if err != nil {
 		return 0, err
@@ -185,8 +186,10 @@ func (s *Service) countPendingCreations(ctx context.Context, d int64) (uint64, e
 		if err != nil {
 			return 0, err
 		}
-		if err := leftoverLegacyInventory(e.Value); err != nil {
-			return 0, err
+		if identity {
+			if err := leftoverLegacyInventory(e.Value); err != nil {
+				return 0, err
+			}
 		}
 		if h.Creating && h.AdmissionGeneration < d {
 			n++
@@ -195,7 +198,7 @@ func (s *Service) countPendingCreations(ctx context.Context, d int64) (uint64, e
 	return n, nil
 }
 
-func (s *Service) countDrainChunks(ctx context.Context, node string) (placement, incoming uint64, err error) {
+func (s *Service) countDrainChunks(ctx context.Context, node string, identity bool) (placement, incoming uint64, err error) {
 	entries, err := s.kv.List(ctx, prefix+"chunks/")
 	if err != nil {
 		return 0, 0, err
@@ -205,8 +208,10 @@ func (s *Service) countDrainChunks(ctx context.Context, node string) (placement,
 		if err != nil {
 			return 0, 0, err
 		}
-		if err := leftoverLegacyInventory(e.Value); err != nil {
-			return 0, 0, err
+		if identity {
+			if err := leftoverLegacyInventory(e.Value); err != nil {
+				return 0, 0, err
+			}
 		}
 		for _, r := range c.Replicas {
 			if r == node {

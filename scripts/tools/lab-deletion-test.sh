@@ -342,7 +342,7 @@ run "a failed listing, then gone" 0 'record vol1 "[\"fl-a\"]"; printf "fail 1\ng
 run "a lost connection at a listing, then gone" 0 'record vol1 "[\"fl-a\"]"; printf "fail 255\ngone\n" >"$w/polls"; delete_volume vol1'
 run "the sweeps never confirm: time-out" 1 'record vol1 "[\"fl-a\"]"; echo "pending fl-a" >"$w/polls"; delete_volume vol1'
 said "pending for fl-a after 3 s"
-said "make csi-deploy"
+said "make node-up"
 for code in DeadlineExceeded Canceled; do
     run "a listing that fails with $code, then gone" 0 'record vol1 "[\"fl-a\"]"; printf "error '"$code"'\ngone\n" >"$w/polls"; delete_volume vol1'
     run "an alive poll that fails with $code, then alive" 0 'echo '"$code"' >"$w/nodes-errs"; write_volume fl-b 1'

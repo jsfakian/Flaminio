@@ -8,8 +8,12 @@ import (
 	"github.com/flaminio/flaminio/meta/domain"
 )
 
-// Caps are approved literals, deliberately independent of the admission implementation.
+// Caps are the #80 maxima, for volumes without store identity. Approved literals, deliberately
+// independent of the admission implementation.
 var Caps = [...]int{5136, 3880, 3118, 2606, 2238}
+
+// IdentityCaps are the store-identity maxima (docs/issues/90/budgets.md), literal for the same reason.
+var IdentityCaps = [...]int{2955, 2364, 1970, 1688, 1477}
 
 func VolumeID(r int) string {
 	s := fmt.Sprintf("geometry-r%d-", r)
@@ -27,7 +31,7 @@ func InitializationVolumeID(r int) string {
 // InitializationVolume retains every maximum-width identity field. Its real RPC flow can
 // reserve at MAX-1 and attach normally at MAX, while all epochs occupy ten wire bytes.
 func InitializationVolume(r int) *domain.Volume {
-	v := Volume(r)
+	v := IdentityVolume(r)
 	v.ID = InitializationVolumeID(r)
 	v.FirstEpoch, v.Epoch = ^uint64(0)-3, ^uint64(0)-2
 	v.AdmissionGeneration = 1<<63 - 1
@@ -40,8 +44,12 @@ func InitializationVolume(r int) *domain.Volume {
 
 // Volume is the largest legal chunk/member shape, including temporary move growth.
 // Epoch is one below max so the real Attach RPC can reach max without overflow.
-func Volume(r int) *domain.Volume {
-	n := Caps[r-1]
+func Volume(r int) *domain.Volume { return volume(r, Caps[r-1]) }
+
+// IdentityVolume is the same shape at the largest legal count with store identity.
+func IdentityVolume(r int) *domain.Volume { return volume(r, IdentityCaps[r-1]) }
+
+func volume(r, n int) *domain.Volume {
 	members := make([]string, r+1)
 	for i := range members {
 		members[i] = NodeID(i)

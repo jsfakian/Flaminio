@@ -108,4 +108,12 @@ func TestMemSnapshotExpiryCancelAndCap(t *testing.T) {
 	for _, h := range handles {
 		m.EndSnapshot(ctx, h)
 	}
+
+	big := kv.NewMem(nil)
+	if ok, err := big.Txn(ctx, nil, []kv.Op{{Key: "/big", Value: make([]byte, kv.MemSnapshotMaxBytes)}}); err != nil || !ok {
+		t.Fatalf("seed oversized snapshot: %v %v", ok, err)
+	}
+	if _, err := big.BeginSnapshot(ctx, time.Second); err == nil {
+		t.Fatal("BeginSnapshot cloned past the 64MiB cap")
+	}
 }

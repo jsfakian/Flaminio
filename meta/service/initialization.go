@@ -94,7 +94,7 @@ func (s *Service) commitUsePlan(ctx context.Context, h domain.Header, p domain.U
 	var b []byte
 	var err error
 	cmps := useComparisons(p)
-	ops := []kv.Op{}
+	var ops []kv.Op
 	if s.identityActive(ctx) {
 		_, modeRev, merr := s.requireActive(ctx)
 		if merr != nil {
@@ -228,7 +228,11 @@ func (s *Service) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeU
 	if err != nil {
 		return nil, useResponseError(h, revision, p.Changed, err)
 	}
-	return &metav1.VolumeResponse{Volume: s.volumeResponse(ctx, v)}, nil
+	vol, err := s.volumeResponse(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	return &metav1.VolumeResponse{Volume: vol}, nil
 }
 
 func initializationInput(r *metav1.InitializationRequest) domain.InitializationInput {
@@ -263,8 +267,12 @@ func (s *Service) initializationTransition(ctx context.Context, r domain.Initial
 	return v, p, revision, nil
 }
 
-func (s *Service) initializationResponse(ctx context.Context, v *domain.Volume) *metav1.InitializationResponse {
-	return &metav1.InitializationResponse{Volume: s.volumeResponse(ctx, v), Operation: v.Use.Operation, Epoch: v.Epoch}
+func (s *Service) initializationResponse(ctx context.Context, v *domain.Volume) (*metav1.InitializationResponse, error) {
+	vol, err := s.volumeResponse(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	return &metav1.InitializationResponse{Volume: vol, Operation: v.Use.Operation, Epoch: v.Epoch}, nil
 }
 
 func (s *Service) ReserveInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
@@ -304,7 +312,10 @@ func (s *Service) ReserveInitialization(ctx context.Context, r *metav1.Initializ
 	if err := ctx.Err(); err != nil {
 		return nil, useResponseError(v.Header, revision, p.Changed, err)
 	}
-	out := s.initializationResponse(ctx, v)
+	out, err := s.initializationResponse(ctx, v)
+	if err != nil {
+		return nil, err
+	}
 	out.Credentials = &metav1.InitializationCredentials{ReplicaToken: token, InitializerTicket: ticket, TargetHandoff: handoff}
 	return out, nil
 }
@@ -318,7 +329,7 @@ func (s *Service) GetInitialization(ctx context.Context, r *metav1.Initializatio
 	if err != nil {
 		return nil, err
 	}
-	return s.initializationResponse(ctx, v), nil
+	return s.initializationResponse(ctx, v)
 }
 
 func (s *Service) StartInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {
@@ -330,7 +341,7 @@ func (s *Service) StartInitialization(ctx context.Context, r *metav1.Initializat
 	if err != nil {
 		return nil, err
 	}
-	return s.initializationResponse(ctx, v), nil // Only the winning CAS returns Start permission.
+	return s.initializationResponse(ctx, v) // Only the winning CAS returns Start permission.
 }
 
 func (s *Service) FinishInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.VolumeResponse, error) {
@@ -342,5 +353,9 @@ func (s *Service) FinishInitialization(ctx context.Context, r *metav1.Initializa
 	if err != nil {
 		return nil, err
 	}
-	return &metav1.VolumeResponse{Volume: s.volumeResponse(ctx, v)}, nil
+	vol, err := s.volumeResponse(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	return &metav1.VolumeResponse{Volume: vol}, nil
 }

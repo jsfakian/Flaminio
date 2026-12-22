@@ -221,13 +221,6 @@ func TestControllerCreateIdentityConflicts(t *testing.T) {
 	wantCode(t, "replicas conflict", create("pvc-id", map[string]string{"replicas": "2", "failureDomain": "zone"}), codes.AlreadyExists)
 }
 
-// fakeDataplane answers the Node's and the tombstone sweep's data plane: a limit of one.
-type fakeDataplane struct{}
-
-func (fakeDataplane) List(context.Context) (NodeVolumes, error) { return NodeVolumes{Limit: 1}, nil }
-
-func (fakeDataplane) Delete(context.Context, string) error { return nil }
-
 type geometryMetaFake struct {
 	metav1.UnimplementedMetadataServiceServer
 	creates, checks, gets int

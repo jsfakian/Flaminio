@@ -197,11 +197,21 @@ func (l *nodeLifecycle) attachNormal(ctx context.Context, rec ownerRecord) (owne
 			return rec, nil, DeviceIdentity{}, metaError(err)
 		}
 		v, token, handoff = r.GetHeader(), r.GetToken(), r.GetTargetHandoff()
-		if assembled, err := l.meta.GetVolume(ctx, rec.Volume); err != nil {
+		if rec.FirstEpoch == 0 && !validLegacyIncarnation(v.GetLegacyIncarnation()) {
+			return rec, nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "paged attach requires a canonical nonzero legacy incarnation")
+		}
+		assembled, err := l.meta.readPagedVolumePinned(ctx, rec.Volume, v.GetFirstEpoch(), v.GetLegacyIncarnation(), r.GetHeaderRevision(), r.GetReplicaGateRevision())
+		if err != nil {
+			if status.Code(err) == codes.Aborted {
+				return rec, nil, DeviceIdentity{}, status.Error(codes.Aborted, "paged attach page conflict; retry with a fresh attach epoch")
+			}
 			return rec, nil, DeviceIdentity{}, metaError(err)
-		} else if assembled.GetEpoch() != v.GetEpoch() || assembled.GetFirstEpoch() != rec.FirstEpoch {
+		}
+		if assembled.GetEpoch() != v.GetEpoch() || assembled.GetFirstEpoch() != rec.FirstEpoch ||
+			!bytes.Equal(assembled.GetLegacyIncarnation(), v.GetLegacyIncarnation()) {
 			return rec, nil, DeviceIdentity{}, status.Error(codes.Aborted, "paged attach candidate changed before target start")
 		}
+		v.Chunks = assembled.GetChunks()
 	} else {
 		r, err := l.meta.Attach(ctx, &metav1.AttachRequest{Volume: rec.Volume, Node: l.node, OnlyIfTarget: true,
 			UseProfile: metav1.UseProfile(rec.Capability.profile()), TargetNonce: nonce})
@@ -315,7 +325,11 @@ func (l *nodeLifecycle) initialize(ctx context.Context, q lifecycleRequest, rec 
 	if v.GetId() != rec.Volume || v.GetInitialization().GetFirstEpoch() != rec.FirstEpoch {
 		return rec, status.Error(codes.FailedPrecondition, "volume incarnation changed during initialization; quiesced manual recovery is required")
 	}
-	profile, found, err := l.state.profile(rec.Volume, rec.FirstEpoch)
+	lid := ""
+	if rec.LegacyIncarnation != nil {
+		lid = *rec.LegacyIncarnation
+	}
+	profile, found, err := l.state.profile(rec.Volume, rec.FirstEpoch, lid)
 	if err != nil {
 		return rec, l.stateError(err)
 	}
@@ -368,7 +382,11 @@ func (l *nodeLifecycle) format(ctx context.Context, q lifecycleRequest, rec owne
 		return rec, err
 	}
 	defer pin.Close()
-	if err := l.preflight(q, rec.FirstEpoch, &rec); err != nil {
+	lid := ""
+	if rec.LegacyIncarnation != nil {
+		lid = *rec.LegacyIncarnation
+	}
+	if err := l.preflightLID(q, rec.FirstEpoch, lid, &rec); err != nil {
 		return rec, err
 	}
 	insp, err := l.inspect(rec.Path, rec.Kind, false)

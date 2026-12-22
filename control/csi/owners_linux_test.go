@@ -120,7 +120,7 @@ func TestStateStoreAtomicWriteLayoutAndModes(t *testing.T) {
 	if err := st.putProfile(testProfile(progressNone)); err != nil {
 		t.Fatal(err)
 	}
-	if names := dirNames(t, filepath.Join(dir, stateProfilesDir)); len(names) != 1 || names[0] != profileKey("vol-1", 7) {
+	if names := dirNames(t, filepath.Join(dir, stateProfilesDir)); len(names) != 1 || names[0] != profileKey("vol-1", 7, "") {
 		t.Fatalf("profile inventory %v", names)
 	}
 	if names := dirNames(t, dir); len(names) != 2 {
@@ -221,7 +221,7 @@ func TestStateStoreInventoryRefusesUnknownAndUnsafeEntries(t *testing.T) {
 			writePrivate(t, filepath.Join(dir, key), make([]byte, maxOwnerRecordBytes+1), 0600)
 		},
 		"oversized profile": func(t *testing.T, dir string) {
-			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("v", 1)), make([]byte, maxProfileRecordBytes+1), 0600)
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("v", 1, "")), make([]byte, maxProfileRecordBytes+1), 0600)
 		},
 		"owner in profiles": func(t *testing.T, dir string) {
 			writePrivate(t, filepath.Join(dir, stateProfilesDir, key), valid, 0600)
@@ -314,7 +314,7 @@ func TestStateStoreCleanupRemovesOnlyRecognizedTemporaries(t *testing.T) {
 	tmps := []string{
 		filepath.Join(dir, ".tmp-"+key+"-0123456789abcdef0123456789abcdef"),
 		filepath.Join(dir, ".tmp-"+ownerKey("/never")+"-0123456789abcdef0123456789abcdef"),
-		filepath.Join(dir, stateProfilesDir, ".tmp-"+profileKey("vol-1", 7)+"-0123456789abcdef0123456789abcdef"),
+		filepath.Join(dir, stateProfilesDir, ".tmp-"+profileKey("vol-1", 7, "")+"-0123456789abcdef0123456789abcdef"),
 	}
 	for _, tmp := range tmps {
 		writePrivate(t, tmp, []byte("partial {"), 0600)
@@ -328,7 +328,7 @@ func TestStateStoreCleanupRemovesOnlyRecognizedTemporaries(t *testing.T) {
 	if r, found, err := reopened.owner(stage.Path); err != nil || !found || r.Path != stage.Path {
 		t.Fatalf("keyed record not preserved: %v %v", found, err)
 	}
-	if p, found, err := reopened.profile("vol-1", 7); err != nil || !found || p.InitializationProgress != progressNone {
+	if p, found, err := reopened.profile("vol-1", 7, ""); err != nil || !found || p.InitializationProgress != progressNone {
 		t.Fatalf("profile not preserved: %v %v", found, err)
 	}
 	// A temporary appearing while open (another writer) is refused, not adopted.
@@ -433,11 +433,11 @@ func TestStateStoreProfileMonotonicPersistence(t *testing.T) {
 			t.Fatalf("progress moved back to %s", p.InitializationProgress)
 		}
 	}
-	got, found, err := st.profile("vol-1", 7)
+	got, found, err := st.profile("vol-1", 7, "")
 	if err != nil || !found || got.InitializationProgress != progressToolSucceeded || got.Operation != testOperation {
 		t.Fatalf("persisted profile %+v %v %v", got, found, err)
 	}
-	if _, found, err := st.profile("vol-1", 8); found || err != nil {
+	if _, found, err := st.profile("vol-1", 8, ""); found || err != nil {
 		t.Fatalf("other incarnation %v %v", found, err)
 	}
 	if st.records != 1 {
@@ -638,7 +638,7 @@ func TestRootStateStoreUsesBootstrapLockAndRefusesAfterClose(t *testing.T) {
 	if err := st.putProfile(testProfile(progressNone)); err != nil {
 		t.Fatal(err)
 	}
-	for path, mode := range map[string]uint32{filepath.Join(state, ownerKey(stage.Path)): 0600, filepath.Join(state, stateProfilesDir): 0700, filepath.Join(state, stateProfilesDir, profileKey("vol-1", 7)): 0600} {
+	for path, mode := range map[string]uint32{filepath.Join(state, ownerKey(stage.Path)): 0600, filepath.Join(state, stateProfilesDir): 0700, filepath.Join(state, stateProfilesDir, profileKey("vol-1", 7, "")): 0600} {
 		var s unix.Stat_t
 		if err := unix.Lstat(path, &s); err != nil || s.Uid != 0 || s.Mode&07777 != mode {
 			t.Fatalf("root state %s: %+v %v", path, s, err)
@@ -744,7 +744,7 @@ func TestStateStoreCrashPointsRecoverCommittedRecordOnly(t *testing.T) {
 			}
 			sub, key := dir, ownerKey(oldOwner.Path)
 			if c.profile {
-				sub, key = filepath.Join(dir, stateProfilesDir), profileKey("vol-1", 7)
+				sub, key = filepath.Join(dir, stateProfilesDir), profileKey("vol-1", 7, "")
 			}
 			if c.disk.key != nil {
 				writePrivate(t, filepath.Join(sub, key), c.disk.key, 0600)
@@ -761,7 +761,7 @@ func TestStateStoreCrashPointsRecoverCommittedRecordOnly(t *testing.T) {
 				t.Fatalf("temporary survived recovery: %v", err)
 			}
 			if c.profile {
-				p, found, err := st.profile("vol-1", 7)
+				p, found, err := st.profile("vol-1", 7, "")
 				if err != nil || found != (c.want != nil) || found && p.InitializationProgress == progressStarted != bytes.Equal(c.want, newP) {
 					t.Fatalf("profile after recovery %+v %v %v", p, found, err)
 				}
@@ -834,7 +834,7 @@ func TestStateStorePoisonOnEveryFailedMutation(t *testing.T) {
 	if names := dirNames(t, dir); len(names) != 1 {
 		t.Fatalf("failed write left %v", names)
 	}
-	if _, _, err := st.profile("vol-1", 7); !errors.Is(err, errStateUncertain) {
+	if _, _, err := st.profile("vol-1", 7, ""); !errors.Is(err, errStateUncertain) {
 		t.Fatalf("entropy failure did not poison: %v", err)
 	}
 	for name, op := range map[string]func() error{
@@ -857,7 +857,7 @@ func TestStateStorePoisonOnEveryFailedMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A profile-directory commit failure poisons as well.
-	pkey := profileKey("vol-1", 7)
+	pkey := profileKey("vol-1", 7, "")
 	ptmp := filepath.Join(dir, stateProfilesDir, testTmpName(pkey, 5))
 	writePrivate(t, ptmp, []byte("x"), 0600)
 	st.random = bytes.NewReader(bytes.Repeat([]byte{0x55}, 16))
@@ -877,7 +877,7 @@ func TestStateStorePoisonOnEveryFailedMutation(t *testing.T) {
 	if _, err := os.Lstat(ptmp); !os.IsNotExist(err) {
 		t.Fatalf("recovery kept profile temporary: %v", err)
 	}
-	if _, found, err := st.profile("vol-1", 7); found || err != nil {
+	if _, found, err := st.profile("vol-1", 7, ""); found || err != nil {
 		t.Fatalf("failed profile write committed: %v %v", found, err)
 	}
 }
@@ -910,10 +910,10 @@ func TestStateStoreNeverOverwritesCorruptRecords(t *testing.T) {
 	if got := readFileOrNil(t, key); !bytes.Equal(got, corrupt) {
 		t.Fatalf("corrupt owner changed: %q", got)
 	}
-	pkey := filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7))
+	pkey := filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7, ""))
 	pcorrupt := []byte(`{"schema":1}`)
 	writePrivate(t, pkey, pcorrupt, 0600)
-	if _, _, err := st.profile("vol-1", 7); err == nil {
+	if _, _, err := st.profile("vol-1", 7, ""); err == nil {
 		t.Fatal("corrupt profile read")
 	}
 	for _, p := range []incarnationProfile{testProfile(progressNone), testProfile(progressStarted)} {
@@ -1021,7 +1021,7 @@ func TestStateStoreTemporaryBoundSpansBothDirectories(t *testing.T) {
 				tmps = append(tmps, filepath.Join(dir, fmt.Sprintf(".tmp-%s-%032x", ownerKey("/t"), i)))
 			}
 			for i := range c.profiles {
-				tmps = append(tmps, filepath.Join(pdir, fmt.Sprintf(".tmp-%s-%032x", profileKey("v", 1), i)))
+				tmps = append(tmps, filepath.Join(pdir, fmt.Sprintf(".tmp-%s-%032x", profileKey("v", 1, ""), i)))
 			}
 			for _, tmp := range tmps {
 				writePrivate(t, tmp, nil, 0600)
@@ -1058,7 +1058,7 @@ func TestStateStoreRecordBoundCountsOwnersAndProfiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(pdir, profileKey(p.Volume, e)), b, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(pdir, profileKey(p.Volume, e, "")), b, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1141,15 +1141,15 @@ func TestStateStoreInventoryRefusesBadLinksAndProfiles(t *testing.T) {
 		"profile semantic corruption": func(t *testing.T, dir string) {
 			b, _ := encodeProfile(testProfile(progressNone))
 			b = bytes.Replace(b, []byte(`"profile":2`), []byte(`"profile":0`), 1)
-			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7)), b, 0600)
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7, "")), b, 0600)
 		},
 		"profile under another key": func(t *testing.T, dir string) {
 			b, _ := encodeProfile(testProfile(progressNone))
-			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 8)), b, 0600)
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 8, "")), b, 0600)
 		},
 		"profile record in top directory": func(t *testing.T, dir string) {
 			b, _ := encodeProfile(testProfile(progressNone))
-			writePrivate(t, filepath.Join(dir, profileKey("vol-1", 7)), b, 0600)
+			writePrivate(t, filepath.Join(dir, profileKey("vol-1", 7, "")), b, 0600)
 		},
 		"profile subdirectory": func(t *testing.T, dir string) {
 			if err := os.Mkdir(filepath.Join(dir, stateProfilesDir, "sub"), 0700); err != nil {
@@ -1157,7 +1157,7 @@ func TestStateStoreInventoryRefusesBadLinksAndProfiles(t *testing.T) {
 			}
 		},
 		"profile empty record": func(t *testing.T, dir string) {
-			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7)), nil, 0600)
+			writePrivate(t, filepath.Join(dir, stateProfilesDir, profileKey("vol-1", 7, "")), nil, 0600)
 		},
 	}
 	for name, setup := range cases {
@@ -1168,7 +1168,7 @@ func TestStateStoreInventoryRefusesBadLinksAndProfiles(t *testing.T) {
 			}
 			survivors := []string{
 				filepath.Join(dir, testTmpName(ownerKey("/survivor"), 15)),
-				filepath.Join(dir, stateProfilesDir, testTmpName(profileKey("s", 1), 15)),
+				filepath.Join(dir, stateProfilesDir, testTmpName(profileKey("s", 1, ""), 15)),
 			}
 			for _, s := range survivors {
 				writePrivate(t, s, nil, 0600)

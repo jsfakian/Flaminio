@@ -182,20 +182,6 @@ func create(s *Service, id string, chunks uint64, rf, min uint32) (*metav1.Volum
 	return r.GetVolume(), err
 }
 
-func createEarned(t *testing.T, s *Service, id string, chunks uint64, rf, min uint32) (*metav1.Volume, error) {
-	t.Helper()
-	v, err := create(s, id, chunks, rf, min)
-	if err == nil {
-		earnInitialChunks(t, s, id)
-		got, gerr := s.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: id})
-		if gerr != nil {
-			return v, gerr
-		}
-		return got.Volume, nil
-	}
-	return v, err
-}
-
 func TestVolumeLifecycle(t *testing.T) {
 	stores(t, func(t *testing.T, s *Service) {
 		ctx := context.Background()

@@ -119,7 +119,7 @@ func (s *Service) verifyRuntimeKey(ctx context.Context, op string, j *enrollment
 		if err := json.Unmarshal(raw, &item); err != nil {
 			return fmt.Errorf("inventory item")
 		}
-		ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), 2048)
+		ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), 8192)
 		if err != nil {
 			return err
 		}

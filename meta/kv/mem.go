@@ -235,6 +235,9 @@ func (m *Mem) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, er
 			m.removeKey(o.Key)
 		} else {
 			m.putKey(o.Key, o.Value, m.rev)
+			if o.TTL > 0 {
+				m.expires[o.Key] = m.now().Add(o.TTL)
+			}
 		}
 	}
 	return m.rev, true, nil

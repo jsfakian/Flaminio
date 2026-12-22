@@ -8,7 +8,7 @@
 //!
 //! The engine never blocks on the network, and the network never touches the engine's state.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::rc::{Rc, Weak};
@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use flaminio_net::frame::Frame;
-use flaminio_net::session::{self, AcceptedIdentity, Admission, PreReadyQueue, SessionError};
+use flaminio_net::session::{
+    self, AcceptedIdentity, Admission, GrantReservations, PreReadyQueue, SessionError,
+};
 use flaminio_net::token::TokenKey;
 use flaminio_repl::types::StoreId;
 use futures_rustls::rustls::{ClientConfig, ServerConfig};
@@ -109,6 +111,7 @@ pub struct Net {
     cmds: channel::Sender<NetCommand>,
     clock: Arc<ClockDomain>,
     admission: Arc<Admission>,
+    grants: Arc<GrantReservations>,
     store_generation: Arc<AtomicU64>,
     /// Shared so every clone keeps the worker alive; the last drop joins it.
     #[allow(dead_code)] // held for Arc drop → NetWorker::drop → join
@@ -141,6 +144,10 @@ impl Net {
         &self.admission
     }
 
+    pub fn grants(&self) -> &GrantReservations {
+        &self.grants
+    }
+
     pub fn set_store_generation(&self, generation: u64) {
         self.store_generation.store(generation, Ordering::Release);
     }
@@ -154,6 +161,7 @@ impl Net {
                 cmds,
                 clock,
                 admission: Arc::new(Admission::new()),
+                grants: Arc::new(GrantReservations::new()),
                 store_generation: Arc::new(AtomicU64::new(0)),
                 worker: Arc::new(NetWorker {
                     join: Mutex::new(None),
@@ -170,6 +178,7 @@ pub fn spawn(cfg: NetConfig, sink: Sink) -> std::io::Result<Net> {
     let cancellation = cfg.clock.subscribe();
     let clock = cfg.clock.clone();
     let admission = Arc::new(Admission::new());
+    let grants = Arc::new(GrantReservations::new());
     let store_generation = cfg.store_generation.clone();
     let admission_worker = admission.clone();
     let store_generation_worker = store_generation.clone();
@@ -278,6 +287,7 @@ pub fn spawn(cfg: NetConfig, sink: Sink) -> std::io::Result<Net> {
         cmds,
         clock,
         admission,
+        grants,
         store_generation,
         worker: Arc::new(NetWorker {
             join: Mutex::new(Some(join)),
@@ -367,25 +377,42 @@ async fn serve_conn(
     identity: AcceptIdentity,
 ) -> Result<(), SessionError> {
     let generation = identity.store_generation.load(Ordering::Acquire);
-    let accepted = async {
-        session::accept_identity(
-            io,
-            acceptor,
-            trust_domain,
+    let tls = async { session::accept_identity_tls(io, acceptor, trust_domain).await };
+    let tls_timed = async {
+        smol::Timer::after(session::TLS_DEADLINE).await;
+        Err(SessionError::Refused("identity TLS deadline".into()))
+    };
+    let (mut stream, peer_node) = match futures_lite::future::or(tls, tls_timed).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            identity.admission.end_prehello(None);
+            return Err(e);
+        }
+    };
+    if identity.admission.charge_prehello_peer(&peer_node).is_err() {
+        identity.admission.end_prehello(None);
+        return Err(SessionError::Refused(
+            "too many pre-Hello connections from this peer".into(),
+        ));
+    }
+    let hello = async {
+        session::finish_accept_identity(
+            &mut stream,
             key,
             &identity.local_node,
             identity.opened_store,
             generation,
+            peer_node.clone(),
         )
         .await
     };
-    let timed = async {
-        smol::Timer::after(session::TLS_DEADLINE + session::HELLO_DEADLINE).await;
+    let hello_timed = async {
+        smol::Timer::after(session::HELLO_DEADLINE).await;
         Err(SessionError::Refused("identity Hello deadline".into()))
     };
-    let hello = futures_lite::future::or(accepted, timed).await;
-    identity.admission.end_prehello(None);
-    let (accepted, stream) = hello?;
+    let accepted = futures_lite::future::or(hello, hello_timed).await;
+    identity.admission.end_prehello(Some(&peer_node));
+    let accepted = accepted?;
     require_admission(&observer)?;
     if identity
         .admission
@@ -412,6 +439,11 @@ async fn serve_conn(
     let mut writer = session::Conn::identity(writer);
     // Replies go out in the order the engine produced them. Whichever direction ends first
     // ends the connection.
+    let pending = Rc::new(Cell::new(true));
+    let pending_out = pending.clone();
+    let admission_out = identity.admission.clone();
+    let peer_out = peer.clone();
+    let volume_out = volume.clone();
     let out = async {
         let mut ready = false;
         let mut pre = PreReadyQueue::new();
@@ -426,6 +458,9 @@ async fn serve_conn(
                             return Err(SessionError::Refused("pre-Ready queue is full".into()));
                         }
                         ready = becomes_ready;
+                        if becomes_ready && pending_out.replace(false) {
+                            admission_out.end_pending(&peer_out, &volume_out);
+                        }
                     }
                     writer.send(&f).await?;
                 }
@@ -449,7 +484,9 @@ async fn serve_conn(
         }
     };
     let result = futures_lite::future::or(inp, out).await;
-    identity.admission.end_pending(&peer, &volume);
+    if pending.get() {
+        identity.admission.end_pending(&peer, &volume);
+    }
     sink(NetEvent::Closed { conn });
     match result {
         Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
@@ -473,22 +510,20 @@ async fn outgoing_session(
         let connect = async {
             let io = smol::Async::<TcpStream>::connect(addr).await?;
             let _ = io.get_ref().set_nodelay(true);
-            session::connect_identity(
-                io,
-                &connector,
-                addr.ip(),
-                &trust_domain,
-                &node,
-                &hello,
-                || admit(&observer),
-            )
-            .await
+            session::connect_identity_tls(io, &connector, addr.ip(), &trust_domain, &node).await
         };
-        let timed = async {
-            smol::Timer::after(session::TLS_DEADLINE + session::HELLO_DEADLINE).await;
+        let tls_timed = async {
+            smol::Timer::after(session::TLS_DEADLINE).await;
+            Err(SessionError::Refused("identity TLS deadline".into()))
+        };
+        let mut conn = futures_lite::future::or(connect, tls_timed).await?;
+        let hello_send =
+            session::finish_connect_identity(&mut conn, &hello, &node, || admit(&observer));
+        let hello_timed = async {
+            smol::Timer::after(session::HELLO_DEADLINE).await;
             Err(SessionError::Refused("identity Hello deadline".into()))
         };
-        let conn = futures_lite::future::or(connect, timed).await?;
+        futures_lite::future::or(hello_send, hello_timed).await?;
         let (reader, writer) = futures_lite::io::split(conn.into_inner());
         let mut reader = session::Conn::identity(reader);
         let mut writer = session::Conn::identity(writer);

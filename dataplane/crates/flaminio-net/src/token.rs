@@ -85,7 +85,7 @@ impl TokenKey {
     /// Checks the signature and decodes the claims. The epoch and node are for the caller to
     /// check: they depend on replica state and on the peer's certificate.
     pub fn verify(&self, tok: &[u8]) -> Result<Claims, TokenError> {
-        if tok.len() > MAX_LEN_V3 || tok.len() < SIG {
+        if tok.len() > MAX_LEN || tok.len() < SIG {
             return Err(TokenError::Invalid);
         }
         let (body, sig) = tok.split_at(tok.len() - SIG);
@@ -125,7 +125,7 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         return Err(TokenError::Invalid);
     }
     let version = take(1)?[0];
-    if version != 1 && version != 2 && version != 3 {
+    if version != 1 && version != 2 {
         return Err(TokenError::Invalid);
     }
     let n = u16::from_be_bytes(take(2)?.try_into().expect("2")) as usize;
@@ -139,19 +139,10 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         .to_string();
     let issued_at = i64::from_be_bytes(take(8)?.try_into().expect("8"));
     let mut first_epoch = 0;
-    let mut legacy_incarnation = [0; 16];
+    let legacy_incarnation = [0; 16];
     if version == 2 {
         first_epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
         if first_epoch == 0 || first_epoch >= epoch {
-            return Err(TokenError::Invalid);
-        }
-    } else if version == 3 {
-        first_epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
-        if first_epoch != 0 {
-            return Err(TokenError::Invalid);
-        }
-        legacy_incarnation.copy_from_slice(take(16)?);
-        if legacy_incarnation == [0; 16] {
             return Err(TokenError::Invalid);
         }
     }
@@ -342,6 +333,14 @@ mod tests {
             body(3, "pvc-0b1c", epoch, "fl-b", 1791500000, Some(first)),
         );
         assert_eq!(key.verify(&tok), Err(TokenError::Invalid));
+        let mut v3 = body(3, "pvc-0b1c", epoch, "fl-b", 1791500000, Some(0));
+        v3.extend_from_slice(&[9; 16]);
+        let v3 = signed(&kp, v3);
+        assert_eq!(key.verify(&v3), Err(TokenError::Invalid));
+        let claims = key.verify_identity(&v3).unwrap();
+        assert_eq!(claims.version, 3);
+        assert_eq!(claims.first_epoch, 0);
+        assert_eq!(claims.legacy_incarnation, [9; 16]);
     }
 
     #[test]

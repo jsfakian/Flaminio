@@ -71,10 +71,7 @@ func (s *Service) grants() *grantTable {
 	return s.grantTable
 }
 
-func (s *Service) expireGrants() {
-	t := s.grants()
-	t.mu.Lock()
-	defer t.mu.Unlock()
+func (s *Service) expireGrantsLocked(t *grantTable) {
 	now := time.Now()
 	for id, g := range t.records {
 		if now.After(g.deadline) {
@@ -83,6 +80,13 @@ func (s *Service) expireGrants() {
 			delete(t.records, id)
 		}
 	}
+}
+
+func (s *Service) expireGrants() {
+	t := s.grants()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s.expireGrantsLocked(t)
 }
 
 func (s *Service) OpenReplicaGrant(ctx context.Context, r *metav1.OpenReplicaGrantRequest) (*metav1.OpenReplicaGrantResponse, error) {
@@ -246,13 +250,10 @@ func (s *Service) OpenReplicaGrant(ctx context.Context, r *metav1.OpenReplicaGra
 	return &metav1.OpenReplicaGrantResponse{Grant: id[:], Cursor: 0, RequestDigest: digest[:], ExpiresInMs: uint32(grantTTL / time.Millisecond)}, nil
 }
 
-func (s *Service) lookupGrant(grant []byte, caller string) (*grantRecord, error) {
+func (s *Service) lookupGrantLocked(t *grantTable, grant []byte, caller string) (*grantRecord, error) {
 	if len(grant) != 32 {
 		return nil, status.Error(codes.InvalidArgument, "grant id")
 	}
-	t := s.grants()
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	g, ok := t.records[hex.EncodeToString(grant)]
 	if !ok || time.Now().After(g.deadline) {
 		return nil, status.Error(codes.Aborted, "unknown or expired grant")
@@ -271,14 +272,14 @@ func grantCaller(ctx context.Context) string {
 }
 
 func (s *Service) ReadReplicaGrantPage(ctx context.Context, r *metav1.ReadReplicaGrantPageRequest) (*metav1.ReadReplicaGrantPageResponse, error) {
-	s.expireGrants()
-	g, err := s.lookupGrant(r.GetGrant(), grantCaller(ctx))
-	if err != nil {
-		return nil, err
-	}
 	t := s.grants()
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	s.expireGrantsLocked(t)
+	g, err := s.lookupGrantLocked(t, r.GetGrant(), grantCaller(ctx))
+	if err != nil {
+		return nil, err
+	}
 	if r.GetCursor() == g.prevCursor && g.prevPage != nil && r.GetCursor() != g.offset {
 		return proto.Clone(g.prevPage).(*metav1.ReadReplicaGrantPageResponse), nil
 	}
@@ -305,6 +306,9 @@ func (s *Service) ReadReplicaGrantPage(ctx context.Context, r *metav1.ReadReplic
 		c, err := domain.DecodeIdentityChunk(ce.Value, h.Replicas)
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
+		}
+		if c.IdentityState == domain.IdentityStateQuarantined {
+			return nil, status.Error(codes.FailedPrecondition, "chunk is quarantined")
 		}
 		row, err := assignmentFor(h, c, idx, ref)
 		if err != nil {
@@ -376,8 +380,11 @@ func assignmentFor(h domain.IdentityHeader, c domain.IdentityChunk, chunk uint32
 }
 
 func (s *Service) FinishReplicaGrant(ctx context.Context, r *metav1.FinishReplicaGrantRequest) (*metav1.FinishReplicaGrantResponse, error) {
-	s.expireGrants()
-	g, err := s.lookupGrant(r.GetGrant(), grantCaller(ctx))
+	t := s.grants()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s.expireGrantsLocked(t)
+	g, err := s.lookupGrantLocked(t, r.GetGrant(), grantCaller(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -445,14 +452,21 @@ func (s *Service) CompleteInitialReplicas(ctx context.Context, r *metav1.Complet
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	g, err := s.lookupGrant(r.GetGrant(), grantCaller(ctx))
+	t := s.grants()
+	t.mu.Lock()
+	s.expireGrantsLocked(t)
+	g, err := s.lookupGrantLocked(t, r.GetGrant(), grantCaller(ctx))
 	if err != nil {
+		t.mu.Unlock()
 		return nil, err
 	}
 	if g.finished == nil || g.volume != r.GetVolume() || g.firstEpoch != r.GetFirstEpoch() || g.epoch != r.GetEpoch() ||
 		g.node != ref.Node || g.uuid != ref.DeviceUUID || g.generation != r.GetStoreGeneration() {
+		t.mu.Unlock()
 		return nil, status.Error(codes.Aborted, "completion grant mismatch")
 	}
+	grantRows := append([]*metav1.SessionAssignment(nil), g.rows...)
+	t.mu.Unlock()
 	uuid, err := domain.StoreUUIDBytes(ref.DeviceUUID)
 	if err != nil {
 		return nil, errStatus(err)
@@ -470,7 +484,7 @@ func (s *Service) CompleteInitialReplicas(ctx context.Context, r *metav1.Complet
 			return nil, status.Error(codes.FailedPrecondition, "durable evidence")
 		}
 		found := false
-		for _, a := range g.rows {
+		for _, a := range grantRows {
 			if a.GetChunk() == row.GetChunk() && a.GetRole() == metav1.Role_ROLE_INITIAL {
 				found = true
 				break

@@ -557,11 +557,20 @@ impl<D: BlockDevice> ReplicaService<D> {
         let Some(attempt) = self.attempts.get_mut(&id) else {
             return Vec::new();
         };
-        attempt.boot.cancel(id, reason)
+        let actions = attempt.boot.cancel(id, reason);
+        self.attempts.remove(&id);
+        actions
     }
 
     pub fn hello_attempt(&self, id: BootstrapId) -> Option<&HelloAttempt> {
         self.attempts.get(&id)
+    }
+
+    /// Uninstalls a Ready session that admission refused after the core installed it.
+    pub fn drop_session(&mut self, session: SessionRef) {
+        if self.core.session_identity(session.vol) == Some(session.core()) {
+            self.core.drop_session(session.vol);
+        }
     }
 
     pub fn take_ready(
@@ -828,11 +837,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         if self.store_generation == 0 {
             self.store_generation = 1;
         }
-        let first = if a.claims.first_epoch == 0 {
-            1
-        } else {
-            a.claims.first_epoch
-        };
+        let first = a.claims.first_epoch;
         let fence = self.volume_fence(&a.claims.volume);
         if fence > a.epoch && !flaminio_repl::replica::permanently_fenced(fence) {
             let uuid = volume_uuid(&a.claims.volume);
@@ -843,7 +848,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                     store: self.store_id,
                     store_generation: self.store_generation,
                     first_epoch: first,
-                    legacy_incarnation: [0; 16],
+                    legacy_incarnation: a.claims.legacy_incarnation,
                     epoch: a.epoch,
                     session: a.session,
                     bootstrap: BootstrapId {
@@ -889,7 +894,7 @@ impl<D: BlockDevice> ReplicaService<D> {
             &chunks,
             a.epoch,
             first,
-            [0; 16],
+            a.claims.legacy_incarnation,
             &a.peer_node,
             &[],
         )?;
@@ -1208,9 +1213,10 @@ pub fn assignment_from_pb(
     } else if !row.root_set_digest.is_empty() {
         return Err("root digest".into());
     }
-    if let Some(r) = &row.r#ref
-        && parse_uuid(&r.device_uuid) != Some(store)
-    {
+    let Some(r) = &row.r#ref else {
+        return Err("grant ref".into());
+    };
+    if !canonical_uuid(&r.device_uuid) || parse_uuid(&r.device_uuid) != Some(store) {
         return Err("grant ref".into());
     }
     Ok(SessionAssignment {
@@ -1223,6 +1229,18 @@ pub fn assignment_from_pb(
         root_set_digest: root,
         pending_initial_count: row.pending_initial_count,
     })
+}
+
+fn canonical_uuid(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter().enumerate().all(|(i, c)| {
+            matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit() && !c.is_ascii_uppercase()
+        })
 }
 
 pub fn parse_uuid(text: &str) -> Option<StoreId> {
