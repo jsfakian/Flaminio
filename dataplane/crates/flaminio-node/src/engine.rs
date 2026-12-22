@@ -7922,6 +7922,14 @@ mod metadata_tests {
         row.move_kind = pb::MoveKind::Replacement as i32;
         row.move_operation = vec![7; 16];
         f.engine.meta_waits.insert(
+            9_001,
+            MetaWait::RefreshPage {
+                volume: "v".into(),
+                generation: 1,
+                sm_req: 0,
+            },
+        );
+        f.engine.meta_waits.insert(
             9_000,
             MetaWait::Replace {
                 volume: "v".into(),
@@ -7938,6 +7946,9 @@ mod metadata_tests {
             }),
         );
         assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
+        // The refresh in flight is kept: a run of replacements must not hold off every one.
+        assert!(f.engine.meta_waits.contains_key(&REFRESH));
+        assert!(f.engine.meta_waits.contains_key(&9_001), "paged refresh");
         // A refused ISR change answers with the rows it read.
         f.answer(
             ISR,
@@ -7959,6 +7970,26 @@ mod metadata_tests {
         let rt = f.engine.targets.get_mut("v").unwrap();
         rt.merge_chunk(0, &done);
         assert_eq!(rt.identity_chunks[0], done);
+    }
+
+    #[test]
+    fn row_read_before_a_move_does_not_undo_it() {
+        let mut f = Fixture::new(1);
+        let older = f.volume.chunks[0].clone();
+        let mut row = older.clone();
+        row.moving_from = "fl-b".into();
+        row.moving_to = "fl-a".into();
+        row.move_kind = pb::MoveKind::Move as i32;
+        row.move_operation = vec![7; 16];
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        rt.identity = true;
+        rt.identity_chunks = f.volume.chunks.clone();
+        rt.merge_chunk(0, &row);
+        let moving = rt.view.chunks[0].moving;
+        assert!(moving.is_some());
+        rt.merge_chunk(0, &older);
+        assert_eq!(rt.view.chunks[0].moving, moving);
+        assert_eq!(rt.identity_chunks[0], row);
     }
 
     #[test]

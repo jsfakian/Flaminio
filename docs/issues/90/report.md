@@ -260,3 +260,13 @@ test that fails without the fix:
 - **R4-D-3 Low:** four of the places that close a local session had no test.
 
 Nit kept: a new lease whose transaction loses its compare on the first attempt also waits to expire.
+
+### Round 5
+
+Reviewed `d6a1b8e..c9848f0`: security clear; code correctness (medium) needs_fix. R4-D-1 and
+R4-D-3 were confirmed fixed, R4-D-2 in code only:
+
+- **R5-D-1 Low:** nothing tested that a refresh in flight survives a replacement, though round 4
+  says so. Fixed with a test, unreviewed: the loop stops after this round.
+
+Nit fixed: the rule of R4-D-1 is tested for ordinary moves too.
