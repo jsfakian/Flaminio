@@ -425,8 +425,19 @@ func CheckIdentityMove(ch *IdentityChunk, from, to ReplicaRef) bool {
 	if from.Validate() != nil || to.Validate() != nil || from.Node == to.Node {
 		return false
 	}
+	// The drop that ends the move releases its source, so there must be room for it.
 	return containsRef(ch.ReplicaRefs, from) && !nodeOfRefs(ch.ReplicaRefs, to.Node) &&
-		!containsRef(ch.ReleasedRefs, to)
+		!containsRef(ch.ReleasedRefs, to) && len(ch.ReleasedRefs) < MaxReleasedRefs
+}
+
+// ConfirmRelease removes a release whose copy its store has deleted. It reports whether the chunk
+// named one.
+func ConfirmRelease(ch *IdentityChunk, ref ReplicaRef) bool {
+	if ch == nil || ch.quarantined() || !containsRef(ch.ReleasedRefs, ref) {
+		return false
+	}
+	ch.ReleasedRefs = slices.DeleteFunc(slices.Clone(ch.ReleasedRefs), func(r ReplicaRef) bool { return refEqual(r, ref) })
+	return true
 }
 
 // ApplyIdentityMove records a move CheckIdentityMove accepted.
@@ -466,6 +477,9 @@ func CheckReplace(h *IdentityHeader, ch *IdentityChunk, oldRef, newRef ReplicaRe
 	}
 	if containsRef(ch.ReplicaRefs, newRef) || containsRef(ch.ReleasedRefs, newRef) {
 		return fmt.Errorf("%w: conflicting new ref", ErrPrecondition)
+	}
+	if len(ch.ReleasedRefs) >= MaxReleasedRefs {
+		return fmt.Errorf("%w: %d earlier copies not yet deleted", ErrPrecondition, len(ch.ReleasedRefs))
 	}
 	if uint32(len(ch.ISRRefs)) < h.MinISR {
 		return fmt.Errorf("%w: no surviving ISR", ErrPrecondition)

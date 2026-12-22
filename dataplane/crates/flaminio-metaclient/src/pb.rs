@@ -734,3 +734,62 @@ pub struct ConfirmDeletionRequest {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ConfirmDeletionResponse {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ChunkRelease {
+    #[prost(uint32, tag = "1")]
+    pub chunk: u32,
+    #[prost(int64, tag = "2")]
+    pub revision: i64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct VolumeReleases {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(message, repeated, tag = "2")]
+    pub chunks: Vec<ChunkRelease>,
+    #[prost(uint64, tag = "3")]
+    pub first_epoch: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    pub legacy_incarnation: Vec<u8>,
+    #[prost(uint64, tag = "9")]
+    pub epoch: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListReleasesRequest {
+    #[prost(message, optional, tag = "20")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "21")]
+    pub observed_store_generation: u64,
+    #[prost(string, tag = "22")]
+    pub cursor: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListReleasesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub volumes: Vec<VolumeReleases>,
+    #[prost(string, tag = "2")]
+    pub next_cursor: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConfirmReleaseRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(message, repeated, tag = "3")]
+    pub chunks: Vec<ChunkRelease>,
+    #[prost(message, optional, tag = "20")]
+    pub r#ref: Option<ReplicaRef>,
+    #[prost(uint64, tag = "21")]
+    pub first_epoch: u64,
+    #[prost(uint64, tag = "22")]
+    pub observed_store_generation: u64,
+    #[prost(bytes = "vec", tag = "25")]
+    pub legacy_incarnation: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ConfirmReleaseResponse {}

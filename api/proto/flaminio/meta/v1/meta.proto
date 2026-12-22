@@ -54,6 +54,12 @@ service MetadataService {
   // listed node has confirmed, the tombstone is removed. Caller: that node's data plane, or an
   // administrator.
   rpc ConfirmDeletion(ConfirmDeletionRequest) returns (ConfirmDeletionResponse);
+  // Copies that a move or a store replacement left on this node's store. Caller: that node's
+  // data plane, or an administrator.
+  rpc ListReleases(ListReleasesRequest) returns (ListReleasesResponse);
+  // Confirms that this node has deleted the listed copies, at the revisions listed: all or none.
+  // Until then the chunk cannot move back to the store. Caller: that node's data plane.
+  rpc ConfirmRelease(ConfirmReleaseRequest) returns (ConfirmReleaseResponse);
 
   // Makes a node the volume's target under a new epoch, and issues its capability token.
   // Caller: an administrator (the CSI controller, the failover controller); or, with
@@ -390,6 +396,46 @@ message ConfirmDeletionRequest {
 }
 
 message ConfirmDeletionResponse {}
+
+message ChunkRelease {
+  uint32 chunk = 1;
+  // The chunk record's revision when it was listed.
+  int64 revision = 2;
+}
+
+message VolumeReleases {
+  string volume = 1;
+  repeated ChunkRelease chunks = 2;
+  uint64 first_epoch = 3;
+  bytes legacy_incarnation = 8;
+  // The volume's epoch when it was listed: a copy fenced above it is kept.
+  uint64 epoch = 9;
+}
+
+message ListReleasesRequest {
+  ReplicaRef ref = 20;
+  uint64 observed_store_generation = 21;
+  // Continues after the previous page's next_cursor.
+  string cursor = 22;
+}
+
+message ListReleasesResponse {
+  repeated VolumeReleases volumes = 1;
+  // Empty when the sweep is complete. A page may list nothing and still continue.
+  string next_cursor = 2;
+}
+
+message ConfirmReleaseRequest {
+  string volume = 1;
+  // 1 to 64, each named once.
+  repeated ChunkRelease chunks = 3;
+  ReplicaRef ref = 20;
+  uint64 first_epoch = 21;
+  uint64 observed_store_generation = 22;
+  bytes legacy_incarnation = 25;
+}
+
+message ConfirmReleaseResponse {}
 
 message AttachRequest {
   string volume = 1;

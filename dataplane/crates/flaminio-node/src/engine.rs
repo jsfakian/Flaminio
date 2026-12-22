@@ -40,6 +40,7 @@ use flaminio_repl::geometry::{self, Geometry};
 use flaminio_repl::initialization::{Profile, valid_operation};
 use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
+use flaminio_repl::release::Listed;
 use flaminio_repl::target::{FastRead, Op, OpResult, Output as TOut, Target};
 use flaminio_repl::types::{Block, NodeId, Role, Timing};
 use flaminio_store::BlockDevice;
@@ -1294,6 +1295,10 @@ enum MetaWait {
     },
     ListTombstones,
     ConfirmDeletion,
+    ListReleases {
+        sessions: u64,
+    },
+    ConfirmRelease,
     Replace {
         volume: String,
         generation: u64,
@@ -1422,6 +1427,11 @@ pub struct Engine<D: BlockDevice> {
     next_tombstone: Instant,
     tombstone_cursor: Vec<u8>,
     tombstone_busy: bool,
+    next_release: Instant,
+    release_cursor: String,
+    release_busy: bool,
+    /// Deletions of released copies to confirm, one call at a time.
+    release_confirms: std::collections::VecDeque<pb::ConfirmReleaseRequest>,
     /// Whether the metadata service has this node's registration.
     registration: Registration,
     /// Successful registrations so far: a heartbeat's NotFound counts only if no registration
@@ -1440,6 +1450,8 @@ struct Deleting {
 }
 
 const TOMBSTONE_SWEEP: Duration = Duration::from_secs(5);
+/// A sweep reads every chunk record, in pages: rarer than the tombstones', which are indexed.
+const RELEASE_SWEEP: Duration = Duration::from_secs(30);
 
 // 16,384 chunks (4 TiB at 256 MiB/chunk) take 64 deletion commits at the default
 // journal budget. Each turn releases the engine between commits; disk timing is qualified
@@ -1511,6 +1523,10 @@ impl<D: BlockDevice> Engine<D> {
             next_tombstone: now,
             tombstone_cursor: Vec::new(),
             tombstone_busy: false,
+            next_release: now,
+            release_cursor: String::new(),
+            release_busy: false,
+            release_confirms: std::collections::VecDeque::new(),
             deaf_until: None,
             registration: Registration::Needed,
             registrations: 0,
@@ -2094,6 +2110,7 @@ impl<D: BlockDevice> Engine<D> {
         self.flush_local(now);
         self.delete_turn(now);
         self.tombstone_turn(now);
+        self.release_turn(now);
         self.fail_store_targets();
     }
 
@@ -2165,6 +2182,87 @@ impl<D: BlockDevice> Engine<D> {
             }),
             MetaWait::ListTombstones,
         );
+    }
+
+    /// Lists the copies released on this store, a page at a time (`flaminio_repl::release`).
+    fn release_turn(&mut self, now: Instant) {
+        if self.release_busy
+            || self.deleting.is_some()
+            || now < self.next_release
+            || self.service.store_generation() == 0
+        {
+            return;
+        }
+        self.next_release = now + RELEASE_SWEEP;
+        self.release_busy = true;
+        self.meta_call(
+            Call::ListReleases(pb::ListReleasesRequest {
+                r#ref: Some(self.own_ref()),
+                observed_store_generation: self.service.store_generation(),
+                cursor: self.release_cursor.clone(),
+            }),
+            MetaWait::ListReleases {
+                sessions: self.service.sessions_started(),
+            },
+        );
+    }
+
+    fn own_ref(&self) -> pb::ReplicaRef {
+        pb::ReplicaRef {
+            node: self.cfg.node.clone(),
+            device_uuid: self.service.store_uuid(),
+        }
+    }
+
+    /// Deletes a page's released copies, then confirms them.
+    fn delete_releases(&mut self, now: Instant, page: pb::ListReleasesResponse, sessions: u64) {
+        // An empty cursor ends the sweep.
+        if !page.next_cursor.is_empty() && page.next_cursor != self.release_cursor {
+            self.next_release = now;
+        }
+        self.release_cursor = page.next_cursor;
+        for v in page.volumes {
+            if v.chunks.is_empty() || self.pending_delete.contains(&v.volume) {
+                continue;
+            }
+            self.settle_local(now);
+            if !self.admit() {
+                return;
+            }
+            let chunks: Vec<u32> = v.chunks.iter().map(|c| c.chunk).collect();
+            let listed = Listed {
+                epoch: v.epoch,
+                sessions,
+            };
+            match self.service.delete_released(&v.volume, &chunks, listed) {
+                Ok(n) => {
+                    eprintln!(
+                        "flaminio-node: {}: {n} released chunks deleted, {} absent",
+                        v.volume,
+                        chunks.len() - n
+                    );
+                    self.release_confirms.push_back(pb::ConfirmReleaseRequest {
+                        volume: v.volume,
+                        chunks: v.chunks,
+                        r#ref: Some(self.own_ref()),
+                        first_epoch: v.first_epoch,
+                        observed_store_generation: self.service.store_generation(),
+                        legacy_incarnation: v.legacy_incarnation,
+                    });
+                }
+                Err(why) => {
+                    eprintln!("flaminio-node: {}: released chunks: {why}", v.volume);
+                }
+            }
+        }
+        self.confirm_next_release();
+    }
+
+    fn confirm_next_release(&mut self) {
+        if let Some(r) = self.release_confirms.pop_front() {
+            self.release_busy = true;
+            self.meta_call(Call::ConfirmRelease(r), MetaWait::ConfirmRelease);
+        }
     }
 
     fn confirm_tombstone(&mut self, tombstone: pb::Tombstone) {
@@ -3580,6 +3678,24 @@ impl<D: BlockDevice> Engine<D> {
                     }
                     _ => self.tombstone_cursor.clear(),
                 }
+            }
+            MetaWait::ListReleases { sessions } => {
+                self.release_busy = false;
+                match answer {
+                    Answer::ListReleases(page) => self.delete_releases(now, page, sessions),
+                    Answer::Failed { code, message } => {
+                        eprintln!("flaminio-node: release list failed: {code:?}: {message}");
+                        self.release_cursor.clear();
+                    }
+                    _ => self.release_cursor.clear(),
+                }
+            }
+            MetaWait::ConfirmRelease => {
+                self.release_busy = false;
+                if let Answer::Failed { code, message } = answer {
+                    eprintln!("flaminio-node: release confirm failed: {code:?}: {message}");
+                }
+                self.confirm_next_release();
             }
             MetaWait::ConfirmDeletion => {
                 self.tombstone_busy = false;
@@ -8000,6 +8116,143 @@ mod metadata_tests {
         rt.merge_chunk(0, &older);
         assert_eq!(rt.view.chunks[0].moving, moving);
         assert_eq!(rt.identity_chunks[0], row);
+    }
+
+    /// Volume "w", with chunks 0 to 2 held here for a session of fl-b.
+    fn hold_w(f: &mut Fixture, session: u64, epoch: u64) {
+        f.engine
+            .service
+            .hello(&Accepted {
+                peer_node: "fl-b".into(),
+                req: 1,
+                epoch,
+                session,
+                claims: Claims {
+                    volume: "w".into(),
+                    epoch,
+                    node: "fl-b".into(),
+                    issued_at: 0,
+                    first_epoch: 1,
+                    legacy_incarnation: [0; 16],
+                },
+                size: 4 << 20,
+                chunk_size: 1 << 20,
+                chunks: vec![0, 1, 2],
+            })
+            .unwrap();
+    }
+
+    /// Starts a sweep, and returns its listing call.
+    fn ask_releases(f: &mut Fixture) -> u64 {
+        f.engine.next_release = Instant::now();
+        f.engine.release_turn(Instant::now());
+        waiting(f, |w| matches!(w, MetaWait::ListReleases { .. })).expect("no listing asked for")
+    }
+
+    fn waiting(f: &Fixture, is: impl Fn(&MetaWait) -> bool) -> Option<u64> {
+        f.engine
+            .meta_waits
+            .iter()
+            .find_map(|(&id, w)| is(w).then_some(id))
+    }
+
+    fn released(volume: &str, chunks: &[u32]) -> pb::VolumeReleases {
+        pb::VolumeReleases {
+            volume: volume.into(),
+            chunks: chunks
+                .iter()
+                .map(|&chunk| pb::ChunkRelease { chunk, revision: 5 })
+                .collect(),
+            first_epoch: 1,
+            epoch: 7,
+            ..Default::default()
+        }
+    }
+
+    fn held_w(f: &Fixture) -> Vec<u64> {
+        let mut held: Vec<u64> = (f.engine.service.store().chunks().iter())
+            .map(|c| c.key.index)
+            .collect();
+        held.sort_unstable();
+        held
+    }
+
+    #[test]
+    fn released_chunks_are_deleted_then_confirmed() {
+        let mut f = Fixture::new(1);
+        hold_w(&mut f, 1, 7);
+        let id = ask_releases(&mut f);
+        // Chunk 3 is already absent; x has nothing here at all.
+        f.answer(
+            id,
+            Answer::ListReleases(pb::ListReleasesResponse {
+                volumes: vec![released("w", &[1, 3]), released("x", &[0])],
+                next_cursor: "more".into(),
+            }),
+        );
+        assert_eq!(held_w(&f), [0, 2], "only the released chunk goes");
+        assert_eq!(
+            f.engine.service.volume_fence("w"),
+            7,
+            "the others stay fenced"
+        );
+        // One confirmation at a time, and no other listing meanwhile.
+        let is_confirm = |w: &MetaWait| matches!(w, MetaWait::ConfirmRelease);
+        for left in [1, 0] {
+            assert_eq!(f.engine.release_confirms.len(), left);
+            f.engine.release_turn(Instant::now());
+            assert!(waiting(&f, |w| matches!(w, MetaWait::ListReleases { .. })).is_none());
+            let id = waiting(&f, is_confirm).expect("no confirmation");
+            f.answer(id, Answer::ConfirmRelease(pb::ConfirmReleaseResponse {}));
+        }
+        assert!(waiting(&f, is_confirm).is_none());
+        // The next page follows at once.
+        f.engine.release_turn(Instant::now());
+        assert!(waiting(&f, |w| matches!(w, MetaWait::ListReleases { .. })).is_some());
+        assert_eq!(f.engine.release_cursor, "more");
+    }
+
+    #[test]
+    fn released_chunks_are_kept_unless_the_listing_still_holds() {
+        type Then = fn(&mut Fixture);
+        let cases: [(&str, Then); 3] = [
+            ("a session since the listing", |f| hold_w(f, 2, 7)),
+            ("a newer epoch", |f| hold_w(f, 1, 8)),
+            ("a failed deletion", |f| {
+                f.engine.service.delete_fault =
+                    Some(flaminio_store::StoreError::OutOfSpace("metadata page pool"));
+            }),
+        ];
+        for (name, then) in cases {
+            let mut f = Fixture::new(1);
+            hold_w(&mut f, 1, 7);
+            let id = ask_releases(&mut f);
+            then(&mut f);
+            f.answer(
+                id,
+                Answer::ListReleases(pb::ListReleasesResponse {
+                    volumes: vec![released("w", &[1])],
+                    next_cursor: String::new(),
+                }),
+            );
+            assert_eq!(held_w(&f), [0, 1, 2], "{name}");
+            assert!(
+                waiting(&f, |w| matches!(w, MetaWait::ConfirmRelease)).is_none(),
+                "{name}: confirmed a copy that is still here"
+            );
+            // The next sweep lists it again, and deletes it.
+            let id = ask_releases(&mut f);
+            let mut again = released("w", &[1]);
+            again.epoch = 8;
+            f.answer(
+                id,
+                Answer::ListReleases(pb::ListReleasesResponse {
+                    volumes: vec![again],
+                    next_cursor: String::new(),
+                }),
+            );
+            assert_eq!(held_w(&f), [0, 2], "{name}, next sweep");
+        }
     }
 
     #[test]

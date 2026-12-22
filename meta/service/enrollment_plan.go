@@ -726,6 +726,7 @@ func (s *Service) planSchema3Tombstone(item storedInventoryItem, e kv.Entry, qua
 	}
 	if quarantine {
 		root.IdentityState = domain.IdentityStateQuarantined
+		root.Quarantine = domain.TombstoneQuarantineEnrollment
 		rb, err := domain.EncodeTombstoneRoot(root)
 		if err != nil {
 			return nil, err
@@ -781,6 +782,7 @@ func (s *Service) planLegacyProjection(ctx context.Context, op string, item stor
 		}
 		if quarantine {
 			published.IdentityState = domain.IdentityStateQuarantined
+			published.Quarantine = domain.TombstoneQuarantineEnrollment
 		}
 		rb, err := domain.EncodeTombstoneRoot(published)
 		if err != nil {
@@ -871,6 +873,9 @@ func (s *Service) planLegacyProjection(ctx context.Context, op string, item stor
 	}
 	if root.FirstEpoch == 0 && root.LegacyIncarnation == "" {
 		root.IdentityState = domain.IdentityStateQuarantined
+	}
+	if root.IdentityState == domain.IdentityStateQuarantined {
+		root.Quarantine = domain.TombstoneQuarantineEnrollment
 	}
 	if err := domain.PublishTombstone(&root); err != nil {
 		root.Phase = domain.TombstonePending

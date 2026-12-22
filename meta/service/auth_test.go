@@ -338,6 +338,22 @@ func TestAuthorization(t *testing.T) {
 	if code(err) == codes.PermissionDenied || code(err) == codes.Unauthenticated {
 		t.Fatalf("admin activate refused by auth: %v", err)
 	}
+	for _, tc := range []struct {
+		who           string
+		c             metav1.MetadataServiceClient
+		list, confirm codes.Code
+	}{
+		{"its data plane", nodeA, codes.OK, codes.InvalidArgument},
+		{"another data plane", nodeB, codes.PermissionDenied, codes.PermissionDenied},
+		{"its agent", agentA, codes.PermissionDenied, codes.PermissionDenied},
+		{"an administrator", admin, codes.OK, codes.PermissionDenied},
+	} {
+		ref := refsOfNodes("fl-a")[0]
+		_, err = tc.c.ListReleases(ctx, &metav1.ListReleasesRequest{Ref: ref, ObservedStoreGeneration: 1})
+		expect(tc.who+" lists releases", err, tc.list)
+		_, err = tc.c.ConfirmRelease(ctx, &metav1.ConfirmReleaseRequest{Volume: "v", Ref: ref})
+		expect(tc.who+" confirms a release", err, tc.confirm)
+	}
 	_, err = nodeA.ReplaceReplicaStore(ctx, &metav1.ReplaceReplicaStoreRequest{Volume: "v"})
 	if code(err) == codes.PermissionDenied {
 		t.Fatalf("target io replace refused by auth: %v", err)

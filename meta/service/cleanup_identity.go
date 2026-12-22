@@ -991,6 +991,9 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
 		}
+		if !domain.TombstoneCleanupAuthority(root) {
+			return nil, status.Error(codes.FailedPrecondition, "tombstone authorizes no cleanup")
+		}
 		if root.DeletionOperation != op || root.FirstEpoch != r.GetFirstEpoch() || root.LegacyIncarnation != lid {
 			return nil, status.Error(codes.Aborted, "tombstone incarnation")
 		}

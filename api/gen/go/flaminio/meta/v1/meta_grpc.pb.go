@@ -40,6 +40,8 @@ const (
 	MetadataService_DeleteVolume_FullMethodName            = "/flaminio.meta.v1.MetadataService/DeleteVolume"
 	MetadataService_ListTombstones_FullMethodName          = "/flaminio.meta.v1.MetadataService/ListTombstones"
 	MetadataService_ConfirmDeletion_FullMethodName         = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
+	MetadataService_ListReleases_FullMethodName            = "/flaminio.meta.v1.MetadataService/ListReleases"
+	MetadataService_ConfirmRelease_FullMethodName          = "/flaminio.meta.v1.MetadataService/ConfirmRelease"
 	MetadataService_Attach_FullMethodName                  = "/flaminio.meta.v1.MetadataService/Attach"
 	MetadataService_PrepareVolumeUse_FullMethodName        = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
 	MetadataService_ReserveInitialization_FullMethodName   = "/flaminio.meta.v1.MetadataService/ReserveInitialization"
@@ -111,6 +113,12 @@ type MetadataServiceClient interface {
 	// listed node has confirmed, the tombstone is removed. Caller: that node's data plane, or an
 	// administrator.
 	ConfirmDeletion(ctx context.Context, in *ConfirmDeletionRequest, opts ...grpc.CallOption) (*ConfirmDeletionResponse, error)
+	// Copies that a move or a store replacement left on this node's store. Caller: that node's
+	// data plane, or an administrator.
+	ListReleases(ctx context.Context, in *ListReleasesRequest, opts ...grpc.CallOption) (*ListReleasesResponse, error)
+	// Confirms that this node has deleted the listed copies, at the revisions listed: all or none.
+	// Until then the chunk cannot move back to the store. Caller: that node's data plane.
+	ConfirmRelease(ctx context.Context, in *ConfirmReleaseRequest, opts ...grpc.CallOption) (*ConfirmReleaseResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
@@ -314,6 +322,26 @@ func (c *metadataServiceClient) ConfirmDeletion(ctx context.Context, in *Confirm
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ConfirmDeletionResponse)
 	err := c.cc.Invoke(ctx, MetadataService_ConfirmDeletion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ListReleases(ctx context.Context, in *ListReleasesRequest, opts ...grpc.CallOption) (*ListReleasesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListReleasesResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ListReleases_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ConfirmRelease(ctx context.Context, in *ConfirmReleaseRequest, opts ...grpc.CallOption) (*ConfirmReleaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConfirmReleaseResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ConfirmRelease_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -614,6 +642,12 @@ type MetadataServiceServer interface {
 	// listed node has confirmed, the tombstone is removed. Caller: that node's data plane, or an
 	// administrator.
 	ConfirmDeletion(context.Context, *ConfirmDeletionRequest) (*ConfirmDeletionResponse, error)
+	// Copies that a move or a store replacement left on this node's store. Caller: that node's
+	// data plane, or an administrator.
+	ListReleases(context.Context, *ListReleasesRequest) (*ListReleasesResponse, error)
+	// Confirms that this node has deleted the listed copies, at the revisions listed: all or none.
+	// Until then the chunk cannot move back to the store. Caller: that node's data plane.
+	ConfirmRelease(context.Context, *ConfirmReleaseRequest) (*ConfirmReleaseResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
@@ -738,6 +772,12 @@ func (UnimplementedMetadataServiceServer) ListTombstones(context.Context, *ListT
 }
 func (UnimplementedMetadataServiceServer) ConfirmDeletion(context.Context, *ConfirmDeletionRequest) (*ConfirmDeletionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ConfirmDeletion not implemented")
+}
+func (UnimplementedMetadataServiceServer) ListReleases(context.Context, *ListReleasesRequest) (*ListReleasesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListReleases not implemented")
+}
+func (UnimplementedMetadataServiceServer) ConfirmRelease(context.Context, *ConfirmReleaseRequest) (*ConfirmReleaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ConfirmRelease not implemented")
 }
 func (UnimplementedMetadataServiceServer) Attach(context.Context, *AttachRequest) (*AttachResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Attach not implemented")
@@ -1047,6 +1087,42 @@ func _MetadataService_ConfirmDeletion_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MetadataServiceServer).ConfirmDeletion(ctx, req.(*ConfirmDeletionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ListReleases_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListReleasesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ListReleases(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ListReleases_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ListReleases(ctx, req.(*ListReleasesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ConfirmRelease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConfirmReleaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ConfirmRelease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ConfirmRelease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ConfirmRelease(ctx, req.(*ConfirmReleaseRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1555,6 +1631,14 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ConfirmDeletion",
 			Handler:    _MetadataService_ConfirmDeletion_Handler,
+		},
+		{
+			MethodName: "ListReleases",
+			Handler:    _MetadataService_ListReleases_Handler,
+		},
+		{
+			MethodName: "ConfirmRelease",
+			Handler:    _MetadataService_ConfirmRelease_Handler,
 		},
 		{
 			MethodName: "Attach",

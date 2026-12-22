@@ -23,6 +23,10 @@ type TombstoneRoot struct {
 	Quarantine           string `json:"quarantine,omitempty"`
 }
 
+// TombstoneQuarantineEnrollment marks a root that enrollment converted without knowing which
+// volume incarnation it deletes.
+const TombstoneQuarantineEnrollment = "enrollment"
+
 // TombstoneRefRow is one exact ref's aggregated deletion charge.
 type TombstoneRefRow struct {
 	Schema uint8      `json:"schema"`
@@ -234,7 +238,12 @@ func ConfirmTombstoneRef(root *TombstoneRoot, row *TombstoneRefRow) (already boo
 }
 
 // TombstoneCleanupAuthority reports whether a root may authorize cleanup. BUILDING rows are
-// never cleanup authority.
+// never cleanup authority, nor is a root that enrollment quarantined: which volume its copies
+// belonged to is not known. A root of a damaged volume that an administrator deleted once
+// identities were active is quarantined too, but it names exact stores: Quarantine is empty.
 func TombstoneCleanupAuthority(root TombstoneRoot) bool {
+	if root.Quarantine != "" {
+		return false
+	}
 	return root.Phase == TombstonePending || root.Phase == TombstoneDrained || root.Phase == TombstoneReclaiming
 }

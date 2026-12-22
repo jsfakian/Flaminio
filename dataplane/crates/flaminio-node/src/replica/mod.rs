@@ -22,6 +22,7 @@ use flaminio_repl::extent::Extent;
 use flaminio_repl::msg::{
     HelloIdentity, ReplicaGrantProof, Request, Response, SessionAssignment, ToReplica,
 };
+use flaminio_repl::release::{Here, Listed, may_delete};
 use flaminio_repl::replica::{
     Action, Bootstrap, BootstrapAction, BootstrapState, ChunkError, GrantPage, ReplicaCore,
     UNCERTAINTY_BUDGET,
@@ -120,6 +121,8 @@ struct Vol {
     size: u64,
     chunk_size: u64,
     chunks: BTreeSet<u32>,
+    /// [`ReplicaService::sessions_started`] at its latest session start.
+    last_session: u64,
 }
 
 /// Replication sessions on one replica store.
@@ -137,6 +140,7 @@ pub struct ReplicaService<D: BlockDevice> {
     store_generation: u64,
     attempts: BTreeMap<BootstrapId, HelloAttempt>,
     next_hello: u64,
+    sessions: u64,
     last_create_error: Option<String>,
     /// The group commits in flight, oldest first (several with pipelined commits). A group
     /// whose requests were all answered without a commit waits here too, for its turn.
@@ -213,6 +217,7 @@ impl<D: BlockDevice> ReplicaService<D> {
             store_id,
             store_generation: 0,
             attempts: BTreeMap::new(),
+            sessions: 0,
             next_hello: 1,
             last_create_error: None,
             flying: std::collections::VecDeque::new(),
@@ -326,6 +331,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                 size,
                 chunk_size,
                 chunks: BTreeSet::new(),
+                last_session: 0,
             },
         );
         id
@@ -464,6 +470,10 @@ impl<D: BlockDevice> ReplicaService<D> {
             ));
         }
         let vol = self.vol_id(uuid, size, chunk_size);
+        self.sessions += 1;
+        if let Some(v) = self.vols.get_mut(&uuid) {
+            v.last_session = self.sessions;
+        }
         let hello = HelloIdentity {
             id,
             peer: CoreRef::new(nodes.peer, self.store_id),
@@ -785,6 +795,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                 size,
                 chunk_size,
                 chunks: BTreeSet::new(),
+                last_session: 0,
             })
             .chunks
             .insert(chunk);
@@ -1895,6 +1906,54 @@ impl<D: BlockDevice> ReplicaService<D> {
             work.deleted += n;
         }
         Ok(work.keys.is_empty().then_some(work.deleted))
+    }
+
+    /// How many sessions started here, the refused ones included: only grows.
+    pub fn sessions_started(&self) -> u64 {
+        self.sessions
+    }
+
+    /// Deletes the listed chunks that a move or a replacement released here, if
+    /// [`flaminio_repl::release::may_delete`] allows it. On `Ok`, none of them is on disk. The
+    /// caller settles its held groups first.
+    pub fn delete_released(
+        &mut self,
+        volume: &str,
+        chunks: &[u32],
+        listed: Listed,
+    ) -> Result<usize, String> {
+        let uuid = volume_uuid(volume);
+        let here = Here {
+            last_session: self.vols.get(&uuid).map_or(0, |v| v.last_session),
+            starting: self.attempts.values().any(|a| a.uuid == uuid),
+            fence: self.volume_fence(volume),
+        };
+        may_delete(listed, here).map_err(|keep| format!("kept: {keep:?}"))?;
+        let held = self.held_chunks(uuid);
+        let keys: Vec<ChunkKey> = chunks
+            .iter()
+            .filter(|c| held.contains(c))
+            .map(|&c| ChunkKey {
+                volume: uuid,
+                index: u64::from(c),
+            })
+            .collect();
+        for batch in keys.chunks(self.store.delete_batch_limit().max(1)) {
+            #[cfg(test)]
+            if let Some(error) = self.delete_fault.take() {
+                return Err(format!("delete chunks: {error}"));
+            }
+            self.store
+                .delete_chunks(batch)
+                .map_err(|e| format!("delete chunks: {e}"))?;
+            if let Some(v) = self.vols.get_mut(&uuid) {
+                for key in batch {
+                    v.chunks.remove(&(key.index as u32));
+                    self.core.remove_chunk(v.id, key.index as u32);
+                }
+            }
+        }
+        Ok(keys.len())
     }
 
     /// Synchronous convenience for callers without an engine turn loop.

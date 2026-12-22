@@ -310,6 +310,8 @@ impl MetaPort for Meta {
                 complete: true,
                 ..Default::default()
             }),
+            Call::ListReleases(_) => Answer::ListReleases(Default::default()),
+            Call::ConfirmRelease(_) => Answer::ConfirmRelease(pb::ConfirmReleaseResponse {}),
             Call::ConfirmDeletion(_) => Answer::ConfirmDeletion(pb::ConfirmDeletionResponse {}),
             Call::ReplaceReplicaStore(_) => Answer::Failed {
                 code: flaminio_metaclient::Code::FailedPrecondition,

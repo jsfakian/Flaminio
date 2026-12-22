@@ -96,6 +96,10 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 			node = r.GetRef().GetNode()
 		}
 		allowed = admin || (id.Component == "io" && id.Node == node)
+	case "ListReleases":
+		allowed = admin || (id.Component == "io" && id.Node == req.(*metav1.ListReleasesRequest).GetRef().GetNode())
+	case "ConfirmRelease":
+		allowed = id.Component == "io" && id.Node == req.(*metav1.ConfirmReleaseRequest).GetRef().GetNode()
 	case "GetVolume", "ListNodes", "ListVolumes", "ReadIdentityVolumePage":
 		allowed = true
 	case "ChangeIsr", "ReplaceReplicaStore":

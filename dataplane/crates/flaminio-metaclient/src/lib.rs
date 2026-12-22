@@ -59,6 +59,8 @@ pub enum Call {
     ObserveEnrollmentStore(pb::ObserveEnrollmentStoreRequest),
     ListTombstones(pb::ListTombstonesRequest),
     ConfirmDeletion(pb::ConfirmDeletionRequest),
+    ListReleases(pb::ListReleasesRequest),
+    ConfirmRelease(pb::ConfirmReleaseRequest),
     ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest),
 }
 
@@ -96,6 +98,8 @@ pub enum Answer {
     ObserveEnrollmentStore(pb::ObserveEnrollmentStoreResponse),
     ListTombstones(pb::ListTombstonesResponse),
     ConfirmDeletion(pb::ConfirmDeletionResponse),
+    ListReleases(pb::ListReleasesResponse),
+    ConfirmRelease(pb::ConfirmReleaseResponse),
     ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
@@ -456,6 +460,10 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::ConfirmDeletion(r) => unary(ch, "ConfirmDeletion", r)
             .await
             .map(Answer::ConfirmDeletion),
+        Call::ListReleases(r) => unary(ch, "ListReleases", r).await.map(Answer::ListReleases),
+        Call::ConfirmRelease(r) => unary(ch, "ConfirmRelease", r)
+            .await
+            .map(Answer::ConfirmRelease),
         Call::ReplaceReplicaStore(r) => unary(ch, "ReplaceReplicaStore", r)
             .await
             .map(Answer::ReplaceReplicaStore),
