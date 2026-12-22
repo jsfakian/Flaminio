@@ -7918,6 +7918,15 @@ mod metadata_tests {
         rt.identity = true;
         rt.replace_busy = true;
         rt.identity_chunks = f.volume.chunks.clone();
+        rt.page = Some(PageAssembly {
+            header: pb::Volume::default(),
+            chunks: vec![f.volume.chunks[0].clone()],
+            header_revision: 1,
+            gate_revision: 1,
+            next_chunk: 1,
+            first_epoch: 1,
+            lid: Vec::new(),
+        });
         let mut row = f.volume.chunks[0].clone();
         row.move_kind = pb::MoveKind::Replacement as i32;
         row.move_operation = vec![7; 16];
@@ -7949,6 +7958,7 @@ mod metadata_tests {
         // The refresh in flight is kept: a run of replacements must not hold off every one.
         assert!(f.engine.meta_waits.contains_key(&REFRESH));
         assert!(f.engine.meta_waits.contains_key(&9_001), "paged refresh");
+        assert!(f.engine.targets["v"].page.is_some(), "pages read so far");
         // A refused ISR change answers with the rows it read.
         f.answer(
             ISR,

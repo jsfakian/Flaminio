@@ -267,6 +267,15 @@ Reviewed `d6a1b8e..c9848f0`: security clear; code correctness (medium) needs_fix
 R4-D-3 were confirmed fixed, R4-D-2 in code only:
 
 - **R5-D-1 Low:** nothing tested that a refresh in flight survives a replacement, though round 4
-  says so. Fixed with a test, unreviewed: the loop stops after this round.
+  says so. Fixed with a test (rest: R6-D-1).
 
 Nit fixed: the rule of R4-D-1 is tested for ordinary moves too.
+
+### Round 6
+
+An extra round the user approved after the loop's limit. Reviewed `c9848f0..81bebe1` (tests and
+report only), code correctness and security together: needs_fix, no production or security problem.
+The round 5 Nit was confirmed fixed, R5-D-1 partly:
+
+- **R6-D-1 Low (rest of R5-D-1):** the test did not check that the pages a paged refresh has already
+  collected survive a replacement. Fixed as the reviewer proposed and tried; not reviewed again.
