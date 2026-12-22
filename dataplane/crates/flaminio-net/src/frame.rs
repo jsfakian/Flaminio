@@ -2135,22 +2135,35 @@ mod tests {
         assert!(Frame::decode_v4(&trailing[4..]).is_err());
     }
 
-    #[test]
-    fn identity_v4_shared_json_vectors_match_codec() {
+    /// The string at `key` of the shared fixture, whose keys are unique.
+    fn fixture<'a>(raw: &'a str, key: &str) -> &'a str {
+        let needle = format!("\"{key}\": \"");
+        let start = raw.find(&needle).unwrap_or_else(|| panic!("missing {key}")) + needle.len();
+        &raw[start..start + raw[start..].find('"').unwrap()]
+    }
+
+    fn keys<'a>(raw: &'a str, section: &str) -> Vec<&'a str> {
+        let start = raw.find(&format!("\"{section}\": {{")).unwrap();
+        let body = &raw[start..start + raw[start..].find('}').unwrap()];
+        body.lines()
+            .skip(1)
+            .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next())
+            .collect()
+    }
+
+    fn shared_fixture() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../api/testdata/replica-identity-v4.json");
-        let raw =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        for key in [
-            "ordinary0_mode0",
-            "snapshot1_mode0",
-            "roots2_mode3",
-            "fenced_one_clean_chunk0",
-        ] {
-            let needle = format!("\"{key}\": \"");
-            let start = raw.find(&needle).unwrap_or_else(|| panic!("missing {key}")) + needle.len();
-            let end = raw[start..].find('"').unwrap() + start;
-            let bytes = hex(&raw[start..end]);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    #[test]
+    fn identity_v4_shared_json_vectors_match_codec() {
+        let raw = shared_fixture();
+        let vectors = keys(&raw, "vectors");
+        assert_eq!(vectors.len(), 8);
+        for key in vectors {
+            let bytes = hex(fixture(&raw, key));
             let frame = Frame::decode_v4(&bytes[4..]).unwrap_or_else(|e| panic!("{key}: {e}"));
             assert_eq!(frame.encode_checked().unwrap(), bytes, "{key}");
             assert!(
@@ -2158,5 +2171,86 @@ mod tests {
                 "{key}: legacy decoder accepted identity bytes"
             );
         }
+        let refused = keys(&raw, "refused");
+        assert_eq!(refused.len(), 18);
+        for key in refused {
+            let bytes = hex(fixture(&raw, key));
+            assert!(Frame::decode_v4(&bytes[4..]).is_err(), "{key} was accepted");
+        }
+    }
+
+    #[test]
+    fn identity_v4_shared_maximal_frames_match_codec() {
+        let raw = shared_fixture();
+        for (key, p, m, first, n) in [
+            ("max_ordinary0", 0, 0, 1, MAX_CHUNKS),
+            ("max_snapshot1", 1, 0, 1, MAX_CHUNKS),
+            ("max_roots2", 2, 3, 1, MAX_ROOT_CHUNKS),
+            ("max_legacy_ordinary3", 3, 0, 0, MAX_CHUNKS),
+            ("max_legacy_snapshot4", 4, 0, 0, MAX_CHUNKS),
+        ] {
+            let mut frame = ordinary_hello();
+            if let Frame::HelloIdentity {
+                profile,
+                mode,
+                first_epoch,
+                volume,
+                receiver_node,
+                token,
+                size,
+                chunks,
+                ..
+            } = &mut frame
+            {
+                *size = 1 << 36;
+                (*profile, *mode, *first_epoch) = (p, m, first);
+                (*volume, *receiver_node) = ("v".repeat(128), "n".repeat(128));
+                *token = vec![7; MAX_IDENTITY_TOKEN];
+                *chunks = (0..n as u32).collect();
+            }
+            let bytes = frame.encode_checked().unwrap();
+            let sum: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(
+                fixture(&raw, key),
+                format!("{}:{sum}", bytes.len()),
+                "{key}"
+            );
+            assert_eq!(Frame::decode_v4(&bytes[4..]).unwrap(), frame, "{key}");
+            if let Frame::HelloIdentity { chunks, .. } = &mut frame {
+                chunks.push(n as u32);
+            }
+            assert!(frame.encode_checked().is_err(), "{key}: one chunk too many");
+        }
+    }
+
+    #[test]
+    fn identity_v4_shared_tokens_verify_by_version() {
+        let raw = shared_fixture();
+        let key = crate::token::TokenKey::from_raw(&hex(fixture(&raw, "public_key"))).unwrap();
+        // (token, a legacy session accepts it, an identity session accepts it)
+        for (name, legacy, identity) in [
+            ("token_v1", true, false),
+            ("token_v2", true, true),
+            ("token_v3", false, true),
+            ("token_v3_max", false, true),
+            ("token_v3_zero_lid", false, false),
+        ] {
+            let token = hex(fixture(&raw, name));
+            assert_eq!(key.verify(&token).is_ok(), legacy, "{name}");
+            assert_eq!(key.verify_identity(&token).is_ok(), identity, "{name}");
+            let mut forged = token.clone();
+            forged[8] ^= 1;
+            assert!(key.verify_identity(&forged).is_err(), "{name}: forged");
+        }
+        let largest = hex(fixture(&raw, "token_v3_max"));
+        assert_eq!(largest.len(), crate::token::MAX_LEN_V3);
+        assert_eq!(
+            key.verify_identity(&largest).unwrap().legacy_incarnation,
+            [5; 16]
+        );
     }
 }

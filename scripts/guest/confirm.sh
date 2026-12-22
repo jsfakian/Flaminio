@@ -42,10 +42,10 @@ no_sweep() {
         state=$(systemctl show -p LoadState --value "$u") || die "systemctl show $u failed"
         [[ $state != not-found ]] || continue
         state=$(systemctl show -p ActiveState --value "$u")
-        [[ $state == inactive ]] || die "$u is ${state:-in an unknown state} on $NODE: a Kubernetes node runs the IO sweep"
+        [[ $state == inactive ]] || die "$u is ${state:-in an unknown state} on $NODE: a Kubernetes node runs flaminio-node, whose sweep confirms"
         state=$(systemctl show -p UnitFileState --value "$u")
         [[ $state == disabled || $state == masked* ]] ||
-            die "$u's unit file is ${state:-in an unknown state} on $NODE, not disabled: a Kubernetes node runs the IO sweep"
+            die "$u's unit file is ${state:-in an unknown state} on $NODE, not disabled: a Kubernetes node runs flaminio-node, whose sweep confirms"
     done
 }
 

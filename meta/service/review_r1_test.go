@@ -3,7 +3,15 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +22,7 @@ import (
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
+	"github.com/flaminio/flaminio/pkg/captoken"
 )
 
 func TestHeartbeatComparedPutDoesNotRestoreAliveAfterUUIDChange(t *testing.T) {
@@ -345,8 +354,8 @@ func TestTombstoneFenceHoldersChargedOnceAndDropIsGated(t *testing.T) {
 	if len(listed.Tombstones) != 1 {
 		t.Fatalf("fence holder tombstone: %+v", listed)
 	}
-	if listed.Tombstones[0].GetChargedSlots() > 2 {
-		t.Fatalf("fence holder charged per chunk: slots=%d", listed.Tombstones[0].GetChargedSlots())
+	if tomb := listed.Tombstones[0]; tomb.GetChargedSlots() < 1 || tomb.GetChargedBytes() != (tomb.GetChargedSlots()-1)*mib {
+		t.Fatalf("a fence holder keeps one slot and no bytes beside its chunks: %+v", tomb)
 	}
 	left, err := s.kv.List(context.Background(), chunkPrefix("tf"))
 	if err != nil {
@@ -504,42 +513,427 @@ func TestPostPublishChunkDropIsBounded(t *testing.T) {
 	}
 }
 
-func TestReplicaIdentityV4Fixture(t *testing.T) {
-	raw, err := testdataFile("replica-identity-v4.json")
+// helloV4 is a HelloIdentity frame's fields, encoded here apart from the data plane's codec
+// (docs/issues/90/wire-contracts.md).
+type helloV4 struct {
+	version       uint16
+	profile, mode byte
+	first         uint64
+	volume, node  string
+	uuid          [16]byte
+	size          uint64
+	generation    uint64
+	token         []byte
+	chunks        []uint32
+	count         uint32 // of chunks, when it is not their number
+	tail          []byte
+}
+
+func ordinaryHelloV4() helloV4 {
+	return helloV4{version: 4, first: 1, volume: "v", node: "n", uuid: [16]byte{15: 1}, size: 1 << 20, generation: 1, token: []byte{0}, chunks: []uint32{0}}
+}
+
+func (h helloV4) encode() []byte {
+	le := binary.LittleEndian
+	b := []byte{0, 0, 0, 0, 0x32}
+	b = le.AppendUint16(b, h.version)
+	b = append(b, h.profile, h.mode)
+	for _, v := range []uint64{1, 2, 3, h.first} { // request, epoch, session
+		b = le.AppendUint64(b, v)
+	}
+	for _, id := range []string{h.volume, h.node} {
+		b = append(le.AppendUint16(b, uint16(len(id))), id...)
+	}
+	b = le.AppendUint64(append(b, h.uuid[:]...), h.generation)
+	b = append(le.AppendUint16(b, uint16(len(h.token))), h.token...)
+	b = le.AppendUint64(le.AppendUint64(b, h.size), 1<<20)
+	count := h.count
+	if count == 0 {
+		count = uint32(len(h.chunks))
+	}
+	b = le.AppendUint32(b, count)
+	for _, c := range h.chunks {
+		b = le.AppendUint32(b, c)
+	}
+	b = append(b, h.tail...)
+	le.PutUint32(b, uint32(len(b)-4))
+	return b
+}
+
+type identityV4Fixture struct {
+	Profile string            `json:"profile"`
+	ALPN    string            `json:"alpn"`
+	Hello   int               `json:"hello_identity_tag"`
+	Fenced  int               `json:"fenced_identity_tag"`
+	Vectors map[string]string `json:"vectors"`
+	// Frames of the largest admitted size, by length and SHA-256.
+	Maximal map[string]string `json:"maximal"`
+	// Frames a version-4 decoder refuses.
+	Refused   map[string]string `json:"refused"`
+	PublicKey string            `json:"public_key"`
+	// Tokens signed with a fixed test key.
+	Tokens map[string]string `json:"tokens"`
+}
+
+func buildIdentityV4Fixture(t *testing.T) identityV4Fixture {
+	t.Helper()
+	hello := func(change func(*helloV4)) []byte {
+		h := ordinaryHelloV4()
+		change(&h)
+		return h.encode()
+	}
+	chunks := func(n int) []uint32 {
+		out := make([]uint32, n)
+		for i := range out {
+			out[i] = uint32(i)
+		}
+		return out
+	}
+	largest := func(profile, mode byte, first uint64, n int) []byte {
+		return hello(func(h *helloV4) {
+			h.profile, h.mode, h.first = profile, mode, first
+			h.volume, h.node = strings.Repeat("v", 128), strings.Repeat("n", 128)
+			h.token, h.chunks, h.size = bytes.Repeat([]byte{7}, 4096), chunks(n), 1<<36
+		})
+	}
+	fenced := binary.LittleEndian.AppendUint64([]byte{0x3d, 0, 0, 0, 0x51}, 1)
+	fenced = append(fenced, bytes.Repeat([]byte{0}, 15)...)
+	fenced = append(fenced, 1)
+	for _, v := range []uint64{1, 2, 3} { // generation, epoch, session
+		fenced = binary.LittleEndian.AppendUint64(fenced, v)
+	}
+	for _, v := range []uint32{1, 0, 0} { // one row: chunk 0, no extents
+		fenced = binary.LittleEndian.AppendUint32(fenced, v)
+	}
+	doc := identityV4Fixture{
+		Profile: "identity-v4", ALPN: "flaminio-repl/4", Hello: 0x32, Fenced: 0x51,
+		Vectors: map[string]string{"fenced_one_clean_chunk0": hex.EncodeToString(fenced)},
+		Maximal: map[string]string{}, Refused: map[string]string{}, Tokens: map[string]string{},
+	}
+	for name, b := range map[string][]byte{
+		"ordinary0_mode0":        hello(func(*helloV4) {}),
+		"snapshot1_mode0":        hello(func(h *helloV4) { h.profile = 1 }),
+		"roots2_mode1":           hello(func(h *helloV4) { h.profile, h.mode = 2, 1 }),
+		"roots2_mode2":           hello(func(h *helloV4) { h.profile, h.mode = 2, 2 }),
+		"roots2_mode3":           hello(func(h *helloV4) { h.profile, h.mode = 2, 3 }),
+		"legacy_ordinary3_mode0": hello(func(h *helloV4) { h.profile, h.first = 3, 0 }),
+		"legacy_snapshot4_mode0": hello(func(h *helloV4) { h.profile, h.first = 4, 0 }),
+	} {
+		doc.Vectors[name] = hex.EncodeToString(b)
+	}
+	for name, b := range map[string][]byte{
+		"max_ordinary0":        largest(0, 0, 1, 1<<16),
+		"max_snapshot1":        largest(1, 0, 1, 1<<16),
+		"max_roots2":           largest(2, 3, 1, 4096),
+		"max_legacy_ordinary3": largest(3, 0, 0, 1<<16),
+		"max_legacy_snapshot4": largest(4, 0, 0, 1<<16),
+	} {
+		sum := sha256.Sum256(b)
+		doc.Maximal[name] = fmt.Sprintf("%d:%x", len(b), sum)
+	}
+	for name, b := range map[string][]byte{
+		"refused_version3":          hello(func(h *helloV4) { h.version = 3 }),
+		"refused_profile5":          hello(func(h *helloV4) { h.profile = 5 }),
+		"refused_ordinary_mode1":    hello(func(h *helloV4) { h.mode = 1 }),
+		"refused_roots_mode0":       hello(func(h *helloV4) { h.profile = 2 }),
+		"refused_ordinary_epoch0":   hello(func(h *helloV4) { h.first = 0 }),
+		"refused_legacy_epoch1":     hello(func(h *helloV4) { h.profile = 3 }),
+		"refused_zero_uuid":         hello(func(h *helloV4) { h.uuid = [16]byte{} }),
+		"refused_zero_generation":   hello(func(h *helloV4) { h.generation = 0 }),
+		"refused_empty_volume":      hello(func(h *helloV4) { h.volume = "" }),
+		"refused_volume_129":        hello(func(h *helloV4) { h.volume = strings.Repeat("v", 129) }),
+		"refused_node_grammar":      hello(func(h *helloV4) { h.node = "n/n" }),
+		"refused_token_4097":        hello(func(h *helloV4) { h.token = make([]byte, 4097) }),
+		"refused_duplicate_chunk":   hello(func(h *helloV4) { h.chunks, h.size = []uint32{0, 0}, 1<<36 }),
+		"refused_unordered_chunks":  hello(func(h *helloV4) { h.chunks, h.size = []uint32{1, 0}, 1<<36 }),
+		"refused_count_beyond_body": hello(func(h *helloV4) { h.count, h.size = 2, 1<<36 }),
+		"refused_count_overflow":    hello(func(h *helloV4) { h.count, h.size = 1<<32-1, 1<<36 }),
+		"refused_trailing_byte":     hello(func(h *helloV4) { h.tail = []byte{0} }),
+		"refused_roots_4097_chunks": hello(func(h *helloV4) { h.profile, h.mode, h.chunks, h.size = 2, 1, chunks(4097), 1<<36 }),
+	} {
+		doc.Refused[name] = hex.EncodeToString(b)
+	}
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	doc.PublicKey = hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	lid := bytes.Repeat([]byte{5}, 16)
+	for name, c := range map[string]captoken.Claims{
+		"token_v1":     {Volume: "v", Epoch: 2, Node: "n", IssuedAt: 1},
+		"token_v2":     {Volume: "v", Epoch: 2, Node: "n", IssuedAt: 1, FirstEpoch: 1},
+		"token_v3":     {Volume: "v", Epoch: 2, Node: "n", IssuedAt: 1, LegacyIncarnation: lid},
+		"token_v3_max": {Volume: strings.Repeat("v", 255), Epoch: 1<<64 - 1, Node: strings.Repeat("n", 255), IssuedAt: 1<<63 - 1, LegacyIncarnation: lid},
+	} {
+		tok, err := captoken.Sign(key, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc.Tokens[name] = hex.EncodeToString(tok)
+	}
+	zero, err := hex.DecodeString(doc.Tokens["token_v3"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc struct {
-		Profile string            `json:"profile"`
-		ALPN    string            `json:"alpn"`
-		Hello   int               `json:"hello_identity_tag"`
-		Fenced  int               `json:"fenced_identity_tag"`
-		Vectors map[string]string `json:"vectors"`
+	body := zero[:len(zero)-ed25519.SignatureSize]
+	copy(body[len(body)-16:], make([]byte, 16))
+	doc.Tokens["token_v3_zero_lid"] = hex.EncodeToString(append(slices.Clone(body), ed25519.Sign(key, body)...))
+	return doc
+}
+
+// The committed fixture holds exactly what the wire contract gives; the data plane's codec and
+// token verifier check the same file. UPDATE_VECTORS=1 rewrites it.
+func TestReplicaIdentityV4Fixture(t *testing.T) {
+	doc := buildIdentityV4Fixture(t)
+	if tok := doc.Tokens["token_v3_max"]; len(tok)/2 != captoken.MaxLen {
+		t.Fatalf("largest token: %d bytes", len(tok)/2)
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	want, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Profile != "identity-v4" || doc.ALPN != "flaminio-repl/4" || doc.Hello != 50 || doc.Fenced != 81 {
-		t.Fatalf("fixture header %+v", doc)
-	}
-	want := map[string]byte{
-		"ordinary0_mode0":         0x32,
-		"snapshot1_mode0":         0x32,
-		"roots2_mode3":            0x32,
-		"fenced_one_clean_chunk0": 0x51,
-	}
-	if len(doc.Vectors) != len(want) {
-		t.Fatalf("metadata-owned subset has %d vectors", len(doc.Vectors))
-	}
-	for name, tag := range want {
-		hex := doc.Vectors[name]
-		frame, err := decodeHex(hex)
-		if err != nil || len(frame) < 5 {
-			t.Fatalf("%s: %v", name, err)
+	want = append(want, '\n')
+	path := testdataPath("replica-identity-v4.json")
+	if os.Getenv("UPDATE_VECTORS") != "" {
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			t.Fatal(err)
 		}
-		n := int(frame[0]) | int(frame[1])<<8 | int(frame[2])<<16 | int(frame[3])<<24
-		if n != len(frame)-4 || frame[4] != tag {
-			t.Fatalf("%s length/tag: n=%d len=%d tag=%d", name, n, len(frame), frame[4])
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("replica-identity-v4.json differs from the wire contract")
+	}
+}
+
+// enrollment is one operation over a seeded legacy database, observed on node a.
+type enrollment struct {
+	s      *Service
+	store  kv.KV
+	op     []byte
+	status *metav1.EnrollmentStatus
+	rev    uint64
+	items  []*metav1.InventoryItem
+	next   byte
+}
+
+func beginEnrollment(t *testing.T, seed func(*Service, kv.KV)) *enrollment {
+	t.Helper()
+	ctx := context.Background()
+	store := kv.NewMem(nil)
+	s := enrollService(t, store)
+	if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:1"}}); err != nil {
+		t.Fatal(err)
+	}
+	seed(s, store)
+	e := &enrollment{s: s, store: store, op: bytes16(21), next: 100}
+	if _, err := s.BeginStoreEnrollment(ctx, &metav1.BeginStoreEnrollmentRequest{
+		Operation: e.op, EvidenceDigest: bytes.Repeat([]byte{1}, 32), BinaryInventoryDigest: bytes.Repeat([]byte{2}, 32),
+		ActiveProfiles: []uint32{0}, ExpectedModeRevision: modeRevision(t, store, s),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ObserveEnrollmentStore(identityIO("a"), &metav1.ObserveEnrollmentStoreRequest{
+		Operation: e.op, Node: "a", StoreUuid: testStoreUUID("a"), Challenge: bytes.Repeat([]byte{6}, 32),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.status, e.rev, e.items = inventoryAll(t, s, e.op)
+	return e
+}
+
+// enroll enrolls every item, up to 16 a batch, quarantining the kinds given.
+func (e *enrollment) enroll(t *testing.T, reason string, quarantined ...metav1.InventoryItemKind) {
+	t.Helper()
+	for e.status.EnrollCursor < uint64(len(e.items)) {
+		var bindings []*metav1.EnrollmentBinding
+		for _, item := range e.items[e.status.EnrollCursor:min(uint64(len(e.items)), e.status.EnrollCursor+16)] {
+			known := !slices.Contains(quarantined, metav1.InventoryItemKind(item.Kind))
+			b := bindItem(item, "a", known, "")
+			if !known {
+				b.QuarantineReason = reason
+			}
+			bindings = append(bindings, b)
 		}
+		e.next++
+		r, err := e.s.EnrollStores(context.Background(), &metav1.EnrollStoresRequest{
+			Operation: e.op, InventoryGeneration: e.status.InventoryGeneration, ExpectedRevision: e.rev,
+			BatchId: bytes16(e.next), Bindings: bindings,
+		})
+		if err != nil {
+			t.Fatalf("enroll from %d: %v", e.status.EnrollCursor, err)
+		}
+		e.status, e.rev = r.Status, r.Revision
+	}
+}
+
+func (e *enrollment) correct(t *testing.T, kind metav1.InventoryItemKind, known bool, reason string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, item := range e.items {
+		if item.Kind != uint32(kind) {
+			continue
+		}
+		got, err := e.s.GetEnrollmentItem(ctx, &metav1.GetEnrollmentItemRequest{Operation: e.op, ItemKey: item.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.next++
+		r, err := e.s.CorrectStoreEnrollment(ctx, &metav1.CorrectStoreEnrollmentRequest{
+			Operation: e.op, InventoryGeneration: e.status.InventoryGeneration, ExpectedRevision: e.rev,
+			Correction: bytes16(e.next), Item: item, ExpectedCurrentRevision: got.CurrentRevision,
+			ExpectedCurrentHash: got.CurrentHash, ExpectedConversionRevision: got.ConversionRevision,
+			Binding: bindItem(item, "a", known, reason),
+		})
+		if err != nil {
+			t.Fatalf("correct %v: %v", kind, err)
+		}
+		e.status, e.rev = r.Status, r.Revision
+		return
+	}
+	t.Fatalf("no item of kind %v", kind)
+}
+
+func (e *enrollment) header(t *testing.T, id string) domain.IdentityHeader {
+	t.Helper()
+	raw, ok, err := e.store.Get(context.Background(), volumeKey(id))
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	h, _, err := decodeStoredHeader(id, raw.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+const (
+	kindHeader = metav1.InventoryItemKind_INVENTORY_ITEM_KIND_HEADER
+	kindChunk  = metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CHUNK
+)
+
+// seedFencedVolume is a first-epoch-0 legacy volume on node a, which also holds its fence.
+func seedFencedVolume(t *testing.T) func(*Service, kv.KV) {
+	return func(_ *Service, store kv.KV) {
+		seedLegacyVolume(t, store, "v", "a", 0)
+		ctx := context.Background()
+		e, _, err := store.Get(ctx, volumeKey("v"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(e.Value, &raw); err != nil {
+			t.Fatal(err)
+		}
+		raw["fenced"] = []string{"a"}
+		b, _ := json.Marshal(raw)
+		if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+}
+
+func TestChunkQuarantineKeepsTheHeaderAndLiftsWithItsCorrection(t *testing.T) {
+	e := beginEnrollment(t, seedFencedVolume(t))
+	e.enroll(t, "needs review", kindChunk)
+	h := e.header(t, "v")
+	if h.IdentityState != domain.IdentityStateQuarantined || h.QuarantinedChunks != 1 || len(h.FencedRefs) != 1 || h.LegacyIncarnation == "" {
+		t.Fatalf("header after a chunk quarantine: %+v", h)
+	}
+	// Quarantined again, with new evidence: the saved source still allows the correction.
+	e.correct(t, kindChunk, false, "still uncertain")
+	if again := e.header(t, "v"); again.QuarantinedChunks != 1 {
+		t.Fatalf("counted twice: %+v", again)
+	}
+	e.correct(t, kindChunk, true, "")
+	got := e.header(t, "v")
+	if got.IdentityState != "" || got.QuarantinedChunks != 0 || len(got.FencedRefs) != 1 || got.LegacyIncarnation != h.LegacyIncarnation {
+		t.Fatalf("header after the correction: %+v", got)
+	}
+	if _, err := e.s.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: "v"}); err != nil {
+		t.Fatalf("corrected volume: %v", err)
+	}
+	if status, _ := verifyAll(t, e.s, e.op, e.rev); status.QuarantinedCount != 0 {
+		t.Fatalf("quarantined after correction: %+v", status)
+	}
+}
+
+func TestHeaderQuarantineIsIndependentOfItsChunks(t *testing.T) {
+	e := beginEnrollment(t, seedFencedVolume(t))
+	e.enroll(t, "needs review", kindHeader, kindChunk)
+	e.correct(t, kindChunk, true, "")
+	if h := e.header(t, "v"); h.IdentityState != domain.IdentityStateQuarantined || h.QuarantinedChunks != 0 {
+		t.Fatalf("a chunk's correction lifted the header's own quarantine: %+v", h)
+	}
+	e.correct(t, kindChunk, false, "again")
+	e.correct(t, kindHeader, true, "")
+	if h := e.header(t, "v"); h.IdentityState != domain.IdentityStateQuarantined || h.QuarantinedChunks != 1 || len(h.FencedRefs) != 1 {
+		t.Fatalf("a header's correction lifted its chunk's quarantine: %+v", h)
+	}
+	e.correct(t, kindChunk, true, "")
+	if h := e.header(t, "v"); h.IdentityState != "" || len(h.FencedRefs) != 1 || h.LegacyIncarnation == "" {
+		t.Fatalf("corrected header: %+v", h)
+	}
+}
+
+func TestVerifyRefusesHeaderQuarantineItsConversionDoesNotExplain(t *testing.T) {
+	e := beginEnrollment(t, seedFencedVolume(t))
+	e.enroll(t, "")
+	ctx := context.Background()
+	h := e.header(t, "v")
+	h.IdentityState = domain.IdentityStateQuarantined
+	b, err := domain.EncodeIdentityHeader(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.store.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	for _, item := range e.items {
+		if item.Kind != uint32(kindHeader) {
+			continue
+		}
+		stored, err := e.s.readInventoryItem(ctx, mustOp(t, e.op), inventoryIndexOf(string(item.Key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.verifyQuarantineCoupling(ctx, stored, false); err == nil {
+			t.Fatal("verification accepted an unexplained quarantine")
+		}
+	}
+}
+
+func TestVerifyReadsTheLargestConversionRecord(t *testing.T) {
+	e := beginEnrollment(t, func(_ *Service, store kv.KV) { seedLegacyVolume(t, store, "v", "a", 1) })
+	e.enroll(t, strings.Repeat("r", 1500), kindHeader)
+	if status, _ := verifyAll(t, e.s, e.op, e.rev); status.QuarantinedCount != 1 {
+		t.Fatalf("verify: %+v", status)
+	}
+	if got := verifyBound(0, prefix+"store-conversion/"); got != maxConversionRecordBytes {
+		t.Fatalf("verify bound %d", got)
+	}
+}
+
+func TestEnrollmentWithAnExistingStoreLifetimeCompletes(t *testing.T) {
+	uuid := testStoreUUID("a")
+	e := beginEnrollment(t, func(_ *Service, store kv.KV) {
+		life, err := domain.EncodeStoreLifetime(domain.StoreLifetime{Schema: domain.LifetimeSchema, Generation: 1, LastUUID: &uuid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := store.Txn(context.Background(), nil, []kv.Op{{Key: storeLifetimeKey("a"), Value: life}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		seedLegacyVolume(t, store, "v", "a", 1)
+	})
+	// One item a batch, so the node's conversion is stored before the lifetime's turn.
+	e.status, e.rev = enrollAll(t, e.s, e.op, e.status, e.rev, e.items, "a", true, "")
+	verifyAll(t, e.s, e.op, e.rev)
+}
+
+func TestDrainCountsAQuarantinedChunkWithUnknownReplicas(t *testing.T) {
+	e := beginEnrollment(t, func(_ *Service, store kv.KV) { seedLegacyVolume(t, store, "v", "a", 1) })
+	e.enroll(t, "needs review", kindChunk)
+	if n, _, err := e.s.countDrainChunks(context.Background(), "a", true); err != nil || n != 1 {
+		t.Fatalf("replicas that may be on a: %d %v", n, err)
 	}
 }

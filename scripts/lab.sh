@@ -629,6 +629,14 @@ cmd_pki() {
     esac
 }
 
+# Whether NODE's IO has registered the store it opened. An unanswered request is not a yes: jq -e
+# succeeds on empty input before jq 1.7.
+store_registered() {
+    local out
+    out=$(metactl "$VM_A" "$VM_A" nodes) && [[ -n $out ]] || return 1
+    jq -e --arg n "$1" 'any(.nodes[]?; .id == $n and (.storeUuid // "") != "")' <<<"$out" >/dev/null
+}
+
 # End-to-end check of the metadata service: nodes, a volume, attach and ISR, then the loss of
 # one and of two etcd members.
 cmd_meta_smoke() {
@@ -641,8 +649,7 @@ cmd_meta_smoke() {
         cmd_node up "$vm" || die "starting $vm's node so it can register its store"
     done
     for vm in $(data_vms); do
-        wait_for "$vm to register its opened store" 60 bash -c \
-            "metactl $(printf %q "$VM_A") $(printf %q "$VM_A") nodes | jq -e --arg n $(printf %q "$vm") '.nodes[] | select(.id == \$n) | .storeUuid != null and .storeUuid != \"\"'"
+        wait_for "$vm to register its opened store" 60 store_registered "$vm"
     done
     for vm in $(vms_of cluster); do
         local labels=()
@@ -651,9 +658,7 @@ cmd_meta_smoke() {
         # The lab is not physically independent (one switch; fl-w shares a server with fl-a).
         [[ $vm == "$VM_A" ]] && labels+=(topology.kubernetes.io/zone=lab-a "flaminio.io/rack=rack-a")
         [[ $vm == "$VM_B" ]] && labels+=(topology.kubernetes.io/zone=lab-b "flaminio.io/rack=rack-b")
-        if [[ $vm == "$VM_W" ]]; then
-            continue
-        fi
+        # The witness has no store: an administrator registers it by address and label alone.
         metactl "$VM_A" "$vm" register "$vm" "$(vmvar "$vm" WG):$REPL_PORT" "${labels[@]}" >/dev/null
         metactl "$VM_A" "$vm" heartbeat "$vm" >/dev/null
     done

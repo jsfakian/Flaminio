@@ -32,10 +32,13 @@ type IdentityHeader struct {
 	PagedLegacy       bool         `json:"paged_legacy,omitempty"`
 	LegacyIncarnation string       `json:"legacy_incarnation,omitempty"`
 	IdentityState     string       `json:"identity_state,omitempty"`
-	Quarantine        string       `json:"quarantine,omitempty"`
-	SnapshotProfile   string       `json:"snapshot_profile,omitempty"`
-	RootProfile       string       `json:"root_profile,omitempty"`
-	CapacityProfile   string       `json:"capacity_profile,omitempty"`
+	// Quarantine names the item whose own binding quarantined this header. QuarantinedChunks counts
+	// its quarantined chunks: the volume is unavailable while either is set.
+	Quarantine        string `json:"quarantine,omitempty"`
+	QuarantinedChunks uint32 `json:"quarantined_chunks,omitempty"`
+	SnapshotProfile   string `json:"snapshot_profile,omitempty"`
+	RootProfile       string `json:"root_profile,omitempty"`
+	CapacityProfile   string `json:"capacity_profile,omitempty"`
 }
 
 func (c IdentityChunk) quarantined() bool { return c.IdentityState == IdentityStateQuarantined }
@@ -170,7 +173,7 @@ var identityHeaderFields = []string{
 	"id", "size_bytes", "chunk_bytes", "replicas", "min_isr", "epoch", "first_epoch",
 	"target", "creating", "deleting", "create_operation", "create_spec",
 	"admission_generation", "use", "identity_schema", "fenced_refs", "paged_legacy",
-	"legacy_incarnation", "identity_state", "quarantine",
+	"legacy_incarnation", "identity_state", "quarantine", "quarantined_chunks",
 	"snapshot_profile", "root_profile", "capacity_profile",
 }
 

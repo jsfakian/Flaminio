@@ -31,6 +31,9 @@ type Progress struct {
 	Remaining, Moving int
 	// Volumes with replicas on the node and no target to move them.
 	Unattached []string
+	// Volumes whose membership the metadata service refuses to give, such as quarantined ones: this
+	// drain moves none of their replicas. CheckDrain still counts them.
+	Unavailable []string
 	// PendingCreations and Incoming come from CheckDrain (docs/issues/78): earlier creating
 	// reservations and recorded moves into the node. Printed when nonzero; Remaining==0 alone
 	// never certifies completion.
@@ -47,6 +50,9 @@ func (p Progress) String() string {
 	}
 	if len(p.Unattached) > 0 {
 		s += fmt.Sprintf("; waiting for a target: %v", p.Unattached)
+	}
+	if len(p.Unavailable) > 0 {
+		s += fmt.Sprintf("; unavailable volumes: %v", p.Unavailable)
 	}
 	return s
 }
@@ -69,6 +75,10 @@ func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Pro
 		g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
 		if status.Code(err) == codes.NotFound {
 			continue // deleted since it was listed
+		}
+		if status.Code(err) == codes.FailedPrecondition {
+			p.Unavailable = append(p.Unavailable, id)
+			continue
 		}
 		if err != nil {
 			return p, err

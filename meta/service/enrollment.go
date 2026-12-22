@@ -699,7 +699,7 @@ func (s *Service) EnrollStores(ctx context.Context, r *metav1.EnrollStoresReques
 			break
 		}
 		trial := plan.clone()
-		res, err := s.planConvertItem(ctx, op, item, b, item.SourceRevision, item.SourceHash, 0, trial, j.EnrollCursor+uint64(i))
+		res, err := s.planConvertItem(ctx, op, item, b, item.SourceRevision, item.SourceHash, 0, false, trial, j.EnrollCursor+uint64(i))
 		if err != nil {
 			if accepted == 0 {
 				return nil, err
@@ -709,7 +709,7 @@ func (s *Service) EnrollStores(ctx context.Context, r *metav1.EnrollStoresReques
 		alone := newTxnPlan()
 		_ = alone.compare(identityModeKey(), modeRev)
 		_ = alone.compare(enrollmentKey(op), jrev)
-		if _, err := s.planConvertItem(ctx, op, item, b, item.SourceRevision, item.SourceHash, 0, alone, j.EnrollCursor+uint64(i)); err != nil {
+		if _, err := s.planConvertItem(ctx, op, item, b, item.SourceRevision, item.SourceHash, 0, false, alone, j.EnrollCursor+uint64(i)); err != nil {
 			if accepted == 0 {
 				return nil, err
 			}
@@ -844,7 +844,7 @@ func (s *Service) GetEnrollmentItem(ctx context.Context, r *metav1.GetEnrollment
 			rev = e.Rev
 		}
 	}
-	ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(found)), 8192)
+	ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(found)), maxConversionRecordBytes)
 	if err != nil {
 		return nil, errStatus(err)
 	}
@@ -938,7 +938,7 @@ func (s *Service) CorrectStoreEnrollment(ctx context.Context, r *metav1.CorrectS
 	if item.SourceRevision != r.GetItem().GetSourceRevision() || string(item.SourceHash) != string(r.GetItem().GetSourceHash()) {
 		return nil, status.Error(codes.Aborted, "frozen inventory identity")
 	}
-	ce, convOK, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), 8192)
+	ce, convOK, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), maxConversionRecordBytes)
 	if err != nil {
 		return nil, errStatus(err)
 	}
@@ -995,7 +995,7 @@ func (s *Service) CorrectStoreEnrollment(ctx context.Context, r *metav1.CorrectS
 	if err := plan.compare(correctionKey(op, corr), 0); err != nil {
 		return nil, err
 	}
-	res, err := s.planConvertItem(ctx, op, item, r.GetBinding(), curRev, curHash, ce.Rev, plan, inventoryIndexOf(itemKey))
+	res, err := s.planConvertItem(ctx, op, item, r.GetBinding(), curRev, curHash, ce.Rev, prev.Resolution == "QUARANTINED", plan, inventoryIndexOf(itemKey))
 	if err != nil {
 		return nil, err
 	}

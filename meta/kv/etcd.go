@@ -267,9 +267,8 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 		return e.c.Txn(ctx).If(cs...).Then(os...).Commit()
 	})
 	if err != nil {
-		if granted {
-			_, _ = e.c.Revoke(ctx, lease)
-		}
+		// The commit may have applied: revoking a new lease would delete a key just written.
+		// Unused, it expires by itself.
 		return 0, false, err
 	}
 	if !r.Succeeded {

@@ -812,8 +812,11 @@ impl TargetRt {
                 && new.move_kind != pb::MoveKind::Replacement as i32)
                 .then(|| (self.node_id(&moving_from), self.node_id(&moving_to)));
             self.view.chunks[i].moving = moving;
-            if i < self.identity_chunks.len() {
-                self.identity_chunks[i] = new.clone();
+            // Pending initial copies are only ever consumed, so a row with more of them is older.
+            if let Some(row) = self.identity_chunks.get_mut(i)
+                && new.initial_pending_refs.len() <= row.initial_pending_refs.len()
+            {
+                *row = new.clone();
             }
         }
     }
@@ -959,6 +962,10 @@ fn identity_change_isr(
     let mut out = Vec::with_capacity(changes.len());
     for change in changes {
         let row = rt.identity_chunks.get(change.chunk as usize)?;
+        // Refs of another version may name a store this change was not decided for.
+        if row.isr_ver != change.expected_ver {
+            return None;
+        }
         let observed = |node: &str| peers.get(node).map(|(u, _, _)| uuid_text(*u));
         let replacement = row.move_kind == pb::MoveKind::Replacement as i32;
         let dest = row.moving_to_ref.clone();
@@ -973,8 +980,8 @@ fn identity_change_isr(
         if joining_dest {
             let to = dest.as_ref()?;
             // Target proposes join only after its full resync finishes. Recheck the
-            // current replacement frontier: version, operation and observed dest UUID.
-            if row.isr_ver != change.expected_ver || row.move_operation.len() != 16 {
+            // current replacement frontier: operation and observed dest UUID.
+            if row.move_operation.len() != 16 {
                 return None;
             }
             let observed_uuid = observed(&to.node)?;
@@ -3699,9 +3706,6 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         if v.epoch == rt.view.epoch {
-            if rt.identity {
-                rt.identity_chunks = v.chunks.clone();
-            }
             for (i, new) in v.chunks.iter().enumerate() {
                 rt.merge_chunk(i, new);
             }
@@ -4170,8 +4174,9 @@ impl<D: BlockDevice> Engine<D> {
             if let Some(rt) = self.targets.get_mut(volume) {
                 rt.deposed_reported = true;
             }
+            self.cancel_local_hellos(volume);
             for sess in &sessions {
-                self.release_local_admission(volume, sess);
+                self.end_local_session(volume, sess);
                 if let Sess::Remote { key, .. } = sess {
                     self.net.send(NetCommand::Close { key: *key });
                 }
@@ -4277,9 +4282,10 @@ impl<D: BlockDevice> Engine<D> {
             .get(volume)
             .is_some_and(|rt| rt.generation == generation)
         {
+            self.cancel_local_hellos(volume);
             let rt = self.targets.remove(volume).expect("target");
             for s in rt.sessions.values() {
-                self.release_local_admission(volume, s);
+                self.end_local_session(volume, s);
                 if let Sess::Remote { key, .. } = s {
                     self.net.send(NetCommand::Close { key: *key });
                 }
@@ -4387,6 +4393,7 @@ impl<D: BlockDevice> Engine<D> {
                 let req = msg.req;
                 let epoch = msg.epoch;
                 let session = msg.session;
+                self.cancel_local_hellos(volume);
                 // A Hello fences the store, which settles it: a held group starts first.
                 self.settle_local(now);
                 if !self.admit() {
@@ -4907,6 +4914,55 @@ impl<D: BlockDevice> Engine<D> {
         }
     }
 
+    /// Ends a removed target's local session: its admission slot, and the session itself, so a later
+    /// target of the volume starts afresh.
+    fn end_local_session(&mut self, volume: &str, sess: &Sess) {
+        self.release_local_admission(volume, sess);
+        if let Sess::Local {
+            sref: Some(sref), ..
+        } = sess
+        {
+            self.service.drop_session(*sref);
+        }
+    }
+
+    /// Cancels the volume's local Hellos still in progress: a newer one replaces them, or the
+    /// target goes away.
+    fn cancel_local_hellos(&mut self, volume: &str) {
+        let ids: Vec<_> = self
+            .pending_hello
+            .iter()
+            .filter(|(_, p)| matches!(p.sink, HelloSink::Local { .. }) && p.volume == volume)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let _ = self.abandon_hello(id);
+        }
+    }
+
+    /// Cancels a Hello in progress and its grant, and gives back everything it reserved.
+    fn abandon_hello(&mut self, id: BootstrapId) -> Option<PendingHello> {
+        let actions = self.service.cancel_hello(id, "refused");
+        for action in actions {
+            if let BootstrapAction::CancelGrant { grant, .. } = action {
+                self.meta_call(
+                    Call::CancelReplicaGrant(pb::CancelReplicaGrantRequest {
+                        grant: grant.to_vec(),
+                    }),
+                    MetaWait::CancelGrant { id },
+                );
+            }
+        }
+        let pending = self.pending_hello.remove(&id)?;
+        self.release_grant_reservation(pending.grant_bytes);
+        if pending.local_pending {
+            self.net
+                .admission()
+                .end_pending(&pending.peer, &pending.volume);
+        }
+        Some(pending)
+    }
+
     fn next_bootstrap_id(&mut self, connection_id: u64) -> BootstrapId {
         let attempt = self.next_bootstrap;
         self.next_bootstrap = self.next_bootstrap.saturating_add(1);
@@ -5170,6 +5226,24 @@ impl<D: BlockDevice> Engine<D> {
             self.fail_hello(now, id, "ready");
             return;
         };
+        if let HelloSink::Local {
+            volume, session, ..
+        } = &pending.sink
+            && !self.targets.get(volume).is_some_and(|rt| {
+                matches!(rt.sessions.get(&rt.local),
+                    Some(Sess::Local { session: s, sref: None, .. }) if s == session)
+            })
+        {
+            // The target is gone, or has opened another session since.
+            self.service.drop_session(sref);
+            self.release_grant_reservation(pending.grant_bytes);
+            if pending.local_pending {
+                self.net
+                    .admission()
+                    .end_pending(&pending.peer, &pending.volume);
+            }
+            return;
+        }
         let bytes = allowed.len().saturating_mul(64);
         if self
             .net
@@ -5257,26 +5331,9 @@ impl<D: BlockDevice> Engine<D> {
 
     fn fail_hello(&mut self, now: Instant, id: BootstrapId, reason: &str) {
         let req = self.service.hello_attempt(id).map(|attempt| attempt.req);
-        let actions = self.service.cancel_hello(id, "refused");
-        for action in actions {
-            if let BootstrapAction::CancelGrant { grant, .. } = action {
-                self.meta_call(
-                    Call::CancelReplicaGrant(pb::CancelReplicaGrantRequest {
-                        grant: grant.to_vec(),
-                    }),
-                    MetaWait::CancelGrant { id },
-                );
-            }
-        }
-        let Some(pending) = self.pending_hello.remove(&id) else {
+        let Some(pending) = self.abandon_hello(id) else {
             return;
         };
-        self.release_grant_reservation(pending.grant_bytes);
-        if pending.local_pending {
-            self.net
-                .admission()
-                .end_pending(&pending.peer, &pending.volume);
-        }
         let stale = matches!(reason, "stale" | "fence");
         let fenced = self.service.volume_fence(&pending.volume);
         match pending.sink {
@@ -7773,6 +7830,77 @@ mod metadata_tests {
         assert_eq!(f.engine.net.admission().pending_count(), 1);
         f.finish_hellos();
         assert_eq!(f.engine.net.admission().pending_count(), 0);
+    }
+
+    fn local_hello(f: &mut Fixture, session: u64) {
+        f.engine.send_from_target(
+            Instant::now(),
+            "v",
+            0,
+            ToReplica {
+                vol: 0,
+                epoch: 7,
+                session,
+                req: session,
+                body: Request::Hello { chunks: vec![0] },
+            },
+        );
+    }
+
+    /// Lets the copies the fixture grants be created, so the next Hello opens as a member.
+    fn earn_local(f: &mut Fixture) {
+        local_hello(f, 1);
+        f.finish_hellos();
+        f.finish_hellos();
+    }
+
+    #[test]
+    fn superseded_and_detached_local_hellos_leave_no_admission_slot() {
+        let mut f = Fixture::new(1);
+        earn_local(&mut f);
+        for session in 10..30 {
+            // The second Hello replaces the first while its grant is still being read.
+            local_hello(&mut f, session * 2);
+            local_hello(&mut f, session * 2 + 1);
+            assert_eq!(f.engine.net.admission().pending_count(), 1);
+            f.finish_hellos();
+            assert_eq!(f.engine.net.admission().pending_count(), 0);
+            assert_eq!(f.engine.net.admission().active_count(), 1);
+        }
+        local_hello(&mut f, 100);
+        f.engine.remove_target("v", 1, IoError::Deposed);
+        f.finish_hellos();
+        assert!(f.engine.pending_hello.is_empty());
+        assert_eq!(f.engine.net.admission().pending_count(), 0);
+        assert_eq!(f.engine.net.admission().active_count(), 0);
+    }
+
+    #[test]
+    fn stale_refresh_does_not_regress_identity_rows() {
+        let mut f = Fixture::new(1);
+        let row = |version, pending: usize| pb::ChunkMeta {
+            isr_ver: version,
+            initial_pending_refs: vec![pb::ReplicaRef::default(); pending],
+            ..f.volume.chunks[0].clone()
+        };
+        let (newer, earned, pending) = (row(5, 0), row(1, 0), row(1, 1));
+        let older = row(0, 1);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        rt.identity = true;
+        rt.identity_chunks = vec![newer.clone(), earned.clone()];
+        rt.view.chunks[0].isr_ver = 5;
+        rt.view.chunks[1].isr_ver = 1;
+        rt.merge_chunk(0, &older);
+        rt.merge_chunk(1, &pending);
+        assert_eq!(rt.identity_chunks, vec![newer, earned]);
+        // A change decided at another version than the row's names no refs.
+        let change = flaminio_repl::meta::IsrChange {
+            chunk: 0,
+            expected_ver: 4,
+            new_isr: [0].into(),
+            new_replicas: None,
+        };
+        assert!(identity_change_isr(rt, &BTreeMap::new(), "v", 7, &[change]).is_none());
     }
 
     #[test]

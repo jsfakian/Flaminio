@@ -15,7 +15,7 @@ extract() {
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
         on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
 }
-for f in valid_uuid valid_sha256 sha256 hex_operation_uuid b64_to_hex identity_inventory_empty ensure_identity_active; do
+for f in valid_uuid valid_sha256 sha256 hex_operation_uuid b64_to_hex identity_inventory_empty ensure_identity_active store_registered; do
     # shellcheck source=/dev/null
     source <(extract "$f")
     declare -F "$f" >/dev/null || {
@@ -154,6 +154,18 @@ reset_case
 run "empty inventory" 0 'identity_inventory_empty'
 echo nodes/ >"$inventory_file"
 run "inventory sees nodes" 1 'identity_inventory_empty'
+
+# meta-smoke waits for each node's opened store, in this shell as wait_for calls it.
+nodes_file=$t/nodes
+registered_metactl() { cat "$nodes_file"; }
+run_registered() {
+    local name=$1 want=$2 json=$3
+    printf '%s' "$json" >"$nodes_file"
+    run "$name" "$want" 'metactl() { registered_metactl; }; wait_for "a store" 0 store_registered fl-a'
+}
+run_registered "store registered" 0 '{"nodes":[{"id":"fl-b"},{"id":"fl-a","storeUuid":"u"}]}'
+run_registered "node without a store" 1 '{"nodes":[{"id":"fl-a"},{"id":"fl-b","storeUuid":"u"}]}'
+run_registered "no answer" 1 ''
 
 if ((failed)); then
     echo "identity-activation-test: $failed failure(s) in $n cases"

@@ -5396,6 +5396,56 @@ mod tests {
 
     /// Chunk 0's digests differ; chunk 1 is waited: its digest goes before chunk 0's
     /// repairs, which were queued ahead of it.
+    /// Runs a read, a fast read and a write while an initial copy is pending: whether any was
+    /// served, and whether both queued operations finish once none is pending.
+    fn io_while_pending_initial(admit: bool) -> (bool, bool) {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.write(0, 7);
+        b.deposed_ok = admit; // the fast read the mutant admits is never finished
+        b.t.bugs.admit_pending_io = admit;
+        b.t.set_pending_initial(0, 1);
+        let fast = b.t.try_fast_read(b.now, 0, Extent::new(0, 1)).is_some();
+        let read = b.read(0);
+        let write = b.write_at(0, 1, 8);
+        b.advance(10 * MS);
+        let served = fast || b.done.contains_key(&read) || b.done.contains_key(&write);
+        b.t.set_pending_initial(0, 0);
+        b.advance(10 * MS);
+        let finished = b.done.get(&read) == Some(&OpResult::Read(vec![7]))
+            && b.done.get(&write) == Some(&OpResult::Written);
+        (served, finished)
+    }
+
+    #[test]
+    fn client_io_waits_for_every_initial_copy() {
+        assert_eq!(io_while_pending_initial(false), (false, true));
+        assert!(
+            io_while_pending_initial(true).0,
+            "the mutant was not caught"
+        );
+    }
+
+    /// A repair is not sent while an initial copy is pending.
+    #[test]
+    fn repair_waits_for_every_initial_copy() {
+        for admit in [false, true] {
+            let mut b = Bench::new(&[1, 2], 1);
+            b.diverge(2, 0, 2, 9);
+            b.hold.insert(2, is_digest);
+            b.restart(1);
+            b.t.bugs.admit_pending_io = admit;
+            b.t.set_pending_initial(0, 1);
+            b.hold.remove(&2);
+            b.deliver_from(2);
+            b.advance(10 * MS);
+            let repaired = b.replicas[&2].block(VOL, 0, 2) == Some(0);
+            assert_eq!(repaired, admit);
+            b.t.set_pending_initial(0, 0);
+            b.until("serving", |b| b.t.is_settled());
+            assert_eq!(b.replicas[&2].block(VOL, 0, 2), Some(0));
+        }
+    }
+
     fn repairs_not_waited(today: bool) {
         let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
         b.today = today;

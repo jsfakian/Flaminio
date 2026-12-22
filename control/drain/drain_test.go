@@ -582,3 +582,31 @@ func TestCheckDrainAvailableBeforeActivation(t *testing.T) {
 		t.Fatalf("empty LEGACY drain: %+v", check)
 	}
 }
+
+// A volume whose membership the metadata service refuses to give does not stop the others' moves.
+func TestDrainMovesOtherVolumesPastAnUnavailableOne(t *testing.T) {
+	refuse := grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		if r, ok := req.(*metav1.GetVolumeRequest); ok && r.GetId() == "v1" {
+			return nil, status.Error(codes.FailedPrecondition, "volume is quarantined")
+		}
+		return h(ctx, req)
+	})
+	c, _, store := client(t, refuse)
+	ctx := context.Background()
+	for _, n := range []string{"a", "b", "d"} {
+		addNode(t, c, n, nil)
+	}
+	for _, v := range []string{"v1", "v2"} {
+		createVolume(t, c, store, v, 4<<20, 2)
+	}
+	if _, err := c.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "b", Draining: true}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Step(ctx, c, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.Unavailable, []string{"v1"}) || p.Moving != p.Remaining {
+		t.Fatalf("step: %+v", p)
+	}
+}

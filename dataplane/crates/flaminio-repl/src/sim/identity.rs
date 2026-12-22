@@ -75,7 +75,8 @@ enum Delayed {
 
 #[derive(Debug, Clone)]
 enum Held {
-    Grant(usize, HelloIdentity),
+    /// The metadata service's answer, on its way.
+    Grant(usize, HelloIdentity, [u8; 32], [u8; 32]),
     Cleanup(usize, HelloIdentity, u64),
     Fence(usize, HelloIdentity, u64, Epoch, SessionRef),
     Create(
@@ -231,9 +232,31 @@ impl Model {
         self.next_attempt += 1;
         self.next_session += 1;
         let hello = self.hello(node, vec![0]);
+        self.bootstrap_with(node, hello)
+    }
+
+    /// Sends `hello` to the replica on `node`, whatever store it names.
+    fn bootstrap_with(
+        &mut self,
+        node: usize,
+        hello: HelloIdentity,
+    ) -> Result<BootstrapState, String> {
         self.boots[node].set_held(self.stores[node].chunks.keys().copied().collect());
         self.boots[node].set_durable_fence(self.stores[node].fence);
+        let previous = self.boots[node].session().map(|s| s.bootstrap);
         let actions = self.boots[node].hello_accepted(hello.clone());
+        if actions
+            .iter()
+            .any(|a| matches!(a, BootstrapAction::OpenGrant { .. }))
+        {
+            self.history.push(IdentityObs::HelloAccepted {
+                expected: hello.expected.store,
+                opened: self.stores[node].uuid,
+            });
+            if let Some(id) = previous.filter(|id| *id != hello.id) {
+                self.history.push(IdentityObs::Cancelled { id });
+            }
+        }
         self.drive(node, hello, actions)
     }
 
@@ -247,7 +270,12 @@ impl Model {
             match action {
                 BootstrapAction::OpenGrant { hello, .. } => {
                     if self.delay_grant {
-                        self.held.push(Held::Grant(node, hello));
+                        let record = self
+                            .meta
+                            .open_grant_for(VOL, &hello)
+                            .map_err(|e| e.to_string())?;
+                        self.held
+                            .push(Held::Grant(node, hello, record.grant, record.digest));
                         return Ok(self.boots[node].state());
                     }
                     match self.meta.open_grant_for(VOL, &hello) {
@@ -404,7 +432,7 @@ impl Model {
                     });
                     self.target.open_session(hello.expected, session);
                     if allowed.iter().any(|row| row.role == Role::Member) {
-                        let mut earned = self.meta.volume(VOL).expect("volume").chunks[0]
+                        let earned = self.meta.volume(VOL).expect("volume").chunks[0]
                             .isr_refs
                             .iter()
                             .copied()
@@ -415,9 +443,6 @@ impl Model {
                                     .all(|p| p != r)
                             })
                             .collect::<BTreeSet<_>>();
-                        if self.bugs.replica.identity_alias {
-                            earned.insert(hello.expected);
-                        }
                         self.target.set_earned(0, earned);
                     }
                     let pending = self.meta.volume(VOL).expect("volume").chunks[0]
@@ -503,7 +528,7 @@ impl Model {
             .clone();
         for r in &isr {
             let node = r.node as usize;
-            if self.stores[node].uuid != r.store && !self.bugs.replica.identity_alias {
+            if self.stores[node].uuid != r.store {
                 continue;
             }
             if let Some(chunk) = self.stores[node].chunks.get_mut(&0) {
@@ -534,15 +559,7 @@ impl Model {
             chunk: 0,
             count: pending,
         });
-        let alias_source = if self.bugs.replica.identity_alias {
-            self.history.iter().rev().find_map(|obs| match obs {
-                IdentityObs::Lost { node, new, .. } => Some(ReplicaRef::new(*node, *new)),
-                _ => None,
-            })
-        } else {
-            None
-        };
-        let Some(source) = alias_source.or_else(|| self.target.source(0)) else {
+        let Some(source) = self.target.source(0) else {
             self.history.push(IdentityObs::Read {
                 source_node: 0,
                 source_uuid: [0; 16],
@@ -557,19 +574,14 @@ impl Model {
             .get(&0)
             .and_then(|c| c.get(&block).copied())
             .unwrap_or(0);
-        let earned = self.meta.volume(VOL).expect("volume").chunks[0]
-            .isr_refs
-            .contains(&source)
-            && self.stores[node].uuid == source.store;
-        let ok =
-            earned || self.bugs.replica.identity_alias || self.bugs.target.promote_blank_source;
+        // The checker compares the store that answered, not the ref the target chose.
         self.history.push(IdentityObs::Read {
             source_node: source.node,
-            source_uuid: source.store,
+            source_uuid: self.stores[node].uuid,
             value,
-            ok,
+            ok: true,
         });
-        if ok { Some(value) } else { None }
+        Some(value)
     }
 
     /// Crash keeps UUID and durable state. Volatile bootstrap/session is lost.
@@ -578,13 +590,8 @@ impl Model {
             return Err("held".into());
         };
         match held {
-            Held::Grant(node, hello) => {
-                let record = self
-                    .meta
-                    .open_grant_for(VOL, &hello)
-                    .map_err(|e| e.to_string())?;
-                let actions =
-                    self.boots[node].grant_opened(hello.id, record.grant, record.digest, 0);
+            Held::Grant(node, hello, grant, digest) => {
+                let actions = self.boots[node].grant_opened(hello.id, grant, digest, 0);
                 self.drive(node, hello, actions)
             }
             Held::Cleanup(node, hello, action) => {
@@ -643,7 +650,7 @@ impl Model {
 
     pub fn crash(&mut self, node: usize) {
         self.held.retain(|held| match held {
-            Held::Grant(n, _)
+            Held::Grant(n, _, _, _)
             | Held::Cleanup(n, _, _)
             | Held::Fence(n, _, _, _, _)
             | Held::Create(n, _, _, _, _, _, _)
@@ -780,12 +787,6 @@ impl Model {
             .begin_replacement(0, source, required.clone(), frontier)
             .is_err()
         {
-            self.history.push(IdentityObs::Join {
-                node: lost as u32,
-                uuid: new.store,
-                complete: false,
-                frontier_match: false,
-            });
             return Ok(false);
         }
         let src = source.node as usize;
@@ -848,26 +849,32 @@ impl Model {
         }
         let complete = self.target.reconstruction_complete(0);
         let current = self.meta.frontier(VOL, 0, new).map_err(|e| e.to_string())?;
-        let evidence = if self.bugs.target.join_stale_frontier {
-            CompletionFrontier {
-                chunk_version: frontier.chunk_version.saturating_sub(1),
-                ..frontier
-            }
-        } else {
-            frontier
-        };
-        let joined = self.target.join_frontier(0, evidence, current).is_ok()
-            && self
-                .meta
-                .join_replacement(VOL, 0, evidence, current)
-                .is_ok();
+        self.join(0, new, complete, frontier, current)
+    }
+
+    /// Proposes the join with the frontier the copy was made at. What the target proposes is
+    /// recorded, whether or not the metadata service would also refuse it.
+    fn join(
+        &mut self,
+        chunk: ChunkIdx,
+        new: ReplicaRef,
+        complete: bool,
+        evidence: CompletionFrontier,
+        current: CompletionFrontier,
+    ) -> Result<bool, String> {
+        if self.target.join_frontier(chunk, evidence, current).is_err() {
+            return Ok(false);
+        }
         self.history.push(IdentityObs::Join {
-            node: lost as u32,
+            node: new.node,
             uuid: new.store,
             complete,
             frontier_match: evidence == current,
         });
-        Ok(joined)
+        Ok(self
+            .meta
+            .join_replacement(VOL, chunk, evidence, current)
+            .is_ok())
     }
 
     pub fn credit_old_ack_after_replace(&mut self, lost: usize, old_session: SessionRef) -> bool {
@@ -941,6 +948,7 @@ pub fn run_clean() -> Result<(), String> {
     witness_frontier_current_at_join(IdentityBugs::default())?;
     witness_pending_initial_io(IdentityBugs::default())?;
     witness_delayed_callbacks(IdentityBugs::default())?;
+    witness_late_callbacks(IdentityBugs::default())?;
     Ok(())
 }
 
@@ -1001,17 +1009,19 @@ pub fn witness_earned_ref_only(bugs: IdentityBugs) -> Result<(), String> {
     if !m.write_block(0, 7)? {
         return Err("write".into());
     }
+    let old = ReplicaRef::new(1, m.stores[1].uuid);
+    let old_generation = m.stores[1].generation;
     m.lost_store(1)?;
-    // Hello the replacement store through Bootstrap; the checker observes the read.
+    // A Hello that still names the lost store reaches the one that replaced it.
+    m.next_attempt += 1;
+    m.next_session += 1;
+    let mut hello = m.hello(1, vec![0]);
+    hello.expected.store = old.store;
+    hello.generation = old_generation;
+    let _ = m.bootstrap_with(1, hello)?;
     let _ = m.bootstrap(1);
-    let read = m.read_block(0);
-    if m.bugs.replica.identity_alias {
-        if read.is_none() {
-            return Err("identity_alias: blank replacement did not serve".into());
-        }
-    } else if read == Some(0) {
-        return Err("earned_ref_only: blank replacement served a read".into());
-    }
+    m.crash(0);
+    let _ = m.read_block(0);
     crate::sim::check::check_identity(m.history())
 }
 
@@ -1256,10 +1266,7 @@ pub fn witness_no_source(bugs: IdentityBugs) -> Result<(), String> {
     m.lost_store(0)?;
     m.lost_store(1)?;
     let read = m.read_block(0);
-    if read.is_some() && !m.bugs.target.promote_blank_source {
-        return Err("no_authoritative_source_no_success: read succeeded".into());
-    }
-    if m.write_block(0, 4)? && !m.bugs.target.promote_blank_source {
+    if read.is_none() && m.write_block(0, 4)? {
         return Err("no_authoritative_source_no_success: write succeeded".into());
     }
     crate::sim::check::check_identity(m.history())
@@ -1335,21 +1342,19 @@ pub fn witness_frontier_current_at_join(bugs: IdentityBugs) -> Result<(), String
     // A later membership/epoch change makes the completion frontier stale.
     m.meta.attach(VOL, 0).map_err(|e| e.to_string())?;
     let current = m.meta.frontier(VOL, 0, new).map_err(|e| e.to_string())?;
-    let evidence = if m.bugs.target.join_stale_frontier {
-        frontier
-    } else {
-        current
-    };
-    let joined = m.target.join_frontier(0, evidence, current).is_ok()
-        && m.meta.join_replacement(VOL, 0, evidence, current).is_ok();
-    m.history.push(IdentityObs::Join {
-        node: 1,
-        uuid: new.store,
-        complete: m.target.reconstruction_complete(0),
-        frontier_match: evidence == current,
-    });
-    if joined && evidence != current {
+    let complete = m.target.reconstruction_complete(0);
+    if m.join(0, new, complete, frontier, current)? {
         return Err("frontier_current_at_join: joined on a stale frontier".into());
+    }
+    // The same copy joins at the frontier it was made at.
+    m.target
+        .begin_replacement(0, source, (0..BLOCKS).collect(), current)
+        .map_err(|e| e.to_string())?;
+    for block in 0..BLOCKS {
+        m.target.copy_block(0, block, false);
+    }
+    if !m.join(0, new, true, current, current)? {
+        return Err("frontier_current_at_join: the current frontier was refused".into());
     }
     crate::sim::check::check_identity(m.history())
 }
@@ -1378,6 +1383,34 @@ pub fn witness_pending_initial_io(bugs: IdentityBugs) -> Result<(), String> {
         return Err("write after earn".into());
     }
     crate::sim::check::check_identity(m.history())
+}
+
+/// Each delayed callback arrives after a newer Hello, at a newer epoch, has replaced its attempt.
+pub fn witness_late_callbacks(bugs: IdentityBugs) -> Result<(), String> {
+    for kind in 0..5 {
+        let mut m = Model::new(2, bugs.clone());
+        m.setup_rf(2, 1)?;
+        m.delay_callbacks(kind == 0, kind == 1, kind == 2, kind == 3, kind == 4);
+        let _ = m.bootstrap(0)?;
+        if m.held_len() != 1 {
+            return Err(format!("late callback {kind} was not held"));
+        }
+        m.delay_callbacks(false, false, false, false, false);
+        m.meta.attach(VOL, 0).map_err(|e| e.to_string())?;
+        m.target.epoch = m.meta.volume(VOL).expect("volume").epoch;
+        let _ = m.bootstrap(0)?;
+        let newer = (m.boots[0].session(), m.boots[0].state());
+        let _ = m.deliver_held()?;
+        crate::sim::check::check_identity(m.history())?;
+        if (m.boots[0].session(), m.boots[0].state()) != newer {
+            return Err(format!("late callback {kind} changed the newer attempt"));
+        }
+        if m.bootstrap(0)? != BootstrapState::Ready {
+            return Err(format!("no session after late callback {kind}"));
+        }
+        crate::sim::check::check_identity(m.history())?;
+    }
+    Ok(())
 }
 
 pub fn witness_delayed_callbacks(bugs: IdentityBugs) -> Result<(), String> {

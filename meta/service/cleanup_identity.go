@@ -338,10 +338,6 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 	count64 := uint64(count)
 	for root.Phase == domain.TombstoneBuilding && root.SourceCursor >= count64 && int(root.SourceCursor-count64) < len(h.FencedRefs) {
 		ref := h.FencedRefs[root.SourceCursor-count64]
-		charge, err := domain.ChunkCharge(h.ChunkBytes, 1, 1)
-		if err != nil {
-			return err
-		}
 		g, grev, _, err := s.readGate(ctx, h.ID)
 		if err != nil {
 			return err
@@ -375,7 +371,8 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 		} else {
 			newRefs++
 		}
-		if err := domain.AddTombstoneCharge(&row, ref, charge.Bytes, charge.Slots); err != nil {
+		// A fence holder keeps one slot and no bytes (docs/issues/72).
+		if err := domain.AddTombstoneCharge(&row, ref, 0, 1); err != nil {
 			return err
 		}
 		rb, err := domain.EncodeTombstoneRefRow(row)

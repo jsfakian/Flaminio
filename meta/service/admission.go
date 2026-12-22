@@ -213,6 +213,11 @@ func (s *Service) countDrainChunks(ctx context.Context, node string, identity bo
 				return 0, 0, err
 			}
 		}
+		if unlocatedChunk(e.Value) {
+			// Its replicas may be on any node: never report this one drained.
+			placement++
+			continue
+		}
 		for _, r := range c.Replicas {
 			if r == node {
 				placement++
@@ -224,6 +229,13 @@ func (s *Service) countDrainChunks(ctx context.Context, node string, identity bo
 		}
 	}
 	return placement, incoming, nil
+}
+
+// unlocatedChunk reports a quarantined chunk whose record names no replica: enrollment could not
+// tell which stores hold it.
+func unlocatedChunk(raw []byte) bool {
+	var c domain.IdentityChunk
+	return json.Unmarshal(raw, &c) == nil && c.IdentityState == domain.IdentityStateQuarantined && len(c.ReplicaRefs) == 0
 }
 
 // Inventory validates stored schema, not current geometry admission. Unsupported legacy

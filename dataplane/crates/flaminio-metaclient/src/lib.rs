@@ -260,9 +260,11 @@ impl MetaClient {
                             endpoints.iter().map(|e| e.connect_lazy()).collect()
                         });
                         loop {
-                            while let Ok((id, answer)) =
-                                busy_rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv()
-                            {
+                            loop {
+                                // Not held while the answer is delivered.
+                                let next =
+                                    busy_rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+                                let Ok((id, answer)) = next else { break };
                                 on_answer(id, answer);
                             }
                             if !admit.lock().unwrap_or_else(|e| e.into_inner())() {

@@ -187,3 +187,43 @@ Found while running the gates, also fixed and in round 2's scope (reasons in `de
 the metadata client never reached a third endpoint after two dead ones; idle metadata workers
 did not recheck admission; `make contracts` had a quoting error and pre-identity interop
 fixtures; `make hygiene` failed on code that identity left unused.
+
+### Round 2
+
+Reviewed `641542a..0c02b54` except generated files: code correctness (medium) and security.
+Status: needs_fix. Round 1 findings not named here were confirmed fixed. Those left open:
+
+- **R1-R-H1, R1-R-H2 High:** the `join_stale_frontier` and `identity_alias` mutants were caught by
+  their witnesses, not by the production rule. Fixed: one path for clean and mutant runs; the
+  checkers see what the target proposed, the store that answered and the Hello accepted.
+- **R1-C-H1 High:** `meta-smoke` waited through `bash -c` for a shell function. Fixed:
+  `store_registered`, with script tests.
+- **R1-M-H3 High, R1-M-M7 Medium:** R2-M-1 to R2-M-3 and R2-M-5.
+- **R1-R-H3, R1-R-M1 Medium, R1-R-L2 Low:** no test of the target's pending-copy barrier; late
+  callbacks never delivered. Fixed with target tests and `witness_late_callbacks`.
+- **R1-M-M9 Medium:** the wire fixture held four frames. Fixed: every profile and mode, maximal and
+  refused frames, FLCT v1 to v3, checked by Go and Rust (`decisions.md` for what stays out).
+- **R1-D-L1 Low:** R2-D-1.
+
+New findings, each fixed in the round 2 fix commit with a regression test unless noted:
+
+- **R2-M-1 High:** quarantining a chunk rewrote its header from the stored one, losing the
+  conversion and fence holders.
+- **R2-M-2 High:** quarantining an item again overwrote its saved source.
+- **R2-M-3 High:** correcting a chunk left its volume quarantined, and verification accepted it.
+- **R2-M-4 Medium:** verification bounded conversion records at 2048 bytes, their writer at 8192.
+- **R2-M-5 Medium:** an existing store-lifetime record made enrollment impossible to finish.
+- **R2-M-6 Low:** an ambiguous commit revoked a lease its key may use. No test: it needs an etcd
+  error after a commit.
+- **R2-M-7 Low:** sources of kinds never rebuilt from them were saved. No test.
+- **R2-M-8 Low:** a fence holder was charged bytes.
+- **R2-D-1 High:** a replaced or detached local Hello leaked an active-session slot; 16 stopped
+  the node's local sessions.
+- **R2-D-2 Medium:** a late refresh replaced newer exact refs.
+- **R2-D-3 Low:** an older Hello finishing last replaced a newer session. No test of its own.
+- **R2-C-1 Medium:** one quarantined volume stopped every drain.
+- **R2-C-2 Medium:** `meta-smoke` no longer registered the witness. Lab only, not run.
+- **R2-C-3 Medium:** `docs/lab.md` was stale.
+
+Nits: the busy-answer lock and the `confirm.sh` wording are fixed. `FinishReplicaGrant` holding the
+grant lock across one etcd check, and workers left polling when a later one cannot start, stay.

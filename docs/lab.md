@@ -200,7 +200,8 @@ make meta-smoke      # register nodes, create and attach a volume, lose one then
 `make meta-smoke` records an earlier run (2026-10-09). Against this revision it also needs
 identity mode `ACTIVE` after enrollment; that activation has not been run in the lab.
 
-1. Registers the three nodes, with fl-w as a witness.
+1. Starts each data node's service, waits until it has registered the store it opened, and
+   labels the nodes. fl-w is registered as a witness, without a store.
 2. Creates a 1 GiB volume (RF 2, 256 MiB chunks), with every replica on fl-a and fl-b.
 3. Attaches it through fl-b's service (epoch first+1; a volume starts at its first epoch, the
    revision of its claim: #30).
@@ -420,8 +421,8 @@ fl-c, and `vol-confirm` refuses it.
 only when all of these hold, checked in this order:
 1. NODE is one data node, not a metadata cluster member;
 2. NODE's tombstones list the volume (otherwise there is nothing to do);
-3. nothing on NODE matches `confirm.sh`'s no-sweep check: no CSI plugin, no node agent, no
-   kubelet or k3s;
+3. nothing on NODE matches `confirm.sh`'s no-sweep check: no kubelet or k3s,
+   whose nodes run the IO that confirms by itself;
 4. the volume is attached nowhere, and no stopped node's data plane still runs;
 5. NODE's data plane is its `flaminio-node` unit, on the disk the claim policy calls ours; then
    its replicas of the volume are deleted;

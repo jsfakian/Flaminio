@@ -204,3 +204,18 @@ not new approvals. These corrections remain unapproved.
   engines register their formatted store and create their initial copies.
 - **Name-based create, delete and tombstone helpers are removed:** identity replaced their only
   callers, and `make hygiene` refuses unused code.
+
+## Settled while fixing implementation review round 2
+
+- **A header counts its quarantined chunks (R2-M-1, R2-M-3):** `quarantined_chunks`, beside
+  `quarantine`, which names the header's own item. The volume is available when neither is set, so
+  each correction lifts only its own cause. A chunk is quarantined only after its header is
+  converted: a batch holding both stops before the chunk, and the next one takes it.
+- **A quarantined item's source is saved once (R2-M-2),** for headers, chunks and create plans, the
+  kinds a correction rebuilds.
+- **A drain passes volumes it cannot read (R2-C-1)** and reports them. CheckDrain counts a
+  quarantined chunk that names no replica against every node: its copies may be there, so no node
+  is certified empty until it is corrected.
+- **Shared wire fixture (R1-M-M9):** snapshot and root payloads belong to #51 and #58, which define
+  their canonical bytes, and FLDT vectors stay with the handoff tests. Bootstrap refusals are
+  checked by the engine and replica tests, not by the fixture.

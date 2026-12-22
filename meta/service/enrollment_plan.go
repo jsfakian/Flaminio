@@ -61,6 +61,15 @@ func (p *txnPlan) put(key string, value []byte) {
 	p.ops = append(p.ops, kv.Op{Key: key, Value: value})
 }
 
+// planned returns the value this plan writes to key.
+func (p *txnPlan) planned(key string) ([]byte, bool) {
+	i, ok := p.opAt[key]
+	if !ok || p.ops[i].Delete {
+		return nil, false
+	}
+	return p.ops[i].Value, true
+}
+
 func (p *txnPlan) del(key string) {
 	if i, ok := p.opAt[key]; ok {
 		p.ops[i] = kv.Op{Key: key, Delete: true}
@@ -74,13 +83,18 @@ func (p *txnPlan) fits() bool {
 	return len(p.cmps) <= kv.MaxTxnOps && len(p.ops) <= kv.MaxTxnOps
 }
 
+// maxConversionRecordBytes bounds a stored conversion record, with its binding, for its writer and
+// every reader.
+const maxConversionRecordBytes = 8 << 10
+
 type convertResult struct {
 	resolution string
 	current    []byte
 	quarantine bool
+	reason     string // why the conversion itself quarantined the item
 }
 
-func (s *Service) planConvertItem(ctx context.Context, op string, item storedInventoryItem, b *metav1.EnrollmentBinding, expectedRev uint64, expectedHash []byte, convRev int64, plan *txnPlan, itemIndex uint64) (convertResult, error) {
+func (s *Service) planConvertItem(ctx context.Context, op string, item storedInventoryItem, b *metav1.EnrollmentBinding, expectedRev uint64, expectedHash []byte, convRev int64, wasQuarantined bool, plan *txnPlan, itemIndex uint64) (convertResult, error) {
 	if item.Quarantine != "" && b.GetKnownOriginal() {
 		return convertResult{}, status.Error(codes.FailedPrecondition, item.Quarantine)
 	}
@@ -124,7 +138,13 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 			return convertResult{}, errStatus(err)
 		}
 	}
-	if item.Kind != uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_LEGACY_TOMBSTONE_PROJECTION) {
+	lifetime := item.Kind == uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_NODE) && strings.HasPrefix(item.SourceKey, prefix+"store-lifetime/")
+	if lifetime && ok && uint64(e.Rev) != expectedRev {
+		// The node's own item, enrolled earlier, writes this record from the store it observed.
+		if err := s.checkConvertedLifetime(ctx, op, item, e); err != nil {
+			return convertResult{}, err
+		}
+	} else if item.Kind != uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_LEGACY_TOMBSTONE_PROJECTION) {
 		if item.Quarantine == "" {
 			if !ok || uint64(e.Rev) != expectedRev {
 				return convertResult{}, status.Error(codes.Aborted, "inventory source changed")
@@ -156,7 +176,7 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 	}
 	switch item.Kind {
 	case uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_NODE):
-		if strings.HasPrefix(item.SourceKey, prefix+"store-lifetime/") {
+		if lifetime {
 			if err := plan.compare(item.SourceKey, e.Rev); err != nil {
 				return convertResult{}, err
 			}
@@ -166,13 +186,16 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 			return convertResult{}, err
 		}
 	case uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_HEADER):
-		cur, err := s.planHeader(ctx, item, b, e, res.quarantine, plan)
+		cur, unavailable, err := s.planHeader(ctx, item, b, e, res.quarantine, wasQuarantined, plan)
 		if err != nil {
 			return convertResult{}, err
 		}
 		res.current = cur
+		if unavailable != "" {
+			res.resolution, res.quarantine, res.reason = "QUARANTINED", true, unavailable
+		}
 	case uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CHUNK), uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CREATE_PLAN):
-		cur, err := s.planChunk(ctx, item, b, e, res.quarantine, plan)
+		cur, err := s.planChunk(ctx, item, b, e, res.quarantine, wasQuarantined, plan)
 		if err != nil {
 			return convertResult{}, err
 		}
@@ -212,7 +235,7 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 	if err != nil {
 		return convertResult{}, err
 	}
-	if len(cb) > 8192 {
+	if len(cb) > maxConversionRecordBytes {
 		return convertResult{}, status.Error(codes.ResourceExhausted, "conversion record")
 	}
 	ck := conversionKey(op, itemHashOf(item))
@@ -224,6 +247,9 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 		reason := b.GetQuarantineReason()
 		if reason == "" {
 			reason = item.Quarantine
+		}
+		if reason == "" {
+			reason = res.reason
 		}
 		qb, _ := json.Marshal(map[string]any{
 			"source_key": item.SourceKey, "source_hash": hex.EncodeToString(item.SourceHash),
@@ -245,32 +271,63 @@ func (s *Service) planConvertItem(ctx context.Context, op string, item storedInv
 			return convertResult{}, err
 		}
 		plan.put(qk, qb)
-		if len(e.Value) > 0 {
+		if len(e.Value) > 0 && correctsFromOriginal(item.Kind) {
+			// Written once: the record itself is rewritten as quarantined, so a later correction
+			// has only this copy of the source.
 			sk := quarantineSrcKey(op, itemHashOf(item))
-			se, sok, serr := s.kv.GetBounded(ctx, sk, domain.MaxIdentityChunkBytes)
-			if serr != nil && !errorsIsOversized(serr) {
+			se, sok, serr := s.kv.GetBounded(ctx, sk, sourceBound(item.Kind))
+			if serr != nil {
 				return convertResult{}, errStatus(serr)
 			}
-			srev := int64(0)
-			if sok {
-				srev = se.Rev
-			}
-			if err := plan.compare(sk, srev); err != nil {
+			if err := plan.compare(sk, se.Rev); err != nil {
 				return convertResult{}, err
 			}
-			plan.put(sk, e.Value)
+			if !sok {
+				plan.put(sk, e.Value)
+			}
 		}
 	}
 	return res, nil
 }
 
+// correctsFromOriginal reports whether correcting a quarantined item of this kind rebuilds it
+// from its saved source.
+func correctsFromOriginal(kind uint32) bool {
+	switch kind {
+	case uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_HEADER),
+		uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CHUNK),
+		uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CREATE_PLAN):
+		return true
+	}
+	return false
+}
+
+// checkConvertedLifetime accepts a store-lifetime record that changed since the inventory only
+// when it names the store this operation observed on the node.
+func (s *Service) checkConvertedLifetime(ctx context.Context, op string, item storedInventoryItem, e kv.Entry) error {
+	life, err := domain.DecodeStoreLifetime(e.Value)
+	if err != nil {
+		return status.Error(codes.DataLoss, "store lifetime")
+	}
+	node := strings.TrimPrefix(item.SourceKey, prefix+"store-lifetime/")
+	oe, ok, err := s.kv.GetBounded(ctx, observationKey(op, node), 1024)
+	if err != nil {
+		return errStatus(err)
+	}
+	var o enrollmentObservation
+	if !ok || json.Unmarshal(oe.Value, &o) != nil || life.LastUUID == nil || *life.LastUUID != o.UUID {
+		return status.Error(codes.Aborted, "inventory source changed")
+	}
+	return nil
+}
+
 func (s *Service) quarantineOriginal(ctx context.Context, item storedInventoryItem) ([]byte, error) {
-	e, ok, err := s.kv.GetBounded(ctx, quarantineSrcKey(itemKeyOp(item), itemHashOf(item)), domain.MaxIdentityChunkBytes)
+	e, ok, err := s.kv.GetBounded(ctx, quarantineSrcKey(itemKeyOp(item), itemHashOf(item)), sourceBound(item.Kind))
 	if err != nil {
 		return nil, errStatus(err)
 	}
 	if !ok {
-		return nil, status.Error(codes.FailedPrecondition, "quarantined chunk has no original source")
+		return nil, status.Error(codes.FailedPrecondition, "quarantined item has no original source")
 	}
 	return e.Value, nil
 }
@@ -282,7 +339,10 @@ func itemKeyOp(item storedInventoryItem) string {
 	return op
 }
 
-func (s *Service) quarantineHeaderInPlan(ctx context.Context, vol string, plan *txnPlan) error {
+// countQuarantinedChunk records in the volume's header that one more of its chunks is quarantined,
+// or one fewer: the volume is unavailable while any is. The header must be converted first, so
+// this never rewrites a legacy header or drops its fence holders.
+func (s *Service) countQuarantinedChunk(ctx context.Context, vol string, more bool, plan *txnPlan) error {
 	e, ok, err := s.kv.GetBounded(ctx, volumeKey(vol), domain.MaxIdentityHeaderBytes)
 	if err != nil {
 		return errStatus(err)
@@ -290,19 +350,30 @@ func (s *Service) quarantineHeaderInPlan(ctx context.Context, vol string, plan *
 	if !ok {
 		return nil
 	}
-	h, _, err := decodeStoredHeader(vol, e.Value)
+	raw := e.Value
+	if b, ok := plan.planned(volumeKey(vol)); ok {
+		raw = b
+	}
+	h, identity, err := decodeStoredHeader(vol, raw)
 	if err != nil {
 		return err
 	}
-	if h.IdentityState == domain.IdentityStateQuarantined {
-		return plan.compare(volumeKey(vol), e.Rev)
+	if !identity {
+		return status.Error(codes.FailedPrecondition, "the volume's header is not converted yet")
 	}
-	h.IdentitySchema = domain.IdentitySchema
-	h.IdentityState = domain.IdentityStateQuarantined
-	if h.ID == "" {
-		h.ID = vol
+	if more {
+		h.QuarantinedChunks++
+	} else {
+		if h.QuarantinedChunks == 0 {
+			return status.Error(codes.DataLoss, "quarantined chunk count")
+		}
+		h.QuarantinedChunks--
 	}
-	hb, err := json.Marshal(h)
+	h.IdentityState = ""
+	if h.Quarantine != "" || h.QuarantinedChunks > 0 {
+		h.IdentityState = domain.IdentityStateQuarantined
+	}
+	hb, err := domain.EncodeIdentityHeader(h)
 	if err != nil {
 		return err
 	}
@@ -363,87 +434,112 @@ func (s *Service) planNode(ctx context.Context, op string, item storedInventoryI
 	return nil
 }
 
-func (s *Service) planHeader(ctx context.Context, item storedInventoryItem, b *metav1.EnrollmentBinding, e kv.Entry, quarantine bool, plan *txnPlan) ([]byte, error) {
+// planHeader converts a volume header. The second result says why the conversion itself made the
+// volume unavailable, if it did.
+func (s *Service) planHeader(ctx context.Context, item storedInventoryItem, b *metav1.EnrollmentBinding, e kv.Entry, quarantine, wasQuarantined bool, plan *txnPlan) ([]byte, string, error) {
 	h, identity, err := decodeStoredHeader(item.SourceKey[len(prefix+"volumes/"):], e.Value)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var legacy struct {
 		Fenced []string `json:"fenced"`
 	}
-	_ = json.Unmarshal(e.Value, &legacy)
-	if identity && !quarantine && h.IdentityState != domain.IdentityStateQuarantined {
+	src := e.Value
+	// A header is unavailable by its own binding (wasQuarantined) or only by its chunks' count,
+	// which this item's correction neither sets nor clears.
+	chunks, lid := h.QuarantinedChunks, h.LegacyIncarnation
+	if wasQuarantined && !quarantine {
+		if src, err = s.quarantineOriginal(ctx, item); err != nil {
+			return nil, "", err
+		}
+		if h, identity, err = decodeStoredHeader(item.SourceKey[len(prefix+"volumes/"):], src); err != nil {
+			return nil, "", err
+		}
+		if h.LegacyIncarnation == "" && h.FirstEpoch == 0 {
+			h.LegacyIncarnation = lid
+		}
+		h.Quarantine = ""
+	}
+	_ = json.Unmarshal(src, &legacy)
+	if identity && !quarantine && !wasQuarantined && (h.IdentityState != domain.IdentityStateQuarantined || chunks > 0) {
 		g, grev, gok, err := s.readGate(ctx, h.ID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if !gok {
 			gb, err := domain.EncodeReplicaGate(domain.InitialGate())
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			if err := plan.compare(replicaGateKey(h.ID), 0); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			plan.put(replicaGateKey(h.ID), gb)
 		} else {
 			if err := plan.compare(replicaGateKey(h.ID), grev); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			_ = g
 		}
-		return e.Value, nil
+		return e.Value, "", nil
 	}
 	h.IdentitySchema = domain.IdentitySchema
+	unavailable := ""
 	if h.ID == "" {
 		h.ID = item.SourceKey[len(prefix+"volumes/"):]
 	}
 	if quarantine {
 		h.IdentityState = domain.IdentityStateQuarantined
-		h.FencedRefs = nil
 	} else {
 		if h.FirstEpoch == 0 && h.LegacyIncarnation == "" {
 			lid, err := canonicalLegacyID()
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			h.LegacyIncarnation = lid
 		}
 		h.IdentityState = ""
 		if len(legacy.Fenced) > domain.MaxFenceHolders {
-			h.IdentityState = domain.IdentityStateQuarantined
+			unavailable = "too many fence holders"
 		} else if len(legacy.Fenced) > 0 {
 			refs, err := refsFromPB(b.GetRefs())
 			if err != nil {
-				return nil, errStatus(err)
+				return nil, "", errStatus(err)
 			}
 			if len(refs) != len(legacy.Fenced) {
-				return nil, errStatus(fmt.Errorf("%w: binding refs must match stored fence holders", domain.ErrInvalid))
+				return nil, "", errStatus(fmt.Errorf("%w: binding refs must match stored fence holders", domain.ErrInvalid))
 			}
 			for i, node := range legacy.Fenced {
 				if refs[i].Node != node {
-					return nil, errStatus(fmt.Errorf("%w: binding ref order", domain.ErrInvalid))
+					return nil, "", errStatus(fmt.Errorf("%w: binding ref order", domain.ErrInvalid))
 				}
 				life, lifeRev, lok, err := s.readLifetime(ctx, node)
 				if err != nil {
-					return nil, err
+					return nil, "", err
 				}
 				if !lok || life.LastUUID == nil || *life.LastUUID != refs[i].DeviceUUID {
-					return nil, status.Error(codes.FailedPrecondition, "fence holder lifetime")
+					return nil, "", status.Error(codes.FailedPrecondition, "fence holder lifetime")
 				}
 				if err := plan.compare(storeLifetimeKey(node), lifeRev); err != nil {
-					return nil, err
+					return nil, "", err
 				}
 			}
 			h.FencedRefs = domain.SortRefs(refs)
 		}
 		if _, err := domain.AdmitIdentity(h.SizeBytes, h.ChunkBytes, h.Replicas, h.MinISR); err != nil {
 			if _, err2 := domain.AdmitPagedLegacy(h.SizeBytes, h.ChunkBytes, h.Replicas, h.MinISR); err2 != nil {
-				h.IdentityState = domain.IdentityStateQuarantined
+				unavailable = "unsupported geometry"
 			} else {
 				h.PagedLegacy = true
 			}
 		}
+	}
+	h.QuarantinedChunks = chunks
+	if quarantine || unavailable != "" {
+		h.Quarantine = itemHashOf(item)
+	}
+	if h.Quarantine != "" || chunks > 0 {
+		h.IdentityState = domain.IdentityStateQuarantined
 	}
 	hb, err := domain.EncodeIdentityHeader(h)
 	if err != nil {
@@ -451,33 +547,34 @@ func (s *Service) planHeader(ctx context.Context, item storedInventoryItem, b *m
 			hb, err = json.Marshal(h)
 		}
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	plan.put(item.SourceKey, hb)
 	g, grev, gok, err := s.readGate(ctx, h.ID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if !gok {
 		gb, err := domain.EncodeReplicaGate(domain.InitialGate())
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if err := plan.compare(replicaGateKey(h.ID), 0); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		plan.put(replicaGateKey(h.ID), gb)
 	} else {
 		if err := plan.compare(replicaGateKey(h.ID), grev); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		_ = g
 	}
-	return hb, nil
+	return hb, unavailable, nil
 }
 
-func (s *Service) planChunk(ctx context.Context, item storedInventoryItem, b *metav1.EnrollmentBinding, e kv.Entry, quarantine bool, plan *txnPlan) ([]byte, error) {
+func (s *Service) planChunk(ctx context.Context, item storedInventoryItem, b *metav1.EnrollmentBinding, e kv.Entry, quarantine, wasQuarantined bool, plan *txnPlan) ([]byte, error) {
+	vol := volumeFromChunkKey(item.SourceKey)
 	if quarantine {
 		c := domain.IdentityChunk{IdentitySchema: domain.IdentitySchema, IdentityState: domain.IdentityStateQuarantined}
 		if prev, err := domain.DecodeIdentityChunk(e.Value, 5); err == nil {
@@ -497,8 +594,8 @@ func (s *Service) planChunk(ctx context.Context, item storedInventoryItem, b *me
 			return nil, err
 		}
 		plan.put(item.SourceKey, cb)
-		if vol := volumeFromChunkKey(item.SourceKey); vol != "" {
-			if err := s.quarantineHeaderInPlan(ctx, vol, plan); err != nil {
+		if vol != "" && !wasQuarantined {
+			if err := s.countQuarantinedChunk(ctx, vol, true, plan); err != nil {
 				return nil, err
 			}
 		}
@@ -526,6 +623,11 @@ func (s *Service) planChunk(ctx context.Context, item storedInventoryItem, b *me
 			return nil, oerr
 		}
 		src = orig
+		if vol != "" && wasQuarantined {
+			if err := s.countQuarantinedChunk(ctx, vol, false, plan); err != nil {
+				return nil, err
+			}
+		}
 		if origChunk, err := domain.DecodeIdentityChunk(src, 5); err == nil && origChunk.IdentityState != domain.IdentityStateQuarantined {
 			cb, err := domain.EncodeIdentityChunk(origChunk)
 			if err != nil {
@@ -603,7 +705,7 @@ func (s *Service) planChunk(ctx context.Context, item storedInventoryItem, b *me
 		return nil, err
 	}
 	plan.put(item.SourceKey, cb)
-	if vol := volumeFromChunkKey(item.SourceKey); vol != "" {
+	if vol != "" {
 		_, grev, gok, err := s.readGate(ctx, vol)
 		if err != nil {
 			return nil, err

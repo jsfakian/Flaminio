@@ -2151,6 +2151,19 @@ fn catches_admit_pending_io() {
 }
 
 #[test]
+fn late_callbacks_never_revive_a_replaced_attempt() {
+    crate::sim::identity::witness_late_callbacks(crate::sim::identity::IdentityBugs::default())
+        .unwrap();
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.accept_cancelled_grant = true;
+    identity_caught(
+        "accept_cancelled_grant",
+        bugs,
+        crate::sim::identity::witness_late_callbacks,
+    );
+}
+
+#[test]
 fn delayed_metadata_callback_is_dropped_on_crash() {
     crate::sim::identity::witness_delayed_callbacks(crate::sim::identity::IdentityBugs::default())
         .unwrap_or_else(|e| panic!("{e}"));

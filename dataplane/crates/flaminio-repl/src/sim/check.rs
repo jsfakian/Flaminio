@@ -18,6 +18,11 @@ use crate::types::{
 /// Independent identity observations. Checkers consume this history, never core flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityObs {
+    /// A replica began to bootstrap a Hello for store `expected`, on the store it has open.
+    HelloAccepted {
+        expected: StoreId,
+        opened: StoreId,
+    },
     Registered {
         node: u32,
         uuid: StoreId,
@@ -174,6 +179,19 @@ pub fn initial_consumed_never_reissued(history: &[IdentityObs]) -> Result<(), St
     Ok(())
 }
 
+/// A replica serves only Hellos that name the store it has open: the same node with another store
+/// is another replica.
+pub fn hello_names_opened_store(history: &[IdentityObs]) -> Result<(), String> {
+    for obs in history {
+        if let IdentityObs::HelloAccepted { expected, opened } = obs
+            && expected != opened
+        {
+            return Err("hello_names_opened_store: a Hello for another store was accepted".into());
+        }
+    }
+    Ok(())
+}
+
 /// Read/source/repair success comes from the exact earned ref.
 pub fn earned_ref_only(history: &[IdentityObs]) -> Result<(), String> {
     let mut lost = Vec::new();
@@ -321,18 +339,16 @@ pub fn grant_role_before_create(history: &[IdentityObs]) -> Result<(), String> {
 
 /// Cancelled/superseded BootstrapId never publishes success.
 pub fn callbacks_cannot_resurrect(history: &[IdentityObs]) -> Result<(), String> {
-    let cancelled: Vec<_> = history
-        .iter()
-        .filter_map(|obs| match obs {
-            IdentityObs::Cancelled { id } => Some(*id),
-            _ => None,
-        })
-        .collect();
+    let mut cancelled = Vec::new();
     for obs in history {
-        if let IdentityObs::Ready { id, .. } = obs
-            && cancelled.contains(id)
-        {
-            return Err("callbacks_cannot_resurrect: cancelled BootstrapId published Ready".into());
+        match obs {
+            IdentityObs::Cancelled { id } => cancelled.push(*id),
+            IdentityObs::Ready { id, .. } if cancelled.contains(id) => {
+                return Err(
+                    "callbacks_cannot_resurrect: cancelled BootstrapId published Ready".into(),
+                );
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -468,6 +484,7 @@ pub fn pending_initial_blocks_io(history: &[IdentityObs]) -> Result<(), String> 
 pub fn check_identity(history: &[IdentityObs]) -> Result<(), String> {
     initial_durable_before_earned(history)?;
     initial_consumed_never_reissued(history)?;
+    hello_names_opened_store(history)?;
     earned_ref_only(history)?;
     ack_lease_ref_isolation(history)?;
     bootstrap_current_authority(history)?;

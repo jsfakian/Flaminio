@@ -680,6 +680,16 @@ impl<D: BlockDevice> ReplicaService<D> {
                 } => {
                     if let Some(attempt) = self.attempts.get(&id) {
                         let vol = attempt.vol;
+                        if self.core.session_identity(vol).is_some_and(|s| {
+                            (s.epoch, s.session) > (session.epoch, session.session)
+                        }) {
+                            // A newer Hello of the same target finished first.
+                            pending.push(BootstrapAction::Refused {
+                                id,
+                                reason: "superseded",
+                            });
+                            continue;
+                        }
                         self.core.raise_fence(vol, session.epoch);
                         let map = allowed.iter().map(|row| (row.chunk, *row)).collect();
                         self.core.install_session(vol, session, map);

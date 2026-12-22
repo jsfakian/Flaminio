@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
 )
 
@@ -107,6 +108,38 @@ func parseTombstoneIndexKeyParts(key string) (node, uuid, volume, op string, ok 
 	return parts[0], parts[1], parts[2], parts[3], true
 }
 
+// verifyQuarantineCoupling refuses a header whose availability disagrees with the recorded
+// resolutions: activation would make such a volume unreachable, or serve a quarantined chunk.
+func (s *Service) verifyQuarantineCoupling(ctx context.Context, item storedInventoryItem, quarantined bool) error {
+	header := item.Kind == uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_HEADER)
+	if !header && (item.Kind != uint32(metav1.InventoryItemKind_INVENTORY_ITEM_KIND_CHUNK) || !quarantined) {
+		return nil
+	}
+	vol := volumeFromChunkKey(item.SourceKey)
+	if header {
+		vol = strings.TrimPrefix(item.SourceKey, prefix+"volumes/")
+	}
+	e, ok, err := s.kv.GetBounded(ctx, volumeKey(vol), domain.MaxIdentityHeaderBytes)
+	if err != nil || !ok {
+		return err
+	}
+	h, _, err := decodeStoredHeader(vol, e.Value)
+	if err != nil {
+		if header && quarantined {
+			return nil // an undecodable source stays quarantined as it is
+		}
+		return err
+	}
+	unavailable := h.IdentityState == domain.IdentityStateQuarantined
+	if header && unavailable != (quarantined || h.QuarantinedChunks > 0) {
+		return fmt.Errorf("header quarantine disagrees with its conversion")
+	}
+	if !header && (!unavailable || h.QuarantinedChunks == 0) {
+		return fmt.Errorf("quarantined chunk in an available volume")
+	}
+	return nil
+}
+
 func (s *Service) verifyRuntimeKey(ctx context.Context, op string, j *enrollmentJob, keyPrefix, key string, raw []byte) error {
 	switch {
 	case strings.HasPrefix(keyPrefix, prefix+"store-shadow-tombstone/"):
@@ -119,7 +152,7 @@ func (s *Service) verifyRuntimeKey(ctx context.Context, op string, j *enrollment
 		if err := json.Unmarshal(raw, &item); err != nil {
 			return fmt.Errorf("inventory item")
 		}
-		ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), 8192)
+		ce, cok, err := s.kv.GetBounded(ctx, conversionKey(op, itemHashOf(item)), maxConversionRecordBytes)
 		if err != nil {
 			return err
 		}
@@ -133,7 +166,7 @@ func (s *Service) verifyRuntimeKey(ctx context.Context, op string, j *enrollment
 		if conv.Resolution != "EXACT" && conv.Resolution != "QUARANTINED" {
 			return fmt.Errorf("conversion resolution")
 		}
-		return nil
+		return s.verifyQuarantineCoupling(ctx, item, conv.Resolution == "QUARANTINED")
 	case strings.HasPrefix(keyPrefix, prefix+"store-conversion/"):
 		if !strings.HasPrefix(key, prefix+"store-conversion/"+op+"/") {
 			return nil
@@ -407,7 +440,7 @@ func verifyBound(kind uint32, keyPrefix string) int {
 	case strings.Contains(keyPrefix, "store-inventory/"):
 		return 16 << 10
 	case strings.Contains(keyPrefix, "store-conversion/"):
-		return 2048
+		return maxConversionRecordBytes
 	case strings.Contains(keyPrefix, "create-roots/"):
 		return domain.MaxCreateRecordBytes
 	default:
