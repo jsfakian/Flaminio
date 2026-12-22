@@ -344,3 +344,22 @@ Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:
 | NOSPACE delete-only exception | FAIL (test) | Existing #76 tests still pass the path (`create_test.go:523`, `create_nospace_etcd_test.go:19`); the #90 model check and mutant are missing (B4) |
 | Docs | FAIL (partial) | Protocol §§1/3/6/7/9, architecture §10.1, README, lab guide, follow-ups, Makefile help updated. See below |
 | Lab campaign | Pending | Not run; not counted as a failure |
+
+### Re-run after round 7
+
+Checked `0c19b27..c5f4c14`: **FAIL, tests only**; no missing or wrong production behaviour found.
+B1, B2, B3 and B4 are closed, B5 partly. S1 to S7 and S9 pass, as do every design row not named
+here. The lab campaign is pending. The fixes of round 7 have not been reviewed. Still open:
+
+- **Paged read and attach (and S8):** no engine test covers the data plane's paged attach and refresh
+  (`apply_page`), and no service test sends a target nonce to `AttachIdentityVolume`.
+- **B90 and transaction table:** no test of the transaction budget (120 compares or writes, bytes) at
+  its limit and one over, of the 1.5 MiB legacy source bound, or of the tombstone root and index caps.
+- **Bootstrap tests named in core-design.md:** 32 completion rows accepted, completion racing an epoch
+  or version change, an expired grant, a metadata outage during bootstrap.
+- **FE0/LID:** the CSI side of `attachment-status-v2`, and a Go-Rust-CSI first-epoch-0 acceptance test.
+
+Untested where the verdict is PASS: the replica-side `admit_pending_io` mutant is set by no test; no
+mutant trips `no_authoritative_source_no_success` or the simulator's `pending_initial_blocks_io`; the
+full copy of a move's destination has a unit test only; no concurrent activation race; the daemon's
+`observe_enrollment`. `flaminio-meta stores` does not show a quarantined pending deletion.

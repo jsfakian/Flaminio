@@ -71,7 +71,8 @@ join; do not erase/recreate history. With root profile, transfer and durably ver
 committed **and pinned** root and its receipts using #58's root/barrier transitions, including
 roots retained by ongoing ships/readers. Current-only reconstruction is never sufficient.
 
-A pure `CompletionFrontier` binds first_epoch, epoch, newRef, replacement operation, chunk
+The join's frontier (as built: the chunk version, epoch and operation that `ChangeIsr` compares,
+with no separate `CompletionFrontier` type, as the profiles below it refuse) binds first_epoch, epoch, newRef, replacement operation, chunk
 version, snapshot catalog/header revision, current generation and root-set/barrier digest.
 Cut/root/membership updates share the existing target metadata mutation slot. Before proposing
 join, recheck against the latest view; `ChangeIsr` compares header/chunk versions plus operation

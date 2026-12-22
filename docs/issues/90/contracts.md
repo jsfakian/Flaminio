@@ -125,7 +125,7 @@ source projections in [migration](migration.md); no legal union must fit a16KiB 
 | Message | Identity additions to #13/current messages |
 |---|---|
 | `VolumeReleases` | uint64 first_epoch3; bytes legacy_incarnation8(empty or16); uint64 epoch9 (as built: the reply answers one ref, so it does not repeat it) |
-| `ListReleasesRequest` | ReplicaRef ref20; uint64 observed_store_generation21 (node1 must equal ref.node) |
+| `ListReleasesRequest` | ReplicaRef ref20; uint64 observed_store_generation21 (node1 must equal ref.node); string cursor22, continued from the reply's next_cursor |
 | `ConfirmReleaseRequest` | ReplicaRef ref20; uint64 first_epoch21,observed_store_generation22; existing chunks3 are `{chunk1:uint32,revision2:int64}`; bytes legacy_incarnation25(empty or16) |
 | `Tombstone` | ReplicaRef ref20; uint64 charged_bytes21,charged_slots22,first_epoch23; int64 root_revision24; bytes deletion_operation25(exact16),legacy_incarnation26(empty or16); int64 ref_revision27; bool pending28 |
 | `ListTombstonesRequest` | ReplicaRef ref20; uint64 observed_store_generation21; uint32 limit22(1..32,default32); bytes cursor23(<=1024); node1 equals ref.node |
@@ -172,9 +172,8 @@ old disk remains pending and charged; only #13's explicit permanent ForgetNode c
 
 ConfirmRelease accepts1..64 unique listed chunks, same ref/first epoch, and compares the
 header it reads, every listed chunk, node, ledger, replica-gate and ACTIVE identity-mode (b+5<=120).
-It removes only the exact ref, bumps the gate and applies #72 releaseCharge once; it retains
-one fence slot iff it newly adds this exact ref to the bounded fence-holder set. Snapshot bytes/
-slots use m(j) from the compared header. A stale listed revision is Aborted; retry relists and
+It removes only the exact ref and bumps the gate. As built it applies no #72 releaseCharge (no
+ledger on this base) and keeps no fence holder ([decisions](decisions.md)). A stale listed revision is Aborted; retry relists and
 never reuses a chunk revision with a different ref. Replaying a committed confirmation cannot
 subtract again. ConfirmDeletion compares the exact tombstone revision/incarnation, node, ledger,
 gate and mode plus the exact ref row (six comparisons), records only that row CONFIRMED,
