@@ -228,7 +228,6 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 		}
 	}
 	var lease clientv3.LeaseID
-	granted := false
 	if ttlKey != "" {
 		e.mu.Lock()
 		id, ok := e.leases[ttlKey]
@@ -250,7 +249,6 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 				return 0, false, err
 			}
 			lease = g.ID
-			granted = true
 		}
 	}
 	os := make([]clientv3.Op, len(ops))
@@ -267,14 +265,11 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 		return e.c.Txn(ctx).If(cs...).Then(os...).Commit()
 	})
 	if err != nil {
-		// The commit may have applied: revoking a new lease would delete a key just written.
-		// Unused, it expires by itself.
 		return 0, false, err
 	}
 	if !r.Succeeded {
-		if granted {
-			_, _ = e.c.Revoke(ctx, lease)
-		}
+		// Nor is a new lease revoked here: an earlier attempt may have committed, its reply lost,
+		// and revoking would delete the key it wrote. Unused, the lease expires by itself.
 		return 0, false, nil // nothing written: no revision to give
 	}
 	if ttlKey != "" {

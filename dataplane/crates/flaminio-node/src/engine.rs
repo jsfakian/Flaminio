@@ -3593,6 +3593,23 @@ impl<D: BlockDevice> Engine<D> {
                 rt.replace_busy = false;
                 match answer {
                     Answer::ReplaceReplicaStore(r) if r.applied => {
+                        // A replacement does not change the row's version, so a refresh sent
+                        // before this answer cannot be told from a newer one: drop its answer,
+                        // pages included. The target's read times out, and it reads again.
+                        rt.page = None;
+                        self.meta_waits.retain(|_, wait| match wait {
+                            MetaWait::Refresh {
+                                volume: v,
+                                generation: g,
+                                ..
+                            }
+                            | MetaWait::RefreshPage {
+                                volume: v,
+                                generation: g,
+                                ..
+                            } => (&*v, *g) != (&volume, generation),
+                            _ => true,
+                        });
                         if let Some(row) = r.chunk
                             && (chunk as usize) < rt.identity_chunks.len()
                         {
@@ -3764,7 +3781,7 @@ impl<D: BlockDevice> Engine<D> {
                 .get(volume)
                 .and_then(|rt| rt.sessions.get(&node).cloned())
             {
-                self.release_local_admission(volume, &sess);
+                self.end_local_session(volume, &sess);
             }
             if let Some(Sess::Remote { key, .. }) = self
                 .targets
@@ -4433,7 +4450,7 @@ impl<D: BlockDevice> Engine<D> {
                             .get(volume)
                             .and_then(|rt| rt.sessions.get(&rt.local).cloned())
                         {
-                            self.release_local_admission(volume, &old);
+                            self.end_local_session(volume, &old);
                         }
                         if let Some(rt) = self.targets.get_mut(volume) {
                             let roles = Self::roles_for(rt, rt.local);
@@ -4700,7 +4717,7 @@ impl<D: BlockDevice> Engine<D> {
             })
             .collect();
         for (node, sess) in stale {
-            self.release_local_admission(volume, &sess);
+            self.end_local_session(volume, &sess);
             if let Sess::Remote { key, .. } = sess {
                 self.keys.remove(&key);
                 self.net.send(NetCommand::Close { key });
@@ -4886,7 +4903,7 @@ impl<D: BlockDevice> Engine<D> {
             .get(volume)
             .and_then(|rt| rt.sessions.get(&node).cloned())
         {
-            self.release_local_admission(volume, &sess);
+            self.end_local_session(volume, &sess);
         }
         if let Some(rt) = self.targets.get_mut(volume) {
             rt.sessions.remove(&node);
@@ -4901,9 +4918,11 @@ impl<D: BlockDevice> Engine<D> {
         }
     }
 
-    fn release_local_admission(&self, volume: &str, sess: &Sess) {
+    /// Ends a local session the target no longer uses: its admission slot, and the session in the
+    /// store, which nothing else would close.
+    fn end_local_session(&mut self, volume: &str, sess: &Sess) {
         if let Sess::Local {
-            sref: Some(_),
+            sref: Some(sref),
             assignment_bytes,
             ..
         } = sess
@@ -4911,17 +4930,6 @@ impl<D: BlockDevice> Engine<D> {
             self.net
                 .admission()
                 .close_active(&self.cfg.node, volume, *assignment_bytes);
-        }
-    }
-
-    /// Ends a removed target's local session: its admission slot, and the session itself, so a later
-    /// target of the volume starts afresh.
-    fn end_local_session(&mut self, volume: &str, sess: &Sess) {
-        self.release_local_admission(volume, sess);
-        if let Sess::Local {
-            sref: Some(sref), ..
-        } = sess
-        {
             self.service.drop_session(*sref);
         }
     }
@@ -7867,12 +7875,91 @@ mod metadata_tests {
             assert_eq!(f.engine.net.admission().pending_count(), 0);
             assert_eq!(f.engine.net.admission().active_count(), 1);
         }
+        let Some(Sess::Local {
+            sref: Some(sref), ..
+        }) = f.engine.targets["v"].sessions.get(&0)
+        else {
+            panic!("no local session");
+        };
+        let sref = *sref;
+        assert!(f.engine.service.still_fenced_at(sref));
         local_hello(&mut f, 100);
         f.engine.remove_target("v", 1, IoError::Deposed);
+        assert!(
+            !f.engine.service.still_fenced_at(sref),
+            "session outlived its target"
+        );
         f.finish_hellos();
         assert!(f.engine.pending_hello.is_empty());
         assert_eq!(f.engine.net.admission().pending_count(), 0);
         assert_eq!(f.engine.net.admission().active_count(), 0);
+    }
+
+    #[test]
+    fn local_hello_that_is_no_longer_current_opens_nothing() {
+        let mut f = Fixture::new(1);
+        earn_local(&mut f);
+        local_hello(&mut f, 50);
+        let Some(Sess::Local { session, .. }) =
+            f.engine.targets.get_mut("v").unwrap().sessions.get_mut(&0)
+        else {
+            panic!("no local session");
+        };
+        *session = 51;
+        f.finish_hellos();
+        assert_eq!(f.engine.net.admission().pending_count(), 0);
+        assert_eq!(f.engine.net.admission().active_count(), 0);
+        assert!(matches!(
+            f.engine.targets["v"].sessions[&0],
+            Sess::Local {
+                session: 51,
+                sref: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn refresh_sent_before_a_replacement_does_not_undo_it() {
+        let mut f = Fixture::new(1);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        rt.identity = true;
+        rt.replace_busy = true;
+        rt.identity_chunks = f.volume.chunks.clone();
+        let mut row = f.volume.chunks[0].clone();
+        row.move_kind = pb::MoveKind::Replacement as i32;
+        row.move_operation = vec![7; 16];
+        f.engine.meta_waits.insert(
+            9_001,
+            MetaWait::RefreshPage {
+                volume: "v".into(),
+                generation: 1,
+                sm_req: 0,
+            },
+        );
+        f.engine.meta_waits.insert(
+            9_000,
+            MetaWait::Replace {
+                volume: "v".into(),
+                generation: 1,
+                chunk: 0,
+            },
+        );
+        f.answer(
+            9_000,
+            Answer::ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse {
+                applied: true,
+                chunk: Some(row.clone()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
+        assert!(!f.engine.meta_waits.contains_key(&9_001), "paged refresh");
+        let mut older = f.volume.clone();
+        older.identity_schema = 2;
+        older.first_epoch = 1;
+        f.refresh(older);
+        assert_eq!(f.engine.targets["v"].identity_chunks[0], row);
     }
 
     #[test]

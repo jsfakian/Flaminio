@@ -227,3 +227,21 @@ New findings, each fixed in the round 2 fix commit with a regression test unless
 
 Nits: the busy-answer lock and the `confirm.sh` wording are fixed. `FinishReplicaGrant` holding the
 grant lock across one etcd check, and workers left polling when a later one cannot start, stay.
+
+### Round 3
+
+Reviewed `0c02b54..0a26bfa` except the generated fixture: code correctness (medium) and security.
+Status: needs_fix. Round 2 findings not named here were confirmed fixed. Each finding is fixed in
+the round 3 fix commit, with a test that fails without the fix:
+
+- **R3-M-1 Medium (rest of R2-M-3):** nothing tested that whole verification checks quarantines.
+- **R3-M-2 Low (rest of R2-M-6):** a commit whose reply was lost, then a failed retry, still
+  revoked the lease of the key it wrote. A new lease is now never revoked; unused, it expires.
+- **R3-D-1 Low (rest of R2-D-2):** a refresh sent before a replacement was applied undid it, since a
+  replacement keeps the row's version. The answer to such a refresh is dropped.
+- **R3-D-2 Low (R2-D-3 and the local-session guards):** untested. The new test also showed that a
+  local session stayed open in the store when its target went away during the next Hello: every
+  place that replaces a local session now closes it.
+
+Nits: the misplaced comment and the drain documentation are fixed. An ISR change built from a row
+of another version waits for the next refresh instead of being refused at once: safe, kept.

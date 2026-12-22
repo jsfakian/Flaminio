@@ -352,6 +352,8 @@ block devices and applies the claim policy:
 4. Each iteration calls `CheckDrain` for the retained generation before success. Progress may
    show pending creations (earlier hidden reservations) and incoming moves; a zero visible
    replica count alone never finishes the drain.
+   It also counts unavailable (quarantined) volumes: their replicas cannot move, so a drain of a
+   node that holds or may hold one waits until the volume is corrected.
 
 The command waits until `CheckDrain` reports complete. A volume that is not attached has no
 target to move it, and waits for its next attach. An interrupted creator can block completion

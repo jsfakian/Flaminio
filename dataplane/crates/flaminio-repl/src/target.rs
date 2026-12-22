@@ -5394,8 +5394,6 @@ mod tests {
         two_pieces(false);
     }
 
-    /// Chunk 0's digests differ; chunk 1 is waited: its digest goes before chunk 0's
-    /// repairs, which were queued ahead of it.
     /// Runs a read, a fast read and a write while an initial copy is pending: whether any was
     /// served, and whether both queued operations finish once none is pending.
     fn io_while_pending_initial(admit: bool) -> (bool, bool) {
@@ -5446,6 +5444,8 @@ mod tests {
         }
     }
 
+    /// Chunk 0's digests differ; chunk 1 is waited: its digest goes before chunk 0's
+    /// repairs, which were queued ahead of it.
     fn repairs_not_waited(today: bool) {
         let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
         b.today = today;

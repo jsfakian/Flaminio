@@ -875,30 +875,49 @@ func TestHeaderQuarantineIsIndependentOfItsChunks(t *testing.T) {
 	}
 }
 
-func TestVerifyRefusesHeaderQuarantineItsConversionDoesNotExplain(t *testing.T) {
-	e := beginEnrollment(t, seedFencedVolume(t))
-	e.enroll(t, "")
-	ctx := context.Background()
-	h := e.header(t, "v")
-	h.IdentityState = domain.IdentityStateQuarantined
-	b, err := domain.EncodeIdentityHeader(h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := e.store.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	for _, item := range e.items {
-		if item.Kind != uint32(kindHeader) {
-			continue
-		}
-		stored, err := e.s.readInventoryItem(ctx, mustOp(t, e.op), inventoryIndexOf(string(item.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.s.verifyQuarantineCoupling(ctx, stored, false); err == nil {
-			t.Fatal("verification accepted an unexplained quarantine")
-		}
+// Whole verification returns the job to enrollment when a header's availability disagrees with
+// what enrollment recorded, either way.
+func TestVerifyRefusesQuarantineItsConversionsDoNotExplain(t *testing.T) {
+	for name, c := range map[string]struct {
+		quarantined []metav1.InventoryItemKind
+		tamper      func(*domain.IdentityHeader)
+	}{
+		"unexplained header quarantine": {nil, func(h *domain.IdentityHeader) {
+			h.IdentityState = domain.IdentityStateQuarantined
+		}},
+		"available volume with a quarantined chunk": {[]metav1.InventoryItemKind{kindChunk}, func(h *domain.IdentityHeader) {
+			h.IdentityState, h.QuarantinedChunks = "", 0
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := beginEnrollment(t, seedFencedVolume(t))
+			e.enroll(t, "needs review", c.quarantined...)
+			ctx := context.Background()
+			h := e.header(t, "v")
+			c.tamper(&h)
+			b, err := domain.EncodeIdentityHeader(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := e.store.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			var cursor []byte
+			for range 64 {
+				page, err := e.s.VerifyStoreEnrollment(ctx, &metav1.VerifyStoreEnrollmentRequest{Operation: e.op, ExpectedRevision: e.rev, Cursor: cursor, Limit: 16})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if page.Complete {
+					t.Fatal("verification accepted it")
+				}
+				if page.Status.GetState() == 2 { // back to enrolling
+					return
+				}
+				e.rev, cursor = page.Revision, page.NextCursor
+			}
+			t.Fatal("verification never ended")
+		})
 	}
 }
 

@@ -1758,3 +1758,46 @@ fn cancelled_hello_drops_the_attempt() {
     s.cancel_hello(id, "refused");
     assert!(s.hello_attempt(id).is_none());
 }
+
+/// Two Hellos of one target overlap and the older one's grant arrives last.
+#[test]
+fn older_hello_finishing_last_leaves_the_newer_session() {
+    use flaminio_repl::types::Role;
+    let mut s = service();
+    earn_initial(&mut s, 1, 3);
+    let store = s.store_id();
+    let begin = |s: &mut ReplicaService<MemDevice>, n: u64, session: u64| {
+        let id = boot_id(n);
+        let actions = s
+            .begin_local_hello(
+                id,
+                1,
+                3,
+                session,
+                1,
+                "pvc-1",
+                4 * CHUNK,
+                CHUNK,
+                &[0],
+                3,
+                1,
+                [0; 16],
+                "fl-a",
+                &[],
+            )
+            .unwrap();
+        (id, actions)
+    };
+    let member = || vec![assignment(0, Role::Member, store)];
+    let (old, old_actions) = begin(&mut s, 10, 5);
+    let (new, new_actions) = begin(&mut s, 11, 6);
+    let (sref, _) = drive_local(&mut s, new, new_actions, member(), 3).unwrap();
+    assert_eq!(
+        drive_local(&mut s, old, old_actions, member(), 3).unwrap_err(),
+        "superseded"
+    );
+    assert!(matches!(
+        s.admit_read(sref, 2, 0, Extent::new(0, 1)),
+        Admit::Read { .. }
+    ));
+}
