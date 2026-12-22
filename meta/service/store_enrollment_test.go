@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -253,6 +254,109 @@ func TestStoreEnrollmentAuthPhaseAndActivation(t *testing.T) {
 		if _, err := restarted.RegisterNode(identityIO("a"), &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:1", StoreUuid: testStoreUUID("a")}}); err != nil {
 			t.Fatalf("post-activation register: %v", err)
 		}
+	})
+}
+
+// S8: of two activations of one operation, one changes the mode; the other is refused or finds it
+// done, and a repeat finds it done.
+func TestRacingActivations(t *testing.T) {
+	ready := func(t *testing.T, store kv.KV, s *Service) *metav1.ActivateStoreIdentityRequest {
+		t.Helper()
+		ctx, op := context.Background(), bytes16(9)
+		_, err := s.BeginStoreEnrollment(ctx, &metav1.BeginStoreEnrollmentRequest{
+			Operation: op, EvidenceDigest: bytes.Repeat([]byte{1}, 32), BinaryInventoryDigest: bytes.Repeat([]byte{2}, 32),
+			ActiveProfiles: []uint32{0}, ExpectedModeRevision: modeRevision(t, store, s),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rev, items := inventoryAll(t, s, op)
+		if len(items) != 0 {
+			t.Fatalf("%d items in an empty database", len(items))
+		}
+		st, rev := verifyAll(t, s, op, rev)
+		return &metav1.ActivateStoreIdentityRequest{
+			Operation: op, InventoryGeneration: st.InventoryGeneration, ExpectedRevision: rev,
+			InventoryDigest: st.InventoryDigest, VerifyDigest: st.VerifyDigest, BinaryInventoryDigest: st.BinaryInventoryDigest,
+		}
+	}
+	check := func(t *testing.T, store kv.KV, s *Service, r *metav1.ActivateStoreIdentityRequest, before domain.IdentityMode, won uint64) {
+		t.Helper()
+		again, err := s.ActivateStoreIdentity(context.Background(), r)
+		if err != nil || again.ModeRevision != won {
+			t.Fatalf("repeat: %v %+v, want revision %d", err, again, won)
+		}
+		mode, rev, err := s.ensureIdentityMode(context.Background())
+		if err != nil || mode.Mode != domain.ModeActive || mode.Generation != before.Generation+1 || uint64(rev) != won {
+			t.Fatalf("mode %+v at %d, before %+v: %v", mode, rev, before, err)
+		}
+	}
+	// The other activation commits after this one read the key named.
+	for _, key := range []string{identityModeKey(), enrollmentKey(mustOp(t, bytes16(9)))} {
+		t.Run(key, func(t *testing.T) {
+			backends(t, func(t *testing.T, store kv.KV) {
+				k := &interleaveKV{KV: store, key: key}
+				s, other := enrollService(t, k), enrollService(t, store)
+				r := ready(t, store, s)
+				before, _, err := s.ensureIdentityMode(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var won uint64
+				hook := func() {
+					a, err := other.ActivateStoreIdentity(context.Background(), r)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					won = a.ModeRevision
+				}
+				k.hook.Store(&hook)
+				if _, err := s.ActivateStoreIdentity(context.Background(), r); code(err) != codes.Aborted && code(err) != codes.FailedPrecondition {
+					t.Fatalf("raced activation: %v", err)
+				}
+				if k.hook.Load() != nil {
+					t.Fatal("the race did not run")
+				}
+				check(t, store, s, r, before, won)
+			})
+		})
+	}
+	t.Run("at once", func(t *testing.T) {
+		backends(t, func(t *testing.T, store kv.KV) {
+			s := enrollService(t, store)
+			r := ready(t, store, s)
+			before, _, err := s.ensureIdentityMode(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			revs, start := make([]uint64, 8), make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range revs {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					a, err := s.ActivateStoreIdentity(context.Background(), r)
+					switch code(err) {
+					case codes.OK:
+						revs[i] = a.ModeRevision
+					case codes.Aborted, codes.FailedPrecondition:
+					default:
+						t.Error(err)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			won := slices.Max(revs)
+			for _, rev := range revs {
+				if won == 0 || rev != 0 && rev != won {
+					t.Fatalf("activations at revisions %v", revs)
+				}
+			}
+			check(t, store, s, r, before, won)
+		})
 	})
 }
 

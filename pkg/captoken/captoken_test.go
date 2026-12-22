@@ -47,10 +47,12 @@ func TestSignVerify(t *testing.T) {
 
 // The token bodies (everything before the signature), shared with flaminio-net's token tests
 // (go_compatible_vectors): a volume without a first epoch gets version 1, byte for byte as before
-// it was added; one with a first epoch gets version 2 (docs/issues/30).
+// it was added; one with a first epoch gets version 2 (docs/issues/30); a converted volume of first
+// epoch 0 gets version 3, with its legacy incarnation (docs/issues/90).
 const (
 	bodyV1 = "464c43540100087076632d3062316300000000000000070004666c2d62000000006ac81ee0"
 	bodyV2 = "464c43540200087076632d3062316300066517289880080004666c2d62000000006ac81ee00006651728988000"
+	bodyV3 = "464c43540300087076632d3062316300000000000000070004666c2d62000000006ac81ee00000000000000000000102030405060708090a0b0c0d0e0f"
 )
 
 func TestBodies(t *testing.T) {
@@ -62,6 +64,8 @@ func TestBodies(t *testing.T) {
 		{Claims{Volume: "pvc-0b1c", Epoch: 7, Node: "fl-b", IssuedAt: 1791500000}, bodyV1},
 		{Claims{Volume: "pvc-0b1c", Epoch: 1_800_000_000_000_008, Node: "fl-b", IssuedAt: 1791500000,
 			FirstEpoch: 1_800_000_000_000_000}, bodyV2},
+		{Claims{Volume: "pvc-0b1c", Epoch: 7, Node: "fl-b", IssuedAt: 1791500000,
+			LegacyIncarnation: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}, bodyV3},
 	} {
 		tok, err := Sign(key, x.c)
 		if err != nil {

@@ -398,7 +398,7 @@ first-epoch-0 run through service, daemon and CSI is deferred to the lab, and th
 pending. The fixes of round 8 were checked for conformance only: no code or security review of them.
 
 Documentation drift it named (contracts.md's ConfirmRelease comparisons, the first-epoch-0 run
-missing from the design's lab section, the retry decision) is corrected. Still untested: the daemon's
-`observe_enrollment`, two racing activations, and a shared Go/Rust FLCTv3 vector (the layouts were
-compared by reading). A move destination's full copy has a unit test only, and `flaminio-meta stores`
+missing from the design's lab section, the retry decision) is corrected. Added since:
+`enrollment_observes_the_opened_store` (`make meta-interop`), `TestRacingActivations`, and a version 3
+token body shared by the Go and Rust tests; each fails when its code is broken. A move destination's full copy has a unit test only, and `flaminio-meta stores`
 does not show a quarantined pending deletion.

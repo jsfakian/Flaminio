@@ -29,9 +29,10 @@ geometry_node="n0-${geometry_node:3}"
 issue geometry-agent "spiffe://lab/flaminio/node/$geometry_node/agent" --client
 
 port=$((20000 + RANDOM % 20000))
+enroll_port=$((port + 1))
 # The fixture activates identity, registers opened stores, creates earned volumes
 # and attaches them: create, attach and replica sessions refuse until ACTIVE.
-"$dir/meta-interop" --dir "$dir" --listen "127.0.0.1:$port" 2>"$dir/server.log" &
+"$dir/meta-interop" --dir "$dir" --listen "127.0.0.1:$port" --enroll-listen "127.0.0.1:$enroll_port" 2>"$dir/server.log" &
 pid=$!
 admin() { "$dir/flaminio-meta" --server "127.0.0.1:$port" --cert "$dir/admin.crt" --key "$dir/admin.key" --ca "$dir/ca/ca.crt" "$@" >/dev/null; }
 for _ in $(seq 50); do admin nodes 2>/dev/null && break; sleep 0.1; done
@@ -51,3 +52,5 @@ geometry_addr=$(cat "$dir/geometry.addr")
 cd dataplane
 FLAMINIO_GEOMETRY_INTEROP="$geometry_addr" FLAMINIO_META_INTEROP="127.0.0.1:$port" FLAMINIO_META_INTEROP_DIR="$dir" \
     "${CARGO:-cargo}" test -q -p flaminio-metaclient --test interop -- --ignored --nocapture
+FLAMINIO_ENROLL_INTEROP="127.0.0.1:$enroll_port" FLAMINIO_META_INTEROP_DIR="$dir" \
+    "${CARGO:-cargo}" test -q -p flaminio-io --bin flaminio-io enrollment_observes_the_opened_store -- --ignored --nocapture

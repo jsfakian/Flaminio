@@ -264,10 +264,37 @@ mod tests {
     }
 
     /// The token bodies of Go's `TestBodies` (`pkg/captoken`), byte for byte: version 1 for a
-    /// volume without a first epoch, version 2 with one (docs/issues/30).
+    /// volume without a first epoch, version 2 with one (docs/issues/30), version 3 for a converted
+    /// volume of first epoch 0 (docs/issues/90).
     const BODY_V1: &str =
         "464c43540100087076632d3062316300000000000000070004666c2d62000000006ac81ee0";
     const BODY_V2: &str = "464c43540200087076632d3062316300066517289880080004666c2d62000000006ac81ee00006651728988000";
+    const BODY_V3: &str = "464c43540300087076632d3062316300000000000000070004666c2d62000000006ac81ee00000000000000000000102030405060708090a0b0c0d0e0f";
+
+    #[test]
+    fn the_go_body_of_a_converted_volume_decodes() {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&SEED).unwrap();
+        let key = TokenKey::from_raw(kp.public_key().as_ref()).unwrap();
+        let bytes = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let c = key.verify_identity(&signed(&kp, bytes(BODY_V3))).unwrap();
+        assert_eq!(
+            (c.volume.as_str(), c.epoch, c.node.as_str(), c.issued_at),
+            ("pvc-0b1c", 7, "fl-b", 1791500000)
+        );
+        assert_eq!((c.version, c.first_epoch), (3, 0));
+        assert_eq!(c.legacy_incarnation, std::array::from_fn(|i| i as u8));
+        // Without its incarnation, or with a zero one, it is no token.
+        let short = &BODY_V3[..BODY_V3.len() - 32];
+        for body in [short.to_string(), format!("{short}{}", "00".repeat(16))] {
+            let token = signed(&kp, bytes(&body));
+            assert_eq!(key.verify_identity(&token), Err(TokenError::Invalid));
+        }
+    }
 
     #[test]
     fn go_compatible_vectors() {

@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -95,12 +97,51 @@ func earnInitialChunks(store kv.KV, id string) error {
 	return nil
 }
 
+// serveEnrolling serves a second, empty database that is enrolling, for the daemon's
+// --enroll-operation. It writes each store UUID it records to observed.
+func serveEnrolling(cfg *tls.Config, key ed25519.PrivateKey, listen, observed string) (*grpc.Server, error) {
+	store := kv.NewMem(nil)
+	svc := service.New(store, service.Options{TrustDomain: "lab", TokenKey: key})
+	ctx := context.Background()
+	op := bytes.Repeat([]byte{5}, 16)
+	// A refused call writes the first mode record, which begin compares.
+	if _, err := svc.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "v", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinIsr: 1}); err == nil {
+		return nil, fmt.Errorf("a volume was created before activation")
+	}
+	mode, ok, err := store.Get(ctx, domain.IdentityModeKey())
+	if err != nil || !ok {
+		return nil, fmt.Errorf("identity mode: %v %v", ok, err)
+	}
+	if _, err := svc.BeginStoreEnrollment(ctx, &metav1.BeginStoreEnrollmentRequest{
+		Operation: op, EvidenceDigest: bytes.Repeat([]byte{1}, 32), BinaryInventoryDigest: bytes.Repeat([]byte{2}, 32),
+		ActiveProfiles: []uint32{0}, ExpectedModeRevision: uint64(mode.Rev),
+	}); err != nil {
+		return nil, err
+	}
+	record := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		out, err := svc.Authorize(ctx, req, info, next)
+		if r, ok := req.(*metav1.ObserveEnrollmentStoreRequest); ok && err == nil {
+			err = os.WriteFile(observed, []byte(r.StoreUuid), 0o600)
+		}
+		return out, err
+	}
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)), grpc.UnaryInterceptor(record))
+	metav1.RegisterMetadataServiceServer(server, svc)
+	lis, err := net.Listen("tcp", listen)
+	if err != nil {
+		return nil, err
+	}
+	go func() { _ = server.Serve(lis) }()
+	return server, nil
+}
+
 func run() error {
 	dir := flag.String("dir", "", "interop certificate directory")
 	listen := flag.String("listen", "", "listen address")
+	enrolling := flag.String("enroll-listen", "", "listen address of the database that is enrolling")
 	flag.Parse()
-	if *dir == "" || *listen == "" {
-		return fmt.Errorf("dir and listen required")
+	if *dir == "" || *listen == "" || *enrolling == "" {
+		return fmt.Errorf("dir, listen and enroll-listen required")
 	}
 	files := pki.Files{Cert: *dir + "/server.crt", Key: *dir + "/server.key", CA: *dir + "/ca/ca.crt"}
 	cfg, err := files.ServerConfig()
@@ -123,6 +164,11 @@ func run() error {
 	if !ok {
 		return fmt.Errorf("token key is not Ed25519")
 	}
+	second, err := serveEnrolling(cfg, key, *enrolling, *dir+"/observed.uuid")
+	if err != nil {
+		return err
+	}
+	defer second.Stop()
 	store := kv.NewMem(nil)
 	defer store.Close()
 	if err := activateIdentity(store); err != nil {

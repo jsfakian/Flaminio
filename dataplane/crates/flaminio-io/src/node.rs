@@ -560,7 +560,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_decode, parse};
+    use super::*;
 
     fn args(extra: &[&str]) -> Vec<String> {
         let mut a = vec![
@@ -615,6 +615,65 @@ mod tests {
         }
         for limit in ["0", "17", "18446744073709551616"] {
             assert!(parse(&args(&["--max-volumes", limit])).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a metadata service that is enrolling: make meta-interop"]
+    fn enrollment_observes_the_opened_store() {
+        let meta = std::env::var("FLAMINIO_ENROLL_INTEROP").expect("make meta-interop");
+        let certs = PathBuf::from(std::env::var("FLAMINIO_META_INTEROP_DIR").unwrap());
+        let dir = certs.join("enroll");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (from, to) in [
+            ("fl-a.crt", "io.crt"),
+            ("fl-a.key", "io.key"),
+            ("ca/ca.crt", "ca.crt"),
+        ] {
+            std::fs::copy(certs.join(from), dir.join(to)).unwrap();
+        }
+        let disk = dir.join("disk");
+        std::fs::File::create(&disk)
+            .and_then(|f| f.set_len(256 << 20))
+            .unwrap();
+        let observe = |node: &str, operation: &str, format: bool| {
+            let mut c = parse(&args(&["--enroll-operation", operation])).unwrap();
+            c.node = node.into();
+            c.meta = vec![meta.clone()];
+            c.pki = dir.clone();
+            c.device = disk.to_str().unwrap().into();
+            c.format = format;
+            let dev = flaminio_store::FileDevice::open(&disk).unwrap();
+            observe_enrollment(&c, dev)
+        };
+        let on_disk = || {
+            let dev = flaminio_store::FileDevice::open(&disk).unwrap();
+            let store = Store::open(dev, StoreConfig::default()).unwrap();
+            store.superblock().disk_uuid.to_string()
+        };
+        let recorded = || std::fs::read_to_string(certs.join("observed.uuid")).ok();
+        let operation = "05050505-0505-0505-0505-050505050505";
+
+        // Nothing is reported for a disk that holds no store.
+        let e = observe("fl-a", operation, false).unwrap_err();
+        assert!(e.contains("open store"), "{e}");
+        assert_eq!(recorded(), None);
+        observe("fl-a", operation, true).unwrap();
+        let uuid = on_disk();
+        assert_eq!(recorded(), Some(uuid.clone()));
+        // Again, without formatting: the same store.
+        std::fs::remove_file(certs.join("observed.uuid")).unwrap();
+        observe("fl-a", operation, false).unwrap();
+        assert_eq!((recorded(), on_disk()), (Some(uuid.clone()), uuid));
+        // Another node's name, or another operation, is refused and changes nothing.
+        std::fs::remove_file(certs.join("observed.uuid")).unwrap();
+        for (node, operation) in [
+            ("fl-b", operation),
+            ("fl-a", "06060606-0606-0606-0606-060606060606"),
+        ] {
+            let e = observe(node, operation, false).unwrap_err();
+            assert!(e.contains("refused"), "{e}");
+            assert_eq!(recorded(), None);
         }
     }
 
