@@ -70,6 +70,11 @@ func runCreateRecoverySchedule(t *testing.T, store kv.KV, sched schedule) {
 	retired := map[string]bool{}
 	published := map[string]bool{}
 	tokened := map[string]bool{}
+	type read struct {
+		header domain.Header
+		rev    int64
+	}
+	listed := map[string]read{}
 	var gotViolation string
 
 	for _, st := range sched.Steps {
@@ -172,6 +177,39 @@ func runCreateRecoverySchedule(t *testing.T, store kv.KV, sched schedule) {
 			)
 			if err != nil || !ok {
 				t.Fatalf("unpublished_rollback: %v %v", ok, err)
+			}
+
+		case "list_header":
+			e, ok, err := store.Get(ctx, volumeKey(st.Volume))
+			if err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			var h domain.Header
+			if err := json.Unmarshal(e.Value, &h); err != nil {
+				t.Fatal(err)
+			}
+			listed[st.Volume] = read{h, e.Rev}
+
+		case "collect_listed":
+			// The service's own collection step, or without its proof and compare.
+			if sched.Mutant != "identity_gc_weak_classifier" {
+				if err := New(store, Options{}).stepUnpublishedRollback(ctx, listed[st.Volume].header, listed[st.Volume].rev); err == nil && published[st.Volume] {
+					gotViolation = "NoLiveAuthorityGC"
+				}
+				if _, ok, err := store.Get(ctx, volumeKey(st.Volume)); err != nil || !ok {
+					t.Fatalf("published header: %v %v", ok, err)
+				}
+				continue
+			}
+			if listed[st.Volume].header.Epoch != 0 {
+				continue
+			}
+			ok, err := store.Txn(ctx, nil, []kv.Op{{Key: volumeKey(st.Volume), Delete: true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok && published[st.Volume] {
+				gotViolation = "NoLiveAuthorityGC"
 			}
 
 		case "put_header":

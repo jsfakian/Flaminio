@@ -3985,6 +3985,72 @@ mod tests {
         assert_eq!(f.engine.attachment_generation("w"), Some(2));
     }
 
+    /// A volume of first epoch 0 is named by its incarnation: the commands without one refuse.
+    #[test]
+    fn first_epoch_zero_needs_the_versioned_commands() {
+        const OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+        const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        const LID: &str = "01010101-0101-0101-0101-010101010101";
+        let runtime = runtime();
+        let authority = AttachmentAuthority::Operation(OP.into());
+        let proof = proof_fe0("v", 5, [1; 16], &NONCE);
+        let mut r = runtime.reserve_authorized("v", proof, authority).unwrap();
+        r.begun = true;
+        let v1 = |v2: &str| format!("error: v: FirstEpoch 0 requires {v2}");
+        let status = |op| runtime.operation_status("v", op, Purpose::Normal);
+        assert_eq!(status(OP), v1("attachment-status-v2"));
+        assert_eq!(runtime.device_info("v"), v1("device-info-v2"));
+        assert_eq!(
+            runtime.device_info_v2("v"),
+            format!("ok v starting {BOOT} 7 1 0 {LID}")
+        );
+        assert_eq!(
+            runtime.operation_status_v2("v", OP),
+            format!("ok starting {OP} 5")
+        );
+        {
+            let mut data = r.entry.data.lock().unwrap();
+            data.state = State::Running;
+            data.id = Some(83);
+            data.held = Some(held(83));
+        }
+        let fields = format!("v running {BOOT} 7 1 0 {LID} /dev/ublkb83 259:83 12");
+        assert_eq!(runtime.device_info_v2("v"), format!("ok {fields}"));
+        assert_eq!(
+            runtime.operation_status_v2("v", OP),
+            format!("ok bound {OP} 5 {fields}")
+        );
+        assert_eq!(
+            runtime.operation_status_v2("v", "ff112233-4455-4677-8899-aabbccddeeff"),
+            "error: v: stale attachment operation or purpose"
+        );
+        let positive = Identity::parse(&[BOOT, "7", "1", "1", "259:83", "12"]).unwrap();
+        assert_eq!(runtime.detach("v", Some(&positive)), v1("detach-device-v2"));
+        let detach = |words: [&str; 7]| {
+            let identity = flaminio_io::text::IdentityV2::parse(&words).unwrap();
+            runtime.detach_v2("v", &identity)
+        };
+        let exact = [BOOT, "7", "1", "0", LID, "259:83", "12"];
+        let other_lid = LID.replacen("01", "02", 1);
+        for (field, value) in [
+            (0, "11234567-89ab-cdef-0123-456789abcdef"),
+            (1, "8"),
+            (2, "2"),
+            (4, other_lid.as_str()),
+            (5, "259:84"),
+            (6, "13"),
+        ] {
+            let mut stale = exact;
+            stale[field] = value;
+            assert_eq!(detach(stale), "error: v: identity: stale attachment");
+        }
+        let mut positive = exact;
+        (positive[3], positive[4]) = ("1", "-");
+        assert!(detach(positive).starts_with("error: v: "));
+        r.entry.data.lock().unwrap().stopped = true;
+        assert_eq!(detach(exact), "ok detached");
+    }
+
     #[test]
     fn delayed_old_lid_detach_does_not_stop_the_replacement() {
         let runtime = runtime();

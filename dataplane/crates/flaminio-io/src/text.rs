@@ -443,6 +443,57 @@ mod tests {
     }
 
     #[test]
+    fn versioned_commands_are_exact_and_bounded() {
+        const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        const LID: &str = "01010101-0101-0101-0101-010101010101";
+        const OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+        let detach = |first: &str, lid: &str| {
+            format!("detach-device-v2 v {BOOT} 7 1 {first} {lid} 259:83 12\n")
+        };
+        let max = u64::MAX.to_string();
+        for line in [
+            "device-info-v2 v\n".into(),
+            format!("attachment-status-v2 v {OP}\n"),
+            detach("0", LID),
+            detach("9", "-"),
+            detach(&max, "-"),
+        ] {
+            assert!(decode_control(line.as_bytes()).is_ok(), "{line}");
+        }
+        for line in [
+            "device-info-v2\n".into(),
+            "device-info-v2 v v\n".into(),
+            "device-info-v2 v".into(),
+            "device-info-v3 v\n".into(),
+            "attachment-status-v2 v\n".into(),
+            format!("attachment-status-v2 v {OP} {LID}\n"),
+            format!("attachment-status-v2 v {}\n", OP.to_uppercase()),
+            format!("detach-device v {BOOT} 7 1 0 259:83 12\n"),
+            detach("0", "-"),
+            detach("0", "00000000-0000-0000-0000-000000000000"),
+            detach("0", &LID.replace("01", "0A")),
+            detach("0", &LID.replace('-', "")),
+            detach("00", LID),
+            detach("+0", LID),
+            detach("9", LID),
+            detach("09", "-"),
+            detach(&format!("{max}0"), "-"),
+            detach("9", "- -"),
+        ] {
+            let valid = decode_control(line.as_bytes()).is_ok_and(|words| {
+                // The daemon's dispatch refuses the names it does not know.
+                words[0] != "device-info-v3"
+            });
+            assert!(!valid, "{line}");
+        }
+        let padded = |len: usize| format!("device-info-v2 {}v\n", " ".repeat(len - 17));
+        assert_eq!(padded(1024).len(), 1024);
+        assert!(decode_control(padded(1024).as_bytes()).is_ok());
+        let long = decode_control(padded(1025).as_bytes()).unwrap_err();
+        assert_eq!(long, "oversized command");
+    }
+
+    #[test]
     fn shared_metadata_ids_device_ids_and_lifetime_vectors() {
         let vectors: Vectors = serde_json::from_str(include_str!(
             "../../../../control/csi/testdata/control-text-vectors.json"

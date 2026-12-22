@@ -75,6 +75,30 @@ impl Call {
                 | Self::CancelReplicaGrant(_)
         )
     }
+
+    /// Whose work the call is, for taking turns: its volume or grant, or the node's own.
+    fn lane(&self) -> &[u8] {
+        match self {
+            Self::GetVolume(r) => r.id.as_bytes(),
+            Self::ChangeIsr(r) => r.volume.as_bytes(),
+            Self::OpenReplicaGrant(r) => r.volume.as_bytes(),
+            Self::ReadReplicaGrantPage(r) => &r.grant,
+            Self::FinishReplicaGrant(r) => &r.grant,
+            Self::CancelReplicaGrant(r) => &r.grant,
+            Self::CompleteInitialReplicas(r) => r.volume.as_bytes(),
+            Self::ReadIdentityVolumePage(r) => r.volume.as_bytes(),
+            Self::AttachIdentityVolume(r) => r.volume.as_bytes(),
+            Self::ConfirmDeletion(r) => r.volume.as_bytes(),
+            Self::ConfirmRelease(r) => r.volume.as_bytes(),
+            Self::ReplaceReplicaStore(r) => r.volume.as_bytes(),
+            Self::RegisterNode(_)
+            | Self::NodeHeartbeat(_)
+            | Self::ListNodes(_)
+            | Self::ObserveEnrollmentStore(_)
+            | Self::ListTombstones(_)
+            | Self::ListReleases(_) => &[],
+        }
+    }
 }
 
 /// The answer to a call.
@@ -133,8 +157,37 @@ enum Empty {
     Closed,
 }
 
+/// Queued calls. Lanes take turns, so one volume's calls do not hold up another's; a lane's
+/// own calls keep their order.
+#[derive(Default)]
+struct Lanes {
+    lanes: VecDeque<VecDeque<(u64, Call)>>,
+    len: usize,
+}
+
+impl Lanes {
+    fn push(&mut self, item: (u64, Call)) {
+        self.len += 1;
+        let lane = (self.lanes.iter_mut()).find(|l| l[0].1.lane() == item.1.lane());
+        match lane {
+            Some(lane) => lane.push_back(item),
+            None => self.lanes.push_back(VecDeque::from([item])),
+        }
+    }
+
+    fn pop(&mut self) -> Option<(u64, Call)> {
+        let mut lane = self.lanes.pop_front()?;
+        let item = lane.pop_front()?;
+        self.len -= 1;
+        if !lane.is_empty() {
+            self.lanes.push_back(lane);
+        }
+        Some(item)
+    }
+}
+
 struct ClassQueue {
-    items: Mutex<VecDeque<(u64, Call)>>,
+    items: Mutex<Lanes>,
     cv: Condvar,
     cap: usize,
     closed: AtomicBool,
@@ -143,7 +196,7 @@ struct ClassQueue {
 impl ClassQueue {
     fn new(cap: usize) -> Self {
         Self {
-            items: Mutex::new(VecDeque::new()),
+            items: Mutex::new(Lanes::default()),
             cv: Condvar::new(),
             cap,
             closed: AtomicBool::new(false),
@@ -152,10 +205,10 @@ impl ClassQueue {
 
     fn try_push(&self, item: (u64, Call)) -> bool {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(Ordering::Acquire) || items.len() >= self.cap {
+        if self.closed.load(Ordering::Acquire) || items.len >= self.cap {
             return false;
         }
-        items.push_back(item);
+        items.push(item);
         self.cv.notify_one();
         true
     }
@@ -163,13 +216,13 @@ impl ClassQueue {
     /// The next call, or `Idle` after `IDLE_CHECK` without one.
     fn pop(&self) -> Result<(u64, Call), Empty> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if items.is_empty() && !self.closed.load(Ordering::Acquire) {
+        if items.len == 0 && !self.closed.load(Ordering::Acquire) {
             (items, _) = self
                 .cv
                 .wait_timeout(items, IDLE_CHECK)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        match items.pop_front() {
+        match items.pop() {
             Some(item) => Ok(item),
             None if self.closed.load(Ordering::Acquire) => Err(Empty::Closed),
             None => Err(Empty::Idle),
@@ -496,6 +549,23 @@ pub fn call_blocking(client_cfg: &Config, call: Call) -> Result<Answer, ClientEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volumes_take_turns_and_each_keeps_its_order() {
+        let queue = ClassQueue::new(CONTROL_QUEUE);
+        let refresh = |id: &str| Call::GetVolume(pb::GetVolumeRequest { id: id.into() });
+        for id in 0..CONTROL_QUEUE as u64 - 2 {
+            assert!(queue.try_push((id, refresh("busy"))));
+        }
+        assert!(queue.try_push((900, refresh("quiet"))));
+        assert!(queue.try_push((901, Call::NodeHeartbeat(Default::default()))));
+        assert!(!queue.try_push((902, refresh("quiet"))), "accepted cap+1");
+        let order: Vec<u64> = std::iter::from_fn(|| queue.pop().ok().map(|(id, _)| id))
+            .take(5)
+            .collect();
+        assert_eq!(order, [0, 900, 901, 1, 2]);
+        assert!(queue.try_push((903, refresh("quiet"))));
+    }
 
     #[test]
     fn control_progress_is_reserved_under_a_bootstrap_flood() {

@@ -14,10 +14,16 @@ import (
 )
 
 type memSnapshot struct {
-	rev     int64
-	data    map[string]Entry
+	*memImage
 	expires time.Time
-	bytes   int
+}
+
+// memImage is the data at one revision, never written again, shared by its handles.
+type memImage struct {
+	rev   int64
+	data  map[string]Entry
+	bytes int
+	refs  int
 }
 
 type etcdSnapshot struct {
@@ -44,10 +50,40 @@ func (m *Mem) expireSnapshotsLocked() {
 	now := m.now()
 	for h, s := range m.snapshots {
 		if !now.Before(s.expires) {
-			m.snapBytes -= s.bytes
-			delete(m.snapshots, h)
+			m.dropSnapshotLocked(h, s)
 		}
 	}
+}
+
+func (m *Mem) dropSnapshotLocked(handle string, s *memSnapshot) {
+	delete(m.snapshots, handle)
+	if s.refs--; s.refs == 0 {
+		m.snapBytes -= s.bytes
+	}
+}
+
+// imageLocked returns the image of the present data: one that a handle already holds, or a new
+// one if there is room. Expiry removes keys, and nothing else changes, without a new revision.
+func (m *Mem) imageLocked() (*memImage, error) {
+	for _, s := range m.snapshots {
+		if s.rev == m.rev && len(s.data) == len(m.data) {
+			return s.memImage, nil
+		}
+	}
+	bytes := 0
+	for k, e := range m.data {
+		bytes += len(k) + len(e.Value) + 16
+	}
+	if m.snapBytes+bytes > MemSnapshotMaxBytes {
+		return nil, fmt.Errorf("snapshot capacity exhausted")
+	}
+	data := make(map[string]Entry, len(m.data))
+	for k, e := range m.data {
+		e.Value = append([]byte(nil), e.Value...)
+		data[k] = e
+	}
+	m.snapBytes += bytes
+	return &memImage{rev: m.rev, data: data, bytes: bytes}, nil
 }
 
 func (m *Mem) BeginSnapshot(ctx context.Context, ttl time.Duration) (Snapshot, error) {
@@ -62,32 +98,24 @@ func (m *Mem) BeginSnapshot(ctx context.Context, ttl time.Duration) (Snapshot, e
 		return Snapshot{}, err
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.expireAll()
-	rev := m.rev
-	bytes := 0
-	for k, e := range m.data {
-		bytes += len(k) + len(e.Value) + 16
-	}
 	m.snapMu.Lock()
+	defer m.snapMu.Unlock()
 	if m.snapshots == nil {
 		m.snapshots = map[string]*memSnapshot{}
 	}
 	m.expireSnapshotsLocked()
-	if len(m.snapshots) >= MemSnapshotMaxHandles || m.snapBytes+bytes > MemSnapshotMaxBytes {
-		m.snapMu.Unlock()
-		m.mu.Unlock()
+	if len(m.snapshots) >= MemSnapshotMaxHandles {
 		return Snapshot{}, fmt.Errorf("snapshot capacity exhausted")
 	}
-	data := make(map[string]Entry, len(m.data))
-	for k, e := range m.data {
-		e.Value = append([]byte(nil), e.Value...)
-		data[k] = e
+	image, err := m.imageLocked()
+	if err != nil {
+		return Snapshot{}, err
 	}
-	m.snapshots[handle] = &memSnapshot{rev: rev, data: data, expires: m.now().Add(snapshotTTL(ttl)), bytes: bytes}
-	m.snapBytes += bytes
-	m.snapMu.Unlock()
-	m.mu.Unlock()
-	return Snapshot{Revision: rev, Handle: handle}, nil
+	image.refs++
+	m.snapshots[handle] = &memSnapshot{memImage: image, expires: m.now().Add(snapshotTTL(ttl))}
+	return Snapshot{Revision: image.rev, Handle: handle}, nil
 }
 
 func (m *Mem) lookupSnapshot(handle string) (*memSnapshot, error) {
@@ -163,8 +191,7 @@ func (m *Mem) EndSnapshot(_ context.Context, handle string) {
 	m.snapMu.Lock()
 	defer m.snapMu.Unlock()
 	if s, ok := m.snapshots[handle]; ok {
-		m.snapBytes -= s.bytes
-		delete(m.snapshots, handle)
+		m.dropSnapshotLocked(handle, s)
 	}
 }
 

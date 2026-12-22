@@ -112,7 +112,6 @@ func earnInitialChunks(t *testing.T, store kv.KV, id string) {
 			continue
 		}
 		c.InitialPendingRefs = nil
-		c.InitialOperation = ""
 		b, err := domain.EncodeIdentityChunk(c)
 		if err != nil {
 			t.Fatal(err)

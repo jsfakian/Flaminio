@@ -469,13 +469,20 @@ fn maximum_initialization_replies_use_real_service_and_normal_limits() {
     }
 }
 
+/// Held by the tests that name both nodes' stores: one of them replaces a store.
+static STORES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn config(endpoints: Vec<String>) -> Config {
+    config_of("fl-a", endpoints)
+}
+
+fn config_of(node: &str, endpoints: Vec<String>) -> Config {
     let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").expect("set by make meta-interop");
     let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
     Config {
         endpoints,
-        cert_pem: read("fl-a.crt"),
-        key_pem: read("fl-a.key"),
+        cert_pem: read(&format!("{node}.crt")),
+        key_pem: read(&format!("{node}.key")),
         ca_pem: read("ca/ca.crt"),
         timeout: Duration::from_secs(3),
     }
@@ -484,6 +491,7 @@ fn config(endpoints: Vec<String>) -> Config {
 #[test]
 #[ignore = "needs a metadata service: make meta-interop"]
 fn interop_with_the_go_service() {
+    let _stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
     // Two dead endpoints first: one that never answers (a partition: the connection is accepted
     // by the kernel, then nothing) and one that refuses. A call tries at most two endpoints
@@ -851,6 +859,7 @@ impl BatchRecovery {
 #[test]
 #[ignore = "needs a metadata service: make meta-interop"]
 fn bounded_isr_recovery_with_go_service() {
+    let _stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
     let cfg = config(vec![addr.clone()]);
     let initial = batch_volume(&cfg);
@@ -955,4 +964,314 @@ fn bounded_isr_recovery_with_go_service() {
     recovery.metadata(req, body);
     assert!(recovery.target.is_deposed());
     assert_eq!(batch_volume(&recovery.cfg), taken_over);
+}
+
+/// One node's data plane, and the store it has open.
+struct Io {
+    cfg: Config,
+    store: pb::ReplicaRef,
+    generation: u64,
+}
+
+impl Io {
+    fn new(node: &str, addr: &str) -> Self {
+        let mut io = Self {
+            cfg: config_of(node, vec![addr.into()]),
+            store: pb::ReplicaRef {
+                node: node.into(),
+                device_uuid: String::new(),
+            },
+            generation: 0,
+        };
+        io.observe();
+        io
+    }
+
+    fn call(&self, call: Call) -> Answer {
+        call_blocking(&self.cfg, call).unwrap()
+    }
+
+    fn observe(&mut self) {
+        let Answer::ListNodes(l) = self.call(Call::ListNodes(pb::ListNodesRequest {})) else {
+            panic!("ListNodes failed");
+        };
+        let own = l.nodes.into_iter().find(|n| n.id == self.store.node);
+        let own = own.expect("registered");
+        self.store.device_uuid = own.store_uuid;
+        self.generation = own.store_generation;
+    }
+
+    /// The node starts with store `uuid`.
+    fn open_store(&mut self, uuid: &str) {
+        let node = pb::Node {
+            id: self.store.node.clone(),
+            address: format!("{}:7410", self.store.node),
+            store_uuid: uuid.into(),
+            ..Default::default()
+        };
+        let call = Call::RegisterNode(pb::RegisterNodeRequest { node: Some(node) });
+        let answer = self.call(call);
+        assert!(matches!(answer, Answer::RegisterNode(_)), "{answer:?}");
+        self.observe();
+        assert_eq!(self.store.device_uuid, uuid);
+    }
+
+    fn volume(&self) -> pb::Volume {
+        let id = "replaced".into();
+        match self.call(Call::GetVolume(pb::GetVolumeRequest { id })) {
+            Answer::GetVolume(r) => r.volume.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The session's grant and rows, from open to finish.
+    fn grant(&self, token: &[u8]) -> Result<(Vec<u8>, Vec<pb::SessionAssignment>), String> {
+        let v = self.volume();
+        let open = Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest {
+            node: self.store.node.clone(),
+            store_uuid: self.store.device_uuid.clone(),
+            store_generation: self.generation,
+            volume: v.id,
+            first_epoch: v.first_epoch,
+            epoch: v.epoch,
+            session: 1,
+            token: token.to_vec(),
+            chunks: vec![0, 1],
+            ..Default::default()
+        });
+        let open = match self.call(open) {
+            Answer::OpenReplicaGrant(open) => open,
+            Answer::Failed { message, .. } => return Err(message),
+            other => panic!("{other:?}"),
+        };
+        let page = Call::ReadReplicaGrantPage(pb::ReadReplicaGrantPageRequest {
+            grant: open.grant.clone(),
+            cursor: 0,
+        });
+        let page = match self.call(page) {
+            Answer::ReadReplicaGrantPage(page) => page,
+            Answer::Failed { message, .. } => return Err(message),
+            other => panic!("{other:?}"),
+        };
+        assert!(page.complete);
+        assert_eq!(page.request_digest, open.request_digest);
+        let finish = Call::FinishReplicaGrant(pb::FinishReplicaGrantRequest {
+            grant: open.grant.clone(),
+            request_digest: open.request_digest,
+        });
+        let Answer::FinishReplicaGrant(done) = self.call(finish) else {
+            panic!("FinishReplicaGrant failed");
+        };
+        let proof = done.proof.unwrap();
+        assert_eq!(
+            (proof.floor_epoch, proof.store_generation),
+            (v.epoch, self.generation)
+        );
+        Ok((open.grant, page.assignments))
+    }
+
+    /// What the replica proves once the chunk and its fence are durable.
+    fn evidence(&self, v: &pb::Volume, row: &pb::SessionAssignment) -> Vec<u8> {
+        let uuid = self.store.device_uuid.replace('-', "");
+        let uuid = u128::from_str_radix(&uuid, 16).unwrap();
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(b"FLINITIAL1");
+        digest.update(&uuid.to_be_bytes());
+        digest.update(&v.first_epoch.to_be_bytes());
+        digest.update(&v.epoch.to_be_bytes());
+        digest.update(&self.generation.to_be_bytes());
+        digest.update(&row.operation);
+        digest.update(&row.chunk.to_be_bytes());
+        digest.update(&v.epoch.to_be_bytes());
+        digest.finish().as_ref().to_vec()
+    }
+
+    fn roles(&self, token: &[u8]) -> Result<Vec<pb::Role>, String> {
+        let (_, rows) = self.grant(token)?;
+        Ok(rows.iter().map(|r| r.role()).collect())
+    }
+
+    fn change(&self, isr: &[&pb::ReplicaRef], replicas: &[&pb::ReplicaRef], op: &[u8]) -> bool {
+        let refs = |refs: &[&pb::ReplicaRef]| refs.iter().map(|&r| r.clone()).collect::<Vec<_>>();
+        let v = self.volume();
+        let changes = (0..).zip(&v.chunks).map(|(chunk, c)| pb::IsrChange {
+            chunk,
+            expected_ver: c.isr_ver,
+            new_isr_refs: refs(isr),
+            change_replicas: !replicas.is_empty(),
+            new_replica_refs: refs(replicas),
+            expected_move_operation: op.to_vec(),
+            ..Default::default()
+        });
+        let changes = changes.collect();
+        let request = pb::ChangeIsrRequest {
+            volume: v.id,
+            epoch: v.epoch,
+            changes,
+        };
+        match self.call(Call::ChangeIsr(request)) {
+            Answer::ChangeIsr(r) => r.applied,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn replace(&self, chunk: u32, old: &pb::ReplicaRef, new: &Io, op: &[u8]) -> bool {
+        let v = self.volume();
+        let request = pb::ReplaceReplicaStoreRequest {
+            first_epoch: v.first_epoch,
+            epoch: v.epoch,
+            chunk,
+            expected_ver: v.chunks[chunk as usize].isr_ver,
+            old_ref: Some(old.clone()),
+            new_ref: Some(new.store.clone()),
+            expected_store_generation: new.generation,
+            operation: op.to_vec(),
+            volume: v.id,
+            ..Default::default()
+        };
+        match self.call(Call::ReplaceReplicaStore(request)) {
+            Answer::ReplaceReplicaStore(r) => r.applied,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn releases(&self) -> Vec<pb::VolumeReleases> {
+        let (mut volumes, mut cursor) = (Vec::new(), String::new());
+        loop {
+            let request = pb::ListReleasesRequest {
+                r#ref: Some(self.store.clone()),
+                observed_store_generation: self.generation,
+                cursor,
+            };
+            let page = match self.call(Call::ListReleases(request)) {
+                Answer::ListReleases(page) => page,
+                other => panic!("{other:?}"),
+            };
+            volumes.extend(page.volumes);
+            cursor = page.next_cursor;
+            if cursor.is_empty() {
+                return volumes;
+            }
+        }
+    }
+}
+
+/// Initial replicas are earned, a store is lost and replaced, its released copies and a deleted
+/// volume's are confirmed: every identity call of the engine, against the service.
+#[test]
+#[ignore = "needs a metadata service: make meta-interop"]
+fn a_store_is_replaced_with_the_go_service() {
+    use pb::Role::{Initial, Member, ReplacementDest};
+    let _stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
+    let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").expect("set by make meta-interop");
+    let token = std::fs::read(format!("{dir}/replaced.token")).unwrap();
+    let a = Io::new("fl-a", &addr);
+    let mut b = Io::new("fl-b", &addr);
+
+    for io in [&a, &b] {
+        let (grant, rows) = io.grant(&token).unwrap();
+        assert!(rows.iter().all(|r| r.role() == Initial));
+        let v = io.volume();
+        let request = pb::CompleteInitialReplicasRequest {
+            volume: v.id.clone(),
+            first_epoch: v.first_epoch,
+            epoch: v.epoch,
+            r#ref: Some(io.store.clone()),
+            store_generation: io.generation,
+            grant,
+            initial_operation: rows[0].operation.clone(),
+            rows: (rows.iter())
+                .map(|r| pb::InitialCompletion {
+                    chunk: r.chunk,
+                    expected_version: r.chunk_version,
+                    durable_evidence: io.evidence(&v, r),
+                })
+                .collect(),
+        };
+        let answer = io.call(Call::CompleteInitialReplicas(request));
+        let Answer::CompleteInitialReplicas(done) = answer else {
+            panic!("CompleteInitialReplicas failed: {answer:?}");
+        };
+        assert_eq!(done.results.len(), 2);
+        assert_eq!(io.roles(&token).unwrap(), [Member; 2]);
+    }
+
+    let old = b.store.clone();
+    b.open_store("0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b");
+    b.roles(&token).expect_err("a new store is no member");
+    let op = [[5u8; 16], [6u8; 16]];
+    assert!(!a.replace(0, &old, &b, &op[0]), "the ISR names the store");
+    assert!(a.change(&[&a.store], &[], &[]));
+    for chunk in [0, 1] {
+        assert!(a.replace(chunk, &old, &b, &op[0]));
+    }
+    let (_, rows) = b.grant(&token).unwrap();
+    for r in &rows {
+        assert_eq!(
+            (r.role(), r.operation.as_slice()),
+            (ReplacementDest, &op[0][..])
+        );
+    }
+    let all = [&a.store, &old, &b.store];
+    assert!(!a.change(&[&a.store, &b.store], &all, &op[1]));
+    assert!(a.change(&[&a.store, &b.store], &all, &op[0]));
+    assert_eq!(b.roles(&token).unwrap(), [Member; 2]);
+    assert!(a.change(&[&a.store, &b.store], &[&a.store, &b.store], &op[0]));
+    for c in a.volume().chunks {
+        assert_eq!(c.released_refs, std::slice::from_ref(&old));
+        assert!(c.moving_to_ref.is_none() && c.replica_refs.contains(&b.store));
+    }
+
+    // The lost store turns up again: it deletes and confirms its own copies, and only those.
+    assert!(b.releases().is_empty());
+    let new = b.store.clone();
+    b.open_store(&old.device_uuid);
+    let released = b.releases();
+    assert_eq!((released.len(), released[0].chunks.len()), (1, 2));
+    let request = pb::ConfirmReleaseRequest {
+        volume: released[0].volume.clone(),
+        chunks: released[0].chunks.clone(),
+        r#ref: Some(old.clone()),
+        first_epoch: released[0].first_epoch,
+        observed_store_generation: b.generation,
+        legacy_incarnation: Vec::new(),
+    };
+    let answer = b.call(Call::ConfirmRelease(request));
+    assert!(matches!(answer, Answer::ConfirmRelease(_)), "{answer:?}");
+    assert!(b.releases().is_empty());
+
+    let tombstones = |io: &Io| {
+        let request = pb::ListTombstonesRequest {
+            node: io.store.node.clone(),
+            r#ref: Some(io.store.clone()),
+            observed_store_generation: io.generation,
+            limit: 32,
+            cursor: Vec::new(),
+        };
+        match io.call(Call::ListTombstones(request)) {
+            Answer::ListTombstones(r) => r.tombstones,
+            other => panic!("{other:?}"),
+        }
+    };
+    let pending = tombstones(&b);
+    assert_eq!((pending.len(), pending[0].volume.as_str()), (1, "deleted"));
+    let t = pending[0].clone();
+    let request = pb::ConfirmDeletionRequest {
+        volume: t.volume,
+        node: "fl-b".into(),
+        r#ref: t.r#ref,
+        first_epoch: t.first_epoch,
+        observed_store_generation: b.generation,
+        expected_root_revision: t.root_revision,
+        expected_ref_revision: t.ref_revision,
+        deletion_operation: t.deletion_operation,
+        legacy_incarnation: t.legacy_incarnation,
+    };
+    let answer = b.call(Call::ConfirmDeletion(request));
+    assert!(matches!(answer, Answer::ConfirmDeletion(_)), "{answer:?}");
+    assert!(tombstones(&b).is_empty());
+    assert_eq!(tombstones(&a).len(), 1, "another store's row stays");
+    b.open_store(&new.device_uuid);
+    eprintln!("interop: grants, initial completion, replacement, releases, tombstones: ok");
 }

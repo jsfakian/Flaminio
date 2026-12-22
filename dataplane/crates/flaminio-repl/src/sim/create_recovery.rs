@@ -4,6 +4,9 @@
 //! `meta/testdata/create-recovery.json` drive transitions. Invariants:
 //! - `NoRootResurrection`: a GC'd operation id never exists again.
 //! - `NoUnprovedTombstoneBypass`: skipping a tombstone requires the unpublished proof.
+//! - `NoLiveAuthorityGC`: no deletion of the quota exception removes a published volume, whose
+//!   first epoch may be 0 or whose name an unpublished claim held as the collector read it
+//!   (docs/issues/90/budgets.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,6 +93,8 @@ pub enum Mutant {
     MissingBirthCompare,
     /// Treat Creating alone as unpublished (ignores epoch/target proof).
     WeakenedUnpublishedClassifier,
+    /// Collect any header of epoch 0 by name: no Creating proof, no compare of its revision.
+    IdentityGcWeakClassifier,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +105,8 @@ pub struct Store {
     pub retired_ops: BTreeSet<String>,
     /// Per-volume publication / Attach / token history for NoUnprovedTombstoneBypass.
     pub incarnation: BTreeMap<String, IncarnationHistory>,
+    /// Headers as the collector read them, by volume.
+    listed: BTreeMap<String, (i64, Header)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,6 +120,7 @@ pub struct IncarnationHistory {
 pub enum InvariantViolation {
     RootResurrection { op: String },
     UnprovedTombstoneBypass { volume: String },
+    LiveAuthorityGc { volume: String },
 }
 
 impl Store {
@@ -161,8 +169,49 @@ impl Store {
     pub fn unpublished_proof(h: &Header, mutant: Mutant) -> bool {
         match mutant {
             Mutant::WeakenedUnpublishedClassifier => h.creating,
+            Mutant::IdentityGcWeakClassifier => h.epoch == 0,
             _ => h.creating && h.epoch == 0 && h.target.is_empty(),
         }
+    }
+
+    /// The collector reads a header, to collect it later.
+    fn list_header(&mut self, volume: &str) {
+        if let Some((rev, raw)) = self.get(&format!("/flaminio/v1/volumes/{volume}")) {
+            let header = serde_json::from_str(raw).expect("a header this model wrote");
+            self.listed.insert(volume.into(), (rev, header));
+        }
+    }
+
+    /// The collector deletes a header by what it read; checks NoLiveAuthorityGC.
+    fn collect_listed(&mut self, volume: &str, mutant: Mutant) -> Result<bool, InvariantViolation> {
+        let Some((mut rev, header)) = self.listed.remove(volume) else {
+            return Ok(false);
+        };
+        let key = format!("/flaminio/v1/volumes/{volume}");
+        if mutant == Mutant::IdentityGcWeakClassifier {
+            rev = self.get(&key).map_or(0, |(rev, _)| rev);
+        }
+        if !Self::unpublished_proof(&header, mutant) {
+            return Ok(false);
+        }
+        let delete = Txn {
+            cmps: vec![Cmp {
+                key: key.clone(),
+                rev,
+            }],
+            ops: vec![Op {
+                key,
+                value: String::new(),
+                delete: true,
+            }],
+        };
+        let deleted = self.apply(&delete, mutant)?;
+        if deleted && self.incarnation.get(volume).is_some_and(|h| h.published) {
+            return Err(InvariantViolation::LiveAuthorityGc {
+                volume: volume.into(),
+            });
+        }
+        Ok(deleted)
     }
 
     /// CAS-delete header without a tombstone; checks NoUnprovedTombstoneBypass.
@@ -299,6 +348,12 @@ pub enum Step {
         header: Header,
         rev_hint: i64,
     },
+    ListHeader {
+        volume: String,
+    },
+    CollectListed {
+        volume: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +439,11 @@ pub fn run_schedule(sched: &Schedule) -> Result<Option<InvariantViolation>, Stri
                     .token_issued = true;
                 Ok(true)
             }
+            Step::ListHeader { volume } => {
+                store.list_header(volume);
+                Ok(true)
+            }
+            Step::CollectListed { volume } => store.collect_listed(volume, sched.mutant),
             Step::PutHeader {
                 header,
                 rev_hint: _,
@@ -450,6 +510,7 @@ fn violation_name(v: &InvariantViolation) -> &'static str {
     match v {
         InvariantViolation::RootResurrection { .. } => "NoRootResurrection",
         InvariantViolation::UnprovedTombstoneBypass { .. } => "NoUnprovedTombstoneBypass",
+        InvariantViolation::LiveAuthorityGc { .. } => "NoLiveAuthorityGC",
     }
 }
 
@@ -512,5 +573,21 @@ mod tests {
             Some("NoUnprovedTombstoneBypass")
         );
         run_schedule(sched).unwrap();
+    }
+
+    /// Each witness is safe with the proof, and fails without it.
+    #[test]
+    fn identity_gc_weak_classifier_is_required_counterexample() {
+        let file = load_schedules(&fixture_path()).expect("load");
+        for name in ["published_legacy_0", "late_recreation"] {
+            let find = |name: &str| file.schedules.iter().find(|s| s.name == name);
+            let clean = find(&format!("gc_{name}")).expect("clean schedule");
+            let sched = find(&format!("identity_gc_weak_classifier_{name}")).expect("mutant");
+            assert_eq!(clean.mutant, Mutant::None);
+            assert_eq!(sched.mutant, Mutant::IdentityGcWeakClassifier);
+            assert_eq!(sched.expect_violation.as_deref(), Some("NoLiveAuthorityGC"));
+            assert_eq!(run_schedule(clean), Ok(None));
+            assert!(matches!(run_schedule(sched), Ok(Some(_))));
+        }
     }
 }

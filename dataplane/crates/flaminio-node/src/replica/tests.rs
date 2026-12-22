@@ -1411,6 +1411,7 @@ fn drive_local(
                 ));
             }
             flaminio_repl::replica::BootstrapAction::FinishGrant { id, grant, digest } => {
+                let hello = s.hello_attempt(id).ok_or("attempt")?.hello.clone();
                 actions.extend(s.grant_finished(
                     id,
                     flaminio_repl::msg::ReplicaGrantProof {
@@ -1420,8 +1421,8 @@ fn drive_local(
                         store_generation: 1,
                         snapshot_revision: 1,
                         replica_gate: 1,
-                        profile: flaminio_repl::types::Profile::Ordinary,
-                        legacy_incarnation: [0; 16],
+                        profile: hello.profile,
+                        legacy_incarnation: hello.legacy_incarnation,
                     },
                 ));
             }
@@ -1726,6 +1727,73 @@ fn hello_helper_keeps_first_epoch_zero() {
         flaminio_repl::types::Profile::LegacyOrdinary
     );
     let _ = actions;
+}
+
+/// A volume enrolled from the old format: its copies carry no first epoch, and none is deleted,
+/// created or fenced below what they already hold, on the store itself.
+#[test]
+fn an_enrolled_volumes_copies_survive_its_sessions() {
+    use flaminio_repl::types::Role;
+    let mut s = ReplicaService::new(store_with_chunks(&[("pvc-1", &[0, 1])], 3));
+    let open = |s: &mut ReplicaService<MemDevice>, attempt, epoch, role| {
+        s.set_store_generation(1);
+        let id = boot_id(attempt);
+        let actions = s
+            .begin_local_hello(
+                id,
+                1,
+                epoch,
+                attempt,
+                0,
+                "pvc-1",
+                6 * CHUNK,
+                CHUNK,
+                &[0, 1],
+                epoch,
+                0,
+                [4; 16],
+                "fl-a",
+                &[],
+            )
+            .unwrap();
+        let store = s.store_id();
+        let rows = vec![assignment(0, role, store), assignment(1, role, store)];
+        drive_local(s, id, actions, rows, epoch)
+    };
+    let copies = |s: &ReplicaService<MemDevice>| {
+        let chunks = s.store().chunks().into_iter();
+        chunks.map(|c| (c.key, c.fenced_epoch)).collect::<Vec<_>>()
+    };
+    let at = |epoch| {
+        [0, 1].map(|index| {
+            (
+                ChunkKey {
+                    volume: volume_uuid("pvc-1"),
+                    index,
+                },
+                epoch,
+            )
+        })
+    };
+    assert_eq!(copies(&s), at(3));
+    let (sess, _) = open(&mut s, 1, 5, Role::Member).unwrap();
+    assert_eq!(copies(&s), at(5));
+    let r = s.handle(&[(sess, write(sess, 2, 1, 4, &[7, 8], 0))]);
+    assert_eq!(r, [Reply::Send(Frame::Ok { req: 2 })]);
+
+    let mut s = restart(s);
+    assert!(
+        open(&mut s, 2, 4, Role::Member).is_err(),
+        "an earlier epoch"
+    );
+    assert_eq!(
+        open(&mut s, 3, 6, Role::Initial).unwrap_err(),
+        "legacy_initial"
+    );
+    let (sess, _) = open(&mut s, 4, 6, Role::Member).unwrap();
+    let r = s.handle(&[(sess, read(3, 1, 3, 4))]);
+    assert_eq!(blocks(&r[0]), [0, 7, 8, 0]);
+    assert_eq!(copies(&s), at(6));
 }
 
 #[test]

@@ -127,6 +127,9 @@ func TestIdentityVectors(t *testing.T) {
 		default:
 			t.Fatalf("line %d: op %q", line, x.Op)
 		}
+		if err == nil {
+			err = c.Validate(uint32(len(c.ReplicaRefs)))
+		}
 		if err != nil {
 			t.Fatalf("line %d: %v", line, err)
 		}

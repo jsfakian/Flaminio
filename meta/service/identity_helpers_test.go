@@ -127,7 +127,6 @@ func earnInitialChunksErr(s *Service, id string) error {
 			continue
 		}
 		c.InitialPendingRefs = nil
-		c.InitialOperation = ""
 		b, err := domain.EncodeIdentityChunk(c)
 		if err != nil {
 			return err

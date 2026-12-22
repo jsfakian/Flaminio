@@ -22,6 +22,7 @@ issue() { # name spiffe-id flags...
 issue server spiffe://lab/flaminio/node/m/meta --server --ip 127.0.0.1
 issue admin spiffe://lab/flaminio/admin/test --client
 issue fl-a spiffe://lab/flaminio/node/fl-a/io --client
+issue fl-b spiffe://lab/flaminio/node/fl-b/io --client
 geometry_node=$(printf 'n0-%0125d' 0 | tr 0 x)
 # Preserve the literal numeric node prefix; only the padding is x.
 geometry_node="n0-${geometry_node:3}"

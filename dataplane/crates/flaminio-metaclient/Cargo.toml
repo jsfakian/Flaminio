@@ -16,6 +16,7 @@ tokio = { version = "1.53", default-features = false, features = ["rt", "time"] 
 thiserror.workspace = true
 
 [dev-dependencies]
+ring = "0.17.14"
 flaminio-repl = { path = "../flaminio-repl" }
 http = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

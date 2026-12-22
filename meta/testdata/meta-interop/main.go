@@ -80,7 +80,6 @@ func earnInitialChunks(store kv.KV, id string) error {
 			continue
 		}
 		c.InitialPendingRefs = nil
-		c.InitialOperation = ""
 		b, err := domain.EncodeIdentityChunk(c)
 		if err != nil {
 			return err
@@ -152,6 +151,24 @@ func run() error {
 		if _, err := svc.Attach(ctx, &metav1.AttachRequest{Volume: v.id, Node: "fl-a"}); err != nil {
 			return err
 		}
+	}
+	// "replaced" keeps its pending initial replicas: the test earns them. "deleted" leaves
+	// tombstones.
+	if _, err := svc.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "replaced", SizeBytes: 2 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinIsr: 1}); err != nil {
+		return err
+	}
+	attached, err := svc.Attach(ctx, &metav1.AttachRequest{Volume: "replaced", Node: "fl-a"})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*dir+"/replaced.token", attached.Token, 0o600); err != nil {
+		return err
+	}
+	if _, err := svc.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "deleted", SizeBytes: 2 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinIsr: 1}); err != nil {
+		return err
+	}
+	if _, err := svc.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "deleted"}); err != nil {
+		return err
 	}
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)), grpc.UnaryInterceptor(svc.Authorize))
 	metav1.RegisterMetadataServiceServer(server, svc)

@@ -632,6 +632,7 @@ dependencies = [
  "http",
  "prost",
  "rcgen",
+ "ring",
  "rustls",
  "thiserror 2.0.21",
  "tokio",

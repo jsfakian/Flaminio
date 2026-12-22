@@ -18,9 +18,10 @@ type IdentityChunk struct {
 	MoveOperation      string       `json:"move_operation,omitempty"`
 	MoveKind           string       `json:"move_kind,omitempty"`
 	InitialPendingRefs []ReplicaRef `json:"initial_pending_refs,omitempty"`
-	InitialOperation   string       `json:"initial_operation,omitempty"`
-	IdentityState      string       `json:"identity_state,omitempty"`
-	Quarantine         string       `json:"quarantine,omitempty"`
+	// InitialOperation stays once every initial replica is earned.
+	InitialOperation string `json:"initial_operation,omitempty"`
+	IdentityState    string `json:"identity_state,omitempty"`
+	Quarantine       string `json:"quarantine,omitempty"`
 }
 
 // IdentityHeader is a schema2 volume header. Existing geometry, epoch, create and use
@@ -100,13 +101,13 @@ func (c IdentityChunk) Validate(replicas uint32) error {
 		default:
 			return fmt.Errorf("%w: move kind", ErrInvalid)
 		}
-		if len(c.InitialPendingRefs) > 0 || c.InitialOperation != "" {
+		if len(c.InitialPendingRefs) > 0 {
 			return fmt.Errorf("%w: pending initial refs with move", ErrInvalid)
 		}
 	} else if c.MoveKind != "" || c.MoveOperation != "" || c.MovingFromRef != nil || c.MovingToRef != nil {
 		return fmt.Errorf("%w: absent move has endpoints", ErrInvalid)
 	}
-	if len(c.ReleasedRefs) > 0 && (len(c.InitialPendingRefs) > 0 || c.InitialOperation != "") {
+	if len(c.ReleasedRefs) > 0 && len(c.InitialPendingRefs) > 0 {
 		return fmt.Errorf("%w: pending initial refs with release", ErrInvalid)
 	}
 	if c.InitialOperation != "" {

@@ -117,3 +117,51 @@ func TestMemSnapshotExpiryCancelAndCap(t *testing.T) {
 		t.Fatal("BeginSnapshot cloned past the 64MiB cap")
 	}
 }
+
+// Grants at one revision share its image: two thirds of the cap serves every handle.
+func TestMemSnapshotsOfARevisionShareItsImage(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := kv.NewMem(func() time.Time { return now })
+	ctx := context.Background()
+	big := make([]byte, kv.MemSnapshotMaxBytes*2/3)
+	if ok, err := m.Txn(ctx, nil, []kv.Op{{Key: "/big", Value: big}, {Key: "/ttl", Value: []byte("1"), TTL: 10 * time.Second}}); err != nil || !ok {
+		t.Fatalf("seed: %v %v", ok, err)
+	}
+	begin := func() kv.Snapshot {
+		t.Helper()
+		s, err := m.BeginSnapshot(ctx, kv.SnapshotMaxTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	has := func(s kv.Snapshot, key string) bool {
+		t.Helper()
+		_, ok, err := m.GetAt(ctx, s, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	first, second := begin(), begin()
+	m.EndSnapshot(ctx, first.Handle)
+	if !has(second, "/ttl") {
+		t.Fatal("ending one handle changed another's image")
+	}
+	// The key's expiry is a change without a new revision, and a second image does not fit.
+	now = now.Add(11 * time.Second)
+	if _, err := m.BeginSnapshot(ctx, time.Second); err == nil {
+		t.Fatal("an expired key's image was shared")
+	}
+	m.EndSnapshot(ctx, second.Handle)
+	third := begin()
+	if has(third, "/ttl") {
+		t.Fatal("the new image holds an expired key")
+	}
+	if ok, err := m.Txn(ctx, nil, []kv.Op{{Key: "/other", Value: []byte("1")}}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := m.BeginSnapshot(ctx, time.Second); err == nil {
+		t.Fatal("two revisions fit under the cap, or an older image was shared")
+	}
+}

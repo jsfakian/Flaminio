@@ -398,6 +398,8 @@ pub struct Bugs {
     pub begin_without_grant: bool,
     /// Publish success from a cancelled or superseded BootstrapId.
     pub accept_cancelled_grant: bool,
+    /// Clean up before a legacy session too, as if first epoch 0 told an earlier volume's copies.
+    pub legacy_zero_epoch_cleanup: bool,
     /// Treat a different store UUID on the same node as the earned member.
     pub identity_alias: bool,
     /// Admit client read/write/repair while initial copies are still pending.
@@ -1221,7 +1223,11 @@ impl Bootstrap {
                 allowed: self.rows.clone(),
             }];
         }
-        if hello.profile.legacy() {
+        #[cfg(test)]
+        let clean_up = self.bugs.legacy_zero_epoch_cleanup;
+        #[cfg(not(test))]
+        let clean_up = false;
+        if hello.profile.legacy() && !clean_up {
             self.state = BootstrapState::Fencing;
             let action = self.action_id();
             return vec![BootstrapAction::PersistFence {
