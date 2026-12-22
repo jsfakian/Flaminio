@@ -140,6 +140,10 @@ same RF2 workload and exact disk ownership; it is unavailable in the current VM 
 invent physical attestations or a bypass. Save topology/claims, stop load, delete only owned
 volumes through exact cleanup, restore configuration and verify baseline after authorized work.
 
+One more check needs a converted volume and a real `ublk` device: enroll a volume of first epoch 0,
+then attach, write, read and detach it through the CSI driver
+([decisions](decisions.md): tested in parts until then).
+
 Implementation updates protocol §§1/3/6/7/9, architecture §10.1, README, lab guide/follow-ups,
 Make help and CLI to actual behavior and evidence. #61 remains cloud policy and #45 recovery
 composition; #90 does not add cloud claims, failure classification or autoscaling stages.

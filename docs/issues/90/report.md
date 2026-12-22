@@ -389,3 +389,16 @@ Untested where the verdict is PASS: the replica-side `admit_pending_io` mutant i
 mutant trips `no_authoritative_source_no_success` or the simulator's `pending_initial_blocks_io`; the
 full copy of a move's destination has a unit test only; no concurrent activation race; the daemon's
 `observe_enrollment`. `flaminio-meta stores` does not show a quarantined pending deletion.
+
+### Re-run after round 8
+
+Checked `c5f4c14..dde0dec`: **PASS**. S1 to S9 and every design row pass; rows the delta does not
+touch are carried from the earlier check. The rows left open before are closed. The full
+first-epoch-0 run through service, daemon and CSI is deferred to the lab, and the lab campaign is
+pending. The fixes of round 8 were checked for conformance only: no code or security review of them.
+
+Documentation drift it named (contracts.md's ConfirmRelease comparisons, the first-epoch-0 run
+missing from the design's lab section, the retry decision) is corrected. Still untested: the daemon's
+`observe_enrollment`, two racing activations, and a shared Go/Rust FLCTv3 vector (the layouts were
+compared by reading). A move destination's full copy has a unit test only, and `flaminio-meta stores`
+does not show a quarantined pending deletion.

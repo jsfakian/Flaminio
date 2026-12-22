@@ -263,3 +263,6 @@ not new approvals. These corrections remain unapproved.
   three, because any one of them keeps the rule.
 - **`no_authoritative_source_no_success` has no injected bug of its own:** an empty store can only
   answer after it joins, and `full_range_before_join` reports that first.
+- **A refused ISR change is made again without a pause:** the answer carries the current rows, so the
+  next request differs. The one known refusal that repeats, a chunk with initial copies pending, is
+  no longer sent.

@@ -171,7 +171,7 @@ old session/source/ISR authority from returning or from B's completion. A missin
 old disk remains pending and charged; only #13's explicit permanent ForgetNode can waive it.
 
 ConfirmRelease accepts1..64 unique listed chunks, same ref/first epoch, and compares the
-header it reads, every listed chunk, node, ledger, replica-gate and ACTIVE identity-mode (b+5<=120).
+header it reads, every listed chunk, store lifetime, replica-gate and ACTIVE identity-mode (b+4<=120).
 It removes only the exact ref and bumps the gate. As built it applies no #72 releaseCharge (no
 ledger on this base) and keeps no fence holder ([decisions](decisions.md)). A stale listed revision is Aborted; retry relists and
 never reuses a chunk revision with a different ref. Replaying a committed confirmation cannot
