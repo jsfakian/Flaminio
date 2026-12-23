@@ -1237,3 +1237,7 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
 - **Correctness:** clear. **Security:** round 4's is closed; 1 Low, fixed. R5-S1: a page's size was checked once it was
   decoded, and a field sent twice leaves memory that its own encoding does not show. The client now refuses such a
   reply by its size as sent.
+
+### Review round 6 (`019822e1`..`45312a6c`)
+
+Clear, both. 1 Nit, a test's comment, fixed. No finding is open.

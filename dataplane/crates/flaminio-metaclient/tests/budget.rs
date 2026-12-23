@@ -219,7 +219,7 @@ fn client_cfg(ca: &Ca, endpoints: Vec<String>, timeout: Duration) -> Config {
     }
 }
 
-/// A page is refused by its size as sent, before it is decoded, and not by what it decodes to.
+/// The client's own limit on a reply, which tonic applies before it decodes one.
 #[test]
 fn a_page_larger_than_the_service_sends_is_refused() {
     let ca = Ca::new();
