@@ -416,3 +416,44 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Units and their state: [units.md](units.md). Every round is read-only, on a frozen checkout, by reviewers who have
+not seen the code before.
+
+### Round 1, Go and Rust — 57cc7dc5 (code)
+
+No Critical or High.
+- **R1-C1 (Medium):** nothing tested that `flaminio-io` and `flaminio-meta serve` watch their pairs. Fixed:
+  `node_tls` and `watchTLS`, each tested across a renewal.
+- **R1-C2 (Low):** the Rust watch callback panics on a dead stderr, which aborts a release build. Fixed.
+- **R1-C3 (Low), R1-C4 (Nit):** a certificate file cut short after its leaf. Fixed; decisions 13.
+- **R1-C5 (Nit):** a SIGTERM during `serve`'s setup exited 1. Fixed.
+- **R1-C6 (Nit):** expiry warnings silent after a corrected clock. Fixed, in both.
+- **R1-C7 (Nit):** a renewed pair without the usage it needs. Accepted; decisions 12.
+- **R1-C8 (Nit, predates #16):** the brackets of an IPv6 metadata endpoint. Fixed.
+
+### Round 2, Go and Rust — aab827ae (code)
+
+No findings, Nits included. Every fix of round 1 was undone in turn, and its test failed.
+
+### Round 1, everything — aab827ae (security)
+
+No Critical, High or Medium. No way found for a rotation to make a handshake succeed that a restart would refuse.
+- **R1-S1 (Low, predates #16):** `token.key` in the arguments of `ssh` and of the VM's login shell.
+- **R1-S2 (Low):** names read from fl-w reached a root command on another VM in the lab check.
+- **R1-S3 (Low):** the demo's controller key written into an existing world-readable file.
+- **R1-S4 (Low):** another local user could take the PKI lock as it is first created.
+- **R1-S5 (Nit, predates #16):** `flaminio-meta --ca` without `--cert` connected in plain text. Fixed: refused.
+
+### Round 1, scripts — aab827ae (code)
+
+- **R1-D1 (High):** the lab check passed with etcd still serving its first certificate.
+- **R1-D2 (Medium):** its restore did not start the etcd members a failed `meta-smoke` leaves stopped.
+- **R1-D3 (Medium):** the renewal went on working on a physical server after its container guard had tripped.
+- **R1-D4 (Low):** starts counted as renewals. **R1-D5 (Low):** the guide on the controllers' pair.
+  **R1-D6 (Nit):** a stale comment.
+
+All of R1-S1 to R1-S4 and R1-D1 to R1-D6 are fixed in the commit that follows, each with a test that fails without
+its fix.

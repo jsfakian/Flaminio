@@ -590,9 +590,12 @@ issue() {
     log "$vm: $name.crt for $id"
 }
 
+# put_file VM NAME FILE: one of the files that are not a pair. The token key is among them: its
+# content goes on stdin, so the script, which has no secret, is in the command line instead.
 put_file() {
-    local vm=$1 name=$2 file=$3
-    ENV_VARS="DATA=$(base64 <"$file" | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" file "$name"
+    local vm=$1 name=$2 file=$3 script
+    script=$(cat "$SCRIPTS/guest/common.sh" "$SCRIPTS/guest/pki.sh") || return
+    { base64 <"$file" && echo end; } | member_ssh "$vm" "bash -c $(printf %q "$script") pki.sh file $(printf %q "$name")"
 }
 
 # The identities of a VM or a physical node, a line each: NAME CA ID FLAGS... (CA: a directory of
@@ -672,7 +675,7 @@ renew_names() {
 
 # renew_vm VM: renews what is due there. What the VM prints is data: a name is issued only for a
 # line that is exactly "NAME due", with NAME one of its identities. Prints the names not renewed;
-# 255 if the VM cannot be reached, else 1 if something failed.
+# 255 if the VM cannot be reached, PHYS_CHANGED as phys_checked, else 1 if something failed.
 renew_vm() {
     local vm=$1 names name out rc=0 force=0 due=() missed=() left
     [[ ${FORCE:-0} != 1 ]] || force=1
@@ -697,12 +700,13 @@ renew_vm() {
         # On a server, between two snapshots of its containers, as all that changes it.
         ! is_phys "$vm" || renew=(phys_checked "$vm" "the renewal" "${renew[@]}")
         left=$("${renew[@]}") || r=$?
-        # Stopped before it could say which: every name.
-        ((r == 0)) || [[ -n $left ]] || left=${due[*]}
+        # Stopped before it could say which: every name. A changed container is found after them.
+        ((r == 0 || r == PHYS_CHANGED)) || [[ -n $left ]] || left=${due[*]}
         # shellcheck disable=SC2206 # one word per name
         missed+=($left)
         ((r == 0 || rc == 1)) || rc=$r
         ((rc == 0 || rc == 255)) || rc=1
+        ((r != PHYS_CHANGED)) || rc=$r
     fi
     if [[ $vm == "$VM_W" ]] && ((rc != 255)) && ! grep -qxF "csi-controller absent" <<<"$out"; then
         local r=0
@@ -716,7 +720,7 @@ renew_vm() {
 
 # renew_pass VM...: each in turn, whatever happens to the others.
 renew_pass() {
-    local vm rc left lost=0 bad=0 report=()
+    local vm rc left lost=0 bad=0 changed=0 report=()
     for vm; do
         rc=0
         left=$(renew_vm "$vm") || rc=$?
@@ -724,17 +728,21 @@ renew_pass() {
         case $rc in
             0) log "$vm: every pair there has half its life left, or is renewed" ;;
             255) lost=1 report+=("$vm: unreachable; not renewed: $left") ;;
+            "$PHYS_CHANGED") changed=1 report+=("$vm: the server's containers changed during the renewal, or cannot be listed (above): check them now; not renewed: ${left:-none}") ;;
             *) bad=1 report+=("$vm: failed: $left") ;;
         esac
     done
     for left in "${report[@]}"; do warn "$left"; done
+    ((changed == 0)) || return "$PHYS_CHANGED"
     ((bad == 0)) || return 1
     ((lost == 0)) || return 255
 }
 
 # pki renew [VM...] (default: every VM; a physical node only if it is named): one pass, or with
 # EVERY=<n>s|m|h|d a pass that often, until interrupted. FORCE=1 renews every pair that is there.
-# It restarts nothing. Exits 255 if only unreachable VMs were left out, 1 on any other failure.
+# It restarts nothing. Exits 255 if only unreachable VMs were left out, 1 on any other failure. A
+# server whose containers changed ends it after that pass, also with EVERY: the next pass would take
+# the change for the state to keep.
 pki_renew() {
     local dir="$LOCAL_STATE_DIR/pki" vms=() arg names rc every=0
     if [[ -n ${EVERY:-} ]]; then
@@ -753,6 +761,7 @@ pki_renew() {
     while true; do
         rc=0
         (renew_pass "${vms[@]}") || rc=$?
+        ((rc != PHYS_CHANGED)) || die "the renewal ends here: check that server before you start it again"
         ((every > 0)) || return "$rc"
         ((rc == 0)) || warn "this renewal failed (exit $rc)"
         log "next renewal in $EVERY"
@@ -1168,23 +1177,29 @@ kubectl_apply() {
     fi
 }
 
-# Create a generic secret from files already on this workstation (demo) or on fl-w (lab).
 # The CSI controller's pair, from fl-w's files into its Secret, made or replaced in one update. The
 # key goes from its file to the API server on fl-w itself (the demo's API server is not there: its
 # key passes through this workstation). Server-side: a client-side apply would copy the key into
 # the last-applied-configuration annotation, which `kubectl describe` prints.
 csi_controller_secret() {
     local crt=/etc/flaminio/pki/csi-controller.crt key=/etc/flaminio/pki/csi-controller.key ca=/etc/flaminio/pki/ca.crt
-    local d="$LOCAL_STATE_DIR/demo/csi-tls" make apply="apply --server-side --force-conflicts -f -"
+    local make apply="apply --server-side --force-conflicts -f -"
     make="create secret generic -n flaminio-system flaminio-csi-controller-tls --dry-run=client -o yaml"
+    # Earlier versions left the key there.
+    rm -rf "${LOCAL_STATE_DIR:?}/demo/csi-tls" || return
     if demo_active; then
-        mkdir -p "$d" || return
-        vssh "$VM_W" "sudo cat $crt" >"$d/tls.crt" || return
-        (umask 077 && vssh "$VM_W" "sudo cat $key" >"$d/tls.key") || return
-        vssh "$VM_W" "sudo cat $ca" >"$d/ca.crt" || return
-        # shellcheck disable=SC2086 # fixed words
-        kubectl_lab $make --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" |
-            kubectl_lab $apply >/dev/null || return
+        # A subshell: its directory, which only this user can read, goes however it ends.
+        (
+            d=$(mktemp -d) || exit
+            trap 'rm -rf "${d:?}"' EXIT
+            trap 'exit 1' HUP INT TERM
+            vssh "$VM_W" "sudo cat $crt" >"$d/tls.crt" || exit
+            vssh "$VM_W" "sudo cat $key" >"$d/tls.key" || exit
+            vssh "$VM_W" "sudo cat $ca" >"$d/ca.crt" || exit
+            # shellcheck disable=SC2086 # fixed words
+            kubectl_lab $make --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" |
+                kubectl_lab $apply >/dev/null || exit
+        ) || return
     else
         vssh "$VM_W" "$KUBECTL_W $make --from-file=tls.crt=$crt --from-file=tls.key=$key --from-file=ca.crt=$ca |
             $KUBECTL_W $apply" >/dev/null || return

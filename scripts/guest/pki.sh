@@ -2,7 +2,7 @@
 # This node's keys and certificates, under /etc/flaminio (docs/issues/16). Usage:
 #   pki.sh csr NAME       RUN: a new key (ECDSA P-256) in NAME.key.RUN.new; prints a CSR for it
 #   pki.sh install NAME   RUN, CERT (base64 PEM): puts that key and its certificate in place
-#   pki.sh file NAME      DATA (base64): replaces a file that is not a pair
+#   pki.sh file NAME      replaces a file that is not a pair; its base64 on stdin, then a line "end"
 #   pki.sh due NAME...    a line each, "NAME due|fresh|absent"; FORCE=1: every pair there is due
 # Private keys are made here and never leave the node. A pair's two files are replaced by renames
 # under one lock, so a process that watches them (ADR 0013) never reads half a file. It restarts
@@ -54,8 +54,6 @@ export LC_ALL
 umask 022
 root=$1
 shift
-# Another user who could read the lock could hold it.
-chmod 0600 "$root/.pki.lock"
 group() { case $1 in root:root) ;; *) groupadd -f --system "${1#root:}" ;; esac; }
 # make_dir DIR RUN OWNER MODE: never visible half set.
 make_dir() {
@@ -73,11 +71,24 @@ sweep() {
         echo "pki.sh: $1: an old .new file left in place" >&2
 }
 '
-# locked SCRIPT ARGS...: a root shell that holds the lock. Only the root is made before it.
-locked() {
-    sudo mkdir -p -m 0755 -- "$root" || return
-    sudo flock "$root/.pki.lock" sh -c "$prelude$1" pki.sh "$root" "${@:2}"
-}
+# The root and the lock, before it is taken. Another user who could open the lock could hold it for
+# ever: it is created 0600, whatever dies where, and an older one is closed to others first.
+# shellcheck disable=SC2016 # expanded by the root shell
+lock_script='
+set -eu
+umask 077
+script=$1 root=$2
+shift 2
+mkdir -p -m 0755 -- "$root"
+: >>"$root/.pki.lock"
+chmod 0600 "$root/.pki.lock"
+rc=0
+flock -w 60 -E 75 "$root/.pki.lock" sh -c "$script" pki.sh "$root" "$@" || rc=$?
+[ "$rc" != 75 ] || echo "pki.sh: another run has held $root/.pki.lock for 60 seconds: nothing done (sudo fuser -v $root/.pki.lock)" >&2
+exit "$rc"
+'
+# locked SCRIPT ARGS...: a root shell that holds the lock.
+locked() { sudo sh -c "$lock_script" pki.sh "$prelude$1" "$root" "${@:2}"; }
 
 # shellcheck disable=SC2016 # expanded by the root shell
 csr_script='
@@ -205,11 +216,15 @@ case $action in
         ;;
     file)
         rest=$(row file "$name") || die "unknown file '$name'"
-        printf '%s' "${DATA:?}" | base64 -d >/dev/null || die "DATA is not base64"
+        # On stdin, for a command line can be read by others; the last line tells it from one cut short.
+        data=$(cat)
+        [[ $data == *$'\nend' ]] || die "$name was cut short on its way: nothing changed"
+        data=${data%$'\nend'}
+        printf '%s' "$data" | base64 -d >/dev/null || die "$name is not base64"
         read -r file_mode rest <<<"$rest"
         for dir in $rest; do
             read -r owner mode _ <<<"$(row dir "$dir")"
-            printf '%s' "$DATA" | base64 -d | locked "$file_script" "$name" "$dir" "$owner" "$mode" "$file_mode"
+            printf '%s' "$data" | base64 -d | locked "$file_script" "$name" "$dir" "$owner" "$mode" "$file_mode"
         done
         ;;
     due)

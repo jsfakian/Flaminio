@@ -34,14 +34,21 @@ stub() { # NAME [BODY]: without BODY, the real one
 {
     stub sudo '[[ "$*" != */etc/flaminio* ]] || { echo "sudo stub: the real path" >&2; exit 97; }
 exec "$@"'
-    # It only marks what runs under it: macOS has no flock.
-    stub flock 'lock=$1; shift; : >>"$lock"; export LOCKED=locked; exec "$@"'
+    # It only marks what runs under it: macOS has no flock. held: another run holds the lock. What another
+    # user could open when it is taken is noted.
+    stub flock '[[ "$1 $3" == "-w -E" ]] || exit 98
+[[ ! -e $STATE/held ]] || exit "$4"
+lock=$5; shift 5
+[[ $(ls -l "$lock") == -rw-------* ]] || touch "$STATE/open-lock"
+export LOCKED=locked; exec "$@"'
     stub groupadd ""
     # die-chown: the root shell is killed in the middle.
     stub chown '[[ ! -e $STATE/die-chown ]] || { kill -9 "$PPID"; exit 1; }'
     stub sync ""
     stub rmdir
-    for c in chmod rm find stat mkdir openssl; do stub "$c"; done
+    for c in rm find stat mkdir openssl; do stub "$c"; done
+    stub chmod '[[ ! -e $STATE/die-chmod ]] || { kill -9 "$PPID"; exit 1; }
+PATH='"$real"' exec chmod "$@"'
     # BSD mv has no -T, whose point is that the destination is not a directory. hup: a dropped
     # connection, after the first rename of a key.
     stub mv 'if [[ $1 == -T ]]; then [[ ! -e $3 ]] || exit 1; shift; fi
@@ -62,6 +69,7 @@ fresh() { # WHAT: a new case, with an empty root
     : >"$s/calls"
 }
 # pki VAR=value... -- ARGS: runs pki.sh, its status in rc, its output in out and $s/err.
+# With input=FILE, FILE is its input.
 pki() {
     local vars=()
     while [[ $1 != -- ]]; do vars+=("$1"); shift; done
@@ -70,8 +78,10 @@ pki() {
     rc=0
     # common.sh puts HOME's cargo first on PATH: a HOME without one.
     out=$(env PATH="$t/bin:$real" HOME="$t/home" STATE="$s" FLAMINIO_SCRIPT_TEST="${testmode-1}" PKI_ROOT="$r" "${vars[@]}" \
-        bash "$t/script" "$@" 2>"$s/err" </dev/null) || rc=$?
+        bash "$t/script" "$@" 2>"$s/err" <"${input:-/dev/null}") || rc=$?
+    [[ ! -e $s/open-lock ]] || fail "the lock was taken while another user could open it"
 }
+content() { base64; echo end; } # what \`file\` reads
 ok() { ((rc == 0)) || fail "exit $rc: $(tail -2 "$s/err")"; }
 refused() { # MESSAGE
     ((rc != 0)) || fail "exit 0, want a refusal"
@@ -126,15 +136,15 @@ issued etcd 3c
 
 fresh "every step of install, in order, under the lock"
 issued meta 1a
-uncalled "^- (openssl|groupadd|chown|chmod|sync|mv|rm|rmdir|find|stat)"
-in_order "^- mkdir -p -m 0755 -- $r$" "^- flock $r/.pki.lock" "^locked groupadd -f --system flaminio-meta-pki$" \
+uncalled "^- (openssl|groupadd|chown|sync|mv|rm|rmdir|find|stat)"
+in_order "^- mkdir -p -m 0755 -- $r$" "^- chmod 0600 $r/.pki.lock$" "^- flock -w 60 -E 75 $r/.pki.lock" "^locked groupadd -f --system flaminio-meta-pki$" \
     "^locked mkdir -m 0700 $r/meta-pki.1a.new$" "^locked chown root:flaminio-meta-pki $r/meta-pki.1a.new$" \
-    "^locked chmod 0750 $r/meta-pki.1a.new$" "^locked mv -T $r/meta-pki.1a.new $r/meta-pki$" "^- flock $r/.pki.lock" \
+    "^locked chmod 0750 $r/meta-pki.1a.new$" "^locked mv -T $r/meta-pki.1a.new $r/meta-pki$" "^- flock -w 60 -E 75 $r/.pki.lock" \
     "^locked openssl pkey" "^locked chown root:flaminio-meta-pki $r/meta-pki/meta.key.1a.new$" "^locked chmod 0640 " \
     "^locked sync $r/meta-pki/meta.key.1a.new $r/meta-pki/meta.crt.1a.new$" \
     "^locked mv -f $r/meta-pki/meta.key.1a.new $r/meta-pki/meta.key$" "^locked mv -f $r/meta-pki/meta.crt.1a.new $r/meta-pki/meta.crt$" \
     "^locked rm -f $r/pki/meta.crt $r/pki/meta.key$" "^locked sync -f $r/meta-pki$" "^locked find $r/meta-pki "
-[[ $(grep -c '^- mkdir' "$s/calls") == 2 && $(grep -c '^- flock' "$s/calls") == 2 ]] || fail "not one mkdir of the root and one lock a run"
+[[ $(grep -c '^- mkdir' "$s/calls") == 2 && $(grep -c '^- flock' "$s/calls") == 2 && $(grep -c '^- chmod' "$s/calls") == 2 ]] || fail "not one mkdir of the root and one lock a run"
 [[ $(mode "$r/meta-pki") == 750 && $(mode "$r/meta-pki/meta.key") == 640 && $(mode "$r/meta-pki/meta.crt") == 644 ]] || fail "modes"
 issued agent 2b
 [[ $(mode "$r/agent-pki") == 700 && $(mode "$r/agent-pki/agent.key") == 600 ]] || fail "agent's modes"
@@ -142,9 +152,37 @@ issued agent 2b
 
 fresh "only the metadata service's names make a group"
 for name in agent io etcd admin csi-controller; do issued "$name" 1a; done
-pki DATA="$(b64 <"$t/ca.crt")" -- file ca.crt
+content <"$t/ca.crt" >"$t/ca.input"
+input=$t/ca.input pki -- file ca.crt
 ok
 uncalled groupadd
+
+fresh "a lock that another user could open"
+umask 000
+: >"$r/.pki.lock"
+issued io 1a
+umask 022
+[[ $(mode "$r/.pki.lock") == 600 ]] || fail "it stays open: $(mode "$r/.pki.lock")"
+fresh "a lock made under another umask"
+umask 000
+issued io 1a
+umask 022
+[[ $(mode "$r/.pki.lock") == 600 && $(mode "$r") != 700 ]] || fail "modes: $(mode "$r/.pki.lock") $(mode "$r")"
+fresh "a run killed before it takes the lock"
+touch "$s/die-chmod"
+umask 000
+pki RUN=1a -- csr io
+umask 022
+((rc != 0)) || fail "exit 0"
+[[ $(mode "$r/.pki.lock") == 600 ]] || fail "it leaves a lock that another user can open: $(mode "$r/.pki.lock")"
+fresh "a lock that is held"
+issued io 1a
+cp "$r/pki/io.crt" "$s/crt"
+csr io 2b
+touch "$s/held"
+inst io 2b
+refused "another run has held $r/.pki.lock for 60 seconds: nothing done"
+cmp -s "$r/pki/io.crt" "$s/crt" || fail "the pair changed"
 
 fresh "a certificate for another key"
 issued io 1a
@@ -211,25 +249,32 @@ chmod 0700 "$r/pki"
 in_order "rm -f $r/pki/meta.crt" "sync -f $r/meta-pki$" "sync -f $r/pki$"
 
 fresh "files"
-pki DATA="$(b64 <"$t/ca.crt")" -- file ca.crt
+input=$t/ca.input pki -- file ca.crt
 ok
 cmp -s "$r/pki/ca.crt" "$t/ca.crt" || fail "another ca.crt"
 [[ $(mode "$r/pki") == 700 && $(mode "$r/pki/ca.crt") == 644 ]] || fail "modes"
-uncalled "^- (chown|chmod|sync|mv|find)"
+uncalled "^- (chown|sync|mv|find)|^- chmod .*/pki"
 in_order "^locked mkdir -m 0700" "^locked sync $r/pki/ca.crt.[0-9]+.new$" "^locked mv -f $r/pki/ca.crt.[0-9]+.new $r/pki/ca.crt$" "^locked sync -f $r/pki$"
-pki DATA="$(echo secret-token | b64)" -- file token.key
+echo secret-token | content >"$s/input"
+input=$s/input pki -- file token.key
 ok
 [[ $(<"$r/pki/token.key") == secret-token && $(mode "$r/pki/token.key") == 600 ]] || fail "token.key"
 ! grep -qE "$(echo secret-token | b64)|secret-token" "$s/argv" || fail "the token key is in a command line, which sudo logs"
-pki DATA="%%%" -- file ca.crt
+echo "%%%" >"$s/input"; echo end >>"$s/input"
+input=$s/input pki -- file ca.crt
 refused "not base64"
+for cut in 0 4 65; do # nothing, a part that is valid base64, a whole line
+    head -c "$cut" "$t/ca.input" >"$s/input"
+    input=$s/input pki -- file ca.crt
+    refused "cut short"
+done
 cmp -s "$r/pki/ca.crt" "$t/ca.crt" || fail "ca.crt changed"
 none_new
 
 for bad in "csr ../x" "csr ca.crt" "install nope" "file io.key" "file ../../x" 'csr m\145ta' "due io nope" "csr" "due"; do
     fresh "refused: $bad"
     read -r -a words <<<"$bad"
-    pki RUN=1a CERT=eA== DATA=eA== -- "${words[@]//\\/\\}"
+    input=$t/ca.input pki RUN=1a CERT=eA== -- "${words[@]//\\/\\}"
     ((rc != 0)) || fail "exit 0"
     [[ -z $(ls -A "$r") && ! -s $s/calls ]] || fail "wrote or ran something: $(head -1 "$s/calls")"
 done
@@ -245,7 +290,7 @@ done
 for words in "csr io" "install io" "file ca.crt" "due io"; do
     fresh "PKI_ROOT without the switch: $words"
     # shellcheck disable=SC2086 # two words
-    testmode="" pki RUN=1a CERT=eA== DATA=eA== -- $words
+    testmode="" input=$t/ca.input pki RUN=1a CERT=eA== -- $words
     refused "the real path"
     [[ -z $(ls -A "$r") ]] || fail "wrote in PKI_ROOT"
     uncalled "^- (mkdir|openssl) |^locked"
@@ -327,6 +372,28 @@ for f in issue put_file identities issue_identity cmd_pki renew_names renew_vm r
     }
 done
 export KUBECTL_W="sudo kubectl"
+
+# put_file, by the real transport: a fake ssh runs the command that it is given, as sshd does.
+stub ssh 'PATH='"$t/bin:$real"' exec bash -c "${@: -1}"'
+chmod +x "$t/bin/ssh"
+put_real() ( # VM NAME FILE
+    # shellcheck disable=SC2317 # called by lib.sh
+    on_host() { [[ -e $s/on-host ]]; }
+    # shellcheck disable=SC2030 # for what it runs
+    export PATH=$t/bin:$real HOME=$t/home STATE=$s FLAMINIO_SCRIPT_TEST=1 PKI_ROOT=$r
+    put_file "$@" 2>"$s/err"
+)
+printf 'secret\\token 100%%s\n\n' >"$t/token.key"
+for vm in "$VM_A" "$PHYS_A" on-host; do
+    fresh "the token key to $vm"
+    [[ $vm != on-host ]] || { touch "$s/on-host"; vm=$PHYS_A; }
+    rc=0
+    put_real "$vm" token.key "$t/token.key" </dev/null || rc=$?
+    ok
+    cmp -s "$r/pki/token.key" "$t/token.key" || fail "another token.key"
+    [[ -e $s/on-host ]] || grep -q "pki.sh file token.key" "$s/argv" || fail "ssh was not used"
+    ! grep -qF -e "$(b64 <"$t/token.key" | cut -c1-16)" -e 'secret' "$s/argv" || fail "the key is in a command line"
+done
 # The fake lab, in the case's directory $w: due.VM what pki.sh due prints there (default: all fresh),
 # down.VM ssh fails, drops.VM.NAME it fails at that install, sign-fails.NAME, secret the tls.crt in the
 # Secret, file the one on fl-w, no-k8s, api-down. Every call goes to $w/calls.
@@ -342,6 +409,10 @@ run_on_member() {
         install) [[ ! -e $w/drops.$vm.$1 ]] || return 255 ;;
     esac
 }
+member_ssh() {
+    [[ $2 == "bash -c "*" pki.sh file "* && $(tail -1) == end ]] || return 1
+    rec "$1 pki.sh file ${2##* }"
+}
 ca_tool() {
     local csr
     csr=$(cat)
@@ -354,6 +425,7 @@ vssh() {
     case $2 in
         *"base64 /etc/flaminio/pki/csi-controller.crt"*) if [[ -e $w/no-k8s ]]; then echo none; else fold -w 4 "$w/file"; echo; fi ;;
         *"create secret"*) cp "$w/file" "$w/secret" ;;
+        "sudo cat "*) [[ ! -e $w/no-ca || $2 != */ca.crt ]] && echo "content of ${2##*/}" ;;
     esac
 }
 kubectl_w() {
@@ -361,7 +433,16 @@ kubectl_w() {
     [[ ! -e $w/api-down ]] || return 1
     [[ ! -e $w/secret ]] || cat "$w/secret"
 }
-phys_snapshot() { rec "snapshot $1"; echo "/app id running since 0"; }
+# restarts.NODE: that server's container restarts at the first renewal there. unlisted.NODE: then they
+# cannot be listed. stopped.NODE: it does not run at all.
+phys_snapshot() {
+    local since=0 state=running name
+    name=$(physvar "$1" GUARD)
+    rec "snapshot $1"
+    ! grep -q "^$1 pki.sh install" "$w/calls" || { [[ ! -e $w/unlisted.$1 ]] || return 1; [[ ! -e $w/restarts.$1 ]] || since=1; }
+    [[ ! -e $w/stopped.$1 ]] || state=exited
+    echo "/${name:-app} id $state since $since"
+}
 passes=0
 sleep() { rec "sleep $1"; passes=$((passes + 1)); ((passes < ${PASSES:-2})) || exit 77; }
 mkdir -p "$LOCAL_STATE_DIR/pki/flaminio" "$LOCAL_STATE_DIR/pki/etcd" "$LOCAL_STATE_DIR/fl-c"
@@ -383,6 +464,7 @@ lab() {
     uncalled "restart|rollout|delete|systemctl"
 }
 said() { grep -qF -- "$1" "$w/err" || fail "did not say '$1': $(tail -2 "$w/err")"; }
+unsaid() { ! grep -qF -- "$1" "$w/err" || fail "said '$1': $(grep -m1 -F -- "$1" "$w/err")"; }
 called() { grep -qE -- "$1" "$w/calls" || fail "no call '$1'"; }
 installs() { grep -oE '^[a-z-]+ pki.sh install [a-z-]+' "$w/calls" | sed 's/ pki.sh install / /' | tr '\n' ';'; }
 installed() { [[ $(installs) == "$1" ]] || fail "installed '$(installs)', want '$1'"; }
@@ -436,12 +518,51 @@ said "fl-w: failed: csi-controller(Secret)"
 lab "the demo's Secret" 0 "echo b2xk >secret; mkdir -p $LOCAL_STATE_DIR/demo; touch $LOCAL_STATE_DIR/demo/active" "cmd_pki renew w"
 said "the demo's Secret"
 uncalled "kubectl"
+# The demo's Secret, made: the key passes through a directory of this user alone, which does not stay.
+mkdir "$t/kubectl"
+cat >"$t/kubectl/kubectl" <<'SH'
+#!/usr/bin/env bash
+if [[ $* == *" apply "* ]]; then cat; exit; fi
+for a; do
+    [[ $a != --from-file=* ]] || { f=${a#*=*=}; ls -ld "$f" "${f%/*}" >>"$w/ls"; echo "${a%%/*}$(<"$f")" >>"$w/calls"; }
+done
+[[ ! -e $w/killed ]] || { kill -TERM "$PPID" $(ps -o ppid= -p "$PPID"); sleep 1; }
+SH
+chmod +x "$t/kubectl/kubectl"
+demo_key="mkdir tmp; mkdir -p $LOCAL_STATE_DIR/demo/csi-tls; echo old >$LOCAL_STATE_DIR/demo/csi-tls/tls.key; chmod 0644 $LOCAL_STATE_DIR/demo/csi-tls/tls.key"
+for how in "" no-ca killed; do
+    want=0
+    [[ -z $how ]] || want=1
+    lab "the demo's Secret, made ($how)" "$want" "$demo_key; [[ -z '$how' ]] || touch '$how'" \
+        'umask 000; export w TMPDIR=$w/tmp PATH=$t/kubectl:$PATH; csi_controller_secret'
+    [[ -z $(ls -A "$w/tmp") ]] || fail "it stays: $(ls "$w/tmp"/*)"
+    [[ ! -e $LOCAL_STATE_DIR/demo/csi-tls/tls.key ]] || fail "the old key stays"
+    [[ $how == no-ca ]] || called '^--from-file=tls.key=content of csi-controller.key$'
+    [[ $how == no-ca ]] || [[ $(grep -c '^drwx------' "$w/ls") == 3 ]] || fail "another user can open the directory: $(cat "$w/ls")"
+done
 rm "$LOCAL_STATE_DIR/demo/active"
 
 lab "a physical node, named" 0 "printf '%s due\n' io agent >due.rhythm" "cmd_pki renew rhythm"
 installed "rhythm io;rhythm agent;"
 [[ $(grep -nE '^snapshot|install' "$w/calls" | cut -d' ' -f1 | sed 's/.*://' | tr '\n' ' ') == "snapshot rhythm rhythm snapshot " ]] || fail "not between two snapshots: $(cat "$w/calls")"
 called "^ca_tool sign .*/node/rhythm/io --days 30 --server --client --ip $PHYS_A_WG$"
+due_phys='for v in rhythm rhythm-backup; do printf "%s due\n" io agent >due.$v; done; echo "io due" | cat - <(printf "%s fresh\n" etcd meta-etcd meta agent) >due.fl-b'
+for every in "" 2m; do
+    for how in restarts unlisted; do
+        lab "a container of a server: $how, EVERY=$every" 1 "$due_phys; touch $how.rhythm" "EVERY=$every cmd_pki renew rhythm b rhythm-backup"
+        installed "rhythm io;rhythm agent;fl-b io;rhythm-backup io;rhythm-backup agent;"
+        said "rhythm: the server's containers changed during the renewal, or cannot be listed (above): check them now; not renewed: none"
+        said "the renewal ends here"
+        unsaid "failed:"
+        said "rhythm-backup: every pair there"
+        uncalled "^sleep"
+    done
+done
+lab "a container that restarts, and a signature that fails" 1 "$due_phys; touch restarts.rhythm sign-fails.io" "EVERY=2m cmd_pki renew rhythm"
+said "check them now; not renewed: io"
+lab "a container that does not run before" 1 "$due_phys; touch stopped.rhythm" "cmd_pki renew rhythm"
+installed ""
+said "rhythm: failed: io agent"
 lab "every: a failed pass, then another" 77 "touch down.fl-b" "EVERY=2m cmd_pki renew b a"
 [[ $(grep -c '^sleep 120$' "$w/calls") == 2 && $(grep -c '^fl-a pki.sh due' "$w/calls") == 2 ]] || fail "not two passes: $(cat "$w/calls")"
 said "this renewal failed (exit 255)"

@@ -228,7 +228,7 @@ make pki-renew                              # renews the pairs with less than ha
 make pki-renew CERT_LIFE=24h EVERY=1h       # again every hour, until interrupted: for lives of hours
 FORCE=1 make pki-renew VM=b                 # every pair of fl-b, whatever its age
 scripts/lab.sh pki renew rhythm             # a physical node: only when it is named
-make pki-issue                              # every pair of fl-a, fl-b and fl-w, by hand; VM=c for fl-c
+make pki-issue                              # the pairs of fl-a, fl-b and fl-w but csi-controller, by hand; VM=c for fl-c
 ```
 
 - **Where the files are,** on each node. `scripts/guest/pki.sh` holds the list. A key or directory
@@ -242,8 +242,11 @@ make pki-issue                              # every pair of fl-a, fl-b and fl-w,
 
   The CSI controller and the failover controller read theirs from the Secret
   `flaminio-csi-controller-tls`, which the renewal updates from fl-w's `csi-controller` pair. The
-  kubelet takes about a minute to show it to the pods. In the demo the Secret is left as it is: to
-  renew it, `scripts/lab.sh kubectl delete secret -n flaminio-system flaminio-csi-controller-tls`, then
+  kubelet takes about a minute to show it to the pods. `make pki-issue` does not issue that pair:
+  `make csi-deploy` does, once, when there is no such Secret; then `make pki-renew` renews it when it is
+  due, and `FORCE=1 make pki-renew VM=w` at any time, with fl-w's other pairs. In the demo the Secret is
+  left as it is: to renew it,
+  `scripts/lab.sh kubectl delete secret -n flaminio-system flaminio-csi-controller-tls`, then
   `make csi-deploy`.
 - **A renewal** makes a new key on the node, which never leaves it, has it signed on the workstation,
   and puts the two files in place by renames, under a lock. It restarts nothing and issues nothing that
@@ -254,7 +257,9 @@ make pki-issue                              # every pair of fl-a, fl-b and fl-w,
   `EVERY` there is one pass. The default life of 30 days needs a pass every week or two.
 - **The physical nodes** are never in the default set: they also run production applications, and an
   unattended loop does not touch them. Name them (`VM="rhythm rhythm-backup"`, or the command above):
-  their containers are then checked before and after, as for everything `phys-up` does.
+  their containers are then checked before and after, as for everything `phys-up` does. If one changed,
+  or they cannot be listed any more, the renewal ends with an error after the other machines of that
+  pass, also with `EVERY`: check that server before you start it again.
 - **`CERT_LIFE`** (`scripts/lab.conf`, or the environment; also for `make pki-issue`) is a duration of
   10 minutes or more, such as `24h` or `30m`. Keep `EVERY` under a quarter of it. A command that runs
   and exits reads its pair once: a `flaminio-meta drain` can run for 30 minutes, and with a life near
@@ -276,7 +281,8 @@ service or pod may restart in the rest of each hour, and every process must pick
 `EXPIRE=c` then lets fl-c's pairs expire: its sessions go on, new ones are refused after a partition, and
 one renewal brings it back. The week: `HOURS=168 CERT_LIFE=24h EVERY=1h make rotation-test`. It formats
 no disk, but `node-fault` and `meta-smoke` restart data planes, whose replicas reconcile. However it ends
-it issues 30-day certificates again and deletes what it made; its logs are in `.lab/rotation/`.
+it issues 30-day certificates again and deletes what it made; its logs are in `.lab/rotation/`. Only a
+`csi-test` that failed leaves its namespaces, which the check names: delete them before the next run.
 
 #### Upgrading to renewable certificates, and going back
 
@@ -291,7 +297,10 @@ The scripts of this version attach (`vol attach`) only on a node whose `agent` p
 2. `make meta-up`: the metadata service reads its pairs there. Without step 1 it stops before it changes
    anything.
 3. The data planes. Delete the pods that use Flaminio volumes first, for a node does not stop while one is
-   mounted; then `make deploy` and `make node-up`; `make data-node-up` for fl-c, which also moves its pairs.
+   mounted; then `make deploy` and `make node-up`. For fl-c, `make node-down VM=c` first, then
+   `make data-node-up`, which also moves its pairs: the agent reads the disk's metadata to claim it, and can
+   refuse a disk that a running node is changing (it never formats it). That command also restarts the
+   overlay's interface on every member, one after the other: a short interruption of their sessions.
 4. The physical nodes, if there are any: `make phys-up` again ([below](#physical-nodes-qualified-clock)), which
    also moves their pairs.
 5. `make csi-deploy`: the node plugin mounts `/etc/flaminio/agent-pki`.

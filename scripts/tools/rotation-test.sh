@@ -34,8 +34,12 @@ cp "$scripts/lab.conf" "$scripts/lib.sh" "$t/repo/scripts/"
 #   restarts-in     HOUR: fl-b's metadata service restarts in that hour, after its event
 #   pod-fails-in    HOUR: the pod's container restarts then
 #   loop-ends       the renewal ends by itself
-#   seldom          it renews three times only
-#   old-listener    fl-a's etcd shows an old certificate to its peers
+#   seldom          it renews three times only; every process logs each pick-up five times
+#   listener        "SERIAL LIFE": fl-a's etcd always shows this certificate to its peers
+#   listener-once   the same, the first time only
+#   meta-smoke-dies meta-smoke ends with etcd stopped on fl-w and fl-b, and fl-b's metadata service given up
+#   csi-dies        csi-test ends without deleting its namespace
+#   hostile-name, hostile-node   what Kubernetes says of the controller's pod
 #   no-expiry, no-refusal, meta-answers   fl-c's node never expires, its new sessions are not refused,
 #                   the metadata service answers its expired pair; meta-down: it does not answer at all
 #   fails-renew-c   the one renewal of fl-c fails; restarts-c: and its node restarted
@@ -87,6 +91,12 @@ if [[ $1 != help ]]; then
         "node-fault "* | "partition "* | "csi test" | "meta-smoke "*)
             [[ ! -e $STATE/pod || $1 == partition || $1 == csi ]] || { echo "mounted: unmount it first"; exit 1; }
             for vm in fl-a fl-b; do restarted $vm flaminio-node; done
+            if [[ $1 == meta-smoke && -e $STATE/meta-smoke-dies ]]; then
+                touch "$STATE/stopped.fl-w.etcd" "$STATE/stopped.fl-b.etcd" "$STATE/stopped.fl-b.meta"
+                echo "it broke"
+                exit 1
+            fi
+            [[ $1 != csi || ! -e $STATE/csi-dies ]] || { touch "$STATE/left.flaminio-test"; echo "it broke"; exit 1; }
             [[ ! -e $STATE/fails-$1 ]] || { echo "it broke"; exit 1; }
             ;;
         *) exit 9 ;;
@@ -114,7 +124,38 @@ valid_id() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]]; }
 heard() { # VM FILE: the serials that its process picked up
     local f=$STATE/pairs/$1.${2//\//,} most=100000
     [[ ! -e $STATE/deaf/$1.${2//\//,} ]] || most=$(cat "$STATE/deaf/$1.${2//\//,}")
-    head -n "$most" "$f" 2>/dev/null | cut -d' ' -f1
+    head -n "$most" "$f" 2>/dev/null | cut -d' ' -f1 | if [[ -e $STATE/seldom ]]; then sed 'p;p;p;p'; else cat; fi
+}
+quorum() { [[ ! -e $STATE/stopped.fl-w.etcd || ! -e $STATE/stopped.fl-b.etcd ]]; }
+# What a VM's shell runs to look at a certificate: "SERIAL LIFE" stands for one, issued a minute ago.
+look() { # VM COMMAND
+    (
+        vm=$1
+        sudo() { "$@"; }
+        timeout() { shift; "$@"; }
+        cat() { if [[ ${1:-} == /etc/flaminio/* ]]; then f=${1#/etc/flaminio/} f=${f%.crt}; tail -1 "$STATE/pairs/$vm.${f//\//,}"; else command cat "$@"; fi; }
+        openssl() {
+            local serial life f
+            case $* in
+                "s_client "*:7400) cat /etc/flaminio/meta-pki/meta.crt ;;
+                "s_client "*:7411) cat /etc/flaminio/pki/io.crt ;;
+                "s_client "*:2380)
+                    if [[ $vm == fl-a && -e $STATE/listener ]]; then cat "$STATE/listener"
+                    elif [[ $vm == fl-a && -e $STATE/listener-once ]]; then mv "$STATE/listener-once" "$STATE/listener-was"; cat "$STATE/listener-was"
+                    else cat /etc/flaminio/pki/etcd.crt; fi ;;
+                "s_client "*:2379) cat /etc/flaminio/pki/etcd.crt ;;
+                x509) cat ;;
+                "x509 -noout -serial") read -r serial life; echo "serial=0${serial^^}" ;;
+                "x509 -noout -checkend "*)
+                    read -r serial life
+                    case $life in *d) life=$((${life%d} * 86400)) ;; *h) life=$((${life%h} * 3600)) ;; *m) life=$((${life%m} * 60)) ;; esac
+                    ((life - 60 > $4))
+                    ;;
+                *) rec "unknown openssl $*"; return 1 ;;
+            esac
+        }
+        eval "$2"
+    )
 }
 serial() { tail -1 "$STATE/pairs/$1.${2//\//,}" | cut -d' ' -f1; }
 vssh() {
@@ -138,13 +179,9 @@ vssh() {
             f=${*#*/etc/flaminio/}
             echo "serial=0$(serial "$vm" "${f%%.crt*}" | tr a-f A-F)"
             ;;
-        *"-checkend 300"*)
-            f=pki/etcd
-            case $* in *:7400*) f=meta-pki/meta ;; *:7411*) f=pki/io ;; */etc/flaminio/*) f=${*#*/etc/flaminio/} f=${f%%.crt*} ;; esac
-            echo "serial=0$(serial "$vm" "$f" | tr a-f A-F)"
-            [[ ! -e $STATE/old-listener || $vm != fl-a || $* != *:2380* ]] || return 1
-            echo young
-            ;;
+        *"-checkend "*) look "$vm" "$*" ;;
+        "systemctl is-active --quiet flaminio-etcd") [[ ! -e $STATE/stopped.$vm.etcd ]] ;;
+        *"systemctl reset-failed flaminio-meta"*"systemctl start flaminio-meta") rec "start $vm meta"; rm -f "$STATE/stopped.$vm.meta" ;;
         "systemctl show "*) for v in flaminio-etcd flaminio-meta flaminio-node; do echo "Id=$v ActiveEnterTimestamp=$(cat "$STATE/started/$vm.$v" 2>/dev/null | tr -d '\n')"; done ;;
         "date +%s") cat "$STATE/now" ;;
         *"install -m 755"*) cat >/dev/null; rec "client on $vm" ;;
@@ -156,8 +193,11 @@ vssh() {
 kubectl_w() {
     case "$1 $2 ${*:3}" in
         "get pods -n flaminio-system "*)
-            jq -cn '{items: [["flaminio-csi-node", "fl-a"], ["flaminio-csi-node", "fl-b"], ["flaminio-csi-node", "rhythm"], ["flaminio-csi-controller", "fl-w"], ["flaminio-failover", "fl-w"]
-                | {metadata: {namespace: "flaminio-system", name: "\(.[0])-\(.[1])", uid: "u", labels: {app: .[0]}}, spec: {nodeName: .[1]}, status: {containerStatuses: [{restartCount: 0}]}}]}'
+            local node=fl-w name=
+            [[ ! -e $STATE/hostile-node ]] || node=$(cat "$STATE/hostile-node")
+            [[ ! -e $STATE/hostile-name ]] || name=$(cat "$STATE/hostile-name")
+            jq -cn --arg node "$node" --arg name "$name" '{items: [["flaminio-csi-node", "fl-a"], ["flaminio-csi-node", "fl-b"], ["flaminio-csi-node", "rhythm"], ["flaminio-csi-controller", $node, $name], ["flaminio-failover", "fl-w"]
+                | {metadata: {namespace: "flaminio-system", name: "\(.[0])-\(.[1])\(.[2] // "")", uid: "u", labels: {app: .[0]}}, spec: {nodeName: .[1]}, status: {containerStatuses: [{restartCount: 0}]}}]}'
             ;;
         "get pods "*) echo "{\"items\":[$([[ ! -e $STATE/pod ]] || kubectl_w get pod)]}" ;;
         "get pod "*)
@@ -165,7 +205,8 @@ kubectl_w() {
                 '{metadata: {namespace: "flaminio-rotation", name: "load-0", uid: "p"}, status: {conditions: [{type: "Ready", status: "True"}], containerStatuses: [{restartCount: $r}]}}'
             ;;
         "get daemonset "*) if [[ -e $STATE/old-driver ]]; then echo '"/etc/flaminio/pki/agent.crt"'; else echo '"path": "/etc/flaminio/agent-pki"'; fi ;;
-        "get namespace "*) [[ $(cat "$STATE/namespace" 2>/dev/null) != "$3" ]] || echo "namespace/$3" ;;
+        "get namespace "*) [[ ! -e $STATE/left.$3 ]] || echo "namespace/$3"
+            [[ $(cat "$STATE/namespace" 2>/dev/null) != "$3" ]] || echo "namespace/$3" ;;
         "get pvc "*) echo pvc-1 ;;
         "logs -n flaminio-system "*)
             local v f=agent-pki/agent vm=${4%/*}
@@ -195,6 +236,7 @@ run_on_vm() {
 metactl() {
     local vm=$1
     shift 2
+    [[ ! -e $STATE/stopped.fl-w.etcd || ! -e $STATE/stopped.fl-b.etcd ]] || return 1
     if [[ $vm == fl-c ]]; then
         [[ ${AS:-} == io ]] || return 1
         [[ ! -e $STATE/excluded || ! -e $STATE/meta-down ]] || { echo "rpc error: code = Unavailable: connection refused" >&2; return 1; }
@@ -203,6 +245,7 @@ metactl() {
         return
     fi
     case $1 in
+        nodes) ;;
         get)
             if [[ $2 == vol1 ]]; then [[ -e $STATE/volume ]]; return; fi
             echo '{"volume":{"held":false,"chunks":[{"replicaRefs":[{"node":"fl-a"},{"node":"fl-b"},{"node":"fl-c"}]}]}}'
@@ -221,7 +264,8 @@ cmd_pki() {
 }
 issue_identity() { rec "issue $2 ${CERT_LIFE:-30d}"; put fl-w pki/csi-controller; }
 csi_controller_secret() { rec secret; }
-ensure_nodes() { rec "ensure_nodes FORMAT=$FORMAT"; }
+cmd_etcd() { rec "etcd $*"; rm "$STATE/stopped.$2.etcd"; }
+ensure_nodes() { rec "ensure_nodes FORMAT=$FORMAT"; quorum || die "no quorum"; }
 ensure_node_c() { rec "ensure_node_c FORMAT=$FORMAT"; }
 cmd_node() { rec "node $*"; restarted "$2" flaminio-node; }
 cmd_vol() { rec "vol $* $VOL"; }
@@ -300,7 +344,7 @@ restored() {
     local p f
     while read -r p; do ! kill -0 "$p" 2>/dev/null || fail "a renewal still runs"; done < <(cat "$s/loops" 2>/dev/null)
     for f in "$s"/pairs/*; do [[ $(tail -1 "$f") == *" 30d" ]] || fail "${f##*/} is left with a short life"; done
-    [[ -z $(find "$s/deaf" "$s/volumes" "$s/namespace" "$s"/cut.* -type f 2>/dev/null) ]] || fail "left: $(find "$s/deaf" "$s/volumes" "$s/namespace" "$s"/cut.* -type f 2>/dev/null)"
+    [[ -z $(find "$s/deaf" "$s/volumes" "$s/namespace" "$s"/cut.* "$s"/stopped.* -type f 2>/dev/null) ]] || fail "left: $(find "$s/deaf" "$s/volumes" "$s/namespace" "$s"/cut.* "$s"/stopped.* -type f 2>/dev/null)"
     unsaid "by hand"
 }
 # After a failure: nothing of what it tests is used to restore.
@@ -362,6 +406,26 @@ for e in node-fault partition csi meta-smoke; do
     by_hand
 done
 in_order "^warned$" "^heal fl-a$" "^heal fl-c$" "^issue fl-a 30d$" "^issue csi-controller 30d$" "^secret$" "^ensure_nodes" "^ensure_node_c" "^delete namespace"
+check "meta-smoke dies with two etcd members stopped" 1 meta-smoke-dies
+in_order "^warned$" "^issue fl-c 30d$" "^etcd up fl-b$" "^etcd up fl-w$" "^start fl-b meta$" "^ensure_nodes" "^delete namespace"
+by_hand
+check "csi-test dies" 1 csi-dies
+said "csi-test left the namespace flaminio-test: delete it before the next rotation-test"
+unsaid "namespace flaminio-test-block:"
+uncalled "^etcd "
+by_hand
+for bad in '-fl-w;id' $'\tfl-a' '$(id)' ' x'; do
+    check "a pod's name: $bad" 1 "hostile-name=$bad"
+    uncalled "fl-w;id|[$][(]|^unknown| 30m$"
+    said "refused: the pod "
+    said "by hand"
+done
+for bad in 'fl-w;id' 'fl-a fl-b' 'fl-x'; do
+    check "a Node's name: $bad" 1 "hostile-node=$bad"
+    uncalled ";id|^unknown| 30m$"
+    said "refused: the pod "
+    said "by hand"
+done
 check "a service restarts in a quiet hour" 1 restarts-in=2
 said "something restarted in hour "
 by_hand
@@ -372,11 +436,19 @@ check "the renewal ends by itself" 1 loop-ends
 said "the renewal ended by itself"
 by_hand
 check "too few renewals" 1 seldom
-said "not 10"
+said "not the 12 of ten renewals"
 by_hand
-check "a listener with an old certificate" 1 old-listener
-said "fl-a:2380 does not show"
+check "a listener with its first certificate, of 30 days" 1 "listener=a0f 30d"
+said "fl-a:2380 does not show a valid certificate younger than 30m"
 by_hand
+check "a listener with an expired certificate" 1 "listener=a0f 0m"
+said "fl-a:2380 does not show a valid certificate younger than 30m"
+by_hand
+check "a listener that keeps another certificate" 1 "listener=a0f 30m"
+said "fl-a:2380 still shows the certificate a0f: its files have"
+by_hand
+check "a listener that has the last pair but one" 0 "listener-once=a0f 30m"
+restored
 expire=c check "an expiry that never comes" 1 no-expiry
 by_hand
 expire=c check "an expired pair whose sessions are not refused" 1 no-refusal

@@ -9,7 +9,7 @@
 #      verifies its data when it starts again. For the rest of each hour no service's start time, no
 #      pod's UID and no restart count may change.
 #   3. At the end every process has picked up ten renewals or more, uses the pair in its files, and
-#      every listener shows it; each is younger than CERT_LIFE.
+#      every listener shows it; each is valid, and was issued less than CERT_LIFE ago.
 #   4. With EXPIRE=c: the renewal leaves fl-c out until its pairs expire. Its open sessions go on. After
 #      a partition of fl-c (HOLD seconds) its new sessions are refused for the expiry, and so is a new
 #      connection from it to the metadata service. One renewal later it is in every ISR again, with no
@@ -48,25 +48,37 @@ seconds() {
     if [[ ${BASH_REMATCH[2]} == h ]]; then echo $((BASH_REMATCH[1] * 3600)); else echo $((BASH_REMATCH[1] * 60)); fi
 }
 
+is_member() { local vm; for vm in $members; do [[ $1 != "$vm" ]] || return 0; done; return 1; }
+
 # --- Who uses which pair ---
 
 # A line per pair a process uses: KIND WHERE NAME FILTER VM FILE. KIND unit: NAME runs on the VM WHERE;
 # KIND pod: NAME is pod/container, WHERE its Node. FILTER is what its log lines of that pair have; FILE
 # the pair, on VM, under /etc/flaminio. The physical nodes, which this renewal leaves alone, are left out.
+# What Kubernetes answers goes into commands on other machines: only a valid name on a known Node does.
 processes() {
-    local vm pods
+    local vm pods app name node
     for vm in "$VM_A" "$VM_B" "$VM_W"; do
         echo "unit $vm flaminio-meta use=meta $vm meta-pki/meta"
         echo "unit $vm flaminio-meta use=etcd-client $vm meta-pki/meta-etcd"
     done
     for vm in "$VM_A" "$VM_B" "$VM_C"; do echo "unit $vm flaminio-node identity= $vm pki/io"; done
     pods=$(kubectl_w get pods -n flaminio-system -o json </dev/null) || return
-    jq -r --arg w "$VM_W" --arg vms " $members " '.items[] | .metadata.labels.app as $app | .spec.nodeName as $node |
-        select($vms | contains(" \($node) ")) |
-        if $app == "flaminio-csi-node" then "pod \($node) \(.metadata.name)/flaminio-csi use=csi \($node) agent-pki/agent"
-        elif $app == "flaminio-csi-controller" then "pod \($node) \(.metadata.name)/flaminio-csi use=csi \($w) pki/csi-controller"
-        elif $app == "flaminio-failover" then "pod \($node) \(.metadata.name)/failover use=csi \($w) pki/csi-controller"
-        else empty end' <<<"$pods" >"$logs/pods" || return
+    pods=$(jq -r '.items[] | [.metadata.labels.app, .metadata.name, .spec.nodeName] | @tsv' <<<"$pods") || return
+    : >"$logs/pods"
+    while IFS=$'\t' read -r app name node; do
+        case $app in flaminio-csi-node | flaminio-csi-controller | flaminio-failover) ;; *) continue ;; esac
+        ! is_phys "$node" || continue
+        if ! valid_id "$name" || ! is_member "$node"; then
+            printf 'refused: the pod %q on the Node %q\n' "$name" "$node" >&2
+            return 1
+        fi
+        case $app in
+            flaminio-csi-node) echo "pod $node $name/flaminio-csi use=csi $node agent-pki/agent" ;;
+            flaminio-csi-controller) echo "pod $node $name/flaminio-csi use=csi $VM_W pki/csi-controller" ;;
+            flaminio-failover) echo "pod $node $name/failover use=csi $VM_W pki/csi-controller" ;;
+        esac >>"$logs/pods"
+    done <<<"$pods"
     # One node plugin on each data VM, and both controllers: else something is not checked.
     [[ $(wc -l <"$logs/pods") -ge 4 ]] || { echo "pods missing in flaminio-system" >&2; return 1; }
     cat "$logs/pods"
@@ -85,7 +97,18 @@ pickups() {
 
 # serial_of: from openssl's "serial=0AB1" on stdin, as the logs have it (ab1).
 serial_of() { sed -n 's/^serial=0*\([0-9A-Fa-f][0-9A-Fa-f]*\)$/\1/p' | tr 'A-F' 'a-f' | grep .; }
-file_serial() { vssh "$1" "sudo openssl x509 -in /etc/flaminio/$2.crt -noout -serial" </dev/null | serial_of; }
+# certificate FILE: its path, quoted for a remote shell; only of a pair that `processes` can name.
+certificate() {
+    case $1 in
+        meta-pki/meta | meta-pki/meta-etcd | agent-pki/agent | pki/io | pki/etcd | pki/csi-controller) printf %q "/etc/flaminio/$1.crt" ;;
+        *) echo "no such pair" >&2; return 1 ;;
+    esac
+}
+file_serial() {
+    local crt
+    crt=$(certificate "$2") || return
+    vssh "$1" "sudo openssl x509 -in $crt -noout -serial" </dev/null | serial_of
+}
 
 # stale: prints the row of each process that does not use the pair now in its files.
 stale() {
@@ -303,6 +326,28 @@ restart() {
     esac
 }
 
+# What meta-smoke, which stops etcd on fl-w, then fl-b, leaves stopped when it dies: without two members
+# the metadata service answers nothing, and no node starts.
+start_etcd() {
+    local rc=0
+    vssh "$1" "systemctl is-active --quiet flaminio-etcd" </dev/null || rc=$?
+    ((rc != 255)) || die "$1 cannot be reached"
+    # As meta-smoke starts it; one that runs is not restarted.
+    ((rc == 0)) || cmd_etcd up "$1" </dev/null
+}
+# A service whose starts failed without a quorum may have been given up by systemd.
+start_meta() { vssh "$1" "sudo systemctl reset-failed flaminio-meta 2>/dev/null; sudo systemctl start flaminio-meta" </dev/null; }
+meta_answers() { wait_for "the metadata service to answer" 120 admin nodes </dev/null; }
+
+# What csi-test, when it fails, leaves for its cause to be looked at.
+csi_leftovers() {
+    local name out
+    for name in flaminio-test flaminio-test-block; do
+        out=$(kubectl_w get namespace "$name" --ignore-not-found -o name </dev/null) || return
+        [[ -z $out ]] || warn "csi-test left the namespace $name: delete it before the next rotation-test, which refuses to start with it (scripts/lab.sh kubectl delete namespace $name)"
+    done
+}
+
 # On a failure only. It does not count on what this check tests: the pairs are issued by hand, not
 # renewed, and a process that does not take them is restarted, or it would soon be refused everywhere.
 restore() {
@@ -315,9 +360,13 @@ restore() {
     stop_renewing
     for vm in "$VM_A" "$VM_C"; do try "$vm may still be cut off the overlay: scripts/guest/partition.sh off" heal "$vm"; done
     for vm in $members; do try "not every certificate of $vm is issued again: run FORCE=1 make pki-renew VM=$vm" issue_vm "$vm"; done
+    for vm in "$VM_B" "$VM_W"; do try "start etcd on $vm by hand (scripts/lab.sh etcd up $vm)" start_etcd "$vm"; done
+    for vm in "$VM_A" "$VM_B" "$VM_W"; do try "start the metadata service on $vm by hand (scripts/lab.sh meta up $vm)" start_meta "$vm"; done
+    try "the metadata service does not answer: see make etcd-status and make meta-status" meta_answers
     try "start the nodes of $VM_A and $VM_B by hand (make node-up)" ensure_nodes </dev/null
     try "start $VM_C's node by hand (scripts/lab.sh data-node-up)" ensure_node_c </dev/null
     ((made_ns == 0)) || try "delete the namespace $ns by hand" delete_namespace
+    try "cannot tell whether csi-test left its namespaces flaminio-test and flaminio-test-block: delete them before the next rotation-test" csi_leftovers
     try "some process does not use its new pair" wait_current
     rc=$?
     if ((rc != 0)); then
@@ -378,30 +427,39 @@ rotate() {
     done
 }
 
-# young VM COMMAND: the certificate that COMMAND prints there was issued less than a life ago. The CA
-# gives it from 5 minutes before its issue to a life after it.
+# young VM COMMAND: the serial of the certificate that COMMAND prints there, if it is valid now and was
+# issued less than a life ago: a life from now (and a minute, for the clocks) it is not valid any more.
 young() {
     local out
-    out=$(vssh "$1" "c=\$($2) && echo \"\$c\" | openssl x509 -noout -serial && echo \"\$c\" | openssl x509 -noout -checkend 300 >/dev/null && echo young" </dev/null) || return
+    out=$(vssh "$1" "c=\$($2) && echo \"\$c\" | openssl x509 -noout -serial && echo \"\$c\" | openssl x509 -noout -checkend 0 >/dev/null &&
+        ! echo \"\$c\" | openssl x509 -noout -checkend $((short_s + 60)) >/dev/null && echo young" </dev/null) || return
     [[ $out == *young ]] && serial_of <<<"$out"
 }
 
 check_rotated() {
-    local rows kind where name filter vm file out n serial shown port
+    local rows kind where name filter vm file crt out n serial shown port tries
     wait_current
     rows=$(processes) || die "cannot list the processes"
     while read -r kind where name filter vm file; do
         out=$(pickups "$kind" "$where" "$name" "$filter") || die "cannot read the log of $name on $where"
-        n=$(grep -c . <<<"$out" || true)
-        ((n >= 10)) || die "$name on $where picked up $n pairs ($filter) in $HOURS hours, not 10"
-        young "$vm" "sudo cat /etc/flaminio/$file.crt" >/dev/null || die "$vm: $file.crt is not younger than $short"
+        # A process also logs its pair when it starts: each is counted once. Two are not renewals: the
+        # first short pair, and the 30-day one before it, if the log is read from early enough.
+        n=$(sed -n 's/.* serial=0*\([0-9a-f]*\)\( .*\)\{0,1\}$/\1/p' <<<"$out" | sort -u | grep -c . || true)
+        ((n >= 12)) || die "$name on $where picked up $n pairs ($filter) in $HOURS hours, not the 12 of ten renewals"
+        crt=$(certificate "$file") || die "no pair $file"
+        young "$vm" "sudo cat $crt" >/dev/null || die "$vm: $file.crt is not younger than $short"
     done <<<"$rows"
     # etcd logs no pick-up: what its listeners show covers it.
     while read -r vm port file; do
-        shown=$(young "$vm" "timeout 20 openssl s_client -connect $(vmvar "$vm" WG):$port </dev/null 2>/dev/null | openssl x509") ||
-            die "$vm:$port does not show a certificate younger than $short"
-        serial=$(file_serial "$vm" "$file") || die "cannot read $vm's $file.crt"
-        [[ $shown == "$serial" ]] || log "$vm:$port shows $shown, its files have $serial: renewed just now"
+        # Different ones may be read around a renewal, and a process takes 15 s to pick its pair up.
+        for ((tries = 6; ; tries--)); do
+            shown=$(young "$vm" "timeout 20 openssl s_client -connect $(vmvar "$vm" WG):$port </dev/null 2>/dev/null | openssl x509") ||
+                die "$vm:$port does not show a valid certificate younger than $short"
+            serial=$(file_serial "$vm" "$file") || die "cannot read $vm's $file.crt"
+            [[ $shown != "$serial" ]] || break
+            ((tries > 1)) || die "$vm:$port still shows the certificate $shown: its files have $serial"
+            sleep 10
+        done
     done < <(
         for vm in "$VM_A" "$VM_B" "$VM_W"; do printf '%s\n' "$vm $META_PORT meta-pki/meta" "$vm 2379 pki/etcd" "$vm 2380 pki/etcd"; done
         for vm in "$VM_A" "$VM_B" "$VM_C"; do echo "$vm $NODE_PORT pki/io"; done
@@ -453,7 +511,10 @@ expire() {
     [[ $(vol_degraded </dev/null) == 0 ]] || die "$VM_C left an ISR of $volume when its pair expired, before any new session"
     log "$VM_C's pair expired: its open sessions go on"
 
-    for vm in "$VM_A" "$VM_B" "$VM_C"; do since[$vm]=$(vssh "$vm" date +%s </dev/null); done
+    for vm in "$VM_A" "$VM_B" "$VM_C"; do
+        since[$vm]=$(vssh "$vm" date +%s </dev/null)
+        [[ ${since[$vm]} =~ ^[0-9]+$ ]] || die "$vm does not tell its time"
+    done
     run_on_vm "$VM_C" "$SCRIPTS/guest/partition.sh" on </dev/null >/dev/null
     sleep "$HOLD"
     heal "$VM_C"
@@ -486,7 +547,7 @@ every_s=$(seconds "$every") || die "EVERY must be <n>m or <n>h, not '$every'"
 ((HOURS >= 5)) || die "HOURS must be 5 or more: four hours begin with a fault"
 # A pair is renewed by half its life, at the first pass after that; and before it expires.
 ((every_s * 4 <= short_s)) || die "EVERY=$every is too rare for a life of $short: a quarter of it at most"
-((HOURS * 3600 >= 11 * (short_s / 2 + every_s))) || die "$HOURS hours are too few for ten renewals of a life of $short"
+((HOURS * 3600 >= 12 * (short_s / 2 + every_s))) || die "$HOURS hours are too few for ten renewals of a life of $short"
 [[ -f $LOCAL_STATE_DIR/$VM_C/created ]] || die "no $VM_C: make data-node-up"
 ! demo_active || die "the demo is active: its controller's Secret is not renewed"
 admin get "$VOL" </dev/null >/dev/null || die "no volume $VOL for node-fault and partition-test (make vol-create)"
