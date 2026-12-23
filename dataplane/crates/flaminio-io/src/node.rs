@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flaminio_metaclient::MetaClient;
-use flaminio_net::tls::Files;
+use flaminio_net::frame::ALPN_V4;
+use flaminio_net::tls::{Files, Pair, RELOAD_INTERVAL};
 use flaminio_net::token::TokenKey;
 use flaminio_node::engine::{Engine, EngineConfig, Input, Output};
 use flaminio_node::net::{self, NetConfig, ServerSide};
@@ -289,6 +290,25 @@ pub(crate) struct Parts<D: BlockDevice> {
     pub marks: crate::epochs::RunMarks,
 }
 
+/// The node's data-plane certificate: replication and the metadata client present it.
+fn io_pair(c: &NodeConfig) -> Result<Arc<Pair>, String> {
+    let files = Files {
+        cert: c.pki.join("io.crt"),
+        key: c.pki.join("io.key"),
+        ca: c.pki.join("ca.crt"),
+    };
+    files.pair().map_err(|e| e.to_string())
+}
+
+fn meta_config(c: &NodeConfig, pair: &Arc<Pair>) -> Result<flaminio_metaclient::Config, String> {
+    Ok(flaminio_metaclient::Config {
+        endpoints: c.meta.clone(),
+        tls: pair.client_config(&[b"h2"]).map_err(|e| e.to_string())?,
+        trust_domain: c.trust_domain.clone(),
+        timeout: Duration::from_secs(3),
+    })
+}
+
 /// Starts everything but the engine's own thread: store, replica service, network thread,
 /// metadata client.
 pub(crate) fn build<D: BlockDevice + 'static>(
@@ -321,17 +341,11 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     );
     let service = ReplicaService::new(store);
 
-    let read = |f: &str| {
-        std::fs::read_to_string(c.pki.join(f))
-            .map_err(|e| format!("{}: {e}", c.pki.join(f).display()))
-    };
-    let files = Files {
-        cert: c.pki.join("io.crt"),
-        key: c.pki.join("io.key"),
-        ca: c.pki.join("ca.crt"),
-    };
+    let pair = io_pair(c)?;
+    let token_pub = c.pki.join("token.pub");
     let token_key =
-        TokenKey::from_pem(&read("token.pub")?).map_err(|e| format!("token.pub: {e}"))?;
+        std::fs::read_to_string(&token_pub).map_err(|e| format!("{}: {e}", token_pub.display()))?;
+    let token_key = TokenKey::from_pem(&token_key).map_err(|e| format!("token.pub: {e}"))?;
     let listen = c.listen.expect("checked");
     let listener = TcpListener::bind(listen).map_err(|e| format!("listen on {listen}: {e}"))?;
 
@@ -346,10 +360,10 @@ pub(crate) fn build<D: BlockDevice + 'static>(
             store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
-                tls: files.identity_server_config().map_err(|e| e.to_string())?,
+                tls: pair.server_config(&[ALPN_V4]).map_err(|e| e.to_string())?,
                 token_key,
             }),
-            client: Some(files.identity_client_config().map_err(|e| e.to_string())?),
+            client: Some(pair.client_config(&[ALPN_V4]).map_err(|e| e.to_string())?),
         },
         Arc::new(move |e| {
             let _ = net_tx.lock().expect("sink").send(Input::Net(e));
@@ -361,13 +375,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     let (meta_tx, meta_wake) = (Mutex::new(tx.clone()), wake);
     let mut meta_clock = admission.domain.observer();
     let meta = MetaClient::spawn_guarded(
-        flaminio_metaclient::Config {
-            endpoints: c.meta.clone(),
-            cert_pem: read("io.crt")?,
-            key_pem: read("io.key")?,
-            ca_pem: read("ca.crt")?,
-            timeout: Duration::from_secs(3),
-        },
+        meta_config(c, &pair)?,
         move |id, answer| {
             let _ = meta_tx
                 .lock()
@@ -383,6 +391,8 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         },
     )
     .map_err(|e| format!("metadata client: {e}"))?;
+    pair.watch(RELOAD_INTERVAL, |event| eprintln!("flaminio-io: {event}"))
+        .map_err(|e| format!("certificate thread: {e}"))?;
 
     let cfg = EngineConfig {
         node: c.node.clone(),
@@ -493,18 +503,8 @@ fn observe_enrollment<D: BlockDevice>(c: &NodeConfig, dev: D) -> Result<(), Stri
     if challenge == [0; 32] {
         return Err("enrollment challenge is zero".into());
     }
-    let read = |f: &str| {
-        std::fs::read_to_string(c.pki.join(f))
-            .map_err(|e| format!("{}: {e}", c.pki.join(f).display()))
-    };
     let answer = flaminio_metaclient::call_blocking(
-        &flaminio_metaclient::Config {
-            endpoints: c.meta.clone(),
-            cert_pem: read("io.crt")?,
-            key_pem: read("io.key")?,
-            ca_pem: read("ca.crt")?,
-            timeout: Duration::from_secs(3),
-        },
+        &meta_config(c, &io_pair(c)?)?,
         flaminio_metaclient::Call::ObserveEnrollmentStore(
             flaminio_metaclient::pb::ObserveEnrollmentStoreRequest {
                 operation: operation.to_vec(),
@@ -673,6 +673,7 @@ mod tests {
             let mut c = parse(&args(&["--enroll-operation", operation])).unwrap();
             c.node = node.into();
             c.meta = vec![meta.clone()];
+            c.trust_domain = "lab".into();
             c.pki = dir.clone();
             c.device = disk.to_str().unwrap().into();
             c.format = format;

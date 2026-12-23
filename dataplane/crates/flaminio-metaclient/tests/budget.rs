@@ -14,54 +14,11 @@ use flaminio_metaclient::{
     Answer, Call, Config, MetaClient, RPC_BUDGET, VOLUME_PAGE_BYTES, call_blocking, pb,
     volume_page_encoded_len,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
-};
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tonic::transport::Server;
 use tower::Service;
 
-const TD: &str = "lab";
-
-struct Issued {
-    cert: String,
-    key: String,
-}
-
-struct Ca {
-    params: CertificateParams,
-    key: KeyPair,
-    pem: String,
-}
-
-impl Ca {
-    fn new() -> Self {
-        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let key = KeyPair::generate().unwrap();
-        let pem = params.self_signed(&key).unwrap().pem();
-        Self { params, key, pem }
-    }
-
-    fn issue(&self, uri: &str) -> Issued {
-        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.subject_alt_names = vec![
-            SanType::URI(uri.try_into().unwrap()),
-            SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])),
-        ];
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
-        let key = KeyPair::generate().unwrap();
-        let cert = params
-            .signed_by(&key, &Issuer::from_params(&self.params, &self.key))
-            .unwrap();
-        Issued {
-            cert: cert.pem(),
-            key: key.serialize_pem(),
-        }
-    }
-}
+mod common;
+use common::{Ca, IO, META};
 
 #[derive(Clone)]
 struct MetaSvc {
@@ -169,37 +126,25 @@ impl tonic::server::UnaryService<pb::OpenReplicaGrantRequest> for OpenGrant {
     }
 }
 
-/// rustls 0.23.48 deprecates the ring provider; flaminio-net allows the same deprecation.
-#[allow(deprecated)]
-fn install_tls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 fn spawn_server(ca: &Ca, hang_grant: bool, attempts: Arc<AtomicUsize>) -> SocketAddr {
-    let server = ca.issue(&format!("spiffe://{TD}/flaminio/meta"));
+    let tls = ca.issue("server", META, 1).pair().unwrap();
+    let tls = tls.server_config(&[b"h2"]).unwrap();
     let (addr_tx, addr_rx) = mpsc::channel();
-    let ca_pem = ca.pem.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            install_tls_provider();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             addr_tx.send(listener.local_addr().unwrap()).unwrap();
-            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-            let tls = ServerTlsConfig::new()
-                .identity(Identity::from_pem(server.cert, server.key))
-                .client_ca_root(Certificate::from_pem(ca_pem));
-            let server = Server::builder().tls_config(tls).expect("meta test tls");
-            server
+            Server::builder()
                 .serve_with_incoming(
                     MetaSvc {
                         hang_grant,
                         attempts,
                     },
-                    incoming,
+                    common::incoming(listener, tls, |_| {}),
                 )
                 .await
                 .expect("meta test server");
@@ -209,14 +154,7 @@ fn spawn_server(ca: &Ca, hang_grant: bool, attempts: Arc<AtomicUsize>) -> Socket
 }
 
 fn client_cfg(ca: &Ca, endpoints: Vec<String>, timeout: Duration) -> Config {
-    let client = ca.issue(&format!("spiffe://{TD}/flaminio/node/fl-a/io"));
-    Config {
-        endpoints,
-        cert_pem: client.cert,
-        key_pem: client.key,
-        ca_pem: ca.pem.clone(),
-        timeout,
-    }
+    common::config(&ca.issue("client", IO, 2), endpoints, timeout)
 }
 
 /// The client's own limit on a reply, which tonic applies before it decodes one.
@@ -339,4 +277,39 @@ fn a_later_call_reaches_the_endpoint_after_two_dead_ones() {
         matches!(heartbeat(2), Answer::NodeHeartbeat(_)),
         "the live third endpoint was never tried"
     );
+}
+
+/// Whatever stalls, TCP, TLS or the call, an endpoint that does not answer is left for the next
+/// one. A connection attempt also stops when its worker has nothing to do, and runs out of time
+/// as the worker's next call begins.
+#[test]
+fn a_connection_that_times_out_is_unavailable() {
+    let ca = Ca::new();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoints = vec![silent.local_addr().unwrap().to_string()];
+    let (tx, rx) = mpsc::channel();
+    let timeout = Duration::from_millis(200);
+    let client = MetaClient::spawn(client_cfg(&ca, endpoints, timeout), move |_, answer| {
+        let _ = tx.send(answer);
+    })
+    .unwrap();
+    let mut late = 0;
+    for id in 0..12 {
+        client.call(id, Call::NodeHeartbeat(pb::NodeHeartbeatRequest::default()));
+        let Answer::Failed { code, message } = rx.recv_timeout(Duration::from_secs(8)).unwrap()
+        else {
+            panic!("a silent endpoint answered");
+        };
+        use flaminio_metaclient::Code;
+        assert!(
+            matches!(
+                code,
+                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled
+            ),
+            "{code:?}: {message}"
+        );
+        late += u32::from(message.contains("no connection within"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(late > 0, "no call met the connection's own timeout");
 }

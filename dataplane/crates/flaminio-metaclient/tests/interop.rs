@@ -8,13 +8,18 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use flaminio_metaclient::{Answer, Call, Config, MetaClient, call_blocking, pb};
+use flaminio_net::tls::Files;
 use flaminio_repl::meta::{
     ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
 };
 use flaminio_repl::replica::Replica;
 use flaminio_repl::target::{Output, Target};
 use flaminio_repl::types::{NodeId, Timing, Value};
+use hyper_util::rt::TokioIo;
 use prost::Message;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
+use tonic::transport::{Channel, Endpoint};
 
 // Test-only admin methods are outside the data-plane client's normal RPC subset.
 // Tags mirror api/proto/flaminio/meta/v1/meta.proto; Volume is the production decoder.
@@ -102,29 +107,13 @@ fn assert_refs_only(c: &pb::ChunkMeta) {
 #[test]
 #[ignore = "needs the production geometry fixture: make meta-interop"]
 fn maximum_future_move_views_use_normal_four_mib_limits() {
-    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
-
     let addr = std::env::var("FLAMINIO_GEOMETRY_INTEROP").expect("set by make meta-interop");
     let cfg = config(vec![addr.clone()]);
-    let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").unwrap();
-    let read = |file: &str| std::fs::read_to_string(format!("{dir}/{file}")).unwrap();
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
-        .identity(Identity::from_pem(read("admin.crt"), read("admin.key")))
-        .domain_name("127.0.0.1");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let channel = rt.block_on(async {
-        Endpoint::from_shared(format!("https://{addr}"))
-            .unwrap()
-            .tls_config(tls)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap()
-    });
+    let channel = channel_of(&rt, "admin", &addr);
     let node = |i: u32| {
         let prefix = format!("n{i}-");
         format!("{prefix}{}", "x".repeat(128 - prefix.len()))
@@ -263,33 +252,14 @@ where
 #[test]
 #[ignore = "needs the production geometry fixture: make meta-interop"]
 fn maximum_initialization_replies_use_real_service_and_normal_limits() {
-    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
     let addr = std::env::var("FLAMINIO_GEOMETRY_INTEROP").unwrap();
     let cfg = config(vec![addr.clone()]);
-    let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let connect = |name: &str| {
-        let read =
-            |extension: &str| std::fs::read_to_string(format!("{dir}/{name}.{extension}")).unwrap();
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
-            .identity(Identity::from_pem(read("crt"), read("key")))
-            .domain_name("127.0.0.1");
-        rt.block_on(async {
-            Endpoint::from_shared(format!("https://{addr}"))
-                .unwrap()
-                .tls_config(tls)
-                .unwrap()
-                .connect()
-                .await
-                .unwrap()
-        })
-    };
-    let admin = connect("admin");
-    let agent = connect("geometry-agent");
+    let admin = channel_of(&rt, "admin", &addr);
+    let agent = channel_of(&rt, "geometry-agent", &addr);
     let node = format!("n0-{}", "x".repeat(125));
     let operation = "12345678-1234-4234-8234-123456789abc";
     for (rf, count) in (1..=5).zip([2955, 2364, 1970, 1688, 1477]) {
@@ -478,14 +448,39 @@ fn config(endpoints: Vec<String>) -> Config {
     config_of("fl-a", endpoints)
 }
 
-fn config_of(node: &str, endpoints: Vec<String>) -> Config {
+/// Presents `name`'s certificate.
+fn tls_of(name: &str) -> std::sync::Arc<ClientConfig> {
     let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").expect("set by make meta-interop");
-    let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+    let dir = std::path::Path::new(&dir);
+    let files = Files {
+        cert: dir.join(format!("{name}.crt")),
+        key: dir.join(format!("{name}.key")),
+        ca: dir.join("ca/ca.crt"),
+    };
+    files.pair().unwrap().client_config(&[b"h2"]).unwrap()
+}
+
+/// A channel for the methods the data plane's client does not have.
+fn channel_of(rt: &tokio::runtime::Runtime, name: &str, addr: &str) -> Channel {
+    let (tls, to) = (TlsConnector::from(tls_of(name)), addr.to_string());
+    let connector = tower::service_fn(move |_| {
+        let (tls, to) = (tls.clone(), to.clone());
+        async move {
+            let tcp = tokio::net::TcpStream::connect(to).await?;
+            let tls = tls.connect("127.0.0.1".try_into().unwrap(), tcp).await?;
+            std::io::Result::Ok(TokioIo::new(tls))
+        }
+    });
+    let endpoint = Endpoint::from_shared(format!("https://{addr}")).unwrap();
+    rt.block_on(endpoint.connect_with_connector(connector))
+        .unwrap()
+}
+
+fn config_of(node: &str, endpoints: Vec<String>) -> Config {
     Config {
         endpoints,
-        cert_pem: read(&format!("{node}.crt")),
-        key_pem: read(&format!("{node}.key")),
-        ca_pem: read("ca/ca.crt"),
+        tls: tls_of(node),
+        trust_domain: "lab".into(),
         timeout: Duration::from_secs(3),
     }
 }
@@ -1284,8 +1279,6 @@ fn a_store_is_replaced_with_the_go_service() {
 #[test]
 #[ignore = "needs a metadata service: make meta-interop"]
 fn maintenance_with_the_go_service() {
-    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
-
     #[derive(Clone, PartialEq, Message)]
     struct VolumeAndNode {
         #[prost(string, tag = "1")]
@@ -1303,22 +1296,12 @@ fn maintenance_with_the_go_service() {
 
     let _stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
-    let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").expect("set by make meta-interop");
     let a = Io::new("fl-a", &addr);
-    let cfg = a.cfg.clone();
-    let read = |file: &str| std::fs::read_to_string(format!("{dir}/{file}")).unwrap();
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
-        .identity(Identity::from_pem(read("admin.crt"), read("admin.key")))
-        .domain_name("127.0.0.1");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let admin = rt.block_on(async {
-        let endpoint = Endpoint::from_shared(format!("https://{addr}")).unwrap();
-        endpoint.tls_config(tls).unwrap().connect().await.unwrap()
-    });
+    let admin = channel_of(&rt, "admin", &addr);
     let named = || VolumeAndNode {
         volume: "maintained".into(),
         node: "fl-a".into(),
