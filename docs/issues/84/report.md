@@ -125,3 +125,69 @@ Reviewers: r84b6 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built 2026-12-23 on top of #90 (its branch, not yet merged). Settled differences from the plan:
+[decisions.md](decisions.md), "Settled at implementation".
+
+### Review round 1
+
+Range `190bb54..7b5d718`; correctness, then security. 2 High, 3 Medium, 7 Low, 2 Nits, all fixed:
+
+- **C1 (High)** `vol-delete` looked for the nodes of a deleted volume in a field that nothing filled
+  since #90, and so did its wait for the tombstone. Fixed in #90 (`flaminio-meta tombstones`).
+- **C2 (High)** no physical node had the client that `node.sh attach` calls. `phys up` installs it, and
+  the check refuses before it creates a volume when it is missing.
+- **S1 (Medium)** on a logical volume over RAID1, a flush of md or of another volume could stand for the
+  store's: the trace now follows the store's own device.
+- **C3 (Medium)** CPUs 0 and 1 likely share one queue: one CPU of the first and of the last queue now.
+- **C4 (Medium), C5, C6 (Low)** the history test ended by a count of operations, before the replica was
+  back in both chunks; the retry test did not look at both chunks.
+- **S2, C7 (Low)** `vol-delete` asks the node the volume is attached to, refuses an unknown physical
+  node, and leaves physical nodes that hold nothing alone.
+- **S3 (Low)** the device node's own number is compared, and a link refused.
+- **S4 (Low)** each detach and deletion on a server runs between two snapshots of its containers.
+- **C8 (Low), N1 (Nits)** wording; `commit overrun` counts as lost; the trace instance is the run's only
+  once made.
+
+Found while trying the commands on the servers: the Rust coreutils' `dd` on `rhythm` cannot read with
+`O_DIRECT`.
+
+### Review round 2
+
+Range `7b5d718..e0482eb`; correctness, then security. 1 Medium, 3 Low, 3 Nits, all fixed: the installed
+client has a script test (C1); a store on a partition is refused, since its flushes cannot be told from the
+disk's others (C2); a server lost during a step is named as such (C3); decisions.md states what the flush
+control shows (C4); the trace fixture's shape, a lost connection named as such, and `python3 -I` as root
+(Nits). Security: nothing of Low or worse.
+
+### Review round 3
+
+Range `e0482eb..aac6cfe`; correctness, then security. 1 Medium, 2 Low, 1 Nit, all fixed. Correctness: the
+partition's refusal (C1, Medium) and an unchecked step that succeeded (C2) had no test that could fail.
+Security: C3's first fix returned 255, on which an unattended campaign resumes, so a container that
+restarted meanwhile would have become the state to compare with. The step now stops with exit 1 and says
+why (S1, S2).
+
+### Kernel check, 2026-12-23
+
+On `rhythm` and `rhythm-backup` (the user's instruction), copy and zero-copy with two queues: four passes
+([results](../../benchmarks/2026-12-23-block-contracts.md)). The stores were image files on loop devices:
+evidence on kernel 6.6 and on a physical disk stack remains, and #84 stays open for it.
+
+### Review round 4
+
+Range `aac6cfe..d4a39dd`; correctness, then security. 1 Medium, 1 Low, 3 Nits, all in documents and comments,
+all fixed: the results named only the kernel as still missing (C1); kernel-check.md said that nothing had run
+on a server (C2); `delete_volume`'s exit codes; where the CPUs come from. **State: clear.**
+
+### Conformance and local checks, 2026-12-23
+
+Conformance: **PASS** for S1 to S8 at `a633666`, with the evidence named above still owed. Its document
+points are fixed (kernel-check.md's fixture table, the full result lines, the test driver in decisions.md).
+
+Run locally and passing: `make lint test race contracts hygiene sim crash-test`, and `make sanitize QUICK=1`
+(address, leak and thread sanitizers over their quick selection). Miri runs nightly on the aligned buffers
+only: it cannot run the `io_uring` and ublk code this change touches, which the sanitizers and the kernel
+check cover instead.

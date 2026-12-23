@@ -122,3 +122,28 @@ Approved with the recommended answer to each open question (see Settled at appro
 - **Review84-R4-C2, R4-S N1, R4-S N2:** wording only: "no state that any run reads"; the live
   guest is found by its environment and its children, not by a script name; the trap is set
   only after the `mkdir` succeeded, so a second run removes nothing.
+
+## Settled at implementation, 2026-12-23
+
+- **The kernel check runs on the physical servers** (user's instruction, 2026-12-23: "for 84 check it on
+  the host"). #83 has landed and refuses the node on the lab VMs, so NODE is a data VM or a physical
+  member (`is_phys`); the guest script runs on it through `run_on_member`. The guards are the same.
+- **A node serves several volumes since #15,** and may serve read-only devices since #79. The guest reads
+  the run's own volume with `status VOLUME`, whose answer names the volume, its state and its device,
+  instead of the plain `status`. A volume of another id attached on NODE still refuses the run: the
+  data disk's trace must show the run's own flushes.
+- **`make vol-delete`, the check's restore, covers the physical nodes:** it knew the data VMs only,
+  whose nodes #83 refuses to start. It now takes the volume's nodes from its record, or from its
+  tombstone.
+- **The flush control is the store's own device,** not a disk under it: the trace counts the `F` bios
+  submitted to the device `--device` names. It shows that the store flushes; that a loop device, a logical
+  volume or an array passes the flush on is the kernel's part, and not claimed. Where the spec, the design
+  and the rounds above say "data disk", read this.
+- **No separate test driver:** the design's driver, with a trace of every piece's completion, the effective
+  ISR and persistence, is not built. The engine tests hold back, fail or lose one of these steps at a time
+  and assert the answer; the history test records each request's invocation and response, which is what
+  linearizability needs; the simulator covers the replication steps themselves.
+- **No new store test:** `crash_consistency.rs` and `async_commit.rs` already show S2 and S6 (every
+  acknowledged write survives a power cut; a commit that did not land is never acknowledged).
+- **`classify_node_request` serves the read-only device too:** its handler first refuses every op but
+  READ with EPERM, as before; the classifier decides the rest.

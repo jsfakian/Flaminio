@@ -76,6 +76,22 @@ lines=(p/'socket.log').read_text().splitlines();assert lines[0]=='attach-challen
 one,two=(x.split() for x in lines[1:]);assert one[:4]==two[:4];assert len(one)==5;assert one[2]==base64.b64encode(b'\xfb\xff\x01').decode();assert len(one[3])==179 and '=' not in one[3] and '+' not in one[3] and '/' not in one[3]
 assert all(not x.startswith(('status','detach')) for x in lines)
 PY
+# A physical node: the client phys-node.sh installs, never the lab VMs'; refused if others can write it.
+mkdir -p "$t/opt/bin"
+cp "$META_BIN" "$t/opt/bin/flaminio-meta"
+cp "$IO_BIN" "$t/opt/bin/flaminio-io"
+chmod 755 "$t/opt" "$t/opt/bin" "$t/opt/bin"/*
+phys_attach() { PHYS_NODE=1 PHYS_IO_BIN="$t/opt/bin/flaminio-io" PHYS_META_BIN="$t/opt/bin/flaminio-meta" ROOT_UID=$(id -u) META_BIN=/bin/false run attach_target; }
+fresh
+phys_attach
+[[ $(cat "$t/out") == /dev/ublkb83 && $(wc -l <"$t/meta.log") == 1 ]]
+for break in 'chmod 777' 'rm -f'; do
+    fresh
+    $break "$t/opt/bin/flaminio-meta"
+    if phys_attach; then echo "a physical node's client admitted after: $break" >&2; exit 1; fi
+    rg -q 'opt/bin/flaminio-meta is not' "$t/err"
+    [[ ! -s $t/meta.log && ! -s $t/socket.log ]]
+done
 for challenge in 'ok none' "ok $(printf '%064d' 0)" 'ok ABCDEF'; do
     fresh
     printf '%s\n' "$challenge" >"$t/challenge"
