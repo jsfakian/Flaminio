@@ -120,8 +120,8 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --node-id=$(NODE_NAME)
             - --meta={{META_ENDPOINTS}}
-            - --cert=/etc/flaminio/pki/agent.crt
-            - --key=/etc/flaminio/pki/agent.key
+            - --cert=/etc/flaminio/agent-pki/agent.crt
+            - --key=/etc/flaminio/agent-pki/agent.key
             - --ca=/etc/flaminio/pki/ca.crt
             - --control-socket=/run/flaminio/node.sock
             - --kubelet-root=/var/lib/kubelet
@@ -154,9 +154,9 @@ spec:
             - {name: kubelet-inventory, mountPath: /etc/flaminio/kubelet-inventory.json, readOnly: true}
             - {name: dev, mountPath: /dev}
             - {name: dataplane, mountPath: /run/flaminio}
-            # Only the node's agent identity, not the rest of /etc/flaminio/pki.
-            - {name: agent-crt, mountPath: /etc/flaminio/pki/agent.crt, readOnly: true}
-            - {name: agent-key, mountPath: /etc/flaminio/pki/agent.key, readOnly: true}
+            # Only the node's agent identity, not the rest of /etc/flaminio/pki. Its directory: a
+            # mounted file would stay the old one when a renewal replaces it (ADR 0013).
+            - {name: agent-pki, mountPath: /etc/flaminio/agent-pki, readOnly: true}
             - {name: ca-crt, mountPath: /etc/flaminio/pki/ca.crt, readOnly: true}
         - name: node-driver-registrar
           image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0
@@ -192,10 +192,8 @@ spec:
           hostPath: {path: /dev, type: Directory}
         - name: dataplane
           hostPath: {path: /run/flaminio, type: DirectoryOrCreate}
-        - name: agent-crt
-          hostPath: {path: /etc/flaminio/pki/agent.crt, type: File}
-        - name: agent-key
-          hostPath: {path: /etc/flaminio/pki/agent.key, type: File}
+        - name: agent-pki
+          hostPath: {path: /etc/flaminio/agent-pki, type: Directory}
         - name: ca-crt
           hostPath: {path: /etc/flaminio/pki/ca.crt, type: File}
 ---

@@ -16,7 +16,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 4 | Failure domains in placement | Done: zone and rack placement, from `metactl` and the StorageClass, kept by moves and drains; the lab cannot show physical independence | Before the edge profile | [#7](https://github.com/jsfakian/Flaminio/issues/7), [#18](https://github.com/jsfakian/Flaminio/issues/18) |
 | 5 | More than one volume per node | Runtime/CSI merged (#109); kernel, cleanup and CSI mount checks pass; full node, fault and performance gates pending | Qualification on admitted hosts | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
 | 6 | Fuzzing actually running | `make fuzz` runs every target; the 10-minute run each is open (weekly in CI) | Now: small | [#4](https://github.com/jsfakian/Flaminio/issues/4) |
-| 7 | Short-lived certificates, rotated | Lab certificates last 30 days and are issued by hand | With the operator (phase 1 step 7+) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
+| 7 | Short-lived certificates, rotated | Built: every process picks up a renewed certificate without a restart, and `make pki-renew` renews the lab's. `make rotation-test` has not run yet | Issuing from the operator's CA, with the operator ([#43](https://github.com/jsfakian/Flaminio/issues/43)) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
 | 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started. After #90 activation, own-node IO lists and confirms exact store refs | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
 | 9 | The data plane in Kubernetes | `flaminio-io node` runs as a systemd unit beside the kubelet; the CSI node plugin drives it through its control socket | With the node agent (step 6) | [#12](https://github.com/jsfakian/Flaminio/issues/12) |
 | 10 | A faster first attach after a restart | Attach limits sized for what an attach does now (docs/issues/6); partition scanning goes off once libublk accepts the flag (ublk-org/libublk-rs#72) | With item 2 | [#6](https://github.com/jsfakian/Flaminio/issues/6) |
@@ -219,15 +219,25 @@ replicated-storage or performance result is inferred from the standalone kernel 
 
 ## 7. Certificates
 
-**Blocked on the operator** (phase 1 step 7+): CSR issuance after TokenReview and 24-hour
-certificates. Until that lands, `make pki-issue` remains the interim path for lab certificates.
+Rotation is built ([plan](issues/16/), [ADR 0013](adr/0013-certificates-rotate-by-file-replacement.md)).
+**Blocked on the operator** (phase 1 step 7+): issuing 24-hour certificates on CSR, after a
+TokenReview. Until then the lab's certificates come from the CAs on the workstation.
 
 **Steps:**
 1. **The operator** (phase 1 step 7+) holds the CA and issues 24-hour certificates on CSR, after
-   a TokenReview of the node's service account token.
-2. **Rotation:** etcd and the metadata service rotate their certificates without a restart.
-   Rustls and Go both support reloading.
-3. Until then, `make pki-issue` reissues the lab's certificates.
+   a TokenReview of the node's service account token. Open:
+   [#43](https://github.com/jsfakian/Flaminio/issues/43) bootstraps that CA (its step 2); issuing on
+   CSR stays [#16](https://github.com/jsfakian/Flaminio/issues/16)'s, once the CA exists. Settled
+   for it: a process outside Kubernetes has no token, so an administrator issues a node's first
+   pairs by hand, the node renews by presenting its current, valid certificate, a node down for
+   longer than a life is issued by hand again, and the CA stops renewing a removed node.
+2. **Rotation:** ✅ a renewer replaces the files, and every process picks them up without a restart,
+   on every handshake and with no TLS session resumed. A metadata client checks that the server is
+   the metadata service. Until step 1, `make pki-renew` renews the lab's certificates, from the
+   workstation ([lab guide](lab.md#certificates-and-their-renewal-16)).
+   **Left:** `make rotation-test`, which has not run yet: many rotations under load, an expiry, and a
+   week on 24-hour certificates.
+3. **Accepted:** a connection may outlive its peer's certificate; a new CA or token key needs a restart.
 
 ## 8. Deleting a volume's replicas
 

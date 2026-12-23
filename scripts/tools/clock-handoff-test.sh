@@ -75,7 +75,7 @@ python3 - "$t" <<'PY'
 import base64,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]);calls=[json.loads(x) for x in (p/'meta.log').read_text().splitlines()]
 assert len(calls)==1,calls
-a=calls[0];assert a[-4:]==['attach','v','fl-a','only-if-target'];assert a.index('--target-nonce')<a.index('attach');assert '/etc/flaminio/pki/agent.crt' in a
+a=calls[0];assert a[-4:]==['attach','v','fl-a','only-if-target'];assert a.index('--target-nonce')<a.index('attach');assert a[a.index('--cert')+1]=='/etc/flaminio/agent-pki/agent.crt' and a[a.index('--key')+1]=='/etc/flaminio/agent-pki/agent.key' and a[a.index('--ca')+1]=='/etc/flaminio/pki/ca.crt'
 lines=(p/'socket.log').read_text().splitlines();assert lines[0]=='attach-challenge';assert len(lines)==3
 one,two=(x.split() for x in lines[1:]);assert one[:4]==two[:4];assert len(one)==5;assert one[2]==base64.b64encode(b'\xfb\xff\x01').decode();assert len(one[3])==179 and '=' not in one[3] and '+' not in one[3] and '/' not in one[3]
 assert all(not x.startswith(('status','detach')) for x in lines)

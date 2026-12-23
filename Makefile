@@ -119,6 +119,8 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/lab-deletion-test.sh
 	@bash scripts/tools/block-contracts-test.sh
 	@bash scripts/tools/drain-unattached-test.sh
+	@bash scripts/tools/pki-renew-test.sh
+	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
 	@bash scripts/tools/phys-node-test.sh
 	@bash scripts/tools/failover-policy-test.sh
@@ -359,7 +361,7 @@ bench-ab: ## Physical-host A/B campaign (A=rev B=rev): reads, then reset-disk wr
 partition-test: ## fl-a (the target) cut off the overlay, fl-b takes over: no stale reads, no lost writes (HOLD=30 s)
 	HOLD=$(or $(HOLD),30) $(LAB) partition
 
-.PHONY: pki-issue mesh-up mesh-down mesh-check etcd-up etcd-down etcd-status meta-up meta-down meta-status meta-smoke cluster-up
+.PHONY: pki-issue pki-renew rotation-test mesh-up mesh-down mesh-check etcd-up etcd-down etcd-status meta-up meta-down meta-status meta-smoke cluster-up
 cluster-up: ## fl-w, overlay, identities, etcd and the metadata service on a, b and w
 	$(LAB) create w
 	$(LAB) provision w
@@ -369,8 +371,14 @@ cluster-up: ## fl-w, overlay, identities, etcd and the metadata service on a, b 
 	$(LAB) etcd up
 	$(LAB) meta up
 
-pki-issue: ## (Re)issue every VM's certificates; keys are made in the VMs (CAs in .lab/pki)
-	$(LAB) pki issue $(if $(filter-out all,$(VM)),$(VM),cluster)
+pki-issue: ## (Re)issue every VM's certificates, with new keys made in the VMs (CAs in .lab/pki; CERT_LIFE=24h instead of 30 days); no restart needed
+	CERT_LIFE='$(CERT_LIFE)' $(LAB) pki issue $(if $(filter-out all,$(VM)),$(VM),cluster)
+
+pki-renew: ## Renew the certificates with less than half their life left, on every VM (VM="a rhythm": on these; EVERY=1h: again and again; CERT_LIFE=24h; FORCE=1: all); restarts nothing
+	CERT_LIFE='$(CERT_LIFE)' EVERY='$(EVERY)' FORCE='$(FORCE)' $(LAB) pki renew $(filter-out all,$(VM))
+
+rotation-test: ## Many certificate rotations under load, with no restart (HOURS=6 CERT_LIFE=30m EVERY=2m; the week: HOURS=168 CERT_LIFE=24h EVERY=1h; EXPIRE=c: then let fl-c's expire); issues 30-day ones when it ends
+	HOURS='$(or $(HOURS),6)' CERT_LIFE='$(or $(CERT_LIFE),30m)' EVERY='$(or $(EVERY),2m)' EXPIRE='$(EXPIRE)' scripts/checks/rotation.sh
 
 mesh-up: ## WireGuard overlay between fl-a, fl-b and fl-w (10.77.0.0/24)
 	$(LAB) mesh up

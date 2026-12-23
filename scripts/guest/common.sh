@@ -103,7 +103,7 @@ attach_target() {
     local id='^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$'
     [[ $VOLUME =~ $id && $NODE =~ $id ]] || die "invalid volume or node id"
     local nonce out pair token handoff answer path remaining start=$SECONDS
-    local meta_bin=/usr/local/bin/flaminio-meta p=/etc/flaminio/pki
+    local meta_bin=/usr/local/bin/flaminio-meta p=/etc/flaminio
     if [[ ${PHYS_NODE:-0} == 1 ]]; then
         meta_bin=$(phys_bin flaminio-meta "${PHYS_META_BIN:-}") || return
     elif [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
@@ -112,7 +112,7 @@ attach_target() {
     nonce=$(attach_challenge) || return
     remaining=$((60 - SECONDS + start))
     ((remaining > 1)) || die "attach challenge exhausted the caller wait"
-    out=$(sudo timeout "$remaining" "$meta_bin" --server "${META%%,*}" --cert "$p/agent.crt" --key "$p/agent.key" --ca "$p/ca.crt" \
+    out=$(sudo timeout "$remaining" "$meta_bin" --server "${META%%,*}" --cert "$p/agent-pki/agent.crt" --key "$p/agent-pki/agent.key" --ca "$p/pki/ca.crt" \
         --target-nonce "$nonce" attach "$VOLUME" "$NODE" only-if-target) || die "authorized target handoff failed"
     pair=$(python3 -c 'import base64, hashlib, json, sys
 try:
