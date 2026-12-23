@@ -2,8 +2,8 @@
 
 How the [spec](spec.md)'s rules are built; [decisions](decisions.md).
 Approved 2026-11-13; built 2026-12-23 ([units](units.md)).
-Proposed with it: [ADR 0014](../../adr/0014-maintenance-attach-only-while-not-held.md).
-Settled at approval, 2026-11-13: the spec's open questions 1 to 10, each with its recommendation; ADR 0014 (numbered 0007 then) stays Proposed in docs/adr/ until accepted in its own step (see decisions.md, Settled at approval).
+With it: [ADR 0014](../../adr/0014-maintenance-attach-only-while-not-held.md).
+Settled at approval, 2026-11-13: the spec's open questions 1 to 10, each with its recommendation; ADR 0014 (numbered 0007 then), Accepted with the pull request.
 Changed after approval, in rounds 1 to 18 of the plan review (2026-11-14; decisions.md, with
 each finding's id). #17's release is now an unhold (`UnholdVolume`, `flaminio-meta unhold`, the
 record's `unheld`), since #13 keeps "release" for copies to delete; the approval lines keep the

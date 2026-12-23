@@ -1241,3 +1241,12 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
 ### Review round 6 (`019822e1`..`45312a6c`)
 
 Clear, both. 1 Nit, a test's comment, fixed. No finding is open.
+
+### Conformance, 2026-12-23 (`cf3423c3`)
+
+PASS: S1 to S20, the invariant and decisions 1 to 25. Two statements of ADR 0014 were corrected: which test covers the
+authorization, and a rule on forgotten nodes, which do not exist (decisions 12). S8 is tested through the drain only;
+the ending of a target with its process, and the rollback order, rest on reading.
+
+**Owed:** `make drain-unattached` and `make drain-test`, on lab nodes that can attach a volume; the first start of a
+maintenance target through the daemon's main loop, which needs `ublk`.

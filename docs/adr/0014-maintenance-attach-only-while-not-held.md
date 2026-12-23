@@ -1,6 +1,6 @@
 # 0014. A target that no client asked for is admitted only while no client holds the volume
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-12. Renumbered from 0007 and amended on 2026-11-14, in rounds 1 to 3 and 8
   of the plan review of #17 ([decisions](../issues/17/decisions.md)), and on 2026-12-23 to the code
   since #90 (the same, "Settled before implementation").
@@ -53,8 +53,7 @@ its way today:
   no longer as maintenance node, and no later move starts a target there without a new ask.
 - **Rights are split three ways.** Only an administrator asks for a maintenance attach or
   records an unhold. Only the named node's data plane takes the epoch and its token, and ends
-  its own maintenance, for itself. No node makes itself a maintenance node, and (with #13) no
-  forgotten node is one.
+  its own maintenance, for itself. No node makes itself a maintenance node.
 - **Protocol §2 gains four transitions,** `Unhold`, `AttachMaintenance`, `StartMaintenance` and
   `EndMaintenance`, and the attach's three modes set the mark: `Attach`; `Publish`
   (`unless_target`), which now takes a new epoch for a record that is not held, even one naming
@@ -121,7 +120,7 @@ its way today:
   a node that is not the holder, a publish that leaves a record not held, an end of
   maintenance applied whatever the record, one applied at another epoch, a restart that leaves a maintenance record not held,
   a maintenance start that skips the run mark.
-- **Authorization:** `meta/service/auth_test.go` covers each new method for each identity.
+- **Authorization:** `TestMaintenanceAuthorization` in `meta/service/maintenance_test.go` covers each new method for each identity.
 - **Mixed versions:** `control/csi/controller_unhold_test.go` covers a publish answered without `held` and an
   unhold answered `Unimplemented`, and both done through a second instance when the first is
   old.
