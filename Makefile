@@ -310,7 +310,7 @@ node-fault-both: ## Run node-fault for VOL and VOL2 with roles swapped
 multi-vol: ## Two distinct verified volumes for at least 10 minutes, then depose one (VOL2=vol2)
 	$(LAB) multi-vol
 
-.PHONY: data-node-up agent-disks drain-test
+.PHONY: data-node-up agent-disks drain-test domain-drain-test
 data-node-up: ## fl-c, a third data node: VM, overlay, identities, build, disk claimed by the node agent, node
 	$(LAB) data-node-up
 
@@ -319,6 +319,9 @@ agent-disks: ## Every block device of a VM with the claim policy's verdict (VM=c
 
 drain-test: ## Verified writes while fl-b is drained into fl-c; fl-c alone then serves every byte; replicas moved back
 	$(LAB) drain-test
+
+domain-drain-test: ## Drains keep a zone/strict volume's zones, or fail and say why; bestEffort falls back (no other volume may exist)
+	$(LAB) domain-drain-test
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

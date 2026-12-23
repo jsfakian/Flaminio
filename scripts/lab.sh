@@ -2065,6 +2065,87 @@ cmd_drain_test() {
     log "OK: drained under a verified write load, $VM_C alone served every byte, and the replicas moved back"
 }
 
+# Sets fl-c's zone ("" for none), keeping its address and its other labels.
+zone_of_c() { metactl "$VM_A" "$VM_A" register "$VM_C" "" "topology.kubernetes.io/zone=$1" >/dev/null; }
+
+# No chunk of the test volume has a copy that fl-c has yet to delete.
+no_releases_on_c() {
+    metactl "$VM_A" "$VM_A" get "$VOL" | jq -e --arg n "$VM_C" '[.volume.chunks[].releasedRefs[]? | select(.node == $n)] == []'
+}
+
+# Creates VOL with every replica on fl-a and fl-b (fl-c is marked draining meanwhile), at level
+# zone under policy $1, and attaches it on fl-a.
+domain_volume() {
+    local out
+    metactl "$VM_A" "$VM_A" drain "$VM_C" >/dev/null
+    out=$(metactl "$VM_A" "$VM_A" create "$VOL" 1G 2 1 256M "$VM_A" zone "$1")
+    metactl "$VM_A" "$VM_A" undrain "$VM_C" >/dev/null
+    jq -e --arg p "$1" '.volume | .failureDomain == "zone" and .failureDomainPolicy == $p' <<<"$out" >/dev/null ||
+        die "$VOL does not record zone/$1: $out"
+    [[ $(chunks_on "$VM_A") == 4 && $(chunks_on "$VM_B") == 4 ]] || die "$VOL is not on $VM_A and $VM_B alone"
+    cmd_vol attach a
+    wait_isr_full
+}
+
+# Drains $1, which must leave the test volume's 4 chunks on fl-a and $2 alone, and undrains it.
+domain_drain() {
+    metactl "$VM_A" "$VM_A" drain "$1" >/dev/null
+    [[ $(chunks_on "$1") == 0 && $(chunks_on "$VM_A") == 4 && $(chunks_on "$2") == 4 ]] ||
+        die "after the drain of $1, $VOL is not on $VM_A and $2 alone"
+    metactl "$VM_A" "$VM_A" undrain "$1" >/dev/null
+    wait_isr_full 300
+    log "$VOL: $1 drained into $2"
+}
+
+# Docs/issues/18: a drain keeps a volume's failure domain. With fl-c in a zone of its own, a
+# zone/strict volume moves there; with fl-c in fl-a's zone it is blocked, the drain fails and says
+# why, and a move by hand is refused; a zone/bestEffort volume moves there all the same.
+cmd_domain_drain_test() {
+    local VOL=dz18s out rc why
+    ensure_nodes
+    ensure_node_c
+    out=$(metactl "$VM_A" "$VM_A" volumes | jq -r '[.ids[]?] | join(" ")')
+    [[ -z $out ]] || die "volumes exist ($out): their replicas on $VM_B would move too. Delete them first (make vol-delete)"
+
+    # Whatever happens from here, the nodes are undrained and fl-c has no zone, as before.
+    trap 'warn "restoring $VM_B and $VM_C after a failure; delete the volumes dz18s and dz18b by hand";
+          metactl "$VM_A" "$VM_A" undrain "$VM_B" >/dev/null; metactl "$VM_A" "$VM_A" undrain "$VM_C" >/dev/null; zone_of_c ""' EXIT
+    metactl "$VM_A" "$VM_A" register "$VM_A" "" topology.kubernetes.io/zone=lab-a flaminio.io/rack=rack-a >/dev/null
+    metactl "$VM_A" "$VM_A" register "$VM_B" "" topology.kubernetes.io/zone=lab-b flaminio.io/rack=rack-b >/dev/null
+    zone_of_c lab-c
+
+    domain_volume strict
+    domain_drain "$VM_B" "$VM_C"
+    domain_drain "$VM_C" "$VM_B"
+
+    # fl-c may not take a chunk back before it has deleted its released copy.
+    wait_for "$VM_C to delete its released copies of $VOL" 120 no_releases_on_c
+    zone_of_c lab-a
+    why="shares zone \"lab-a\" with replica \"$VM_A\""
+    rc=0
+    out=$(metactl "$VM_A" "$VM_A" drain "$VM_B" 2>&1) || rc=$?
+    [[ $rc == 1 && $out == *"$VOL (zone/strict, 4 chunks: "*"$why"* ]] || die "draining $VM_B did not fail as it must (exit $rc): $out"
+    metactl "$VM_A" "$VM_A" get "$VOL" | jq -e '[.volume.chunks[] | select(.movingToRef)] == []' >/dev/null || die "a blocked chunk has a move pending"
+    log "$VOL is blocked on $VM_B, and the drain says why"
+    rc=0
+    out=$(metactl "$VM_A" "$VM_A" move "$VOL" 0 "$VM_B" "$VM_C" 2>&1) || rc=$?
+    [[ $rc == 1 && $out == *FailedPrecondition*"$why"* ]] || die "the move by hand was not refused as it must be (exit $rc): $out"
+    log "a move of $VOL to $VM_C by hand is refused"
+    metactl "$VM_A" "$VM_A" undrain "$VM_B" >/dev/null
+    delete_volume "$VOL"
+
+    VOL=dz18b
+    domain_volume bestEffort
+    domain_drain "$VM_B" "$VM_C"
+    # Back, so that no replica on fl-c has to be deleted with the volume.
+    domain_drain "$VM_C" "$VM_B"
+    wait_for "$VM_C to delete its released copies of $VOL" 120 no_releases_on_c
+    delete_volume "$VOL"
+    zone_of_c ""
+    trap - EXIT
+    log "OK: a drain keeps a strict volume's zones, or fails and says why; bestEffort falls back"
+}
+
 # --- Phase 1 step 8: benchmark and chaos ---
 
 # The fio image: fio built statically in fl-a, on the pinned base, imported on every node.
@@ -3171,6 +3252,7 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   agent ACTION [VM]  node agent: disks (the claim policy's verdict on each device) | claim (default VM c)
   data-node-up fl-c, a third data node: VM, overlay, identities, build, disk claimed by the agent, node
   drain-test   verified writes while $VM_B is drained into $VM_C; $VM_C alone then serves every byte
+  domain-drain-test  drains of $VM_B keep a zone/strict volume's zones, or fail; needs no other volume (docs/issues/18)
   chaos        ROUNDS (4) of random faults under a verified write load, each ending with a crashed target
   bench-writes writes against raw O_DSYNC from an empty state each run: NODE, RF, REPS, IDLE, ROUND, JOBS, QUEUES, NUMJOBS
   bench-reads  VOL against the raw disk where its data is: MODE=zero-copy|verify, NODE, REPS, RUNTIME, QUEUES, NUMJOBS
@@ -3230,6 +3312,7 @@ case "$cmd" in
     agent) cmd_agent "$@" ;;
     data-node-up) cmd_data_node_up ;;
     drain-test) cmd_drain_test ;;
+    domain-drain-test) cmd_domain_drain_test ;;
     k8s) cmd_k8s "$@" ;;
     kubectl) kubectl_lab "$@" ;;
     phys) cmd_phys "$@" ;;

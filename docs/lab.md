@@ -334,6 +334,7 @@ take hours and reformat disks; run it only after explicit authorization and scra
 make data-node-up                 # fl-c: VM, overlay, identities, build; its disk claimed by the agent
 make agent-disks VM=c             # every device of a VM, with the claim policy's verdict
 make drain-test                   # drain fl-b into fl-c under a verified write load; back again
+make domain-drain-test            # drains and a volume's failure domain; no other volume may exist
 ```
 
 **fl-c** is a data VM on rhythm, beside fl-a and fl-w: 4 vCPU, 8 GiB, a 100 GiB data disk. It
@@ -355,7 +356,12 @@ block devices and applies the claim policy:
    moves cannot admit that node while the generation remains marked
    ([docs/issues/78](issues/78/spec.md)).
 2. A move is requested for each of its chunk replicas, to the least loaded node that may take
-   it (destinations that are draining are refused).
+   it: live, not a witness, not draining, without a replica of the chunk or a released copy it has
+   yet to delete, and allowed by the volume's failure domain (`get` shows `failureDomain` and
+   `failureDomainPolicy`). Under `strict`, that is a node in no domain of the replicas that stay;
+   at `rack` or `zone`, neither it nor they may lack the label. Under `bestEffort`, a node that
+   shares no domain at the highest level that has one, from the volume's down to `node`, chunk by
+   chunk ([docs/issues/18](issues/18/spec.md)).
 3. Each volume's target carries the moves out, under its epoch: it adds the destination,
    resyncs it, and drops the source once the destination is in sync
    ([protocol](replication-protocol.md) §7, moves).
@@ -364,6 +370,31 @@ block devices and applies the claim policy:
    replica count alone never finishes the drain.
    It also counts unavailable (quarantined) volumes: their replicas cannot move, so a drain of a
    node that holds or may hold one waits until the volume is corrected.
+
+**Blocked chunks.** A chunk that no node may take is blocked: the drain moves the rest, tries it
+again at every step, and shows it in its progress, with the reason for each volume's first one:
+
+```
+6 chunk replicas left, 2 moving; 4 blocked (no destination): v1 (zone/strict, 4 chunks: destination "fl-c" shares zone "lab-a" with replica "fl-a")
+```
+
+Once every replica left on the node is blocked, the command fails (exit 1) and names the volumes;
+the node stays draining. Add a node in another domain, or label or relabel one, and drain again;
+or `undrain`. `move` asks for one chunk by hand: a `strict` volume's is refused as the drain's is
+(`failure domain collision: …`), a `bestEffort` one's is not. A chunk that only waits for released
+copies to be deleted is not blocked: the drain goes on, and says so.
+
+**Label every storage node.** Under `strict` at `rack` or `zone`, no creation, move or drain puts a
+replica of a chunk of two replicas or more on a node without that label, so label a new node
+before it is needed. When a node loses its label, or its record, the other replicas of its chunks
+cannot move: label it again, or move its own replica first. *Upgrading:* where StorageClasses use
+`rack` or `zone` with `strict`, label every storage node before the metadata service is upgraded
+to the version that records failure domains, or creations that counted the unlabelled nodes as one
+domain are refused after it. Volumes created before that version keep no protection: they read as
+`node`, `strict`.
+
+**No rollback of the metadata service** below that version once it has created a volume
+([architecture §18](ARCHITECTURE.md#18-upgrades-and-operations)).
 
 The command waits until `CheckDrain` reports complete. A volume that is not attached has no
 target to move it, and waits for its next attach. An interrupted creator can block completion
@@ -385,6 +416,13 @@ recovery or explicitly fenced deletion resolves it.
 2. fl-a's and fl-b's nodes stop, vol1 fails over to fl-c, and fio verifies every byte there,
    from fl-c's replicas alone.
 3. Everything restarts, and fl-c is drained back into fl-b, so vol1 is back on fl-a and fl-b.
+
+**`make domain-drain-test`** (as `drain-test`, it needs nodes that can attach a volume, and
+`make data-node-up`; it stops if any volume exists): with fl-c in a zone of its own, a
+`zone`/`strict` volume on fl-a and fl-b moves to fl-c when fl-b is drained, and back. With fl-c in
+fl-a's zone, the same drain fails with the volume blocked, and a move by hand is refused; a
+`zone`/`bestEffort` volume moves. It deletes its two volumes, `dz18s` and `dz18b`, and leaves fl-c
+without a zone.
 
 A drained node's chunks stay on its disk until replica garbage collection exists
 ([follow-ups](followups.md) item 8).
@@ -939,6 +977,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make bench-reads` | lab | 15 min per run | `VOL` (vol1) against raw by the [performance plan](performance-plan.md)'s rules: raw reads where the volume's data is on the disk, found by tracing a read of it (bpftrace); ends with fio's check of every block. `MODE=zero-copy\|verify`, `QUEUES`, `POLL_US`, `NUMJOBS` |
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
+| `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
