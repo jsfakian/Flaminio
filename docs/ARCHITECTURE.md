@@ -492,15 +492,17 @@ With data locality enabled, one replica is on the consumer's node, so write late
 ### 7.3 Flush and FUA
 
 The current frontend advertises **no volatile write cache**: every completed write is already
-durable on its effective ISR. Its FLUSH is therefore a no-op under that mode; do not infer
-an independent cross-queue ordering guarantee over outstanding operations. FUA cannot weaken
-durability. Any future cached frontend or explicit drain barrier requires conformance tests
+durable on its effective ISR. The kernel then completes a FLUSH itself and drops FUA from
+writes, so neither reaches the frontend; one that arrives anyway is a no-op, or an ordinary
+write (#84). Do not infer an independent cross-queue ordering guarantee over outstanding
+operations. Any future cached frontend or explicit drain barrier requires conformance tests
 covering all queues and partial failures. Write-back is deferred pending a separate ADR and
 recovery model; it is not a supported StorageClass mode today (proposed ADR 0010).
 
 ### 7.4 Discard / TRIM
 
-Client discard currently succeeds as a **hint**, without reclamation or a read-zero guarantee.
+The volume device advertises neither discard nor write-zeroes, so the kernel refuses both. A
+discard that arrives anyway is a **hint**: it succeeds and changes nothing.
 The protocol's discard operation is used for holes during resync, not yet exposed as a
 replicated client discard. A future deterministic unmap/zero operation must be fenced,
 ordered, durable and reconciled like a write. Snapshot/clone references pin their data, and

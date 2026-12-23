@@ -21,7 +21,7 @@ extract() {
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
         on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
 }
-for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed detach_all detached_everywhere delete_volume cmd_vol_confirm \
+for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed volume_nodes volume_step detach_all detached_everywhere delete_volume cmd_vol_confirm \
     delete_wbench write_volume write_start write_restore write_reset write_whole; do
     # shellcheck source=/dev/null
     source <(extract "$f")
@@ -362,6 +362,89 @@ said "the last listing of the tombstones failed: .*code = Unavailable"
 run "time-out after a lost connection: 255" 255 'record vol1 "[\"fl-a\"]"; printf "pending fl-a\nfail 255\n" >"$w/polls"; delete_volume vol1'
 run "an older flaminio-meta" 1 'record vol1 "[\"fl-a\"]"; echo unknown >"$w/polls"; delete_volume vol1'
 said "make meta-up"
+# Volumes on the physical nodes (#84): run_on_phys is the fake VMs' run_on_vm.
+# $w/phys-lost: the connection to the server goes at the first step, for good.
+# $w/phys-late: that step still succeeds.
+run_on_phys() {
+    if [[ $3 != status && (-e $w/phys-lost || -e $w/phys-late) ]]; then
+        echo >"$w/phys-lost.now"
+        [[ -e $w/phys-late ]] || return 255
+    fi
+    run_on_vm "$@"
+}
+phys_snapshot() {
+    rec "snapshot $1"
+    [[ ! -e $w/phys-lost.now ]] || return 255
+    # gymreel: scripts/lab.conf's guard on rhythm-backup. $w/restarts: a container restarts at that call.
+    echo "/gymreel-api 1 $(cat "$w/container" 2>/dev/null || echo running) t $([[ ! -e $w/restarts ]] || grep -c "node.sh $(cat "$w/restarts")" "$w/calls") 0"
+}
+mkdir -p "$LOCAL_STATE_DIR/phys/rhythm" "$LOCAL_STATE_DIR/phys/rhythm-backup"
+touch "$LOCAL_STATE_DIR/phys/rhythm/member" "$LOCAL_STATE_DIR/phys/rhythm-backup/member"
+run "on the physical nodes alone: no VM is asked" 0 \
+    'touch "$w/down/fl-a" "$w/down/fl-b"; echo vol1 >"$w/attached/rhythm"
+     record vol1 "[\"rhythm\",\"rhythm-backup\"]"; printf "pending rhythm\ngone\n" >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-" no
+for node in rhythm rhythm-backup; do
+    called "run_on_vm $node node.sh detach"
+    called "run_on_vm $node node.sh delete"
+done
+run "deleted already, pending on a physical node: finished there" 0 \
+    'touch "$w/down/fl-a"; echo vol1 >"$w/deleted"; printf "pending rhythm\ngone\n" >"$w/polls"; delete_volume vol1'
+called "run_on_vm rhythm node.sh delete"
+called "run_on_vm fl-" no
+run "on a VM and a physical node: both kinds" 0 \
+    'record vol1 "[\"fl-a\",\"rhythm\"]"; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-a node.sh delete"
+called "run_on_vm rhythm node.sh delete"
+run "on VMs, with physical members: the VMs only" 0 'record vol1 "[\"fl-a\"]"; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm rhythm" no
+run "a stopped physical node that holds nothing of it" 0 \
+    'touch "$w/down/rhythm-backup"; record vol1 "[\"rhythm\"]"; echo gone >"$w/polls"; delete_volume vol1'
+called "rhythm-backup" no
+run "no record and no tombstone: no VM's node is asked or started" 0 \
+    'touch "$w/down/fl-a"; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-|cmd_node" no
+run "a physical node that is not running: nothing deleted" 1 \
+    'touch "$w/down/rhythm-backup"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'
+said "scripts/lab.sh phys node-up rhythm-backup"
+called "metactl delete" no
+called "cmd_node" no
+run "a record that cannot be read: nothing deleted" 1 'echo "not json" >"$w/meta/vol1"; delete_volume vol1'
+called "metactl delete|node.sh" no
+target() { jq -c --arg t "$2" '.volume.target = $t' "$w/meta/$1" >"$w/x" && mv "$w/x" "$w/meta/$1"; }
+run "attached on a physical node, replicas on VMs: detached there" 0 \
+    'record vol1 "[\"fl-a\"]"; target vol1 rhythm; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm rhythm node.sh detach"
+run "attached on a VM, replicas on physical nodes: detached there" 0 \
+    'record vol1 "[\"rhythm\"]"; target vol1 fl-a; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-a node.sh detach"
+run "a container already down: nothing deleted" 1 \
+    'echo exited >"$w/container"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+called "metactl delete|node.sh" no
+run "a container restarts at the detach: nothing deleted" 1 \
+    'echo detach >"$w/restarts"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+said "stopped or restarted"
+called "metactl delete" no
+run "the server is lost at the detach: no 255, on which a campaign resumes" 1 \
+    'touch "$w/phys-lost"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+said "the connection was lost.*check them now"
+called "metactl delete" no
+run "the server is lost after a detach that succeeded: not a success" 1 \
+    'touch "$w/phys-late"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+said "check them now"
+called "metactl delete" no
+run "a container restarts at the first delete: stops there" 1 \
+    'echo delete >"$w/restarts"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'
+called "run_on_vm rhythm node.sh delete"
+called "run_on_vm rhythm-backup node.sh delete" no
+rm "$LOCAL_STATE_DIR/phys/rhythm-backup/member"
+run "attached on a physical node that is no member here: nothing deleted" 1 \
+    'record vol1 "[\"rhythm\"]"; target vol1 rhythm-backup; delete_volume vol1'
+said "rhythm-backup, which is no member"
+called "metactl delete|node.sh" no
+rm -r "$LOCAL_STATE_DIR/phys"
+run "on physical nodes, with no member here: nothing deleted" 1 'record vol1 "[\"rhythm\"]"; delete_volume vol1'
+called "metactl delete|node.sh" no
 # The harness never confirms.
 for c in $(seq 1 "$n"); do
     ! grep -qE "confirm" "$t/case.$c/calls" || {

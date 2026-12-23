@@ -25,6 +25,7 @@
 #   join             kubeadm join (SERVER_IP) with the token lab.sh wrote, over stdin, into the
 #                    root-only /run/flaminio-kubeadm-join; the kubelet tolerates swap
 #   io-install       ~/.flaminio-lab/flaminio-io, checked against IO_SHA256, into /opt/flaminio/bin
+#   meta-install     the same for flaminio-meta (META_SHA256): the client node.sh attaches with
 #   clock-contract   only with CLOCK_ATTESTATION=user-2026-12-11 (the user's attestation): writes
 #                    /etc/flaminio/clock-contract.json, then refuses unless clock-check passes
 #   mounts           read-only: refuses while a Flaminio device is mounted
@@ -679,19 +680,28 @@ join() {
 io_install() {
     : "${IO_SHA256:?}"
     [[ $IO_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "invalid IO_SHA256"
-    local src=$HOME/.flaminio-lab/flaminio-io dst=$io_dir/bin/flaminio-io
+    install_binary flaminio-io "$IO_SHA256"
+}
+meta_install() {
+    : "${META_SHA256:?}"
+    [[ $META_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "invalid META_SHA256"
+    install_binary flaminio-meta "$META_SHA256"
+}
+# install_binary NAME SHA256
+install_binary() {
+    local src=$HOME/.flaminio-lab/$1 dst=$io_dir/bin/$1
     [[ -f $src && ! -L $src ]] || die "no $src (lab.sh copies it first)"
     # Copied first into a root-owned file beside the destination, hashed there, then moved: the
     # user-writable copy is never what is checked.
     sudo install -d -o root -g root -m 755 "$io_dir" "$io_dir/bin"
     sudo install -o root -g root -m 755 "$src" "$dst.new"
     rm -f "$src"
-    if [[ $(sudo sha256sum "$dst.new" | cut -d' ' -f1) != "$IO_SHA256" ]]; then
+    if [[ $(sudo sha256sum "$dst.new" | cut -d' ' -f1) != "$2" ]]; then
         sudo rm -f "$dst.new"
         die "$src is not the binary lab.sh built"
     fi
     sudo mv -f -T "$dst.new" "$dst"
-    log "flaminio-io in $dst"
+    log "$1 in $dst"
 }
 
 contract_json() {
@@ -924,10 +934,11 @@ case "${1:-status}" in
     k8s-install) k8s_install ;;
     join) join ;;
     io-install) io_install ;;
+    meta-install) meta_install ;;
     clock-contract) clock_contract ;;
     mounts) phys_mounts ;;
     uninstall) valid_gib && uninstall ;;
     firewall) firewall ;;
     status) valid_gib && status ;;
-    *) die "usage: phys-node.sh preflight|docker-snapshot|docker-ports|host-facts|disk|disk-path|containerd|k8s-install|join|io-install|clock-contract|mounts|uninstall|firewall|status" ;;
+    *) die "usage: phys-node.sh preflight|docker-snapshot|docker-ports|host-facts|disk|disk-path|containerd|k8s-install|join|io-install|meta-install|clock-contract|mounts|uninstall|firewall|status" ;;
 esac

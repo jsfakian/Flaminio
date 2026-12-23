@@ -107,8 +107,12 @@ for FAIL_RC in 42 255; do
 done
 # The existing integrity helper's documented incomplete-check status is 2, not SSH255.
 SIDE=flaminio FAIL_AT=1 FAIL_RC=255 FAIL_EVENT=integrity-read check_failure integrity 2 write_run
-# detach_all runs in its own substitution: its failure must stop metadata deletion too.
+# volume_nodes and detach_all run in their own substitutions: their failure must stop metadata
+# deletion too.
+volume_nodes() { event volume-nodes; }
 detach_all() { event detach-all; }
-FAIL_AT=1 FAIL_RC=255 FAIL_EVENT=detach-all check_failure delete-detach 255 delete_volume wbench fl-b
+for FAIL_EVENT in volume-nodes detach-all; do
+    FAIL_AT=1 FAIL_RC=255 check_failure "delete/$FAIL_EVENT" 255 delete_volume wbench fl-b
+done
 ((cases > 0))
 printf 'bench-ab-failures-test: %s nested clock/stop/reset/fio/checksum/collection refusals stop without a metric; SSH255 preserved\n' "$cases"
