@@ -4,6 +4,10 @@ Both steps of the issue ([intent](intent.md)). Settled choices and accepted risk
 (after approval). How: design (after approval). Rules marked (Q*n*) follow the recommendation of
 an open question.
 
+**Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled at implementation, 2026-12-23", differs, it
+wins over this text: the rollback rule covers any volume this version created, not only `rack` and `zone`
+ones, and a missing node record needs no second read (S8).
+
 ## Terms
 
 - **Header:** the metadata service's record of a volume, in etcd. Not the on-disk format.
@@ -129,7 +133,9 @@ them, makes that chunk blocked for the step. It is not a failure of the drain, a
 destination stays a candidate for other chunks. A proposal refused for another cause (issue
 #72's destination without room or a capacity report, issue #78's draining destination) takes
 that destination out of the step's choice, for every chunk, and S10 chooses again; with none
-left, the chunk is blocked, its reason the last refusal (S12).
+left, the chunk is blocked, its reason the last refusal (S12). A failed precondition whose message
+does not start with `destination ` concerns the volume (its replica gate is missing, it is
+quarantined): its chunk is blocked with that reason, and no destination is taken out.
 
 ### Unchanged, and docs
 

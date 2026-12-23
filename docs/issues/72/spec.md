@@ -120,9 +120,9 @@ not target never makes it exit 2.
 
 **S7. Visibility.** `ListNodes` shows each node's current report and ledger.
 
-**S8. Drain.** A move refused with `RESOURCE_EXHAUSTED` or `FAILED_PRECONDITION` takes that
-destination out of the drain step's candidates; the chunk goes to the next least-loaded one.
-With none left, the step fails, naming the last refusal.
+**S8. Drain.** A move refused with `RESOURCE_EXHAUSTED`, or with a `FAILED_PRECONDITION` that starts
+with `destination `, takes that destination out of the drain step's candidates; the chunk goes to the
+next least-loaded one. With none left, the chunk is blocked, naming the last refusal (built with #18).
 
 **S9. Unchanged.** Replicas, ISRs and minimum ISR are node lists counted as today; `ChangeIsr`,
 `Attach`, epochs, fencing, tokens, the I/O path, out-of-space handling (a full replica fails its

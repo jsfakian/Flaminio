@@ -11,7 +11,8 @@
 //	flaminio-meta [--server host:7400] volumes
 //	flaminio-meta [--server host:7400] stores [volume]     (lost stores, blocked chunks, quarantines)
 //	flaminio-meta [--server host:7400] move <volume> <chunk> <from> <to>
-//	flaminio-meta [--server host:7400] drain <node> [timeout]     (default 30m; waits until done)
+//	flaminio-meta [--server host:7400] drain <node> [timeout]     (default 30m; waits until done, or
+//	                  fails, naming the volumes, once every replica left has no destination)
 //	flaminio-meta [--server host:7400] undrain <node>
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
 //	flaminio-meta [--server host:7400] --trust-domain <td> confirm <volume> <node> --replicas-deleted
@@ -39,6 +40,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -238,6 +240,8 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   node first; never typed by hand or taken from shell history. Confirm as the node's IO or an
   administrator. A node confirmed while it still holds replicas keeps them, and a volume created
   again with that name serves their data there, or is deposed by them (docs/issues/14).
+  move: refused if the volume's failure domain is strict and does not allow <to> (get shows it).
+  drain: exits 1, naming the volumes, once no replica left on the node has a destination.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -325,6 +329,36 @@ func nodeStore(ctx context.Context, c metav1.MetadataServiceClient, node string)
 		return n.GetStoreUuid(), n.GetStoreGeneration(), nil
 	}
 	return "", 0, fmt.Errorf("%s is not registered", node)
+}
+
+// requestMove asks for a move of the chunk's replica between two nodes, by the stores they have.
+func requestMove(ctx context.Context, c metav1.MetadataServiceClient, volume string, chunk uint32, from, to string) (*metav1.MoveReplicaResponse, error) {
+	g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: volume})
+	if err != nil {
+		return nil, err
+	}
+	v := g.GetVolume()
+	if uint64(chunk) >= uint64(len(v.GetChunks())) {
+		return nil, fmt.Errorf("%s has %d chunks, no chunk %d", volume, len(v.GetChunks()), chunk)
+	}
+	ch := v.GetChunks()[chunk]
+	i := slices.IndexFunc(ch.GetReplicaRefs(), func(r *metav1.ReplicaRef) bool { return r.GetNode() == from })
+	if i < 0 {
+		return nil, fmt.Errorf("%s holds no replica of %s chunk %d", from, volume, chunk)
+	}
+	uuid, generation, err := nodeStore(ctx, c, to)
+	if err != nil {
+		return nil, err
+	}
+	operation := make([]byte, 16)
+	if _, err := rand.Read(operation); err != nil {
+		return nil, err
+	}
+	return c.MoveReplica(ctx, &metav1.MoveReplicaRequest{
+		Volume: volume, Chunk: chunk, FirstEpoch: v.GetFirstEpoch(), ExpectedVer: ch.GetIsrVer(),
+		FromRef: ch.GetReplicaRefs()[i], ToRef: &metav1.ReplicaRef{Node: to, DeviceUuid: uuid},
+		ExpectedStoreGeneration: generation, Operation: operation, LegacyIncarnation: v.GetLegacyIncarnation(),
+	})
 }
 
 func listIdentityTombstones(ctx context.Context, c metav1.MetadataServiceClient, node, uuid string, gen uint64) ([]*metav1.Tombstone, error) {
@@ -517,7 +551,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 		if err = need(4); err == nil {
 			var chunk uint64
 			if chunk, err = strconv.ParseUint(args[2], 10, 32); err == nil {
-				out, err = c.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: args[1], Chunk: uint32(chunk), From: args[3], To: args[4]})
+				out, err = requestMove(ctx, c, args[1], uint32(chunk), args[3], args[4])
 			}
 		}
 	case "drain":

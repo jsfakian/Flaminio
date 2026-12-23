@@ -99,7 +99,11 @@ service MetadataService {
   rpc ChangeIsr(ChangeIsrRequest) returns (ChangeIsrResponse);
   // Requests that a chunk's replica move from one node to another. Only the request is
   // recorded: the volume's target carries it out, under its epoch, with ChangeIsr
-  // (docs/replication-protocol.md §7, moves). Caller: an administrator.
+  // (docs/replication-protocol.md §7, moves). Refused with FAILED_PRECONDITION, the message
+  // starting "failure domain collision: ", when the volume is strict and the destination shares a
+  // domain at its level with a replica that stays, or, at rack or zone, when the destination or a
+  // replica that stays has no label there; starting "destination ", when it concerns the
+  // destination whatever the volume. Caller: an administrator.
   rpc MoveReplica(MoveReplicaRequest) returns (MoveReplicaResponse);
   // Replaces a same-node replica store after the old ref is excluded from the ISR.
   // Caller: the data plane of the volume's current target node.
@@ -288,6 +292,11 @@ message Volume {
   // Immutable canonical creation identity, distinct from subsequently sealed effective use.
   UseProfile use_profile = 9;
   InitializationState initialization = 10;
+  // Failure domain level the creation asked for: "node", "rack" or "zone", not one a bestEffort
+  // placement fell back to. "node" for a volume created before it was recorded. Never empty.
+  string failure_domain = 18;
+  // "strict" or "bestEffort"; "strict" for a volume created before it was recorded. Never empty.
+  string failure_domain_policy = 19;
   uint32 identity_schema = 22;
   repeated ReplicaRef fenced_refs = 23;
   bool paged_legacy = 24;
@@ -303,12 +312,14 @@ message CreateVolumeRequest {
   uint32 replicas = 4;
   uint32 min_isr = 5;
   // If set and eligible, every chunk has a replica on this node: the node the volume will
-  // first be attached to, whose reads then stay local.
+  // first be attached to, whose reads then stay local. Ignored if a strict policy leaves the node
+  // out for want of a label (below).
   string prefer_node = 6;
   // Failure domain level: "node" (default), "rack", or "zone". Replicas of one chunk are
   // placed in distinct domains at this level (ARCHITECTURE §8.2, §9).
   string failure_domain = 7;
-  // "strict" (default) refuses if the topology is short; "bestEffort" falls back a level.
+  // "strict" (default) refuses if the topology is short and, at rack or zone with two replicas or
+  // more, places none on a node without that label; "bestEffort" falls back a level.
   string failure_domain_policy = 8;
   // Only genuinely new explicit filesystem creation grants first initialization.
   UseProfile use_profile = 9;

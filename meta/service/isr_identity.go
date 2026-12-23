@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -199,14 +201,14 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 			return nil, errStatus(err)
 		}
 		if !lifeOK || life.LastUUID == nil || *life.LastUUID != to.DeviceUUID || life.Generation != r.GetExpectedStoreGeneration() {
-			return nil, status.Error(codes.FailedPrecondition, "destination lifetime")
+			return nil, status.Error(codes.FailedPrecondition, domain.DestinationRefusal+"lifetime")
 		}
 		draining, err := s.nodeIsDraining(ctx, to.Node)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		if draining {
-			return nil, status.Errorf(codes.FailedPrecondition, "destination %q is draining", to.Node)
+			return nil, status.Errorf(codes.FailedPrecondition, domain.DestinationRefusal+"%q is draining", to.Node)
 		}
 		h, hrev, err := s.readIdentityHeader(ctx, r.GetVolume())
 		if err != nil {
@@ -236,6 +238,10 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if c.ISRVer != r.GetExpectedVer() || !domain.CheckIdentityMove(&c, from, to) {
 			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c)}, nil
 		}
+		nodeCmps, err := s.checkMoveDomain(ctx, &h, &c, r.GetChunk(), from, to)
+		if err != nil {
+			return nil, errStatus(err)
+		}
 		if err := domain.ApplyIdentityMove(&c, from, to, op); err != nil {
 			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c)}, nil
 		}
@@ -255,13 +261,13 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 			return nil, errStatus(err)
 		}
 		ok, err = s.kv.Txn(ctx,
-			[]kv.Cmp{
+			append([]kv.Cmp{
 				{Key: placementGateKey, Rev: gateRev},
 				{Key: e.Key, Rev: e.Rev},
 				{Key: volumeKey(h.ID), Rev: hrev},
 				{Key: replicaGateKey(h.ID), Rev: grev},
 				{Key: identityModeKey(), Rev: modeRev},
-			},
+			}, nodeCmps...),
 			[]kv.Op{{Key: e.Key, Value: b}, gop},
 		)
 		if err != nil {
@@ -272,6 +278,59 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		}
 	}
 	return nil, status.Error(codes.Aborted, "too much contention")
+}
+
+// checkMoveDomain refuses a move that the volume's failure domain does not allow (docs/issues/18,
+// S5), on the current labels of the destination and of the replicas that stay. It returns the
+// compares that keep the node records as read until the move is recorded: at most 5, none for a
+// bestEffort volume or at node, where CheckIdentityMove suffices.
+func (s *Service) checkMoveDomain(ctx context.Context, h *domain.IdentityHeader, c *domain.IdentityChunk, chunk uint32, from, to domain.ReplicaRef) ([]kv.Cmp, error) {
+	level, policy, err := h.Placement()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "volume %q: recorded failure domain %q, policy %q", h.ID, h.FailureDomain, h.FailureDomainPolicy)
+	}
+	if policy == domain.PolicyBestEffort || level == domain.DomainNode || s.skipCollisionCheck {
+		return nil, nil
+	}
+	ids := []string{to.Node}
+	for _, r := range c.ReplicaRefs {
+		if r != from {
+			ids = append(ids, r.Node)
+		}
+	}
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = nodeKey(id)
+	}
+	rows, err := s.kv.ReadSet(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	if !rows[0].Found {
+		return nil, fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, to.Node)
+	}
+	cmps := make([]kv.Cmp, len(ids))
+	loads := make([]domain.NodeLoad, len(ids))
+	for i, row := range rows {
+		// Rev is 0 for a missing record: it must then still be absent. One that is missing or does
+		// not parse gives no labels.
+		cmps[i] = kv.Cmp{Key: keys[i], Rev: row.Entry.Rev}
+		var rec nodeRecord
+		if row.Found && json.Unmarshal(row.Entry.Value, &rec) != nil {
+			rec = nodeRecord{}
+		}
+		loads[i] = domain.LoadFromLabels(ids[i], 0, rec.Labels)
+	}
+	staying := loads[1:]
+	if s.skipStayingCheck {
+		staying = slices.DeleteFunc(staying, func(n domain.NodeLoad) bool {
+			return level == domain.DomainZone && n.Zone == "" || level == domain.DomainRack && n.Rack == ""
+		})
+	}
+	if reason := domain.Strict(level, loads[0], staying); reason != "" {
+		return nil, fmt.Errorf("%w: volume %q chunk %d: %s", domain.ErrCollision, h.ID, chunk, reason)
+	}
+	return cmps, nil
 }
 
 func (s *Service) ReplaceReplicaStore(ctx context.Context, r *metav1.ReplaceReplicaStoreRequest) (*metav1.ReplaceReplicaStoreResponse, error) {

@@ -429,6 +429,13 @@ serves I/O.
   `moving = (from, to)` on the chunk. It is refused unless `from` holds a replica, `to` does
   not, no move is pending, and `to` is not draining. It changes neither the replica set nor the
   ISR, and bumps no version.
+- **The request keeps the volume's failure domain** (docs/issues/18). Under `strict`, it is refused
+  when `to` shares a domain at the volume's level with a replica that stays (every one but `from`),
+  or, at `rack` or `zone`, when `to` or a replica that stays has no label there. The decision is on
+  the node records as read, and the move is recorded only if they, the chunk and the header are
+  unchanged. A `bestEffort` volume's move is not refused: the drain prefers the higher level. This
+  is the only check: `ChangeIsr` carries out recorded moves and never looks at domains, so a move
+  recorded before a label changed completes.
 - **The target carries it out, under its epoch,** with conditional `ChangeIsr` requests (§2),
   which may now also change the replica set. It polls its volume (`refresh`, 2 s) to learn of
   requests; the poll has its own slot, so an ISR change never waits behind it.

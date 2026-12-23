@@ -95,6 +95,10 @@ type Service struct {
 
 	legacySrcMu sync.Mutex
 	legacySrc   []byte
+
+	// Injected bugs, set by the package's tests only: no failure-domain check of a move, or one
+	// that forgets the staying replicas without a label.
+	skipCollisionCheck, skipStayingCheck bool
 }
 
 // New returns a service on store.
@@ -115,7 +119,7 @@ func errStatus(err error) error {
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, domain.ErrExists):
 		return status.Error(codes.AlreadyExists, err.Error())
-	case errors.Is(err, domain.ErrPlacement), errors.Is(err, domain.ErrNotTarget), errors.Is(err, domain.ErrUseConflict), errors.Is(err, domain.ErrPrecondition), errors.Is(err, domain.ErrOverflow):
+	case errors.Is(err, domain.ErrPlacement), errors.Is(err, domain.ErrCollision), errors.Is(err, domain.ErrNotTarget), errors.Is(err, domain.ErrUseConflict), errors.Is(err, domain.ErrPrecondition), errors.Is(err, domain.ErrOverflow):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, domain.ErrUseChanged), errors.Is(err, domain.ErrConflict):
 		return status.Error(codes.Aborted, err.Error())
@@ -471,6 +475,13 @@ func volumePB(v *domain.Volume) *metav1.Volume {
 			State: metav1.InitializationPhase(u.State), Operation: u.Operation, Node: u.Node,
 			Epoch: u.Epoch, FirstEpoch: v.FirstEpoch, EffectiveProfile: metav1.UseProfile(u.Profile),
 		},
+		FailureDomain: v.FailureDomain, FailureDomainPolicy: v.FailureDomainPolicy,
+	}
+	if out.FailureDomain == "" {
+		out.FailureDomain = domain.DomainNode.String()
+	}
+	if out.FailureDomainPolicy == "" {
+		out.FailureDomainPolicy = domain.PolicyStrict.String()
 	}
 	if v.CreateSpec != nil {
 		out.UseProfile = metav1.UseProfile(v.CreateSpec.UseProfile)
@@ -778,7 +789,9 @@ func (s *Service) ListVolumes(ctx context.Context, _ *metav1.ListVolumesRequest)
 // change of the target's fails its compare and is tried again. Comparing the header fences the
 // move off a volume being deleted (docs/issues/8): a deletion marks the header first, so the
 // move then finds the volume gone (NotFound). An attach meanwhile makes the move read again.
-// A currently draining destination is refused before any CheckMove no-op.
+// A currently draining destination is refused before any CheckMove no-op. A strict volume's failure
+// domain may refuse the destination too (docs/issues/18): this is the only check of it, as
+// ChangeIsr carries out recorded moves only.
 func (s *Service) MoveReplica(ctx context.Context, r *metav1.MoveReplicaRequest) (*metav1.MoveReplicaResponse, error) {
 	if _, _, err := s.requireActive(ctx); err != nil {
 		return nil, err

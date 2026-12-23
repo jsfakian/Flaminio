@@ -13,7 +13,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 1 | Read performance, and a write benchmark that can be trusted: [performance plan](performance-plan.md) | Reads meet 90% of raw at QD32 (95%) and 1M (≈ 100%); 1M writes now reach about 90% of raw ([#10](benchmarks/2026-10-29-writes-1m-floor.md)); only 4K QD1 reads (84%, #9) remain | Next | [#9](https://github.com/jsfakian/Flaminio/issues/9), [#10](https://github.com/jsfakian/Flaminio/issues/10) |
 | 2 | Reconciliation after a replica restart | Done: the first read after both replicas of a 16 GiB volume restarted waits 0.2 s (was 160 s) | Before the chaos run (step 8) | [#11](https://github.com/jsfakian/Flaminio/issues/11) |
 | 3 | Copying unwritten ranges | Done: a resync of 4 GiB written moves 4.3 GiB and stores 4.0 GiB (was 16 GiB) | With item 2: same tools | – |
-| 4 | Failure domains in placement | Done: zone and rack placement, from `metactl` and the StorageClass; the lab cannot show physical independence | Before the edge profile | [#7](https://github.com/jsfakian/Flaminio/issues/7), [#18](https://github.com/jsfakian/Flaminio/issues/18) |
+| 4 | Failure domains in placement | Done: zone and rack placement, from `metactl` and the StorageClass, kept by moves and drains; the lab cannot show physical independence | Before the edge profile | [#7](https://github.com/jsfakian/Flaminio/issues/7), [#18](https://github.com/jsfakian/Flaminio/issues/18) |
 | 5 | More than one volume per node | Runtime/CSI merged (#109); kernel, cleanup and CSI mount checks pass; full node, fault and performance gates pending | Qualification on admitted hosts | [#15](https://github.com/jsfakian/Flaminio/issues/15) |
 | 6 | Fuzzing actually running | `make fuzz` runs every target; the 10-minute run each is open (weekly in CI) | Now: small | [#4](https://github.com/jsfakian/Flaminio/issues/4) |
 | 7 | Short-lived certificates, rotated | Lab certificates last 30 days and are issued by hand | With the operator (phase 1 step 7+) | [#16](https://github.com/jsfakian/Flaminio/issues/16) |
@@ -169,7 +169,9 @@ new target copies them all.
    registration via `metactl` / `lab.sh` sets them on fl-a and fl-b directly.
 2. **Placement:** ✅ `Place` takes a failure-domain level per volume (`node` | `rack` | `zone`)
    and puts no two replicas of a chunk in one domain. `strict` refuses if the topology is short;
-   `bestEffort` falls back a level (ARCHITECTURE §8.2, §9). Threaded through Spec,
+   `bestEffort` falls back a level (ARCHITECTURE §8.2, §9). At `rack` or `zone`, `strict` counts
+   a node without that label as no domain and, with two replicas or more, places nothing on it
+   ([#18](issues/18/spec.md)). Threaded through Spec,
    CreateVolume and CSI StorageClass `failureDomain` / `failureDomainPolicy`.
 3. **Tests:** ✅ Go tests in `meta/domain` with synthetic topologies (no two replicas share a
    domain; load spreads; strict refusal; bestEffort fallback).
@@ -185,7 +187,8 @@ new target copies them all.
      and a PVC on a zone-strict StorageClass got a replica in each. With both Nodes in one
      zone, the PVC stayed Pending: `ProvisioningFailed ... 1 distinct zone domains, 2
      replicas`.
-   - Left: a volume does not record its failure domain, so moves and drains ignore it.
+   - ✅ Moves and drains keep a volume's failure domain, which it records
+     ([#18](issues/18/decisions.md)). Left: `make domain-drain-test`, which has not run yet.
 
 ## 5. More than one volume per node
 

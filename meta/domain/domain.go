@@ -72,6 +72,22 @@ type Header struct {
 	AdmissionGeneration int64 `json:"admission_generation,omitempty"`
 	// Use is permanent authority for this incarnation. Legacy absence means Unknown.
 	Use *UseAuthority `json:"use,omitempty"`
+	// FailureDomain and FailureDomainPolicy are the level and policy the creation asked for, in
+	// the request's words, defaults included (docs/issues/18). Placement reads them. Absent on a
+	// volume created before they were recorded, though its CreateSpec may name them: its chunks
+	// were placed before Place left out nodes without a label.
+	FailureDomain       string `json:"failure_domain,omitempty"`
+	FailureDomainPolicy string `json:"failure_domain_policy,omitempty"`
+}
+
+// Placement is the volume's recorded failure-domain level and policy: node and strict if absent.
+func (h *Header) Placement() (FailureDomain, PlacementPolicy, error) {
+	level, err := ParseFailureDomain(h.FailureDomain)
+	if err != nil {
+		return 0, 0, err
+	}
+	policy, err := ParsePlacementPolicy(h.FailureDomainPolicy)
+	return level, policy, err
 }
 
 // ChunkCount is the number of chunks the volume is split into.
@@ -105,9 +121,17 @@ var (
 	ErrExists   = errors.New("already exists")
 	// ErrPlacement means there are not enough live nodes for the requested replicas.
 	ErrPlacement = errors.New("not enough nodes for placement")
+	// ErrCollision starts the message of a move refused by its volume's failure domain, followed by
+	// ": ". The drain tells that refusal from the other failed preconditions by it (docs/issues/18).
+	ErrCollision = errors.New("failure domain collision")
 	// ErrNotTarget: a call that requires the node to be the volume's target.
 	ErrNotTarget = errors.New("not the volume's target")
 )
+
+// DestinationRefusal starts the message of a move's failed precondition that concerns its
+// destination, whatever the volume. The drain tries that destination for no other chunk of a step;
+// any other failed precondition concerns the volume alone (docs/issues/18, S14).
+const DestinationRefusal = "destination "
 
 var idPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
@@ -304,6 +328,7 @@ func NewVolume(s Spec, placement [][]string) *Volume {
 	v := &Volume{Header: Header{
 		ID: s.ID, SizeBytes: s.SizeBytes, ChunkBytes: s.ChunkBytes,
 		Replicas: s.Replicas, MinISR: s.MinISR, Use: &u,
+		FailureDomain: s.Domain.String(), FailureDomainPolicy: s.Policy.String(),
 	}}
 	for _, p := range placement {
 		v.Chunks = append(v.Chunks, Chunk{Replicas: slices.Clone(p), ISR: sortedSet(p)})
@@ -434,6 +459,68 @@ func (n NodeLoad) domainKey(level FailureDomain) string {
 	}
 }
 
+// label is n's failure-domain label at level, or its id at node. Empty at rack or zone: unknown.
+func (n NodeLoad) label(level FailureDomain) string {
+	switch level {
+	case DomainZone:
+		return n.Zone
+	case DomainRack:
+		return n.Rack
+	default:
+		return n.ID
+	}
+}
+
+// Collision reports the first of staying, a chunk's replicas that a move leaves in place, that
+// shares to's failure domain at level, and that domain's label. Nodes without the label share one
+// domain, as in Place.
+func Collision(level FailureDomain, to NodeLoad, staying []NodeLoad) (with, value string, ok bool) {
+	for _, n := range staying {
+		if n.domainKey(level) == to.domainKey(level) {
+			return n.ID, n.label(level), true
+		}
+	}
+	return "", "", false
+}
+
+// Strict says why a strict volume at level refuses a move to to beside staying; empty if it does
+// not. At rack and zone, a node without the label is in no known domain: it joins no staying
+// replica, and none joins it (docs/issues/18, S5).
+func Strict(level FailureDomain, to NodeLoad, staying []NodeLoad) string {
+	if len(staying) == 0 {
+		return ""
+	}
+	for _, n := range staying {
+		if n.label(level) == "" {
+			return fmt.Sprintf("replica %q has no %s label", n.ID, level)
+		}
+	}
+	if to.label(level) == "" {
+		return fmt.Sprintf("destination %q has no %s label", to.ID, level)
+	}
+	if with, value, ok := Collision(level, to, staying); ok {
+		return fmt.Sprintf("destination %q shares %s %q with replica %q", to.ID, level, value, with)
+	}
+	return ""
+}
+
+// leftOut reports whether Place puts no replica on n: under strict at rack or zone, with two
+// replicas or more, a node without that label.
+func leftOut(n NodeLoad, replicas int, level FailureDomain, policy PlacementPolicy) bool {
+	return policy == PolicyStrict && replicas >= 2 && n.label(level) == ""
+}
+
+// LeftOut is the end of the message of a placement that Place refused because too few nodes have
+// the level's label: how many it left out. Empty for every other outcome.
+func LeftOut(nodes []NodeLoad, replicas int, level FailureDomain, policy PlacementPolicy) string {
+	kept := slices.DeleteFunc(slices.Clone(nodes), func(n NodeLoad) bool { return leftOut(n, replicas, level, policy) })
+	out := len(nodes) - len(kept)
+	if out == 0 || len(nodes) < replicas || distinctDomains(kept, level) >= replicas {
+		return ""
+	}
+	return fmt.Sprintf("; %d nodes without a %s label left out", out, level)
+}
+
 func distinctDomains(nodes []NodeLoad, level FailureDomain) int {
 	seen := map[string]struct{}{}
 	for _, n := range nodes {
@@ -459,11 +546,13 @@ func resolveDomain(nodes []NodeLoad, replicas int, want FailureDomain, policy Pl
 // failure domain at the resolved level (ARCHITECTURE §8.2, §9). It prefers the least loaded
 // eligible nodes, so a volume's chunks spread. If prefer is one of the nodes, every chunk has
 // its first replica there. Under PolicyBestEffort, a short topology falls back rack→node or
-// zone→rack→node.
+// zone→rack→node. Under PolicyStrict at rack or zone, two replicas or more never use a node
+// without that label (docs/issues/18, S5).
 func Place(nodes []NodeLoad, n int, replicas int, prefer string, domain FailureDomain, policy PlacementPolicy) ([][]string, error) {
 	if len(nodes) < replicas {
 		return nil, fmt.Errorf("%w: %d live nodes, %d replicas", ErrPlacement, len(nodes), replicas)
 	}
+	nodes = slices.DeleteFunc(slices.Clone(nodes), func(n NodeLoad) bool { return leftOut(n, replicas, domain, policy) })
 	level, err := resolveDomain(nodes, replicas, domain, policy)
 	if err != nil {
 		return nil, err

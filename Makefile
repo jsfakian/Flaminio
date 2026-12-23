@@ -315,7 +315,7 @@ multi-vol: ## Two distinct verified volumes for at least 10 minutes, then depose
 block-contracts: ## The kernel's view of the block durability contract (#84), on a 1 GiB volume of its own (NODE=a|b|physical node, CONFIRM=yes); then VOL=<run> make vol-delete
 	NODE='$(or $(NODE),a)' CONFIRM='$(CONFIRM)' scripts/checks/block-contracts.sh
 
-.PHONY: data-node-up agent-disks drain-test
+.PHONY: data-node-up agent-disks drain-test domain-drain-test
 data-node-up: ## fl-c, a third data node: VM, overlay, identities, build, disk claimed by the node agent, node
 	$(LAB) data-node-up
 
@@ -324,6 +324,9 @@ agent-disks: ## Every block device of a VM with the claim policy's verdict (VM=c
 
 drain-test: ## Verified writes while fl-b is drained into fl-c; fl-c alone then serves every byte; replicas moved back
 	$(LAB) drain-test
+
+domain-drain-test: ## Drains keep a zone/strict volume's zones, or fail and say why; bestEffort falls back (no other volume may exist)
+	$(LAB) domain-drain-test
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

@@ -305,3 +305,33 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built 2026-12-23 on #90's branch. Differences from the plan: [decisions.md](decisions.md), "Settled at
+implementation". `make domain-drain-test` is written and has not run.
+
+### Review round 1
+
+Range `008ef07..fb2b7fa`; correctness and security. 3 Low (one found by both), 5 Nits:
+
+- **C1 and S1 (Low)** one damaged volume took every destination away from the volumes after it, and healthy
+  volumes were named as blocked: only a refusal that concerns the destination does so now (S14, amended).
+- **C2 (Low)** the rollback text left out that attached volumes can change no ISR.
+- **Nits** fixed: a volume whose chunks are all blocked is no longer shown as waiting for a target (N1); the
+  lab check restores each thing even if another fails (N2, S2); a test that unknown words come before the
+  bound of releases (N3). Left: labels have no length limit (S3); that belongs to `RegisterNode`, and a node
+  can block these drains by its labels in any case (design, "Named, not accepted").
+
+### Review round 2
+
+Range `fb2b7fa..c592a3f`. Security: nothing of Low or worse; 2 Nits, fixed: a test of the first word of the
+other refusal of a destination (S1), and #72's plan names the rule (S2).
+Correctness: 2 Medium, fixed, without a change of runtime code: #72's contract, #18's design and the proto
+comment state the wording that the drain depends on (C1); the capacity refusal and the changed store's
+refusal have tests that fail without the rule (C2). **State: clear.**
+
+### Conformance and local checks, 2026-12-23
+
+Conformance: **PASS** for S1 to S16 at `4cb9bb9`; its document points are fixed. Run and passing: `make lint
+test race contracts hygiene sim`. Still owed: `make domain-drain-test` and `make drain-test` on lab nodes.
