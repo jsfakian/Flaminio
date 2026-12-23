@@ -21,8 +21,8 @@ offline disk/store utilities do not substitute for target admission.
 **Store identity (#90):** a new metadata database starts in identity mode `LEGACY`. Create,
 attach, registration of an opened store, and replica sessions require administrator enrollment
 and `flaminio-meta enroll-store activate`. `FORMAT=1` reformats a disk and writes a new store
-UUID; that new store does not inherit the old UUID's earned membership. Lab checks of this
-issue remain pending. The shared VMs still refuse storage admission under #83; do not invent a
+UUID; that new store does not inherit the old UUID's earned membership. The lab run on the two
+physical servers is in [the report](issues/90/report.md). The shared VMs still refuse storage admission under #83; do not invent a
 physical attestation or a VM bypass. A separately authorized pre-#83 VM reformat would be
 exploratory only and is not production qualification.
 

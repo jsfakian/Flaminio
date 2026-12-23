@@ -115,6 +115,10 @@ selects the profile from the volume's first epoch.
 - **A later move, replacement or role change** closes the old session. The target sends a new
   Hello; there is no in-place grant extension. `BeginResync` on a session opened before that
   change is refused.
+- **A Hello whose grant changed meanwhile** (`grant_changed`: the volume's membership moved while
+  the replica read the grant, which the target's own next change does) is sent again at once, at
+  most 4 times until a session opens. Any other refusal waits for the request timeout, which
+  fails the member.
 - **Before accepting a Hello reply**, the target validates the complete `FencedIdentity`
   report: the actual store UUID and generation match the session, sorted unique in-range chunk
   IDs, every captured required chunk present, bounded counts and checked ordered nonoverlapping

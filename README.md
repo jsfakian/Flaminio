@@ -18,9 +18,9 @@ and you restore from an encrypted, immutable backup.
 > defects, validation evidence and unsupported environments. Historical results are in the
 > [MVP plan](docs/mvp-plan.md), [lab guide](docs/lab.md) and [benchmarks](docs/benchmarks/).
 > Current replicated-node admission requires the qualified physical clock profile below;
-> the historical VM results do not qualify that profile or authorize a VM bypass. #90 lab
-> checks remain pending: the shared VMs refuse storage admission, and no physical
-> store-replacement campaign has been run.
+> the historical VM results do not qualify that profile or authorize a VM bypass. Store
+> replacement and enrollment were checked once on two physical servers
+> ([report](docs/issues/90/report.md)); the shared VMs refuse storage admission.
 >
 > **Phase 1 under way** ([plan](docs/phase1-plan.md)). The failover and consistency rules
 > (in-sync replica sets, epoch fencing, replica-confirmed leases, reconciliation after

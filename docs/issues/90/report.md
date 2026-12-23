@@ -356,6 +356,39 @@ simulator, seed 18204): it now asks until it learns the outcome. 40,000 seeds pa
 The reviewer's six sequences were run again on the fixed code. The fixes of this round have not been
 reviewed.
 
+## Lab run
+
+2026-12-23, on `rhythm` and `rhythm-backup` (qualified physical clock), at `9c815e4`. A temporary
+etcd and metadata service on fl-a (one member each) kept the shared database out of it. Devices:
+a 40 GiB image on `rhythm`, `/dev/ssd/flaminio-data` on `rhythm-backup`, both formatted for the run.
+
+| Check | Result |
+|---|---|
+| Upgrade: 2 GiB written by the previous release (`43c0d99`'s service and daemon), then enrolled with profiles 0 and 3 | 11 items bound and verified; activated. Create and attach refused before activation, and so was an activation with a wrong digest. Nodes started early registered by themselves after it |
+| First-epoch-0 volume through the service, daemon, CSI node code and `ublk` | Old data intact; three rounds of stage, publish, write, read, unpublish, unstage; no device left |
+| Lost disk: `/dev/ssd/flaminio-data` erased with writes before, during and after the outage | A blank disk is refused without `--format`; the new store registers as generation 2; 40 chunks rebuilt under load |
+| Each rebuilt disk read alone, the other node stopped | Every byte of both volumes as written |
+| Deletion of both volumes | Confirmed by both nodes within 15 s; 0 clusters used after a restart |
+
+Limits of the run: the first-epoch-0 volume was made by removing its first epoch (and the fields
+newer than it) from the record after the previous release had written the data; the disks do not hold
+that number. The CSI node code ran as a test process with canned Kubernetes API answers, not as a pod.
+No node was powered off, and the metadata service had one instance.
+
+**Found and fixed: LAB-1 (Medium), slow rebuild with redundancy lost again and again.** A role change
+opens a new session, and the next chunk's replacement often changed the membership while that session's
+grant was read. The refusal then waited 3 s for the request timeout, which failed the healthy node: all
+chunks rebuilt so far left the ISR and rejoined. Data stayed correct. The Hello is now sent again at once
+(`grant_changed`); tests `a_changed_grant_is_asked_for_again_at_once` and
+`a_remote_changed_grant_does_not_wait_for_the_timeout`. With the fix the other disk was replaced the same
+way: 7 such refusals, no timeout after any of them, no rebuilt chunk dropped, 111 s against about 165 s.
+The fix has not been reviewed.
+
+**Open:** with both volumes rebuilding at once under writes over 1 GbE, the copy of one timed out 4 times
+before its first chunk joined, then went on. Copies in flight are bounded for each volume, not for each
+link (§7, "Bulk work is bounded"), which would explain it; not confirmed. Released copies on a store that
+is gone stay listed, as decided (#13).
+
 ## Conformance
 
 Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:
