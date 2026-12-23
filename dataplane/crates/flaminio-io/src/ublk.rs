@@ -685,6 +685,8 @@ pub(crate) enum Control {
         reply: mpsc::Sender<String>,
         deadline: Instant,
     },
+    /// Start a maintenance target, without a device (docs/issues/17).
+    Maintain(crate::runtime::Start),
     /// Serve a read-only frontend over a live attachment (issue #79): no metadata phase.
     AttachReadonly {
         frontend: Arc<Frontend>,
@@ -752,15 +754,17 @@ pub(crate) fn serve_node(
     let node = Arc::new(Node::new(engine, runtime.clone(), efd));
     let access = node.clone() as Arc<dyn crate::runtime::EngineAccess>;
     let _ = runtime.access.set(Arc::downgrade(&access));
+    let key = flaminio_net::token::TokenKey::from_pem(
+        &std::fs::read_to_string(c.pki.join("token.pub")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     let clock = crate::control::ClockControl {
         domain: runtime.clock.clone(),
         nonce,
-        key: flaminio_net::token::TokenKey::from_pem(
-            &std::fs::read_to_string(c.pki.join("token.pub")).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?,
+        key: key.clone(),
     };
     let (ctl_tx, ctl_rx) = mpsc::channel();
+    runtime.serve_maintenance(c.max_maintenance, ctl_tx.clone());
     node.clone()
         .engine_thread(inputs)
         .map_err(|e| format!("engine thread: {e}"))?;
@@ -795,7 +799,7 @@ pub(crate) fn serve_node(
                             reply,
                             deadline,
                         ),
-                        attach @ Control::Attach { .. } => {
+                        attach @ (Control::Attach { .. } | Control::Maintain(_)) => {
                             if attach_tx.send(attach).is_err() {
                                 break;
                             }
@@ -805,12 +809,19 @@ pub(crate) fn serve_node(
             })
             .map_err(|e| format!("control route thread: {e}"))?;
     }
-    while let Ok(Control::Attach {
-        mut reservation,
-        reply,
-        deadline,
-    }) = attach_rx.recv()
-    {
+    while let Ok(control) = attach_rx.recv() {
+        let (mut reservation, reply, deadline) = match control {
+            Control::Attach {
+                reservation,
+                reply,
+                deadline,
+            } => (reservation, reply, deadline),
+            Control::Maintain(start) => {
+                runtime.start_maintenance(start, &key, &nonce, &mut marks);
+                continue;
+            }
+            Control::AttachReadonly { .. } => break, // the route thread serves these
+        };
         let entry = reservation.entry.clone();
         let Some(steps_by) = begin_attachment(&mut reservation, &reply, deadline) else {
             continue; // the unbegun guard releases its starting slot

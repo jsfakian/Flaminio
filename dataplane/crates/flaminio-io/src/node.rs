@@ -80,6 +80,8 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --id N               floor for monotone ublk ids (default: above all present/recorded ids)
       --max-volumes N      attached/starting/stopping devices, 1 to 16 (default 8). Each costs
                           depth × --io-buf per queue (64 MiB by default), virtual until touched
+      --max-maintenance N  maintenance targets at a time (default 2; 0: none): a drain's moves
+                          of volumes that no client holds, without a device
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
       --enroll-operation UUID
                            maintenance: observe the opened store for this enrollment and exit.
@@ -108,6 +110,7 @@ pub(crate) struct NodeConfig {
     pub io_buf: u32,
     pub id: i32,
     pub max_volumes: usize,
+    pub max_maintenance: usize,
     pub control: PathBuf,
     pub zero_copy: bool,
     pub no_verify: bool,
@@ -145,6 +148,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         io_buf: 512 << 10,
         id: -1,
         max_volumes: 8,
+        max_maintenance: 2,
         control: PathBuf::from("/run/flaminio/node.sock"),
         zero_copy: false,
         no_verify: false,
@@ -188,6 +192,9 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
             }
             "--id" => c.id = value()?.parse().map_err(|_| "invalid --id")?,
             "--max-volumes" => c.max_volumes = value()?.parse().map_err(|_| "invalid --max-volumes")?,
+            "--max-maintenance" => {
+                c.max_maintenance = value()?.parse().map_err(|_| "invalid --max-maintenance")?
+            }
             "--control" => c.control = value()?.into(),
             "--zero-copy" => c.zero_copy = true,
             "--no-verify" => c.no_verify = true,
@@ -380,8 +387,12 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         timing: Timing::default(),
         max_io: 256,
         heartbeat: Some(Duration::from_secs(3)),
-        // Until the node starts them (docs/issues/17, unit 6).
-        max_maintenance: 0,
+        // Without the Linux driver, nothing answers a start.
+        max_maintenance: if cfg!(target_os = "linux") {
+            c.max_maintenance
+        } else {
+            0
+        },
     };
     let mut engine = Engine::new(
         cfg,
@@ -619,6 +630,20 @@ mod tests {
         for limit in ["0", "17", "18446744073709551616"] {
             assert!(parse(&args(&["--max-volumes", limit])).is_err());
         }
+    }
+
+    #[test]
+    fn maintenance_limit_is_two_unless_given() {
+        assert_eq!(parse(&args(&[])).unwrap().max_maintenance, 2);
+        for limit in [0, 1, 7] {
+            let c = parse(&args(&["--max-maintenance", &limit.to_string()])).unwrap();
+            assert_eq!((c.max_maintenance, c.max_volumes), (limit, 8));
+        }
+        for limit in ["", "-1", "two", "18446744073709551616"] {
+            let e = parse(&args(&["--max-maintenance", limit])).err().unwrap();
+            assert_eq!(e, "invalid --max-maintenance");
+        }
+        assert!(parse(&args(&["--max-maintenance"])).is_err());
     }
 
     #[test]

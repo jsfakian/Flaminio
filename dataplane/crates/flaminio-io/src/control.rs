@@ -8,11 +8,15 @@
 //! attach-readonly VOLUME BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY ->  ok /dev/ublkbM
 //! readonly-device-info VOLUME MAJ:MIN  ->  ok VOLUME running BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | ok none
 //! detach-readonly VOLUME BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ  ->  ok detached | ok absent
+//! maintenance                  ->  ok limit N [VOLUME STATE EPOCH ...]
+//! maintenance end VOLUME       ->  ok   (or: error ...)
 //! ```
 //!
 //! A read-only device (issue #79) is a second, read-only ublk device over a live writable
 //! attachment, named by that attachment's whole identity and the publication's key; it mints no
 //! token, makes no metadata round trip and advances no epoch or generation.
+//!
+//! A maintenance target (docs/issues/17) has no device: only the `maintenance` commands show it.
 //!
 //! The socket is root-only (mode 0600): an attach hands out the volume. This is what the CSI
 //! node plugin will drive.
@@ -179,8 +183,10 @@ pub(crate) fn serve(
         ["device-info", volume] => runtime.device_info(volume),
         ["device-info-v2", volume] => runtime.device_info_v2(volume),
         ["list"] => runtime.list(),
+        ["maintenance"] => runtime.maintenance_status(),
+        ["maintenance", "end", volume] => runtime.maintenance_end(volume),
         [command, volume, ..] if ["attach", "detach", "detach-device", "detach-device-v2", "delete", "status", "device-info", "device-info-v2", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
-        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | detach-device-v2 VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH LID MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | device-info-v2 VOLUME | list | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attachment-status-v2 VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
+        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | detach-device-v2 VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH LID MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | device-info-v2 VOLUME | list | maintenance [end VOLUME] | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attachment-status-v2 VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
     }
     };
     // The local profile's cap includes the newline. Valid replies are much shorter;
@@ -285,11 +291,8 @@ fn attach(
     authority: AttachmentAuthority,
     limit: Duration,
 ) -> String {
-    let reservation = match if authority.operation().is_none() {
-        runtime.reserve(volume, proof)
-    } else {
-        runtime.reserve_authorized(volume, proof, authority)
-    } {
+    let deadline = Instant::now() + limit;
+    let reservation = match runtime.reserve_within(volume, proof, authority, limit) {
         Ok(reservation) => reservation,
         Err(e) => return format!("error: {e}"),
     };
@@ -298,14 +301,14 @@ fn attach(
         .send(Control::Attach {
             reservation,
             reply,
-            deadline: Instant::now() + limit,
+            deadline,
         })
         .is_err()
     {
         return format!("error: {volume}: the node is shutting down");
     }
     (runtime.wake)();
-    match answer.recv_timeout(limit) {
+    match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(a) => a,
         // The request carries this deadline. Not begun yet, it never will be; begun, its steps
         // have ended by now, but starting the device, which is not bounded, may still bring
