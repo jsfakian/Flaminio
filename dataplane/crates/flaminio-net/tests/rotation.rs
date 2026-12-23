@@ -725,7 +725,12 @@ fn text_around_the_certificates_is_allowed() {
     std::fs::write(&files.cert, text + "after").unwrap();
     assert_eq!(pair.reload(SystemTime::now()), []);
     assert_eq!(pair.reload(SystemTime::now()).len(), 1);
-    files.pair().unwrap();
+    let started = files.pair().unwrap();
+    // It says so once, and keeps the pair.
+    let said: Vec<usize> = (0..3)
+        .map(|_| started.reload(SystemTime::now()).len())
+        .collect();
+    assert_eq!(said.iter().sum::<usize>(), 1, "{said:?}");
 }
 
 /// A clock that ran far ahead and is corrected does not silence the warnings due later.

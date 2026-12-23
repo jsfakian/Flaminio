@@ -384,14 +384,7 @@ func TestStartWithoutPair(t *testing.T) {
 		"no key":         func(t *testing.T, f Files) { put(t, f.Key, nil) },
 		"no CA":          func(t *testing.T, f Files) { put(t, f.CA, nil) },
 		"empty CA":       func(t *testing.T, f Files) { put(t, f.CA, []byte{}) },
-		"chain cut": func(t *testing.T, f Files) {
-			b, err := os.ReadFile(f.Cert)
-			if err != nil {
-				t.Fatal(err)
-			}
-			put(t, f.Cert, append(b, ca.CertPEM()[:100]...))
-		},
-		"mismatch": func(t *testing.T, f Files) { put(t, f.Key, fresh(t, ca, ioID).key) },
+		"mismatch":       func(t *testing.T, f Files) { put(t, f.Key, fresh(t, ca, ioID).key) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := installed(t, ca, fresh(t, ca, ioID))
@@ -562,6 +555,30 @@ func TestChainWithText(t *testing.T) {
 		t.Fatal("refused a whole chain")
 	}
 	watch(t, f)
+}
+
+// A start takes a pair whose chain is cut short, as it always did (S7), and then says so once.
+func TestStartWithCutChain(t *testing.T) {
+	ca := newTestCA(t)
+	first := fresh(t, ca, ioID)
+	first.cert = append(first.cert, ca.CertPEM()[:100]...)
+	f := installed(t, ca, first)
+	lines := logLines(t)
+	p := watch(t, f)
+	for range 3 {
+		p.Reload(time.Now())
+	}
+	got := lines()
+	if len(got) != 2 || got[0]["msg"] != "certificate picked up" || got[1]["msg"] != "certificate refused" ||
+		got[1]["reason"] != f.Cert+" is cut short" {
+		t.Fatalf("logged %v", got)
+	}
+	next := fresh(t, ca, ioID)
+	f.install(t, next)
+	p.Reload(time.Now())
+	if p.current.Load().Leaf.SerialNumber.Cmp(next.serial) != 0 {
+		t.Fatal("the whole pair was not taken")
+	}
 }
 
 // logLines captures what slog says; its function returns the lines since its last call.

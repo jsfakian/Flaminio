@@ -366,12 +366,13 @@ impl Pair {
         let again = found == w.last;
         w.last = found.clone();
         // The reason to refuse what was found, and whether to report it already.
-        let refusal = if found == w.in_use {
+        let refusal = if found == w.in_use && !matches!(pair, Ok(Loaded { whole: false, .. })) {
             None
         } else {
             match pair {
                 // A read between the renewer's two renames finds one file of each pair.
                 Err(e) => Some((e.to_string(), again)),
+                // The pair in use since the start may be such a one: it is said, and kept.
                 Ok(Loaded { whole: false, .. }) => {
                     Some((format!("{} is cut short", self.files.cert.display()), again))
                 }

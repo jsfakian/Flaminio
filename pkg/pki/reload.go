@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -49,7 +50,11 @@ type refusal struct {
 	reason   string
 }
 
-// readPair reads the certificate and the key, which must be whole and match.
+// errCutShort is a certificate file whose last block is not whole. Its leaf and key are usable.
+var errCutShort = errors.New("is cut short")
+
+// readPair reads the certificate and the key, which must be whole and match. With errCutShort the
+// pair is returned too: a start takes it, as X509KeyPair does (S7).
 func (f Files) readPair() (pair tls.Certificate, c contents, err error) {
 	cert, certErr := os.ReadFile(f.Cert)
 	if certErr == nil {
@@ -78,7 +83,7 @@ func (f Files) readPair() (pair tls.Certificate, c contents, err error) {
 		blocks++
 	}
 	if blocks != bytes.Count(cert, []byte("-----BEGIN ")) || len(bytes.TrimSpace(rest)) != 0 {
-		return pair, c, fmt.Errorf("%s is cut short", f.Cert)
+		return pair, c, fmt.Errorf("%s %w", f.Cert, errCutShort)
 	}
 	return pair, c, nil
 }
@@ -87,7 +92,7 @@ func (f Files) readPair() (pair tls.Certificate, c contents, err error) {
 // until ctx ends. use names the pair in the logs.
 func (f Files) Watch(ctx context.Context, use string) (*Pair, error) {
 	loaded, c, err := f.readPair()
-	if err != nil {
+	if err != nil && !errors.Is(err, errCutShort) {
 		return nil, err
 	}
 	pool, err := f.loadCA()
@@ -123,11 +128,11 @@ func (p *Pair) Reload(now time.Time) {
 	again := c == p.last
 	p.last = c
 	switch {
-	case c == p.inUse:
+	case c == p.inUse && err == nil:
 		p.logged = refusal{}
 	case err != nil:
 		// A renewer replaces one file after the other: one of each is refused, but logged only
-		// when it stays.
+		// when it stays. A pair in use since the start may be cut short: it is said, and kept.
 		if again {
 			p.refuse(c, err.Error())
 		}

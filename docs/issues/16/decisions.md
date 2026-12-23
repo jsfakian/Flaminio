@@ -398,3 +398,7 @@ unchanged. Where the design's mechanics name code that changed since, these win 
     needs (`--client` only for `io`, say) is picked up, and its handshakes then fail at the peers. S4's list of
     unusable pairs does not have it; it can only make handshakes fail, never succeed (the invariant), and the next
     good pair ends it (S5).
+13. **A certificate file cut short after its leaf** (code review R1-C3, R1-C4) is refused by a reload, in Go and in
+    Rust: non-blank bytes after the last whole PEM block count as a cut. A start takes what it took before (S7, "no
+    new check"), and then logs `certificate refused`, `<cert> is cut short`, once. A block that is cut makes a
+    Rust process not start, as before; Go's `X509KeyPair` ignores it.
