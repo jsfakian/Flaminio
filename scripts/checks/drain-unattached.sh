@@ -102,12 +102,16 @@ find_pod_volume() {
     v=$(kubectl_lab get pvc -n flaminio-test data-data-0 -o jsonpath='{.spec.volumeName}') && valid_id "$v" && pod_volume=$v
 }
 
-# No pod uses pod_volume, and Kubernetes has it attached nowhere.
-pod_stopped() {
-    local out
-    out=$(kubectl_lab get pod -n flaminio-test data-0 --ignore-not-found -o name) && [[ -z $out ]] || return 1
-    out=$(kubectl_lab get volumeattachment -o jsonpath='{.items[*].spec.source.persistentVolumeName}') &&
-        [[ " $out " != *" $pod_volume "* ]]
+# The pod is Ready, and not one that is ending.
+pod_ready() {
+    kubectl_lab get pod -n flaminio-test data-0 -o json |
+        jq -e '.metadata.deletionTimestamp == null and any(.status.conditions[]?; .type == "Ready" and .status == "True")'
+}
+
+# The pod holds its volume, started again if it was scaled to 0.
+hold_pod_volume() {
+    kubectl_lab scale statefulset -n flaminio-test data --replicas=1 >/dev/null
+    wait_for "the pod to hold $pod_volume" 300 pod_ready
 }
 
 delete_namespace() { kubectl_lab delete namespace flaminio-test --ignore-not-found --wait=true --timeout=180s >/dev/null; }
@@ -134,8 +138,10 @@ try() {
     return "$rc"
 }
 
-# On a failure only. The moves back run under a client's attach on fl-a: maintenance targets, which
-# this check is about, may be what failed. Whatever fails, each deletion is still tried.
+# On a failure only. The moves back run while a client holds each volume: maintenance targets, which
+# this check is about, may be what failed. For the volumes in made that is an attach on fl-a. For the
+# pod's it is the pod: the service refuses vol attach, which is for raw volumes, on its filesystem.
+# Whatever fails, each deletion is still tried.
 restore() {
     local v vm rc attach=() left=()
     trap '' HUP INT TERM
@@ -148,13 +154,13 @@ restore() {
     try "start $VM_C's node by hand" ensure_node_c
     try "not every node is alive" wait_for "the three nodes to be alive" 60 all_alive
     if ((pod == 1)); then
-        kubectl_lab scale statefulset -n flaminio-test data --replicas=0 >/dev/null 2>&1
         [[ -n $pod_volume ]] || find_pod_volume 2>/dev/null
         if [[ -n $pod_volume ]]; then
-            # An attach under a pod that still runs would take its device away.
-            try "the pod may still use $pod_volume: not attached on $VM_A" wait_for "the pod to let go of $pod_volume" 180 pod_stopped
+            try "the pod does not hold $pod_volume: its replicas may stay on $VM_C" hold_pod_volume
             rc=$?
-            ((rc != 0)) || attach+=("$pod_volume")
+            # Then only a maintenance target can move it, if they still work. No other volume is left
+            # to move: the steps before the pod's deleted theirs.
+            ((rc == 0)) || drain_limit=2m
         fi
     fi
     for v in "${made[@]}"; do absent "$v" || attach+=("$v"); done
@@ -163,6 +169,8 @@ restore() {
         VOL=$v try "$v is not attached on $VM_A: its replicas may stay on $VM_C" cmd_vol attach a >/dev/null
     done
     try "not every replica moved off $VM_C" move_back
+    [[ -z $pod_volume ]] ||
+        VOL=$pod_volume try "$VM_C still has released copies of $pod_volume" wait_for "$VM_C to delete its released copies of $pod_volume" 120 released
     for v in "${attach[@]}"; do
         VOL=$v try "$VM_C still has released copies of $v" wait_for "$VM_C to delete its released copies of $v" 120 released
         (VOL=$v cmd_vol detach a) >/dev/null 2>&1
@@ -362,7 +370,7 @@ pod_under_maintenance() {
     wait_for "the pod's volume" 300 find_pod_volume
     v=$pod_volume
     log "the pod's volume is $v"
-    wait_data_pod 300
+    wait_for "the pod to be Ready" 300 pod_ready
     [[ $(data_pod_says) == "created on "* ]] || die "unexpected first start of the pod: $(data_pod_says)"
     # More to move than the pod checks, so that it starts before the moves end.
     kubectl_lab exec -n flaminio-test data-0 -- sh -c 'head -c 3221225472 /dev/urandom >/data/fill && sync'
@@ -379,7 +387,7 @@ pod_under_maintenance() {
         requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [
             {matchFields: [{key: "metadata.name", operator: "In", values: [$n]}]}]}}}}}}}')
     kubectl_lab patch statefulset -n flaminio-test data --type=merge -p "$patch" >/dev/null
-    wait_data_pod 300
+    wait_for "the pod to be Ready" 300 pod_ready
     [[ $(data_pod_says) == "verified on $busy" ]] || die "the pod on a volume under maintenance on $busy: $(data_pod_says)"
     end_drain "$v"
     says "$v" "in use on $busy" || die "the moves ended before the pod held $v, so nothing was shown: run again"

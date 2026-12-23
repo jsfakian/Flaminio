@@ -38,6 +38,8 @@ ln -s "$scripts/guest" "$t/repo/scripts/guest"
 #   fail-delete=N       volume -N cannot be deleted
 #   stay                fl-c never gives the pod's volume back
 #   late                the pod holds its volume too late
+#   no-pvc              the pod's volume is never provisioned
+#   no-restart          the pod, once stopped, does not become Ready again
 #   old-epoch           no target after the crash
 cat >"$t/repo/scripts/lab.sh" <<'LAB'
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -91,6 +93,8 @@ cmd_node() { rec "node $* FORMAT=$FORMAT"; [[ $1 != down ]] || touch "$STATE/dow
 cmd_vol() {
     local vm=fl-${2#fl-}
     rec "vol $1 $vm $VOL"
+    # It names no use profile, which means raw: refused on the pod's filesystem.
+    [[ $1 != attach || $VOL != pvc-* ]] || { echo "incompatible permanent use" >&2; return 1; }
     case $1 in
         attach) [[ -e $STATE/at/$VOL && ! -e $STATE/down/$vm ]] && echo "$vm" >"$STATE/held/$VOL" ;;
         detach) [[ ! -e $STATE/held/$VOL || $(cat "$STATE/held/$VOL") != "$vm" ]] || rm "$STATE/held/$VOL" ;;
@@ -119,12 +123,16 @@ delete_volume() {
 }
 cmd_drain_test() { rec "drain-test $VOL"; echo fl-a >"$STATE/held/$VOL"; echo "   0s fl-b: 4 chunk replicas left, 4 moving; $VOL: in use on fl-a" >&2; }
 csi_test_manifest() { echo "manifest $*"; }
-kubectl_apply() { cat >/dev/null; rec "apply"; echo fl-b >"$STATE/at/pvc-1"; echo fl-a >"$STATE/held/pvc-1"; touch "$STATE/pod"; }
-wait_data_pod() { :; }
+kubectl_apply() { cat >/dev/null; rec "apply"; [[ ! -e $STATE/no-pvc ]] || return 0; echo fl-b >"$STATE/at/pvc-1"; echo fl-a >"$STATE/held/pvc-1"; touch "$STATE/pod"; }
 data_pod_says() { if [[ -e $STATE/scaled ]]; then echo "verified on fl-a"; else echo "created on fl-a"; fi; }
 scaled() {
     echo "$1" >"$STATE/scaled"
-    if [[ $1 == 0 ]]; then rm -f "$STATE/pod" "$STATE/held/pvc-1"; else touch "$STATE/pod"; echo fl-a >"$STATE/held/pvc-1"; fi
+    if [[ $1 == 0 ]]; then
+        rm -f "$STATE/pod" "$STATE/held/pvc-1"
+    else
+        touch "$STATE/pod"
+        [[ -e $STATE/no-restart ]] || echo fl-a >"$STATE/held/pvc-1"
+    fi
 }
 # found_or_not NAME ARGS...: kubectl's answer for NAME, if there is one (empty: none).
 found_or_not() { if [[ -n $1 ]]; then echo "$1"; else [[ " $* " == *" --ignore-not-found "* ]]; fi; }
@@ -134,8 +142,10 @@ kubectl_lab() {
         "get daemonset") found_or_not "$([[ ! -e $STATE/csi ]] || echo daemonset/flaminio-csi-node)" "$@" ;;
         "get namespace") found_or_not "$([[ ! -e $STATE/namespace ]] || echo namespace/flaminio-test)" "$@" ;;
         "create namespace") rec "create namespace $3"; [[ ! -e $STATE/namespace && ! -e $STATE/late-namespace ]] && touch "$STATE/namespace" ;;
-        "get pod") found_or_not "$([[ ! -e $STATE/pod ]] || echo pod/data-0)" "$@" ;;
-        "get volumeattachment") [[ ! -e $STATE/pod ]] || echo -n pvc-1 ;;
+        "get pod")
+            [[ -e $STATE/pod ]] && jq -cn --arg r "$([[ -e $STATE/held/pvc-1 ]] && echo True || echo False)" \
+                '{metadata: {name: "data-0"}, status: {conditions: [{type: "Ready", status: $r}]}}'
+            ;;
         "get pvc") [[ -e $STATE/at/pvc-1 ]] && echo pvc-1 ;;
         "exec -n") [[ ! -e $STATE/fail-fill ]] ;;
         "scale statefulset") rec "scale ${*: -1}"; scaled "$(sed 's/.*=//' <<<"${*: -1}")" ;;
@@ -348,15 +358,32 @@ said "cannot create the namespace"
 uncalled "apply|delete namespace"
 restored
 check "a pod step that fails before its drain" 1 csi fail-fill
-in_order "^scale --replicas=0" "^vol attach fl-a pvc-1$" "^delete namespace"
+in_order "^apply$" "^scale --replicas=1$" "^metactl drain fl-c" "^delete namespace"
+uncalled "^scale --replicas=0|^vol .* pvc-1$"
 restored
+check "a pod whose volume is never provisioned" 1 csi no-pvc
+said "waiting for the pod's volume"
+uncalled "^scale"
+called "^delete namespace"
+restored
+check "a pod step that fails, and maintenance targets that start no more" 1 csi fail-drain.3 stall
+in_order "^scale --replicas=0$" "^ensure_nodes" "^scale --replicas=1$" "^metactl drain fl-c" "^delete namespace"
+uncalled "^vol .* pvc-1$"
+restored
+check "the same, and a pod that does not start again" 1 csi fail-drain.3 stall no-restart
+said "timed out after 300s waiting for the pod to hold pvc-1"
+in_order "^scale --replicas=1$" "^metactl drain fl-c 2m$" "^metactl undrain fl-c$"
+in_order "^scale --replicas=1$" "^metactl drain fl-c 2m$" "^delete namespace"
+said "scripts/lab.sh vol-confirm pvc-1 fl-c"
+uncalled "^vol .* pvc-1$"
 check "a pod whose maintenance target never starts" 1 csi asked-only.3
 said "waited 120 s, before a maintenance target of pvc-1 ran"
 uncalled "^patch"
 restored
 check "a pod that holds its volume too late" 1 csi late
 said "nothing was shown: run again"
-in_order "^patch" "^scale --replicas=0" "^vol attach fl-a pvc-1$" "^metactl drain fl-c" "^vol detach fl-a pvc-1$" "^delete namespace"
+in_order "^patch" "^metactl drain fl-c" "^delete namespace"
+uncalled "^vol .* pvc-1$"
 restored
 check "a pod step that fails, its volume staying on fl-c" 1 csi stay
 said "scripts/lab.sh vol-confirm pvc-1 fl-c"

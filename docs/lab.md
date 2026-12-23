@@ -515,7 +515,8 @@ volume exists, if fl-a, fl-b or fl-c is draining, or if another data node could 
 It formats nothing. Its own drains have a time limit that grows with `SIZE`, under 30 minutes. However
 it ends, it stops its drain, undrains fl-b and fl-c, starts the nodes again and deletes the volumes it
 made, `du17-…`, its pod's namespace and volume, and only those. After a failure it first moves their
-replicas off fl-c, attached on fl-a, so that no maintenance target is needed. What it cannot restore it
+replicas off fl-c while a client holds them, so that no maintenance target is needed: its own volumes
+attached on fl-a, the pod's by the pod, started again if it was stopped. What it cannot restore it
 names, with the `vol-confirm` command if the pod's volume stays pending for fl-c. The drains' progress
 is in `.lab/drain-unattached/`.
 
