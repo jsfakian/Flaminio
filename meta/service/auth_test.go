@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
@@ -27,11 +28,17 @@ const td = "lab"
 
 func writeIdentity(t *testing.T, ca *pki.CA, dir, name, id string, usage pki.Usage) pki.Files {
 	t.Helper()
+	return writeIdentityFor(t, ca, dir, name, id, usage, time.Hour)
+}
+
+// writeIdentityFor is writeIdentity with another validity: a negative one has expired.
+func writeIdentityFor(t *testing.T, ca *pki.CA, dir, name, id string, usage pki.Usage, validity time.Duration) pki.Files {
+	t.Helper()
 	key, csr, err := pki.NewKeyAndCSR()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, err := ca.Sign(csr, pki.Request{ID: id, IPs: []net.IP{net.IPv4(127, 0, 0, 1)}, Validity: time.Hour, Usage: usage})
+	cert, err := ca.Sign(csr, pki.Request{ID: id, IPs: []net.IP{net.IPv4(127, 0, 0, 1)}, Validity: validity, Usage: usage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,4 +469,105 @@ func TestAuthorization(t *testing.T) {
 	stranger.CA = server.CA
 	_, err = connect(stranger).ListNodes(ctx, &metav1.ListNodesRequest{})
 	expect("certificate from another CA", err, codes.Unavailable)
+}
+
+// TestAuthorizationAcrossRenewal checks the caller rules across a renewal of the server's
+// certificate and then of the callers' (docs/issues/16 S1, S2, S5, S6).
+func TestAuthorizationAcrossRenewal(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := pki.NewCA("test", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := func(f pki.Files) *pki.Pair {
+		p, err := f.Watch(t.Context(), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	serverID, adminID, nodeID := pki.NodeID(td, "fl-a", "meta"), pki.AdminID(td, "ops"), pki.NodeID(td, "fl-a", "io")
+	server := watch(writeIdentity(t, ca, dir, "server", serverID, pki.Server))
+	svc := newTestService(t, kv.NewMem(nil), Options{TrustDomain: td})
+	callerSerial := ""
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(server.ServerConfig())), grpc.ChainUnaryInterceptor(
+		func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			p, _ := peer.FromContext(ctx)
+			callerSerial = p.AuthInfo.(credentials.TLSInfo).State.PeerCertificates[0].SerialNumber.String()
+			return h(ctx, req)
+		}, svc.Authorize))
+	metav1.RegisterMetadataServiceServer(srv, svc)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+	connect := func(p *pki.Pair) *grpc.ClientConn {
+		conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(p.ClientConfig())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// rules makes one call only an administrator may make, as an administrator and as a node,
+	// and returns the serials that the node's connection shows.
+	rules := func(what string, admin, node *grpc.ClientConn) (caller, server string) {
+		t.Helper()
+		if _, err := metav1.NewMetadataServiceClient(admin).DrainNode(ctx, &metav1.DrainNodeRequest{Node: "fl-a"}); code(err) != codes.NotFound && err != nil {
+			t.Fatalf("%s: administrator: %v", what, err)
+		}
+		var p peer.Peer
+		if _, err := metav1.NewMetadataServiceClient(node).DrainNode(ctx, &metav1.DrainNodeRequest{Node: "fl-a"}, grpc.Peer(&p)); code(err) != codes.PermissionDenied {
+			t.Fatalf("%s: node: %v", what, err)
+		}
+		return callerSerial, p.AuthInfo.(credentials.TLSInfo).State.PeerCertificates[0].SerialNumber.String()
+	}
+	adminPair := watch(writeIdentity(t, ca, dir, "admin", adminID, pki.Client))
+	nodePair := watch(writeIdentity(t, ca, dir, "node", nodeID, pki.Client))
+	admin, node := connect(adminPair), connect(nodePair)
+	caller0, server0 := rules("at the start", admin, node)
+
+	writeIdentity(t, ca, dir, "server", serverID, pki.Server)
+	server.Reload(time.Now())
+	if c, s := rules("open connections, the server renewed", admin, node); c != caller0 || s != server0 {
+		t.Fatal("a renewal of the server replaced an open connection")
+	}
+	caller1, server1 := rules("the server renewed", connect(adminPair), connect(nodePair))
+	if caller1 != caller0 || server1 == server0 {
+		t.Fatalf("after the server's renewal: caller %s then %s, server %s then %s", caller0, caller1, server0, server1)
+	}
+
+	writeIdentity(t, ca, dir, "admin", adminID, pki.Client)
+	writeIdentity(t, ca, dir, "node", nodeID, pki.Client)
+	adminPair.Reload(time.Now())
+	nodePair.Reload(time.Now())
+	caller2, server2 := rules("the callers renewed", connect(adminPair), connect(nodePair))
+	if caller2 == caller1 || server2 != server1 {
+		t.Fatalf("after the callers' renewal: caller %s then %s, server %s then %s", caller1, caller2, server1, server2)
+	}
+
+	// An expired caller is refused, and answered on the same ClientConn once it is renewed.
+	latePair := watch(writeIdentityFor(t, ca, dir, "late", adminID, pki.Client, -time.Minute))
+	late := connect(latePair)
+	if _, err := metav1.NewMetadataServiceClient(late).ListNodes(ctx, &metav1.ListNodesRequest{}); code(err) != codes.Unavailable {
+		t.Fatalf("expired caller: %v", err)
+	}
+	writeIdentity(t, ca, dir, "late", adminID, pki.Client)
+	latePair.Reload(time.Now())
+	// The renewed pair is there for the next connection: do not wait for the backoff.
+	late.ResetConnectBackoff()
+	for {
+		_, err := metav1.NewMetadataServiceClient(late).ListNodes(ctx, &metav1.ListNodesRequest{}, grpc.WaitForReady(true))
+		if err == nil {
+			break
+		}
+		// One attempt with the expired pair may still be under way.
+		if code(err) != codes.Unavailable {
+			t.Fatalf("renewed caller: %v", err)
+		}
+	}
 }

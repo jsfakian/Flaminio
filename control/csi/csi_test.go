@@ -6,12 +6,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -20,6 +26,7 @@ import (
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
+	"github.com/flaminio/flaminio/pkg/pki"
 )
 
 func activateIdentity(t *testing.T, store kv.KV) {
@@ -365,5 +372,113 @@ func TestGeometryInvalidParametersMakeNoRPC(t *testing.T) {
 		if status.Code(e) != codes.InvalidArgument || f.creates+f.checks+f.gets != 0 {
 			t.Fatalf("invalid parameters %v reached metadata: %v %+v", p, e, f)
 		}
+	}
+}
+
+// tlsPair writes a pair for id, signed by ca for 127.0.0.1, and trusts as its CA bundle.
+func tlsPair(t *testing.T, dir string, ca, trusts *pki.CA, name, id string) pki.Files {
+	t.Helper()
+	key, csr, err := pki.NewKeyAndCSR()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := ca.Sign(csr, pki.Request{ID: id, IPs: []net.IP{net.IPv4(127, 0, 0, 1)}, Validity: time.Hour, Usage: pki.Server | pki.Client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := pki.Files{Cert: filepath.Join(dir, name+".crt"), Key: filepath.Join(dir, name+".key"), CA: filepath.Join(dir, name+"-ca.crt")}
+	for path, b := range map[string][]byte{f.Cert: cert, f.Key: key, f.CA: trusts.CertPEM()} {
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+// tlsMeta serves a metadata service over mutual TLS at addr, as the identity in files.
+func tlsMeta(t *testing.T, addr string, files pki.Files) (*grpc.Server, string) {
+	t.Helper()
+	cfg, err := files.ServerConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := service.New(kv.NewMem(nil), service.Options{TrustDomain: "lab"})
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)), grpc.UnaryInterceptor(svc.Authorize))
+	metav1.RegisterMetadataServiceServer(srv, svc)
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return srv, lis.Addr().String()
+}
+
+// TestDialMetaAcrossRenewal: the driver's client presents a renewed pair when it reconnects
+// (docs/issues/16 S1, S2). The service that comes back trusts only the CA of the renewed pair,
+// so that the old one could not pass. In the bubble the watcher's 15 seconds pass at once,
+// while no connection is open.
+func TestDialMetaAcrossRenewal(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		first, err := pki.NewCA("first", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := pki.NewCA("second", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin := pki.AdminID("lab", "csi")
+		client := tlsPair(t, dir, first, first, "csi", admin)
+		srv, addr := tlsMeta(t, "127.0.0.1:0", tlsPair(t, dir, first, first, "meta", pki.NodeID("lab", "a", "meta")))
+		m, err := DialMeta(t.Context(), []string{addr}, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		if _, err := m.ListNodes(t.Context()); err != nil {
+			t.Fatalf("before the renewal: %v", err)
+		}
+		srv.Stop()
+		tlsPair(t, dir, second, first, "csi", admin)
+		time.Sleep(2 * pki.ReloadInterval)
+		srv, _ = tlsMeta(t, addr, tlsPair(t, dir, first, second, "meta", pki.NodeID("lab", "a", "meta")))
+		defer srv.Stop()
+		if _, err := m.ListNodes(t.Context()); err != nil {
+			t.Fatalf("after the renewal and a reconnection: %v", err)
+		}
+	})
+}
+
+// S15 of docs/issues/16: a node's data plane, at the right address and signed by the same CA,
+// does not pass for the metadata service, and the call goes to the next instance.
+func TestDialMetaChecksMeta(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := pki.NewCA("test", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io := pki.NodeID("lab", "a", "io")
+	_, wrong := tlsMeta(t, "127.0.0.1:0", tlsPair(t, dir, ca, ca, "io", io))
+	_, right := tlsMeta(t, "127.0.0.1:0", tlsPair(t, dir, ca, ca, "meta", pki.NodeID("lab", "a", "meta")))
+	client := tlsPair(t, dir, ca, ca, "csi", pki.AdminID("lab", "csi"))
+	list := func(endpoints ...string) error {
+		m, err := DialMeta(t.Context(), endpoints, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		_, err = m.ListNodes(t.Context())
+		return err
+	}
+	if err := list(wrong); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), io+" is not the metadata service") {
+		t.Fatalf("a data plane as the server: %v", err)
+	}
+	if err := list(right); err != nil {
+		t.Fatalf("the metadata service: %v", err)
+	}
+	if err := list(wrong, right); err != nil {
+		t.Fatalf("the next instance: %v", err)
 	}
 }

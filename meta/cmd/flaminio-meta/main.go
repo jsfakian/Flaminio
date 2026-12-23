@@ -28,7 +28,9 @@
 // The server requires mutual TLS: --tls-cert/--tls-key are its certificate, --tls-ca verifies
 // callers, whose SPIFFE IDs must be in --trust-domain. --token-key signs capability tokens.
 // --etcd-cert/--etcd-key/--etcd-ca authenticate it to etcd. --insecure turns all of that off,
-// for development only. The client takes --cert, --key and --ca.
+// for development only. The server watches the files of both pairs: a renewed one is used from
+// the next handshake, with no restart. The client takes --cert, --key and --ca, and accepts only
+// a server with a node's metadata service identity, in the trust domain of its own certificate.
 //
 // confirm records that node holds no replica of volume any more, as node's own IO or an
 // administrator (the certificate, in --trust-domain); --replicas-deleted asserts it. Its only
@@ -112,6 +114,10 @@ func serve(args []string) error {
 	storeKind := fs.String("store", "etcd", "etcd, or memory (development and tests: nothing is kept; revisions start at the clock)")
 	_ = fs.Parse(args)
 
+	// Ends the watches of the certificates too, so its deferred stop runs last.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	opts := service.Options{TTL: *ttl}
 	var serverOpts []grpc.ServerOption
 	etcdCfg := clientv3.Config{
@@ -127,20 +133,22 @@ func serve(args []string) error {
 		if *trustDomain == "" || *tokenKey == "" {
 			return fmt.Errorf("--trust-domain and --token-key are required (or --insecure)")
 		}
-		scfg, err := tlsFiles.ServerConfig()
+		pair, err := tlsFiles.Watch(ctx, "meta")
 		if err != nil {
 			return fmt.Errorf("server TLS: %w", err)
 		}
 		if *storeKind == "etcd" {
-			if etcdCfg.TLS, err = etcdFiles.ClientConfig(); err != nil {
+			etcdPair, err := etcdFiles.Watch(ctx, "etcd-client")
+			if err != nil {
 				return fmt.Errorf("etcd TLS: %w", err)
 			}
+			etcdCfg.TLS = etcdPair.ClientConfig()
 		}
 		if opts.TokenKey, err = loadEd25519(*tokenKey); err != nil {
 			return fmt.Errorf("token key: %w", err)
 		}
 		opts.TrustDomain = *trustDomain
-		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(scfg)))
+		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(pair.ServerConfig())))
 	}
 
 	var store kv.KV
@@ -162,8 +170,6 @@ func serve(args []string) error {
 		return err
 	}
 	svc := service.New(store, opts)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	svc.StartCreateRecovery(ctx)
 	defer func() {
 		svc.StopCreateRecovery()
@@ -461,6 +467,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		cfg.VerifyConnection = pki.VerifyMeta(files.TrustDomain())
 		creds = credentials.NewTLS(cfg)
 	}
 	conn, err := grpc.NewClient(*server, grpc.WithTransportCredentials(creds),

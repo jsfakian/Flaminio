@@ -78,9 +78,14 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T) *fixture {
+	return newFixtureAs(t, pki.NodeID(td, "fl-w", "meta"))
+}
+
+// newFixtureAs is newFixture, with another identity for the server.
+func newFixtureAs(t *testing.T, serverID string) *fixture {
 	store := kv.NewMem(nil)
 	activate(t, store)
-	f := serveFixture(t, store)
+	f := serveFixtureAs(t, store, serverID)
 	// Every node heartbeats before any create; fl-s is registered and stopped.
 	ctx := context.Background()
 	for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d", "fl-s"} {
@@ -110,13 +115,17 @@ func activate(t *testing.T, store kv.KV) {
 
 // serveFixture serves store, whatever its identity mode, with no nodes.
 func serveFixture(t *testing.T, store kv.KV) *fixture {
+	return serveFixtureAs(t, store, pki.NodeID(td, "fl-w", "meta"))
+}
+
+func serveFixtureAs(t *testing.T, store kv.KV, serverID string) *fixture {
 	t.Helper()
 	var err error
 	f := &fixture{t: t, dir: t.TempDir(), store: store, calls: map[string]int{}}
 	if f.ca, err = pki.NewCA("test", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	scfg, err := writeIdentity(t, f.ca, f.dir, "server", pki.NodeID(td, "fl-w", "meta"), pki.Server).ServerConfig()
+	scfg, err := writeIdentity(t, f.ca, f.dir, "server", serverID, pki.Server).ServerConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,5 +640,23 @@ func TestUnholdAndMaintain(t *testing.T) {
 		if !strings.Contains(usage, "|"+command+"|") {
 			t.Fatalf("the usage text does not name %s", command)
 		}
+	}
+}
+
+// S15 of docs/issues/16: a node's data plane, at the right address and signed by the same CA,
+// does not pass for the metadata service.
+func TestClientChecksMeta(t *testing.T) {
+	io := pki.NodeID(td, "fl-w", "io")
+	f := newFixtureAs(t, io)
+	_, _, err := f.run(f.as("ops", pki.AdminID(td, "ops")), "nodes")
+	if err == nil || !strings.Contains(err.Error(), io+" is not the metadata service") {
+		t.Fatalf("a data plane as the server: %v", err)
+	}
+	if n := f.total(); n != 0 {
+		t.Fatalf("%d calls reached a server that is not the metadata service", n)
+	}
+	f = newFixture(t)
+	if out, _, err := f.run(f.as("ops", pki.AdminID(td, "ops")), "nodes"); err != nil || !strings.Contains(out, "fl-a") {
+		t.Fatalf("the metadata service: %q %v", out, err)
 	}
 }

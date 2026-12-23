@@ -269,42 +269,58 @@ func (f Files) load() (tls.Certificate, *x509.CertPool, error) {
 	if err != nil {
 		return pair, nil, err
 	}
+	pool, err := f.loadCA()
+	return pair, pool, err
+}
+
+func (f Files) loadCA() (*x509.CertPool, error) {
 	b, err := os.ReadFile(f.CA)
 	if err != nil {
-		return pair, nil, err
+		return nil, err
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(b) {
-		return pair, nil, fmt.Errorf("no certificates in %s", f.CA)
+		return nil, fmt.Errorf("no certificates in %s", f.CA)
 	}
-	return pair, pool, nil
+	return pool, nil
 }
 
 // ServerConfig is a TLS 1.3 server configuration that requires and verifies client
-// certificates.
+// certificates, for a process that runs and exits; a long-lived one uses Watch.
 func (f Files) ServerConfig() (*tls.Config, error) {
 	pair, pool, err := f.load()
 	if err != nil {
 		return nil, err
 	}
+	cfg := serverConfig(pool)
+	cfg.Certificates = []tls.Certificate{pair}
+	return cfg, nil
+}
+
+// serverConfig sends no session tickets: a resumed handshake shows no certificate, so it would
+// carry its first handshake's past a renewal (ADR 0013).
+func serverConfig(pool *x509.CertPool) *tls.Config {
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{pair},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-	}, nil
+		MinVersion:             tls.VersionTLS13,
+		ClientCAs:              pool,
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		SessionTicketsDisabled: true,
+	}
 }
 
 // ClientConfig is a TLS 1.3 client configuration that presents a certificate and verifies the
-// server against the CA bundle.
+// server against the CA bundle, for a process that runs and exits; a long-lived one uses Watch.
 func (f Files) ClientConfig() (*tls.Config, error) {
 	pair, pool, err := f.load()
 	if err != nil {
 		return nil, err
 	}
-	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{pair},
-		RootCAs:      pool,
-	}, nil
+	cfg := clientConfig(pool)
+	cfg.Certificates = []tls.Certificate{pair}
+	return cfg, nil
+}
+
+// clientConfig has no ClientSessionCache, so the client resumes no session (ADR 0013).
+func clientConfig(pool *x509.CertPool) *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool}
 }
