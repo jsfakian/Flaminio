@@ -782,6 +782,26 @@ design's mechanics name code that changed since, these win over its text:
    `maintenance = 17` are still free in `Volume`. The model's vectors that #90 added
    (`isr-identity-vectors.jsonl`) carry the mark too, since the service now runs the identity model.
 
+7. **A held volume carries no mark** (found by unit 1, before any code). Since #90 a metadata instance refuses
+   a header with a field it does not know (`DataLoss`), so S19's "an old instance rewrites the header and loses
+   the mark" cannot happen: with the design's `hold: client`, every attach by a new instance would make the
+   volume unusable through an older one, in the middle of an upgrade. So `Hold` has two values, `unheld` and
+   `maintenance`; a client attach clears it, and a record with a target and no mark is held, as S6 already says.
+   Any other value is held too. Every rule keeps its meaning. In S19's order no marked record exists until every
+   metadata instance is new, since unholds and maintenance attaches come later.
+   **Rolling back** is where S19 becomes stricter: an older instance cannot read an unheld volume, or one under
+   maintenance. It fails closed (no client loses its volume), until a new instance answers. So before a rollback
+   the drain and the callers of unhold are rolled back first, then each marked volume is attached once, which
+   clears the mark. #18's rule, no rollback once this version has created a volume, holds beside it.
+   An older instance's `DataLoss` to a publish or an unhold moves on to the next instance within the call, like
+   `Unimplemented` (unit 4); if every instance gives it, it is reported as it is, for it can be real damage.
+8. **Four calls take an epoch for a client, not two** (found by unit 1). `PrepareVolumeUse`, which is what
+   `ControllerPublishVolume` calls, follows the `Publish` row: a new epoch even for the same node when the
+   volume is not held. `ReserveInitialization` is a client attach and clears the mark. Both commit through
+   `commitUsePlan`, which must carry the mark; `Attach` and `AttachIdentityVolume` set the header themselves
+   and must too. S19's check of the publish's answer is on `PrepareVolumeUse`. Any later call that changes the
+   epoch or the target goes through the table: a test lists them.
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.
