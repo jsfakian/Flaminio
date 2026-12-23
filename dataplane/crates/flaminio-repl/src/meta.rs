@@ -901,6 +901,32 @@ mod tests {
         }
     }
 
+    /// One completion is one transaction, of a bounded number of rows.
+    #[test]
+    fn a_refused_completion_changes_no_chunk() {
+        let store = ReplicaRef::new(1, [1; 16]);
+        let mut m = IdentityMetadata::default();
+        m.register_store(store.node, store.store).unwrap();
+        let many = MAX_INITIAL_PER_REQUEST + 1;
+        m.create_volume(7, 1, 1, Profile::Ordinary, vec![vec![store]; many], [7; 16])
+            .unwrap();
+        let version = m.volume(7).unwrap().chunks[0].isr_ver;
+        let mut complete = |rows: &[(ChunkIdx, u64)]| {
+            let done = m.complete_initial(7, store, [7; 16], rows, true);
+            let left = m.volume(7).unwrap().chunks.iter();
+            let left = left.filter(|c| !c.initial_pending.is_empty()).count();
+            (done.map(|rows| rows.len()), left)
+        };
+        assert_eq!(
+            complete(&[(0, version), (1, version + 1)]),
+            (Err("version"), many)
+        );
+        let all: Vec<_> = (0..many as ChunkIdx).map(|c| (c, version)).collect();
+        assert_eq!(complete(&all), (Err("rows"), many));
+        assert_eq!(complete(&[]), (Err("rows"), many));
+        assert_eq!(complete(&all[1..]), (Ok(many - 1), 1));
+    }
+
     #[test]
     fn attach_bumps_the_epoch() {
         let mut m = meta();

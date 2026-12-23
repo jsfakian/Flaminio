@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -460,4 +461,136 @@ func TestExpiredReplicaGrant(t *testing.T) {
 			t.Fatalf("the expired grant is still charged: %d records, %d bytes", len(table.records), table.bytes)
 		}
 	})
+}
+
+// readsKV counts snapshot reads, and stops the first range read until it is released.
+type readsKV struct {
+	kv.KV
+	gets, lists atomic.Int64
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (k *readsKV) GetAt(ctx context.Context, snap kv.Snapshot, key string) (kv.Entry, bool, error) {
+	k.gets.Add(1)
+	return k.KV.GetAt(ctx, snap, key)
+}
+
+func (k *readsKV) ListPage(ctx context.Context, snap kv.Snapshot, prefix, after string, limit, maxBytes int) ([]kv.Entry, string, bool, error) {
+	if k.lists.Add(1) == 1 && k.entered != nil {
+		close(k.entered)
+		<-k.release
+	}
+	return k.KV.ListPage(ctx, snap, prefix, after, limit, maxBytes)
+}
+
+// A grant's chunks are read as ranges where they lie close together, at the snapshot, and a
+// chunk without a record is absent.
+func TestGrantChunksAreReadInRanges(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		var ops []kv.Op
+		put := func(volume string, i uint32, size int) {
+			ops = append(ops, kv.Op{Key: chunkKey(volume, i), Value: bytes.Repeat([]byte{byte(i)}, size)})
+		}
+		for i := range uint32(20) {
+			if i != 7 {
+				put("v", i, 100)
+			}
+		}
+		put("v", 10000, 100)
+		put("v1", 0, 100)
+		// Three values of which two exceed one range read.
+		for i := range uint32(3) {
+			put("big", i, grantRangeBytes*2/5)
+		}
+		for _, op := range ops {
+			if ok, err := store.Txn(ctx, nil, []kv.Op{op}); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+		}
+		snap, err := store.BeginSnapshot(ctx, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: chunkKey("v", 3), Value: []byte("later")}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		all := make([]uint32, 20)
+		for i := range all {
+			all[i] = uint32(i)
+		}
+		for name, c := range map[string]struct {
+			volume      string
+			want        []uint32
+			missing     int
+			gets, lists int64
+		}{
+			"none":            {"v", nil, 0, 0, 0},
+			"whole":           {"v", all, 1, 0, 1},
+			"later page":      {"v", all[8:], 0, 0, 1},
+			"every other one": {"v", []uint32{2, 4, 6, 8}, 0, 0, 1},
+			"far apart":       {"v", []uint32{0, 9, 10000}, 0, 3, 0},
+			"large records":   {"big", []uint32{0, 1, 2}, 0, 0, 2},
+		} {
+			reads := &readsKV{KV: store}
+			s, _ := keyedService(t, reads)
+			reads.gets.Store(0)
+			reads.lists.Store(0)
+			got, err := s.grantChunks(ctx, snap, c.volume, c.want)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if gets, lists := reads.gets.Load(), reads.lists.Load(); gets != c.gets || lists != c.lists {
+				t.Errorf("%s: %d single and %d range reads", name, gets, lists)
+			}
+			found := 0
+			for _, i := range c.want {
+				e, ok := got[chunkKey(c.volume, i)]
+				if ok {
+					found++
+					if len(e.Value) < 100 || e.Value[0] != byte(i) {
+						t.Errorf("%s: chunk %d is not the snapshot's", name, i)
+					}
+				}
+			}
+			if found != len(c.want)-c.missing {
+				t.Errorf("%s: %d of %d chunks", name, found, len(c.want))
+			}
+		}
+		store.EndSnapshot(ctx, snap.Handle)
+		s, _ := keyedService(t, store)
+		if _, err := s.grantChunks(ctx, snap, "v", all); err == nil {
+			t.Error("read a snapshot that ended")
+		}
+	})
+}
+
+// A slow page read of one session holds up no other session's grant.
+func TestAGrantPageReadBlocksNoOtherGrant(t *testing.T) {
+	reads := &readsKV{KV: kv.NewMem(nil), entered: make(chan struct{}), release: make(chan struct{})}
+	s, token, vol, _ := grantFixture(t, reads)
+	slow := openGrant(t, s, token, vol, "a", []uint32{0})
+	page := make(chan error, 1)
+	go func() {
+		_, err := s.ReadReplicaGrantPage(identityIO("a"), &metav1.ReadReplicaGrantPageRequest{Grant: slow.Grant})
+		page <- err
+	}()
+	<-reads.entered
+	other := make(chan struct{})
+	go func() {
+		defer close(other)
+		finishGrant(t, s, "b", openGrant(t, s, token, vol, "b", []uint32{0}))
+	}()
+	select {
+	case <-other:
+	case <-time.After(20 * time.Second):
+		t.Error("another grant waited for a page read")
+	}
+	close(reads.release)
+	<-other
+	if err := <-page; err != nil {
+		t.Fatal(err)
+	}
+	finishGrant(t, s, "a", slow)
 }

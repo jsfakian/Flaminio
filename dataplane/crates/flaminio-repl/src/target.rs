@@ -3084,7 +3084,13 @@ impl<P: Clone + Debug> Target<P> {
 
     /// Tells the chunk's ISR members that the entries below its oldest write in flight are
     /// settled.
+    ///
+    /// A chunk with initial copies pending has no entries, and its members' sessions would drop
+    /// the request, which would fail them.
     fn settle(&mut self, now: Time, i: usize) {
+        if self.pending_blocked(i) {
+            return;
+        }
         let below = self.settled_below(i);
         let members: Vec<NodeId> = self.chunks[i].isr.iter().copied().collect();
         for n in members {
@@ -5415,6 +5421,25 @@ mod tests {
             b.t.set_pending_initial(0, 0);
             b.until("serving", |b| b.t.is_settled());
             assert_eq!(b.replicas[&2].block(VOL, 0, 2), Some(0));
+        }
+    }
+
+    /// A member whose session was opened while another's first copy was pending drops a Settle:
+    /// none is sent before the count clears.
+    #[test]
+    fn a_chunk_with_initial_copies_pending_is_not_settled() {
+        fn is_settle(m: &ToReplica<Vec<Value>>) -> bool {
+            matches!(m.body, Request::Settle { .. })
+        }
+        for pending in [0, 1] {
+            let mut b = Bench::new(&[1, 2], 1);
+            b.hold.insert(2, is_settle);
+            b.t.set_pending_initial(0, pending);
+            let before = asked(&b, 2, is_settle);
+            let now = b.now;
+            b.t.settle(now, 0);
+            b.advance(10 * MS);
+            assert_eq!(asked(&b, 2, is_settle) > before, pending == 0);
         }
     }
 

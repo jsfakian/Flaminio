@@ -389,6 +389,29 @@ Reviewed `ce06785..2c6f33c`, without the dependency updates merged from `main`. 
 Three injected bugs (no batches, no retry of an overtaken completion, no check that the session still
 waits) each fail a test.
 
+### Round 12
+
+Reviewed `2c6f33c..b0f856c`. The code reviewer also compared every request's size with the service's
+limits. Code review: 2 Medium, 2 Low, all older than the delta. Security review: nothing new; 1 older
+Low, 1 Nit. All fixed:
+
+- **C12-1 (Medium)** the service kept the grant of every opened session for 30 s, and holds 128 for the
+  whole cluster: a failover of many volumes would have been refused for that long. The node gives the
+  grant back once the session is open.
+- **C12-2 (Medium)** a grant page was read one record at a time under the lock of all grants. By the
+  reviewer's estimate, sessions of a volume of a few thousand chunks would never open within the request
+  timeout. A page is now one range read, outside that lock.
+- **S12-1 (Low)** the target asked members to settle chunks whose first copies were still pending. They
+  drop that request, so a late refresh failed a healthy member of a new volume.
+- **C12-3, C12-4 (Low), S12-2 (Nit)** the engine tests' model pages grants as the service does, the
+  many-chunk test has 1000 chunks and requires both copies in the ISR, and a refused completion is
+  tested to change nothing.
+
+Tests: `a_chunk_with_initial_copies_pending_is_not_settled`, `a_refused_completion_changes_no_chunk`,
+`TestGrantChunksAreReadInRanges`, `TestAGrantPageReadBlocksNoOtherGrant`. Three injected bugs (settle
+while pending, a completion that is not atomic, a grant kept) each fail a test. The time to open a large
+volume against etcd over a network has not been measured.
+
 ## Lab run
 
 2026-12-23, on `rhythm` and `rhythm-backup` (qualified physical clock), at `9c815e4`. A temporary

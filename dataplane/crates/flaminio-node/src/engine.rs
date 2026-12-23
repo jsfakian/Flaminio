@@ -5247,6 +5247,13 @@ impl<D: BlockDevice> Engine<D> {
             self.fail_hello(now, id, "ready");
             return;
         };
+        // The session keeps its rows. The service holds a bounded number of grants for all nodes.
+        self.meta_call(
+            Call::CancelReplicaGrant(pb::CancelReplicaGrantRequest {
+                grant: pending.grant.to_vec(),
+            }),
+            MetaWait::CancelGrant { id },
+        );
         if let HelloSink::Local {
             volume, session, ..
         } = &pending.sink

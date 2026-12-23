@@ -26,9 +26,14 @@ const (
 	grantPageRows     = 256
 	grantPageBytes    = 136 << 10
 	grantOpenMaxBytes = 512 << 10
+	// grantRangeBytes bounds one range read of a page's chunks.
+	grantRangeBytes = 1 << 20
 )
 
 type grantRecord struct {
+	// mu guards the page state: offset, rows, prevCursor, prevPage and finished. The rest is
+	// fixed at Open. It is taken without the table's lock, so a page read holds up no other grant.
+	mu         sync.Mutex
 	id         []byte
 	caller     string
 	tokenHash  [32]byte
@@ -250,6 +255,15 @@ func (s *Service) OpenReplicaGrant(ctx context.Context, r *metav1.OpenReplicaGra
 	return &metav1.OpenReplicaGrantResponse{Grant: id[:], Cursor: 0, RequestDigest: digest[:], ExpiresInMs: uint32(grantTTL / time.Millisecond)}, nil
 }
 
+// grantOf returns the caller's live grant. The caller locks its page state.
+func (s *Service) grantOf(ctx context.Context, grant []byte) (*grantRecord, error) {
+	t := s.grants()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s.expireGrantsLocked(t)
+	return s.lookupGrantLocked(t, grant, grantCaller(ctx))
+}
+
 func (s *Service) lookupGrantLocked(t *grantTable, grant []byte, caller string) (*grantRecord, error) {
 	if len(grant) != 32 {
 		return nil, status.Error(codes.InvalidArgument, "grant id")
@@ -272,14 +286,12 @@ func grantCaller(ctx context.Context) string {
 }
 
 func (s *Service) ReadReplicaGrantPage(ctx context.Context, r *metav1.ReadReplicaGrantPageRequest) (*metav1.ReadReplicaGrantPageResponse, error) {
-	t := s.grants()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s.expireGrantsLocked(t)
-	g, err := s.lookupGrantLocked(t, r.GetGrant(), grantCaller(ctx))
+	g, err := s.grantOf(ctx, r.GetGrant())
 	if err != nil {
 		return nil, err
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if r.GetCursor() == g.prevCursor && g.prevPage != nil && r.GetCursor() != g.offset {
 		return proto.Clone(g.prevPage).(*metav1.ReadReplicaGrantPageResponse), nil
 	}
@@ -296,11 +308,17 @@ func (s *Service) ReadReplicaGrantPage(ctx context.Context, r *metav1.ReadReplic
 	}
 	ref := domain.ReplicaRef{Node: g.node, DeviceUUID: g.uuid}
 	page := &metav1.ReadReplicaGrantPageResponse{RequestDigest: g.digest[:]}
+	want := g.chunks[g.offset:]
+	want = want[:min(len(want), grantPageRows)]
+	entries, err := s.grantChunks(ctx, g.snapshot, g.volume, want)
+	if err != nil {
+		return nil, status.Error(codes.Aborted, "grant snapshot lost")
+	}
+	// The page's state changes only once it is whole: a retry after an error starts it again.
 	used := 0
-	for g.offset < uint32(len(g.chunks)) && len(page.Assignments) < grantPageRows {
-		idx := g.chunks[g.offset]
-		ce, cok, err := s.kv.GetAt(ctx, g.snapshot, chunkKey(g.volume, idx))
-		if err != nil || !cok {
+	for _, idx := range want {
+		ce, cok := entries[chunkKey(g.volume, idx)]
+		if !cok {
 			return nil, status.Error(codes.FailedPrecondition, "grant chunk missing")
 		}
 		c, err := domain.DecodeIdentityChunk(ce.Value, h.Replicas)
@@ -322,14 +340,54 @@ func (s *Service) ReadReplicaGrantPage(ctx context.Context, r *metav1.ReadReplic
 		}
 		page.Assignments = append(page.Assignments, row)
 		used += proto.Size(row)
-		g.rows = append(g.rows, row)
-		g.offset++
 	}
+	g.rows = append(g.rows, page.Assignments...)
+	g.offset += uint32(len(page.Assignments))
 	page.NextCursor = g.offset
 	page.Complete = int(g.offset) == len(g.chunks)
 	g.prevCursor = r.GetCursor()
 	g.prevPage = proto.Clone(page).(*metav1.ReadReplicaGrantPageResponse)
 	return page, nil
+}
+
+// grantChunks returns the records of the sorted chunks in want at the snapshot, by key; a chunk
+// without one is absent. Chunks close together are read as a range: one request each would keep
+// a session of a large volume from opening before its request timeout.
+func (s *Service) grantChunks(ctx context.Context, snap kv.Snapshot, volume string, want []uint32) (map[string]kv.Entry, error) {
+	out := make(map[string]kv.Entry, len(want))
+	if len(want) == 0 {
+		return out, nil
+	}
+	first, last := want[0], want[len(want)-1]
+	if span := int(last-first) + 1; span <= 2*len(want) {
+		after, end := "", chunkKey(volume, last)
+		if first > 0 {
+			after = chunkKey(volume, first-1)
+		}
+		for {
+			page, next, complete, err := s.kv.ListPage(ctx, snap, chunkPrefix(volume), after, span, grantRangeBytes)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range page {
+				out[e.Key] = e
+			}
+			if complete || len(page) == 0 || next >= end {
+				return out, nil
+			}
+			after = next
+		}
+	}
+	for _, idx := range want {
+		e, ok, err := s.kv.GetAt(ctx, snap, chunkKey(volume, idx))
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out[e.Key] = e
+		}
+	}
+	return out, nil
 }
 
 func assignmentFor(h domain.IdentityHeader, c domain.IdentityChunk, chunk uint32, ref domain.ReplicaRef) (*metav1.SessionAssignment, error) {
@@ -384,14 +442,12 @@ func assignmentFor(h domain.IdentityHeader, c domain.IdentityChunk, chunk uint32
 }
 
 func (s *Service) FinishReplicaGrant(ctx context.Context, r *metav1.FinishReplicaGrantRequest) (*metav1.FinishReplicaGrantResponse, error) {
-	t := s.grants()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s.expireGrantsLocked(t)
-	g, err := s.lookupGrantLocked(t, r.GetGrant(), grantCaller(ctx))
+	g, err := s.grantOf(ctx, r.GetGrant())
 	if err != nil {
 		return nil, err
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if len(r.GetRequestDigest()) != 32 || string(r.GetRequestDigest()) != string(g.digest[:]) {
 		return nil, status.Error(codes.Aborted, "grant digest")
 	}
@@ -456,21 +512,18 @@ func (s *Service) CompleteInitialReplicas(ctx context.Context, r *metav1.Complet
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	t := s.grants()
-	t.mu.Lock()
-	s.expireGrantsLocked(t)
-	g, err := s.lookupGrantLocked(t, r.GetGrant(), grantCaller(ctx))
+	g, err := s.grantOf(ctx, r.GetGrant())
 	if err != nil {
-		t.mu.Unlock()
 		return nil, err
 	}
+	g.mu.Lock()
 	if g.finished == nil || g.volume != r.GetVolume() || g.firstEpoch != r.GetFirstEpoch() || g.epoch != r.GetEpoch() ||
 		g.node != ref.Node || g.uuid != ref.DeviceUUID || g.generation != r.GetStoreGeneration() {
-		t.mu.Unlock()
+		g.mu.Unlock()
 		return nil, status.Error(codes.Aborted, "completion grant mismatch")
 	}
 	grantRows := append([]*metav1.SessionAssignment(nil), g.rows...)
-	t.mu.Unlock()
+	g.mu.Unlock()
 	uuid, err := domain.StoreUUIDBytes(ref.DeviceUUID)
 	if err != nil {
 		return nil, errStatus(err)

@@ -4366,12 +4366,16 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
                 .collect();
             match rows {
                 Err(why) => refused(why),
-                Ok(rows) => Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
-                    next_cursor: rows.len() as u32,
-                    assignments: rows,
-                    complete: true,
-                    request_digest: vec![2; 32],
-                }),
+                Ok(rows) => {
+                    let start = (r.cursor as usize).min(rows.len());
+                    let end = (start + 256).min(rows.len());
+                    Answer::ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse {
+                        assignments: rows[start..end].to_vec(),
+                        next_cursor: end as u32,
+                        complete: end == rows.len(),
+                        request_digest: vec![2; 32],
+                    })
+                }
             }
         }
         Call::CompleteInitialReplicas(r) => {
@@ -4397,7 +4401,7 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
 /// although each completion changes the versions the other node's session read.
 #[test]
 fn a_new_volume_of_many_chunks_opens() {
-    const CHUNKS: usize = 130;
+    const CHUNKS: usize = 1000;
     let dir = std::env::temp_dir().join(format!("flaminio-many-initial-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ids = identities(&dir);
@@ -4408,7 +4412,7 @@ fn a_new_volume_of_many_chunks_opens() {
         ..Default::default()
     }));
     let start = |name: &str| {
-        let store = store_of_size(LARGE_STORE);
+        let store = store_of_size(8 * LARGE_STORE);
         start_node_with_store(name, &ids[name], key.clone(), model.clone(), store)
     };
     let (a, _b) = (start("fl-a"), start("fl-b"));
@@ -4440,10 +4444,18 @@ fn a_new_volume_of_many_chunks_opens() {
             data: vec![9; 4096].into(),
         },
     );
+    wait_model(&model, "every grant to be given back", |m| {
+        m.grants.is_empty()
+    });
     let m = model.lock().unwrap();
     let chunks = &m.exact.as_ref().unwrap().volume(EXACT).unwrap().chunks;
     assert_eq!(chunks.len(), CHUNKS);
-    assert!(chunks.iter().all(|c| c.initial_pending.is_empty()));
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c.initial_pending.is_empty() && c.isr_refs.len() == 2),
+        "a copy is missing, or left the ISR"
+    );
     drop(m);
     std::fs::remove_dir_all(dir).unwrap();
 }
