@@ -385,6 +385,8 @@ case "$1 ${2:-}" in
         cat "$STATE/$k"
         exit
         ;;
+    "test -L") [[ $3 != /dev/ublkb1 || -e $STATE/link ]]; exit ;;
+    "stat -c") cat "$STATE/node"; exit ;;
     "test -b") [[ $3 == /dev/ublkb1 && -e $STATE/device && ! -e $STATE/not-block ]]; exit ;;
 esac
 exec "$@"'
@@ -392,6 +394,13 @@ stub timeout '[[ $1 == -k && $2 == 10 && $3 == 60 ]] || exit 125
 shift 3
 [[ ! -e $STATE/stuck || $* != *"$(cat "$STATE/stuck")"* ]] || exit 137
 exec "$@"'
+# The reader, on the case's file and without O_DIRECT.
+stub python3 'if [[ ${3:-} == /dev/ublkb1 ]]; then
+    code=${2/ | os.O_DIRECT/}
+    [[ $code != "$2" ]] || exit 1
+    exec /usr/bin/python3 -c "$code" "$STATE/device" "${@:4}"
+fi
+exec /usr/bin/python3 "$@"'
 stub taskset 'shift 2; exec "$@"'
 stub systemctl '[[ $* == "show -p MainPID --value flaminio-node" ]] && echo 4242'
 stub systemd-detect-virt 'echo none; exit 1'
@@ -429,7 +438,7 @@ fi
 if ((write)); then
     [[ ! -e $STATE/one-less || $seek != 0 ]] || count=$((count - 1))
     awk -v n="$count" "BEGIN { for (i = 0; i < n; i++) print \"  dd-1 [000] ..... 1.0: block_rq_issue: 259,1 WS 4096 () 0 + 8 none,0,0 [dd]\" }" >>"$TRACEFS_ROOT/instances/flaminio-bc/trace"
-    [[ -e $STATE/no-flush ]] || echo "  io-2 [001] ..... 1.0: block_rq_issue: $(cat "$STATE/disk") FF 0 () 0 + 0 none,0,0 [io]" >>"$TRACEFS_ROOT/instances/flaminio-bc/trace"
+    [[ -e $STATE/no-flush ]] || echo "  io-2 [001] ..... 1.0: block_bio_queue: $(cat "$STATE/disk") FF 0 0 + 0 none,0,0 [io]" >>"$TRACEFS_ROOT/instances/flaminio-bc/trace"
     [[ ! -e $STATE/corrupt-$seek ]] || printf x | /bin/dd of="$STATE/device" bs=1 seek="$seek" conv=notrunc status=none
 fi'
 
@@ -442,8 +451,8 @@ block() { # NAME DEV [WRITE_CACHE]
 }
 new_guest() {
     fresh "guest: $1"
-    mkdir -p "$s/run" "$s/home" "$s/proc/4242" "$s/trace/instances" "$s/trace/events/block/block_rq_issue" \
-        "$s/instance/events/block/block_rq_issue" "$s/instance/per_cpu/cpu0" "$s/instance/per_cpu/cpu1"
+    mkdir -p "$s/run" "$s/home" "$s/proc/4242" "$s/trace/instances" "$s/trace/events/block/block_rq_issue" "$s/trace/events/block/block_bio_queue" \
+        "$s/instance/events/block/block_rq_issue" "$s/instance/events/block/block_bio_queue" "$s/instance/per_cpu/cpu0" "$s/instance/per_cpu/cpu1"
     printf '# tracer: nop\n' >"$s/instance/trace"
     for f in cpu0 cpu1; do printf 'entries: 9\noverrun: 0\ncommit overrun: 0\ndropped events: 0\n' >"$s/instance/per_cpu/$f/stats"; done
     block vdb 253:16
@@ -456,6 +465,7 @@ new_guest() {
     printf '%s\0' flaminio-io node --device /dev/store --node fl-a --queues 2 >"$s/proc/4242/cmdline"
     echo vdb >"$s/store"
     echo 253,16 >"$s/disk"
+    echo "103 1" >"$s/node"
     echo "ok $R running /dev/ublkb1 259:1 77 3" >"$s/status"
     echo "ok limit 8 $R running" >"$s/list"
     echo 1073741824 >"$s/size"
@@ -494,7 +504,7 @@ ends 0 ""
 wrote 4
 want='{"reason":"","kernel":"K","virt":"none","faults":"none","mode":"copy","queues":2,"advertised":{"logical_block_size":"4096","physical_block_size":"4096","minimum_io_size":"4096","optimal_io_size":"65536","write_cache":"write through","fua":"0","discard_max_bytes":"0","write_zeroes_max_bytes":"0","mq":"2"},"issued":{"writes":2058,"flush_or_fua":0,"discards":0,"lost":0},"discard_ioctl":"EOPNOTSUPP","readback":"equal","backing":{"device":"/dev/store","write_cache":"write back","flush_or_fua":4}}'
 [[ $(jq -c '.kernel = "K"' <<<"$out") == "$want" ]] || fail "the result is $out"
-[[ $(grep -c '^sudo tee' "$s/calls") == 4 ]] || fail "the trace was not set, started and stopped"
+[[ $(grep -c '^sudo tee' "$s/calls") == 6 ]] || fail "the trace was not set, started and stopped"
 logged "^sudo timeout -k 10 60 dd .* of=/dev/ublkb1 bs=1M count=8 .* seek=0 .* oflag=direct,seek_bytes conv=nocreat,fsync "
 logged "^sudo timeout -k 10 60 dd .* bs=512K count=2 .* seek=268173312 .* oflag=direct,dsync,seek_bytes conv=nocreat "
 logged "^sudo timeout -k 10 60 taskset -c 0 dd .* bs=4K count=1024 .* seek=536870912 .* oflag=direct,dsync,seek_bytes conv=nocreat "
@@ -507,28 +517,28 @@ unlogged '^sudo (dd|taskset|blkdiscard|blockdev|env) .*/dev/ublkb1'
 new_guest "the filter, zero copy, one queue"
 printf '%s\0' flaminio-io node --device /dev/store --zero-copy >"$s/proc/4242/cmdline"
 /bin/rmdir "$s/sys/block/ublkb1/mq/1"
-stub tee 'cat >"$1"; [[ $1 != */filter ]] || cp "$1" "$STATE/filter"'
+stub tee 'cat >"$1"; [[ $1 != */filter ]] || echo "${1%/filter}: $(cat "$1")" >>"$STATE/filter"'
 guest run
 rm "$t/bin/tee"
 ends 0 ""
 [[ $(jq -r '"\(.mode) \(.queues)"' <<<"$out") == "zero-copy 1" ]] || fail "the cell is $out"
-[[ $(cat "$s/filter") == "dev == $(((259 << 20) | 1)) || dev == $(((253 << 20) | 16))" ]] || fail "the filter is $(cat "$s/filter")"
-new_guest "the store on a logical volume over RAID1, one disk through a partition"
+[[ $(sed 's|.*/||' "$s/filter") == "block_rq_issue: dev == $(((259 << 20) | 1))"$'\n'"block_bio_queue: dev == $(((253 << 20) | 16))" ]] ||
+    fail "the filters are $(cat "$s/filter")"
+new_guest "the store on a logical volume"
 block dm-0 252:0
-block md127 9:127
-block sda 8:0
-block sdb 8:16
-mkdir "$s/sys/block/sdb/sdb1"
-echo 1 >"$s/sys/block/sdb/sdb1/partition"
-echo 8:17 >"$s/sys/block/sdb/sdb1/dev"
-ln -s ../../md127 "$s/sys/block/dm-0/slaves/md127"
-ln -s ../../sda "$s/sys/block/md127/slaves/sda"
-ln -s ../../sdb/sdb1 "$s/sys/block/md127/slaves/sdb1"
 echo dm-0 >"$s/store"
-echo 8,16 >"$s/disk"
+echo 252,0 >"$s/disk"
 guest run
 ends 0 ""
 [[ $(jq -r '.backing | "\(.device) \(.flush_or_fua)"' <<<"$out") == "/dev/store 4" ]] || fail "the backing is $out"
+new_guest "only a disk under the store's logical volume is flushed"
+block dm-0 252:0
+block sda 8:0
+ln -s ../../sda "$s/sys/block/dm-0/slaves/sda"
+echo dm-0 >"$s/store"
+echo 8,0 >"$s/disk"
+guest run
+ends 1 backing-not-flushed
 new_guest "the store on a loop device"
 block loop7 7:7
 echo loop7 >"$s/store"
@@ -611,6 +621,8 @@ guarded "a path with more behind it" 0 'echo "ok $R running /dev/ublkb1/../vdb 2
 guarded "another volume attached too" 0 'echo "ok limit 8 $R running vol1 running" >"$s/list"'
 guarded "a path that is no block device" 0 'touch "$s/not-block"'
 guarded "another device number" 0 'echo 259:2 >"$s/sys/block/ublkb1/dev"'
+guarded "another number on the device node alone" 0 'echo "103 2" >"$s/node"'
+guarded "a link at the device's path" 0 'touch "$s/link"'
 guarded "a wrong size" 0 'echo 1073741823 >"$s/size"'
 guarded "a mount" 0 'echo /mnt >"$s/mounts"'
 guarded "a holder" 0 'mkdir "$s/sys/block/ublkb1/holders/dm-3"'
@@ -672,11 +684,13 @@ touch "$s/no-flush"
 echo "write through" >"$s/sys/block/vdb/queue/write_cache"
 guest run
 ends 0 ""
-new_guest "no block_rq_issue event"
-rm -r "$s/trace/events/block"
-guest run
-ends 3 no-block-trace
-wrote 0
+for event in block_rq_issue block_bio_queue; do
+    new_guest "no $event event"
+    rm -r "$s/trace/events/block/$event"
+    guest run
+    ends 3 no-block-trace
+    wrote 0
+done
 
 ((failed == 0)) || exit 1
 echo "block-contracts: $n cases ok"

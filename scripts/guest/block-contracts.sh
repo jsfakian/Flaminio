@@ -109,7 +109,11 @@ identity() {
     name=ublkb$n dev=/dev/ublkb$n devno=${BASH_REMATCH[2]}
     answer=$(control list) || guard "the node does not answer"
     [[ $answer =~ ^ok\ limit\ [0-9]+\ $RUN\ running$ ]] || guard "$RUN is not the only volume attached: $answer"
+    ! sudo test -L "$dev" || guard "$dev is a link"
     sudo test -b "$dev" || guard "$dev is not a block device"
+    answer=$(sudo stat -c '%t %T' "$dev") || guard "cannot read $dev's number"
+    [[ $answer =~ ^([0-9a-f]+)\ ([0-9a-f]+)$ && $((16#${BASH_REMATCH[1]})):$((16#${BASH_REMATCH[2]})) == "$devno" ]] ||
+        guard "$dev is not device $devno: $answer"
     [[ $(cat "$sysfs/block/$name/dev") == "$devno" ]] || guard "$dev is not device $devno"
     answer=$(on_device blockdev --getsize64 "$dev") || guard "cannot read $dev's size"
     [[ $answer == 1073741824 ]] || guard "$dev has $answer bytes"
@@ -120,24 +124,19 @@ identity() {
     [[ $n == 1 && -z $answer ]] || guard "$dev is mounted, or findmnt failed ($n): $answer"
 }
 
-# The disks below a block device that see its requests: a bio-based device (dm, md) issues none
-# of its own, so its slaves, recursively; a partition's requests are its disk's.
-request_disks() {
-    local path slave below=0
-    path=$(readlink -e "$1") || return
-    [[ ! -e $path/partition ]] || path=${path%/*}
-    for slave in "$path"/slaves/*; do
-        [[ -e $slave ]] || continue
-        below=1
-        request_disks "$slave" || return
-    done
-    ((below == 1)) || cat "$path/dev"
-}
-
-# read_range OFFSET BYTES: that range of the device, into $work/read.
+# read_range OFFSET BYTES: that range of the device, past the page cache, into $work/read. Not with
+# dd: the Rust coreutils' reads with O_DIRECT fail (Ubuntu 26.04).
 read_range() {
-    on_device dd if="$dev" of="$work/read" bs=1M skip="$1" count="$2" iflag=direct,skip_bytes,count_bytes status=none ||
-        guard "reading $dev at $1 failed"
+    on_device python3 -c 'import mmap, os, sys
+dev, out, at, left = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+fd, buf = os.open(dev, os.O_RDONLY | os.O_DIRECT), memoryview(mmap.mmap(-1, 1 << 20))
+with open(out, "wb") as f:
+    while left:
+        n = os.preadv(fd, [buf[:min(left, len(buf))]], at)
+        if n <= 0:
+            sys.exit("short read")
+        f.write(buf[:n])
+        at, left = at + n, left - n' "$dev" "$work/read" "$1" "$2" || guard "reading $dev at $1 failed"
 }
 
 # zeros OFFSET BYTES: the range reads as a new volume does.
@@ -161,7 +160,7 @@ run() {
         log "RUN is not a run id"
         exit 2
     }
-    local started pid args=() i path limit disks d filter counts out rc
+    local started pid args=() i path limit store event d counts out rc
     started=$(date +%s)
     kernel=$(uname -r)
     virt=$(systemd-detect-virt || true)
@@ -195,27 +194,28 @@ run() {
     mq=$(find "$sysfs/block/$name/mq" -mindepth 1 -maxdepth 1 | wc -l) || guard "cannot count $name's queues"
     path=$(readlink -e "$backing") || guard "$backing does not resolve"
     path=$(readlink -e "$sysfs/class/block/${path##*/}") || guard "$backing is not a block device"
-    disks=$(request_disks "$path" | sort -u) || guard "cannot find the disks under $backing"
+    store=$(cat "$path/dev") || guard "cannot read $backing's number"
     [[ ! -e $path/partition ]] || path=${path%/*}
     backing_cache=$(cat "$path/queue/write_cache") || guard "cannot read $backing's write_cache"
-    log "$RUN is $dev ($devno): $mode, $queues queues; store on $backing ($backing_cache), disks ${disks//$'\n'/ }"
+    log "$RUN is $dev ($devno): $mode, $queues queues; store on $backing ($store, $backing_cache)"
 
-    # 2. The trace: the requests issued to the device and to the store's disks.
+    # 2. The trace: the requests issued to the device, and the bios submitted to the store's own
+    # device. Not the requests of the disks under a logical volume or an array: md and the other
+    # volumes flush those too.
     deadline "the trace"
-    sudo test -d "$tracefs/events/block/block_rq_issue" || end no-block-trace
-    filter=""
-    [[ -n $disks ]] || guard "no disk under $backing"
-    for d in $devno $disks; do
-        [[ $d =~ ^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$ ]] || guard "invalid device number $d"
-        filter+="${filter:+ || }dev == $(((BASH_REMATCH[1] << 20) | BASH_REMATCH[2]))"
+    for event in block_rq_issue block_bio_queue; do
+        sudo test -d "$tracefs/events/block/$event" || end no-block-trace
     done
+    for d in "$devno" "$store"; do
+        [[ $d =~ ^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$ ]] || guard "invalid device number $d"
+    done
+    sudo mkdir "$instance" || guard "cannot make $instance"
     trace_made=1
-    sudo mkdir "$instance" || {
-        trace_made=0
-        guard "cannot make $instance"
-    }
-    set_trace events/block/block_rq_issue/filter "$filter"
-    set_trace events/block/block_rq_issue/enable 1
+    for d in "block_rq_issue $devno" "block_bio_queue $store"; do
+        event=${d% *} d=${d#* }
+        set_trace "events/block/$event/filter" "dev == $(((${d%:*} << 20) | ${d#*:}))"
+        set_trace "events/block/$event/enable" 1
+    done
     set_trace tracing_on 1
 
     # 3. Eight 1 MiB writes, then an empty flush.
@@ -268,17 +268,15 @@ run() {
     # 8. What the kernel issued. " MAJ,MIN RWBS " follows the event's name; F is a flush before
     # or in the request, or FUA.
     set_trace tracing_on 0
-    counts=$(sudo cat "$instance/trace" | awk -v ublk="${devno/:/,}" -v disks=" ${disks//[$'\n']/ } " '
-        BEGIN { gsub(/:/, ",", disks) }
-        {
-            i = index($0, " block_rq_issue: ")
-            if (!i) next
-            split(substr($0, i + 17), f, " ")
-            if (f[1] == ublk) {
+    counts=$(sudo cat "$instance/trace" | awk -v ublk="${devno/:/,}" -v store="${store/:/,}" '
+        match($0, / (block_rq_issue|block_bio_queue): /) {
+            event = substr($0, RSTART + 1, RLENGTH - 3)
+            split(substr($0, RSTART + RLENGTH), f, " ")
+            if (event == "block_rq_issue" && f[1] == ublk) {
                 if (f[2] ~ /W/) w++
                 if (f[2] ~ /F/) fl++
                 if (f[2] ~ /D/) d++
-            } else if (index(disks, " " f[1] " ") && f[2] ~ /F/) b++
+            } else if (event == "block_bio_queue" && f[1] == store && f[2] ~ /F/) b++
         }
         END { printf "%d %d %d %d\n", w, fl, d, b }') || guard "cannot read the trace"
     lost=$(sudo find "$instance/per_cpu" -name stats -exec cat {} + |

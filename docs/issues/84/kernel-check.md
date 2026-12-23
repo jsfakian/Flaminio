@@ -97,11 +97,10 @@ The steps, with random data from a file in that directory:
 1. Read the mode and queue count from the command line of unit `flaminio-node`'s main process
    (`--zero-copy`, `--queues N`; else `copy`, 1), the store's device from the same line
    (`--device`), and the limits and the `mq/` count under `/sys/block/<dev>/`.
-2. Start a trace: the instance `/sys/kernel/tracing/instances/flaminio-bc`, event
-   `block:block_rq_issue`, filtered to the ublk device and NODE's data disks: the
-   store's device resolved to its kernel name, or, when that has slaves (a logical volume, an md
-   array: bio-based, they issue no request of their own), the disks below it, recursively. A
-   partition stands for its disk; a loop device for itself.
+2. Start a trace: the instance `/sys/kernel/tracing/instances/flaminio-bc`, with events
+   `block:block_rq_issue`, filtered to the ublk device, and `block:block_bio_queue`, filtered to the
+   store's own device (a disk, a loop device or a logical volume). Not the requests of the disks
+   under a logical volume: an md array and the other volumes on it flush those too.
 3. Write 8 × 1 MiB at offset 0, then `fsync` (`conv=nocreat,fsync`): the empty flush.
 4. Write 2 × 512 KiB from 256 KiB before the first chunk boundary with `O_DSYNC`
    (`oflag=direct,dsync`): FUA writes, the first across two chunks.
@@ -109,9 +108,10 @@ The steps, with random data from a file in that directory:
    CPU 1 (`taskset`), one after the other.
 6. `blkdiscard -o 0 -l 1M`: "Operation not supported" is the pass; success is
    `discard-accepted`; any other error is `guard`.
-7. Read every written range back (`iflag=direct`) and compare it with the source.
+7. Read every written range back, past the page cache, and compare it with the source. The reads are
+   a few lines of Python: the Rust coreutils' `dd` (Ubuntu 26.04) cannot read with `O_DIRECT`.
 8. Stop the trace. Count the ublk device's issued requests by their `rwbs` field: writes (`W`),
-   flush or FUA (`F`), discards (`D`); and the data disks' `F` requests, of any of them. Lost events are the
+   flush or FUA (`F`), discards (`D`); and the `F` bios of the store's device. Lost events are the
    `overrun` and `dropped events` counts of the instance's `per_cpu/*/stats`.
 
 A run passes only if all hold. Limits: `logical_block_size`, `physical_block_size` and
@@ -119,7 +119,7 @@ A run passes only if all hold. Limits: `logical_block_size`, `physical_block_siz
 `discard_max_bytes` 0, `write_zeroes_max_bytes` 0, and as many `mq/` queues as `--queues`.
 Trace: no lost event, issued writes ≥ 2058 (one per write call, so the trace saw the device),
 flush-or-FUA 0, discards 0. Step 6 refused; step 7 equal. And when the store's device reads `write
-back`, at least one `F` request reached a data disk: the store's flush, and the proof that this trace
+back`, at least one `F` bio was submitted to it: the store's flush, and the proof that this trace
 shows an `F`.
 
 **What the operator runs by hand.** After every run that created its volume:

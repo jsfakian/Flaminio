@@ -2590,20 +2590,17 @@ meta_failed() {
     die "$1: $2"
 }
 
-# volume_nodes VOLUME: where delete_volume deletes VOLUME. The data VMs; with replicas (or pending
-# deletions) on a physical node, the physical nodes too; with all of them there, only those: the
-# VMs' nodes, which #83 refuses to start, hold nothing of it.
+# volume_nodes VOLUME: where delete_volume detaches and deletes VOLUME. The data VMs; if it is
+# attached, or has replicas or pending deletions, on a physical node, the physical nodes too; if
+# nowhere else, only those: the VMs' nodes, which #83 refuses to start, hold nothing of it.
 volume_nodes() {
     local vol=$1 phys nodes node rc=0 on_vm=0 on_phys=0
     phys=$(phys_members)
-    [[ -n $phys ]] || {
-        data_vms
-        return
-    }
     meta_retry get "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
     if ((rc == 0)); then
-        nodes=$(jq -r "[.volume.chunks[] | $chunk_replica_nodes | .[]] | unique | .[]" <<<"$META_OUT") || die "reading $vol's replicas failed"
+        nodes=$(jq -r "[.volume | (.target // empty | select(. != \"\")), (.chunks[] | $chunk_replica_nodes | .[])] | unique | .[]" <<<"$META_OUT") ||
+            die "reading $vol's replicas failed"
     else
         [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "get $vol" "$META_ERR"
         rc=0
@@ -2614,13 +2611,26 @@ volume_nodes() {
             die "reading $vol's tombstone failed"
     fi
     for node in $nodes; do
-        if is_phys "$node"; then on_phys=1; else on_vm=1; fi
+        if is_phys "$node"; then
+            [[ " $phys " == *" $node "* ]] ||
+                die "$vol is on $node, which is no member of this lab here ($LOCAL_STATE_DIR/phys/$node/member): nothing deleted"
+            on_phys=1
+        else
+            on_vm=1
+        fi
     done
     case $on_phys$on_vm in
         10) echo "$phys" ;;
         11) echo "$(data_vms) $phys" ;;
         *) data_vms ;;
     esac
+}
+
+# volume_step VOLUME NODE detach|delete: node.sh's, on a physical node with its containers checked.
+volume_step() {
+    local vol=$1 node=$2 action=$3 guarded=()
+    ! is_phys "$node" || guarded=(phys_checked "$node" "the $action of $vol")
+    ENV_VARS=$(guest_env "VOLUME=$vol") "${guarded[@]}" run_on_member "$node" "$SCRIPTS/guest/node.sh" "$action" </dev/null
 }
 
 # detach_all VOLUME [NODES]: detaches VOLUME on NODES (every data VM), and prints those whose node
@@ -2630,7 +2640,7 @@ detach_all() {
     [[ -n $nodes ]] || nodes=$(data_vms)
     for vm in $nodes; do
         rc=0
-        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_member "$vm" "$SCRIPTS/guest/node.sh" detach </dev/null) || rc=$?
+        out=$(volume_step "$vol" "$vm" detach) || rc=$?
         case "$rc $out" in
             "0 detached" | "0 not attached") ;;
             "3 not running") echo "$vm" ;;
@@ -2706,7 +2716,7 @@ delete_volume() {
     [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "get $vol" "$META_ERR"
     for vm in $nodes; do
         rc=0
-        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_member "$vm" "$SCRIPTS/guest/node.sh" delete </dev/null) || rc=$?
+        out=$(volume_step "$vol" "$vm" delete) || rc=$?
         ((rc != 255)) || lost "$vm"
         [[ $rc == 0 && $out =~ ^deleted\ [0-9]+$ ]] || die "deleting $vol's replicas on $vm: ${out:-exit $rc}"
         log "$vm: ${out#deleted } replicas of $vol deleted"
