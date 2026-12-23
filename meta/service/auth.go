@@ -61,7 +61,8 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 	method := info.FullMethod[strings.LastIndex(info.FullMethod, "/")+1:]
 	var allowed bool
 	switch method {
-	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain", "PrepareVolumeUse":
+	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain", "PrepareVolumeUse",
+		"UnholdVolume", "AttachMaintenance":
 		allowed = admin
 	case "ReserveInitialization", "StartInitialization", "FinishInitialization":
 		r := req.(*metav1.InitializationRequest)
@@ -77,6 +78,12 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 	case "AttachIdentityVolume":
 		r := req.(*metav1.AttachIdentityVolumeRequest)
 		allowed = admin || (r.GetOnlyIfTarget() && id.Node == r.GetNode() && id.Component == "agent")
+	case "StartMaintenance":
+		allowed = id.Component == "io" && id.Node != "" && id.Node == req.(*metav1.StartMaintenanceRequest).GetNode()
+	case "EndMaintenance":
+		allowed = id.Component == "io" && id.Node != "" && id.Node == req.(*metav1.EndMaintenanceRequest).GetNode()
+	case "ListMaintenance":
+		allowed = admin || (id.Component == "io" && id.Node != "" && id.Node == req.(*metav1.ListMaintenanceRequest).GetNode())
 	case "RegisterNode":
 		allowed = admin || isNode(req.(*metav1.RegisterNodeRequest).GetNode().GetId())
 	case "NodeHeartbeat":

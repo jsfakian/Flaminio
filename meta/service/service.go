@@ -476,6 +476,7 @@ func volumePB(v *domain.Volume) *metav1.Volume {
 			Epoch: u.Epoch, FirstEpoch: v.FirstEpoch, EffectiveProfile: metav1.UseProfile(u.Profile),
 		},
 		FailureDomain: v.FailureDomain, FailureDomainPolicy: v.FailureDomainPolicy,
+		Held: v.Held(), Maintenance: v.Maintenance(),
 	}
 	if out.FailureDomain == "" {
 		out.FailureDomain = domain.DomainNode.String()
@@ -604,11 +605,17 @@ func (s *Service) ConfirmDeletion(ctx context.Context, r *metav1.ConfirmDeletion
 }
 
 func logConfirmation(ctx context.Context, volume, node string, pending []string, rev int64) {
-	caller := "unauthenticated"
+	caller, addr, serial := callerFields(ctx)
+	slog.Info("deletion confirmed", "caller", caller, "peer", addr, "serial", serial,
+		"volume", volume, "node", node, "pending", pending, "revision", rev)
+}
+
+// callerFields are the caller's identity, address and certificate serial, for the log.
+func callerFields(ctx context.Context) (caller, addr, serial string) {
+	caller = "unauthenticated"
 	if id, ok := callerOf(ctx); ok {
 		caller = id.String()
 	}
-	var addr, serial string
 	if p, ok := peer.FromContext(ctx); ok {
 		if p.Addr != nil {
 			addr = p.Addr.String()
@@ -617,8 +624,7 @@ func logConfirmation(ctx context.Context, volume, node string, pending []string,
 			serial = t.State.PeerCertificates[0].SerialNumber.Text(16)
 		}
 	}
-	slog.Info("deletion confirmed", "caller", caller, "peer", addr, "serial", serial,
-		"volume", volume, "node", node, "pending", pending, "revision", rev)
+	return caller, addr, serial
 }
 
 func (s *Service) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error) {

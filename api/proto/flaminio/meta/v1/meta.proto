@@ -114,6 +114,22 @@ service MetadataService {
   // Attaches a paged identity volume and issues its capability token.
   // Caller: an administrator; or, with only_if_target, the node's agent for itself.
   rpc AttachIdentityVolume(AttachIdentityVolumeRequest) returns (AttachIdentityVolumeResponse);
+  // Records that a client's attach on node has ended. Applied only if node is the target and
+  // the volume is held, and not while its first format is reserved or started there. Changes no
+  // epoch. Caller: an administrator.
+  rpc UnholdVolume(UnholdVolumeRequest) returns (UnholdVolumeResponse);
+  // Makes node the target of a volume that no client holds, under a new epoch, for
+  // maintenance. Issues no token. Caller: an administrator.
+  rpc AttachMaintenance(AttachMaintenanceRequest) returns (AttachMaintenanceResponse);
+  // Takes a new epoch and its token, only while node is the maintenance target. Caller: that
+  // node's data plane.
+  rpc StartMaintenance(StartMaintenanceRequest) returns (StartMaintenanceResponse);
+  // Ends node's maintenance of the volume: applied only while the record is a maintenance record
+  // naming node at epoch. Changes no epoch. Caller: that node's data plane.
+  rpc EndMaintenance(EndMaintenanceRequest) returns (EndMaintenanceResponse);
+  // Volumes that name node as their maintenance target: at most 1024, the first by name. Caller:
+  // that node's data plane, or an administrator.
+  rpc ListMaintenance(ListMaintenanceRequest) returns (ListMaintenanceResponse);
   // Consumes durable INITIAL pending refs after create and fence are durable.
   // Caller: that node's data plane.
   rpc CompleteInitialReplicas(CompleteInitialReplicasRequest) returns (CompleteInitialReplicasResponse);
@@ -292,6 +308,10 @@ message Volume {
   // Immutable canonical creation identity, distinct from subsequently sealed effective use.
   UseProfile use_profile = 9;
   InitializationState initialization = 10;
+  // A client's attach stands (docs/issues/17). Also true of a target recorded before this was.
+  bool held = 16;
+  // The target is a maintenance target. Never with held.
+  bool maintenance = 17;
   // Failure domain level the creation asked for: "node", "rack" or "zone", not one a bestEffort
   // placement fell back to. "node" for a volume created before it was recorded. Never empty.
   string failure_domain = 18;
@@ -474,6 +494,69 @@ message AttachResponse {
   // Signed FLCH envelope binding the exact token to target_nonce. Issued only after a new
   // epoch commits, and only when target_nonce is nonempty. Replica tokens are unchanged.
   bytes target_handoff = 3;
+}
+
+message UnholdVolumeRequest {
+  string volume = 1;
+  string node = 2;
+}
+
+message UnholdVolumeResponse {
+  // False: nothing changed.
+  bool applied = 1;
+  // Without its chunks, as in AttachMaintenanceResponse.
+  Volume volume = 2;
+}
+
+message AttachMaintenanceRequest {
+  string volume = 1;
+  string node = 2;
+}
+
+message AttachMaintenanceResponse {
+  // False: a client holds the volume, and nothing changed.
+  bool applied = 1;
+  // Without its chunks, which GetVolume or ReadIdentityVolumePage reads.
+  Volume volume = 2;
+}
+
+message StartMaintenanceRequest {
+  string volume = 1;
+  string node = 2;
+  // As AttachRequest.target_nonce.
+  bytes target_nonce = 3;
+}
+
+message StartMaintenanceResponse {
+  // Without its chunks if paged_legacy: ReadIdentityVolumePage reads them.
+  Volume volume = 1;
+  // As AttachResponse.token.
+  bytes token = 2;
+  // As AttachResponse.target_handoff.
+  bytes target_handoff = 3;
+}
+
+message EndMaintenanceRequest {
+  string volume = 1;
+  string node = 2;
+  uint64 epoch = 3;
+}
+
+message EndMaintenanceResponse {
+  bool applied = 1;
+}
+
+message ListMaintenanceRequest {
+  string node = 1;
+}
+
+message MaintenanceEntry {
+  string volume = 1;
+  uint64 epoch = 2;
+}
+
+message ListMaintenanceResponse {
+  repeated MaintenanceEntry entries = 1;
 }
 
 message PrepareVolumeUseRequest {

@@ -810,6 +810,20 @@ design's mechanics name code that changed since, these win over its text:
    to be lost, or the pod removed, in the middle of the first format.
 10. **The epoch's maximum:** a transition that would pass it is refused, as a client attach is.
 
+11. **What the calls answer** (unit 2). `UnholdVolume` and `AttachMaintenance` answer the volume without its
+   chunks, paged or not: reading them could only fail a call that has committed. `StartMaintenance` answers them
+   as `Attach` does, or for a paged legacy volume the header alone, and `ReadIdentityVolumePage` reads the rest.
+   Its answer also has `target_handoff = 3`, without which its request's nonce (item 3) would serve nothing.
+12. **No forgotten mark** (unit 2). #13 shipped without one, so no call refuses a forgotten node. The node of a
+   maintenance attach must be registered; that is not compared at the commit, as registrations are never removed.
+
+13. **An unhold that fails keeps the unpublish failing,** so Kubernetes retries it and none is lost (S19), a
+   quarantined volume's included: it cannot attach elsewhere until it is repaired either. `applied=false` and
+   `NotFound` are successes.
+14. **The `Maintainer`'s bookkeeping** (unit 3). A `Get` or a start without an answer keeps its place for 10 s. An
+   end is sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted
+   volume. A back-off volume is still read, so a record without work is ended.
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.

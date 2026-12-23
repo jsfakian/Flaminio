@@ -16,6 +16,24 @@ import (
 	"github.com/flaminio/flaminio/pkg/captoken"
 )
 
+// admitTarget refuses a target of a volume whose incarnation or geometry is not supported.
+func admitTarget(h domain.IdentityHeader) error {
+	if h.FirstEpoch == 0 && (h.LegacyIncarnation == "" || !domain.ValidStoreUUID(h.LegacyIncarnation)) {
+		return status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires the enrolled legacy incarnation")
+	}
+	if h.PagedLegacy {
+		_, err := domain.AdmitPagedLegacy(h.SizeBytes, h.ChunkBytes, h.Replicas, h.MinISR)
+		return errStatus(err)
+	}
+	if _, err := h.ChunkCount(); err != nil {
+		return status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
+	}
+	if _, err := domain.AdmitIdentity(h.SizeBytes, h.ChunkBytes, h.Replicas, h.MinISR); err != nil {
+		return status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
+	}
+	return nil
+}
+
 func (s *Service) attachIdentity(ctx context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error) {
 	profile, err := requestedUseProfile(r.GetUseProfile())
 	if err != nil {
@@ -55,14 +73,8 @@ func (s *Service) attachIdentity(ctx context.Context, r *metav1.AttachRequest) (
 		if h.PagedLegacy {
 			return nil, status.Error(codes.FailedPrecondition, "paged volume requires AttachIdentityVolume")
 		}
-		if h.FirstEpoch == 0 && (h.LegacyIncarnation == "" || !domain.ValidStoreUUID(h.LegacyIncarnation)) {
-			return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires the enrolled legacy incarnation")
-		}
-		if _, err := h.ChunkCount(); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
-		}
-		if _, err := domain.AdmitIdentity(h.SizeBytes, h.ChunkBytes, h.Replicas, h.MinISR); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
+		if err := admitTarget(h); err != nil {
+			return nil, err
 		}
 		g, grev, ok, err := s.readGate(ctx, h.ID)
 		if err != nil {
