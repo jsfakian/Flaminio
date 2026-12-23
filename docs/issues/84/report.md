@@ -158,6 +158,14 @@ Found while trying the commands on the servers: the Rust coreutils' `dd` on `rhy
 
 Range `7b5d718..e0482eb`; correctness, then security. 1 Medium, 3 Low, 3 Nits, all fixed: the installed
 client has a script test (C1); a store on a partition is refused, since its flushes cannot be told from the
-disk's others (C2); a server lost during a step ends with 255 (C3); decisions.md states what the flush
+disk's others (C2); a server lost during a step is named as such (C3); decisions.md states what the flush
 control shows (C4); the trace fixture's shape, a lost connection named as such, and `python3 -I` as root
-(Nits). Security: nothing of Low or worse. **State: needs an incremental review.**
+(Nits). Security: nothing of Low or worse.
+
+### Review round 3
+
+Range `e0482eb..aac6cfe`; correctness, then security. 1 Medium, 2 Low, 1 Nit, all fixed. Correctness: the
+partition's refusal (C1, Medium) and an unchecked step that succeeded (C2) had no test that could fail.
+Security: C3's first fix returned 255, on which an unattended campaign resumes, so a container that
+restarted meanwhile would have become the state to compare with. The step now stops with exit 1 and says
+why (S1, S2).

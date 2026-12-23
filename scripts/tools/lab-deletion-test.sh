@@ -364,7 +364,14 @@ run "an older flaminio-meta" 1 'record vol1 "[\"fl-a\"]"; echo unknown >"$w/poll
 said "make meta-up"
 # Volumes on the physical nodes (#84): run_on_phys is the fake VMs' run_on_vm.
 # $w/phys-lost: the connection to the server goes at the first step, for good.
-run_on_phys() { if [[ -e $w/phys-lost && $3 != status ]]; then echo >"$w/phys-lost.now"; return 255; else run_on_vm "$@"; fi; }
+# $w/phys-late: that step still succeeds.
+run_on_phys() {
+    if [[ $3 != status && (-e $w/phys-lost || -e $w/phys-late) ]]; then
+        echo >"$w/phys-lost.now"
+        [[ -e $w/phys-late ]] || return 255
+    fi
+    run_on_vm "$@"
+}
 phys_snapshot() {
     rec "snapshot $1"
     [[ ! -e $w/phys-lost.now ]] || return 255
@@ -418,9 +425,13 @@ run "a container restarts at the detach: nothing deleted" 1 \
     'echo detach >"$w/restarts"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
 said "stopped or restarted"
 called "metactl delete" no
-run "the server is lost at the detach: 255" 255 \
+run "the server is lost at the detach: no 255, on which a campaign resumes" 1 \
     'touch "$w/phys-lost"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
-said "not checked after it"
+said "the connection was lost.*check them now"
+called "metactl delete" no
+run "the server is lost after a detach that succeeded: not a success" 1 \
+    'touch "$w/phys-late"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+said "check them now"
 called "metactl delete" no
 run "a container restarts at the first delete: stops there" 1 \
     'echo delete >"$w/restarts"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'

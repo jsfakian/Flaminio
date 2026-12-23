@@ -558,6 +558,7 @@ touch "$s/sys/block/sda1/partition"
 echo sda1 >"$s/store"
 guest run
 ends 1 guard
+[[ $err == *"is a partition"* ]] || fail "refused for another reason: $err"
 wrote 0
 new_guest "the store on a loop device"
 block loop7 7:7

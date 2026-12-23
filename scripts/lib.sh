@@ -350,12 +350,10 @@ phys_checked() {
     phys_guard_ready "$p" "$before"
     printf '%s before %s\n%s\n' "$(date -u +%FT%TZ)" "$what" "$before" >>"$d/docker.log"
     "$@" || rc=$?
-    if ! after=$(phys_snapshot "$p"); then
-        # 255: the connection is gone, which the callers report as such.
-        ((rc == 255)) || die "$p: cannot list its Docker containers after $what: check them now"
-        warn "$p: lost during $what, its Docker containers not checked after it: check them now"
-        return 255
-    fi
+    # Never 255, even if the connection went: a campaign resumes on 255 by itself, and its next
+    # snapshot would take a restarted container for the state to keep.
+    after=$(phys_snapshot "$p") ||
+        die "$p: cannot list its Docker containers after $what (exit $rc; 255: the connection was lost): check them now, then run the command again"
     printf '%s after %s\n%s\n' "$(date -u +%FT%TZ)" "$what" "$after" >>"$d/docker.log"
     phys_guard_check "$before" "$after" >&2 ||
         die "$p: a Docker container that ran before $what stopped or restarted (above): stopped here; check the server's services now ($d/docker.log)"
