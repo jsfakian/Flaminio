@@ -502,17 +502,22 @@ without a zone.
 **`make drain-unattached`** (not run yet; it needs what `domain-drain-test` needs, and stops if any
 volume exists, if fl-a, fl-b or fl-c is draining, or if another data node could take a replica):
 1. fl-b is drained into fl-c while it holds a volume written with verified data (`SIZE`, 4G) then
-   detached, and one never attached. Each then attaches on fl-a and verifies.
-2. The same with two new volumes: once every move is requested, the data plane of the node that runs
-   the written volume's maintenance target is killed, and started again a minute later. The drain
-   completes, on that node or on another.
-3. A pod started on a volume under maintenance mounts it and verifies its data. Without the CSI driver
-   this step is skipped, and the check says so.
+   detached, and one never attached. Then, with the nodes of fl-a and fl-b stopped, fl-c alone serves
+   both: the written data verifies, and the volume never attached takes a verified write.
+2. The same with two new volumes, both written: once every move is requested, the data plane of the
+   node that runs the first one's maintenance target is killed, and started again a minute later. The
+   drain completes, on that node or on another, and both volumes verify from fl-c alone.
+3. Once the node's socket shows the maintenance target of a pod's volume running, the pod is started on
+   that node: it mounts the volume and verifies its data. Without the CSI driver this step is skipped,
+   and the check says so; if Kubernetes does not answer, the check stops before it changes anything.
 4. `drain-test`, on a volume of its own.
 
-It formats nothing. However it ends, it undrains fl-b and fl-c, starts the nodes again and deletes the
-volumes it made, `du17-…`, and only those; what it cannot restore it names. The drains' progress is in
-`.lab/drain-unattached/`.
+It formats nothing. Its own drains have a time limit that grows with `SIZE`, under 30 minutes. However
+it ends, it stops its drain, undrains fl-b and fl-c, starts the nodes again and deletes the volumes it
+made, `du17-…`, its pod's namespace and volume, and only those. After a failure it first moves their
+replicas off fl-c, attached on fl-a, so that no maintenance target is needed. What it cannot restore it
+names, with the `vol-confirm` command if the pod's volume stays pending for fl-c. The drains' progress
+is in `.lab/drain-unattached/`.
 
 A drained node's chunks stay on its disk until replica garbage collection exists
 ([follow-ups](followups.md) item 8).
