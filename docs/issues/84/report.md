@@ -181,3 +181,13 @@ evidence on kernel 6.6 and on a physical disk stack remains, and #84 stays open 
 Range `aac6cfe..d4a39dd`; correctness, then security. 1 Medium, 1 Low, 3 Nits, all in documents and comments,
 all fixed: the results named only the kernel as still missing (C1); kernel-check.md said that nothing had run
 on a server (C2); `delete_volume`'s exit codes; where the CPUs come from. **State: clear.**
+
+### Conformance and local checks, 2026-12-23
+
+Conformance: **PASS** for S1 to S8 at `a633666`, with the evidence named above still owed. Its document
+points are fixed (kernel-check.md's fixture table, the full result lines, the test driver in decisions.md).
+
+Run locally and passing: `make lint test race contracts hygiene sim crash-test`, and `make sanitize QUICK=1`
+(address, leak and thread sanitizers over their quick selection). Miri runs nightly on the aligned buffers
+only: it cannot run the `io_uring` and ublk code this change touches, which the sanitizers and the kernel
+check cover instead.

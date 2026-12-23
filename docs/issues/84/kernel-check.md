@@ -215,5 +215,5 @@ or `down`, or a signal.
 | a trace line `DS`; `blkdiscard` succeeding; `blkdiscard` failing otherwise | `discard-issued`; `discard-accepted`; `guard` |
 | 2057 writes traced; a lost event | `trace-incomplete` |
 | no `F` on a `write back` data disk; on a `write through` one | `backing-not-flushed`; a pass |
-| the store on a logical volume over RAID1; on a loop device | the `F` of one disk below counts; the loop device's own counts |
+| the store on a logical volume over RAID1; on a loop device | the logical volume's or loop device's own `F` counts; one of a disk below alone is `backing-not-flushed` |
 | no `block_rq_issue` event | `unsupported`/`no-block-trace` |

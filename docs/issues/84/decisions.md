@@ -139,6 +139,10 @@ Approved with the recommended answer to each open question (see Settled at appro
   submitted to the device `--device` names. It shows that the store flushes; that a loop device, a logical
   volume or an array passes the flush on is the kernel's part, and not claimed. Where the spec, the design
   and the rounds above say "data disk", read this.
+- **No separate test driver:** the design's driver, with a trace of every piece's completion, the effective
+  ISR and persistence, is not built. The engine tests hold back, fail or lose one of these steps at a time
+  and assert the answer; the history test records each request's invocation and response, which is what
+  linearizability needs; the simulator covers the replication steps themselves.
 - **No new store test:** `crash_consistency.rs` and `async_commit.rs` already show S2 and S6 (every
   acknowledged write survives a power cut; a commit that did not land is never acknowledged).
 - **`classify_node_request` serves the read-only device too:** its handler first refuses every op but
