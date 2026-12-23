@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -589,6 +590,28 @@ func TestMaintenanceErrors(t *testing.T) {
 			rewriteHeader(t, s, name, func(h *domain.IdentityHeader) { h.Target = "a"; set(h) })
 			all(name, name, "a", codes.NotFound)
 		}
+		// What a client attach refuses to serve takes no maintenance epoch either. (A header without
+		// its incarnation is not even read.)
+		if _, err := create(s, "geometry", 1, 2, 1); err != nil {
+			t.Fatal(err)
+		}
+		rewriteHeader(t, s, "geometry", func(h *domain.IdentityHeader) {
+			h.Target, h.Hold, h.ChunkBytes = "a", domain.HoldMaintenance, 4097
+		})
+		before, _, err := s.readIdentityHeader(bg, "geometry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, call := range []string{"attach", "start"} {
+			if err := calls[call]("geometry", "a"); code(err) != codes.FailedPrecondition {
+				t.Errorf("%s with an unsupported geometry: %v", call, err)
+			}
+		}
+		if after, _, err := s.readIdentityHeader(bg, "geometry"); err != nil || !reflect.DeepEqual(after, before) {
+			t.Errorf("unsupported geometry: %+v, was %+v, %v", after, before, err)
+		}
+		markHeader(t, s, "geometry", "")
+
 		if l, err := s.ListMaintenance(bg, &metav1.ListMaintenanceRequest{Node: "a"}); err != nil || len(l.Entries) != 0 {
 			t.Errorf("list with volumes being created and deleted: %v %v", l, err)
 		}

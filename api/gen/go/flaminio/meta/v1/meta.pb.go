@@ -2759,8 +2759,9 @@ type AttachRequest struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Volume string                 `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
 	Node   string                 `protobuf:"bytes,2,opt,name=node,proto3" json:"node,omitempty"`
-	// If the node is already the target, change nothing and issue no token. For the CSI
-	// controller's publish, which Kubernetes may repeat while the node serves the volume.
+	// If a client already holds the volume on the node, change nothing and issue no token. For a
+	// publish, which Kubernetes may repeat while the node serves the volume. A volume that is not
+	// held is attached under a new epoch, on the node it names too.
 	UnlessTarget bool `protobuf:"varint,3,opt,name=unless_target,json=unlessTarget,proto3" json:"unless_target,omitempty"`
 	// Refuse with FAILED_PRECONDITION unless the node is already the target. A node's agent may
 	// make this call for itself, to start its own target again under a new epoch; it cannot take

@@ -1172,3 +1172,11 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
 | Go | `api/proto`, `meta`, `control` | `main`..`cabd0b18` |
 | Rust | `dataplane` | after unit 6 |
 | Lab and documents | `scripts`, `Makefile`, `docs` | after unit 8 |
+
+### Review round 1, Go (`main`..`cabd0b18`)
+
+- **Security:** 1 Medium, 1 Low, 1 Nit, all fixed. G1-S1: a node's agent could settle for good the use of a volume
+  that only a drain gave it (decisions 21). G1-S2: an unpublish of an impossible id failed for ever (22). G1-S3: the
+  wording of a damaged record beside an instance that is down.
+- **Correctness:** 3 Low, 1 Nit, all fixed. G1-C1: the comment of `unless_target`. G1-C2: the admission check of a
+  maintenance epoch had no test. G1-C3 and G1-C4: the same as S2 and S3.
