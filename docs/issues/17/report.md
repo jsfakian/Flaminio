@@ -1188,3 +1188,27 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
   (decisions 25).
 - **Correctness:** 1 Medium, 2 Low, 1 Nit, all fixed. C1 and C4: the same as S1 and S5. C2: a node with a failed store
   took epochs. C3: the simulator did not check an end's epoch, nor a start over an unheld record.
+
+### Review round 2, Go (`cabd0b18`..`089e78ca`)
+
+- **Security:** clear; round 1's findings are closed.
+- **Correctness:** round 1's are closed. 2 Low, both fixed. G2-C1: decisions 21 had no simulator check. G2-C2: the
+  contract did not state its refusals.
+
+### Review, lab check and documents, first pass (`main`..`089e78ca`)
+
+- **Security:** 1 High, 1 Low, 1 Nit. **Correctness:** 2 High (one of them the same), 3 Medium, 4 Low, 2 Nits. All fixed.
+- L1-S1 = L1-C2 (High): the way back told the operator to attach each marked volume, which is refused for a
+  filesystem and seals an unknown use as raw for good.
+- L1-C1 (High): the check read the data from a node that had it before the drain, so a wrong copy passed.
+- L1-C3 to C5 (Medium): a failed pod step left its volume behind; the restore relied on the feature under test; the
+  pod step passed with no maintenance target running.
+- The rest: a drain left running after a failure, a failed probe read as "no CSI driver", the protocol's row of
+  `UnholdVolume`, time limits, and the namespace. L1-C9, a bug the ADR names, had been added meanwhile (R1-C3).
+
+### Review round 2, Rust (`8467086d`..`7d0b0645`)
+
+- **Security:** 1 Medium, 1 Low, 2 Nits. S1: page reads of a running target piled up in the queue shared with
+  heartbeats. S2: rows had no bound in bytes. S3: a trickling read. S4: a set never pruned.
+- **Correctness:** 1 Medium, 3 Low. C1 and C2: two guards without a test. C3: a start that took its epoch and failed
+  was tried again without the back-off of S11. C4: the same as S4. Round 1's findings are closed, R1-S2 with S1 and S2.

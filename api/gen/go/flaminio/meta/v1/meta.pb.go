@@ -2767,6 +2767,7 @@ type AttachRequest struct {
 	// make this call for itself, to start its own target again under a new epoch; it cannot take
 	// a volume from another node. A target never restarts under the epoch it had: replicas order
 	// a target's sessions by epoch and session number, and a new process numbers from 1 again.
+	// Also FAILED_PRECONDITION for a volume whose use is not settled, while no client holds it.
 	OnlyIfTarget bool `protobuf:"varint,4,opt,name=only_if_target,json=onlyIfTarget,proto3" json:"only_if_target,omitempty"`
 	// Unknown/omitted means raw admission, never initialization authority.
 	UseProfile UseProfile `protobuf:"varint,5,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`

@@ -136,6 +136,7 @@ type MetadataServiceClient interface {
 	PrepareVolumeUse(ctx context.Context, in *PrepareVolumeUseRequest, opts ...grpc.CallOption) (*VolumeResponse, error)
 	// Reserves one initialization operation for the current target process. Caller: that
 	// node's agent. Exact Reserved retries may recover credentials with the same nonce.
+	// FAILED_PRECONDITION while no client holds the volume: a drain's target formats nothing.
 	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
@@ -735,6 +736,7 @@ type MetadataServiceServer interface {
 	PrepareVolumeUse(context.Context, *PrepareVolumeUseRequest) (*VolumeResponse, error)
 	// Reserves one initialization operation for the current target process. Caller: that
 	// node's agent. Exact Reserved retries may recover credentials with the same nonce.
+	// FAILED_PRECONDITION while no client holds the volume: a drain's target formats nothing.
 	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME

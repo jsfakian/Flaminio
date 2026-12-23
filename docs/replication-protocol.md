@@ -67,7 +67,7 @@ moves (§7). Each row is one conditional write of the volume's header; none chan
 | `Attach`: a client's | always | `epoch += 1`, target := node, held |
 | the same, repeated by a publish | always | nothing if the volume is held and node is its target; else as `Attach` |
 | the same, by the node's agent for its own target | target = node | `epoch += 1`, held |
-| `UnholdVolume`: a client's attach on node has ended | target = node, held | not held |
+| `UnholdVolume`: a client's attach on node has ended | target = node, held, no first format in progress | not held |
 | `AttachMaintenance`: the drain's | not held | `epoch += 1`, target := node, under maintenance |
 | `StartMaintenance`: the maintenance node's | under maintenance, target = node | `epoch += 1`, and the token |
 | `EndMaintenance`: the maintenance node's | under maintenance, target = node, same epoch | not held |
