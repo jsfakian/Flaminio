@@ -1426,3 +1426,20 @@ fn a_deleted_volume_ends_a_client_target_too() {
         [Output::Deposed { .. }]
     ));
 }
+
+/// The answer to an end, or its failure, lets the next scan send it again; until then none does.
+#[test]
+fn a_failed_end_is_sent_again_and_an_unanswered_one_is_not() {
+    let mut n = Node::running(1);
+    n.hold = |c| matches!(c, Call::EndMaintenance(_));
+    n.detach(G);
+    n.scan();
+    n.scan();
+    assert_eq!(n.ends(), [8]);
+    n.fail = |c| matches!(c, Call::EndMaintenance(_)).then_some(Code::Unavailable);
+    n.release();
+    n.fail = |_| None;
+    n.scan();
+    assert_eq!(n.ends(), [8, 8]);
+    assert!(!n.v().maintenance);
+}

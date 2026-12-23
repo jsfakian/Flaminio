@@ -1218,3 +1218,10 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
 - **Security:** 1 Low, 1 Nit. **Correctness:** 1 Medium (the same as the Low), 1 Nit. All fixed. L2-C1 = L2-S1: after
   a failed pod step the restore attached the pod's volume as raw, which is always refused, so it still needed a
   maintenance target. The other findings of the first pass are closed.
+
+### Review round 3
+
+- **Rust** (`7d0b0645`..`697ce713`). Correctness: clear, 1 Nit, fixed. Security: 2 Low, fixed. R3-S1: the ends and
+  starts of one listing had no limit. R3-S2: a page's bound was on the wire, not in memory.
+- **Lab check** (`c0168255`..`ea12f9e3`). Correctness and safety: 1 Low, 2 Nits, fixed. L3-C1: a pod that did not
+  start on one node was tried again only there.

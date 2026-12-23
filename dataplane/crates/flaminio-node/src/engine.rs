@@ -38,7 +38,7 @@ use flaminio_net::session::AcceptedIdentity;
 use flaminio_repl::extent::Extent;
 use flaminio_repl::geometry::{self, Geometry};
 use flaminio_repl::initialization::{Profile, valid_operation};
-use flaminio_repl::maintenance::{End, Maintainer, Output as MOut};
+use flaminio_repl::maintenance::{End, MAX_LISTED, Maintainer, Output as MOut};
 use flaminio_repl::meta::{
     ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
 };
@@ -1048,11 +1048,15 @@ fn apply_page(
     if r.chunks.len() > shape.chunks as usize - page.chunks.len() {
         return Err("paged volume has more rows than its geometry".into());
     }
+    let (replicas, min_isr) = (h.replicas as usize, h.min_isr as usize);
     for row in r.chunks {
         if row.index as usize != page.chunks.len() {
             return Err("paged volume page is not contiguous".into());
         }
         let chunk = row.chunk.ok_or("paged volume page has an empty chunk")?;
+        if !valid_page_row(&chunk, replicas, min_isr) {
+            return Err("paged volume page has an invalid row".into());
+        }
         page.chunks.push(chunk);
     }
     page.next_chunk = r.next_chunk;
@@ -1060,7 +1064,7 @@ fn apply_page(
         if page.chunks.len() != page.header.chunks.len() && !page.header.chunks.is_empty() {
             return Err("paged volume page count does not match its header".into());
         }
-        page.header.chunks = page.chunks.clone();
+        page.header.chunks = std::mem::take(&mut page.chunks);
         page.header.paged_legacy = true;
         Ok(true)
     } else if r.next_chunk as usize != page.chunks.len() {
@@ -1068,6 +1072,19 @@ fn apply_page(
     } else {
         Ok(false)
     }
+}
+
+/// The service records no more released copies of a chunk (`MaxReleasedRefs` in meta/domain).
+const MAX_RELEASED_REFS: usize = 2;
+
+/// Bounds what a row of a page takes in memory, where an empty reference is far larger than in the
+/// page. The lists that [`valid_chunk_membership`] does not count are no longer than the service
+/// records them (`IdentityChunk.Validate` in meta/domain).
+fn valid_page_row(c: &pb::ChunkMeta, replicas: usize, min_isr: usize) -> bool {
+    c.released_refs.len() <= MAX_RELEASED_REFS
+        && c.initial_pending_refs.len() <= replicas
+        && c.isr_refs.len() <= replicas + 1
+        && valid_chunk_membership(std::slice::from_ref(c), replicas, min_isr)
 }
 
 fn uuid_text(uuid: [u8; 16]) -> String {
@@ -1408,6 +1425,7 @@ enum MetaWait {
     },
     EndMaintenance {
         volume: String,
+        attempt: u64,
     },
 }
 
@@ -3643,8 +3661,7 @@ impl<D: BlockDevice> Engine<D> {
                         };
                         match apply_page(page, r) {
                             Ok(true) => {
-                                a.volume = Some(page.header.clone());
-                                a.page = None;
+                                a.volume = a.page.take().map(|page| page.header);
                             }
                             Ok(false) => {
                                 let next = page.next_chunk;
@@ -3745,7 +3762,7 @@ impl<D: BlockDevice> Engine<D> {
                         let page = rt.page.as_mut().expect("page");
                         match apply_page(page, r) {
                             Ok(true) => {
-                                let v = page.header.clone();
+                                let v = std::mem::take(&mut page.header);
                                 rt.page = None;
                                 self.apply_refresh(now, us, &volume, generation, sm_req, v);
                             }
@@ -3936,7 +3953,8 @@ impl<D: BlockDevice> Engine<D> {
             MetaWait::StartMaintenance { volume, .. } => {
                 self.on_maintenance_started(volume, answer)
             }
-            MetaWait::EndMaintenance { volume } => {
+            MetaWait::EndMaintenance { volume, attempt } => {
+                self.maintainer.on_end_answered(&volume, attempt);
                 if let Answer::Failed { code, message } = answer {
                     eprintln!(
                         "flaminio-node: {volume}: ending the maintenance failed: {code:?}: {message}"
@@ -4708,6 +4726,14 @@ impl<D: BlockDevice> Engine<D> {
             }
             _ => return,
         };
+        if entries.len() > MAX_LISTED {
+            // Cut by the `Maintainer`, which knows whose turn it is, and not here by name.
+            eprintln!(
+                "flaminio-node: maintenance list: {} volumes, more than {MAX_LISTED}: the others \
+                 wait for a later list",
+                entries.len()
+            );
+        }
         let mut list = Vec::with_capacity(entries.len());
         for e in entries {
             // Listed names reach log lines, the control socket and the run marks' path.
@@ -4890,7 +4916,10 @@ impl<D: BlockDevice> Engine<D> {
                         node,
                         epoch,
                     }),
-                    MetaWait::EndMaintenance { volume },
+                    MetaWait::EndMaintenance {
+                        attempt: self.maintainer.end_attempt(&volume).unwrap_or(0),
+                        volume,
+                    },
                 ),
                 MOut::Start { vol, view } => {
                     let (token, handoff) = grant.take().unwrap_or_default();
@@ -9282,54 +9311,152 @@ mod metadata_tests {
         assert_eq!(versions(&f), all(5));
     }
 
+    /// Applies a page to a read that has none yet.
+    fn read_of(page: pb::ReadIdentityVolumePageResponse) -> (PageAssembly, Result<bool, String>) {
+        let header = page.header.as_ref().unwrap();
+        let mut read = PageAssembly {
+            header: pb::Volume::default(),
+            chunks: Vec::new(),
+            header_revision: 0,
+            gate_revision: 0,
+            next_chunk: 0,
+            first_epoch: header.first_epoch,
+            lid: header.legacy_incarnation.clone(),
+        };
+        let applied = apply_page(&mut read, page);
+        (read, applied)
+    }
+
+    /// The row of a chunk with every list as long as the service can record it: five replicas and
+    /// the destination of a move, all in sync, and two released copies.
+    fn largest_row() -> pb::ChunkMeta {
+        let store = |i: usize| store_of(&format!("{i:0>128}"), 81);
+        let stores = |n| (0..n).map(store).collect::<Vec<_>>();
+        pb::ChunkMeta {
+            identity_schema: 2,
+            replica_refs: stores(6),
+            isr_refs: stores(6),
+            moving_from_ref: Some(store(0)),
+            moving_to_ref: Some(store(5)),
+            released_refs: stores(2),
+            isr_ver: u64::MAX,
+            move_kind: 1,
+            move_operation: vec![7; 16],
+            initial_operation: vec![7; 16],
+            ..Default::default()
+        }
+    }
+
     /// A page takes every volume the service can have, and no byte more than it sends.
     #[test]
     fn a_page_holds_what_the_service_can_send() {
-        fn apply(page: pb::ReadIdentityVolumePageResponse) -> Result<bool, String> {
-            let header = page.header.as_ref().unwrap();
-            let mut read = PageAssembly {
-                header: pb::Volume::default(),
-                chunks: Vec::new(),
-                header_revision: 0,
-                gate_revision: 0,
-                next_chunk: 0,
-                first_epoch: header.first_epoch,
-                lid: header.legacy_incarnation.clone(),
-            };
-            apply_page(&mut read, page)
-        }
+        let apply = |page| read_of(page).1;
         let len = flaminio_metaclient::volume_page_encoded_len;
         // Names of 128 bytes, five replicas, and in every chunk a move and all it can have besides.
-        let store = |i: usize| store_of(&format!("{i:0>128}"), 81);
-        let stores = |n| (0..n).map(store).collect::<Vec<_>>();
         let mut f = paged();
         f.volume.id = "v".repeat(128);
         f.volume.target = "n".repeat(128);
-        f.volume.fenced_refs = stores(16);
+        f.volume.fenced_refs = vec![store_of(&"n".repeat(128), 81); 16];
         (f.volume.replicas, f.volume.epoch) = (5, u64::MAX);
-        for c in &mut f.volume.chunks {
-            (c.replica_refs, c.isr_refs) = (stores(6), stores(6));
-            (c.moving_from_ref, c.moving_to_ref) = (Some(store(0)), Some(store(5)));
-            c.released_refs = stores(2);
-            (c.isr_ver, c.move_kind) = (u64::MAX, 1);
-            (c.move_operation, c.initial_operation) = (vec![7; 16], vec![7; 16]);
-        }
+        f.volume.chunks.fill(largest_row());
         let mut page = page_of(&f, 0);
         assert!(len(&page) > PAGE_BYTES * 9 / 10, "{}", len(&page));
         assert_eq!(apply(page.clone()), Ok(false));
-        // Up to the bound and past it, by a name that no service gives.
-        let node = |page: &mut pb::ReadIdentityVolumePageResponse, bytes| {
-            let c = page.chunks[0].chunk.as_mut().unwrap();
-            c.replica_refs[0].node.push_str(&"x".repeat(bytes));
+        // Up to the bound and past it, by a text that no service gives.
+        let pad = |page: &mut pb::ReadIdentityVolumePageResponse, bytes| {
+            let header = page.header.as_mut().unwrap();
+            header.target.push_str(&"x".repeat(bytes));
         };
         // The first makes every length as wide as it will be.
-        node(&mut page, 20_000);
+        pad(&mut page, 20_000);
         let rest = PAGE_BYTES - len(&page);
-        node(&mut page, rest);
+        pad(&mut page, rest);
         assert_eq!(len(&page), PAGE_BYTES);
         assert_eq!(apply(page.clone()), Ok(false));
-        node(&mut page, 1);
+        pad(&mut page, 1);
         assert!(apply(page).unwrap_err().contains("exceeds"));
+    }
+
+    /// A row is refused at its page, before it is kept, when a list in it is longer than any that
+    /// the service records: an empty reference is far larger in memory than in the page.
+    #[test]
+    fn a_page_with_a_longer_row_than_the_service_records_is_refused() {
+        let mut f = paged();
+        f.volume.replicas = 5;
+        f.volume.chunks.fill(largest_row());
+        let first = page_of(&f, 0);
+        let apply = |row: &pb::ChunkMeta| {
+            let mut page = first.clone();
+            page.chunks[1].chunk = Some(row.clone());
+            let (read, applied) = read_of(page);
+            assert_eq!(read.chunks.len(), if applied.is_ok() { 128 } else { 1 });
+            applied
+        };
+        // A new chunk none of whose copies is there yet.
+        let initial = pb::ChunkMeta {
+            replica_refs: largest_row().replica_refs[..5].to_vec(),
+            isr_refs: largest_row().isr_refs[..5].to_vec(),
+            initial_pending_refs: largest_row().replica_refs[..5].to_vec(),
+            moving_from_ref: None,
+            moving_to_ref: None,
+            released_refs: vec![],
+            move_kind: 0,
+            move_operation: vec![],
+            ..largest_row()
+        };
+        let names = |n: usize| (0..n).map(|i| format!("{i:0>128}")).collect::<Vec<_>>();
+        let named = pb::ChunkMeta {
+            replicas: names(6),
+            isr: names(6),
+            moving_from: names(1).remove(0),
+            moving_to: names(6).remove(5),
+            ..Default::default()
+        };
+        for row in [&largest_row(), &initial, &named] {
+            assert_eq!(apply(row), Ok(false));
+        }
+        type Longer = fn(&mut pb::ChunkMeta);
+        let cases: [(&str, &pb::ChunkMeta, Longer); 9] = [
+            ("replicas", &largest_row(), |c| {
+                c.replica_refs.push(store_of("n", 81))
+            }),
+            ("in sync", &largest_row(), |c| {
+                c.isr_refs.push(store_of("n", 81))
+            }),
+            ("released", &largest_row(), |c| {
+                c.released_refs.push(Default::default())
+            }),
+            ("pending", &initial, |c| {
+                c.initial_pending_refs.push(Default::default())
+            }),
+            ("names beside references", &largest_row(), |c| {
+                c.replicas.push(String::new())
+            }),
+            ("in-sync names beside references", &largest_row(), |c| {
+                c.isr.push(String::new())
+            }),
+            ("replica names", &named, |c| c.replicas.push("n".into())),
+            ("in-sync names", &named, |c| c.isr.push("n".into())),
+            ("references beside names", &named, |c| {
+                c.isr_refs = vec![Default::default(); 7]
+            }),
+        ];
+        for (name, row, longer) in cases {
+            let mut row = row.clone();
+            longer(&mut row);
+            assert!(apply(&row).unwrap_err().contains("invalid row"), "{name}");
+        }
+    }
+
+    /// A finished read is the header with every row, moved there and not copied.
+    #[test]
+    fn a_finished_read_holds_its_rows_once() {
+        let f = paged();
+        let (mut read, applied) = read_of(page_of(&f, 0));
+        assert_eq!(applied, Ok(false));
+        assert_eq!(apply_page(&mut read, page_of(&f, SECOND)), Ok(true));
+        assert!(read.chunks.is_empty());
+        assert_eq!(read.header.chunks, f.volume.chunks);
     }
 
     #[test]

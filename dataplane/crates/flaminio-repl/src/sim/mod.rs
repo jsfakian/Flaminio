@@ -1320,6 +1320,11 @@ impl Sim {
                     (MetaRequest::StartMaintenance { .. }, MetaReply::Applied { vol, view }) => {
                         n.maintainer.on_started(*vol, view);
                     }
+                    (MetaRequest::EndMaintenance { vol, .. }, _) => {
+                        if let Some(attempt) = n.maintainer.end_attempt(&vol) {
+                            n.maintainer.on_end_answered(&vol, attempt);
+                        }
+                    }
                     _ => {}
                 }
                 self.maintain(p.to, credentials);

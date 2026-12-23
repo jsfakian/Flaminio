@@ -828,8 +828,14 @@ design's mechanics name code that changed since, these win over its text:
    sends them, and no page is larger than the service's own bound, for attaches and refreshes too. A start that
    failed or was never answered, and whose epoch a later listing shows, is ended at that epoch and backs off (S11).
    A drain's new ask in between cannot be told from it, and is ended once at most: the drain asks again. An end is
-   sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted volume.
-   A back-off volume is still read, so a record without work is ended.
+   sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted volume; a
+   record read without work is ended the same way, and not read again at that epoch. A volume has one end in
+   flight, given up after 10 s. The first is sent at once, unless an earlier one of the volume is in flight; a
+   listing sends others only while fewer than 16 are in flight, those that waited longest first. A listing begins
+   at most two reads for each place under the limit, and so no more starts. A volume in back-off and asked for
+   again is still read, so a record without work is ended. Of a listing of more than 1,024 volumes, which the
+   service does not send, the node keeps 1,024 waiting, by turn and not by name. A row of a page is checked before
+   it is kept, with the service's own bounds on its lists.
 
 15. **The CSI driver** (unit 4). The publish's first read moves past an older instance too. A publish that only
    older instances answer is `Unavailable` (#79 gave `FailedPrecondition`). A data-plane refusal the plugin does not
@@ -892,7 +898,9 @@ design's mechanics name code that changed since, these win over its text:
 
 24. **A volume that fails waits behind the others** (review R1-C1, R1-S1, Medium). A failed or unanswered read or
    start frees its place, and its volume goes behind those not yet tried, so volumes that cannot be read never keep
-   the places of a node. A node whose store has failed starts nothing (R1-C2). `--max-maintenance` is 0 to 16
+   the places of a node. A volume listed for the first time goes before those already
+   tried. Accepted: one listed together with many that fail waits for at most one turn of each, four a listing at
+   the default limit (R3-S1). A node whose store has failed starts nothing (R1-C2). `--max-maintenance` is 0 to 16
    (R1-C4, R1-S5).
 25. **Accepted: the token of an ended maintenance epoch could start a device** (R1-S3, Low). The engine refuses a
    client attach on a maintenance record, but once that maintenance has ended the record only says that no client
