@@ -2109,7 +2109,9 @@ cmd_domain_drain_test() {
 
     # Whatever happens from here, the nodes are undrained and fl-c has no zone, as before.
     trap 'warn "restoring $VM_B and $VM_C after a failure; delete the volumes dz18s and dz18b by hand";
-          metactl "$VM_A" "$VM_A" undrain "$VM_B" >/dev/null; metactl "$VM_A" "$VM_A" undrain "$VM_C" >/dev/null; zone_of_c ""' EXIT
+          metactl "$VM_A" "$VM_A" undrain "$VM_B" >/dev/null || warn "undrain $VM_B by hand"
+          metactl "$VM_A" "$VM_A" undrain "$VM_C" >/dev/null || warn "undrain $VM_C by hand"
+          zone_of_c "" || warn "clear the zone of $VM_C by hand"' EXIT
     metactl "$VM_A" "$VM_A" register "$VM_A" "" topology.kubernetes.io/zone=lab-a flaminio.io/rack=rack-a >/dev/null
     metactl "$VM_A" "$VM_A" register "$VM_B" "" topology.kubernetes.io/zone=lab-b flaminio.io/rack=rack-b >/dev/null
     zone_of_c lab-c

@@ -201,14 +201,14 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 			return nil, errStatus(err)
 		}
 		if !lifeOK || life.LastUUID == nil || *life.LastUUID != to.DeviceUUID || life.Generation != r.GetExpectedStoreGeneration() {
-			return nil, status.Error(codes.FailedPrecondition, "destination lifetime")
+			return nil, status.Error(codes.FailedPrecondition, domain.DestinationRefusal+"lifetime")
 		}
 		draining, err := s.nodeIsDraining(ctx, to.Node)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		if draining {
-			return nil, status.Errorf(codes.FailedPrecondition, "destination %q is draining", to.Node)
+			return nil, status.Errorf(codes.FailedPrecondition, domain.DestinationRefusal+"%q is draining", to.Node)
 		}
 		h, hrev, err := s.readIdentityHeader(ctx, r.GetVolume())
 		if err != nil {

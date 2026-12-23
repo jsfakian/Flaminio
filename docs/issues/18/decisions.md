@@ -328,6 +328,10 @@ rule of the spec contradicts #90's.
 - **#17, #45 and #72 have not landed,** so their halves of the hand-offs stay due with them. The rule
   for other refusals (S14) already serves #78's draining destination and #90's
   `destination lifetime`, a store that changed since the listing, which failed the step before.
+- **A refusal is the destination's only if its message starts with `destination `**
+  (`domain.DestinationRefusal`) or its code is `ResourceExhausted`; any other failed precondition blocks
+  the volume's chunk alone (S14, amended). Without it, one damaged volume took every destination away from
+  the volumes listed after it. #72 must begin its refusals of a destination that way.
 - **`BlockedError` is checked before `CheckDrain`,** as designed, so the last progress line of a
   blocked drain does not count pending creations or incoming moves.
 - **The drain's new tests are in `control/drain/placement_test.go`,** beside `drain_test.go`.

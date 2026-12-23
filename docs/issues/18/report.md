@@ -305,3 +305,21 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built 2026-12-23 on #90's branch. Differences from the plan: [decisions.md](decisions.md), "Settled at
+implementation". `make domain-drain-test` is written and has not run.
+
+### Review round 1
+
+Range `008ef07..fb2b7fa`; correctness and security. 3 Low (one found by both), 5 Nits:
+
+- **C1 and S1 (Low)** one damaged volume took every destination away from the volumes after it, and healthy
+  volumes were named as blocked: only a refusal that concerns the destination does so now (S14, amended).
+- **C2 (Low)** the rollback text left out that attached volumes can change no ISR.
+- **Nits** fixed: a volume whose chunks are all blocked is no longer shown as waiting for a target (N1); the
+  lab check restores each thing even if another fails (N2, S2); a test that unknown words come before the
+  bound of releases (N3). Left: labels have no length limit (S3); that belongs to `RegisterNode`, and a node
+  can block these drains by its labels in any case (design, "Named, not accepted").
+**State: needs an incremental review.**

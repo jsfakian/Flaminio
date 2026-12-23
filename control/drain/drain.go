@@ -320,7 +320,6 @@ func filter(nodes []string, keep func(string) bool) []string {
 // left of it, and the destinations of the moves it was given.
 func stepVolume(ctx context.Context, c metav1.MetadataServiceClient, node string, v *metav1.Volume,
 	d *destinations) (p Progress, moved []string, err error) {
-	waiting := false
 	level, policy, unknown := placement(v.GetFailureDomain(), v.GetFailureDomainPolicy())
 	blocked := BlockedVolume{ID: v.GetId(), Level: level.String(), Policy: policy.String()}
 	if unknown != nil {
@@ -340,9 +339,6 @@ chunks:
 			continue
 		}
 		p.Remaining++
-		if v.GetTarget() == "" {
-			waiting = true
-		}
 		if ch.GetMovingFromRef() != nil {
 			p.Moving++
 			continue
@@ -395,6 +391,11 @@ chunks:
 					block(d.why(ch, node, refusal, to, level, policy))
 					continue chunks
 				}
+				if status.Code(err) == codes.FailedPrecondition && !strings.HasPrefix(refusal, domain.DestinationRefusal) {
+					// It concerns the volume: no other destination would do, and this one is not at fault.
+					block(refusal)
+					continue chunks
+				}
 				// It concerns the destination: choose another.
 				d.out[to] = refusal
 				continue
@@ -413,7 +414,8 @@ chunks:
 	if blocked.Chunks > 0 {
 		p.BlockedVolumes = append(p.BlockedVolumes, blocked)
 	}
-	if waiting {
+	// A target would not help a blocked chunk.
+	if v.GetTarget() == "" && p.Remaining > blocked.Chunks {
 		p.Unattached = append(p.Unattached, v.GetId())
 	}
 	return p, moved, nil

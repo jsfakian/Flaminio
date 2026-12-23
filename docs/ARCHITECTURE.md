@@ -1113,8 +1113,9 @@ Standard objects (`StorageClass`, `PVC`, `VolumeSnapshotClass`) remain the tenan
 - **Recorded failure domains (docs/issues/18) end the rollback.** Volumes record the level and
   policy they were created with. Headers of identity volumes are read strictly, so an older
   metadata service refuses every volume this version created (`DataLoss`): it cannot read, attach
-  or move one, completes no drain, and can only delete it, as a damaged one. Do not roll the metadata service back below this
-  version once it has created a volume. Nothing enforces the rule; going forward again restores
+  or move one, completes no drain, and can only delete it, as a damaged one. A volume already
+  attached can change no ISR: once a replica fails, its writes wait until the service goes forward
+  again. Do not roll the metadata service back below this version once it has created a volume. Nothing enforces the rule; going forward again restores
   service, with nothing lost. An instance from before store identities (docs/issues/90), which is
   not supported once they are active, would instead drop the level and policy of every volume
   attached meanwhile, silently and for good: they then read as `node`, `strict`, and only creating

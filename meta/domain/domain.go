@@ -128,6 +128,11 @@ var (
 	ErrNotTarget = errors.New("not the volume's target")
 )
 
+// DestinationRefusal starts the message of a move's failed precondition that concerns its
+// destination, whatever the volume. The drain tries that destination for no other chunk of a step;
+// any other failed precondition concerns the volume alone (docs/issues/18, S14).
+const DestinationRefusal = "destination "
+
 var idPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
 // ValidID reports whether s may name a volume or a node.

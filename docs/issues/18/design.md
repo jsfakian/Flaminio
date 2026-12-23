@@ -2,7 +2,7 @@
 
 How the [spec](spec.md)'s rules are built. Settled choices: decisions (after approval).
 Approved 2026-11-13; changed after approval by plan review round 1 (decisions.md); not
-implemented.
+implemented when approved; built 2026-12-23 ([report](report.md)).
 
 The facts it starts from:
 - **The header:** `Header` has no level or policy (`meta/domain/domain.go:37`); `NewVolume` copies

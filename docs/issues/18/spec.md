@@ -129,7 +129,9 @@ them, makes that chunk blocked for the step. It is not a failure of the drain, a
 destination stays a candidate for other chunks. A proposal refused for another cause (issue
 #72's destination without room or a capacity report, issue #78's draining destination) takes
 that destination out of the step's choice, for every chunk, and S10 chooses again; with none
-left, the chunk is blocked, its reason the last refusal (S12).
+left, the chunk is blocked, its reason the last refusal (S12). A failed precondition whose message
+does not start with `destination ` concerns the volume (its replica gate is missing, it is
+quarantined): its chunk is blocked with that reason, and no destination is taken out.
 
 ### Unchanged, and docs
 

@@ -231,7 +231,7 @@ func TestDrainMovesTheRestAndFails(t *testing.T) {
 		!slices.Equal(p.BlockedVolumes, []BlockedVolume{{ID: "v1", Level: "zone", Policy: "strict", Why: why, Chunks: 4}}) {
 		t.Fatalf("step: %+v", p)
 	}
-	if want := "6 chunk replicas left, 2 moving; 4 blocked (no destination): v1 (zone/strict, 4 chunks: " + why + "); waiting for a target: [v1 v2]"; p.String() != want {
+	if want := "6 chunk replicas left, 2 moving; 4 blocked (no destination): v1 (zone/strict, 4 chunks: " + why + "); waiting for a target: [v2]"; p.String() != want {
 		t.Fatalf("progress %q\nwant %q", p, want)
 	}
 
@@ -272,9 +272,11 @@ func TestDrainBlocksUnknownWords(t *testing.T) {
 	createOn(t, c, store, "v1", "", "", 2, "a", "b")
 	createOn(t, c, store, "v2", "", "", 1, "a", "b")
 	addNode(t, c, "c", nil)
+	// Before the bound of releases: a deletion would not unblock it.
+	release(t, store, "v1", 0, storeOf("d"), storeOf("e"))
 	p := step(t, c, "b")
 	const shown = `v1 ("x"/"y", 2 chunks: failure domain or policy not known to the drain)`
-	if p.Moving != 1 || p.Blocked != 2 || !strings.Contains(p.String(), shown) {
+	if p.Moving != 1 || p.Blocked != 2 || len(p.Held) != 0 || !strings.Contains(p.String(), shown) {
 		t.Fatalf("step: %s", p)
 	}
 	completeMoves(t, c, "v2")
@@ -414,7 +416,7 @@ func TestDrainTakesARefusedDestinationOut(t *testing.T) {
 				to := r.GetToRef().GetNode()
 				asked[to]++
 				if slices.Contains(refused, to) {
-					return status.Errorf(code, "node %s has no current capacity report", to)
+					return status.Errorf(code, "destination %s has no current capacity report", to)
 				}
 				return nil
 			}))
@@ -427,16 +429,16 @@ func TestDrainTakesARefusedDestinationOut(t *testing.T) {
 			refused = []string{"c", "d"}
 			p := step(t, c, "b")
 			// The first chunk was refused itself; the later ones name their own candidates.
-			later := "every candidate refused earlier in this step: c: node c has no current capacity report; d: node d has no current capacity report"
+			later := "every candidate refused earlier in this step: c: destination c has no current capacity report; d: destination d has no current capacity report"
 			if p.Remaining != 3 || p.Blocked != 3 || p.Refused != 0 || len(p.BlockedVolumes) != 2 ||
-				p.BlockedVolumes[0].Why != "node d has no current capacity report" || p.BlockedVolumes[1].Why != later {
+				p.BlockedVolumes[0].Why != "destination d has no current capacity report" || p.BlockedVolumes[1].Why != later {
 				t.Fatalf("step: %+v", p)
 			}
 			if asked["c"] != 1 || asked["d"] != 1 {
 				t.Fatalf("asked %v", asked)
 			}
 			err := runBlocked(t, c, "b")
-			for _, why := range []string{"2 chunks: node d has no current capacity report)", "1 chunks: " + later + ")"} {
+			for _, why := range []string{"2 chunks: destination d has no current capacity report)", "1 chunks: " + later + ")"} {
 				if !strings.Contains(err.Error(), why) || !strings.Contains(p.String(), why) {
 					t.Fatalf("%q is not in %q and %q", why, err, p)
 				}
@@ -447,6 +449,25 @@ func TestDrainTakesARefusedDestinationOut(t *testing.T) {
 				t.Fatalf("with d: %s, asked %v", p, asked)
 			}
 		})
+	}
+}
+
+// A volume the service refuses to move for a fault of its own is blocked alone, with that reason:
+// its chunk's candidates stay, and the volumes listed after it move.
+func TestDrainPassesADamagedVolume(t *testing.T) {
+	c, _, store := client(t)
+	addNode(t, c, "a", nil)
+	addNode(t, c, "b", nil)
+	createOn(t, c, store, "v1", "node", "strict", 1, "a", "b")
+	createOn(t, c, store, "v2", "node", "strict", 2, "a", "b")
+	addNode(t, c, "c", nil)
+	if ok, err := store.Txn(context.Background(), nil, []kv.Op{{Key: "/flaminio/v1/replica-gate/v1", Delete: true}}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	p := step(t, c, "b")
+	if p.Moving != 2 || p.Blocked != 1 || p.Refused != 0 || len(p.BlockedVolumes) != 1 ||
+		p.BlockedVolumes[0].ID != "v1" || p.BlockedVolumes[0].Why != "replica gate missing" {
+		t.Fatalf("step: %+v", p)
 	}
 }
 
