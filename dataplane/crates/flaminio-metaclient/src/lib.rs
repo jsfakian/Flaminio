@@ -550,6 +550,11 @@ pub fn grant_page_encoded_len(page: &pb::ReadReplicaGrantPageResponse) -> usize 
     prost::Message::encoded_len(page)
 }
 
+/// Encoded size of one page of a volume, used to enforce the service's cap.
+pub fn volume_page_encoded_len(page: &pb::ReadIdentityVolumePageResponse) -> usize {
+    prost::Message::encoded_len(page)
+}
+
 /// Makes one call and waits for its answer. For tools and tests, not the engine.
 pub fn call_blocking(client_cfg: &Config, call: Call) -> Result<Answer, ClientError> {
     let (tx, rx) = mpsc::channel();

@@ -1021,17 +1021,77 @@ fn a_failed_call_ends_and_starts_nothing() {
         assert!(n.runs() && n.out.is_empty() && n.ends().is_empty());
     }
 
-    // A start that fails, whether or not it took its epoch, is asked again at the next listing.
+    // A start that failed without its epoch is asked again at the next listing.
     let mut n = Node::new(1);
     n.maintained("v");
     n.fail = |c| is_start(c).then_some(Code::Unavailable);
     n.scan();
-    n.v().epoch = 8;
     n.fail = |_| None;
     assert_eq!((n.count(is_start), n.ends().len()), (1, 0));
     n.scan();
     assert_eq!((n.count(is_start), n.ends().len()), (2, 0));
-    assert_eq!(n.started().claims().epoch, 9);
+    assert_eq!(n.started().claims().epoch, 8);
+}
+
+/// S11: a start that took its epoch and then failed, or got no answer, is ended at that epoch, and
+/// the volume starts again no sooner than the back-off, under a new ask.
+#[test]
+fn a_start_that_failed_after_its_commit_is_ended_and_backs_off() {
+    for answered in [true, false] {
+        let mut n = Node::new(1);
+        n.maintained("v");
+        if answered {
+            n.fail = |c| is_start(c).then_some(Code::Unavailable);
+        } else {
+            n.hold = is_start;
+        }
+        n.scan();
+        n.v().epoch = 8;
+        n.fail = |_| None;
+        n.hold = |_| false;
+        if !answered {
+            n.f.clock.0.fetch_add(CALL_LIMIT, Ordering::Relaxed);
+        }
+        n.scan();
+        assert_eq!((n.count(is_start), n.ends()), (1, vec![8]));
+        assert!(!n.v().maintenance && n.starts().is_empty());
+        // Asked of this node again: that ask stands until the back-off is over.
+        n.maintained("v").epoch = 9;
+        n.f.clock.0.fetch_add(BACK_OFF - 1, Ordering::Relaxed);
+        n.scan();
+        n.scan();
+        assert_eq!((n.count(is_start), n.ends()), (1, vec![8]));
+        n.f.clock.0.fetch_add(1, Ordering::Relaxed);
+        n.scan();
+        assert_eq!((n.count(is_start), n.ends()), (2, vec![8]));
+        assert_eq!(n.started().claims().epoch, 10);
+    }
+}
+
+/// The answer to a start that was given up changes nothing for the start made after it.
+#[test]
+fn a_late_answer_to_an_earlier_start_is_ignored() {
+    for fails in [true, false] {
+        let mut n = Node::new(1);
+        n.maintained("v");
+        n.hold = is_start;
+        n.scan();
+        n.f.clock.0.fetch_add(CALL_LIMIT, Ordering::Relaxed);
+        n.scan();
+        assert_eq!((n.count(is_start), n.held.len()), (2, 2));
+        if fails {
+            n.fail = |c| is_start(c).then_some(Code::Unavailable);
+        }
+        let (id, call) = n.held.remove(0);
+        n.answer(id, call);
+        n.serve();
+        n.fail = |_| None;
+        assert_eq!(n.f.engine.maintenance().places(), 1, "fails: {fails}");
+        assert!(n.starts().is_empty(), "fails: {fails}");
+        n.release();
+        assert_eq!(n.started().claims().epoch, if fails { 8 } else { 9 });
+        assert_eq!((n.count(is_start), n.ends().len()), (2, 0));
+    }
 }
 
 /// Volumes whose calls fail, or get no answer, sort first and fill the limit.
@@ -1074,9 +1134,12 @@ fn failing_volumes_do_not_keep_a_healthy_one_waiting() {
     }
 }
 
-/// Makes "v" a volume of two chunks that is read in pages of one.
-fn in_pages(n: &mut Node) {
+/// Makes "v" a volume of `chunks` chunks that is read in pages.
+fn in_pages(n: &mut Node, chunks: u32) {
     let v = n.maintained("v");
+    v.size_bytes = u64::from(chunks) << 20;
+    let row = v.chunks[1].clone();
+    v.chunks.resize(chunks as usize, row);
     (v.first_epoch, v.legacy_incarnation, v.paged_legacy) = (0, LID.to_vec(), true);
     v.initialization.as_mut().unwrap().first_epoch = 0;
 }
@@ -1088,7 +1151,7 @@ fn is_page(c: &Call) -> bool {
 #[test]
 fn a_page_of_a_read_given_up_asks_for_no_other() {
     let mut n = Node::new(1);
-    in_pages(&mut n);
+    in_pages(&mut n, PAGED);
     n.hold = is_page;
     n.scan();
     n.f.clock.0.fetch_add(CALL_LIMIT, Ordering::Relaxed);
@@ -1104,11 +1167,75 @@ fn a_page_of_a_read_given_up_asks_for_no_other() {
     n.started();
 }
 
+/// A read has the call limit for each of its pages, not for all of them.
 #[test]
-fn a_page_without_rows_or_with_too_many_ends_the_read() {
-    for rows in [0, 3] {
+fn a_long_read_goes_on_while_its_pages_come() {
+    let mut n = Node::new(1);
+    in_pages(&mut n, 3 * SECOND + 1);
+    n.hold = is_page;
+    n.scan();
+    for page in 1..=4 {
+        assert_eq!((n.count(is_page), n.held.len()), (page, 1));
+        n.f.clock.0.fetch_add(CALL_LIMIT - 1, Ordering::Relaxed);
+        n.scan();
+        let (id, call) = n.held.remove(0);
+        n.answer(id, call);
+        n.serve();
+    }
+    let calls = [is_get, is_page, is_start].map(|is| n.count(is));
+    assert_eq!(calls, [1, 4, 1]);
+    n.started();
+}
+
+/// The scans of a running target add no read to one that is not finished. One given up stops at
+/// its next answer.
+#[test]
+fn a_running_target_is_read_once_at_a_time() {
+    fn reads(n: &Node) -> Vec<u64> {
+        let waits = n.f.engine.meta_waits.iter();
+        waits
+            .filter(|(_, w)| matches!(w, MetaWait::MaintenanceView { .. }))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+    fn answer(n: &mut Node, read: u64) {
+        let i = n.held.iter().position(|(id, _)| *id == read).unwrap();
+        let (id, call) = n.held.remove(i);
+        n.answer(id, call);
+        n.serve();
+    }
+    let mut n = Node::new(1);
+    in_pages(&mut n, PAGED);
+    n.run();
+    n.hold = is_page;
+    n.scan();
+    let old = reads(&n);
+    assert_eq!(old.len(), 1);
+    for _ in 0..5 {
+        n.scan();
+        assert_eq!(reads(&n), old);
+    }
+    n.f.clock.0.fetch_add(CALL_LIMIT, Ordering::Relaxed);
+    n.scan();
+    let both = reads(&n);
+    assert_eq!(both.len(), 2);
+    answer(&mut n, old[0]);
+    assert_eq!(reads(&n), both[1..], "the read given up went on");
+    // The new one goes on to its second page and its end, and the next scan reads again.
+    answer(&mut n, both[1]);
+    let last = reads(&n);
+    assert_eq!(last.len(), 1);
+    answer(&mut n, last[0]);
+    assert!(reads(&n).is_empty() && n.runs());
+    n.scan();
+    assert_eq!(reads(&n).len(), 1);
+}
+
+#[test]
+fn a_page_not_full_or_with_too_many_rows_ends_the_read() {
+    for rows in [0, 1, SECOND - 1, PAGED + 1] {
         let mut n = Node::new(1);
-        in_pages(&mut n);
+        in_pages(&mut n, PAGED);
         n.hold = is_page;
         n.scan();
         let (id, _) = n.held.remove(0);
@@ -1261,7 +1388,7 @@ fn the_use_of_a_volume_does_not_matter() {
 #[test]
 fn a_paged_volume_is_maintained() {
     let mut n = Node::new(1);
-    in_pages(&mut n);
+    in_pages(&mut n, PAGED);
     n.run();
     assert!(n.f.engine.targets["v"].paged);
     n.scan();

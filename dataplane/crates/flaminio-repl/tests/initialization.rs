@@ -51,6 +51,9 @@ fn shared_vectors() {
             assert_eq!(c.after.target, c.before.target);
             assert_eq!(c.after.create_profile, c.before.create_profile);
         }
+        if c.family == "hold" {
+            assert_hold_vector(c);
+        }
         if c.name.starts_with("reject_") {
             assert!(!c.ok, "{} unexpectedly accepted", c.name);
             assert!(
@@ -86,6 +89,7 @@ fn shared_vectors() {
     assert_eq!(families["nonfresh"], 204);
     assert_eq!(families["prepare_retry"], 108);
     assert_eq!(families["ordinary_admission"], 108);
+    assert_eq!(families["hold"], 70);
     for (name, permission, state, epoch, changed) in [
         ("reserve_wins", 2, 3, 12, true),
         ("reserve_recovers", 2, 3, 12, false),
@@ -202,6 +206,36 @@ fn pure_plans_do_not_issue_and_preserve_inputs_and_create_identity() {
         (State::ReadyFs, 0)
     );
     assert!(m::reserve(&p.after, &p.after, &vectors::request(&p.after)).is_err());
+}
+
+/// Which calls apply to a held volume and to one that is not, and what they leave.
+fn assert_hold_vector(c: &vectors::Row) {
+    let state = c.before.authority.as_ref().unwrap().state;
+    let held = !c.before.unheld;
+    let public = matches!(state, 0 | 1 | 5);
+    let ok = match c.op.as_str() {
+        "ordinary" => public,
+        "restart" => public && (held || state != 0),
+        "prepare" => true,
+        "ordinary_admission" => public && held,
+        "reserve" => matches!(state, 2 | 3) && held,
+        "unhold" => held && !matches!(state, 3 | 4),
+        "attach_maintenance" => !held,
+        op => panic!("{op}"),
+    };
+    assert_eq!(c.ok, ok, "{} independent hold table", c.name);
+    if ok {
+        let unheld = matches!(c.op.as_str(), "unhold" | "attach_maintenance");
+        assert_eq!(c.after.unheld, unheld, "{}", c.name);
+        let advances = match c.op.as_str() {
+            "unhold" | "ordinary_admission" => false,
+            "prepare" => !held,
+            "reserve" => state == 2,
+            _ => true,
+        };
+        let epoch = c.before.epoch + u64::from(advances);
+        assert_eq!(c.after.epoch, epoch, "{}", c.name);
+    }
 }
 
 fn assert_nonfresh_prepare_vector(c: &vectors::Row) {
@@ -430,12 +464,13 @@ fn nonfresh_seal_compares_complete_expected_snapshot() {
     let mut s = vectors::snapshot(State::Unknown);
     s.create_profile = Profile::Ext4;
     type SnapshotChange = (&'static str, fn(&mut m::Snapshot));
-    let changes: [SnapshotChange; 10] = [
+    let changes: [SnapshotChange; 11] = [
         ("desired", |e| e.create_profile = Profile::Raw),
         ("revision", |e| e.revision += 1),
         ("incarnation", |e| e.first_epoch -= 1),
         ("epoch", |e| e.epoch += 1),
         ("target", |e| e.target = "n2".into()),
+        ("hold", |e| e.unheld = true),
         ("creating", |e| e.creating = true),
         ("deleting", |e| e.deleting = true),
         ("tombstone", |e| e.tombstoned = true),

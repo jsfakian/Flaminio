@@ -983,6 +983,12 @@ fn volume_lid(v: &pb::Volume) -> [u8; 16] {
     lid
 }
 
+/// The rows of each page of a volume but its last: what is asked for, and what the service sends.
+const PAGE_ROWS: usize = 128;
+/// The service sends no larger page (`identityPageBound` in meta/service), whatever the names and
+/// moves in it. A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too.
+const PAGE_BYTES: usize = 393_216;
+
 fn page_request(
     volume: &str,
     first_epoch: u64,
@@ -995,7 +1001,7 @@ fn page_request(
         volume: volume.to_string(),
         first_epoch,
         next_chunk,
-        limit: 128,
+        limit: PAGE_ROWS as u32,
         expected_header_revision: header_revision,
         expected_replica_gate_revision: gate_revision,
         accepted_encryption_profile: String::new(),
@@ -1009,6 +1015,9 @@ fn apply_page(
     page: &mut PageAssembly,
     r: pb::ReadIdentityVolumePageResponse,
 ) -> Result<bool, String> {
+    if flaminio_metaclient::volume_page_encoded_len(&r) > PAGE_BYTES {
+        return Err("paged volume page exceeds the size of a page".into());
+    }
     let header = r.header.ok_or("paged volume page has no header")?;
     if header.id != page.header.id && !page.header.id.is_empty() {
         return Err("paged volume page names another volume".into());
@@ -1030,8 +1039,8 @@ fn apply_page(
     if r.header_revision == 0 || r.replica_gate_revision == 0 {
         return Err("paged volume page has no committed revisions".into());
     }
-    if r.chunks.is_empty() && !r.complete {
-        return Err("paged volume page is incomplete and has no rows".into());
+    if r.chunks.len() < PAGE_ROWS && !r.complete {
+        return Err("paged volume page is neither full nor the last".into());
     }
     let h = &page.header;
     let shape = geometry::validate(h.size_bytes, h.chunk_bytes, h.replicas, h.min_isr)
@@ -4831,7 +4840,8 @@ impl<D: BlockDevice> Engine<D> {
         );
     }
 
-    /// A start that failed may have taken its epoch: the next listing shows it.
+    /// A start that failed may have taken its epoch: a later listing shows it, and the
+    /// [`Maintainer`] ends it.
     fn on_maintenance_started(&mut self, volume: String, answer: Answer) {
         match answer {
             Answer::StartMaintenance(r) => {
@@ -6456,6 +6466,10 @@ mod metadata_tests {
 
     impl Fixture {
         fn new(generation: u64) -> Self {
+            Self::with_chunks(generation, 2)
+        }
+
+        fn with_chunks(generation: u64, count: u32) -> Self {
             let timing = Timing {
                 lease: 10,
                 drift_ppm: 0,
@@ -6471,7 +6485,7 @@ mod metadata_tests {
                 hold: Hold::Unmarked,
                 min_isr: 1,
                 blocks_per_chunk: 256,
-                chunks: (0..2)
+                chunks: (0..count)
                     .map(|_| ChunkMeta {
                         replicas: vec![0, 1],
                         isr: [0, 1].into(),
@@ -6500,7 +6514,7 @@ mod metadata_tests {
                     session: hello.session,
                     req: hello.req,
                     body: Response::Fenced {
-                        uncertain: vec![(0, vec![]), (1, vec![])],
+                        uncertain: (0..count).map(|c| (c, vec![])).collect(),
                     },
                 },
             );
@@ -6513,7 +6527,7 @@ mod metadata_tests {
                         req,
                         body: MetaRequest::ChangeIsr { changes, .. },
                     } => {
-                        assert_eq!(changes.len(), 2);
+                        assert_eq!(changes.len(), 64.min(count as usize));
                         Some(req)
                     }
                     _ => None,
@@ -6609,7 +6623,7 @@ mod metadata_tests {
                     legacy_incarnation: [0; 16],
                     paged: false,
                     page: None,
-                    size: 2 << 20,
+                    size: u64::from(count) << 20,
                     chunk_size: 1 << 20,
                     replica_count: 2,
                     nodes: vec!["fl-a".into(), "fl-b".into()],
@@ -6633,7 +6647,7 @@ mod metadata_tests {
                     volume: "v".into(),
                     generation,
                     sm_req: isr_req,
-                    chunks: vec![0, 1],
+                    chunks: (0..count.min(64)).collect(),
                 },
             );
             engine.meta_waits.insert(
@@ -6653,13 +6667,13 @@ mod metadata_tests {
                     ..Default::default()
                 }),
                 id: "v".into(),
-                size_bytes: 2 << 20,
+                size_bytes: u64::from(count) << 20,
                 chunk_bytes: 1 << 20,
                 replicas: 2,
                 min_isr: 1,
                 epoch: 7,
                 target: "fl-a".into(),
-                chunks: (0..2)
+                chunks: (0..count)
                     .map(|_| pb::ChunkMeta {
                         replicas: vec!["fl-a".into(), "fl-b".into()],
                         isr: vec!["fl-a".into(), "fl-b".into()],
@@ -9014,34 +9028,44 @@ mod metadata_tests {
 
     const LID: [u8; 16] = [9; 16];
 
-    /// Makes "v" what enrollment leaves of an old volume too large for one reply: of first epoch
-    /// 0, named by its incarnation, and read in pages.
-    fn paged(f: &mut Fixture) {
+    /// The chunks of a volume that is read in two pages, and the first of its second page.
+    const PAGED: u32 = SECOND + 2;
+    const SECOND: u32 = PAGE_ROWS as u32;
+
+    /// "v" is what enrollment leaves of an old volume too large for one reply: of first epoch 0,
+    /// named by its incarnation, and read in pages.
+    fn paged() -> Fixture {
+        let mut f = Fixture::with_chunks(1, PAGED);
         f.identity();
         f.volume.first_epoch = 0;
         f.volume.legacy_incarnation = LID.to_vec();
         f.volume.initialization.as_mut().unwrap().first_epoch = 0;
         let rt = f.engine.targets.get_mut("v").unwrap();
         (rt.first_epoch, rt.legacy_incarnation) = (0, LID);
+        f
     }
 
     fn legacy_proof() -> VerifiedHandoff {
         verified(&signed("v", 7, Some(LID)))
     }
 
-    /// The page of one chunk that the service answers for "v" at header revision 40, gate 41.
+    /// The page from `chunk` on that the service answers for "v" at header revision 40, gate 41.
     fn page_of(f: &Fixture, chunk: u32) -> pb::ReadIdentityVolumePageResponse {
         let mut header = f.volume.clone();
         header.chunks.clear();
         header.paged_legacy = true;
+        let count = f.volume.chunks.len() as u32;
+        let next_chunk = count.min(chunk + PAGE_ROWS as u32);
         pb::ReadIdentityVolumePageResponse {
             header: Some(header),
-            chunks: vec![pb::IndexedChunk {
-                index: chunk,
-                chunk: Some(f.volume.chunks[chunk as usize].clone()),
-            }],
-            next_chunk: chunk + 1,
-            complete: chunk as usize + 1 == f.volume.chunks.len(),
+            chunks: (chunk..next_chunk)
+                .map(|index| pb::IndexedChunk {
+                    index,
+                    chunk: Some(f.volume.chunks[index as usize].clone()),
+                })
+                .collect(),
+            next_chunk,
+            complete: next_chunk == count,
             header_revision: 40,
             replica_gate_revision: 41,
         }
@@ -9083,8 +9107,7 @@ mod metadata_tests {
 
     /// Starts an attach of a volume whose GetVolume refuses as paged.
     fn attach_in_pages() -> (Fixture, Arc<Mutex<Vec<Call>>>) {
-        let mut f = Fixture::new(1);
-        paged(&mut f);
+        let mut f = paged();
         let calls = Arc::new(Mutex::new(Vec::new()));
         f.engine.meta = Box::new(RecMeta(calls.clone()));
         f.engine.targets.clear();
@@ -9128,10 +9151,10 @@ mod metadata_tests {
         let page = page_of(&f, 0);
         answer_attach_page(&mut f, page);
         // The next page is of the same header and gate, or the service refuses it.
-        assert_eq!(pages_asked(&calls), [(1, 40, 41)]);
+        assert_eq!(pages_asked(&calls), [(SECOND, 40, 41)]);
         assert!(f.engine.prepared.is_empty(), "started on a partial read");
         assert!(f.engine.take_output().is_empty());
-        let page = page_of(&f, 1);
+        let page = page_of(&f, SECOND);
         answer_attach_page(&mut f, page);
         assert!(matches!(
             &f.engine.take_output()[..],
@@ -9145,22 +9168,29 @@ mod metadata_tests {
         let rt = &f.engine.targets["v"];
         assert!(rt.paged && rt.identity);
         assert_eq!((rt.first_epoch, rt.legacy_incarnation), (0, LID));
-        assert_eq!(rt.view.chunks.len(), 2);
+        assert_eq!(rt.view.chunks.len(), PAGED as usize);
     }
 
     #[test]
     fn pages_that_do_not_make_one_view_fail_the_attach() {
         type Change = fn(&mut pb::ReadIdentityVolumePageResponse);
-        let cases: [(&str, Change); 11] = [
+        let cases: [(&str, Change); 12] = [
             ("no progress", |p| {
                 p.chunks.clear();
-                (p.next_chunk, p.complete) = (1, false);
+                (p.next_chunk, p.complete) = (SECOND, false);
+            }),
+            ("little progress", |p| {
+                p.chunks.truncate(1);
+                (p.next_chunk, p.complete) = (SECOND + 1, false);
             }),
             ("too many rows", |p| {
-                let mut row = p.chunks[0].clone();
-                row.index = 2;
-                p.chunks.push(row);
-                (p.next_chunk, p.complete) = (3, false);
+                let row = p.chunks[0].clone();
+                let row = |index| pb::IndexedChunk {
+                    index,
+                    ..row.clone()
+                };
+                p.chunks = (SECOND..2 * SECOND).map(row).collect();
+                (p.next_chunk, p.complete) = (2 * SECOND, false);
             }),
             ("header", |p| p.header_revision += 1),
             ("gate", |p| p.replica_gate_revision += 1),
@@ -9169,7 +9199,7 @@ mod metadata_tests {
                 p.header.as_mut().unwrap().legacy_incarnation = vec![8; 16]
             }),
             ("volume", |p| p.header.as_mut().unwrap().id = "w".into()),
-            ("gap", |p| p.chunks[0].index = 2),
+            ("gap", |p| p.chunks[0].index += 1),
             ("repeat", |p| p.chunks[0].index = 0),
             ("no row", |p| p.chunks[0].chunk = None),
             ("short", |p| p.chunks.clear()),
@@ -9178,7 +9208,7 @@ mod metadata_tests {
             let (mut f, calls) = attach_in_pages();
             let page = page_of(&f, 0);
             answer_attach_page(&mut f, page);
-            let mut page = page_of(&f, 1);
+            let mut page = page_of(&f, SECOND);
             change(&mut page);
             pages_asked(&calls);
             answer_attach_page(&mut f, page);
@@ -9210,8 +9240,7 @@ mod metadata_tests {
 
     #[test]
     fn a_paged_refresh_applies_whole_or_not_at_all() {
-        let mut f = Fixture::new(1);
-        paged(&mut f);
+        let mut f = paged();
         let calls = Arc::new(Mutex::new(Vec::new()));
         f.engine.meta = Box::new(RecMeta(calls.clone()));
         for c in &mut f.volume.chunks {
@@ -9222,6 +9251,7 @@ mod metadata_tests {
             let chunks = &f.engine.targets["v"].view.chunks;
             chunks.iter().map(|c| c.isr_ver).collect::<Vec<_>>()
         };
+        let all = |version| vec![version; PAGED as usize];
         let answer = |f: &mut Fixture, page| {
             let id = wait_of(f, |w| matches!(w, MetaWait::RefreshPage { .. }));
             let answer = Answer::ReadIdentityVolumePage(page);
@@ -9231,13 +9261,13 @@ mod metadata_tests {
         assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
         let first = page_of(&f, 0);
         answer(&mut f, first.clone());
-        assert_eq!(pages_asked(&calls), [(1, 40, 41)]);
-        assert_eq!(versions(&f), [0, 0], "half a view was applied");
+        assert_eq!(pages_asked(&calls), [(SECOND, 40, 41)]);
+        assert_eq!(versions(&f), all(0), "half a view was applied");
         // The gate moved between the pages: what was read is dropped, and nothing asked again now.
-        let mut second = page_of(&f, 1);
+        let mut second = page_of(&f, SECOND);
         second.replica_gate_revision += 1;
         answer(&mut f, second);
-        assert_eq!(versions(&f), [0, 0]);
+        assert_eq!(versions(&f), all(0));
         assert!(f.engine.targets["v"].page.is_none());
         assert!(pages_asked(&calls).is_empty());
         // The target's next read starts from the first page.
@@ -9247,16 +9277,65 @@ mod metadata_tests {
         f.engine.drain(Instant::now(), "v");
         assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
         answer(&mut f, first);
-        let second = page_of(&f, 1);
+        let second = page_of(&f, SECOND);
         answer(&mut f, second);
-        assert_eq!(versions(&f), [5, 5]);
+        assert_eq!(versions(&f), all(5));
+    }
+
+    /// A page takes every volume the service can have, and no byte more than it sends.
+    #[test]
+    fn a_page_holds_what_the_service_can_send() {
+        fn apply(page: pb::ReadIdentityVolumePageResponse) -> Result<bool, String> {
+            let header = page.header.as_ref().unwrap();
+            let mut read = PageAssembly {
+                header: pb::Volume::default(),
+                chunks: Vec::new(),
+                header_revision: 0,
+                gate_revision: 0,
+                next_chunk: 0,
+                first_epoch: header.first_epoch,
+                lid: header.legacy_incarnation.clone(),
+            };
+            apply_page(&mut read, page)
+        }
+        let len = flaminio_metaclient::volume_page_encoded_len;
+        // Names of 128 bytes, five replicas, and in every chunk a move and all it can have besides.
+        let store = |i: usize| store_of(&format!("{i:0>128}"), 81);
+        let stores = |n| (0..n).map(store).collect::<Vec<_>>();
+        let mut f = paged();
+        f.volume.id = "v".repeat(128);
+        f.volume.target = "n".repeat(128);
+        f.volume.fenced_refs = stores(16);
+        (f.volume.replicas, f.volume.epoch) = (5, u64::MAX);
+        for c in &mut f.volume.chunks {
+            (c.replica_refs, c.isr_refs) = (stores(6), stores(6));
+            (c.moving_from_ref, c.moving_to_ref) = (Some(store(0)), Some(store(5)));
+            c.released_refs = stores(2);
+            (c.isr_ver, c.move_kind) = (u64::MAX, 1);
+            (c.move_operation, c.initial_operation) = (vec![7; 16], vec![7; 16]);
+        }
+        let mut page = page_of(&f, 0);
+        assert!(len(&page) > PAGE_BYTES * 9 / 10, "{}", len(&page));
+        assert_eq!(apply(page.clone()), Ok(false));
+        // Up to the bound and past it, by a name that no service gives.
+        let node = |page: &mut pb::ReadIdentityVolumePageResponse, bytes| {
+            let c = page.chunks[0].chunk.as_mut().unwrap();
+            c.replica_refs[0].node.push_str(&"x".repeat(bytes));
+        };
+        // The first makes every length as wide as it will be.
+        node(&mut page, 20_000);
+        let rest = PAGE_BYTES - len(&page);
+        node(&mut page, rest);
+        assert_eq!(len(&page), PAGE_BYTES);
+        assert_eq!(apply(page.clone()), Ok(false));
+        node(&mut page, 1);
+        assert!(apply(page).unwrap_err().contains("exceeds"));
     }
 
     #[test]
-    fn a_refresh_page_without_rows_or_with_too_many_is_dropped() {
-        for rows in [0, 3] {
-            let mut f = Fixture::new(1);
-            paged(&mut f);
+    fn a_refresh_page_not_full_or_with_too_many_rows_is_dropped() {
+        for rows in [0, 1, SECOND - 1, PAGED + 1] {
+            let mut f = paged();
             let calls = Arc::new(Mutex::new(Vec::new()));
             f.engine.meta = Box::new(RecMeta(calls.clone()));
             f.answer(REFRESH, too_large());

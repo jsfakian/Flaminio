@@ -53,10 +53,10 @@ pub enum Output<K> {
 enum State {
     /// Listed at this epoch, and being read.
     Reading { epoch: Epoch, since: Time },
-    /// Its new epoch was asked for.
-    Starting { since: Time },
-    /// Its target was handed to the driver.
-    Running { epoch: Epoch },
+    /// Listed at this epoch, and its new one was asked for.
+    Starting { epoch: Epoch, since: Time },
+    /// Its target was handed to the driver. It is being read if `read` says since when.
+    Running { epoch: Epoch, read: Option<Time> },
 }
 
 /// The last maintenance of a volume that ended here.
@@ -73,12 +73,14 @@ pub struct Maintainer<K> {
     node: NodeId,
     limit: usize,
     volumes: BTreeMap<K, State>,
-    /// When each volume last took a place, as a count of the places given.
+    /// Which read each volume's last was, counting those of all volumes.
     tried: BTreeMap<K, u64>,
     attempts: u64,
     /// The rest of the last listing: those tried least recently first, then by name.
     waiting: VecDeque<(K, Epoch)>,
     ended: BTreeMap<K, Ended>,
+    /// The epoch each volume was listed at before a start that failed, or got no answer.
+    unsure: BTreeMap<K, Epoch>,
     busy: BTreeSet<K>,
     out: Vec<Output<K>>,
 }
@@ -94,6 +96,7 @@ impl<K: Ord + Clone> Maintainer<K> {
             attempts: 0,
             waiting: VecDeque::new(),
             ended: BTreeMap::new(),
+            unsure: BTreeMap::new(),
             busy: BTreeSet::new(),
             out: Vec::new(),
         }
@@ -108,8 +111,8 @@ impl<K: Ord + Clone> Maintainer<K> {
         self.volumes.len()
     }
 
-    /// Which hold of a place the volume has now, never 0. An answer to a call made under another
-    /// must not be reported.
+    /// The number of the volume's last read, never 0, if it has a place. A start has its read's.
+    /// An answer to a call made under another number must not be reported.
     pub fn attempt(&self, vol: &K) -> Option<u64> {
         self.volumes.get(vol).and(self.tried.get(vol).copied())
     }
@@ -130,26 +133,51 @@ impl<K: Ord + Clone> Maintainer<K> {
     }
 
     /// The volumes that name this node as their maintenance target, with their epochs.
+    ///
+    /// A start that failed may have taken its epoch all the same. A later epoch listed after one
+    /// is taken for that start's, so the maintenance ends there and the volume backs off. It may
+    /// be the epoch of a new ask instead, which looks the same. Then that ask ends once: whoever
+    /// asked asks again, and nothing is left here that would end the next one.
     pub fn on_list(&mut self, now: Time, list: &[(K, Epoch)]) {
         let listed: BTreeMap<&K, Epoch> = list.iter().map(|(k, epoch)| (k, *epoch)).collect();
-        self.volumes.retain(|_, state| match state {
-            State::Reading { since, .. } | State::Starting { since } => {
-                now.saturating_sub(*since) < CALL_LIMIT
+        let waits = |since: Time| now.saturating_sub(since) < CALL_LIMIT;
+        let unsure = &mut self.unsure;
+        self.volumes.retain(|vol, state| match *state {
+            State::Reading { since, .. } => waits(since),
+            State::Starting { epoch, since } => {
+                if !waits(since) {
+                    unsure.insert(vol.clone(), epoch);
+                }
+                waits(since)
             }
             State::Running { .. } => true,
         });
+        self.unsure.retain(|vol, _| listed.contains_key(vol));
+        self.busy.retain(|vol| listed.contains_key(vol));
         self.ended.retain(|vol, ended| {
             ended.not_before.is_some_and(|t| now < t) || listed.get(vol) == Some(&ended.epoch)
         });
         self.tried
             .retain(|vol, _| listed.contains_key(vol) || self.volumes.contains_key(vol));
-        for (vol, state) in &self.volumes {
-            if matches!(state, State::Running { .. }) {
+        for (vol, state) in &mut self.volumes {
+            if let State::Running { read, .. } = state
+                && !read.is_some_and(waits)
+            {
+                *read = Some(now);
+                self.attempts += 1;
+                self.tried.insert(vol.clone(), self.attempts);
                 self.out.push(Output::Get(vol.clone()));
             }
         }
         self.waiting.clear();
         for (vol, epoch) in listed {
+            if !self.volumes.contains_key(vol)
+                && self.unsure.get(vol).is_some_and(|&before| before < epoch)
+            {
+                self.unsure.remove(vol);
+                let not_before = Some(now.saturating_add(BACK_OFF));
+                self.ended.insert(vol.clone(), Ended { epoch, not_before });
+            }
             if self.ended.get(vol).is_some_and(|e| e.epoch == epoch) {
                 // The call that ended it was lost.
                 self.out.push(Output::EndMaintenance(vol.clone(), epoch));
@@ -165,8 +193,10 @@ impl<K: Ord + Clone> Maintainer<K> {
     /// The volume as the metadata service has it; `None` only if there is no such volume. A call
     /// that failed is for [`Maintainer::on_failed`].
     pub fn on_view(&mut self, now: Time, vol: K, view: Option<&VolumeMeta>) {
-        match self.volumes.get(&vol) {
-            Some(&State::Running { epoch }) => {
+        match self.volumes.get_mut(&vol) {
+            Some(State::Running { epoch, read }) => {
+                *read = None;
+                let epoch = *epoch;
                 let why = match view {
                     None => End::Gone,
                     Some(v) if v.epoch > epoch => End::Deposed,
@@ -175,14 +205,14 @@ impl<K: Ord + Clone> Maintainer<K> {
                 };
                 self.out.push(Output::End { vol, why });
             }
-            Some(&State::Reading { epoch, .. }) => {
+            Some(&mut State::Reading { epoch, .. }) => {
                 self.volumes.remove(&vol);
                 if let Some(v) = view.filter(|v| v.epoch == epoch && self.named(v)) {
                     if !v.has_work() {
                         self.out.push(Output::EndMaintenance(vol, epoch));
                     } else if !self.backs_off(&vol, now) && !self.busy.contains(&vol) {
                         self.volumes
-                            .insert(vol.clone(), State::Starting { since: now });
+                            .insert(vol.clone(), State::Starting { epoch, since: now });
                         self.out.push(Output::StartMaintenance(vol));
                     }
                 }
@@ -195,21 +225,32 @@ impl<K: Ord + Clone> Maintainer<K> {
     /// A read or a start failed. Its place is free at once, and the volume waits for the next
     /// listing, behind the others. A running target is read again then.
     pub fn on_failed(&mut self, now: Time, vol: &K) {
-        if let Some(State::Reading { .. } | State::Starting { .. }) = self.volumes.get(vol) {
-            self.volumes.remove(vol);
-            self.fill(now);
+        match self.volumes.get_mut(vol) {
+            None => return,
+            Some(State::Running { read, .. }) => {
+                *read = None;
+                return;
+            }
+            Some(&mut State::Starting { epoch, .. }) => {
+                self.unsure.insert(vol.clone(), epoch);
+            }
+            Some(State::Reading { .. }) => {}
         }
+        self.volumes.remove(vol);
+        self.fill(now);
     }
 
     /// A part of the volume's read came, and the next is asked for.
     pub fn on_page(&mut self, now: Time, vol: &K) {
-        if let Some(State::Reading { since, .. }) = self.volumes.get_mut(vol) {
-            *since = now;
+        match self.volumes.get_mut(vol) {
+            Some(State::Reading { since, .. }) => *since = now,
+            Some(State::Running { read, .. }) => *read = Some(now),
+            Some(State::Starting { .. }) | None => {}
         }
     }
 
     /// The answer to [`Output::StartMaintenance`], if it applied. One that comes after the call was
-    /// given up starts nothing: the next listing has the volume at its new epoch.
+    /// given up starts nothing: the next listing has the volume at its new epoch, and ends it.
     pub fn on_started(&mut self, vol: K, view: &VolumeMeta) {
         if !matches!(self.volumes.get(&vol), Some(State::Starting { .. })) {
             return;
@@ -219,14 +260,16 @@ impl<K: Ord + Clone> Maintainer<K> {
             return;
         }
         let epoch = view.epoch;
-        self.volumes.insert(vol.clone(), State::Running { epoch });
+        self.unsure.remove(&vol);
+        self.volumes
+            .insert(vol.clone(), State::Running { epoch, read: None });
         let view = view.clone();
         self.out.push(Output::Start { vol, view });
     }
 
     /// The target of [`Output::Start`] at `epoch` ended, or did not start. Any other is ignored.
     pub fn on_ended(&mut self, now: Time, vol: K, epoch: Epoch, why: End) {
-        if self.volumes.get(&vol) != Some(&State::Running { epoch }) {
+        if !matches!(self.volumes.get(&vol), Some(State::Running { epoch: e, .. }) if *e == epoch) {
             return;
         }
         self.volumes.remove(&vol);
@@ -557,9 +600,119 @@ mod tests {
         m.take_output();
         m.on_list(CALL_LIMIT - 1, &[("a", 2)]);
         assert_eq!(m.take_output(), []);
-        m.on_list(CALL_LIMIT, &[("a", 2)]);
+        m.on_list(CALL_LIMIT, &[("a", 1)]);
         assert_eq!(m.take_output(), [Output::Get("a")]);
         m.on_started("a", &at(2, true));
         assert_eq!(m.take_output(), []);
+    }
+
+    /// A start that failed after it took its epoch is ended there, once, and backs off.
+    #[test]
+    fn a_start_that_took_its_epoch_unseen_is_ended_and_backs_off() {
+        for answered in [true, false] {
+            let mut m = new(1);
+            m.on_list(0, &[("a", 1)]);
+            m.on_view(0, "a", Some(&at(1, true)));
+            if answered {
+                m.on_failed(0, &"a");
+            }
+            m.take_output();
+            // Nothing was taken so far: tried again, and that start fails too.
+            let now = CALL_LIMIT;
+            m.on_list(now, &[("a", 1)]);
+            assert_eq!(m.take_output(), [Output::Get("a")]);
+            m.on_failed(now, &"a");
+            // The first one's epoch shows late.
+            m.on_list(now, &[("a", 2)]);
+            assert_eq!(m.take_output(), [Output::EndMaintenance("a", 2)]);
+            assert!(m.backs_off(&"a", now + BACK_OFF - 1));
+            // The end was lost.
+            m.on_list(now + SEC, &[("a", 2)]);
+            assert_eq!(m.take_output(), [Output::EndMaintenance("a", 2)]);
+            // Asked of this node again: that ask stands, and starts after the back-off.
+            for now in [now + 2 * SEC, now + BACK_OFF - 1] {
+                m.on_list(now, &[("a", 3)]);
+                m.on_view(now, "a", Some(&at(3, true)));
+                assert_eq!(m.take_output(), [Output::Get("a")]);
+            }
+            let now = now + BACK_OFF;
+            m.on_list(now, &[("a", 3)]);
+            m.on_view(now, "a", Some(&at(3, true)));
+            let start = Output::StartMaintenance("a");
+            assert_eq!(m.take_output(), [Output::Get("a"), start]);
+        }
+    }
+
+    #[test]
+    fn a_later_epoch_is_not_a_failed_starts_after_another_start_or_unlisted() {
+        // The second start succeeds, and its target ends.
+        let mut m = new(1);
+        m.on_list(0, &[("a", 1)]);
+        m.on_view(0, "a", Some(&at(1, true)));
+        m.on_failed(0, &"a");
+        run(&mut m, 0, "a");
+        m.on_ended(0, "a", 2, End::Deposed);
+        m.on_list(0, &[("a", 5)]);
+        assert_eq!(m.take_output(), [Output::Get("a")]);
+
+        // The record named this node no more in between.
+        let mut m = new(1);
+        m.on_list(0, &[("a", 1)]);
+        m.on_view(0, "a", Some(&at(1, true)));
+        m.on_failed(0, &"a");
+        m.on_list(0, &[]);
+        m.take_output();
+        m.on_list(0, &[("a", 5)]);
+        assert_eq!(m.take_output(), [Output::Get("a")]);
+    }
+
+    /// One read of a running target at a time, each with a number of its own.
+    #[test]
+    fn a_running_target_has_one_read_at_a_time() {
+        let mut m = new(1);
+        run(&mut m, 0, "a");
+        let get = [Output::Get("a")];
+        m.on_list(0, &[]);
+        assert_eq!(m.take_output(), get);
+        let first = m.attempt(&"a");
+        m.on_list(1, &[]);
+        m.on_page(CALL_LIMIT - 1, &"a");
+        m.on_list(2 * CALL_LIMIT - 2, &[]);
+        assert_eq!((m.take_output(), m.attempt(&"a")), (vec![], first));
+        m.on_list(2 * CALL_LIMIT - 1, &[]);
+        assert_eq!(m.take_output(), get);
+        assert!(m.attempt(&"a") > first);
+        // A view and a failure end it.
+        let now = 2 * CALL_LIMIT;
+        m.on_view(now, "a", Some(&at(2, true)));
+        m.on_list(now, &[]);
+        assert_eq!(m.take_output(), get);
+        m.on_failed(now, &"a");
+        m.on_list(now, &[]);
+        assert_eq!(m.take_output(), get);
+        // So does no volume, and the target's end.
+        m.on_view(now, "a", None);
+        m.on_list(now, &[]);
+        let gone = Output::End {
+            vol: "a",
+            why: End::Gone,
+        };
+        assert_eq!(m.take_output(), [gone, Output::Get("a")]);
+        m.on_ended(now, "a", 2, End::Gone);
+        run(&mut m, now, "a");
+        m.on_list(now, &[]);
+        assert_eq!(m.take_output(), get);
+    }
+
+    #[test]
+    fn only_listed_volumes_are_kept_as_busy() {
+        let mut m = new(1);
+        m.busy("a", true);
+        m.busy("b", true);
+        m.on_list(0, &[("a", 1)]);
+        assert_eq!(Vec::from_iter(&m.busy), [&"a"]);
+        assert_eq!(m.take_output(), []);
+        m.on_list(0, &[]);
+        assert!(m.busy.is_empty());
     }
 }

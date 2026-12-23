@@ -16,6 +16,10 @@ pub enum Mutation {
     RegrantFreshFs,
     ReuseStart,
     BypassPublicInitAdmission,
+    /// Reserves the first format of a volume that no client holds.
+    ReserveUnheld,
+    /// Seals the unknown use of a volume that no client holds, by its target's own attach.
+    SealUnheld,
 }
 
 /// Historical observations, not assertions about whether a target was accepted. In
@@ -91,6 +95,7 @@ impl Model {
             first_epoch,
             epoch: first_epoch,
             target: String::new(),
+            unheld: false,
             revision: 1,
             creating: false,
             deleting: false,
@@ -166,6 +171,18 @@ impl Model {
         )?)
     }
 
+    pub fn unhold(&mut self, node: &str) -> Result<Permission, Error> {
+        self.commit(model::unhold(&self.snapshot, &self.snapshot, node)?)
+    }
+
+    pub fn attach_maintenance(&mut self, node: &str) -> Result<Permission, Error> {
+        self.commit(model::attach_maintenance(
+            &self.snapshot,
+            &self.snapshot,
+            node,
+        )?)
+    }
+
     /// Symbolic normal Attach after successful caller authentication and OnlyIfTarget
     /// validation. A valid current-process nonce and a real epoch CAS remain required in
     /// the named bypass mutant. The actual issuance is observable even if public_start
@@ -198,8 +215,10 @@ impl Model {
                 permission: Permission::OrdinaryCredentials,
                 changed: true,
             }
-        } else {
+        } else if self.mutation == Mutation::SealUnheld {
             model::ordinary_use(&self.snapshot, &self.snapshot, node, profile)?
+        } else {
+            model::restart_use(&self.snapshot, &self.snapshot, node, profile)?
         };
         let permission = self.commit(plan)?;
         if permission == Permission::OrdinaryCredentials {
@@ -241,6 +260,12 @@ impl Model {
                 permission: Permission::None,
             })?;
             model::reserve(&self.snapshot, &self.snapshot, request)?
+        } else if self.mutation == Mutation::ReserveUnheld {
+            let mut held = self.snapshot.clone();
+            held.unheld = false;
+            let mut plan = model::reserve(&held, &held, request)?;
+            plan.before = self.snapshot.clone();
+            plan
         } else {
             model::reserve(&self.snapshot, &self.snapshot, request)?
         };

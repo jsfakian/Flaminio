@@ -38,6 +38,9 @@ pub struct SnapshotDto {
     pub first_epoch: u64,
     pub epoch: u64,
     pub target: String,
+    /// Written only when set: no client holds the volume, for either reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheld: bool,
     pub revision: i64,
     pub creating: bool,
     pub deleting: bool,
@@ -52,6 +55,7 @@ impl From<Snapshot> for SnapshotDto {
             first_epoch: s.first_epoch,
             epoch: s.epoch,
             target: s.target,
+            unheld: s.unheld,
             revision: s.revision,
             creating: s.creating,
             deleting: s.deleting,
@@ -104,6 +108,7 @@ pub fn snapshot(state: State) -> Snapshot {
         first_epoch: 10,
         epoch: if history { 12 } else { 11 },
         target: "n1".into(),
+        unheld: false,
         revision: 3,
         creating: false,
         deleting: false,
@@ -151,6 +156,9 @@ fn row(
     let result = match op {
         "ordinary" => m::ordinary_use(&s, &e, node, profile),
         "ordinary_admission" => m::ordinary_admission(&s, &e, node, profile),
+        "restart" => m::restart_use(&s, &e, node, profile),
+        "unhold" => m::unhold(&s, &e, node),
+        "attach_maintenance" => m::attach_maintenance(&s, &e, node),
         "prepare" => m::prepare_use(&s, &e, node, profile),
         "reserve" => m::reserve(&s, &e, &r),
         "get" => m::get(&s, &e, &r),
@@ -519,10 +527,57 @@ pub fn generate() -> File {
         );
     }
     nonfresh_and_prepare_cases(&mut cases);
+    hold_cases(&mut cases);
     File {
         version: 1,
         initial,
         cases,
+    }
+}
+
+/// Every use, held or not, under each call that reads or changes the hold.
+fn hold_cases(cases: &mut Vec<Row>) {
+    for state in [
+        State::Unknown,
+        State::SealedRaw,
+        State::FreshFs,
+        State::Reserved,
+        State::Started,
+        State::ReadyFs,
+    ] {
+        for unheld in [false, true] {
+            // No record is so: a private initialization stays held.
+            if unheld && matches!(state, State::Reserved | State::Started) {
+                continue;
+            }
+            let mut s = snapshot(state);
+            s.unheld = unheld;
+            let profile = if state == State::SealedRaw {
+                Profile::Raw
+            } else {
+                Profile::Ext4
+            };
+            for op in [
+                "ordinary",
+                "restart",
+                "prepare",
+                "ordinary_admission",
+                "reserve",
+                "unhold",
+                "attach_maintenance",
+            ] {
+                cases.push(row(
+                    &format!("hold_{op}_{state:?}_unheld{unheld}"),
+                    "hold",
+                    op,
+                    s.clone(),
+                    s.clone(),
+                    "n1",
+                    profile,
+                    request(&s),
+                ));
+            }
+        }
     }
 }
 

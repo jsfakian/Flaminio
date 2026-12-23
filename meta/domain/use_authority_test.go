@@ -18,11 +18,21 @@ type initSnapshotDTO struct {
 	FirstEpoch    uint64        `json:"first_epoch"`
 	Epoch         uint64        `json:"epoch"`
 	Target        string        `json:"target"`
+	Unheld        bool          `json:"unheld"`
 	Revision      int64         `json:"revision"`
 	Creating      bool          `json:"creating"`
 	Deleting      bool          `json:"deleting"`
 	Tombstoned    bool          `json:"tombstoned"`
 	Authority     *UseAuthority `json:"authority"`
+}
+
+// marked is the snapshot, with the given mark if no client holds the volume.
+func (s initSnapshotDTO) marked(hold string) UseSnapshot {
+	out := s.snapshot()
+	if s.Unheld {
+		out.Hold = hold
+	}
+	return out
 }
 
 func (s initSnapshotDTO) snapshot() UseSnapshot {
@@ -109,9 +119,26 @@ func TestInitializationSharedVectors(t *testing.T) {
 		}
 	}
 	families := map[string]int{}
+	type replay struct {
+		initVector
+		mark string
+	}
+	var replays []replay
 	for _, c := range file.Cases {
-		t.Run(c.Name, func(t *testing.T) {
-			families[c.Family]++
+		families[c.Family]++
+		if !c.Before.Unheld {
+			replays = append(replays, replay{c, ""})
+			continue
+		}
+		// Neither mark is a client's hold, so each case holds for both.
+		for _, mark := range []string{HoldUnheld, HoldMaintenance} {
+			replays = append(replays, replay{c, mark})
+		}
+	}
+	for _, r := range replays {
+		c, mark := r.initVector, r.mark
+		t.Run(c.Name+mark, func(t *testing.T) {
+			assertHoldVector(t, c)
 			assertNonfreshAndPrepareVector(t, c)
 			if c.Family == "mode" {
 				state := c.Before.Authority.State
@@ -124,13 +151,30 @@ func TestInitializationSharedVectors(t *testing.T) {
 					t.Fatal("fixture disagrees with independent mode table")
 				}
 			}
-			s, e, r := c.Before.snapshot(), c.Expected.snapshot(), c.Request.input()
+			s, e, r := c.Before.marked(mark), c.Expected.marked(mark), c.Request.input()
+			after := c.After.marked(mark)
 			saved := cloneUseSnapshot(s)
 			var p UsePlan
 			var err error
 			switch c.Op {
 			case "ordinary":
 				p, err = PlanOrdinaryUse(s, e, c.Node, c.Profile)
+			case "restart":
+				p, err = PlanRestartUse(s, e, c.Node, c.Profile)
+			case "unhold", "attach_maintenance":
+				// The header's own transitions, which have no plan.
+				h := Header{Epoch: s.Epoch, Target: s.Target, Hold: s.Hold, Use: s.Use}
+				change, want := h.Unhold, HoldUnheld
+				if c.Op == "attach_maintenance" {
+					change, want = h.AttachMaintenance, HoldMaintenance
+				}
+				if !change(c.Node) {
+					err = ErrUseConflict
+					break
+				}
+				p = UsePlan{Before: s, After: s, Changed: true}
+				p.After.Epoch, p.After.Target, p.After.Hold = h.Epoch, h.Target, h.Hold
+				after = c.After.marked(want)
 			case "ordinary_admission":
 				p, err = PlanOrdinaryAdmission(s, e, c.Node, c.Profile)
 			case "prepare":
@@ -167,13 +211,13 @@ func TestInitializationSharedVectors(t *testing.T) {
 				if p.Changed || p.Permission != UseNoPermission {
 					t.Fatalf("refusal returned permission/change: %+v", p)
 				}
-				if !reflect.DeepEqual(c.Before.snapshot(), c.After.snapshot()) {
+				if !reflect.DeepEqual(s, after) {
 					t.Fatal("refusal fixture mutated state")
 				}
 				return
 			}
-			if p.Changed != c.Changed || p.Permission != c.Permission || !equalUseSnapshot(p.After, c.After.snapshot()) {
-				t.Fatalf("plan %+v after %+v; want changed%v permission%d after %+v", p, p.After, c.Changed, c.Permission, c.After.snapshot())
+			if p.Changed != c.Changed || p.Permission != c.Permission || !equalUseSnapshot(p.After, after) {
+				t.Fatalf("plan %+v after %+v; want changed%v permission%d after %+v", p, p.After, c.Changed, c.Permission, after)
 			}
 			if strings.HasPrefix(c.Name, "reject_") {
 				t.Fatal("negative contract case accepted")
@@ -209,6 +253,9 @@ func TestInitializationSharedVectors(t *testing.T) {
 	}
 	if families["ordinary_admission"] != 108 {
 		t.Fatalf("ordinary admission vectors: %d", families["ordinary_admission"])
+	}
+	if families["hold"] != 70 {
+		t.Fatalf("hold vectors: %d", families["hold"])
 	}
 	if len(file.Cases) < 468 {
 		t.Fatalf("too few planner cases: %d", len(file.Cases))
@@ -605,6 +652,7 @@ func TestNonfreshSealUsesCompleteExpectedSnapshot(t *testing.T) {
 		"incarnation": func(e *UseSnapshot) { e.FirstEpoch-- },
 		"epoch":       func(e *UseSnapshot) { e.Epoch++ },
 		"target":      func(e *UseSnapshot) { e.Target = "n2" },
+		"hold":        func(e *UseSnapshot) { e.Hold = HoldUnheld },
 		"creating":    func(e *UseSnapshot) { e.Creating = true },
 		"deleting":    func(e *UseSnapshot) { e.Deleting = true },
 		"tombstone":   func(e *UseSnapshot) { e.Tombstoned = true },
@@ -622,6 +670,33 @@ func TestNonfreshSealUsesCompleteExpectedSnapshot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// assertHoldVector says which calls apply to a held volume and to one that is not, and what they
+// leave, independently of both implementations.
+func assertHoldVector(t *testing.T, c initVector) {
+	t.Helper()
+	if c.Family != "hold" {
+		return
+	}
+	state, held := c.Before.Authority.State, !c.Before.Unheld
+	public := state == UseUnknown || state == UseSealedRaw || state == UseReadyFs
+	private := state == UseReserved || state == UseStarted
+	want, ok := map[string]bool{
+		"ordinary":           public,
+		"restart":            public && (held || state != UseUnknown),
+		"prepare":            true,
+		"ordinary_admission": public && held,
+		"reserve":            (state == UseFreshFs || state == UseReserved) && held,
+		"unhold":             held && !private,
+		"attach_maintenance": !held,
+	}[c.Op]
+	if !ok || c.OK != want {
+		t.Fatalf("independent hold table: %+v", c)
+	}
+	if want && c.After.Unheld != (c.Op == "unhold" || c.Op == "attach_maintenance") {
+		t.Fatalf("hold after the call: %+v", c)
 	}
 }
 

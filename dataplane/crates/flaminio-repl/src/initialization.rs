@@ -159,6 +159,9 @@ pub struct Snapshot {
     pub first_epoch: u64,
     pub epoch: u64,
     pub target: String,
+    /// The record says that no client holds the volume, whatever its target: that was unheld, or
+    /// is for maintenance (docs/issues/17).
+    pub unheld: bool,
     /// Server-internal storage revision, never an RPC field or a local intent field.
     pub revision: i64,
     pub creating: bool,
@@ -172,6 +175,11 @@ impl Snapshot {
         self.authority
             .clone()
             .unwrap_or_else(|| Authority::initial(Profile::Unknown, Origin::LegacyVolume))
+    }
+
+    /// A client's attach stands.
+    pub fn held(&self) -> bool {
+        !self.target.is_empty() && !self.unheld
     }
 
     pub fn validate(&self) -> Result<(), Error> {
@@ -189,6 +197,11 @@ impl Snapshot {
         }
         let u = self.authority();
         u.validate(self.first_epoch, self.epoch)?;
+        if matches!(u.state, State::Reserved | State::Started) && !self.held() {
+            return Err(Error::Conflict(
+                "initialization of a volume that is not held",
+            ));
+        }
         // Nonfresh origins retain their desired create profile while effective use starts
         // Unknown. Only positive initialization state/history requires an explicit Ext4 create.
         let initialization = matches!(u.state, State::FreshFs | State::Reserved | State::Started)
@@ -239,6 +252,7 @@ impl Plan {
             .checked_add(1)
             .ok_or(Error::Conflict("epoch exhausted"))?;
         self.after.target = node.into();
+        self.after.unheld = false;
         self.changed = true;
         Ok(())
     }
@@ -272,7 +286,7 @@ impl Plan {
     }
 }
 
-/// Admit the existing ordinary target without an epoch advance or any credentials.
+/// Admit the existing ordinary target of a held volume without an epoch advance or any credentials.
 /// Private initialization always refuses; Unknown may need a sealing CAS at any epoch.
 pub fn ordinary_admission(
     current: &Snapshot,
@@ -284,7 +298,7 @@ pub fn ordinary_admission(
         return Err(Error::Invalid("requested node"));
     }
     let mut plan = Plan::new(current, expected)?;
-    if plan.after.target != node {
+    if plan.after.target != node || !plan.after.held() {
         return Err(Error::Conflict("ordinary target changed"));
     }
     plan.admit_ordinary(profile)?;
@@ -309,8 +323,57 @@ pub fn ordinary_use(
     Ok(plan)
 }
 
+/// The target's own node attaches again. It does not seal Unknown, which is for good, unless a
+/// client holds the volume (docs/issues/17).
+pub fn restart_use(
+    current: &Snapshot,
+    expected: &Snapshot,
+    node: &str,
+    profile: Profile,
+) -> Result<Plan, Error> {
+    if !current.held() && current.authority().state == State::Unknown {
+        return Err(Error::Conflict(
+            "no client holds the volume, and its use is not settled",
+        ));
+    }
+    ordinary_use(current, expected, node, profile)
+}
+
+/// The client's attach on `node` has ended. A private initialization belongs to its epoch, which
+/// the next attach would change: its volume stays held until it finishes.
+pub fn unhold(current: &Snapshot, expected: &Snapshot, node: &str) -> Result<Plan, Error> {
+    let mut plan = Plan::new(current, expected)?;
+    if !current.held()
+        || current.target != node
+        || matches!(current.authority().state, State::Reserved | State::Started)
+    {
+        return Err(Error::Conflict("no hold of the node to end"));
+    }
+    plan.after.unheld = true;
+    plan.changed = true;
+    Ok(plan)
+}
+
+/// Makes `node` the maintenance target of a volume that no client holds, whatever its use.
+pub fn attach_maintenance(
+    current: &Snapshot,
+    expected: &Snapshot,
+    node: &str,
+) -> Result<Plan, Error> {
+    if !valid_id(node) {
+        return Err(Error::Invalid("requested node"));
+    }
+    let mut plan = Plan::new(current, expected)?;
+    if current.held() {
+        return Err(Error::Conflict("a client holds the volume"));
+    }
+    plan.advance(node)?;
+    plan.after.unheld = true;
+    Ok(plan)
+}
+
 /// Fresh filesystem Prepare places a target under a new epoch without credentials.
-/// Same-target admission preserves the epoch; Unknown may still need a sealing CAS.
+/// Same-target admission of a held volume preserves the epoch; Unknown may still need a sealing CAS.
 /// Every Prepare result is credential-free, including ordinary mode preparation.
 pub fn prepare_use(
     current: &Snapshot,
@@ -328,7 +391,7 @@ pub fn prepare_use(
             if profile != Profile::Ext4 {
                 return Err(Error::Conflict("initialization profile"));
             }
-            if current.target == node {
+            if current.target == node && current.held() {
                 return Ok(plan);
             }
             if u.state != State::FreshFs {
@@ -339,7 +402,7 @@ pub fn prepare_use(
         }
         _ => {
             plan.admit_ordinary(profile)?;
-            if plan.after.target != node {
+            if plan.after.target != node || !plan.after.held() {
                 plan.advance(node)?;
             }
             Ok(plan)
@@ -412,6 +475,11 @@ pub fn reserve(current: &Snapshot, expected: &Snapshot, request: &Request) -> Re
         return Err(Error::Conflict(
             "initialization already reserved or unavailable",
         ));
+    }
+    // A reservation is for good, and a node may be the target without a client: Prepare holds the
+    // volume first.
+    if !current.held() {
+        return Err(Error::Conflict("no client holds the volume"));
     }
     plan.advance(&request.node)?;
     u.state = State::Reserved;
