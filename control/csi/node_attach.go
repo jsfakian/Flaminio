@@ -470,6 +470,8 @@ func deviceInfoError(err error) error {
 	return status.Error(codes.Unavailable, err.Error())
 }
 
+// attachError maps a failed daemon attach. A refusal it does not name is Unavailable, so kubelet
+// retries: ": the maintenance target did not end within 30 s" is one (docs/issues/17, S12).
 func attachError(volume string, err error) error {
 	var reply controlError
 	if errors.As(err, &reply) {
@@ -481,7 +483,8 @@ func attachError(volume string, err error) error {
 			return status.Error(codes.FailedPrecondition, err.Error())
 		case strings.HasPrefix(s, volume+": no answer within ") || strings.HasPrefix(s, "no answer within ") ||
 			s == volume+": its caller's time ran out before it could begin" ||
-			s == volume+": no answer from the metadata service before the attach deadline":
+			s == volume+": no answer from the metadata service before the attach deadline" ||
+			strings.HasPrefix(s, volume+": the attach's time ran out waiting for the maintenance target to end"):
 			return status.Error(codes.DeadlineExceeded, err.Error())
 		}
 	}

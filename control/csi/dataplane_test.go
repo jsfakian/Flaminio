@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -344,6 +345,13 @@ func TestAttachErrorMappingUsesRequestedVolumePrefix(t *testing.T) {
 		{controlError("v: no answer within 50 s"), codes.DeadlineExceeded},
 		{controlError("v: its caller's time ran out before it could begin"), codes.DeadlineExceeded},
 		{controlError("v: no answer from the metadata service before the attach deadline"), codes.DeadlineExceeded},
+		// docs/issues/17, S12: a client attach that waited for the node's maintenance target.
+		{controlError("v: the maintenance target did not end within 30 s"), codes.Unavailable},
+		{controlError("v: the attach's time ran out waiting for the maintenance target to end"), codes.DeadlineExceeded},
+		{controlError("w: the attach's time ran out waiting for the maintenance target to end"), codes.Unavailable},
+		{controlError("prefix v: the attach's time ran out waiting for the maintenance target to end"), codes.Unavailable},
+		{controlError("v: the attach's time ran out"), codes.Unavailable},
+		{errors.New("data plane: v: the attach's time ran out waiting for the maintenance target to end"), codes.Unavailable},
 		{context.DeadlineExceeded, codes.DeadlineExceeded},
 		{controlError("v is starting here"), codes.Unavailable}, {controlError("v is stopping here"), codes.FailedPrecondition},
 		{controlError("one volume at a time"), codes.ResourceExhausted},

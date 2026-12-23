@@ -1935,7 +1935,7 @@ func TestNodeLifecycleOnlyFromQualifiedStartup(t *testing.T) {
 // package or the command builds a CreateVolumeRequest without an explicit create profile or
 // an AttachRequest that is not the node's operation-bound OnlyIfTarget attach; the
 // Controller reaches the metadata service only through GetVolume, CreateVolume,
-// CheckCreateVolume, DeleteVolume and PrepareVolumeUse; and no production code sends the
+// CheckCreateVolume, DeleteVolume, PrepareVolumeUse and UnholdVolume; and no production code sends the
 // daemon's name-only attach, detach or device-info line. The wire tests check the requests
 // the existing paths send; this catches a new path that bypasses them. By design it
 // matches the literal `Meta` selector (c.Meta.X) and exact counts: an alias of the client or
@@ -1946,7 +1946,7 @@ func TestNoUnprofiledCreateOrNameOnlyAttachInProduction(t *testing.T) {
 		t.Fatal(err)
 	}
 	files = append(files, "../cmd/flaminio-csi/main.go")
-	allowed := map[string]bool{"GetVolume": true, "CreateVolume": true, "CheckCreateVolume": true, "DeleteVolume": true, "PrepareVolumeUse": true}
+	allowed := map[string]bool{"GetVolume": true, "GetVolumePastOlder": true, "UnholdVolume": true, "CreateVolume": true, "CheckCreateVolume": true, "DeleteVolume": true, "PrepareVolumeUse": true}
 	fset := token.NewFileSet()
 	creates, attaches, prepares := 0, 0, 0
 	for _, name := range files {

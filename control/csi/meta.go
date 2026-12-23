@@ -66,9 +66,24 @@ func (m *Meta) Close() {
 
 // metaCall makes one call, moving on to the next instance when one does not answer.
 func metaCall[T any](ctx context.Context, m *Meta, f func(context.Context, metav1.MetadataServiceClient) (T, error)) (T, error) {
+	return metaCallPast(ctx, m, func(T, error) bool { return false }, f)
+}
+
+// olderError reports whether err is an answer of an instance older than UnholdVolume: it lacks
+// the call, or refuses the mark in the volume's record as damage (docs/issues/17, S19).
+func olderError(err error) bool {
+	c := status.Code(err)
+	return c == codes.Unimplemented || c == codes.DataLoss
+}
+
+// metaCallPast is metaCall, except that it also moves on when older says that the answer is an
+// older instance's, and never prefers that instance. The call must be safe to repeat. Damage
+// that every instance reports is real, and returned as it is.
+func metaCallPast[T any](ctx context.Context, m *Meta, older func(T, error) bool, f func(context.Context, metav1.MetadataServiceClient) (T, error)) (T, error) {
 	var (
-		v   T
-		err error
+		v           T
+		err, damage error
+		old, lost   int
 	)
 	first := int(m.preferred.Load())
 	for k := range m.clients {
@@ -83,10 +98,28 @@ func metaCall[T any](ctx context.Context, m *Meta, f func(context.Context, metav
 			}
 			continue
 		}
+		if older(v, err) {
+			old++
+			if status.Code(err) == codes.DataLoss {
+				lost++
+				damage = err
+			}
+			continue
+		}
 		m.preferred.Store(int32(i))
 		return v, err
 	}
-	return v, err
+	if old == 0 {
+		return v, err
+	}
+	var none T
+	switch {
+	case lost == len(m.clients):
+		return none, damage
+	case damage != nil:
+		return none, status.Errorf(codes.Unavailable, "the metadata service is older than this driver: %s", status.Convert(damage).Message())
+	}
+	return none, status.Error(codes.Unavailable, "the metadata service is older than this driver")
 }
 
 func (m *Meta) CreateVolume(ctx context.Context, r *metav1.CreateVolumeRequest) (*metav1.CreateVolumeResponse, error) {
@@ -102,7 +135,17 @@ func (m *Meta) CheckCreateVolume(ctx context.Context, r *metav1.CheckCreateVolum
 }
 
 func (m *Meta) GetVolume(ctx context.Context, id string) (*metav1.Volume, error) {
-	r, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.GetVolumeResponse, error) {
+	return m.getVolume(ctx, id, func(*metav1.GetVolumeResponse, error) bool { return false })
+}
+
+// GetVolumePastOlder is GetVolume for a volume that may be unheld, which an older instance
+// cannot read.
+func (m *Meta) GetVolumePastOlder(ctx context.Context, id string) (*metav1.Volume, error) {
+	return m.getVolume(ctx, id, func(_ *metav1.GetVolumeResponse, err error) bool { return olderError(err) })
+}
+
+func (m *Meta) getVolume(ctx context.Context, id string, older func(*metav1.GetVolumeResponse, error) bool) (*metav1.Volume, error) {
+	r, err := metaCallPast(ctx, m, older, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.GetVolumeResponse, error) {
 		return c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
 	})
 	if err != nil && status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), "paged") {
@@ -208,10 +251,25 @@ func (m *Meta) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.Att
 	})
 }
 
+// PrepareVolumeUse publishes a volume. The answer's volume is held, or it is an older instance's,
+// which changes nothing when an unheld record names the node already.
 func (m *Meta) PrepareVolumeUse(ctx context.Context, r *metav1.PrepareVolumeUseRequest) (*metav1.VolumeResponse, error) {
-	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.VolumeResponse, error) {
+	older := func(r *metav1.VolumeResponse, err error) bool {
+		return olderError(err) || err == nil && !r.GetVolume().GetHeld()
+	}
+	return metaCallPast(ctx, m, older, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.VolumeResponse, error) {
 		return c.PrepareVolumeUse(ctx, r)
 	})
+}
+
+// UnholdVolume records that the client's attach on node has ended. It changes nothing, without
+// an error, when node does not hold the volume.
+func (m *Meta) UnholdVolume(ctx context.Context, volume, node string) error {
+	older := func(_ *metav1.UnholdVolumeResponse, err error) bool { return olderError(err) }
+	_, err := metaCallPast(ctx, m, older, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.UnholdVolumeResponse, error) {
+		return c.UnholdVolume(ctx, &metav1.UnholdVolumeRequest{Volume: volume, Node: node})
+	})
+	return err
 }
 
 func (m *Meta) ReserveInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error) {

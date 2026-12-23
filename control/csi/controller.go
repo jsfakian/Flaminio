@@ -297,9 +297,9 @@ func (c *Controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-// ControllerPublishVolume makes the node the volume's target in the metadata service. A
-// repeated publish to the current target changes nothing. The node plugin then starts the
-// target under an epoch of its own (NodeStageVolume).
+// ControllerPublishVolume makes the node the volume's target in the metadata service, which
+// then holds the volume. A repeated publish of a held volume to its target changes nothing. The
+// node plugin then starts the target under an epoch of its own (NodeStageVolume).
 func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
 	if req.GetVolumeId() == "" || req.GetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume and node ids are required")
@@ -319,12 +319,13 @@ func (c *Controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 
 // prepare places the target with PrepareVolumeUse: a FreshFs volume gets a target
 // reservation under a new epoch but no token; other states take the ordinary admission,
-// sealing Unknown to the requested profile. The same target keeps its epoch; Reserved and
-// Started work never moves (initialization contract; 79-U3-I2). It issues no credential and
-// has no local effect to clean up. The read-only GetVolume supplies the incarnation, which
-// Prepare compares, and the immutable create profile, which a capability cannot contradict.
+// sealing Unknown to the requested profile. The same target keeps its epoch while held;
+// Reserved and Started work never moves (initialization contract; 79-U3-I2). It issues no
+// credential and has no local effect to clean up. The read-only GetVolume supplies the
+// incarnation, which Prepare compares, and the immutable create profile, which a capability
+// cannot contradict.
 func (c *Controller) prepare(ctx context.Context, volume, node string, profile domain.UseProfile) (*metav1.Volume, error) {
-	v, err := c.Meta.GetVolume(ctx, volume)
+	v, err := c.Meta.GetVolumePastOlder(ctx, volume)
 	if err != nil {
 		return nil, err
 	}
@@ -345,9 +346,6 @@ func (c *Controller) prepare(ctx context.Context, volume, node string, profile d
 	r, err := c.Meta.PrepareVolumeUse(ctx, &metav1.PrepareVolumeUseRequest{
 		Volume: volume, Node: node, FirstEpoch: first, Profile: metav1.UseProfile(profile),
 	})
-	if status.Code(err) == codes.Unimplemented {
-		return nil, status.Error(codes.FailedPrecondition, "metadata service lacks PrepareVolumeUse; coordinated service upgrade is required")
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -358,13 +356,28 @@ func (c *Controller) prepare(ctx context.Context, volume, node string, profile d
 	return p, nil
 }
 
-// ControllerUnpublishVolume changes nothing. On a live node, NodeUnstageVolume has already
-// stopped the target. On a lost one, nothing can reach it, and nothing needs to: the next
-// attach issues a new epoch, which fences the old target on every replica, and its lease runs
-// out (docs/replication-protocol.md).
+// ControllerUnpublishVolume unholds the volume, so that it can be drained while no client uses
+// it (docs/issues/17). It stops no target. On a live node, NodeUnstageVolume has already done so.
+// On a lost one, nothing can reach it, and nothing needs to: the next attach issues a new epoch,
+// which fences the old target on every replica, and its lease runs out
+// (docs/replication-protocol.md). A volume that is gone, or that another node holds, needs no
+// unhold; after any other failure Kubernetes retries, or the volume would stay held.
 func (c *Controller) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "no volume id")
+	}
+	node := req.GetNodeId()
+	if node == "" { // unpublish from whichever node it is
+		v, err := c.Meta.GetVolumePastOlder(ctx, req.GetVolumeId())
+		if err != nil && status.Code(err) != codes.NotFound {
+			return nil, err
+		}
+		if node = v.GetTarget(); node == "" {
+			return &csi.ControllerUnpublishVolumeResponse{}, nil
+		}
+	}
+	if err := c.Meta.UnholdVolume(ctx, req.GetVolumeId(), node); err != nil && status.Code(err) != codes.NotFound {
+		return nil, err
 	}
 	return &csi.ControllerUnpublishVolumeResponse{}, nil
 }

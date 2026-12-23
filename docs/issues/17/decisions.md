@@ -824,6 +824,21 @@ design's mechanics name code that changed since, these win over its text:
    end is sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted
    volume. A back-off volume is still read, so a record without work is ended.
 
+15. **The CSI driver** (unit 4). The publish's first read moves past an older instance too. A publish that only
+   older instances answer is `Unavailable` (#79 gave `FailedPrecondition`). A data-plane refusal the plugin does not
+   name stays `Unavailable`, as today, so the 30-s answer needs no case of its own. Other calls (`DeleteVolume`,
+   `ValidateVolumeCapabilities`, the node plugin's reads) still stop at an older instance's `DataLoss` for an
+   unheld volume, in the upgrade's window only.
+16. **The socket's status lines** (unit 4, for unit 6): `attachment-status`, `attachment-status-v2` and
+   `initialization-status` pass over a maintenance entry, as `status` does, and `attach-operation` and
+   `attach-init` give S12's two answers as `attach` does. Else the plugin would hide them.
+17. **Accepted: an unhold names a node, not an epoch.** One delayed in an instance could land after a new publish to
+   the same node, and a drain could then take the volume from that client, whose target is fenced as by any later
+   attach: no data is at risk. Kubernetes publishes again only once the unpublish has answered, and the call ends
+   with its caller, so it needs a commit already on its way to etcd.
+18. **A forced detach and a new publish on the same node** take a new epoch (S1), where the old one was kept before:
+   a device still running from before is fenced, and the volume is staged again.
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.
