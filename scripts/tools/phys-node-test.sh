@@ -808,6 +808,19 @@ phys io-install IO_SHA256="$(sha256sum <"$S/home/.flaminio-lab/flaminio-io" | cu
 ok "io-install"
 [[ $(cat "$S/root/opt/flaminio/bin/flaminio-io" 2>/dev/null) == binary ]] || fail "io-install: not installed"
 called "io-install" "^sudo sha256sum $S/root/opt/flaminio/bin/flaminio-io.new$"
+for sum in "$(printf '%064d' 3)" "$(echo client | sha256sum | cut -d' ' -f1)"; do
+    fresh
+    mkdir -p "$S/home/.flaminio-lab"
+    echo client >"$S/home/.flaminio-lab/flaminio-meta"
+    phys meta-install META_SHA256="$sum"
+    if [[ $sum == 000* ]]; then
+        refused "meta-install of another binary" "is not the binary lab.sh built"
+        [[ ! -e $S/root/opt/flaminio/bin/flaminio-meta ]] || fail "meta-install of another binary: installed"
+    else
+        ok "meta-install"
+        [[ $(cat "$S/root/opt/flaminio/bin/flaminio-meta") == client ]] || fail "meta-install: not installed"
+    fi
+done
 
 # --- firewall: the overlay port from the other server only ---
 
@@ -1160,6 +1173,7 @@ labrun() {
                 get) cat "$w/get.$4" ;;
             esac
         }
+        meta_build() { record "meta_build"; mkdir -p "$LOCAL_STATE_DIR/bin"; echo meta >"$LOCAL_STATE_DIR/bin/flaminio-meta"; }
         cmd_mesh() { record "cmd_mesh $*"; }
         cmd_k8s() { record "cmd_k8s $*"; }
         put_file() { record "put_file $1 $2"; }
@@ -1210,7 +1224,7 @@ labrun "$att" phys_up rhythm rhythm-backup
 ((rc == 0)) || fail "phys up: exit $rc: $(tail -2 "$w/err" | tr '\n' ';')"
 all_guarded "phys up"
 for n in rhythm rhythm-backup; do
-    for a in disk containerd k8s-install io-install clock-contract join; do
+    for a in disk containerd k8s-install io-install meta-install clock-contract join; do
         grep -qE "^\[[a-z -]+\] phys_sh $n $a( |$)" "$w/calls" || fail "phys up: no $a on $n"
     done
     grep -qE "^\[$n\] run_on_phys $n node.sh up$" "$w/calls" || fail "phys up: no node start on $n"

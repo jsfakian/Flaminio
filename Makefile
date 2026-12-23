@@ -299,7 +299,7 @@ vol-attach: ## Attach the test volume and report its allocated device path (VM=a
 vol-show: ## The test volume: epoch, target, ISR per chunk (after activation, GetVolume reports replica_refs)
 	$(LAB) vol show
 
-vol-delete: ## Delete the test volume, and its replicas on every data node; waits for its tombstone to go
+vol-delete: ## Delete the test volume, and its replicas on its nodes; waits for its tombstone to go
 	$(LAB) vol delete
 
 node-fault: ## Verified VOL writes through fl-b restart and failover; optional OTHER load ends before fl-a stops

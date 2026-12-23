@@ -389,6 +389,12 @@ called "run_on_vm fl-a node.sh delete"
 called "run_on_vm rhythm node.sh delete"
 run "on VMs, with physical members: the VMs only" 0 'record vol1 "[\"fl-a\"]"; echo gone >"$w/polls"; delete_volume vol1'
 called "run_on_vm rhythm" no
+run "a stopped physical node that holds nothing of it" 0 \
+    'touch "$w/down/rhythm-backup"; record vol1 "[\"rhythm\"]"; echo gone >"$w/polls"; delete_volume vol1'
+called "rhythm-backup" no
+run "no record and no tombstone: no VM's node is asked or started" 0 \
+    'touch "$w/down/fl-a"; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-|cmd_node" no
 run "a physical node that is not running: nothing deleted" 1 \
     'touch "$w/down/rhythm-backup"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'
 said "scripts/lab.sh phys node-up rhythm-backup"
@@ -411,7 +417,7 @@ run "a container restarts at the detach: nothing deleted" 1 \
 said "stopped or restarted"
 called "metactl delete" no
 run "a container restarts at the first delete: stops there" 1 \
-    'echo delete >"$w/restarts"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+    'echo delete >"$w/restarts"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'
 called "run_on_vm rhythm node.sh delete"
 called "run_on_vm rhythm-backup node.sh delete" no
 rm "$LOCAL_STATE_DIR/phys/rhythm-backup/member"

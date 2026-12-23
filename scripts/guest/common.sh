@@ -55,9 +55,11 @@ bench_binary() {
 
 # A physical node's flaminio-io (PHYS_NODE=1): only the fixed install of scripts/host/
 # phys-node.sh, a root-owned file in root-owned directories that only root may write.
-phys_io_bin() {
-    local p=/opt/flaminio/bin/flaminio-io uid=0 d st
-    [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || p=${PHYS_IO_BIN:-$p} uid=${ROOT_UID:-$uid}
+phys_io_bin() { phys_bin flaminio-io "${PHYS_IO_BIN:-}"; }
+# phys_bin NAME [TEST_PATH]
+phys_bin() {
+    local p=/opt/flaminio/bin/$1 uid=0 d st
+    [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || p=${2:-$p} uid=${ROOT_UID:-$uid}
     [[ -f $p && -x $p ]] || die "$p is not installed (make phys-up)"
     for d in "$p" "${p%/*}" "${p%/*/*}"; do
         st=$(sudo stat -c '%u %a' -- "$d") || die "cannot stat $d"
@@ -102,6 +104,7 @@ attach_target() {
     [[ $VOLUME =~ $id && $NODE =~ $id ]] || die "invalid volume or node id"
     local nonce out pair token handoff answer path remaining start=$SECONDS
     local meta_bin=/usr/local/bin/flaminio-meta p=/etc/flaminio/pki
+    [[ ${PHYS_NODE:-0} != 1 ]] || meta_bin=$(phys_bin flaminio-meta) || return
     [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || meta_bin=${META_BIN:-$meta_bin}
     nonce=$(attach_challenge) || return
     remaining=$((60 - SECONDS + start))

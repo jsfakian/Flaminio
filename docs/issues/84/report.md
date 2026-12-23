@@ -125,3 +125,31 @@ Reviewers: r84b6 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built 2026-12-23 on top of #90 (its branch, not yet merged). Settled differences from the plan:
+[decisions.md](decisions.md), "Settled at implementation".
+
+### Review round 1
+
+Range `190bb54..7b5d718`; correctness, then security. 2 High, 3 Medium, 7 Low, 2 Nits, all fixed:
+
+- **C1 (High)** `vol-delete` looked for the nodes of a deleted volume in a field that nothing filled
+  since #90, and so did its wait for the tombstone. Fixed in #90 (`flaminio-meta tombstones`).
+- **C2 (High)** no physical node had the client that `node.sh attach` calls. `phys up` installs it, and
+  the check refuses before it creates a volume when it is missing.
+- **S1 (Medium)** on a logical volume over RAID1, a flush of md or of another volume could stand for the
+  store's: the trace now follows the store's own device.
+- **C3 (Medium)** CPUs 0 and 1 likely share one queue: one CPU of the first and of the last queue now.
+- **C4 (Medium), C5, C6 (Low)** the history test ended by a count of operations, before the replica was
+  back in both chunks; the retry test did not look at both chunks.
+- **S2, C7 (Low)** `vol-delete` asks the node the volume is attached to, refuses an unknown physical
+  node, and leaves physical nodes that hold nothing alone.
+- **S3 (Low)** the device node's own number is compared, and a link refused.
+- **S4 (Low)** each detach and deletion on a server runs between two snapshots of its containers.
+- **C8 (Low), N1 (Nits)** wording; `commit overrun` counts as lost; the trace instance is the run's only
+  once made.
+
+Found while trying the commands on the servers: the Rust coreutils' `dd` on `rhythm` cannot read with
+`O_DIRECT`. **State: needs an incremental review.**

@@ -160,7 +160,7 @@ run() {
         log "RUN is not a run id"
         exit 2
     }
-    local started pid args=() i path limit store event d counts out rc
+    local started pid args=() i path limit store event d counts out rc cpus=()
     started=$(date +%s)
     kernel=$(uname -r)
     virt=$(systemd-detect-virt || true)
@@ -191,13 +191,22 @@ run() {
     for limit in "${limits[@]}"; do
         advertised[$limit]=$(cat "$sysfs/block/$name/queue/$limit") || guard "cannot read $limit"
     done
-    mq=$(find "$sysfs/block/$name/mq" -mindepth 1 -maxdepth 1 | wc -l) || guard "cannot count $name's queues"
+    # The first CPU of the first and of the last queue: the kernel gives each queue a group of CPUs.
+    mapfile -t args < <(find "$sysfs/block/$name/mq" -mindepth 1 -maxdepth 1 | sort -V)
+    mq=${#args[@]}
+    ((mq > 0)) || guard "cannot count $name's queues"
+    for path in "${args[0]}" "${args[mq - 1]}"; do
+        i=$(cat "$path/cpu_list") || guard "cannot read $path/cpu_list"
+        i=${i%%[,-]*}
+        [[ $i =~ ^(0|[1-9][0-9]{0,4})$ ]] || guard "$path has no CPU"
+        cpus+=("$i")
+    done
     path=$(readlink -e "$backing") || guard "$backing does not resolve"
     path=$(readlink -e "$sysfs/class/block/${path##*/}") || guard "$backing is not a block device"
     store=$(cat "$path/dev") || guard "cannot read $backing's number"
     [[ ! -e $path/partition ]] || path=${path%/*}
     backing_cache=$(cat "$path/queue/write_cache") || guard "cannot read $backing's write_cache"
-    log "$RUN is $dev ($devno): $mode, $queues queues; store on $backing ($store, $backing_cache)"
+    log "$RUN is $dev ($devno): $mode, $queues queues; store on $backing ($store, $backing_cache); CPUs ${cpus[*]}"
 
     # 2. The trace: the requests issued to the device, and the bios submitted to the store's own
     # device. Not the requests of the disks under a logical volume or an array: md and the other
@@ -231,13 +240,13 @@ run() {
     zeros 268173312 1048576
     write_range 268173312 512K 2 8388608 direct,dsync nocreat
 
-    # 5. 4 KiB FUA writes from two CPUs, one after the other.
+    # 5. 4 KiB FUA writes through the first and the last queue, one after the other.
     deadline "the 4 KiB writes"
     identity
     zeros 536870912 4194304
     zeros 805306368 4194304
-    write_range 536870912 4K 1024 9437184 direct,dsync nocreat taskset -c 0
-    write_range 805306368 4K 1024 13631488 direct,dsync nocreat taskset -c 1
+    write_range 536870912 4K 1024 9437184 direct,dsync nocreat taskset -c "${cpus[0]}"
+    write_range 805306368 4K 1024 13631488 direct,dsync nocreat taskset -c "${cpus[1]}"
 
     # 6. A discard, which the device refuses.
     deadline "the discard"
@@ -280,7 +289,7 @@ run() {
         }
         END { printf "%d %d %d %d\n", w, fl, d, b }') || guard "cannot read the trace"
     lost=$(sudo find "$instance/per_cpu" -name stats -exec cat {} + |
-        awk '/^(overrun|dropped events):/ { n += $NF; seen = 1 } END { if (!seen) exit 1; printf "%d\n", n }') || {
+        awk '/^(overrun|commit overrun|dropped events):/ { n += $NF; seen = 1 } END { if (!seen) exit 1; printf "%d\n", n }') || {
         lost=""
         guard "cannot read the trace's lost events"
     }

@@ -821,7 +821,7 @@ cmd_vol() {
             ;;
         delete)
             RERUN="make vol-delete" delete_volume "$VOL"
-            log "deleted $VOL, and its replicas on every data node"
+            log "deleted $VOL, and its replicas on its nodes"
             ;;
         show)
             metactl "$VM_A" "$VM_A" get "$VOL" | jq -r "\"epoch \(.volume.epoch), target \(.volume.target)\",
@@ -1631,6 +1631,15 @@ phys_io_install() {
     phys_sh "$p" io-install "IO_SHA256=$sum" </dev/null
 }
 
+# flaminio-meta, onto NODE's server: node.sh attaches with it, as the node's agent.
+phys_meta_install() {
+    local p=$1 f="$LOCAL_STATE_DIR/bin/flaminio-meta" sum
+    [[ -f $f ]] || die "no $f"
+    sum=$(sha256 <"$f")
+    phys_ssh "$p" 'mkdir -p ~/.flaminio-lab && cat >~/.flaminio-lab/flaminio-meta' <"$f"
+    phys_sh "$p" meta-install "META_SHA256=$sum" </dev/null
+}
+
 # NODE's identities, as cmd_pki gives a data VM's: the workload CA, the token key's public half,
 # the node's io identity (on its overlay address) and its agent's (the CSI node plugin's). Keys
 # are made on the server.
@@ -1871,6 +1880,7 @@ phys_up() {
     # kube-proxy changes no host-wide sysctl, before a server joins (79-U7b-P-16).
     phys_guarded_all "kube-proxy's configuration" cmd_k8s kube-proxy
     phys_build
+    meta_build
     for p; do
         log "$p: data device, containerd, Kubernetes packages, flaminio-io, identities, clock contract"
         phys_guarded "$p" "the data device" phys_sh "$p" disk </dev/null
@@ -1878,6 +1888,7 @@ phys_up() {
         phys_guarded "$p" "the Kubernetes packages" phys_sh "$p" k8s-install </dev/null
         phys_vms_check "$p"
         phys_guarded "$p" "flaminio-io" phys_io_install "$p"
+        phys_guarded "$p" "flaminio-meta" phys_meta_install "$p"
         phys_guarded "$p" "the identities" phys_pki "$p"
         phys_guarded "$p" "the clock contract" phys_sh "$p" clock-contract "CLOCK_ATTESTATION=$CLOCK_ATTESTATION" </dev/null
         touch "$LOCAL_STATE_DIR/phys/$p/member"
@@ -2590,11 +2601,12 @@ meta_failed() {
     die "$1: $2"
 }
 
-# volume_nodes VOLUME: where delete_volume detaches and deletes VOLUME. The data VMs; if it is
-# attached, or has replicas or pending deletions, on a physical node, the physical nodes too; if
-# nowhere else, only those: the VMs' nodes, which #83 refuses to start, hold nothing of it.
+# volume_nodes VOLUME: where delete_volume detaches and deletes VOLUME. Every data VM, and the
+# physical nodes where it is attached, or has replicas or pending deletions; if it is on physical
+# nodes alone, only those: the VMs' nodes, which #83 refuses to start, hold nothing of it. With no
+# record and no tombstone, the physical members, if there are any, for the same reason.
 volume_nodes() {
-    local vol=$1 phys nodes node rc=0 on_vm=0 on_phys=0
+    local vol=$1 phys nodes node rc=0 on_vm=0 on_phys=()
     phys=$(phys_members)
     meta_retry get "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
@@ -2614,16 +2626,18 @@ volume_nodes() {
         if is_phys "$node"; then
             [[ " $phys " == *" $node "* ]] ||
                 die "$vol is on $node, which is no member of this lab here ($LOCAL_STATE_DIR/phys/$node/member): nothing deleted"
-            on_phys=1
+            on_phys+=("$node")
         else
             on_vm=1
         fi
     done
-    case $on_phys$on_vm in
-        10) echo "$phys" ;;
-        11) echo "$(data_vms) $phys" ;;
-        *) data_vms ;;
-    esac
+    if ((on_vm == 1)); then
+        echo "$(data_vms) ${on_phys[*]}"
+    elif ((${#on_phys[@]} > 0)); then
+        echo "${on_phys[*]}"
+    else
+        echo "${phys:-$(data_vms)}"
+    fi
 }
 
 # volume_step VOLUME NODE detach|delete: node.sh's, on a physical node with its containers checked.
@@ -3198,7 +3212,7 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   meta-smoke   end-to-end metadata check: etcd member loss, and refusal of unauthenticated callers
   node ACTION [VM]  phase-1 nodes (replicas only): up (FORMAT=1 reformats) | down | status
   vol ACTION   the test volume \$VOL: create | attach VM (that node becomes its target) | show | delete (its
-               replicas too, on every data node; waits for its tombstone to go)
+               replicas too, on its nodes; waits for its tombstone to go)
   vol-confirm VOLUME NODE  confirm VOLUME's deletion for NODE, a data node without a sweep ($VM_C), after
                checking on NODE that nothing sweeps there and that its replicas are deleted: the
                only supported way to confirm by hand

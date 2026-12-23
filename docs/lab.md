@@ -419,7 +419,7 @@ A drained node's chunks stay on its disk until replica garbage collection exists
 
 ```bash
 make meta-up                              # flaminio-meta with the tombstones and confirm commands
-make vol-delete                           # vol1, and its replicas on every data node
+make vol-delete                           # vol1, and its replicas on its nodes
 scripts/lab.sh vol-confirm wbench fl-c    # confirm a deletion for fl-c by hand, after checks there
 ```
 
@@ -434,8 +434,8 @@ IO or an administrator. The CSI node plugin authenticates as agent and does not 
 
 The harness never confirms. `make vol-delete`, and the write campaign's deletions (wbench at
 every reset, vol1 at its start):
-1. detach the volume on every data node, and delete it from the metadata service;
-2. start every data node that is not running, and delete the volume's replicas on each. The
+1. detach the volume on its nodes (every data VM, or the physical nodes it is on), and delete it from the metadata service;
+2. start every one of those VMs' nodes that is not running (a stopped physical node refuses the deletion), and delete the volume's replicas on each. The
    campaign's node starts with its store formatted (the campaign formats it anyway); any other
    node as it is;
 3. stop at once when the volume is pending for fl-c, with the procedure: `vol-confirm`, then the

@@ -89,6 +89,7 @@ fake_guest() {
 }
 run_on_vm() { fake_guest "$@"; }
 run_on_phys() { fake_guest "$@"; }
+phys_ssh() { [[ $2 == "test -x /opt/flaminio/bin/flaminio-meta" && ! -e $STATE/no-client ]]; }
 phys_snapshot() {
     local c
     c=$(nth docker)
@@ -223,6 +224,11 @@ new_host "a physical node, a container restarted during the run"
 echo "/gymreel-web 1 running t1 1" >"$s/docker.4"
 host NODE=rhythm-backup
 gives 1 fail guard "" yes
+new_host "a physical node without the metadata client"
+touch "$s/no-client"
+host NODE=rhythm
+gives 2 refused no-meta-client "" no
+unlogged 'metactl create'
 new_host "a physical node refuses the attach"
 echo 1 >"$s/attach.rc"
 host NODE=rhythm
@@ -462,6 +468,8 @@ new_guest() {
     echo 65536 >"$q/optimal_io_size"
     echo 0 | tee "$q/fua" "$q/discard_max_bytes" >"$q/write_zeroes_max_bytes"
     mkdir -p "$s/sys/block/ublkb1/mq/0" "$s/sys/block/ublkb1/mq/1"
+    echo "0, 1, 2, 3" >"$s/sys/block/ublkb1/mq/0/cpu_list"
+    echo "4, 5, 6, 7" >"$s/sys/block/ublkb1/mq/1/cpu_list"
     printf '%s\0' flaminio-io node --device /dev/store --node fl-a --queues 2 >"$s/proc/4242/cmdline"
     echo vdb >"$s/store"
     echo 253,16 >"$s/disk"
@@ -508,7 +516,7 @@ want='{"reason":"","kernel":"K","virt":"none","faults":"none","mode":"copy","que
 logged "^sudo timeout -k 10 60 dd .* of=/dev/ublkb1 bs=1M count=8 .* seek=0 .* oflag=direct,seek_bytes conv=nocreat,fsync "
 logged "^sudo timeout -k 10 60 dd .* bs=512K count=2 .* seek=268173312 .* oflag=direct,dsync,seek_bytes conv=nocreat "
 logged "^sudo timeout -k 10 60 taskset -c 0 dd .* bs=4K count=1024 .* seek=536870912 .* oflag=direct,dsync,seek_bytes conv=nocreat "
-logged "^sudo timeout -k 10 60 taskset -c 1 dd .* bs=4K count=1024 .* seek=805306368 .* oflag=direct,dsync,seek_bytes conv=nocreat "
+logged "^sudo timeout -k 10 60 taskset -c 4 dd .* bs=4K count=1024 .* seek=805306368 .* oflag=direct,dsync,seek_bytes conv=nocreat "
 logged "^sudo timeout -k 10 60 env LC_ALL=C blkdiscard -o 0 -l 1M /dev/ublkb1$"
 unlogged '^sudo (dd|taskset|blkdiscard|blockdev|env) .*/dev/ublkb1'
 ! grep -nE '(^|[^a-z-])(kill|pkill|killall)( |$)' "$scripts/guest/block-contracts.sh" "$scripts/checks/block-contracts.sh" ||
@@ -516,7 +524,7 @@ unlogged '^sudo (dd|taskset|blkdiscard|blockdev|env) .*/dev/ublkb1'
 
 new_guest "the filter, zero copy, one queue"
 printf '%s\0' flaminio-io node --device /dev/store --zero-copy >"$s/proc/4242/cmdline"
-/bin/rmdir "$s/sys/block/ublkb1/mq/1"
+rm -r "$s/sys/block/ublkb1/mq/1"
 stub tee 'cat >"$1"; [[ $1 != */filter ]] || echo "${1%/filter}: $(cat "$1")" >>"$STATE/filter"'
 guest run
 rm "$t/bin/tee"
@@ -667,7 +675,7 @@ verdict advertisement "fua 1" 'echo 1 >"$q/fua"'
 verdict advertisement "a discard limit" 'echo 4096 >"$q/discard_max_bytes"'
 verdict advertisement "a write-zeroes limit" 'echo 4096 >"$q/write_zeroes_max_bytes"'
 verdict advertisement "512-byte blocks" 'echo 512 >"$q/logical_block_size"'
-verdict advertisement "three queues" 'mkdir "$s/sys/block/ublkb1/mq/2"'
+verdict advertisement "three queues" 'cp -r "$s/sys/block/ublkb1/mq/1" "$s/sys/block/ublkb1/mq/2"'
 for rwbs in FF FWS WFS; do verdict flush-or-fua-issued "$rwbs issued" 'issue "259,1 $rwbs"'; done
 verdict discard-issued "DS issued" 'issue "259,1 DS"'
 verdict discard-accepted "blkdiscard succeeds" 'echo 0 >"$s/discard.rc"'
@@ -676,7 +684,9 @@ verdict readback "a block reads back otherwise" 'touch "$s/corrupt-805306368"'
 verdict trace-incomplete "2057 writes" 'touch "$s/one-less"'
 [[ $(jq -r .issued.writes <<<"$out") == 2057 ]] || fail "the writes are $out"
 verdict trace-incomplete "an overrun" 'echo "overrun: 1" >"$s/instance/per_cpu/cpu1/stats"'
+verdict trace-incomplete "a commit overrun" 'echo "commit overrun: 1" >>"$s/instance/per_cpu/cpu1/stats"'
 verdict trace-incomplete "a dropped event" 'printf "overrun: 0\ndropped events: 1\n" >"$s/instance/per_cpu/cpu0/stats"'
+verdict guard "a queue without a CPU" 'echo >"$s/sys/block/ublkb1/mq/1/cpu_list"'
 verdict guard "no trace statistics" 'rm -r "$s/instance/per_cpu"; mkdir "$s/instance/per_cpu"'
 verdict backing-not-flushed "no flush on a write back disk" 'touch "$s/no-flush"'
 new_guest "no flush on a write through disk"

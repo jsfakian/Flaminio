@@ -35,7 +35,9 @@ with the reason in brackets:
    two replicas; which other node holds one is the placement's choice), asked every 2 s for at most 60 s
    (`nodes-not-alive`; a listing that fails is `metadata`).
 4. The guest `state` on NODE answers `none`. `leftover` is `leftover`; a volume id is
-   `attached`, with it in `found`; `invalid` is `attached`; no answer is `nodes-not-alive`.
+   `attached`, with it in `found`; `invalid` is `attached`; no answer is `nodes-not-alive`. A
+   physical NODE without `/opt/flaminio/bin/flaminio-meta`, which `node.sh attach` calls and
+   `scripts/lab.sh phys up` installs, is `no-meta-client`.
 
 **The run,** each step once, with no retry:
 
@@ -104,15 +106,16 @@ The steps, with random data from a file in that directory:
 3. Write 8 × 1 MiB at offset 0, then `fsync` (`conv=nocreat,fsync`): the empty flush.
 4. Write 2 × 512 KiB from 256 KiB before the first chunk boundary with `O_DSYNC`
    (`oflag=direct,dsync`): FUA writes, the first across two chunks.
-5. Write 1024 × 4 KiB with `O_DSYNC` at 512 MiB from CPU 0, then the same at 768 MiB from
-   CPU 1 (`taskset`), one after the other.
+5. Write 1024 × 4 KiB with `O_DSYNC` at 512 MiB through the first queue, then the same at 768 MiB
+   through the last, one after the other: `taskset` on the first CPU of each queue's `cpu_list`,
+   for the kernel gives a queue a group of CPUs.
 6. `blkdiscard -o 0 -l 1M`: "Operation not supported" is the pass; success is
    `discard-accepted`; any other error is `guard`.
 7. Read every written range back, past the page cache, and compare it with the source. The reads are
    a few lines of Python: the Rust coreutils' `dd` (Ubuntu 26.04) cannot read with `O_DIRECT`.
 8. Stop the trace. Count the ublk device's issued requests by their `rwbs` field: writes (`W`),
    flush or FUA (`F`), discards (`D`); and the `F` bios of the store's device. Lost events are the
-   `overrun` and `dropped events` counts of the instance's `per_cpu/*/stats`.
+   `overrun`, `commit overrun` and `dropped events` counts of the instance's `per_cpu/*/stats`.
 
 A run passes only if all hold. Limits: `logical_block_size`, `physical_block_size` and
 `minimum_io_size` 4096, `optimal_io_size` 65536, `write_cache` `write through`, `fua` 0,
@@ -159,7 +162,7 @@ host `leftover`: `VOL=<found> make vol-delete`.
 ```
 
 - **Result rules:** `reason` is empty on a pass, else one of: `confirm`, `arguments`, `node`,
-  `metadata`, `leftover`, `nodes-not-alive`, `attached` (refused); `setup`, `guard`,
+  `metadata`, `leftover`, `nodes-not-alive`, `attached`, `no-meta-client` (refused); `setup`, `guard`,
   `interrupted`, `advertisement`, `flush-or-fua-issued`, `discard-issued`, `discard-accepted`,
   `readback`, `trace-incomplete`, `backing-not-flushed` (fail); `no-block-trace`,
   `node-refused` (unsupported). `found` is a volume id only if it matches the id pattern

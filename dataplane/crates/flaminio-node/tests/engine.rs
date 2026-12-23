@@ -4754,10 +4754,11 @@ fn retry_after_partial_completion() {
         },
     );
     assert!(a.io(3, Io::Read { offset, len }) == Some(data.clone()));
-    wait_model(&model, "fl-b's return", |m| {
-        m.volume.as_ref().unwrap().chunks[1].isr.len() == 2
+    wait_model(&model, "fl-b in both ISRs", |m| {
+        let chunks = &m.volume.as_ref().unwrap().chunks;
+        chunks.iter().all(|c| c.isr.len() == 2)
     });
-    assert!(b.inspect(CHUNK, 4096) == data[4096..]);
+    assert!(b.inspect(offset, len) == data);
     drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -4881,7 +4882,7 @@ fn the_history_check_refuses_stale_and_torn_orders() {
 /// #84, S4). Nothing is promised about the blocks of one request together.
 #[test]
 fn overlapping_queue_history_is_per_block_linearizable() {
-    const OPS: u64 = 600;
+    const OPS: u64 = 300;
     const DEPTH: usize = 8;
     const BLOCKS: u64 = 6;
     const FIRST: u64 = CHUNK - 3 * 4096;
@@ -4910,13 +4911,25 @@ fn overlapping_queue_history_is_per_block_linearizable() {
     let mut history = vec![Vec::new(); BLOCKS as usize];
     let mut open = BTreeMap::new();
     let (mut now, mut next) = (0, 1);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The operations end this many after fl-b has left both chunks' ISRs and is in both again.
+    let mut last = None;
     loop {
-        // Until fl-b has left the ISR and come back.
-        let more = next <= OPS || model.lock().unwrap().batches.len() < 2;
+        if last.is_none() {
+            let m = model.lock().unwrap();
+            let chunks = &m.volume.as_ref().unwrap().chunks;
+            if chunks.iter().all(|c| c.isr_ver >= 2 && c.isr.len() == 2) {
+                last = Some(next + OPS);
+            }
+        }
+        let more = last.is_none_or(|l| next <= l);
         if !more && open.is_empty() {
             break;
         }
-        assert!(next < 50_000, "fl-b did not leave the ISR and come back");
+        assert!(
+            Instant::now() < deadline,
+            "fl-b did not leave the ISRs and come back"
+        );
         while more && open.len() < DEPTH {
             if next == OPS / 3 {
                 deafen(&b, Duration::from_millis(800));
