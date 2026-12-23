@@ -61,6 +61,10 @@ rg -q '^start .*--state-dir /var/lib/flaminio --max-volumes 8' "$t/events"
 fresh
 STATE_DIR='/operator/persistent state' MAX_VOLUMES=2 run up
 rg -q '^start .*--state-dir /operator/persistent state --max-volumes 2' "$t/events"
+if rg -q -- '--max-maintenance' "$t/events"; then echo "--max-maintenance without MAX_MAINTENANCE" >&2; exit 1; fi
+fresh
+MAX_MAINTENANCE=0 run up
+rg -q '^start .*--max-maintenance 0' "$t/events"
 fresh
 if ATTACH=v TOKEN=old run up; then echo "legacy startup admitted" >&2; exit 1; fi
 [[ ! -s $t/events ]]

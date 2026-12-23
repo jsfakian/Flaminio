@@ -37,11 +37,13 @@ sets of extents. Rules below that speak of "a block" apply to every block of an 
 
 ## 2. Metadata transitions
 
-There are only two kinds of transition. Each request is atomic; an ISR request changes only
-the chunks it names, not the whole volume.
+Two kinds of transition decide who may write and which replicas are in sync: `Attach` and
+`ChangeIsr`. A few more record whether a client holds the volume, and give a volume without one a
+target for maintenance (below). Each request is atomic; an ISR request changes only the chunks it
+names, not the whole volume.
 
 - **`Attach(volume, node)`:** `epoch += 1`, target := node. Returns the new epoch, placement and
-  ISR. Called by the failover controller, or for a first attach.
+  ISR. Called by the failover controller, or for a first attach. The volume is then **held**.
 - **`ChangeIsr(volume, epoch, [(chunk, expected_isr_ver, new_isr)])`:** applied only if
   - the request names 1–64 distinct chunks,
   - `epoch` equals the volume's current epoch,
@@ -54,6 +56,32 @@ the chunks it names, not the whole volume.
 
 A retried `ChangeIsr` whose earlier attempt was applied gets a version mismatch. The target
 then compares the ISR in the reply with the one it proposed.
+
+**Held, and maintenance** (docs/issues/17). The volume's record says whether a client's attach stands:
+the volume is held from a client's attach until its unhold. A maintenance target is the target of a
+volume that is not held: it has no device and takes no client I/O, and carries out the volume's
+moves (§7). Each row is one conditional write of the volume's header; none changes a chunk.
+
+| Transition | Applies when | Effect |
+|---|---|---|
+| `Attach`: a client's | always | `epoch += 1`, target := node, held |
+| the same, repeated by a publish | always | nothing if the volume is held and node is its target; else as `Attach` |
+| the same, by the node's agent for its own target | target = node | `epoch += 1`, held |
+| `UnholdVolume`: a client's attach on node has ended | target = node, held | not held |
+| `AttachMaintenance`: the drain's | not held | `epoch += 1`, target := node, under maintenance |
+| `StartMaintenance`: the maintenance node's | under maintenance, target = node | `epoch += 1`, and the token |
+| `EndMaintenance`: the maintenance node's | under maintenance, target = node, same epoch | not held |
+
+- **A client wins.** Its attach is applied whatever the record says, and deposes a maintenance target
+  as any older one. A maintenance attach is applied only while the volume is not held, so it never
+  takes a volume from a client.
+- **An unhold fences nothing** and stops no target. One that names another node than the target
+  changes nothing.
+- **A record without the mark** that names a target is held: a volume attached before this rule
+  existed stays its client's until it is unheld. A volume never attached is not held.
+- **What cannot be undone needs a held volume:** a node's agent can reserve a volume's first format, or
+  settle its unknown use, only while a client holds it.
+- The rule serves clients, not safety: every one of these targets is fenced by the next epoch (§3).
 
 Metadata responses preserve a coherent read point for their header and chunk records:
 
@@ -464,7 +492,12 @@ serves I/O.
   either still outside the replica set, or outside the ISR (it resyncs it in full), or in the
   ISR (it drops `from`).
 
-A move needs a running target; a volume that is not attached moves when it is next attached.
+A move needs a running target. For a volume that no client holds, the drain asks for a maintenance
+target (§2), on a node that has a replica of the volume or is the destination of one of its moves. The
+node starts it under a new epoch, only while a move is pending, and ends it once none is. It fences,
+reconciles, resyncs and moves by the rules above. If a client attaches meanwhile, the client's target
+finds the move half done, as after any target that died. A held volume is left to its client's target:
+if none runs, its moves wait.
 
 ### Replacement
 
@@ -561,7 +594,9 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
   The failover controller attaches the volume elsewhere when its target is gone or cut off
   from the metadata service, after a detection delay of 0.1–10 s. It also fails over at random
   moments with the old target alive. In two thirds of the runs it also requests replica moves
-  (§7), and the moved-away copies are deleted as soon as a drop commits.
+  (§7), and the moved-away copies are deleted as soon as a drop commits. A campaign of its own adds
+  unholds and maintenance attaches (§2) that name any node, whatever the record says, targets without
+  a client, and moves for them to carry out.
 - **Settle and check.** Heal everything, wait until the current target has full ISRs and
   nothing in flight, read every block, and settle again.
 
@@ -584,6 +619,10 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
    never recreates a missing chunk; replacement reconstructs the whole current range; an
    unsupported snapshot or root profile refuses before allocation. Snapshot-stage and root
    completeness are not claimed.
+
+7. **Held volumes** (docs/issues/17), against the simulator's own record of who holds the volume: no
+   maintenance attach, start or end is applied while a client holds it, and the metadata's word on
+   held agrees with that record after every request.
 
 Small-budget campaigns use 8 or 16 slots so normal writes, repairs, partitions and restarts
 exercise coarsening. Forged-epoch campaigns alter Write prunes and Settle bounds only during

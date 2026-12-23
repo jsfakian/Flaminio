@@ -7,6 +7,11 @@ the Terms, S2–S5, S7, S9, S11–S13, S15, S17–S20 and the Tests. #17's "rele
 throughout, since #13 keeps "release" for copies to delete; the approval lines below keep the
 old word.
 
+**Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled before implementation, 2026-12-23", differs, it
+wins over this text: an older metadata service refuses a marked volume (`DataLoss`) instead of losing its mark
+(S19); going back also needs each marked volume attached once; a first format, or settling an unknown use, needs a held
+volume (S4). The lab check is written, not run.
+
 ## Terms
 
 - **Client attach:** an attach for a consumer of the volume: the CSI controller's publish, the

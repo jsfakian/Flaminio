@@ -291,7 +291,9 @@ A node is `flaminio-io node` as the systemd unit `flaminio-node`:
 ### Multiple volumes and persistent node state (#15)
 
 The current runtime takes `--max-volumes 1..16` (default 8), passed by `node.sh` as
-`MAX_VOLUMES`, and `--state-dir` (default `/var/lib/flaminio`, `STATE_DIR` in the script).
+`MAX_VOLUMES`, `--max-maintenance 0..16` (default 2, 0 starts none; `MAX_MAINTENANCE`, passed only if
+set), the [maintenance targets](#a-third-data-node-and-drains-step-6) it runs at a time, which take no
+device and none of the volumes' places, and `--state-dir` (default `/var/lib/flaminio`, `STATE_DIR` in the script).
 Persist this directory across process and host restarts; its `epochs/VOLUME` marks must not be
 removed when a volume is detached or recreated. The directory is mode 0700 and owned by the
 node user. Mark persistence runs outside the engine lock and precedes every new target Hello.
@@ -361,6 +363,7 @@ make data-node-up                 # fl-c: VM, overlay, identities, build; its di
 make agent-disks VM=c             # every device of a VM, with the claim policy's verdict
 make drain-test                   # drain fl-b into fl-c under a verified write load; back again
 make domain-drain-test            # drains and a volume's failure domain; no other volume may exist
+make drain-unattached             # drains of volumes that no client holds; no other volume may exist
 ```
 
 **fl-c** is a data VM on rhythm, beside fl-a and fl-w: 4 vCPU, 8 GiB, a 100 GiB data disk. It
@@ -390,7 +393,8 @@ block devices and applies the claim policy:
    chunk ([docs/issues/18](issues/18/spec.md)).
 3. Each volume's target carries the moves out, under its epoch: it adds the destination,
    resyncs it, and drops the source once the destination is in sync
-   ([protocol](replication-protocol.md) §7, moves).
+   ([protocol](replication-protocol.md) §7, moves). For a volume that no client holds, the drain asks
+   for a maintenance target (below).
 4. Each iteration calls `CheckDrain` for the retained generation before success. Progress may
    show pending creations (earlier hidden reservations) and incoming moves; a zero visible
    replica count alone never finishes the drain.
@@ -410,6 +414,52 @@ or `undrain`. `move` asks for one chunk by hand: a `strict` volume's is refused 
 (`failure domain collision: …`), a `bestEffort` one's is not. A chunk that only waits for released
 copies to be deleted is not blocked: the drain goes on, and says so.
 
+**Volumes that no client holds** ([docs/issues/17](issues/17/spec.md)). A volume is *held* from a
+client's attach until its unhold: Kubernetes' unpublish, or `lab.sh vol detach` (`get` shows `held`,
+and `maintenance`). The drain leaves a held volume to its client's target. For one that is not held,
+never attached ones included, it makes a node the volume's maintenance target: a target without a
+device, which makes the moves and ends. The node is alive, not draining, and has a replica of the
+volume or is about to. The progress names each volume left:
+
+```
+12 chunk replicas left, 12 moving; vol1: in use on fl-a; vol2: maintenance on fl-c; vol3: waiting: no eligible node
+```
+
+- `in use on NODE`: held; its target there makes the moves. If none runs, the drain waits: attach the
+  volume, or unhold it once it is detached.
+- `maintenance on NODE`: that node was **asked**. The line does not say that a target runs there; the
+  node's socket does.
+- `waiting: WHY`: nothing makes its moves now.
+- `, no progress for D` follows once no replica of the volume has left the node for 5 minutes.
+
+The drain asks another node when that one is no longer alive, when its start failed, or when it has
+taken no epoch for 5 minutes. A node that comes back before its heartbeat expires keeps the volume. A
+client can attach at any moment: it takes the volume over, and on the maintenance node its device
+waits for that target to end, at most 30 s.
+
+Root on a node sees and ends its maintenance targets through `/run/flaminio/node.sock`. `status` and
+`list` never show them:
+
+```
+maintenance              ->  ok limit 2 vol2 running 41      (starting, running or ending, and the epoch)
+maintenance end VOLUME   ->  ok, once it has ended; a drain asks again at its next step
+```
+
+```bash
+{ cat scripts/guest/common.sh; echo 'control maintenance'; } | scripts/lab.sh exec c bash    # or: echo 'control "maintenance end vol2"'
+```
+
+By hand, as the administrator: `flaminio-meta unhold <volume> <node>` records that the client's attach
+on the node has ended, and `flaminio-meta maintain <volume> <node>` is the drain's request. Without
+`applied` in the answer, nothing changed. Unhold only a volume that is detached there: a drain could
+otherwise take it from its client.
+
+**`lab.sh vol detach [a|b|c]`** detaches the test volume on the node, then unholds it. If the unhold
+fails, so does the command, and the volume stays held; run it again. It changes nothing while another
+node is the target. A node that is not running fails it before the unhold: start the node, or unhold by
+hand. `make bench-pod`, `make bench-reads` and `make csi-test` let the test volume go in the same way,
+but ignore a failure.
+
 **Label every storage node.** Under `strict` at `rack` or `zone`, no creation, move or drain puts a
 replica of a chunk of two replicas or more on a node without that label, so label a new node
 before it is needed. When a node loses its label, or its record, the other replicas of its chunks
@@ -422,8 +472,7 @@ domain are refused after it. Volumes created before that version keep no protect
 **No rollback of the metadata service** below that version once it has created a volume
 ([architecture §18](ARCHITECTURE.md#18-upgrades-and-operations)).
 
-The command waits until `CheckDrain` reports complete. A volume that is not attached has no
-target to move it, and waits for its next attach. An interrupted creator can block completion
+The command waits until `CheckDrain` reports complete. An interrupted creator can block completion
 until fenced `DeleteVolume` or create recovery resolves it; undrain/re-drain invalidates the
 old generation. A canceled command leaves its mark in place; restarting recovers the same
 current generation. Completion certifies metadata placement at the final marker comparison;
@@ -450,8 +499,58 @@ fl-a's zone, the same drain fails with the volume blocked, and a move by hand is
 `zone`/`bestEffort` volume moves. It deletes its two volumes, `dz18s` and `dz18b`, and leaves fl-c
 without a zone.
 
+**`make drain-unattached`** (not run yet; it needs what `domain-drain-test` needs, and stops if any
+volume exists, if fl-a, fl-b or fl-c is draining, or if another data node could take a replica):
+1. fl-b is drained into fl-c while it holds a volume written with verified data (`SIZE`, 4G) then
+   detached, and one never attached. Each then attaches on fl-a and verifies.
+2. The same with two new volumes: once every move is requested, the data plane of the node that runs
+   the written volume's maintenance target is killed, and started again a minute later. The drain
+   completes, on that node or on another.
+3. A pod started on a volume under maintenance mounts it and verifies its data. Without the CSI driver
+   this step is skipped, and the check says so.
+4. `drain-test`, on a volume of its own.
+
+It formats nothing. However it ends, it undrains fl-b and fl-c, starts the nodes again and deletes the
+volumes it made, `du17-…`, and only those; what it cannot restore it names. The drains' progress is in
+`.lab/drain-unattached/`.
+
 A drained node's chunks stay on its disk until replica garbage collection exists
 ([follow-ups](followups.md) item 8).
+
+#### Upgrading, and going back (docs/issues/17)
+
+*Upgrading*, each step once the whole of the one before is done:
+1. the metadata service, every instance (`make meta-up`);
+2. the data planes (`make deploy` and `make node-up`; `make data-node-up` for fl-c), the CSI driver
+   (`make csi-deploy`), and the checkout that runs `lab.sh`;
+3. drains (`flaminio-meta drain`);
+4. **unhold every volume that was detached before the upgrade,** once each. Its record says held, and
+   a drain would wait for a client that is gone. This lists the held volumes and their nodes
+   (`metactl` stands for `flaminio-meta` with the administrator's connection flags):
+
+   ```bash
+   for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r '.volume | select(.held) | "\(.id) \(.target)"'; done
+   metactl unhold <volume> <node>      # each one that is attached nowhere, and that no pod uses
+   ```
+
+   A volume in use needs nothing: its next unpublish or `vol detach` unholds it. Nor does one that was
+   never attached.
+
+*Going back*, the other way round:
+1. stop the drains, and start none;
+2. the CSI driver and `lab.sh`, which unhold, and the data planes;
+3. attach every volume that is marked not held, or under maintenance, once: that clears the mark. An
+   older metadata service cannot read a marked volume (`DataLoss`): it cannot attach until a newer
+   instance answers, though nothing is lost.
+
+   ```bash
+   for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r '.volume | select(.target and (.held | not)) | "\(.id) \(.target)"'; done
+   metactl attach <volume> <node>      # each one; the list is then empty
+   ```
+4. the metadata service, last: a CSI driver newer than it fails every publish and unpublish.
+
+And only if this version has created no volume: the rule on recorded failure
+domains ("No rollback of the metadata service", above) holds too.
 
 ### Deleting volumes, and fl-c's tombstones
 
@@ -749,7 +848,12 @@ The driver is one binary, `flaminio-csi` ([`control/csi`](../control/csi),
   kept in a Secret.
   - Publishing makes the pod's node the volume's target; publishing again to the current
     target changes nothing.
-  - Unpublishing does nothing: the next attach fences the old target.
+  - Unpublishing records that the pod's node no longer holds the volume, so that a drain may move it
+    ([docs/issues/17](issues/17/spec.md)). It stops no target: the next attach fences the old one. It
+    needs the metadata service: while none answers, the unpublish fails and Kubernetes retries it, and
+    the volume cannot attach elsewhere.
+  - A volume is formatted for the first time only while it is held, so a publish comes first, as
+    Kubernetes always does it.
 - **Node plugin** (a DaemonSet on fl-a and fl-b). Before it listens it pins `--kubelet-root`
   and its private `--node-state-dir`, reads the node's kubelet inventory
   (`--kubelet-inventory`, `/etc/flaminio/kubelet-inventory.json`), checks its Node's kubelet
@@ -1005,6 +1109,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
+| `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |

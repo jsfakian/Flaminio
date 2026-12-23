@@ -154,6 +154,9 @@ fresh && echo "error: v is not attached here" >"$s/answers" && guest node.sh det
 fresh && echo inactive >"$s/active" && guest node.sh detach && want "detach, unit inactive" 3 "not running"
 logged "detach, unit inactive" socket.log . no
 fresh && echo "error: the node is shutting down" >"$s/answers" && guest node.sh detach && want "detach, an error" 1 ""
+fresh && echo "ok limit 2 v running 7" >"$s/answers" && guest node.sh maintenance && want "maintenance" 0 "ok limit 2 v running 7"
+logged "maintenance" socket.log "^maintenance$"
+fresh && echo inactive >"$s/active" && guest node.sh maintenance && want "maintenance, unit inactive" 3 "not running"
 fresh && echo "ok 3 replicas deleted" >"$s/answers" && guest node.sh delete && want "delete" 0 "deleted 3"
 logged "delete" socket.log "^delete v$"
 fresh && echo inactive >"$s/active" && guest node.sh delete && want "delete, unit inactive" 3 "not running"

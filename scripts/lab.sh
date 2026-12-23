@@ -734,7 +734,7 @@ node_env() {
         "FLUSH_COALESCE=${FLUSH_COALESCE:-}" "SYNC_COMMITS=${SYNC_COMMITS:-0}" "PIPELINED_COMMITS=${PIPELINED_COMMITS:-0}" \
         "FIRST_FIT=${FIRST_FIT:-0}" "DEFER_TASKRUN=${DEFER_TASKRUN:-0}" \
         "CLOCK_CONTRACT=${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}" "STATE_DIR=${STATE_DIR:-/var/lib/flaminio}" \
-        "MAX_VOLUMES=${MAX_VOLUMES:-8}" "FLAMINIO_IO=$io"
+        "MAX_VOLUMES=${MAX_VOLUMES:-8}" "MAX_MAINTENANCE=${MAX_MAINTENANCE:-}" "FLAMINIO_IO=$io"
 }
 
 node_device() {
@@ -785,7 +785,8 @@ cmd_node() {
 }
 
 # vol create|attach VM|detach VM|show|delete: the test volume, as the lab administrator. delete
-# deletes its replicas too, and waits for its tombstone to go (delete_volume).
+# deletes its replicas too, and waits for its tombstone to go (delete_volume). detach also records
+# that no client holds the volume, so that a drain may move it (docs/issues/17).
 cmd_vol() {
     valid_id "$VOL" || die "invalid volume id"
     local out vm rc env
@@ -818,6 +819,11 @@ cmd_vol() {
             out=$(ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
             ((rc != 255)) || lost "$vm"
             [[ $rc == 0 && ($out == detached || $out == "not attached") ]] || die "$vm: ${out:-exit $rc}"
+            # It changes nothing if another node is the target. A deleted volume has nothing to unhold.
+            meta_retry unhold "$VOL" "$vm" || rc=$?
+            ((rc != 255)) || lost "$VM_A"
+            ((rc == 0)) || [[ $META_ERR == *"code = NotFound"* ]] ||
+                meta_failed "$VOL is detached from $vm but still held, so no drain moves it; unhold $VOL $vm" "$META_ERR"
             ;;
         delete)
             RERUN="make vol-delete" delete_volume "$VOL"
@@ -1361,12 +1367,14 @@ render_csi_placeholder() {
     CSI_IMAGE=none META_ENDPOINTS=none render "$REPO_ROOT/deploy/csi/driver.yaml"
 }
 
-# The data VMs' nodes hold one attached volume at a time: the lab's test volume lets go.
+# The data VMs' nodes hold one attached volume at a time: the lab's test volume lets go. Best
+# effort: it stays held where the node did not answer, or the metadata service failed.
 release_lab_volume() {
     valid_id "$VOL" || die "invalid volume id"
     local vm
     for vm in $(vms_of all); do
-        ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || true
+        ENV_VARS=$(guest_env "VOLUME=$VOL") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach >/dev/null 2>&1 || continue
+        metactl "$VM_A" "$VM_A" unhold "$VOL" "$vm" >/dev/null 2>&1 || true
     done
 }
 
@@ -3295,8 +3303,9 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   meta ACTION [VM]  metadata service (default: all three): up | down | status
   meta-smoke   end-to-end metadata check: etcd member loss, and refusal of unauthenticated callers
   node ACTION [VM]  phase-1 nodes (replicas only): up (FORMAT=1 reformats) | down | status
-  vol ACTION   the test volume \$VOL: create | attach VM (that node becomes its target) | show | delete (its
-               replicas too, on its nodes; waits for its tombstone to go)
+  vol ACTION   the test volume \$VOL: create | attach VM (that node becomes its target) | detach VM (and
+               unhold it, so that a drain may move it) | show | delete (its replicas too, on its nodes; waits
+               for its tombstone to go)
   vol-confirm VOLUME NODE  confirm VOLUME's deletion for NODE, a data node without a sweep ($VM_C), after
                checking on NODE that nothing sweeps there and that its replicas are deleted: the
                only supported way to confirm by hand
