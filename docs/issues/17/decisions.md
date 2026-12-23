@@ -883,6 +883,17 @@ design's mechanics name code that changed since, these win over its text:
    - A start waits on the main thread for the metadata service, at most 30 s, as an attach does, and attaches queue
      behind it.
 
+24. **A volume that fails waits behind the others** (review R1-C1, R1-S1, Medium). A failed or unanswered read or
+   start frees its place, and its volume goes behind those not yet tried, so volumes that cannot be read never keep
+   the places of a node. A node whose store has failed starts nothing (R1-C2). `--max-maintenance` is 0 to 16
+   (R1-C4, R1-S5).
+25. **Accepted: the token of an ended maintenance epoch could start a device** (R1-S3, Low). The engine refuses a
+   client attach on a maintenance record, but once that maintenance has ended the record only says that no client
+   holds the volume. Refusing every record that is not held would close it, and would also refuse every attach
+   while the metadata service is older than the data plane, since it does not send `held`. Using the gap takes the
+   node's `io` certificate and root on it, which already give a target's token; an epoch that ran is refused by its
+   run mark, so there are never two targets of one epoch.
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.

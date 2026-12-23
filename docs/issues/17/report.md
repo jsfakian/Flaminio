@@ -1180,3 +1180,11 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
   wording of a damaged record beside an instance that is down.
 - **Correctness:** 3 Low, 1 Nit, all fixed. G1-C1: the comment of `unless_target`. G1-C2: the admission check of a
   maintenance epoch had no test. G1-C3 and G1-C4: the same as S2 and S3.
+
+### Review round 1, Rust (`main`..`8467086d`, `dataplane`)
+
+- **Security:** 1 Medium, 3 Low, 1 Nit. S1, the starvation of volumes behind ones that cannot be read; S2, a page read
+  without a bound; S4, tokens in `Debug` output; S5, the bound of `--max-maintenance`: fixed. S3: accepted
+  (decisions 25).
+- **Correctness:** 1 Medium, 2 Low, 1 Nit, all fixed. C1 and C4: the same as S1 and S5. C2: a node with a failed store
+  took epochs. C3: the simulator did not check an end's epoch, nor a start over an unheld record.
