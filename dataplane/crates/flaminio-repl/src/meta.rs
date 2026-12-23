@@ -21,6 +21,8 @@ use crate::types::{
 
 /// Maximum number of chunk changes accepted by one metadata-service ISR transaction.
 pub const MAX_CHANGES_PER_REQUEST: usize = 64;
+/// Initial copies one completion request may name (docs/issues/90/budgets.md).
+pub const MAX_INITIAL_PER_REQUEST: usize = 32;
 
 /// Placement and ISR of one chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,10 +656,15 @@ impl IdentityMetadata {
         if !durable && !skip_durable {
             return Err("not_durable");
         }
+        if rows.is_empty() || rows.len() > MAX_INITIAL_PER_REQUEST {
+            return Err("rows");
+        }
         let v = self.volumes.get_mut(&vol).ok_or("volume")?;
         let mut out = Vec::new();
+        // One transaction: a refused row leaves every chunk as it was.
+        let mut chunks = v.chunks.clone();
         for &(chunk, expected) in rows {
-            let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
+            let c = chunks.get_mut(chunk as usize).ok_or("chunk")?;
             if c.initial_operation != operation {
                 return Err("operation");
             }
@@ -677,6 +684,7 @@ impl IdentityMetadata {
             out.push(InitialResult::Applied);
         }
         v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
+        v.chunks = chunks;
         self.revision = self.revision.saturating_add(1);
         Ok(out)
     }

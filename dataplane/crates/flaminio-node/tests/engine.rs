@@ -4381,12 +4381,71 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
             let operation = r.initial_operation.as_slice().try_into().unwrap();
             let store = exact_ref(r.r#ref.as_ref().unwrap());
             match exact.complete_initial(EXACT, store, operation, &rows, true) {
+                Err("version") => Answer::Failed {
+                    code: flaminio_metaclient::Code::Aborted,
+                    message: "chunk version".into(),
+                },
                 Err(why) => refused(why),
                 Ok(_) => Answer::CompleteInitialReplicas(Default::default()),
             }
         }
         _ => return None,
     })
+}
+
+/// A new volume of more chunks than one completion request may name opens on both its nodes,
+/// although each completion changes the versions the other node's session read.
+#[test]
+fn a_new_volume_of_many_chunks_opens() {
+    const CHUNKS: usize = 130;
+    let dir = std::env::temp_dir().join(format!("flaminio-many-initial-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[92; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        exact: Some(IdentityMetadata::default()),
+        ..Default::default()
+    }));
+    let start = |name: &str| {
+        let store = store_of_size(LARGE_STORE);
+        start_node_with_store(name, &ids[name], key.clone(), model.clone(), store)
+    };
+    let (a, _b) = (start("fl-a"), start("fl-b"));
+    wait_model(&model, "two registered nodes", |m| m.nodes.len() == 2);
+    let refs = [0, 1].map(|n| ReplicaRef::new(n, [1; 16]));
+    {
+        let mut m = model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        exact
+            .create_volume(
+                EXACT,
+                1,
+                1,
+                Profile::Ordinary,
+                vec![refs.to_vec(); CHUNKS],
+                [7; 16],
+            )
+            .unwrap();
+        exact.attach(EXACT, 0).unwrap();
+    }
+    assert_eq!(
+        attach_result(&a, &signer, token(&signer, "v", 2, "fl-a")),
+        Ok(2)
+    );
+    a.io(
+        1,
+        Io::Write {
+            offset: (CHUNKS as u64 - 1) * CHUNK,
+            data: vec![9; 4096].into(),
+        },
+    );
+    let m = model.lock().unwrap();
+    let chunks = &m.exact.as_ref().unwrap().volume(EXACT).unwrap().chunks;
+    assert_eq!(chunks.len(), CHUNKS);
+    assert!(chunks.iter().all(|c| c.initial_pending.is_empty()));
+    drop(m);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A node comes back with an empty store: every chunk is copied to it whole, holes and blocks

@@ -5219,6 +5219,15 @@ impl<D: BlockDevice> Engine<D> {
 
     fn on_initial_complete(&mut self, id: BootstrapId, action: u64, answer: Answer) {
         let now = Instant::now();
+        // Another replica completed its copy of a chunk first, which changed the chunk's version.
+        if let Answer::Failed {
+            code: flaminio_metaclient::Code::Aborted,
+            ..
+        } = answer
+        {
+            self.fail_hello(now, id, GRANT_CHANGED);
+            return;
+        }
         let ok = matches!(answer, Answer::CompleteInitialReplicas(_));
         let actions = self.service.initial_completed(id, action, ok);
         self.drive_bootstrap(now, id, actions, None);
@@ -8763,6 +8772,50 @@ mod metadata_tests {
         assert_eq!(f.engine.net.admission().pending_count(), 0);
     }
 
+    /// The completion of a node's first copies loses to another node's: the versions it read are
+    /// old, so it is asked for again at once.
+    #[test]
+    fn an_overtaken_completion_is_asked_for_again_at_once() {
+        let mut f = Fixture::new(1);
+        f.engine.retry_hello(Instant::now(), "v", 0);
+        let steps: [fn(&MetaWait) -> bool; 3] = [
+            |w| matches!(w, MetaWait::OpenGrant { .. }),
+            |w| matches!(w, MetaWait::GrantPage { .. }),
+            |w| matches!(w, MetaWait::FinishGrant { .. }),
+        ];
+        for step in steps {
+            let id = wait_of(&f, step);
+            let answer = f.grant_answer(id);
+            f.answer(id, answer);
+        }
+        let id = wait_of(&f, |w| matches!(w, MetaWait::CompleteInitial { .. }));
+        f.answer(
+            id,
+            Answer::Failed {
+                code: flaminio_metaclient::Code::Aborted,
+                message: "chunk version".into(),
+            },
+        );
+        assert_eq!(f.engine.pending_hello.len(), 1, "no new Hello");
+        f.finish_hellos();
+        assert!(f.engine.targets["v"].sm.session_open(0));
+    }
+
+    /// A refusal that comes after the request timeout failed the session starts no new one: the
+    /// target reconnects in its own time.
+    #[test]
+    fn a_refusal_after_the_timeout_opens_no_session() {
+        let mut f = Fixture::new(1);
+        f.engine.retry_hello(Instant::now(), "v", 0);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        assert!(rt.sm.hello_pending(0));
+        rt.sm.tick(u64::MAX / 2);
+        assert!(!rt.sm.hello_pending(0), "the session did not time out");
+        change_grant(&mut f);
+        assert!(!f.engine.targets["v"].sm.hello_pending(0));
+        assert!(f.engine.pending_hello.is_empty(), "sent a new Hello");
+    }
+
     /// The same refusal from a remote replica, which arrives as its connection's close. Replies
     /// that open no session do not renew the bound.
     #[test]
@@ -8782,7 +8835,7 @@ mod metadata_tests {
                 for turn in 1..=HELLO_RETRIES + 1 {
                     let (key, id) = session(&f);
                     if unknown_reply {
-                        let (uuid, generation, _) = f.engine.peer_stores["fl-b"].clone();
+                        let (uuid, generation, _) = f.engine.peer_stores["fl-b"];
                         let frame = Frame::FencedIdentity {
                             req: u64::MAX,
                             actual_device_uuid: uuid,

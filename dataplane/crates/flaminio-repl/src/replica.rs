@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extent::{Extent, ExtentSet};
+use crate::meta::MAX_INITIAL_PER_REQUEST;
 use crate::msg::{
     FromReplica, HelloIdentity, ReplicaGrantProof, Request, Response, SessionAssignment, ToReplica,
 };
@@ -915,6 +916,8 @@ pub struct Bootstrap {
     next_action: u64,
     pending_action: Option<u64>,
     created: BTreeSet<ChunkIdx>,
+    /// INITIAL rows already sent for completion, in the order of `rows`.
+    completing: usize,
     durable_fence: Epoch,
     opened_store: StoreId,
     opened_generation: StoreGeneration,
@@ -944,6 +947,7 @@ impl Bootstrap {
             next_action: 1,
             pending_action: None,
             created: BTreeSet::new(),
+            completing: 0,
             durable_fence: 0,
             opened_store,
             opened_generation,
@@ -1073,6 +1077,7 @@ impl Bootstrap {
         self.rows.clear();
         self.last_page = None;
         self.created.clear();
+        self.completing = 0;
         self.pending_action = None;
         out.push(BootstrapAction::OpenGrant { id, session, hello });
         out
@@ -1358,29 +1363,9 @@ impl Bootstrap {
         let Some(session) = self.session else {
             return self.refuse(id, "session");
         };
-        let initial: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|row| row.role == Role::Initial)
-            .map(|row| (row.chunk, row.chunk_version))
-            .collect();
-        if !initial.is_empty() {
+        if let Some(action) = self.complete_initial(id, session) {
             self.state = BootstrapState::ConfirmingInitial;
-            let action = self.action_id();
-            let operation = self
-                .rows
-                .iter()
-                .find(|row| row.role == Role::Initial)
-                .map(|row| row.operation)
-                .unwrap_or([0; 16]);
-            return vec![BootstrapAction::CompleteInitialReplicas {
-                id,
-                session,
-                action,
-                grant: self.grant,
-                operation,
-                rows: initial,
-            }];
+            return vec![action];
         }
         self.state = BootstrapState::Ready;
         vec![BootstrapAction::FencedIdentity {
@@ -1388,6 +1373,35 @@ impl Bootstrap {
             session,
             allowed: self.rows.clone(),
         }]
+    }
+
+    /// The next batch of INITIAL rows to complete, none when all were sent.
+    fn complete_initial(
+        &mut self,
+        id: BootstrapId,
+        session: SessionRef,
+    ) -> Option<BootstrapAction> {
+        let batch: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.role == Role::Initial)
+            .skip(self.completing)
+            .take(MAX_INITIAL_PER_REQUEST)
+            .copied()
+            .collect();
+        let operation = batch.first()?.operation;
+        self.completing += batch.len();
+        Some(BootstrapAction::CompleteInitialReplicas {
+            id,
+            session,
+            action: self.action_id(),
+            grant: self.grant,
+            operation,
+            rows: batch
+                .iter()
+                .map(|row| (row.chunk, row.chunk_version))
+                .collect(),
+        })
     }
 
     pub fn initial_completed(
@@ -1404,6 +1418,11 @@ impl Bootstrap {
         }
         if !ok {
             return self.refuse(id, "initial_complete");
+        }
+        if let Some(session) = self.session
+            && let Some(action) = self.complete_initial(id, session)
+        {
+            return vec![action];
         }
         // INITIAL never becomes MEMBER in place. A new Hello must acquire earned membership.
         self.state = BootstrapState::Cancelled;
@@ -2698,6 +2717,103 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// Initial copies are completed in requests the service accepts, and the session is refused
+    /// for a new Hello only after the last one.
+    #[test]
+    fn initial_copies_are_completed_in_batches() {
+        const CHUNKS: u32 = 70;
+        for fail_at in [None, Some(1)] {
+            let mut boot = Bootstrap::new([2; 16], 1);
+            let mut hello = identity_hello();
+            hello.chunks = (0..CHUNKS).collect();
+            boot.hello_accepted(hello.clone());
+            let (grant, digest) = ([3; 32], [4; 32]);
+            boot.grant_opened(hello.id, grant, digest, 0);
+            let rows = (0..CHUNKS)
+                .map(|chunk| crate::msg::SessionAssignment {
+                    chunk,
+                    role: crate::types::Role::Initial,
+                    ref_: hello.expected,
+                    operation: [7; 16],
+                    chunk_version: u64::from(chunk) + 1,
+                    snapshot_generation: 0,
+                    root_set_digest: [0; 32],
+                    pending_initial_count: 1,
+                })
+                .collect();
+            boot.grant_page(
+                hello.id,
+                GrantPage {
+                    grant,
+                    cursor: 0,
+                    rows,
+                    next: CHUNKS,
+                    complete: true,
+                    digest,
+                },
+            );
+            let mut actions = boot.grant_finished(
+                hello.id,
+                crate::msg::ReplicaGrantProof {
+                    grant,
+                    request_digest: digest,
+                    floor_epoch: hello.epoch,
+                    store_generation: 1,
+                    snapshot_revision: 1,
+                    replica_gate: 1,
+                    profile: hello.profile,
+                    legacy_incarnation: [0; 16],
+                },
+                0,
+            );
+            let mut batches = Vec::new();
+            let refused = loop {
+                assert_eq!(actions.len(), 1, "{actions:?}");
+                actions = match actions.pop().unwrap() {
+                    BootstrapAction::DeleteEarlierIncarnation { id, action, .. } => {
+                        boot.cleanup_done(id, action, true)
+                    }
+                    BootstrapAction::PersistFence {
+                        id,
+                        action,
+                        epoch,
+                        session,
+                        ..
+                    } => boot.fence_durable(id, action, epoch, session),
+                    BootstrapAction::CreateAuthorizedChunk {
+                        id,
+                        session,
+                        action,
+                        chunk,
+                        role,
+                        operation,
+                    } => {
+                        assert!(batches.is_empty(), "completed before every copy exists");
+                        boot.chunk_durable(id, action, chunk, role, operation, session)
+                    }
+                    BootstrapAction::CompleteInitialReplicas {
+                        id, action, rows, ..
+                    } => {
+                        let ok = fail_at != Some(batches.len());
+                        batches.push(rows);
+                        boot.initial_completed(id, action, ok)
+                    }
+                    BootstrapAction::Refused { reason, .. } => break reason,
+                    other => panic!("{other:?}"),
+                };
+            };
+            let all: Vec<_> = (0..CHUNKS).map(|c| (c, u64::from(c) + 1)).collect();
+            if fail_at.is_some() {
+                assert_eq!(refused, "initial_complete");
+                assert_eq!(batches.concat(), all[..64]);
+            } else {
+                assert_eq!(refused, "initial_complete_reopen");
+                assert_eq!(batches.concat(), all);
+            }
+            assert!(batches.iter().all(|b| b.len() <= MAX_INITIAL_PER_REQUEST));
+        }
     }
 
     #[test]

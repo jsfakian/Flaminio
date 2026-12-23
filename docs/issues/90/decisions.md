@@ -254,12 +254,23 @@ not new approvals. These corrections remain unapproved.
 - **Known limits:** a move or replacement whose destination store is lost before it joins cannot be
   cancelled, and a store that is gone never confirms its release (#13's `ForgetNode`).
   Both show in `flaminio-meta stores`.
-- **A changed grant, or a completed initial copy, is retried by the target, at most 4 times in a row.** The service refuses to
+- **A changed grant, or a completed initial copy, is retried by the target, at most 4 times in a
+  row.** The service refuses to
   finish a grant when the replica gate moved, and a rebuild moves it for every chunk. Waiting for
   the request timeout failed the healthy member and took every chunk already rebuilt out of the
   ISR (found in the lab). The bound keeps a refusal that repeats from blocking writes:
   the replica chooses the reason, so the count ends only when a session opens (review 10). A replica
-  that answers late each time can still delay writes by five request timeouts, about 15 s.
+  that answers late each time can still spend five request timeouts, about 15 s, before a session
+  opens or fails.
+- **Accepted: a compromised replica can hold up writes while a volume's first copies are pending**
+  (review 11, S11-1). Each change of a pending count opens new sessions, which restarts their
+  timeouts. A replica that completes its copies one by one and acknowledges no write stays in the ISR
+  until its copies run out. It needs a node's certificate, touches only the volume being created and
+  loses nothing; such a replica can also delay every write by just under the timeout. Carrying a
+  request's age over to the next session would close it.
+- **Initial copies are completed at most 32 per request, in one session** (review 11). The session is
+  refused for the MEMBER Hello after the last batch. A batch that another node's completion overtook is
+  answered `Aborted` and counts as a changed grant.
 - **First epoch 0 across Go, Rust and CSI is tested in parts:** the service signs the token and
   handoff of a paged attach, the engine attaches with such a proof page by page, and the daemon
   and the CSI driver run one recorded control exchange (`first-epoch-zero-control.json`). One run

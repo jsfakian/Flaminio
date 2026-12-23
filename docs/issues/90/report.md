@@ -372,6 +372,23 @@ Security review: needs_fix (2 Medium). Round 9's fixes were found complete. All 
 
 Three injected bugs (count ended by any reply, no reason sent, no bound) each fail a test.
 
+### Round 11
+
+Reviewed `ce06785..2c6f33c`, without the dependency updates merged from `main`. Code review: needs_fix
+(1 High, 1 Low). Security review: S10-1 and S10-2 are closed; 1 Low, 1 Nit.
+
+- **C11-1 (High, since the first implementation), fixed:** a node sent all its initial copies in one
+  request, and the service refuses more than 32. A new volume of more than 32 chunks (over 8 GiB at the
+  default chunk size) never opened. The lab's volumes were smaller. They now go in batches; the model
+  enforces the same limit. Tests `initial_copies_are_completed_in_batches`,
+  `a_new_volume_of_many_chunks_opens` (two nodes, 130 chunks) and
+  `an_overtaken_completion_is_asked_for_again_at_once`.
+- **C11-2 (Low), fixed:** test `a_refusal_after_the_timeout_opens_no_session`.
+- **S11-1 (Low, older), accepted:** see [decisions](decisions.md). **S11-2 (Nit), fixed:** wording.
+
+Three injected bugs (no batches, no retry of an overtaken completion, no check that the session still
+waits) each fail a test.
+
 ## Lab run
 
 2026-12-23, on `rhythm` and `rhythm-backup` (qualified physical clock), at `9c815e4`. A temporary
