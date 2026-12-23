@@ -122,3 +122,15 @@ Approved with the recommended answer to each open question (see Settled at appro
 - **Review84-R4-C2, R4-S N1, R4-S N2:** wording only: "no state that any run reads"; the live
   guest is found by its environment and its children, not by a script name; the trap is set
   only after the `mkdir` succeeded, so a second run removes nothing.
+
+## Settled at implementation, 2026-12-23
+
+- **The kernel check runs on the physical servers** (user's instruction, 2026-12-23: "for 84 check it on
+  the host"). #83 has landed and refuses the node on the lab VMs, so NODE is a data VM or a physical
+  member (`is_phys`); the guest script runs on it through `run_on_member`. The guards are the same.
+- **A node serves several volumes since #15,** and may serve read-only devices since #79. The guest reads
+  the run's own volume with `status VOLUME`, whose answer names the volume, its state and its device,
+  instead of the plain `status`. A volume of another id attached on NODE still refuses the run: the
+  data disk's trace must show the run's own flushes.
+- **`classify_node_request` serves the read-only device too:** its handler first refuses every op but
+  READ with EPERM, as before; the classifier decides the rest.
