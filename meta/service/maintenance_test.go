@@ -575,7 +575,7 @@ func TestMaintenanceErrors(t *testing.T) {
 		if err := calls["start"](id, "a"); code(err) != codes.FailedPrecondition {
 			t.Errorf("start at the last epoch: %v", err)
 		}
-		at = checkHold(t, s, id, "at the last epoch", at, math.MaxUint64, "a", domain.HoldMaintenance)
+		checkHold(t, s, id, "at the last epoch", at, math.MaxUint64, "a", domain.HoldMaintenance)
 		if !endMaintenance(t, s, id, "a", math.MaxUint64) {
 			t.Error("end at the last epoch refused")
 		}
