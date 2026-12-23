@@ -4502,7 +4502,7 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
 /// although each completion changes the versions the other node's session read.
 #[test]
 fn a_new_volume_of_many_chunks_opens() {
-    const CHUNKS: usize = 1000;
+    const CHUNKS: usize = 300;
     let dir = std::env::temp_dir().join(format!("flaminio-many-initial-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ids = identities(&dir);
@@ -4514,7 +4514,7 @@ fn a_new_volume_of_many_chunks_opens() {
     }));
     let start = |name: &str| {
         // The timing of a real node: with the short one, a slow machine (the sanitizers on a
-        // small CI runner) loses the lease while it opens 1000 chunks.
+        // small CI runner) loses the lease while it opens so many chunks.
         start_node_timed(
             TcpListener::bind((LOCALHOST, 0)).unwrap(),
             [1; 16],

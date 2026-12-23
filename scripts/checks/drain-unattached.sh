@@ -258,6 +258,7 @@ start_drain() { # NAME
     # As metactl does it, but as a unit on fl-a, which can be stopped by its name when ssh is gone, and
     # with the job being ssh itself, so that killing it leaves no child.
     (
+        # shellcheck disable=SC2317 # vssh calls it
         ssh() { exec ssh "$@"; }
         p=/etc/flaminio/pki
         vssh "$VM_A" "sudo systemd-run --quiet --pipe --wait --collect --unit=$drain_unit /usr/local/bin/flaminio-meta \
