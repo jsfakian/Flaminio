@@ -834,8 +834,8 @@ design's mechanics name code that changed since, these win over its text:
    listing sends others only while fewer than 16 are in flight, those that waited longest first. A listing begins
    at most two reads for each place under the limit, and so no more starts. A volume in back-off and asked for
    again is still read, so a record without work is ended. Of a listing of more than 1,024 volumes, which the
-   service does not send, the node keeps 1,024 waiting, by turn and not by name. A row of a page is checked before
-   it is kept, with the service's own bounds on its lists.
+   service does not send, the node keeps 1,024 waiting, by turn and not by name. The header
+   and each row of a page are checked before they are kept, with the service's own bounds on their lists.
 
 15. **The CSI driver** (unit 4). The publish's first read moves past an older instance too. A publish that only
    older instances answer is `Unavailable` (#79 gave `FailedPrecondition`). A data-plane refusal the plugin does not

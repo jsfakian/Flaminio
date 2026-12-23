@@ -1026,6 +1026,10 @@ fn apply_page(
         if header.first_epoch != page.first_epoch || header.legacy_incarnation != page.lid {
             return Err("paged volume page predicates changed".into());
         }
+        // The service sends the chunks as rows only. As for a row, checked before it is kept.
+        if !header.chunks.is_empty() || header.fenced_refs.len() > MAX_FENCED_REFS {
+            return Err("paged volume page has an invalid header".into());
+        }
         page.header = header;
         page.header_revision = r.header_revision;
         page.gate_revision = r.replica_gate_revision;
@@ -1061,9 +1065,6 @@ fn apply_page(
     }
     page.next_chunk = r.next_chunk;
     if r.complete {
-        if page.chunks.len() != page.header.chunks.len() && !page.header.chunks.is_empty() {
-            return Err("paged volume page count does not match its header".into());
-        }
         page.header.chunks = std::mem::take(&mut page.chunks);
         page.header.paged_legacy = true;
         Ok(true)
@@ -1076,6 +1077,8 @@ fn apply_page(
 
 /// The service records no more released copies of a chunk (`MaxReleasedRefs` in meta/domain).
 const MAX_RELEASED_REFS: usize = 2;
+/// Nor more fenced copies of a volume (`MaxFenceHolders`, there too).
+const MAX_FENCED_REFS: usize = 16;
 
 /// Bounds what a row of a page takes in memory, where an empty reference is far larger than in the
 /// page. The lists that [`valid_chunk_membership`] does not count are no longer than the service
@@ -4735,18 +4738,19 @@ impl<D: BlockDevice> Engine<D> {
             );
         }
         let mut list = Vec::with_capacity(entries.len());
+        let mut invalid = 0;
         for e in entries {
             // Listed names reach log lines, the control socket and the run marks' path.
             if !valid_node_name(&e.volume) {
-                eprintln!(
-                    "flaminio-node: maintenance list: invalid volume id {:?}",
-                    e.volume
-                );
+                invalid += 1;
                 continue;
             }
             self.maintainer
                 .busy(e.volume.clone(), self.occupied(&e.volume));
             list.push((e.volume, e.epoch));
+        }
+        if invalid > 0 {
+            eprintln!("flaminio-node: maintenance list: {invalid} invalid volume ids");
         }
         let Some(sample) = self.sample() else {
             return;
@@ -9445,6 +9449,27 @@ mod metadata_tests {
             let mut row = row.clone();
             longer(&mut row);
             assert!(apply(&row).unwrap_err().contains("invalid row"), "{name}");
+        }
+    }
+
+    /// So is a header with chunks of its own, which the service sends as rows, or too many fences.
+    #[test]
+    fn a_page_with_a_longer_header_than_the_service_sends_is_refused() {
+        let mut f = paged();
+        f.volume.fenced_refs = vec![store_of("n", 81); 16];
+        let first = page_of(&f, 0);
+        assert_eq!(read_of(first.clone()).1, Ok(false));
+        type Longer = fn(&mut pb::Volume);
+        let cases: [(&str, Longer); 2] = [
+            ("chunks", |h| h.chunks.push(Default::default())),
+            ("fences", |h| h.fenced_refs.push(Default::default())),
+        ];
+        for (name, longer) in cases {
+            let mut page = first.clone();
+            longer(page.header.as_mut().unwrap());
+            let (read, applied) = read_of(page);
+            assert!(applied.unwrap_err().contains("invalid header"), "{name}");
+            assert!(read.header.chunks.is_empty() && read.header.fenced_refs.is_empty());
         }
     }
 

@@ -1225,3 +1225,9 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
   starts of one listing had no limit. R3-S2: a page's bound was on the wire, not in memory.
 - **Lab check** (`c0168255`..`ea12f9e3`). Correctness and safety: 1 Low, 2 Nits, fixed. L3-C1: a pod that did not
   start on one node was tried again only there.
+
+### Review round 4 (`697ce713`..`a3d0b02d`, and the lab check since `ea12f9e3`)
+
+- **Security and correctness:** 1 Low, the same in both, fixed. R4-C1 = R4-S1: a page's rows were checked before they
+  were kept, its header was not. Also fixed, from outside the range: a log line for each invalid id of a listing.
+  Every other finding is closed.
