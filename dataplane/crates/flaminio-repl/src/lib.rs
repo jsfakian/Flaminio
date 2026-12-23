@@ -8,6 +8,8 @@
 //! - [`target::Target`]: the per-volume I/O coordinator (write fan-out, ISR shrink before
 //!   acknowledging, leases, fencing and reconciliation after failover, resync and rejoin).
 //!
+//! [`maintenance::Maintainer`] decides which maintenance targets a node runs (docs/issues/17).
+//!
 //! None of them does I/O or reads a clock: they take the local time as an argument and return
 //! what to send. [`sim`] drives them through crashes, partitions, delays and clock drift, and
 //! checks every run for linearizability, convergence and liveness.
@@ -21,6 +23,7 @@ pub mod clock;
 pub mod extent;
 pub mod geometry;
 pub mod initialization;
+pub mod maintenance;
 pub mod meta;
 pub mod msg;
 pub mod release;

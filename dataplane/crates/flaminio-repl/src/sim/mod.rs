@@ -11,7 +11,9 @@
 //! - message delay spikes;
 //! - failovers at random moments;
 //! - requested replica moves (drain). When a move drops its source, the source's copy of the
-//!   chunk is deleted at once: nothing may still depend on it.
+//!   chunk is deleted at once: nothing may still depend on it;
+//! - under [`Config::maintenance`] (docs/issues/17), unholds and maintenance attaches naming any
+//!   node, whatever the record says. Each node's [`Maintainer`] runs its maintenance targets.
 //!
 //! During the **settle** phase it heals everything and waits for the current target to finish
 //! resyncing. Then it reads every block and checks the run:
@@ -21,6 +23,7 @@
 
 pub mod check;
 pub mod create_recovery;
+mod holds;
 #[cfg(test)]
 pub mod identity;
 pub mod initialization;
@@ -40,11 +43,13 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::clock::{ClockAdmissionState, ClockFault};
 use crate::extent::Extent;
-use crate::meta::{MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, Metadata, VolumeMeta};
+use crate::maintenance::{End, Maintainer, Output as Maintain};
+use crate::meta::{Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, Metadata, VolumeMeta};
 use crate::msg::{FromReplica, MAX_MAPPED_BLOCKS, Response, ToReplica};
 use crate::replica::Replica;
 use crate::target::{Op, OpResult, Output, Target};
 use crate::types::{Block, ChunkIdx, Epoch, NodeId, Time, Timing, Value, VolumeId};
+use holds::Holds;
 use lease_clock::Clock;
 use process_handoff::{Capability, Credentials, Issuance, Process};
 
@@ -93,6 +98,8 @@ const SEC: u64 = 1_000_000;
 /// The metadata service's network address.
 pub const META: NodeId = NodeId::MAX;
 const VOL: VolumeId = 1;
+/// Maintenance targets a node runs at most: `flaminio-io`'s default.
+const MAX_MAINTENANCE: usize = 2;
 /// A run with more events than this is stuck in a loop.
 const MAX_EVENTS: u64 = 3_000_000;
 
@@ -148,6 +155,8 @@ pub struct Config {
     pub forge_epoch_pct: u64,
     /// Hello answers replaced with bounded malformed replies during chaos only.
     pub invalid_fenced_pct: u64,
+    /// Volumes without a client, and maintenance targets (docs/issues/17).
+    pub maintenance: bool,
 }
 
 impl Config {
@@ -193,8 +202,17 @@ impl Config {
             local_read_fail_pct: r.pick(&[0, 0, 5, 20]),
             forge_epoch_pct: 0,
             invalid_fenced_pct: 0,
+            maintenance: false,
         };
         c.max_digest = c.max_io;
+        c
+    }
+
+    /// [`Config::random`] with maintenance, and moves for it to carry out.
+    pub fn maintenance(seed: u64) -> Self {
+        let mut c = Self::random(seed);
+        c.maintenance = true;
+        c.move_pct = c.move_pct.max(30);
         c
     }
 }
@@ -235,6 +253,9 @@ pub struct Report {
     pub clock_permits: u64,
     pub process_pauses: u64,
     pub host_suspends: u64,
+    pub maintenance_starts: u64,
+    /// Moves that a maintenance target completed.
+    pub maintenance_moves: u64,
 }
 
 /// Deliberate faults for cluster runs and focused service models.
@@ -246,6 +267,9 @@ pub struct Bugs {
     pub skip_clock_invalidation: bool,
     pub volatile_run_mark: bool,
     pub omit_permanent_admission_guard: bool,
+    pub meta: crate::meta::Bugs,
+    /// A maintenance start neither checks nor raises the node's run mark.
+    pub maintenance_skips_run_mark: bool,
 }
 
 /// A scripted step, for scenario tests: exact failures at exact times.
@@ -253,6 +277,15 @@ pub struct Bugs {
 pub enum Action {
     /// The failover controller attaches the volume to this node.
     Attach(NodeId),
+    /// The CSI controller publishes the volume on this node.
+    Publish(NodeId),
+    /// This node's agent restarts its node's target.
+    AgentRestart(NodeId),
+    /// The client's attach on this node has ended.
+    Unhold(NodeId),
+    AttachMaintenance(NodeId),
+    /// Requests a move of the chunk's replica from one node to another.
+    Move(ChunkIdx, NodeId, NodeId),
     /// The link between two endpoints fails ([`META`] is the metadata service).
     Cut(NodeId, NodeId),
     Heal(NodeId, NodeId),
@@ -284,6 +317,19 @@ enum Body {
     Start {
         view: VolumeMeta,
         credentials: Credentials,
+    },
+    /// A maintenance node lists its volumes.
+    List,
+    Listed(Vec<(VolumeId, Epoch)>),
+    /// A maintenance node's metadata call, from the process of `nonce`.
+    Maintain {
+        req: MetaRequest,
+        nonce: u64,
+    },
+    Maintained {
+        req: MetaRequest,
+        reply: MetaReply,
+        credentials: Option<Credentials>,
     },
 }
 
@@ -318,6 +364,13 @@ enum Ev {
         inc: u64,
     },
     Fault,
+    /// The drain, or an unpublish.
+    Drain,
+    /// A node lists the volumes it maintains.
+    Scan {
+        node: NodeId,
+        inc: u64,
+    },
     Resume {
         node: NodeId,
     },
@@ -377,11 +430,22 @@ struct Node {
     /// Exact simulator-only records; independent of the bounded production representation.
     uncertainty: Uncertainty,
     target: Option<Target<Data>>,
+    maintainer: Maintainer<VolumeId>,
+    /// `target` is a maintenance target: no client submits to it.
+    maintenance: bool,
     /// Client operations in flight: op id → extent.
     client: BTreeMap<u64, (ChunkIdx, Extent)>,
     /// Fast reads in flight: op id → read.
     fast: BTreeMap<u64, Fast>,
     wake_at: Option<u64>,
+}
+
+impl Node {
+    /// A client's target keeps maintenance away.
+    fn sync_busy(&mut self) {
+        let busy = self.target.is_some() && !self.maintenance;
+        self.maintainer.busy(VOL, busy);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +477,7 @@ pub struct Sim {
     nodes: Vec<Node>,
     meta: Metadata,
     first_epoch: Epoch,
+    holds: Holds,
     meta_up: bool,
     down_links: BTreeSet<(NodeId, NodeId)>,
     /// Links with high latency for a while (gray failure): range of extra delay.
@@ -510,6 +575,8 @@ impl Sim {
                     replica,
                     uncertainty,
                     target: None,
+                    maintainer: Maintainer::new(n, MAX_MAINTENANCE),
+                    maintenance: false,
                     client: BTreeMap::new(),
                     fast: BTreeMap::new(),
                     wake_at: None,
@@ -526,6 +593,7 @@ impl Sim {
             nodes,
             meta,
             first_epoch,
+            holds: Holds::default(),
             meta_up: true,
             down_links: BTreeSet::new(),
             slow_links: BTreeMap::new(),
@@ -559,6 +627,7 @@ impl Sim {
     #[cfg(test)]
     pub fn with_bugs(mut self, bugs: Bugs) -> Self {
         self.bugs = bugs;
+        self.meta.bugs = bugs.meta;
         for n in &mut self.nodes {
             n.replica.core.bugs = bugs.replica;
         }
@@ -606,6 +675,14 @@ impl Sim {
             self.at(self.cfg.fault_every, Ev::Fault);
             for n in 0..self.cfg.nodes {
                 self.at(0, Ev::ClientStep { node: n, inc: 0 });
+            }
+        }
+        if self.cfg.maintenance {
+            if self.script.is_none() {
+                self.at(0, Ev::Drain);
+            }
+            for node in 0..self.cfg.nodes {
+                self.at(0, Ev::Scan { node, inc: 0 });
             }
         }
         let deadline = self.cfg.chaos + self.cfg.settle_limit;
@@ -709,6 +786,7 @@ impl Sim {
             && node.pause_until <= self.now
             && t.epoch() == v.epoch
             && t.is_settled()
+            && !node.maintenance
             && node.client.is_empty())
         .then_some(n)
     }
@@ -727,6 +805,7 @@ impl Sim {
             )
             | Ev::Wake { node }
             | Ev::ClientStep { node, .. }
+            | Ev::Scan { node, .. }
             | Ev::FastDevice { node, .. }
             | Ev::FastDone { node, .. } => Some(*node),
             _ => None,
@@ -763,6 +842,8 @@ impl Sim {
             }
             Ev::ClientStep { node, inc } => self.client_step(node, inc),
             Ev::Fault => self.fault(),
+            Ev::Drain => self.drain(),
+            Ev::Scan { node, inc } => self.scan(node, inc),
             Ev::Resume { node } => {
                 let n = &mut self.nodes[node as usize];
                 // Host time resumes at the suspend deadline even if a scheduling pause
@@ -1156,7 +1237,7 @@ impl Sim {
                     .iter()
                     .map(|c| c.replicas.clone())
                     .collect();
-                let reply = self.meta.handle(&body);
+                let reply = self.meta_handle(&body);
                 // A move dropped its source: that copy is gone for good.
                 let after = &self.meta.volume(VOL).expect("volume").chunks;
                 for (c, old) in before.iter().enumerate() {
@@ -1167,6 +1248,8 @@ impl Sim {
                                 self.now
                             );
                         }
+                        self.report.maintenance_moves +=
+                            u64::from(self.nodes[p.from as usize].maintenance);
                         self.nodes[n as usize]
                             .replica
                             .remove_chunk(VOL, c as ChunkIdx);
@@ -1195,27 +1278,112 @@ impl Sim {
                 self.after(p.to);
             }
             Body::Start { view, credentials } => self.start_target(p.to, view, credentials),
+            Body::List => {
+                let v = self.meta.volume(VOL).expect("volume");
+                let named = v.target == Some(p.from) && v.hold == Hold::Maintenance;
+                let list = named.then_some((VOL, v.epoch)).into_iter().collect();
+                self.send(META, p.from, None, Body::Listed(list));
+            }
+            Body::Listed(list) => {
+                let n = &mut self.nodes[p.to as usize];
+                n.sync_busy();
+                n.maintainer.on_list(n.clock.local(self.now), &list);
+                self.maintain(p.to, None);
+            }
+            Body::Maintain { req, nonce } => {
+                let (reply, credentials) = match req {
+                    MetaRequest::StartMaintenance { node, .. } => self.issue(&req, node, nonce),
+                    _ => (self.meta_handle(&req), None),
+                };
+                if self.trace.is_some() {
+                    eprintln!("{:>10} meta: {req:?} -> {reply:?}", self.now);
+                }
+                let body = Body::Maintained {
+                    req,
+                    reply,
+                    credentials,
+                };
+                self.send(META, p.from, None, body);
+            }
+            Body::Maintained {
+                req,
+                reply,
+                credentials,
+            } => {
+                let n = &mut self.nodes[p.to as usize];
+                n.sync_busy();
+                match (req, &reply) {
+                    (MetaRequest::Get { .. }, MetaReply::Applied { vol, view }) => {
+                        let local = n.clock.local(self.now);
+                        n.maintainer.on_view(local, *vol, Some(view));
+                    }
+                    (MetaRequest::StartMaintenance { .. }, MetaReply::Applied { vol, view }) => {
+                        n.maintainer.on_started(*vol, view);
+                    }
+                    _ => {}
+                }
+                self.maintain(p.to, credentials);
+            }
         }
     }
 
+    /// The metadata service handles a request, checked against the record of holds.
+    fn meta_handle(&mut self, req: &MetaRequest) -> MetaReply {
+        let reply = self.meta.handle(req);
+        if let MetaReply::Applied { view, .. } = &reply {
+            if let Err(error) = self.holds.check(req) {
+                self.check_failure.get_or_insert(error);
+            }
+            self.holds.apply(req, view.epoch);
+            if view.held() != self.holds.held() {
+                self.check_failure.get_or_insert_with(|| {
+                    let (hold, holds) = (view.hold, self.holds);
+                    format!("hold lost: {req:?} left the record {hold:?}, not {holds:?}")
+                });
+            }
+        }
+        reply
+    }
+
+    #[cfg(test)]
     fn attach(&mut self, node: NodeId) -> Option<(VolumeMeta, Credentials)> {
-        if !self.meta_up {
+        self.client_attach(&MetaRequest::Attach { vol: VOL, node }, node)
+    }
+
+    /// A client attach. `None` also if it applied without a new epoch: a repeated publish.
+    fn client_attach(
+        &mut self,
+        req: &MetaRequest,
+        node: NodeId,
+    ) -> Option<(VolumeMeta, Credentials)> {
+        if !self.meta_up || self.meta.volume(VOL)?.epoch == u64::MAX {
             return None;
         }
-        let before = self.meta.volume(VOL)?.epoch;
-        if before == u64::MAX {
-            return None;
+        let nonce = self.nodes[node as usize].process.nonce;
+        match self.issue(req, node, nonce) {
+            (MetaReply::Applied { view, .. }, Some(credentials)) => Some((view, credentials)),
+            _ => None,
         }
-        let MetaReply::Applied { view, .. } =
-            self.meta.handle(&MetaRequest::Attach { vol: VOL, node })
-        else {
-            return None;
+    }
+
+    /// The metadata service handles a request that takes an epoch, and signs its handoff.
+    fn issue(
+        &mut self,
+        req: &MetaRequest,
+        node: NodeId,
+        nonce: u64,
+    ) -> (MetaReply, Option<Credentials>) {
+        let before = self.meta.volume(VOL).expect("volume").epoch;
+        let reply = self.meta_handle(req);
+        let view = match &reply {
+            MetaReply::Applied { view, .. } if view.epoch != before => view,
+            _ => return (reply, None),
         };
         let record = Issuance {
             before_epoch: before,
             committed_epoch: view.epoch,
             committed_target: node,
-            nonce: self.nodes[node as usize].process.nonce,
+            nonce,
             capability: Capability {
                 volume: VOL,
                 node,
@@ -1226,11 +1394,11 @@ impl Sim {
         };
         if let Err(error) = record.check() {
             self.check_failure.get_or_insert(error);
-            return None;
+            return (reply, None);
         }
         let credentials = record.credentials(self.issuance_history.len());
         self.issuance_history.push(record);
-        Some((view, credentials))
+        (reply, Some(credentials))
     }
 
     fn start_target(&mut self, node: NodeId, view: VolumeMeta, credentials: Credentials) {
@@ -1245,6 +1413,11 @@ impl Sim {
         if n.target.as_ref().is_some_and(|t| t.epoch() >= view.epoch) {
             return;
         }
+        // The kind of an epoch is the record's (docs/issues/17, S9).
+        let maintenance = view.hold == Hold::Maintenance;
+        if maintenance && n.target.is_some() {
+            return;
+        }
         #[cfg(test)]
         self.count_target(node);
         let expected = Capability {
@@ -1254,9 +1427,14 @@ impl Sim {
             epoch: view.epoch,
         };
         let n = &mut self.nodes[node as usize];
+        #[cfg(test)]
+        let skip_mark = maintenance && self.bugs.maintenance_skips_run_mark;
+        #[cfg(not(test))]
+        let skip_mark = false;
+        let mark = n.run_marks.get(&VOL).copied().filter(|_| !skip_mark);
         if !crate::admission::target_epoch_allowed(
             view.epoch,
-            n.run_marks.get(&VOL).copied().unwrap_or(0),
+            mark.unwrap_or(0),
             n.replica.core.fenced(VOL),
         ) {
             return;
@@ -1280,12 +1458,14 @@ impl Sim {
         }
         // Models the driver's complete file-sync/rename/directory-sync acknowledgement.
         // This precedes Target::new, whose first outputs are Hello, even with no local chunk.
-        n.run_marks.insert(VOL, view.epoch);
-        self.mark_history.push(run_marks::Event::Persist {
-            node,
-            volume: VOL,
-            epoch: view.epoch,
-        });
+        if !skip_mark {
+            n.run_marks.insert(VOL, view.epoch);
+            self.mark_history.push(run_marks::Event::Persist {
+                node,
+                volume: VOL,
+                epoch: view.epoch,
+            });
+        }
         self.mark_history.push(run_marks::Event::Start {
             node,
             volume: VOL,
@@ -1296,6 +1476,15 @@ impl Sim {
         // The previous target on this node goes away: its operations stay unanswered.
         n.client.clear();
         n.fast.clear();
+        if n.maintenance
+            && let Some(old) = &n.target
+        {
+            // A client's attach ends the maintenance target (docs/issues/17, S12).
+            let epoch = old.epoch();
+            n.maintainer.on_ended(local, VOL, epoch, End::Detached);
+        }
+        n.maintenance = maintenance;
+        self.report.maintenance_starts += u64::from(maintenance);
         #[allow(unused_mut)]
         let mut t = Target::new(node, VOL, &view, timing, self.cfg.max_io, local);
         t.set_max_bulk(self.cfg.max_bulk);
@@ -1308,6 +1497,90 @@ impl Sim {
         }
         n.target = Some(t);
         self.after(node);
+        self.maintain(node, None);
+    }
+
+    /// The node's target goes away: its operations stay unanswered.
+    fn end_target(&mut self, node: NodeId) {
+        #[cfg(test)]
+        self.count_target(node);
+        let n = &mut self.nodes[node as usize];
+        n.process.stop();
+        n.target = None;
+        n.maintenance = false;
+        n.client.clear();
+        n.fast.clear();
+        n.wake_at = None;
+    }
+
+    fn scan(&mut self, node: NodeId, inc: u64) {
+        let n = &self.nodes[node as usize];
+        if n.inc != inc || !n.up {
+            return;
+        }
+        // A deposed client target's device closes, and the target with it.
+        if !n.maintenance && n.target.as_ref().is_some_and(|t| t.is_deposed()) {
+            self.end_target(node);
+        }
+        let next = if self.script.is_some() {
+            SEC
+        } else {
+            self.rng.range(500 * MS, 5 * SEC)
+        };
+        self.at(self.now + next, Ev::Scan { node, inc });
+        if self.sample(node).is_some() {
+            self.send(node, META, None, Body::List);
+        }
+    }
+
+    /// Carries out what the node's `Maintainer` decided. `credentials` are those of the answer it
+    /// just took.
+    fn maintain(&mut self, node: NodeId, mut credentials: Option<Credentials>) {
+        loop {
+            let out = self.nodes[node as usize].maintainer.take_output();
+            if out.is_empty() {
+                return;
+            }
+            for o in out {
+                let req = match o {
+                    Maintain::Get(vol) => MetaRequest::Get { vol },
+                    Maintain::StartMaintenance(vol) => MetaRequest::StartMaintenance { vol, node },
+                    Maintain::EndMaintenance(vol, epoch) => {
+                        MetaRequest::EndMaintenance { vol, node, epoch }
+                    }
+                    Maintain::Start { vol, view } => {
+                        let epoch = view.epoch;
+                        if let Some(credentials) = credentials.take() {
+                            self.start_target(node, view, credentials);
+                        }
+                        let n = &mut self.nodes[node as usize];
+                        if n.target.as_ref().is_none_or(|t| t.epoch() != epoch) {
+                            let local = n.clock.local(self.now);
+                            n.maintainer.on_ended(local, vol, epoch, End::StartFailed);
+                        }
+                        continue;
+                    }
+                    Maintain::End { why, .. } => {
+                        self.end_maintenance(node, why);
+                        continue;
+                    }
+                };
+                let nonce = self.nodes[node as usize].process.nonce;
+                self.send(node, META, None, Body::Maintain { req, nonce });
+            }
+        }
+    }
+
+    /// Ends the node's maintenance target. [`Sim::maintain`] follows.
+    fn end_maintenance(&mut self, node: NodeId, why: End) {
+        let n = &mut self.nodes[node as usize];
+        let Some(epoch) = n.target.as_ref().map(Target::epoch) else {
+            return;
+        };
+        let local = n.clock.local(self.now);
+        self.end_target(node);
+        let n = &mut self.nodes[node as usize];
+        n.maintainer.on_ended(local, VOL, epoch, why);
     }
 
     /// Routes a node's target outputs and schedules its next wakeup.
@@ -1390,6 +1663,11 @@ impl Sim {
                 self.at(w, Ev::Wake { node });
             }
         }
+        let n = &self.nodes[node as usize];
+        if healthy && n.maintenance && n.target.as_ref().is_some_and(|t| t.is_deposed()) {
+            self.end_maintenance(node, End::Deposed);
+            self.maintain(node, None);
+        }
     }
 
     /// Submits a client operation. A write puts the same value in every block of its extent.
@@ -1397,6 +1675,7 @@ impl Sim {
         let op = self.history.len() as u64;
         let sampled = self.sample(node);
         let n = &mut self.nodes[node as usize];
+        assert!(!n.maintenance, "client I/O to a maintenance target");
         let t = n.target.as_mut().expect("target");
         self.history.push(HistOp {
             epoch: t.epoch(),
@@ -1538,7 +1817,7 @@ impl Sim {
         if !self.chaos || n.inc != inc || !n.up {
             return;
         }
-        let live = n.target.as_ref().is_some_and(|t| !t.is_deposed());
+        let live = !n.maintenance && n.target.as_ref().is_some_and(|t| !t.is_deposed());
         let busy: Vec<(ChunkIdx, Extent)> = n.client.values().copied().collect();
         let (lo, hi) = self.cfg.client_every;
         let next = self.now + self.rng.range(lo, hi);
@@ -1604,8 +1883,27 @@ impl Sim {
                     "excluded clock environment: physical-boottime-v1 profile refusal".into(),
                 );
             }
-            Action::Attach(node) => {
-                if let Some((view, credentials)) = self.attach(node) {
+            Action::Unhold(node) => {
+                self.meta_handle(&MetaRequest::Unhold { vol: VOL, node });
+            }
+            Action::AttachMaintenance(node) => {
+                self.meta_handle(&MetaRequest::AttachMaintenance { vol: VOL, node });
+            }
+            Action::Move(chunk, from, to) => {
+                self.meta_handle(&MetaRequest::MoveReplica {
+                    vol: VOL,
+                    chunk,
+                    from,
+                    to,
+                });
+            }
+            Action::Attach(node) | Action::Publish(node) | Action::AgentRestart(node) => {
+                let req = match a {
+                    Action::Publish(_) => MetaRequest::Publish { vol: VOL, node },
+                    Action::AgentRestart(_) => MetaRequest::Restart { vol: VOL, node },
+                    _ => MetaRequest::Attach { vol: VOL, node },
+                };
+                if let Some((view, credentials)) = self.client_attach(&req, node) {
                     self.report.failovers += 1;
                     self.send(META, node, None, Body::Start { view, credentials });
                 }
@@ -1626,7 +1924,11 @@ impl Sim {
                     .client
                     .values()
                     .any(|&(c, x)| c == chunk && x.overlaps(&ext));
-                if n.up && !busy && n.target.as_ref().is_some_and(|t| !t.is_deposed()) {
+                if n.up
+                    && !busy
+                    && !n.maintenance
+                    && n.target.as_ref().is_some_and(|t| !t.is_deposed())
+                {
                     let write =
                         matches!(a, Action::Write(..)).then_some(self.history.len() as Value + 1);
                     self.submit(node, chunk, ext, write);
@@ -1645,6 +1947,8 @@ impl Sim {
         n.up = false;
         n.inc += 1;
         n.target = None;
+        n.maintainer = Maintainer::new(node, MAX_MAINTENANCE);
+        n.maintenance = false;
         n.client.clear();
         n.fast.clear();
         n.wake_at = None;
@@ -1685,6 +1989,9 @@ impl Sim {
         }
         if self.script.is_none() {
             self.at(self.now + 1, Ev::ClientStep { node, inc });
+        }
+        if self.cfg.maintenance {
+            self.at(self.now + 1, Ev::Scan { node, inc });
         }
     }
 
@@ -1772,6 +2079,34 @@ impl Sim {
         }
     }
 
+    /// Unholds or attaches for maintenance, whatever the record says.
+    fn drain(&mut self) {
+        if !self.chaos {
+            return;
+        }
+        let next = self.now + self.rng.range(SEC, 8 * SEC);
+        self.at(next, Ev::Drain);
+        let mut node = self.rng.range(0, self.cfg.nodes as u64 - 1) as NodeId;
+        let unhold = self.rng.pct(50);
+        if !self.meta_up {
+            return;
+        }
+        if !unhold {
+            self.script_step(Action::AttachMaintenance(node));
+            return;
+        }
+        let v = self.meta.volume(VOL).expect("volume");
+        if let Some(target) = v.target.filter(|_| self.rng.pct(50)) {
+            node = target;
+            // An unpublish follows the detach, unless the node was lost.
+            let n = &self.nodes[node as usize];
+            if v.held() && n.up && n.target.is_some() && !n.maintenance && self.rng.pct(50) {
+                self.end_target(node);
+            }
+        }
+        self.script_step(Action::Unhold(node));
+    }
+
     fn partition(&mut self, a: NodeId, b: NodeId) {
         let key = (a.min(b), a.max(b));
         self.down_links.insert(key);
@@ -1793,7 +2128,9 @@ impl Sim {
         if self.chaos && self.rng.pct(self.cfg.move_pct) {
             self.request_move();
         }
-        if !self.target_alive() {
+        // During chaos nobody waits for a volume that no client holds.
+        let wanted = !self.cfg.maintenance || !self.chaos || self.holds.held();
+        if wanted && !self.target_alive() {
             let (lo, hi) = self.cfg.detect;
             let at = self.now
                 + if self.chaos {
@@ -1865,11 +2202,24 @@ impl Sim {
         if up.is_empty() {
             return;
         }
-        let node = self.rng.pick(&up);
-        if let Some((view, credentials)) = self.attach(node) {
+        let mut node = self.rng.pick(&up);
+        let mut req = MetaRequest::Attach { vol: VOL, node };
+        if self.cfg.maintenance && self.chaos {
+            match self.rng.range(0, 2) {
+                0 => {}
+                1 => req = MetaRequest::Publish { vol: VOL, node },
+                _ => {
+                    // The agent of the node that the record names, if it can be reached.
+                    let target = self.meta.volume(VOL).expect("volume").target;
+                    node = target.filter(|t| up.contains(t)).unwrap_or(node);
+                    req = MetaRequest::Restart { vol: VOL, node };
+                }
+            }
+        }
+        if let Some((view, credentials)) = self.client_attach(&req, node) {
             if self.trace.is_some() {
                 eprintln!(
-                    "{:>10} attach epoch {} on node {node}",
+                    "{:>10} {req:?}: epoch {} on node {node}",
                     self.now, view.epoch
                 );
             }

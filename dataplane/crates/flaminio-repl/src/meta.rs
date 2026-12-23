@@ -159,6 +159,11 @@ impl VolumeMeta {
     pub fn held(&self) -> bool {
         is_held(self.target, self.hold)
     }
+
+    /// A move is pending on a chunk.
+    pub fn has_work(&self) -> bool {
+        self.chunks.iter().any(|c| c.moving.is_some())
+    }
 }
 
 /// One chunk's part of a [`MetaRequest::ChangeIsr`].
