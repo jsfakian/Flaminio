@@ -98,8 +98,8 @@ its way today:
   fails closed, and serves held volumes as before, since they have none. The CSI controller moves past
   such an answer to the next instance within one call, and past a publish answered without `held`; if no
   new instance answers, the call is unavailable and retried, so no unhold is lost.
-- **Going back** is the other way: the drain and the callers of unhold (the CSI controller, `lab.sh`)
-  first, then the metadata service, only once no volume has a mark. A client's attach clears it, with
+- **Going back** is the other way: the drain first, then the callers of unhold (the CSI controller,
+  `lab.sh`) and the data planes, then the metadata service, only once no volume has a mark. A client's attach clears it, with
   the use the client asks for (a pod's publish); an administrator's plain attach is not a substitute, since
   it seals an unknown use as raw. Issue #18's rule is stricter: no way back once this version has
   created a volume.

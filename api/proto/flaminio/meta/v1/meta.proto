@@ -699,6 +699,7 @@ message AttachIdentityVolumeRequest {
   string volume = 1;
   string node = 2;
   bool unless_target = 3;
+  // As AttachRequest.only_if_target.
   bool only_if_target = 4;
   UseProfile use_profile = 5;
   uint64 expected_first_epoch = 6;

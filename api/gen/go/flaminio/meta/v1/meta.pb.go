@@ -4655,19 +4655,20 @@ func (x *ReadIdentityVolumePageResponse) GetComplete() bool {
 }
 
 type AttachIdentityVolumeRequest struct {
-	state                     protoimpl.MessageState `protogen:"open.v1"`
-	Volume                    string                 `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
-	Node                      string                 `protobuf:"bytes,2,opt,name=node,proto3" json:"node,omitempty"`
-	UnlessTarget              bool                   `protobuf:"varint,3,opt,name=unless_target,json=unlessTarget,proto3" json:"unless_target,omitempty"`
-	OnlyIfTarget              bool                   `protobuf:"varint,4,opt,name=only_if_target,json=onlyIfTarget,proto3" json:"only_if_target,omitempty"`
-	UseProfile                UseProfile             `protobuf:"varint,5,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
-	ExpectedFirstEpoch        uint64                 `protobuf:"varint,6,opt,name=expected_first_epoch,json=expectedFirstEpoch,proto3" json:"expected_first_epoch,omitempty"`
-	AcceptedIdentityProfile   string                 `protobuf:"bytes,7,opt,name=accepted_identity_profile,json=acceptedIdentityProfile,proto3" json:"accepted_identity_profile,omitempty"`
-	AcceptedEncryptionProfile string                 `protobuf:"bytes,8,opt,name=accepted_encryption_profile,json=acceptedEncryptionProfile,proto3" json:"accepted_encryption_profile,omitempty"`
-	AcceptedSnapshotProfile   string                 `protobuf:"bytes,9,opt,name=accepted_snapshot_profile,json=acceptedSnapshotProfile,proto3" json:"accepted_snapshot_profile,omitempty"`
-	AcceptedDrProfile         string                 `protobuf:"bytes,10,opt,name=accepted_dr_profile,json=acceptedDrProfile,proto3" json:"accepted_dr_profile,omitempty"`
-	LegacyIncarnation         []byte                 `protobuf:"bytes,11,opt,name=legacy_incarnation,json=legacyIncarnation,proto3" json:"legacy_incarnation,omitempty"`
-	TargetNonce               []byte                 `protobuf:"bytes,12,opt,name=target_nonce,json=targetNonce,proto3" json:"target_nonce,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Volume       string                 `protobuf:"bytes,1,opt,name=volume,proto3" json:"volume,omitempty"`
+	Node         string                 `protobuf:"bytes,2,opt,name=node,proto3" json:"node,omitempty"`
+	UnlessTarget bool                   `protobuf:"varint,3,opt,name=unless_target,json=unlessTarget,proto3" json:"unless_target,omitempty"`
+	// As AttachRequest.only_if_target.
+	OnlyIfTarget              bool       `protobuf:"varint,4,opt,name=only_if_target,json=onlyIfTarget,proto3" json:"only_if_target,omitempty"`
+	UseProfile                UseProfile `protobuf:"varint,5,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
+	ExpectedFirstEpoch        uint64     `protobuf:"varint,6,opt,name=expected_first_epoch,json=expectedFirstEpoch,proto3" json:"expected_first_epoch,omitempty"`
+	AcceptedIdentityProfile   string     `protobuf:"bytes,7,opt,name=accepted_identity_profile,json=acceptedIdentityProfile,proto3" json:"accepted_identity_profile,omitempty"`
+	AcceptedEncryptionProfile string     `protobuf:"bytes,8,opt,name=accepted_encryption_profile,json=acceptedEncryptionProfile,proto3" json:"accepted_encryption_profile,omitempty"`
+	AcceptedSnapshotProfile   string     `protobuf:"bytes,9,opt,name=accepted_snapshot_profile,json=acceptedSnapshotProfile,proto3" json:"accepted_snapshot_profile,omitempty"`
+	AcceptedDrProfile         string     `protobuf:"bytes,10,opt,name=accepted_dr_profile,json=acceptedDrProfile,proto3" json:"accepted_dr_profile,omitempty"`
+	LegacyIncarnation         []byte     `protobuf:"bytes,11,opt,name=legacy_incarnation,json=legacyIncarnation,proto3" json:"legacy_incarnation,omitempty"`
+	TargetNonce               []byte     `protobuf:"bytes,12,opt,name=target_nonce,json=targetNonce,proto3" json:"target_nonce,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }

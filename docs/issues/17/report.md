@@ -1212,3 +1212,9 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
   heartbeats. S2: rows had no bound in bytes. S3: a trickling read. S4: a set never pruned.
 - **Correctness:** 1 Medium, 3 Low. C1 and C2: two guards without a test. C3: a start that took its epoch and failed
   was tried again without the back-off of S11. C4: the same as S4. Round 1's findings are closed, R1-S2 with S1 and S2.
+
+### Review round 2, lab check and documents (`089e78ca`..`c0168255`)
+
+- **Security:** 1 Low, 1 Nit. **Correctness:** 1 Medium (the same as the Low), 1 Nit. All fixed. L2-C1 = L2-S1: after
+  a failed pod step the restore attached the pod's volume as raw, which is always refused, so it still needed a
+  maintenance target. The other findings of the first pass are closed.
