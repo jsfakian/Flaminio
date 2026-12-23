@@ -84,6 +84,9 @@ struct Model {
     batches: Vec<pb::ChangeIsrRequest>,
     hold_isr_replies: bool,
     held_isr: Vec<(mpsc::Sender<Input>, u64, Answer)>,
+    /// ISR changes are lost on the way to the service, and counted.
+    lose_isr_calls: bool,
+    lost_isr_calls: u32,
     grants: BTreeMap<Vec<u8>, pb::OpenReplicaGrantRequest>,
     earned: BTreeSet<(String, String, u64, u32)>,
     next_grant: u64,
@@ -101,6 +104,10 @@ impl MetaPort for FakeMeta {
         let mut m = self.model.lock().unwrap();
         if let Some(answer) = exact_call(&mut m, &call) {
             let _ = self.inbox.send(Input::Meta { id, answer });
+            return;
+        }
+        if m.lose_isr_calls && matches!(&call, Call::ChangeIsr(_)) {
+            m.lost_isr_calls += 1;
             return;
         }
         let hold = m.hold_isr_replies && matches!(&call, Call::ChangeIsr(_));
@@ -4568,5 +4575,360 @@ fn a_lost_store_is_rebuilt_and_a_replica_moves() {
     write(5, 0, 30);
     expect(&c, 0, 30);
     drop((a, b, c));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// fl-a attached to a volume of two chunks. Both replicas are in chunk 1's ISR, and with
+/// `silent` only fl-a in chunk 0's, for fl-b does not answer from the start. The calls that
+/// change an ISR are lost.
+fn without_isr_changes(
+    name: &str,
+    silent: bool,
+) -> (
+    std::path::PathBuf,
+    Ed25519KeyPair,
+    Arc<Mutex<Model>>,
+    [Node; 2],
+) {
+    let dir = std::env::temp_dir().join(format!("flaminio-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[84; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model::default()));
+    let a = start_node("fl-a", &ids["fl-a"], key.clone(), model.clone());
+    let b = start_node("fl-b", &ids["fl-b"], key, model.clone());
+    both_registered(&model);
+    let mut v = volume(&["fl-a", "fl-b"], 2);
+    if silent {
+        v.chunks[0].isr = vec!["fl-a".into()];
+        deafen(&b, Duration::from_secs(60));
+    }
+    {
+        let mut m = model.lock().unwrap();
+        m.volume = Some(v);
+        m.lose_isr_calls = true;
+    }
+    assert_eq!(
+        attach_result(&a, &signer, token(&signer, "v", 2, "fl-a")),
+        Ok(2)
+    );
+    (dir, signer, model, [a, b])
+}
+
+fn deafen(node: &Node, time: Duration) {
+    node.inputs
+        .send(Input::Deafen {
+            until: Instant::now() + time,
+        })
+        .unwrap();
+}
+
+fn submit(node: &Node, op: u64, io: Io) {
+    node.inputs
+        .send(Input::Io {
+            generation: 1,
+            volume: "v".into(),
+            op,
+            io,
+        })
+        .unwrap();
+}
+
+/// Waits until `node`'s own replica holds `data`.
+fn landed(node: &Node, offset: u64, data: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.inspect(offset, data.len() as u64) != data {
+        assert!(Instant::now() < deadline, "the local copy");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Fails if `op` is answered within `time`.
+fn unanswered(node: &Node, op: u64, time: Duration) {
+    let deadline = Instant::now() + time;
+    while let Ok(o) = node
+        .outputs
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(!matches!(o, Output::Done { op: d, .. } if d == op), "{o:?}");
+    }
+}
+
+/// A write of one block in each chunk whose second piece fails. Its first piece is durable.
+fn fail_second_piece(a: &Node, model: &Arc<Mutex<Model>>) {
+    submit(
+        a,
+        1,
+        Io::Write {
+            offset: CHUNK - 4096,
+            data: pattern(1, 8192).into(),
+        },
+    );
+    wait_model(model, "the removal of fl-b", |m| m.lost_isr_calls > 0);
+    landed(a, CHUNK - 4096, &pattern(1, 8192)[..4096]);
+    unanswered(a, 1, Duration::from_millis(200));
+    a.inputs
+        .send(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        })
+        .unwrap();
+    match a.wait("the write", |o| matches!(o, Output::Done { op: 1, .. })) {
+        Output::Done { result, permit, .. } => {
+            assert!(result.is_err() && permit.is_none(), "{result:?}")
+        }
+        _ => unreachable!(),
+    }
+    model.lock().unwrap().lose_isr_calls = false;
+}
+
+/// A write is answered once, and with an error if any of its pieces failed, also when another
+/// piece is durable (issue #84, S4).
+#[test]
+fn cross_chunk_error_never_reports_success() {
+    let (dir, _signer, model, [a, b]) = without_isr_changes("cross-chunk", true);
+    fail_second_piece(&a, &model);
+    unanswered(&a, 1, Duration::from_millis(300));
+    drop((a, b));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The retry of a write that failed after one of its pieces landed succeeds, and is on every
+/// replica (issue #84, S2).
+#[test]
+fn retry_after_partial_completion() {
+    let (dir, signer, model, [a, b]) = without_isr_changes("retry-partial", true);
+    fail_second_piece(&a, &model);
+    deafen(&b, Duration::ZERO);
+    model.lock().unwrap().volume.as_mut().unwrap().epoch = 3;
+    assert_eq!(
+        attach_result(&a, &signer, token(&signer, "v", 3, "fl-a")),
+        Ok(3)
+    );
+    let (offset, len) = (CHUNK - 4096, 8192);
+    let data = pattern(1, len);
+    a.io(
+        2,
+        Io::Write {
+            offset,
+            data: data.clone().into(),
+        },
+    );
+    assert!(a.io(3, Io::Read { offset, len }) == Some(data.clone()));
+    wait_model(&model, "fl-b's return", |m| {
+        m.volume.as_ref().unwrap().chunks[1].isr.len() == 2
+    });
+    assert!(b.inspect(CHUNK, 4096) == data[4096..]);
+    drop((a, b));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A write, which is what the frontend makes of a FUA write too, is not answered while it is
+/// durable on fl-a alone and fl-b's removal from the ISR is not committed. It is once the
+/// removal is, although the service's reply to it is lost (issue #84, S2 and S3).
+#[test]
+fn fua_waits_for_effective_isr() {
+    let (dir, _signer, model, [a, b]) = without_isr_changes("fua", false);
+    a.io(
+        9,
+        Io::Write {
+            offset: CHUNK,
+            data: pattern(6, 4096).into(),
+        },
+    );
+    deafen(&b, Duration::from_secs(60));
+    let data = pattern(7, 4096);
+    submit(
+        &a,
+        1,
+        Io::Write {
+            offset: CHUNK,
+            data: data.clone().into(),
+        },
+    );
+    wait_model(&model, "the removal of fl-b", |m| m.lost_isr_calls > 0);
+    landed(&a, CHUNK, &data);
+    // Longer than fl-a takes to ask again and to read the volume again.
+    unanswered(&a, 1, Duration::from_millis(2500));
+    assert_eq!(isr(&model)[1].len(), 2);
+    {
+        // The change is committed now; its replies go nowhere.
+        let mut m = model.lock().unwrap();
+        m.lose_isr_calls = false;
+        m.hold_isr_replies = true;
+    }
+    match a.wait("the write", |o| matches!(o, Output::Done { op: 1, .. })) {
+        Output::Done { result, .. } => assert_eq!(result, Ok(None)),
+        _ => unreachable!(),
+    }
+    assert_eq!(isr(&model)[1], ["fl-a"]);
+    drop((a, b));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One operation on one block, between two instants: the value it wrote (each only once) or
+/// read; 0 is the block's first content.
+#[derive(Clone, Copy, Debug)]
+struct BlockOp {
+    write: bool,
+    value: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Whether one block's history is linearizable. With every value written once (Gibbons and
+/// Korach, 1997): from the first end to the last start of the operations on one value, no other
+/// value's such span overlaps, and none of the values whose operations all overlap one another
+/// lies wholly inside such a span.
+fn linearizable(ops: &[BlockOp]) -> bool {
+    // value -> (first end, last start, start of its write)
+    let mut values: BTreeMap<u64, (u64, u64, Option<u64>)> = BTreeMap::new();
+    values.insert(0, (0, 0, Some(0)));
+    for o in ops {
+        let v = values.entry(o.value).or_insert((u64::MAX, 0, None));
+        v.0 = v.0.min(o.end);
+        v.1 = v.1.max(o.start);
+        if o.write {
+            v.2 = Some(o.start);
+        }
+    }
+    // Nothing reads a value never written, or before its write starts.
+    if ops
+        .iter()
+        .any(|o| values[&o.value].2.is_none_or(|w| o.end < w))
+    {
+        return false;
+    }
+    let spans: Vec<_> = values
+        .values()
+        .map(|&(end, start, _)| (end, start))
+        .collect();
+    spans.iter().enumerate().all(|(i, &(end, start))| {
+        end >= start
+            || spans
+                .iter()
+                .enumerate()
+                .all(|(j, &(e, s))| i == j || s < end || start < e)
+    })
+}
+
+#[test]
+fn the_history_check_refuses_stale_and_torn_orders() {
+    let op = |write, value, start, end| BlockOp {
+        write,
+        value,
+        start,
+        end,
+    };
+    let (w1, w2) = (op(true, 1, 1, 2), op(true, 2, 3, 4));
+    assert!(linearizable(&[w1, w2, op(false, 2, 5, 6)]));
+    assert!(linearizable(&[w1, w2, op(false, 1, 3, 5)]), "overlaps w2");
+    assert!(!linearizable(&[w1, w2, op(false, 1, 5, 6)]), "stale");
+    assert!(!linearizable(&[w1, op(false, 0, 3, 4)]), "lost");
+    assert!(
+        !linearizable(&[op(false, 1, 1, 2), op(true, 1, 3, 4)]),
+        "early"
+    );
+    assert!(!linearizable(&[op(false, 9, 1, 2)]), "never written");
+    // Two concurrent writes are seen in one order by every reader.
+    let (x, y) = (op(true, 1, 1, 9), op(true, 2, 1, 9));
+    let r = |v, t| op(false, v, t, t + 1);
+    assert!(linearizable(&[x, y, r(1, 10), r(1, 12)]));
+    assert!(!linearizable(&[x, y, r(1, 10), r(2, 12), r(1, 14)]));
+}
+
+/// Reads and writes that overlap across a chunk boundary, several at a time as from several
+/// queues, through a replica's failure and return: each block's history is linearizable (issue
+/// #84, S4). Nothing is promised about the blocks of one request together.
+#[test]
+fn overlapping_queue_history_is_per_block_linearizable() {
+    const OPS: u64 = 600;
+    const DEPTH: usize = 8;
+    const BLOCKS: u64 = 6;
+    const FIRST: u64 = CHUNK - 3 * 4096;
+    let dir = std::env::temp_dir().join(format!("flaminio-history-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[85; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model::default()));
+    let a = start_node("fl-a", &ids["fl-a"], key.clone(), model.clone());
+    let b = start_node("fl-b", &ids["fl-b"], key, model.clone());
+    both_registered(&model);
+    model.lock().unwrap().volume = Some(volume(&["fl-a", "fl-b"], 2));
+    assert_eq!(
+        attach_result(&a, &signer, token(&signer, "v", 2, "fl-a")),
+        Ok(2)
+    );
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let block = |value: u64| value.to_le_bytes().repeat(512);
+    let mut history = vec![Vec::new(); BLOCKS as usize];
+    let mut open = BTreeMap::new();
+    let (mut now, mut next) = (0, 1);
+    loop {
+        // Until fl-b has left the ISR and come back.
+        let more = next <= OPS || model.lock().unwrap().batches.len() < 2;
+        if !more && open.is_empty() {
+            break;
+        }
+        assert!(next < 50_000, "fl-b did not leave the ISR and come back");
+        while more && open.len() < DEPTH {
+            if next == OPS / 3 {
+                deafen(&b, Duration::from_millis(800));
+            }
+            let first = random(BLOCKS);
+            let count = 1 + random(BLOCKS - first);
+            let write = random(2) == 0;
+            now += 1;
+            open.insert(next, (write, first, count, now));
+            let (offset, len) = (FIRST + first * 4096, count * 4096);
+            let io = if write {
+                Io::Write {
+                    offset,
+                    data: block(next).repeat(count as usize).into(),
+                }
+            } else {
+                Io::Read { offset, len }
+            };
+            submit(&a, next, io);
+            next += 1;
+        }
+        let Output::Done { op, result, .. } =
+            a.wait("an operation", |o| matches!(o, Output::Done { .. }))
+        else {
+            unreachable!()
+        };
+        now += 1;
+        let (write, first, count, start) = open.remove(&op).expect("answered once");
+        let data = result.unwrap_or_else(|e| panic!("op {op}: {e}"));
+        for i in 0..count {
+            let value = match &data {
+                None => op,
+                Some(d) => {
+                    let got = &d[i as usize * 4096..][..4096];
+                    let value = u64::from_le_bytes(got[..8].try_into().unwrap());
+                    assert!(got == block(value), "a torn block");
+                    value
+                }
+            };
+            history[(first + i) as usize].push(BlockOp {
+                write,
+                value,
+                start,
+                end: now,
+            });
+        }
+    }
+    for (i, ops) in history.iter().enumerate() {
+        assert!(linearizable(ops), "block {i}: {ops:?}");
+    }
+    drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
 }

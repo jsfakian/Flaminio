@@ -527,6 +527,9 @@ struct Shared<D: BlockDevice = UringDevice> {
     staged: AtomicBool,
     live: Arc<AtomicBool>,
     volume: String,
+    /// The device's advertised size and largest request, in bytes.
+    size: u64,
+    max_io: u32,
     generation: u64,
     verify: bool,
     poll: Duration,
@@ -1165,6 +1168,8 @@ fn run_device_target(
         staged: AtomicBool::new(false),
         live: entry.live.clone(),
         volume: entry.volume.clone(),
+        size,
+        max_io: info.max_io_buf_bytes,
         generation: entry.generation,
         verify: !c.no_verify,
         poll: Duration::from_micros(c.poll_us),
@@ -1185,20 +1190,7 @@ fn run_device_target(
     let tgt_init = move |dev: &mut UblkDev| {
         let max = dev.dev_info.max_io_buf_bytes;
         dev.tgt.dev_size = size;
-        dev.tgt.params = sys::ublk_params {
-            types: sys::UBLK_PARAM_TYPE_BASIC,
-            basic: sys::ublk_param_basic {
-                attrs: 0,
-                logical_bs_shift: 12,
-                physical_bs_shift: 12,
-                io_min_shift: 12,
-                io_opt_shift: 16,
-                max_sectors: max >> 9,
-                dev_sectors: size >> 9,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        dev.tgt.params = node_params(size, max);
         init.store(true, Ordering::SeqCst);
         Ok(())
     };
@@ -1300,6 +1292,86 @@ fn run_device_target(
         });
     }
     result.map(|_| ())
+}
+
+/// The exported volume device's parameters, in both buffer modes (issue #84): 4 KiB blocks, no
+/// volatile cache (a write is durable when acknowledged, so the kernel itself completes flushes
+/// and drops FUA), and neither discard nor write-zeroes.
+fn node_params(size: u64, max_io: u32) -> sys::ublk_params {
+    sys::ublk_params {
+        types: sys::UBLK_PARAM_TYPE_BASIC,
+        basic: sys::ublk_param_basic {
+            attrs: 0,
+            logical_bs_shift: 12,
+            physical_bs_shift: 12,
+            io_min_shift: 12,
+            io_opt_shift: 16,
+            max_sectors: max_io >> 9,
+            dev_sectors: size >> 9,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A request's descriptor, as the kernel wrote it.
+#[derive(Clone, Copy)]
+struct Descriptor {
+    op_flags: u32,
+    start_sector: u64,
+    nr_sectors: u32,
+}
+
+/// What a node task does with a request; offsets and lengths in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeRequest {
+    Read { offset: u64, len: u64 },
+    Write { offset: u64, len: u64 },
+    Flush,
+    DiscardHint,
+    Refuse(i32),
+}
+
+/// The request flags that change nothing here. FUA asks for what every write already gets.
+const ACCEPTED_FLAGS: u32 = sys::UBLK_IO_F_FAILFAST_DEV
+    | sys::UBLK_IO_F_FAILFAST_TRANSPORT
+    | sys::UBLK_IO_F_FAILFAST_DRIVER
+    | sys::UBLK_IO_F_META
+    | sys::UBLK_IO_F_FUA
+    | sys::UBLK_IO_F_SWAP;
+
+/// The only reader of a node request's descriptor (docs/issues/84/design.md): the first rule
+/// that matches decides. Unknown flags are refused, never ignored.
+fn classify_node_request(d: Descriptor, size: u64, max_io: u32) -> NodeRequest {
+    use NodeRequest::*;
+    if d.op_flags & sys::UBLK_IO_F_NEED_REG_BUF != 0 {
+        // The kernel could not register the request's pages.
+        return Refuse(libc::EIO);
+    }
+    if d.op_flags & !0xff & !ACCEPTED_FLAGS != 0 {
+        return Refuse(libc::EOPNOTSUPP);
+    }
+    let op = d.op_flags & 0xff;
+    match op {
+        sys::UBLK_IO_OP_FLUSH => return Flush,
+        sys::UBLK_IO_OP_DISCARD => return DiscardHint,
+        sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_WRITE => {}
+        _ => return Refuse(libc::EOPNOTSUPP),
+    }
+    let len = u64::from(d.nr_sectors) << 9;
+    if len == 0 || len > u64::from(max_io) || d.start_sector > u64::MAX >> 9 {
+        return Refuse(libc::EINVAL);
+    }
+    let offset = d.start_sector << 9;
+    if !(offset | len).is_multiple_of(4096) || offset.checked_add(len).is_none_or(|end| end > size)
+    {
+        return Refuse(libc::EINVAL);
+    }
+    if op == sys::UBLK_IO_OP_READ {
+        Read { offset, len }
+    } else {
+        Write { offset, len }
+    }
 }
 
 /// The read-only frontend's parameters (issue #79): the volume's size, 4 KiB blocks, the kernel's
@@ -1430,6 +1502,8 @@ fn run_readonly_target(
         // Its own: a clock fault seen here does not touch the writable entry's flag.
         live: Arc::new(AtomicBool::new(true)),
         volume: frontend.volume.clone(),
+        size,
+        max_io: info.max_io_buf_bytes,
         generation: frontend.generation,
         verify: !c.no_verify,
         poll: Duration::from_micros(c.poll_us),
@@ -1702,49 +1776,47 @@ async fn engine_io_task(
             .await?;
     }
     loop {
-        let (op, offset, len) = {
-            let iod = q.get_iod(tag);
-            (
-                iod.op_flags & 0xff,
-                iod.start_sector << 9,
-                u64::from(iod.nr_sectors) << 9,
-            )
-        };
-        serve_copy_request(q, tag, bufs, ctx, op, offset, len, &events).await?;
+        let request = descriptor(q, tag);
+        serve_copy_request(q, tag, bufs, ctx, request, &events).await?;
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::await_holding_refcell_ref)]
+fn descriptor(q: &UblkQueue<'_>, tag: u16) -> Descriptor {
+    let iod = q.get_iod(tag);
+    Descriptor {
+        op_flags: iod.op_flags,
+        start_sector: iod.start_sector,
+        nr_sectors: iod.nr_sectors,
+    }
+}
+
+#[allow(clippy::await_holding_refcell_ref)]
 async fn serve_copy_request<Q: QueueIo, D: BlockDevice>(
     q: &Q,
     tag: u16,
     bufs: &[RefCell<IoBuf<u8>>],
     ctx: &EngineCtx<D>,
-    op: u32,
-    offset: u64,
-    len: u64,
+    request: Descriptor,
     events: &(Waiter, smol::channel::Receiver<Event>),
 ) -> Result<(), UblkError> {
     let (done_tx, done_rx) = events;
-    let n = len as usize;
     let admitted = ctx.observe();
     let res = if !admitted {
         -libc::EIO
-    } else if ctx.shared.readonly && op != sys::UBLK_IO_OP_READ {
+    } else if ctx.shared.readonly && request.op_flags & 0xff != sys::UBLK_IO_OP_READ {
         // Defence in depth above the kernel's read-only disk: no write, flush, discard or
         // write-zeroes of a read-only frontend reaches the engine.
         -libc::EPERM
     } else {
-        match op {
+        match classify_node_request(request, ctx.shared.size, ctx.shared.max_io) {
             // Reads land in the tag's buffer directly: pieces from the local replica are read
             // here, on this ring, as the engine admits them; other pieces are copied.
-            sys::UBLK_IO_OP_READ
-                if n <= bufs[tag as usize].borrow().len()
-                    && fast_read_copy(q, &bufs[tag as usize], ctx, offset, len).await =>
+            NodeRequest::Read { offset, len }
+                if fast_read_copy(q, &bufs[tag as usize], ctx, offset, len).await =>
             {
                 len as i32
             }
-            sys::UBLK_IO_OP_READ if n <= bufs[tag as usize].borrow().len() => {
+            NodeRequest::Read { offset, len } => {
                 ctx.submit(Io::ReadDirect { offset, len }, done_tx.clone());
                 loop {
                     match done_rx.recv().await {
@@ -1759,41 +1831,27 @@ async fn serve_copy_request<Q: QueueIo, D: BlockDevice>(
                     }
                 }
             }
-            sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_WRITE
-                if n <= bufs[tag as usize].borrow().len() =>
-            {
-                let io = if op == sys::UBLK_IO_OP_READ {
-                    Io::Read { offset, len }
-                } else {
-                    // One copy, into an aligned shared buffer: the store and the replicas take
-                    // slices of it.
-                    Io::Write {
-                        offset,
-                        data: AlignedBuf::shared_copy_of(&bufs[tag as usize].borrow()[..n]),
-                    }
-                };
-                ctx.submit(io, done_tx.clone());
+            NodeRequest::Write { offset, len } => {
+                // One copy, into an aligned shared buffer: the store and the replicas take
+                // slices of it.
+                let data = AlignedBuf::shared_copy_of(&bufs[tag as usize].borrow()[..len as usize]);
+                ctx.submit(Io::Write { offset, data }, done_tx.clone());
                 match done_rx.recv().await {
-                    Ok(Event::Done(Ok(Some(data)))) if data.len() == n => {
-                        bufs[tag as usize].borrow_mut()[..n].copy_from_slice(&data);
-                        len as i32
-                    }
-                    Ok(Event::Done(Ok(None))) => len as i32,
+                    Ok(Event::Done(Ok(_))) => len as i32,
                     Ok(Event::Done(Err(IoError::Invalid))) => -libc::EINVAL,
                     _ => -libc::EIO,
                 }
             }
             // Writes are durable when acknowledged; the protocol has no discard yet, and a
             // discard is only a hint.
-            sys::UBLK_IO_OP_FLUSH | sys::UBLK_IO_OP_DISCARD => match ctx.noop_permit() {
+            NodeRequest::Flush | NodeRequest::DiscardHint => match ctx.noop_permit() {
                 Some(p) => {
                     p.consume();
                     0
                 }
                 None => -libc::EIO,
             },
-            sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_WRITE => -libc::EINVAL,
-            _ => -libc::EOPNOTSUPP,
+            NodeRequest::Refuse(e) => -e,
         }
     };
     let buf = bufs[tag as usize].borrow();
@@ -1892,47 +1950,33 @@ async fn engine_io_task_zc(
     q.submit_io_prep_cmd(tag, BufDesc::AutoReg(reg), 0, None)
         .await?;
     loop {
-        let (op, offset, len, flags) = {
-            let iod = q.get_iod(tag);
-            (
-                iod.op_flags & 0xff,
-                iod.start_sector << 9,
-                u64::from(iod.nr_sectors) << 9,
-                iod.op_flags,
-            )
-        };
-        serve_zc_request(q, tag, st, ctx, op, offset, len, flags, &events).await?;
+        let request = descriptor(q, tag);
+        serve_zc_request(q, tag, st, ctx, request, &events).await?;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_zc_request<Q: QueueIo, D: BlockDevice>(
     q: &Q,
     tag: u16,
     st: &Staging,
     ctx: &EngineCtx<D>,
-    op: u32,
-    offset: u64,
-    len: u64,
-    flags: u32,
+    request: Descriptor,
     events: &(Waiter, smol::channel::Receiver<Event>),
 ) -> Result<(), UblkError> {
     let (done_tx, done_rx) = events;
-    let n = len as usize;
-    let res = if !ctx.observe() || flags & sys::UBLK_IO_F_NEED_REG_BUF != 0 {
-        // The kernel could not register the request's pages.
+    let res = if !ctx.observe() {
         -libc::EIO
-    } else if ctx.shared.readonly && op != sys::UBLK_IO_OP_READ {
+    } else if ctx.shared.readonly && request.op_flags & 0xff != sys::UBLK_IO_OP_READ {
         // As in `serve_copy_request`; read-only frontends are served without zero copy.
         -libc::EPERM
     } else {
-        match op {
-            sys::UBLK_IO_OP_READ
-                if n <= st.slot_len() && fast_read_zc(q, tag, st, ctx, offset, len).await =>
+        match classify_node_request(request, ctx.shared.size, ctx.shared.max_io) {
+            NodeRequest::Read { offset, len }
+                if fast_read_zc(q, tag, st, ctx, offset, len).await =>
             {
                 len as i32
             }
-            sys::UBLK_IO_OP_READ if n <= st.slot_len() => {
+            NodeRequest::Read { offset, len } => {
                 ctx.submit(Io::ReadDirect { offset, len }, done_tx.clone());
                 let mut failed = false;
                 loop {
@@ -1952,7 +1996,8 @@ async fn serve_zc_request<Q: QueueIo, D: BlockDevice>(
                     }
                 }
             }
-            sys::UBLK_IO_OP_WRITE if n <= st.slot_len() => {
+            NodeRequest::Write { offset, len } => {
+                let n = len as usize;
                 // A large write, while the engine holds groups, goes to it as soon as its
                 // own data is copied in, and is counted in arrivals meanwhile. The others
                 // wait for one another, which gathers them (docs/issues/10, S3).
@@ -1990,15 +2035,14 @@ async fn serve_zc_request<Q: QueueIo, D: BlockDevice>(
                     }
                 }
             }
-            sys::UBLK_IO_OP_FLUSH | sys::UBLK_IO_OP_DISCARD => match ctx.noop_permit() {
+            NodeRequest::Flush | NodeRequest::DiscardHint => match ctx.noop_permit() {
                 Some(p) => {
                     p.consume();
                     0
                 }
                 None => -libc::EIO,
             },
-            sys::UBLK_IO_OP_READ | sys::UBLK_IO_OP_WRITE => -libc::EINVAL,
-            _ => -libc::EOPNOTSUPP,
+            NodeRequest::Refuse(e) => -e,
         }
     };
     q.commit_zc(tag, res).await?;
@@ -2610,6 +2654,13 @@ mod clock_acceptance {
     fn poll<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
         f.poll(&mut Context::from_waker(Waker::noop()))
     }
+    fn io(op_flags: u32, offset: u64, len: u64) -> Descriptor {
+        Descriptor {
+            op_flags,
+            start_sector: offset >> 9,
+            nr_sectors: (len >> 9) as u32,
+        }
+    }
     fn context() -> (EngineCtx<MemDevice>, Arc<Clock>) {
         context_with(false)
     }
@@ -2640,6 +2691,8 @@ mod clock_acceptance {
             staged: AtomicBool::new(false),
             live: Arc::new(AtomicBool::new(true)),
             volume: "v".into(),
+            size: 2 << 20,
+            max_io: 2 << 20,
             verify: true,
             poll: Duration::ZERO,
             defer_taskrun: false,
@@ -2681,7 +2734,14 @@ mod clock_acceptance {
             sys::UBLK_IO_OP_WRITE_ZEROES,
         ] {
             bufs[0].borrow_mut().fill(0xaa);
-            let mut work = Box::pin(serve_copy_request(&q, 0, &bufs, &ctx, op, 0, 4096, &events));
+            let mut work = Box::pin(serve_copy_request(
+                &q,
+                0,
+                &bufs,
+                &ctx,
+                io(op, 0, 4096),
+                &events,
+            ));
             assert!(poll(work.as_mut()).is_ready(), "op {op}: refused at once");
             assert!(!ctx.due.get(), "op {op}: submitted to the engine");
             assert_eq!(q.delivered.borrow().last(), Some(&-libc::EPERM), "op {op}");
@@ -2704,10 +2764,7 @@ mod clock_acceptance {
             0,
             &st,
             &ctx,
-            sys::UBLK_IO_OP_WRITE,
-            0,
-            4096,
-            0,
+            io(sys::UBLK_IO_OP_WRITE, 0, 4096),
             &events,
         ));
         assert!(poll(zc.as_mut()).is_ready(), "zero copy: refused at once");
@@ -2720,9 +2777,7 @@ mod clock_acceptance {
             0,
             &bufs,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            4096,
+            io(sys::UBLK_IO_OP_READ, 0, 4096),
             &events,
         ));
         assert!(poll(read.as_mut()).is_pending());
@@ -2762,9 +2817,7 @@ mod clock_acceptance {
             0,
             &bufs,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            4096,
+            io(sys::UBLK_IO_OP_READ, 0, 4096),
             &events,
         ));
         assert!(poll(read.as_mut()).is_pending());
@@ -2773,6 +2826,136 @@ mod clock_acceptance {
         drive(read.as_mut(), &ctx);
         assert_eq!(q.delivered.borrow().last(), Some(&-libc::EIO));
         assert!(ctx.engine().no_routes());
+    }
+
+    #[test]
+    fn node_params_are_cacheless_4k_without_discard() {
+        let p = node_params(2 << 30, 512 << 10);
+        assert_eq!(p.types, sys::UBLK_PARAM_TYPE_BASIC, "no discard type");
+        assert_eq!(p.basic.attrs, 0, "no volatile cache");
+        assert_eq!(p.basic.logical_bs_shift, 12);
+        assert_eq!(p.basic.physical_bs_shift, 12);
+        assert_eq!(p.basic.io_min_shift, 12);
+        assert_eq!(p.basic.io_opt_shift, 16);
+        assert_eq!(p.basic.max_sectors, 1024);
+        assert_eq!(p.basic.dev_sectors, 4 << 20);
+        assert_eq!(p.discard.max_discard_sectors, 0);
+        assert_eq!(p.discard.max_write_zeroes_sectors, 0);
+    }
+
+    #[test]
+    fn classification_table() {
+        use NodeRequest::*;
+        const SIZE: u64 = 1 << 30;
+        const MAX: u32 = 512 << 10;
+        let classify = |op_flags, start_sector, nr_sectors| {
+            let d = Descriptor {
+                op_flags,
+                start_sector,
+                nr_sectors,
+            };
+            classify_node_request(d, SIZE, MAX)
+        };
+        const READ: u32 = sys::UBLK_IO_OP_READ;
+        const WRITE: u32 = sys::UBLK_IO_OP_WRITE;
+        let read = |offset, len| Read { offset, len };
+        let write = |offset, len| Write { offset, len };
+        // Every op, with valid sectors.
+        for op in 0..=0xff {
+            let want = match op {
+                READ => read(4096, 8192),
+                WRITE => write(4096, 8192),
+                sys::UBLK_IO_OP_FLUSH => Flush,
+                sys::UBLK_IO_OP_DISCARD => DiscardHint,
+                _ => Refuse(libc::EOPNOTSUPP),
+            };
+            assert_eq!(classify(op, 8, 16), want, "op {op}");
+            let unregistered = op | sys::UBLK_IO_F_NEED_REG_BUF;
+            assert_eq!(classify(unregistered, 8, 16), Refuse(libc::EIO), "op {op}");
+            // A registration failure is told first, whatever else is wrong.
+            assert_eq!(classify(unregistered | 1 << 31, 1, 0), Refuse(libc::EIO));
+        }
+        // Every flag: the six that change nothing (FUA among them), and all others refused.
+        for bit in 8..32 {
+            let flag = 1u32 << bit;
+            let accepted = [8, 9, 10, 11, 13, 16].contains(&bit);
+            for (op, want) in [
+                (READ, read(4096, 8192)),
+                (WRITE, write(4096, 8192)),
+                (sys::UBLK_IO_OP_FLUSH, Flush),
+                (sys::UBLK_IO_OP_DISCARD, DiscardHint),
+            ] {
+                let want = match () {
+                    _ if flag == sys::UBLK_IO_F_NEED_REG_BUF => Refuse(libc::EIO),
+                    _ if accepted => want,
+                    _ => Refuse(libc::EOPNOTSUPP),
+                };
+                assert_eq!(classify(op | flag, 8, 16), want, "op {op}, bit {bit}");
+            }
+        }
+        // Ranges.
+        let end = SIZE >> 9;
+        let invalid = Refuse(libc::EINVAL);
+        for (start, sectors, want) in [
+            (0, 0, invalid),
+            (0, 8, write(0, 4096)),
+            (1, 8, invalid),
+            (0, 7, invalid),
+            (0, 9, invalid),
+            (0, MAX >> 9, write(0, MAX.into())),
+            (0, (MAX >> 9) + 8, invalid),
+            (0, u32::MAX, invalid),
+            (end - 8, 8, write(SIZE - 4096, 4096)),
+            (end - 8, 16, invalid),
+            (end, 8, invalid),
+            // The end wraps around to 0.
+            ((u64::MAX >> 9) - 7, 8, invalid),
+            // The offset itself does not fit.
+            ((u64::MAX >> 9) + 1, 8, invalid),
+            (u64::MAX - 7, 8, invalid),
+        ] {
+            assert_eq!(classify(WRITE, start, sectors), want, "{start}+{sectors}");
+        }
+        // Flush and discard carry no range, so a wrong one is not looked at.
+        assert_eq!(classify(sys::UBLK_IO_OP_FLUSH, u64::MAX, 3), Flush);
+        assert_eq!(classify(sys::UBLK_IO_OP_DISCARD, u64::MAX, 3), DiscardHint);
+    }
+
+    /// Both adapters answer what the table says, with nothing submitted to the engine.
+    #[test]
+    fn both_adapters_answer_what_the_table_says() {
+        let (ctx, _clock) = context();
+        let q = Queue::default();
+        let bufs = [RefCell::new(IoBuf::<u8>::new(4096))];
+        let st = Staging::new(1, 4096).unwrap();
+        let events = smol::channel::unbounded();
+        for (request, want) in [
+            (io(sys::UBLK_IO_OP_FLUSH, 0, 0), 0),
+            (io(sys::UBLK_IO_OP_DISCARD, 0, 4096), 0),
+            (io(sys::UBLK_IO_OP_WRITE_ZEROES, 0, 4096), -libc::EOPNOTSUPP),
+            (
+                io(sys::UBLK_IO_OP_WRITE | 1 << 31, 0, 4096),
+                -libc::EOPNOTSUPP,
+            ),
+            (io(sys::UBLK_IO_OP_WRITE, 2 << 20, 4096), -libc::EINVAL),
+            (io(sys::UBLK_IO_OP_READ, 512, 4096), -libc::EINVAL),
+            (
+                io(sys::UBLK_IO_OP_READ | sys::UBLK_IO_F_NEED_REG_BUF, 0, 4096),
+                -libc::EIO,
+            ),
+        ] {
+            let mut copy = Box::pin(serve_copy_request(&q, 0, &bufs, &ctx, request, &events));
+            assert!(poll(copy.as_mut()).is_ready());
+            let mut zc = Box::pin(serve_zc_request(&q, 0, &st, &ctx, request, &events));
+            assert!(poll(zc.as_mut()).is_ready());
+            assert_eq!(
+                q.delivered.take(),
+                [want, want],
+                "op {:#x}",
+                request.op_flags
+            );
+            assert!(!ctx.due.get() && q.pending.borrow().is_empty());
+        }
     }
 
     #[test]
@@ -2908,10 +3091,7 @@ mod clock_acceptance {
                     0,
                     &st,
                     &ctx,
-                    sys::UBLK_IO_OP_WRITE,
-                    0,
-                    4096,
-                    0,
+                    io(sys::UBLK_IO_OP_WRITE, 0, 4096),
                     &events,
                 ))
             } else {
@@ -2920,9 +3100,7 @@ mod clock_acceptance {
                     0,
                     &bufs,
                     &ctx,
-                    sys::UBLK_IO_OP_WRITE,
-                    0,
-                    4096,
+                    io(sys::UBLK_IO_OP_WRITE, 0, 4096),
                     &events,
                 ))
             };
@@ -2962,9 +3140,7 @@ mod clock_acceptance {
             0,
             &bufs,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            4096,
+            io(sys::UBLK_IO_OP_READ, 0, 4096),
             &events,
         ));
         assert!(poll(future.as_mut()).is_pending());
@@ -2993,10 +3169,7 @@ mod clock_acceptance {
             0,
             &st,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            4096,
-            0,
+            io(sys::UBLK_IO_OP_READ, 0, 4096),
             &events,
         ));
         assert!(poll(future.as_mut()).is_pending());
@@ -3022,9 +3195,7 @@ mod clock_acceptance {
             0,
             &bufs,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            4096,
+            io(sys::UBLK_IO_OP_READ, 0, 4096),
             &events,
         ));
         assert!(poll(future.as_mut()).is_pending());
@@ -3044,9 +3215,7 @@ mod clock_acceptance {
             0,
             &bufs,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            4096,
+            io(sys::UBLK_IO_OP_READ, 0, 4096),
             &events,
         ));
         drive(next.as_mut(), &ctx);
@@ -3064,10 +3233,7 @@ mod clock_acceptance {
             0,
             &st,
             &ctx,
-            sys::UBLK_IO_OP_WRITE,
-            0,
-            4096,
-            0,
+            io(sys::UBLK_IO_OP_WRITE, 0, 4096),
             &events,
         ));
         assert!(poll(future.as_mut()).is_pending());
@@ -3130,10 +3296,7 @@ mod clock_acceptance {
                 0,
                 &st,
                 &ctx,
-                sys::UBLK_IO_OP_READ,
-                if zero_fill { 4096 } else { 0 },
-                4096,
-                0,
+                io(sys::UBLK_IO_OP_READ, if zero_fill { 4096 } else { 0 }, 4096),
                 &events,
             ));
             assert!(poll(work.as_mut()).is_pending());
@@ -3179,9 +3342,7 @@ mod clock_acceptance {
             0,
             &bufs,
             &ctx,
-            sys::UBLK_IO_OP_READ,
-            0,
-            (1 << 20) + 4096,
+            io(sys::UBLK_IO_OP_READ, 0, (1 << 20) + 4096),
             &events,
         ));
         assert!(poll(work.as_mut()).is_pending());
