@@ -81,6 +81,8 @@ pub struct Bugs {
     pub publish_keeps_unheld: bool,
     /// End maintenance for the target whatever the hold and epoch.
     pub end_any_hold: bool,
+    /// End the target's maintenance at whatever epoch.
+    pub end_ignores_epoch: bool,
     /// A restart over a maintenance record keeps the mark.
     pub restart_keeps_maintenance: bool,
 }
@@ -119,7 +121,8 @@ impl Transition {
                 (true, Hold::Maintenance)
             }
             Transition::EndMaintenance { epoch: at }
-                if maintained && at == *epoch || is_target && bugs.end_any_hold =>
+                if maintained && (at == *epoch || bugs.end_ignores_epoch)
+                    || is_target && bugs.end_any_hold =>
             {
                 (false, Hold::Unheld)
             }
@@ -1211,7 +1214,7 @@ mod tests {
             Hold,
         );
         let (vol, on, off) = (7, 1, 2);
-        let cases: [Case; 6] = [
+        let cases: [Case; 7] = [
             (
                 |b| b.maintenance_ignores_held = true,
                 Some(on),
@@ -1252,6 +1255,18 @@ mod tests {
                     vol,
                     node: on,
                     epoch: 3,
+                },
+                9,
+                Hold::Unheld,
+            ),
+            (
+                |b| b.end_ignores_epoch = true,
+                Some(on),
+                Hold::Maintenance,
+                MetaRequest::EndMaintenance {
+                    vol,
+                    node: on,
+                    epoch: 8,
                 },
                 9,
                 Hold::Unheld,

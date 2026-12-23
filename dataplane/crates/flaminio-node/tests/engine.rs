@@ -4755,7 +4755,7 @@ fn a_maintenance_target_moves_a_copy_then_ends() {
     assert_eq!(epoch, 4);
     let normal = flaminio_net::handoff::Purpose::Normal;
     let proof = key
-        .verify_handoff(&capability, &handoff, &NONCE, normal)
+        .verify_handoff(&capability.0, &handoff.0, &NONCE, normal)
         .unwrap();
     c.inputs
         .send(Input::Attach {

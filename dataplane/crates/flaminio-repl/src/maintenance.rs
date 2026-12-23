@@ -73,7 +73,10 @@ pub struct Maintainer<K> {
     node: NodeId,
     limit: usize,
     volumes: BTreeMap<K, State>,
-    /// The rest of the last listing, in order.
+    /// When each volume last took a place, as a count of the places given.
+    tried: BTreeMap<K, u64>,
+    attempts: u64,
+    /// The rest of the last listing: those tried least recently first, then by name.
     waiting: VecDeque<(K, Epoch)>,
     ended: BTreeMap<K, Ended>,
     busy: BTreeSet<K>,
@@ -87,6 +90,8 @@ impl<K: Ord + Clone> Maintainer<K> {
             node,
             limit,
             volumes: BTreeMap::new(),
+            tried: BTreeMap::new(),
+            attempts: 0,
             waiting: VecDeque::new(),
             ended: BTreeMap::new(),
             busy: BTreeSet::new(),
@@ -101,6 +106,12 @@ impl<K: Ord + Clone> Maintainer<K> {
     /// The places taken under the limit.
     pub fn places(&self) -> usize {
         self.volumes.len()
+    }
+
+    /// Which hold of a place the volume has now, never 0. An answer to a call made under another
+    /// must not be reported.
+    pub fn attempt(&self, vol: &K) -> Option<u64> {
+        self.volumes.get(vol).and(self.tried.get(vol).copied())
     }
 
     /// A failed start keeps the volume from another.
@@ -130,6 +141,8 @@ impl<K: Ord + Clone> Maintainer<K> {
         self.ended.retain(|vol, ended| {
             ended.not_before.is_some_and(|t| now < t) || listed.get(vol) == Some(&ended.epoch)
         });
+        self.tried
+            .retain(|vol, _| listed.contains_key(vol) || self.volumes.contains_key(vol));
         for (vol, state) in &self.volumes {
             if matches!(state, State::Running { .. }) {
                 self.out.push(Output::Get(vol.clone()));
@@ -144,11 +157,13 @@ impl<K: Ord + Clone> Maintainer<K> {
                 self.waiting.push_back((vol.clone(), epoch));
             }
         }
+        let tried = &self.tried;
+        (self.waiting.make_contiguous()).sort_by_key(|(vol, _)| tried.get(vol).copied());
         self.fill(now);
     }
 
     /// The volume as the metadata service has it; `None` only if there is no such volume. A call
-    /// that failed is not reported.
+    /// that failed is for [`Maintainer::on_failed`].
     pub fn on_view(&mut self, now: Time, vol: K, view: Option<&VolumeMeta>) {
         match self.volumes.get(&vol) {
             Some(&State::Running { epoch }) => {
@@ -174,6 +189,22 @@ impl<K: Ord + Clone> Maintainer<K> {
                 self.fill(now);
             }
             Some(State::Starting { .. }) | None => {}
+        }
+    }
+
+    /// A read or a start failed. Its place is free at once, and the volume waits for the next
+    /// listing, behind the others. A running target is read again then.
+    pub fn on_failed(&mut self, now: Time, vol: &K) {
+        if let Some(State::Reading { .. } | State::Starting { .. }) = self.volumes.get(vol) {
+            self.volumes.remove(vol);
+            self.fill(now);
+        }
+    }
+
+    /// A part of the volume's read came, and the next is asked for.
+    pub fn on_page(&mut self, now: Time, vol: &K) {
+        if let Some(State::Reading { since, .. }) = self.volumes.get_mut(vol) {
+            *since = now;
         }
     }
 
@@ -220,6 +251,8 @@ impl<K: Ord + Clone> Maintainer<K> {
             if self.busy.contains(&vol) {
                 continue;
             }
+            self.attempts += 1;
+            self.tried.insert(vol.clone(), self.attempts);
             self.volumes
                 .insert(vol.clone(), State::Reading { epoch, since: now });
             self.out.push(Output::Get(vol));
@@ -433,6 +466,87 @@ mod tests {
         m.on_ended(0, "b", 2, End::StartFailed);
         m.on_list(0, &[("b", 1)]);
         assert_eq!(m.take_output(), [Output::Get("a")]);
+    }
+
+    /// Volumes whose calls always fail sort first and fill the limit: the healthy one starts all
+    /// the same, and every volume keeps getting its turn, at most once a listing.
+    #[test]
+    fn failing_volumes_do_not_keep_the_places() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Fails {
+            Read,
+            Start,
+            Unanswered,
+        }
+        // An unanswered call is given up at the third listing.
+        for (fails, by) in [
+            (Fails::Read, 0),
+            (Fails::Start, 0),
+            (Fails::Unanswered, CALL_LIMIT),
+        ] {
+            let mut m = new(2);
+            let mut started = None;
+            let mut tries = BTreeMap::new();
+            for now in (0..24).map(|n| n * 5 * SEC) {
+                let mut tried = BTreeSet::new();
+                m.on_list(now, &[("a", 1), ("b", 1), ("c", 1), ("z", 1)]);
+                loop {
+                    let out = m.take_output();
+                    if out.is_empty() {
+                        break;
+                    }
+                    for o in out {
+                        match o {
+                            Output::Get("z") => m.on_view(now, "z", Some(&at(1, true))),
+                            Output::StartMaintenance("z") => m.on_started("z", &at(2, true)),
+                            Output::Start { vol: "z", .. } => started = Some(now),
+                            Output::Get(vol) => {
+                                assert!(tried.insert(vol), "{fails:?}: {vol} twice at {now}");
+                                *tries.entry(vol).or_insert(0) += 1;
+                                match fails {
+                                    Fails::Read => m.on_failed(now, &vol),
+                                    Fails::Start => m.on_view(now, vol, Some(&at(1, true))),
+                                    Fails::Unanswered => {}
+                                }
+                            }
+                            Output::StartMaintenance(vol) => m.on_failed(now, &vol),
+                            o => panic!("{fails:?}: {o:?}"),
+                        }
+                    }
+                }
+            }
+            assert_eq!(started, Some(by), "{fails:?}");
+            assert!(
+                tries.len() == 3 && tries.values().all(|&n| n >= 3),
+                "{tries:?}"
+            );
+            m.on_list(200 * SEC, &[]);
+            assert_eq!(Vec::from_iter(m.tried.keys()), [&"z"], "{fails:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_call_of_a_running_target_changes_nothing() {
+        let mut m = new(1);
+        run(&mut m, 0, "a");
+        m.on_failed(0, &"a");
+        assert_eq!((m.places(), m.take_output()), (1, vec![]));
+    }
+
+    /// Each part of a long read has the call limit, and a read given up is another attempt.
+    #[test]
+    fn a_read_in_pages_keeps_its_place_while_they_come() {
+        let mut m = new(1);
+        m.on_list(0, &[("a", 1), ("b", 1)]);
+        let first = m.attempt(&"a");
+        assert!(first.is_some());
+        m.on_page(CALL_LIMIT - 1, &"a");
+        m.on_list(CALL_LIMIT, &[("a", 1)]);
+        assert_eq!(m.attempt(&"a"), first);
+        m.on_list(2 * CALL_LIMIT, &[("a", 1)]);
+        assert!(m.attempt(&"a") > first);
+        m.on_failed(2 * CALL_LIMIT, &"a");
+        assert_eq!(m.attempt(&"a"), None);
     }
 
     #[test]

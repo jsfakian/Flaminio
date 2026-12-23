@@ -820,7 +820,9 @@ design's mechanics name code that changed since, these win over its text:
 13. **An unhold that fails keeps the unpublish failing,** so Kubernetes retries it and none is lost (S19), a
    quarantined volume's included: it cannot attach elsewhere until it is repaired either. `applied=false` and
    `NotFound` are successes.
-14. **The `Maintainer`'s bookkeeping** (unit 3). A `Get` or a start without an answer keeps its place for 10 s. An
+14. **The `Maintainer`'s bookkeeping** (unit 3). A `Get` or a start without an answer keeps its place for 10 s, a
+   read in pages for 10 s from its last page (each page must bring rows, and no more than the volume has). One that
+   fails frees it at once (item 24). An
    end is sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted
    volume. A back-off volume is still read, so a record without work is ended.
 

@@ -1056,6 +1056,16 @@ fn scenarios_of_holds_and_maintenance_catch_each_bug() {
             over_held,
         ),
         (
+            // The client that came in between has gone again.
+            held(|b| b.start_ignores_hold = true),
+            [
+                then(2 * SEC + 2_200, Publish(2)),
+                vec![(2 * SEC + 2_300, Unhold(2))],
+            ]
+            .concat(),
+            "not its maintenance",
+        ),
+        (
             held(|b| b.unhold_any_node = true),
             vec![(0, Attach(0)), (SEC, Unhold(1))],
             "hold lost",
@@ -1070,6 +1080,17 @@ fn scenarios_of_holds_and_maintenance_catch_each_bug() {
             held(|b| b.end_any_hold = true),
             then(2_100 * MS, Publish(2)),
             over_held,
+        ),
+        (
+            // Without work the first maintenance is ended, while the node is asked again.
+            held(|b| b.end_ignores_epoch = true),
+            vec![
+                (0, Attach(0)),
+                (1_500 * MS, Unhold(0)),
+                (1_500 * MS, AttachMaintenance(2)),
+                (2 * SEC + 2_200, AttachMaintenance(2)),
+            ],
+            "not its maintenance",
         ),
         (
             held(|b| b.restart_keeps_maintenance = true),
@@ -1208,6 +1229,7 @@ fn try_seed(bugs: Bugs, config: Configure, seed: u64, skipped: &mut Vec<u64>) ->
         "uncertainty budget exceeded",
         "invalid Fenced accepted",
         "maintenance over a held record",
+        "not its maintenance",
         "hold lost",
         "RunMark",
     ]
@@ -1640,9 +1662,9 @@ mutation!(
 );
 
 // The checks of the holds and of maintenance starts (docs/issues/17). First caught, from seed 0 on
-// 2026-12-23: maintenance over held at 0, start over held at 502, unhold for another node at 1,
-// publish keeping unheld at 7, end over held at 18, restart keeping maintenance at 18, without the
-// run mark at 0.
+// 2026-12-23: maintenance over held at 0, start over held at 502 and over unheld at 1889,
+// unhold for another node at 1, publish keeping unheld at 7, end over held at 18 and at another
+// epoch at 351, restart keeping maintenance at 18, without the run mark at 0.
 mutation!(
     catches_maintenance_over_held,
     held(|b| b.maintenance_ignores_held = true),
@@ -1656,6 +1678,13 @@ mutation!(
     20_000,
     Config::maintenance,
     "maintenance over a held record"
+);
+mutation!(
+    catches_start_over_unheld,
+    held(|b| b.start_ignores_hold = true),
+    20_000,
+    Config::maintenance,
+    "not its maintenance"
 );
 mutation!(
     catches_unhold_for_another_node,
@@ -1677,6 +1706,13 @@ mutation!(
     20_000,
     Config::maintenance,
     "maintenance over a held record"
+);
+mutation!(
+    catches_end_at_another_epoch,
+    held(|b| b.end_ignores_epoch = true),
+    20_000,
+    Config::maintenance,
+    "not its maintenance"
 );
 mutation!(
     catches_restart_keeping_maintenance,

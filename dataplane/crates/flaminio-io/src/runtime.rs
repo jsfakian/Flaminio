@@ -1214,8 +1214,8 @@ impl<D: BlockDevice> Node<D> {
                 self.runtime.maintain(Start {
                     volume,
                     epoch,
-                    token,
-                    handoff,
+                    token: token.0,
+                    handoff: handoff.0,
                 });
             } else {
                 rest.push(output);

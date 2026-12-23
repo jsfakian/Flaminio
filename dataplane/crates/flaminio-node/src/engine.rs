@@ -567,8 +567,8 @@ pub enum Output {
     Maintain {
         volume: String,
         epoch: u64,
-        token: Vec<u8>,
-        handoff: Vec<u8>,
+        token: Secret,
+        handoff: Secret,
     },
     /// A piece of a direct read to read from the local store (see [`LocalRead`]).
     LocalRead(LocalRead),
@@ -581,6 +581,16 @@ pub enum Output {
         at: usize,
         data: Bytes,
     },
+}
+
+/// A signed credential, which no log or panic message may show.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub Vec<u8>);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Secret").finish_non_exhaustive()
+    }
 }
 
 // Equality compares observable results; a permit is an uncloneable delivery capability,
@@ -1020,6 +1030,15 @@ fn apply_page(
     if r.header_revision == 0 || r.replica_gate_revision == 0 {
         return Err("paged volume page has no committed revisions".into());
     }
+    if r.chunks.is_empty() && !r.complete {
+        return Err("paged volume page is incomplete and has no rows".into());
+    }
+    let h = &page.header;
+    let shape = geometry::validate(h.size_bytes, h.chunk_bytes, h.replicas, h.min_isr)
+        .map_err(|e| format!("unsupported volume geometry: {e}"))?;
+    if r.chunks.len() > shape.chunks as usize - page.chunks.len() {
+        return Err("paged volume has more rows than its geometry".into());
+    }
     for row in r.chunks {
         if row.index as usize != page.chunks.len() {
             return Err("paged volume page is not contiguous".into());
@@ -1368,13 +1387,15 @@ enum MetaWait {
         chunks: Vec<u32>,
     },
     ListMaintenance,
-    /// The [`Maintainer`]'s read of a volume, and what its pages gave so far.
+    /// The [`Maintainer`]'s read of a volume, for its attempt, and what its pages gave so far.
     MaintenanceView {
         volume: String,
+        attempt: u64,
         page: Option<Box<PageAssembly>>,
     },
     StartMaintenance {
         volume: String,
+        attempt: u64,
     },
     EndMaintenance {
         volume: String,
@@ -3894,10 +3915,18 @@ impl<D: BlockDevice> Engine<D> {
                 self.drain(now, &volume);
             }
             MetaWait::ListMaintenance => self.on_maintenance_list(answer),
-            MetaWait::MaintenanceView { volume, page } => {
+            // The answer to a call that was given up: its place is another's now.
+            MetaWait::MaintenanceView {
+                volume, attempt, ..
+            }
+            | MetaWait::StartMaintenance { volume, attempt }
+                if self.maintainer.attempt(&volume) != Some(attempt) => {}
+            MetaWait::MaintenanceView { volume, page, .. } => {
                 self.on_maintenance_view(volume, page, answer)
             }
-            MetaWait::StartMaintenance { volume } => self.on_maintenance_started(volume, answer),
+            MetaWait::StartMaintenance { volume, .. } => {
+                self.on_maintenance_started(volume, answer)
+            }
             MetaWait::EndMaintenance { volume } => {
                 if let Answer::Failed { code, message } = answer {
                     eprintln!(
@@ -4072,6 +4101,8 @@ impl<D: BlockDevice> Engine<D> {
         }
         let claims = a.proof.claims();
         match (a.kind, hold(&v) == Hold::Maintenance) {
+            // The token of a maintenance that ended passes too: accepted (docs/issues/17,
+            // decisions, item 25).
             (Kind::Client, false) => a.authority.admit(&v, claims.first_epoch)?,
             // Whatever its use is: a maintenance target serves no client.
             (Kind::Maintenance, true) => {
@@ -4690,16 +4721,16 @@ impl<D: BlockDevice> Engine<D> {
     }
 
     /// No maintenance target of the volume can start: it has a target or an attach here, or is
-    /// being deleted.
+    /// being deleted, or the store has failed.
     fn occupied(&self, volume: &str) -> bool {
-        self.targets.contains_key(volume)
+        self.service.store().is_poisoned()
+            || self.targets.contains_key(volume)
             || self.attaching.contains_key(volume)
             || self.prepared.contains_key(volume)
             || self.pending_delete.contains(volume)
     }
 
-    /// Only a volume that does not exist is reported as such: a failed call is not reported, and
-    /// the next listing asks again.
+    /// Only a volume that does not exist is reported as such: any other failure is a failed call.
     fn on_maintenance_view(
         &mut self,
         volume: String,
@@ -4709,7 +4740,7 @@ impl<D: BlockDevice> Engine<D> {
         let record = match (answer, page) {
             (Answer::GetVolume(r), None) => match r.volume {
                 Some(v) => Some(v),
-                None => return,
+                None => return self.maintenance_call_failed(volume, "no volume in the answer"),
             },
             (Answer::ReadIdentityVolumePage(r), Some(mut page)) => {
                 if page.chunks.is_empty()
@@ -4722,10 +4753,7 @@ impl<D: BlockDevice> Engine<D> {
                 match apply_page(&mut page, r) {
                     Ok(true) => Some(page.header),
                     Ok(false) => return self.read_maintenance_page(volume, page),
-                    Err(why) => {
-                        eprintln!("flaminio-node: {volume}: maintenance: {why}");
-                        return;
-                    }
+                    Err(why) => return self.maintenance_call_failed(volume, &why),
                 }
             }
             (
@@ -4751,16 +4779,14 @@ impl<D: BlockDevice> Engine<D> {
                 return self.read_maintenance_page(volume, page);
             }
             (Answer::Failed { code, message }, _) => {
-                eprintln!("flaminio-node: {volume}: maintenance: {code:?}: {message}");
-                return;
+                return self.maintenance_call_failed(volume, &format!("{code:?}: {message}"));
             }
-            _ => return,
+            _ => return self.maintenance_call_failed(volume, "unexpected answer"),
         };
         if let Some(v) = &record
             && let Err(why) = validate_volume(&volume, v)
         {
-            eprintln!("flaminio-node: {volume}: maintenance: {why}");
-            return;
+            return self.maintenance_call_failed(volume, &why);
         }
         let Some(sample) = self.sample() else {
             return;
@@ -4772,7 +4798,22 @@ impl<D: BlockDevice> Engine<D> {
         self.drive_maintenance(None);
     }
 
+    /// A read or a start failed: the [`Maintainer`] gives its place to the next volume.
+    fn maintenance_call_failed(&mut self, volume: String, why: &str) {
+        eprintln!("flaminio-node: {volume}: maintenance: {why}");
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        self.maintainer.on_failed(sample.elapsed_us(), &volume);
+        self.drive_maintenance(None);
+    }
+
     fn read_maintenance_page(&mut self, volume: String, page: Box<PageAssembly>) {
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        self.maintainer.on_page(sample.elapsed_us(), &volume);
+        let attempt = self.maintainer.attempt(&volume).unwrap_or(0);
         self.meta_call(
             Call::ReadIdentityVolumePage(page_request(
                 &volume,
@@ -4784,6 +4825,7 @@ impl<D: BlockDevice> Engine<D> {
             )),
             MetaWait::MaintenanceView {
                 volume,
+                attempt,
                 page: Some(page),
             },
         );
@@ -4794,16 +4836,16 @@ impl<D: BlockDevice> Engine<D> {
         match answer {
             Answer::StartMaintenance(r) => {
                 let Some(v) = r.volume.filter(|v| v.id == volume) else {
-                    return;
+                    return self.maintenance_call_failed(volume, "started another volume");
                 };
                 self.maintainer
                     .on_started(volume, &maintenance_view(&self.cfg.node, &v));
                 self.drive_maintenance(Some((r.token, r.target_handoff)));
             }
             Answer::Failed { code, message } => {
-                eprintln!("flaminio-node: {volume}: starting maintenance: {code:?}: {message}");
+                self.maintenance_call_failed(volume, &format!("start: {code:?}: {message}"));
             }
-            _ => {}
+            _ => self.maintenance_call_failed(volume, "unexpected answer to a start"),
         }
     }
 
@@ -4815,7 +4857,11 @@ impl<D: BlockDevice> Engine<D> {
             match o {
                 MOut::Get(volume) => self.meta_call(
                     Call::GetVolume(pb::GetVolumeRequest { id: volume.clone() }),
-                    MetaWait::MaintenanceView { volume, page: None },
+                    MetaWait::MaintenanceView {
+                        attempt: self.maintainer.attempt(&volume).unwrap_or(0),
+                        volume,
+                        page: None,
+                    },
                 ),
                 MOut::StartMaintenance(volume) => self.meta_call(
                     Call::StartMaintenance(pb::StartMaintenanceRequest {
@@ -4823,7 +4869,10 @@ impl<D: BlockDevice> Engine<D> {
                         node,
                         target_nonce: self.nonce.to_vec(),
                     }),
-                    MetaWait::StartMaintenance { volume },
+                    MetaWait::StartMaintenance {
+                        attempt: self.maintainer.attempt(&volume).unwrap_or(0),
+                        volume,
+                    },
                 ),
                 MOut::EndMaintenance(volume, epoch) => self.meta_call(
                     Call::EndMaintenance(pb::EndMaintenanceRequest {
@@ -4838,8 +4887,8 @@ impl<D: BlockDevice> Engine<D> {
                     self.out.push(Output::Maintain {
                         volume: vol,
                         epoch: view.epoch,
-                        token,
-                        handoff,
+                        token: Secret(token),
+                        handoff: Secret(handoff),
                     });
                 }
                 // Given again at the next view, if its target does not run yet, or still has a
@@ -9102,7 +9151,17 @@ mod metadata_tests {
     #[test]
     fn pages_that_do_not_make_one_view_fail_the_attach() {
         type Change = fn(&mut pb::ReadIdentityVolumePageResponse);
-        let cases: [(&str, Change); 9] = [
+        let cases: [(&str, Change); 11] = [
+            ("no progress", |p| {
+                p.chunks.clear();
+                (p.next_chunk, p.complete) = (1, false);
+            }),
+            ("too many rows", |p| {
+                let mut row = p.chunks[0].clone();
+                row.index = 2;
+                p.chunks.push(row);
+                (p.next_chunk, p.complete) = (3, false);
+            }),
             ("header", |p| p.header_revision += 1),
             ("gate", |p| p.replica_gate_revision += 1),
             ("epoch", |p| p.header.as_mut().unwrap().first_epoch = 1),
@@ -9191,6 +9250,32 @@ mod metadata_tests {
         let second = page_of(&f, 1);
         answer(&mut f, second);
         assert_eq!(versions(&f), [5, 5]);
+    }
+
+    #[test]
+    fn a_refresh_page_without_rows_or_with_too_many_is_dropped() {
+        for rows in [0, 3] {
+            let mut f = Fixture::new(1);
+            paged(&mut f);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            f.engine.meta = Box::new(RecMeta(calls.clone()));
+            f.answer(REFRESH, too_large());
+            pages_asked(&calls);
+            let mut page = page_of(&f, 0);
+            let row = page.chunks.remove(0);
+            page.chunks = (0..rows)
+                .map(|index| pb::IndexedChunk {
+                    index,
+                    ..row.clone()
+                })
+                .collect();
+            page.next_chunk = rows;
+            let id = wait_of(&f, |w| matches!(w, MetaWait::RefreshPage { .. }));
+            let answer = Answer::ReadIdentityVolumePage(page);
+            f.engine.on_meta(Instant::now(), id, answer);
+            assert!(f.engine.targets["v"].page.is_none(), "{rows}");
+            assert!(pages_asked(&calls).is_empty(), "{rows}");
+        }
     }
 
     /// Metadata that fails at any step of a Hello opens no session and keeps no slot or grant

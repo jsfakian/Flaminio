@@ -80,8 +80,8 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --id N               floor for monotone ublk ids (default: above all present/recorded ids)
       --max-volumes N      attached/starting/stopping devices, 1 to 16 (default 8). Each costs
                           depth × --io-buf per queue (64 MiB by default), virtual until touched
-      --max-maintenance N  maintenance targets at a time (default 2; 0: none): a drain's moves
-                          of volumes that no client holds, without a device
+      --max-maintenance N  maintenance targets at a time, 0 to 16 (default 2; 0: none): a drain's
+                          moves of volumes that no client holds, without a device
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
       --enroll-operation UUID
                            maintenance: observe the opened store for this enrollment and exit.
@@ -254,6 +254,9 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
     }
     if !(1..=16).contains(&c.max_volumes) {
         return Err("--max-volumes must be 1 to 16".into());
+    }
+    if c.max_maintenance > 16 {
+        return Err("--max-maintenance must be 0 to 16".into());
     }
     if c.id < -1 || c.id > 1048575 {
         return Err("--id must be -1 or 0 to 1048575".into());
@@ -635,7 +638,7 @@ mod tests {
     #[test]
     fn maintenance_limit_is_two_unless_given() {
         assert_eq!(parse(&args(&[])).unwrap().max_maintenance, 2);
-        for limit in [0, 1, 7] {
+        for limit in [0, 1, 16] {
             let c = parse(&args(&["--max-maintenance", &limit.to_string()])).unwrap();
             assert_eq!((c.max_maintenance, c.max_volumes), (limit, 8));
         }
@@ -643,6 +646,8 @@ mod tests {
             let e = parse(&args(&["--max-maintenance", limit])).err().unwrap();
             assert_eq!(e, "invalid --max-maintenance");
         }
+        let e = parse(&args(&["--max-maintenance", "17"])).err().unwrap();
+        assert_eq!(e, "--max-maintenance must be 0 to 16");
         assert!(parse(&args(&["--max-maintenance"])).is_err());
     }
 

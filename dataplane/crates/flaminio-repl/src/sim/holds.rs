@@ -18,7 +18,7 @@ impl Holds {
     }
 
     /// Whether an applied request may have been applied: maintenance never touches a client's
-    /// volume.
+    /// volume, a node starts only its own, and ends only that of the epoch it names.
     pub fn check(self, req: &MetaRequest) -> Result<(), String> {
         let maintains = matches!(
             req,
@@ -28,6 +28,18 @@ impl Holds {
         );
         if maintains && self.held() {
             return Err(format!("maintenance over a held record: {req:?}, {self:?}"));
+        }
+        let own = match *req {
+            MetaRequest::StartMaintenance { node, .. } => {
+                matches!(self, Holds::Maintenance(of, _) if of == node)
+            }
+            MetaRequest::EndMaintenance { node, epoch, .. } => {
+                self == Holds::Maintenance(node, epoch)
+            }
+            _ => true,
+        };
+        if !own {
+            return Err(format!("not its maintenance: {req:?}, {self:?}"));
         }
         Ok(())
     }

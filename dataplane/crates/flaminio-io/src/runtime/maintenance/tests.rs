@@ -5,6 +5,7 @@ use crate::control::ClockControl;
 use crate::test_support::{
     Fixture, NONCE, OP, b64, credentials, initialization_credentials, proof, rawurl, token_key,
 };
+use flaminio_node::engine::Secret;
 use flaminio_store::MemDevice;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -98,8 +99,8 @@ fn maintain(volume: &str, epoch: u64) -> Output {
     Output::Maintain {
         volume: volume.into(),
         epoch,
-        token,
-        handoff,
+        token: Secret(token),
+        handoff: Secret(handoff),
     }
 }
 
@@ -382,8 +383,8 @@ fn walk(w: &Arc<World>, steps: &'static [Step]) {
                 route(vec![Output::Maintain {
                     volume: "v".into(),
                     epoch: E,
-                    token,
-                    handoff,
+                    token: Secret(token),
+                    handoff: Secret(handoff),
                 }]);
                 w.main_thread();
             }
@@ -656,8 +657,8 @@ fn a_refused_start_is_reported_once_and_changes_nothing() {
             Output::Maintain {
                 volume: "v".into(),
                 epoch: E,
-                token,
-                handoff,
+                token: Secret(token),
+                handoff: Secret(handoff),
             }
         }),
         ("another epoch's token", Box::new(plain), {
@@ -665,8 +666,8 @@ fn a_refused_start_is_reported_once_and_changes_nothing() {
             Output::Maintain {
                 volume: "v".into(),
                 epoch: E,
-                token,
-                handoff,
+                token: Secret(token),
+                handoff: Secret(handoff),
             }
         }),
         (

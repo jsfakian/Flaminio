@@ -2,7 +2,7 @@
 //! service. The node's half is the registry's.
 
 use flaminio_metaclient::Code;
-use flaminio_repl::maintenance::BACK_OFF;
+use flaminio_repl::maintenance::{BACK_OFF, CALL_LIMIT};
 
 use super::*;
 
@@ -240,7 +240,7 @@ impl Node {
             else {
                 return true;
             };
-            let proof = verified(&(token.clone(), handoff.clone()));
+            let proof = verified(&(token.0.clone(), handoff.0.clone()));
             assert!(proof.matches_target(volume, "fl-a", *epoch));
             starts.push(proof);
             false
@@ -769,6 +769,12 @@ fn maintenance_generation_end() {
         // did not.
         n.maintained("v").epoch = 20;
         n.scan();
+        if n.f.engine.service.store().is_poisoned() {
+            n.f.clock.0.fetch_add(BACK_OFF, Ordering::Relaxed);
+            n.scan();
+            assert_eq!(n.count(is_start), 1, "{name}: a start without a store");
+            continue;
+        }
         assert_eq!(n.count(is_start), 1 + usize::from(ran), "{name}");
         if !ran {
             n.f.clock.0.fetch_add(BACK_OFF, Ordering::Relaxed);
@@ -1015,19 +1021,148 @@ fn a_failed_call_ends_and_starts_nothing() {
         assert!(n.runs() && n.out.is_empty() && n.ends().is_empty());
     }
 
-    // A start that fails, whether or not it took its epoch, is asked again once given up.
+    // A start that fails, whether or not it took its epoch, is asked again at the next listing.
     let mut n = Node::new(1);
     n.maintained("v");
     n.fail = |c| is_start(c).then_some(Code::Unavailable);
     n.scan();
     n.v().epoch = 8;
     n.fail = |_| None;
-    n.scan();
     assert_eq!((n.count(is_start), n.ends().len()), (1, 0));
-    let limit = flaminio_repl::maintenance::CALL_LIMIT;
-    n.f.clock.0.fetch_add(limit, Ordering::Relaxed);
     n.scan();
+    assert_eq!((n.count(is_start), n.ends().len()), (2, 0));
     assert_eq!(n.started().claims().epoch, 9);
+}
+
+/// Volumes whose calls fail, or get no answer, sort first and fill the limit.
+#[test]
+fn failing_volumes_do_not_keep_a_healthy_one_waiting() {
+    fn of_z(c: &Call) -> bool {
+        match c {
+            Call::GetVolume(r) => r.id == "z",
+            Call::StartMaintenance(r) => r.volume == "z",
+            _ => false,
+        }
+    }
+    type Fail = fn(&Call) -> Option<Code>;
+    let none: Fail = |_| None;
+    let get: Fail = |c| (is_get(c) && !of_z(c)).then_some(Code::DataLoss);
+    let start: Fail = |c| (is_start(c) && !of_z(c)).then_some(Code::Unavailable);
+    for (name, fail, held) in [
+        ("reads", get, false),
+        ("starts", start, false),
+        ("no answers", none, true),
+    ] {
+        let mut n = Node::new(2);
+        for id in ["a", "b", "c", "z"] {
+            n.maintained(id);
+        }
+        n.fail = fail;
+        if held {
+            n.hold = |c| is_get(c) && !of_z(c);
+            n.scan();
+            assert!(n.starts().is_empty());
+            n.f.clock.0.fetch_add(CALL_LIMIT, Ordering::Relaxed);
+        }
+        n.scan();
+        assert_eq!(n.started().claims().volume, "z", "{name}");
+        if held {
+            // The late answers: only the read of "c" still has its place.
+            n.release();
+            assert_eq!(n.started().claims().volume, "c");
+        }
+    }
+}
+
+/// Makes "v" a volume of two chunks that is read in pages of one.
+fn in_pages(n: &mut Node) {
+    let v = n.maintained("v");
+    (v.first_epoch, v.legacy_incarnation, v.paged_legacy) = (0, LID.to_vec(), true);
+    v.initialization.as_mut().unwrap().first_epoch = 0;
+}
+
+fn is_page(c: &Call) -> bool {
+    matches!(c, Call::ReadIdentityVolumePage(_))
+}
+
+#[test]
+fn a_page_of_a_read_given_up_asks_for_no_other() {
+    let mut n = Node::new(1);
+    in_pages(&mut n);
+    n.hold = is_page;
+    n.scan();
+    n.f.clock.0.fetch_add(CALL_LIMIT, Ordering::Relaxed);
+    n.scan();
+    assert_eq!((n.count(is_page), n.held.len()), (2, 2));
+    let (id, call) = n.held.remove(0);
+    n.answer(id, call);
+    n.serve();
+    assert_eq!(n.count(is_page), 2, "the first read went on");
+    // The second goes on, page by page, and starts the volume.
+    n.release();
+    assert_eq!((n.count(is_page), n.count(is_start)), (3, 1));
+    n.started();
+}
+
+#[test]
+fn a_page_without_rows_or_with_too_many_ends_the_read() {
+    for rows in [0, 3] {
+        let mut n = Node::new(1);
+        in_pages(&mut n);
+        n.hold = is_page;
+        n.scan();
+        let (id, _) = n.held.remove(0);
+        n.f.volume = n.v().clone();
+        let mut page = page_of(&n.f, 0);
+        let row = page.chunks.remove(0);
+        page.chunks = (0..rows)
+            .map(|index| pb::IndexedChunk {
+                index,
+                ..row.clone()
+            })
+            .collect();
+        page.next_chunk = rows;
+        n.step(Input::Meta {
+            id,
+            answer: Answer::ReadIdentityVolumePage(page),
+        });
+        n.serve();
+        assert_eq!((n.count(is_page), n.count(is_start)), (1, 0), "{rows}");
+        assert_eq!(n.f.engine.maintenance().places(), 0, "{rows}");
+    }
+}
+
+/// A node whose store has failed takes no epoch, whenever it failed.
+#[test]
+fn a_failed_store_starts_nothing() {
+    let mut n = Node::new(1);
+    n.maintained("v");
+    n.poison();
+    n.scan();
+    assert_eq!((n.count(is_list), n.count(is_start)), (1, 0));
+
+    let mut n = Node::new(1);
+    n.maintained("v");
+    n.hold = is_get;
+    n.scan();
+    n.poison();
+    n.release();
+    assert_eq!((n.count(is_get), n.count(is_start)), (1, 0));
+    assert_eq!(n.v().epoch, 7);
+}
+
+#[test]
+fn a_formatted_start_shows_no_credential() {
+    let o = Output::Maintain {
+        volume: "v".into(),
+        epoch: 8,
+        token: Secret(vec![171; 3]),
+        handoff: Secret(vec![205; 3]),
+    };
+    for text in [format!("{o:?}"), format!("{o:#?}")] {
+        assert!(text.contains("\"v\"") && text.contains('8'), "{text}");
+        assert!(!text.contains("171") && !text.contains("205"), "{text}");
+    }
 }
 
 /// S19: a metadata service that has no maintenance.
@@ -1126,9 +1261,7 @@ fn the_use_of_a_volume_does_not_matter() {
 #[test]
 fn a_paged_volume_is_maintained() {
     let mut n = Node::new(1);
-    let v = n.maintained("v");
-    (v.first_epoch, v.legacy_incarnation, v.paged_legacy) = (0, LID.to_vec(), true);
-    v.initialization.as_mut().unwrap().first_epoch = 0;
+    in_pages(&mut n);
     n.run();
     assert!(n.f.engine.targets["v"].paged);
     n.scan();
