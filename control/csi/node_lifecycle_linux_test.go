@@ -1229,3 +1229,63 @@ func TestOwnedStateFailureRecoversBeforeNextRPC(t *testing.T) {
 	}
 	wantCode(t, "recovered", h.stage(v), codes.OK)
 }
+
+// docs/issues/17, S1, S5: the node's own attaches need nothing after an unhold. Each takes a new
+// epoch and holds the volume again, whether or not a publish came first, and so does the private
+// initialization of a volume unheld before its first stage. An unstage between them is a detach.
+func TestOwnedStageAfterUnhold(t *testing.T) {
+	for _, republish := range []bool{false, true} {
+		for _, block := range []bool{false, true} {
+			h := newLifecycleHarness(t)
+			v := h.volume("pvc-1", block)
+			var last uint64
+			for round := range 3 {
+				wantCode(t, "controller unpublish", unpublishWith(h.ctrl, v.id, "a"), codes.OK)
+				if r, err := h.meta.GetVolume(h.ctx, v.id); err != nil || r.GetHeld() || r.GetTarget() != "a" {
+					t.Fatalf("after unpublish: held %v target %q %v", r.GetHeld(), r.GetTarget(), err)
+				}
+				if republish {
+					if _, err := publishWith(h.ctrl, v.id, "a", v.capability()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !republish && !block && round == 0 {
+					// No client holds it, so a late stage must not claim its first format.
+					wantCode(t, "first stage without a publish", h.stage(v), codes.FailedPrecondition)
+					if r, err := h.meta.GetVolume(h.ctx, v.id); err != nil || r.GetHeld() || h.kernel.formats != 0 {
+						t.Fatalf("after a refused stage: held %v, %d formats, %v", r.GetHeld(), h.kernel.formats, err)
+					}
+					if _, err := publishWith(h.ctrl, v.id, "a", v.capability()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantCode(t, "stage", h.stage(v), codes.OK)
+				r, err := h.meta.GetVolume(h.ctx, v.id)
+				rec, _ := h.owner(v.stage)
+				if err != nil || !r.GetHeld() || r.GetEpoch() <= last || rec.AuthorityEpoch != r.GetEpoch() {
+					t.Fatalf("republish %v block %v round %d: held %v epoch %d after %d, record %d, %v", republish, block, round, r.GetHeld(), r.GetEpoch(), last, rec.AuthorityEpoch, err)
+				}
+				last = r.GetEpoch()
+				wantCode(t, "unstage", h.unstage(v), codes.OK)
+			}
+			if !block && h.kernel.formats != 1 {
+				t.Fatalf("formatted %d times", h.kernel.formats)
+			}
+			h.checkNoLeakedPins()
+		}
+	}
+}
+
+// The data plane's refusals of an attach that waited for its maintenance target reach kubelet
+// with their codes, and the stage succeeds once that target has ended (S12).
+func TestOwnedStageWhileMaintenanceEnds(t *testing.T) {
+	h := newLifecycleHarness(t)
+	v := h.volume("pvc-b", true)
+	h.daemon.refuse = controlError(v.id + ": the maintenance target did not end within 30 s")
+	wantCode(t, "30 s passed", h.stage(v), codes.Unavailable)
+	h.daemon.refuse = controlError(v.id + ": the attach's time ran out waiting for the maintenance target to end")
+	wantCode(t, "its own time ran out", h.stage(v), codes.DeadlineExceeded)
+	h.daemon.refuse = nil
+	wantCode(t, "retry", h.stage(v), codes.OK)
+	h.checkNoLeakedPins()
+}

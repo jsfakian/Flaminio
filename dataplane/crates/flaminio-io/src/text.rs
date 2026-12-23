@@ -363,8 +363,14 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
     if names_volume && words.get(1).is_some_and(|v| !valid_volume(v)) {
         return Err(error("invalid volume name"));
     }
+    if let ["maintenance", "end", volume, ..] = words.as_slice()
+        && !valid_volume(volume)
+    {
+        return Err("invalid volume name".into());
+    }
     let valid = match words.as_slice() {
-        ["clock-status" | "attach-challenge" | "list" | "status"] => true,
+        ["clock-status" | "attach-challenge" | "list" | "status" | "maintenance"]
+        | ["maintenance", "end", _] => true,
         [
             "detach" | "delete" | "device-info" | "device-info-v2" | "status",
             _,

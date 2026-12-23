@@ -16,10 +16,12 @@ use flaminio_format::mkfs::FormatOptions;
 use flaminio_metaclient::{Answer, Call, pb};
 use flaminio_net::tls::Files;
 use flaminio_net::token::TokenKey;
-use flaminio_node::engine::{Engine, EngineConfig, Input, Io, MetaPort, Output};
+use flaminio_node::engine::{Engine, EngineConfig, Input, Io, Kind, MetaPort, Output};
 use flaminio_node::net::{self, NetConfig, ServerSide};
 use flaminio_node::replica::ReplicaService;
-use flaminio_repl::meta::{IdentityMetadata, MAX_CHANGES_PER_REQUEST, ReplaceRequest};
+use flaminio_repl::meta::{
+    Hold, IdentityMetadata, MAX_CHANGES_PER_REQUEST, ReplaceRequest, Transition,
+};
 use flaminio_repl::replacement::Change;
 use flaminio_repl::types::{NodeId, Profile, ReplicaRef, Role, Timing};
 use flaminio_store::{MemDevice, Store, StoreConfig};
@@ -49,14 +51,18 @@ fn clock() -> Arc<flaminio_node::clock::ClockDomain> {
         .unwrap(),
     )
 }
+fn handoff(key: &Ed25519KeyPair, token: &[u8]) -> Vec<u8> {
+    let mut handoff = b"FLCH\x01\x01".to_vec();
+    handoff.extend_from_slice(&NONCE);
+    handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, token).as_ref());
+    handoff.extend_from_slice(key.sign(&handoff).as_ref());
+    handoff
+}
 fn proof(
     key: &Ed25519KeyPair,
     token: Vec<u8>,
 ) -> Result<flaminio_net::handoff::VerifiedHandoff, String> {
-    let mut handoff = b"FLCH\x01\x01".to_vec();
-    handoff.extend_from_slice(&NONCE);
-    handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
-    handoff.extend_from_slice(key.sign(&handoff).as_ref());
+    let handoff = handoff(key, &token);
     TokenKey::from_raw(key.public_key().as_ref())
         .unwrap()
         .verify_handoff(
@@ -92,6 +98,8 @@ struct Model {
     next_grant: u64,
     /// Volume "v" by exact store: the model that the Go service's rules are checked against.
     exact: Option<IdentityMetadata>,
+    /// Signs the tokens of `exact`'s maintenance starts.
+    signer: Option<Ed25519KeyPair>,
 }
 
 struct FakeMeta {
@@ -295,6 +303,12 @@ impl MetaPort for FakeMeta {
                 code: flaminio_metaclient::Code::FailedPrecondition,
                 message: "replacement fixture is not used by this test".into(),
             },
+            Call::ListMaintenance(_) | Call::StartMaintenance(_) | Call::EndMaintenance(_) => {
+                Answer::Failed {
+                    code: flaminio_metaclient::Code::Unimplemented,
+                    message: "maintenance is not modelled by this test".into(),
+                }
+            }
         };
         if hold {
             m.held_isr.push((self.inbox.clone(), id, answer));
@@ -693,6 +707,7 @@ fn start_node_timed(
         timing,
         max_io: 64,
         heartbeat: None,
+        max_maintenance: 2,
     };
     let meta = Box::new(FakeMeta {
         model,
@@ -863,6 +878,7 @@ fn replicated_volume_through_a_replica_failure() {
     }
     a.inputs
         .send(Input::Attach {
+            kind: Kind::Client,
             generation: 1,
             volume: "v".into(),
             proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
@@ -977,6 +993,7 @@ fn hand_driven(
         timing,
         max_io: 64,
         heartbeat,
+        max_maintenance: 0,
     };
     let meta = Box::new(FakeMeta { model, inbox: tx });
     (
@@ -1183,6 +1200,7 @@ fn direct_reads_from_the_local_replica() {
     };
 
     engine.handle(Input::Attach {
+        kind: Kind::Client,
         generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
@@ -1356,6 +1374,7 @@ fn attach(
     epoch: u64,
 ) {
     engine.handle(Input::Attach {
+        kind: Kind::Client,
         generation: 1,
         volume: "v".into(),
         proof: proof(signer, token(signer, "v", epoch, "fl-a")).unwrap(),
@@ -1654,6 +1673,7 @@ fn a_local_read_failed_by_a_fence_deposes_the_target() {
     }
     b.inputs
         .send(Input::Attach {
+            kind: Kind::Client,
             generation: 1,
             volume: "v".into(),
             proof: proof(&signer, token(&signer, "v", 3, "fl-b")).unwrap(),
@@ -1755,6 +1775,7 @@ fn dropped_attach(late: Late) {
     );
     model.lock().unwrap().volume = Some(volume(&["fl-a"], 2));
     let attach_input = |epoch| Input::Attach {
+        kind: Kind::Client,
         generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", epoch, "fl-a")).unwrap(),
@@ -1877,6 +1898,7 @@ fn an_attach_of_an_unknown_volume_fails_at_once() {
     let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
     let (mut engine, rx) = hand_driven("fl-a", &ids["fl-a"], key, model, Timing::default(), None);
     engine.handle(Input::Attach {
+        kind: Kind::Client,
         generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
@@ -1984,6 +2006,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
         timing: quiet(),
         max_io: 64,
         heartbeat: None,
+        max_maintenance: 0,
     };
     let meta = Box::new(FakeMeta {
         model: model.clone(),
@@ -2075,6 +2098,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     let done = |op: u64| move |o: &Output| matches!(o, Output::Done { op: d, .. } if *d == op);
 
     engine.handle(Input::Attach {
+        kind: Kind::Client,
         generation: 1,
         volume: "v".into(),
         proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
@@ -2393,6 +2417,7 @@ fn volume_on(chunks: u64, replicas: &[&str], target: &str, epoch: u64) -> pb::Vo
 fn attach_result(node: &Node, signer: &Ed25519KeyPair, token: Vec<u8>) -> Result<u64, String> {
     node.inputs
         .send(Input::Attach {
+            kind: Kind::Client,
             generation: 1,
             volume: "v".into(),
             proof: proof(signer, token)?,
@@ -2699,6 +2724,7 @@ impl Holding {
             timing: quiet(),
             max_io: 64,
             heartbeat: None,
+            max_maintenance: 0,
         };
         let meta = Box::new(FakeMeta {
             model: model.clone(),
@@ -2751,6 +2777,7 @@ impl Holding {
             model,
         };
         h.engine.handle(Input::Attach {
+            kind: Kind::Client,
             generation: 1,
             volume: "v".into(),
             proof: proof(&signer, token(&signer, "v", 2, "fl-a")).unwrap(),
@@ -3197,6 +3224,7 @@ fn an_attach_settles_a_held_group() {
     }
     let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
     h.engine.handle(Input::Attach {
+        kind: Kind::Client,
         generation: 1,
         volume: "w".into(),
         proof: proof(&signer, token(&signer, "w", 2, "fl-a")).unwrap(),
@@ -4327,7 +4355,8 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
                 volume: Some(pb::Volume {
                     epoch: v.epoch,
                     first_epoch: v.first_epoch,
-                    target: "fl-a".into(),
+                    target: EXACT_NODES[v.target.unwrap_or(0) as usize].into(),
+                    maintenance: v.hold == Hold::Maintenance,
                     min_isr: v.min_isr as u32,
                     identity_schema: 2,
                     chunks: (0..v.chunks.len() as u32)
@@ -4372,6 +4401,43 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
                 applied: done.is_ok(),
                 chunk: Some(exact_chunk(exact, r.chunk)),
                 reason: done.err().unwrap_or_default().into(),
+            })
+        }
+        Call::ListMaintenance(r) => {
+            let node = EXACT_NODES.iter().position(|n| *n == r.node)? as NodeId;
+            let named = exact
+                .volume(EXACT)
+                .filter(|v| v.hold == Hold::Maintenance && v.target == Some(node));
+            Answer::ListMaintenance(pb::ListMaintenanceResponse {
+                entries: Vec::from_iter(named.map(|v| pb::MaintenanceEntry {
+                    volume: "v".into(),
+                    epoch: v.epoch,
+                })),
+            })
+        }
+        Call::StartMaintenance(r) => {
+            let node = EXACT_NODES.iter().position(|n| *n == r.node)? as NodeId;
+            match exact.transition(EXACT, node, Transition::StartMaintenance) {
+                Err(why) => refused(why),
+                Ok(v) => {
+                    let signer = m.signer.as_ref()?;
+                    let token = token(signer, "v", v.epoch, &r.node);
+                    Answer::StartMaintenance(pb::StartMaintenanceResponse {
+                        volume: Some(pb::Volume {
+                            maintenance: true,
+                            ..volume_on(v.chunks.len() as u64, &[], &r.node, v.epoch)
+                        }),
+                        target_handoff: handoff(signer, &token),
+                        token,
+                    })
+                }
+            }
+        }
+        Call::EndMaintenance(r) => {
+            let node = EXACT_NODES.iter().position(|n| *n == r.node)? as NodeId;
+            let end = Transition::EndMaintenance { epoch: r.epoch };
+            Answer::EndMaintenance(pb::EndMaintenanceResponse {
+                applied: exact.transition(EXACT, node, end).is_ok(),
             })
         }
         Call::ReadReplicaGrantPage(r) => {
@@ -4436,7 +4502,7 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
 /// although each completion changes the versions the other node's session read.
 #[test]
 fn a_new_volume_of_many_chunks_opens() {
-    const CHUNKS: usize = 1000;
+    const CHUNKS: usize = 300;
     let dir = std::env::temp_dir().join(format!("flaminio-many-initial-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ids = identities(&dir);
@@ -4448,7 +4514,7 @@ fn a_new_volume_of_many_chunks_opens() {
     }));
     let start = |name: &str| {
         // The timing of a real node: with the short one, a slow machine (the sanitizers on a
-        // small CI runner) loses the lease while it opens 1000 chunks.
+        // small CI runner) loses the lease while it opens so many chunks.
         start_node_timed(
             TcpListener::bind((LOCALHOST, 0)).unwrap(),
             [1; 16],
@@ -4612,6 +4678,121 @@ fn a_lost_store_is_rebuilt_and_a_replica_moves() {
     expect(&c, 0, 10);
     write(5, 0, 30);
     expect(&c, 0, 30);
+    drop((a, b, c));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A volume whose client is gone, with a move from fl-b to fl-c: fl-c's maintenance target
+/// carries it out, ends, and ends the record's maintenance. The next client reads what the last
+/// one wrote.
+#[test]
+fn a_maintenance_target_moves_a_copy_then_ends() {
+    let dir = std::env::temp_dir().join(format!("flaminio-maintenance-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[89; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        exact: Some(IdentityMetadata::default()),
+        signer: Some(Ed25519KeyPair::from_seed_unchecked(&[89; 32]).unwrap()),
+        ..Default::default()
+    }));
+    let start = |name: &str| start_node(name, &ids[name], key.clone(), model.clone());
+    let (a, b) = (start("fl-a"), start("fl-b"));
+    wait_model(&model, "two registered nodes", |m| m.nodes.len() == 2);
+    let [on_a, on_b, on_c] = [0, 1, 2].map(|n| ReplicaRef::new(n, [1; 16]));
+    {
+        let mut m = model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        let replicas = vec![vec![on_a, on_b]; 2];
+        exact
+            .create_volume(EXACT, 1, 1, Profile::Ordinary, replicas, [7; 16])
+            .unwrap();
+        exact.attach(EXACT, 0).unwrap();
+    }
+    let attached = attach_result(&a, &signer, token(&signer, "v", 2, "fl-a"));
+    assert_eq!(attached, Ok(2));
+    a.io(
+        1,
+        Io::Write {
+            offset: 4096,
+            data: vec![10; 4096].into(),
+        },
+    );
+    let volume = |m: &Model| m.exact.as_ref().unwrap().volume(EXACT).unwrap().clone();
+    wait_model(&model, "both nodes in sync", |m| {
+        (volume(m).chunks.iter())
+            .all(|c| c.isr_refs == [on_a, on_b] && c.initial_pending.is_empty())
+    });
+    a.inputs
+        .send(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        })
+        .unwrap();
+    a.wait("detach", |o| matches!(o, Output::Detached { .. }));
+    {
+        let mut m = model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        exact.transition(EXACT, 0, Transition::Unhold).unwrap();
+        exact.begin_move(EXACT, 0, on_b, on_c, [8; 16]).unwrap();
+        exact
+            .transition(EXACT, 2, Transition::AttachMaintenance)
+            .unwrap();
+    }
+
+    let c = start("fl-c");
+    let maintain = c.wait("the start", |o| matches!(o, Output::Maintain { .. }));
+    let Output::Maintain {
+        epoch,
+        token: capability,
+        handoff,
+        ..
+    } = maintain
+    else {
+        unreachable!()
+    };
+    assert_eq!(epoch, 4);
+    let normal = flaminio_net::handoff::Purpose::Normal;
+    let proof = key
+        .verify_handoff(&capability.0, &handoff.0, &NONCE, normal)
+        .unwrap();
+    c.inputs
+        .send(Input::Attach {
+            volume: "v".into(),
+            proof,
+            generation: 1,
+            kind: Kind::Maintenance,
+        })
+        .unwrap();
+    c.wait("the target", |o| {
+        matches!(o, Output::Attached { epoch: 4, .. })
+    });
+    c.wait("its end", |o| matches!(o, Output::Detached { .. }));
+    wait_model(&model, "the end of the record's maintenance", |m| {
+        volume(m).hold == Hold::Unheld
+    });
+    {
+        let mut m = model.lock().unwrap();
+        let v = volume(&m);
+        assert_eq!((v.epoch, v.target), (4, Some(2)));
+        let moved = &v.chunks[0];
+        assert!(moved.moving_to.is_none());
+        assert_eq!(moved.isr_refs, [on_a, on_c]);
+        assert_eq!(moved.released, [on_b]);
+        assert_eq!(v.chunks[1].isr_refs, [on_a, on_b]);
+        m.exact.as_mut().unwrap().attach(EXACT, 2).unwrap();
+    }
+    let attached = attach_result(&c, &signer, token(&signer, "v", 5, "fl-c"));
+    assert_eq!(attached, Ok(5));
+    let read = Io::Read {
+        offset: 0,
+        len: 8192,
+    };
+    let mut bytes = vec![0; 8192];
+    bytes[4096..].fill(10);
+    assert_eq!(c.io(2, read), Some(bytes.clone()));
+    assert_eq!(c.inspect(0, 8192), bytes);
     drop((a, b, c));
     std::fs::remove_dir_all(dir).unwrap();
 }

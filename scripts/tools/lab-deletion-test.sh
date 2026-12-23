@@ -21,7 +21,7 @@ extract() {
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
         on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
 }
-for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed volume_nodes volume_step detach_all detached_everywhere delete_volume cmd_vol_confirm \
+for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed release_lab_volume volume_nodes volume_step detach_all detached_everywhere delete_volume cmd_vol_confirm \
     delete_wbench write_volume write_start write_restore write_reset write_whole; do
     # shellcheck source=/dev/null
     source <(extract "$f")
@@ -131,6 +131,12 @@ metactl() {
                 return 1
             }
             cat "$w/meta/$2"
+            ;;
+        unhold)
+            [[ ! -e $w/unhold-err ]] || {
+                cat "$w/unhold-err" >&2
+                return 1
+            }
             ;;
         volumes) jq -R . "$w/volumes" | jq -sc '{ids: .}' ;;
         tombstones)
@@ -565,12 +571,24 @@ id" ""; do
 done
 # vol detach says what it found.
 run "vol detach" 0 'echo vol1 >"$w/attached/fl-b"; cmd_vol detach b'
+[[ $(tail -1 "$w/calls") == "metactl unhold vol1 fl-b" ]] || { echo "FAIL: $what: no unhold after the detach"; failed=1; }
 run "vol detach, not attached" 0 'cmd_vol detach b'
+called "metactl unhold vol1 fl-b"
+run "vol detach, a failed unhold" 1 'echo "rpc error: code = Unimplemented desc = x" >"$w/unhold-err"; cmd_vol detach b'
+said "still held"
+run "vol detach, the volume is deleted" 0 'echo "rpc error: code = NotFound desc = x" >"$w/unhold-err"; cmd_vol detach b'
 run "vol detach, node not running" 1 'touch "$w/down/fl-b"; cmd_vol detach b'
 said "fl-b: not running"
+called "metactl unhold" no
 run "vol detach, an error" 1 'touch "$w/detach-fails/fl-b"; cmd_vol detach b'
 said "fl-b: exit 1"
+called "metactl unhold" no
 run "vol detach, lost" 255 'touch "$w/lost/fl-b"; cmd_vol detach b'
+# The test volume lets go before a CSI test or a benchmark: unheld where its node answered.
+run "release_lab_volume" 0 'touch "$w/down/fl-b"; release_lab_volume'
+called "metactl unhold vol1 fl-a"
+called "metactl unhold vol1 fl-b" no
+run "release_lab_volume, a failed unhold" 0 'echo x >"$w/unhold-err"; release_lab_volume'
 
 # Ids that are not ids go nowhere.
 for vol in "v;id" "v x" "" "-v" "$(printf "v%.0s" $(seq 129))"; do

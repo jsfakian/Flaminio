@@ -2108,6 +2108,7 @@ func TestAttachResponsePinnedToCommitRevision(t *testing.T) {
 						want := proto.Clone(old).(*metav1.Volume)
 						want.Epoch++
 						want.Target = "a"
+						want.Held = true
 						want.Initialization.State = metav1.InitializationPhase_INITIALIZATION_PHASE_SEALED_RAW
 						want.Initialization.EffectiveProfile = metav1.UseProfile_USE_PROFILE_RAW
 						claims, verifyErr := captoken.Verify(pub, r.Token)

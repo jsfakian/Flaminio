@@ -1,12 +1,15 @@
 //! Test vectors for the membership of a chunk by exact store (docs/issues/90).
 //!
 //! Drives [`IdentityMetadata`], which the simulator runs the data plane against, through random
-//! ISR changes, moves, replacements, store losses and confirmed releases, valid and not, and
+//! attach transitions, ISR changes, moves, replacements, store losses and confirmed releases, valid and not, and
 //! prints one JSON object per line: the request, whether it was applied, and the chunk after it,
 //! with the role each store is granted on it. The Go metadata service replays them
 //! (`meta/service`). A store is `n<node>/<number>`.
 //!
 //! `cargo run -p flaminio-repl --example identity_vectors > ../meta/testdata/isr-identity-vectors.jsonl`
+
+#[path = "support/transitions.rs"]
+mod transitions;
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -48,7 +51,8 @@ fn role(m: &IdentityMetadata, r: ReplicaRef) -> &'static str {
 }
 
 fn after(m: &IdentityMetadata) -> String {
-    let c = &m.volume(VOL).unwrap().chunks[0];
+    let v = m.volume(VOL).unwrap();
+    let c = &v.chunks[0];
     let moving = match c.moving_from.zip(c.moving_to) {
         Some((from, to)) => format!(
             "{{\"from\":{},\"to\":{},\"operation\":{},\"replacement\":{}}}",
@@ -67,7 +71,8 @@ fn after(m: &IdentityMetadata) -> String {
         .map(|r| format!("{}:\"{}\"", name(r), role(m, r)))
         .collect();
     format!(
-        "{{\"replicas\":{},\"isr\":{},\"isr_ver\":{},\"moving\":{moving},\"released\":{},\"pending\":{},\"roles\":{{{}}}}}",
+        "{{{},\"replicas\":{},\"isr\":{},\"isr_ver\":{},\"moving\":{moving},\"released\":{},\"pending\":{},\"roles\":{{{}}}}}",
+        transitions::record(v.epoch, v.target, v.hold),
         names(&c.replica_refs),
         names(&c.isr_refs),
         c.isr_ver,
@@ -117,14 +122,20 @@ fn main() {
         )
         .unwrap();
         let mut operation = 0u8;
-        for _ in 0..r.range(10, 50) {
+        for _ in 0..r.range(15, 70) {
             let c = m.volume(VOL).unwrap().chunks[0].clone();
             let any = |r: &mut Rng, stores: &[u8]| {
                 let node = r.range(0, u64::from(n) - 1) as NodeId;
                 store(node, r.range(1, u64::from(stores[node as usize])) as u8)
             };
             let current = |node: NodeId, stores: &[u8]| store(node, stores[node as usize]);
-            let (request, applied) = match r.range(0, 99) {
+            let (request, applied) = match r.range(0, 129) {
+                100.. => {
+                    let v = m.volume(VOL).unwrap();
+                    let (t, node) = transitions::pick(&mut r, n, v.epoch, v.target, v.hold);
+                    let ok = m.transition(VOL, node, t).is_ok();
+                    (transitions::request(t, node), ok)
+                }
                 0..7 => {
                     let node = r.range(0, u64::from(n) - 1) as NodeId;
                     stores[node as usize] += 1;

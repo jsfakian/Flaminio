@@ -10,7 +10,10 @@ use std::sync::mpsc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use flaminio_metaclient::{Answer, Call, Config, MetaClient, RPC_BUDGET, pb};
+use flaminio_metaclient::{
+    Answer, Call, Config, MetaClient, RPC_BUDGET, VOLUME_PAGE_BYTES, call_blocking, pb,
+    volume_page_encoded_len,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
 };
@@ -90,6 +93,13 @@ impl Service<http::Request<tonic::body::Body>> for MetaSvc {
                 >::default());
                 return Ok(grpc.unary(OpenGrant, req).await);
             }
+            if path.ends_with("/ReadIdentityVolumePage") {
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                    pb::ReadIdentityVolumePageResponse,
+                    pb::ReadIdentityVolumePageRequest,
+                >::default());
+                return Ok(grpc.unary(PageOfSize, req).await);
+            }
             let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                 pb::NodeHeartbeatResponse,
                 pb::NodeHeartbeatRequest,
@@ -112,6 +122,31 @@ impl tonic::server::UnaryService<pb::NodeHeartbeatRequest> for Heartbeat {
                 ttl_seconds: 10,
             }))
         })
+    }
+}
+
+/// Answers with a page of `next_chunk` bytes.
+#[derive(Clone)]
+struct PageOfSize;
+impl tonic::server::UnaryService<pb::ReadIdentityVolumePageRequest> for PageOfSize {
+    type Response = pb::ReadIdentityVolumePageResponse;
+    type Future = Pin<
+        Box<dyn Future<Output = Result<tonic::Response<Self::Response>, tonic::Status>> + Send>,
+    >;
+    fn call(&mut self, r: tonic::Request<pb::ReadIdentityVolumePageRequest>) -> Self::Future {
+        let want = r.into_inner().next_chunk as usize;
+        let page = |id: usize| pb::ReadIdentityVolumePageResponse {
+            header: Some(pb::Volume {
+                id: "v".repeat(id),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // The lengths before the id take the same bytes at both sizes.
+        let around = volume_page_encoded_len(&page(want - 64)) - (want - 64);
+        let page = page(want - around);
+        assert_eq!(volume_page_encoded_len(&page), want);
+        Box::pin(async { Ok(tonic::Response::new(page)) })
     }
 }
 
@@ -182,6 +217,27 @@ fn client_cfg(ca: &Ca, endpoints: Vec<String>, timeout: Duration) -> Config {
         ca_pem: ca.pem.clone(),
         timeout,
     }
+}
+
+/// The client's own limit on a reply, which tonic applies before it decodes one.
+#[test]
+fn a_page_larger_than_the_service_sends_is_refused() {
+    let ca = Ca::new();
+    let addr = spawn_server(&ca, false, Arc::new(AtomicUsize::new(0)));
+    let cfg = client_cfg(&ca, vec![addr.to_string()], Duration::from_secs(8));
+    let read = |bytes: usize| {
+        let r = pb::ReadIdentityVolumePageRequest {
+            next_chunk: bytes as u32,
+            ..Default::default()
+        };
+        call_blocking(&cfg, Call::ReadIdentityVolumePage(r)).unwrap()
+    };
+    let largest = read(VOLUME_PAGE_BYTES);
+    assert!(matches!(largest, Answer::ReadIdentityVolumePage(_)));
+    let Answer::Failed { code, .. } = read(VOLUME_PAGE_BYTES + 1) else {
+        panic!("a page over the bound was decoded");
+    };
+    assert_eq!(code, flaminio_metaclient::Code::OutOfRange);
 }
 
 #[test]

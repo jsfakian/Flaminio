@@ -178,7 +178,7 @@ func (s *Service) AttachIdentityVolume(ctx context.Context, r *metav1.AttachIden
 		if r.GetOnlyIfTarget() && h.Target != r.GetNode() {
 			return nil, errStatus(fmt.Errorf("%w: %s's target is %q, not %s", domain.ErrNotTarget, h.ID, h.Target, r.GetNode()))
 		}
-		if r.GetUnlessTarget() && h.Target == r.GetNode() {
+		if r.GetUnlessTarget() && h.Held() && h.Target == r.GetNode() {
 			p, err := domain.PlanOrdinaryAdmission(snapshot, snapshot, r.GetNode(), profile)
 			if err != nil {
 				return nil, errStatus(err)
@@ -200,11 +200,15 @@ func (s *Service) AttachIdentityVolume(ctx context.Context, r *metav1.AttachIden
 			}
 			return &metav1.AttachIdentityVolumeResponse{Header: identityVolumePB(ih, nil), HeaderRevision: revision, ReplicaGateRevision: newGateRev}, nil
 		}
-		p, err := domain.PlanOrdinaryUse(snapshot, snapshot, r.GetNode(), profile)
+		plan := domain.PlanOrdinaryUse
+		if r.GetOnlyIfTarget() {
+			plan = domain.PlanRestartUse
+		}
+		p, err := plan(snapshot, snapshot, r.GetNode(), profile)
 		if err != nil {
 			return nil, errStatus(err)
 		}
-		h.Epoch, h.Target, h.Use = p.After.Epoch, p.After.Target, p.After.Use
+		h.Epoch, h.Target, h.Hold, h.Use = p.After.Epoch, p.After.Target, p.After.Hold, p.After.Use
 		hb, err := domain.EncodeIdentityHeader(h)
 		if err != nil {
 			return nil, errStatus(err)

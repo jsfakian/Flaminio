@@ -118,6 +118,12 @@ pub struct Volume {
     pub use_profile: i32,
     #[prost(message, optional, tag = "10")]
     pub initialization: Option<InitializationState>,
+    /// A client's attach stands (docs/issues/17).
+    #[prost(bool, tag = "16")]
+    pub held: bool,
+    /// The target is a maintenance target. Never with `held`.
+    #[prost(bool, tag = "17")]
+    pub maintenance: bool,
     #[prost(uint32, tag = "22")]
     pub identity_schema: u32,
     #[prost(message, repeated, tag = "23")]
@@ -793,3 +799,60 @@ pub struct ConfirmReleaseRequest {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ConfirmReleaseResponse {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StartMaintenanceRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub target_nonce: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StartMaintenanceResponse {
+    /// Without its chunks if `paged_legacy`.
+    #[prost(message, optional, tag = "1")]
+    pub volume: Option<Volume>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub token: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub target_handoff: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EndMaintenanceRequest {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(string, tag = "2")]
+    pub node: String,
+    #[prost(uint64, tag = "3")]
+    pub epoch: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EndMaintenanceResponse {
+    #[prost(bool, tag = "1")]
+    pub applied: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListMaintenanceRequest {
+    #[prost(string, tag = "1")]
+    pub node: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MaintenanceEntry {
+    #[prost(string, tag = "1")]
+    pub volume: String,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListMaintenanceResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: Vec<MaintenanceEntry>,
+}

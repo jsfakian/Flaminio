@@ -5,8 +5,9 @@
 // domain and policy. A chunk without such a node is blocked: the drain moves the rest, and fails
 // once only blocked chunks are left (docs/issues/18). Each volume's target
 // carries the moves out under its epoch: it adds the destination, resyncs it, and drops the
-// source once the destination is in sync (docs/replication-protocol.md §7, moves). A volume
-// without a target cannot move; it is reported, and moves when it is next attached.
+// source once the destination is in sync (docs/replication-protocol.md §7, moves). For a volume
+// that no client holds, the drain asks for a maintenance attach: a target without a device, on a
+// node that has or is about to have a replica, that lasts as long as the moves (docs/issues/17).
 package drain
 
 import (
@@ -16,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +42,8 @@ type Progress struct {
 	BlockedVolumes []BlockedVolume
 	// Why each chunk that waits for the deletion of a released copy waits.
 	Held []string
-	// Volumes with replicas on the node and no target to move them.
-	Unattached []string
+	// Every volume with replicas on the node, and who moves them.
+	Volumes []VolumeState
 	// Volumes whose membership the metadata service refuses to give, such as quarantined ones: this
 	// drain moves none of their replicas. CheckDrain still counts them.
 	Unavailable []string
@@ -59,11 +61,44 @@ type BlockedVolume struct {
 }
 
 func (b BlockedVolume) String() string {
-	words := b.Level + "/" + b.Policy
+	return fmt.Sprintf("%s (%s, %d chunks: %s)", b.ID, b.words(), b.Chunks, b.Why)
+}
+
+func (b BlockedVolume) words() string {
 	if _, _, err := placement(b.Level, b.Policy); err != nil {
-		words = fmt.Sprintf("%q/%q", b.Level, b.Policy)
+		return fmt.Sprintf("%q/%q", b.Level, b.Policy)
 	}
-	return fmt.Sprintf("%s (%s, %d chunks: %s)", b.ID, words, b.Chunks, b.Why)
+	return b.Level + "/" + b.Policy
+}
+
+// The states of a volume with replicas on the draining node (docs/issues/17, S18).
+const (
+	// InUse: a client holds the volume, and its target on Node makes the moves.
+	InUse = "in use"
+	// Maintenance: Node is the volume's maintenance target, or is about to be.
+	Maintenance = "maintenance"
+	// Waiting: nothing makes the moves, for the reason Why.
+	Waiting = "waiting"
+)
+
+// VolumeState is who moves a volume's replicas off the node.
+type VolumeState struct {
+	ID, State, Node, Why string
+	// When the volume's replicas on the node last went down, or the drain first saw them.
+	Since time.Time
+	// The time since then, once it reaches Drainer.Stall; 0 before.
+	NoProgress time.Duration
+}
+
+func (v VolumeState) String() string {
+	s := fmt.Sprintf("%s: %s on %s", v.ID, v.State, v.Node)
+	if v.State == Waiting {
+		s = fmt.Sprintf("%s: %s: %s", v.ID, v.State, v.Why)
+	}
+	if v.NoProgress > 0 {
+		s += fmt.Sprintf(", no progress for %s", v.NoProgress.Truncate(time.Second))
+	}
+	return s
 }
 
 func joinBlocked(volumes []BlockedVolume) string {
@@ -106,8 +141,8 @@ func (p Progress) String() string {
 	if p.Incoming > 0 {
 		s += fmt.Sprintf("; %d incoming moves", p.Incoming)
 	}
-	if len(p.Unattached) > 0 {
-		s += fmt.Sprintf("; waiting for a target: %v", p.Unattached)
+	for _, v := range p.Volumes {
+		s += "; " + v.String()
 	}
 	if len(p.Unavailable) > 0 {
 		s += fmt.Sprintf("; unavailable volumes: %v", p.Unavailable)
@@ -115,9 +150,52 @@ func (p Progress) String() string {
 	return s
 }
 
-// Step requests a move for every chunk replica on the node that has none pending, and
-// reports what is left.
+// Drainer drains one node, step by step. What it remembers between steps serves progress only,
+// never safety: a maintenance attach is safe at any moment.
+type Drainer struct {
+	// How long a maintenance node may take no epoch, and a volume's replicas not go down, before
+	// the drain asks another node; also when a volume is reported to make no progress.
+	Stall time.Duration
+	Now   func() time.Time
+
+	c       metav1.MetadataServiceClient
+	node    string
+	volumes map[string]*record
+}
+
+// record is what the drain remembers of a volume with replicas on the node.
+type record struct {
+	// Its replicas on the node, and when they last went down.
+	left int
+	down time.Time
+	seen sighting
+}
+
+// sighting is the maintenance node the drain last saw or asked: the record's epoch at that time,
+// which stays as it is when the node takes a new one.
+type sighting struct {
+	node  string
+	epoch uint64
+	at    time.Time
+	// The last record read was the node's maintenance record, with a move pending.
+	working bool
+}
+
+// NewDrainer returns a Drainer of the node, which must be marked draining (DrainNode) for it to
+// ask for maintenance attaches.
+func NewDrainer(c metav1.MetadataServiceClient, node string) *Drainer {
+	return &Drainer{Stall: 5 * time.Minute, Now: time.Now, c: c, node: node}
+}
+
+// Step is one step of a new Drainer.
 func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Progress, error) {
+	return NewDrainer(c, node).Step(ctx)
+}
+
+// Step requests a move for every chunk replica on the node that has none pending, asks for the
+// maintenance attaches the moves need, and reports what is left.
+func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
+	c, node := dr.c, dr.node
 	var p Progress
 	nodes, err := c.ListNodes(ctx, &metav1.ListNodesRequest{})
 	if err != nil {
@@ -128,6 +206,7 @@ func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Pro
 		return p, err
 	}
 	var vols []*metav1.Volume
+	records := map[string]*record{}
 	load := map[string]int{}
 	for _, id := range ids.GetIds() {
 		g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
@@ -136,6 +215,9 @@ func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Pro
 		}
 		if status.Code(err) == codes.FailedPrecondition {
 			p.Unavailable = append(p.Unavailable, id)
+			if rec := dr.volumes[id]; rec != nil {
+				records[id] = rec
+			}
 			continue
 		}
 		if err != nil {
@@ -166,6 +248,21 @@ func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Pro
 	d := &destinations{candidates: candidates, load: load, nodes: byID, out: map[string]string{}}
 	for _, v := range vols {
 		vp, moved, err := stepVolume(ctx, c, node, v, d)
+		if err == nil && vp.Remaining > 0 {
+			rec := dr.volumes[v.GetId()]
+			if rec == nil {
+				rec = &record{}
+			}
+			vp.Volumes, err = dr.maintain(ctx, v.GetId(), rec, vp.BlockedVolumes, d)
+			unavailable := status.Code(err) == codes.FailedPrecondition
+			if len(vp.Volumes) > 0 || unavailable {
+				records[v.GetId()] = rec
+			}
+			if unavailable { // since the step listed it
+				p.Unavailable = append(p.Unavailable, v.GetId())
+				continue
+			}
+		}
 		if errors.Is(err, errVolumeGone) {
 			// Deleted since it was listed: its replicas go with its tombstone (docs/issues/8), and the
 			// moves it was given no longer weigh on their destinations.
@@ -183,9 +280,115 @@ func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Pro
 		p.Refused += vp.Refused
 		p.BlockedVolumes = append(p.BlockedVolumes, vp.BlockedVolumes...)
 		p.Held = append(p.Held, vp.Held...)
-		p.Unattached = append(p.Unattached, vp.Unattached...)
+		p.Volumes = append(p.Volumes, vp.Volumes...)
 	}
+	dr.volumes = records
 	return p, nil
+}
+
+// maintain reports who moves the volume's replicas off the node, after a maintenance attach if one
+// is due (docs/issues/17, S15 to S17). It reports nothing once no replica is left there.
+func (dr *Drainer) maintain(ctx context.Context, id string, rec *record, blocked []BlockedVolume, d *destinations) ([]VolumeState, error) {
+	// Read again: with the moves just requested, and what others did meanwhile.
+	g, err := dr.c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
+	if status.Code(err) == codes.NotFound {
+		return nil, errVolumeGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	v, now := g.GetVolume(), dr.Now()
+	left := 0
+	for _, ch := range v.GetChunks() {
+		if replicaOn(ch, dr.node) != nil {
+			left++
+		}
+	}
+	if left == 0 {
+		return nil, nil
+	}
+	if rec.down.IsZero() || left < rec.left {
+		rec.down = now
+	}
+	rec.left = left
+	out, err := dr.target(ctx, v, now, rec, blocked, d)
+	if err != nil {
+		return nil, err
+	}
+	out.ID, out.Since = id, rec.down
+	if quiet := now.Sub(rec.down); quiet >= dr.Stall {
+		out.NoProgress = quiet
+	}
+	return []VolumeState{out}, nil
+}
+
+// target finds the volume's target, or asks for a maintenance attach.
+func (dr *Drainer) target(ctx context.Context, v *metav1.Volume, now time.Time, rec *record, blocked []BlockedVolume, d *destinations) (VolumeState, error) {
+	waiting := func(why string) (VolumeState, error) { return VolumeState{State: Waiting, Why: why}, nil }
+	seen, target := &rec.seen, v.GetTarget()
+	if v.GetHeld() {
+		*seen = sighting{}
+		return VolumeState{State: InUse, Node: target}, nil
+	}
+	work := slices.ContainsFunc(v.GetChunks(), func(ch *metav1.ChunkMeta) bool { return ch.GetMovingFromRef() != nil })
+	if v.GetMaintenance() {
+		if seen.node != target {
+			*seen = sighting{node: target, epoch: v.GetEpoch(), at: now}
+		}
+		seen.working = work
+	}
+	if !work {
+		seen.working = false
+		if len(blocked) > 0 {
+			return waiting(fmt.Sprintf("no destination (%s)", blocked[0].words()))
+		}
+		return waiting("no move pending")
+	}
+	draining := d.nodes[dr.node].GetDraining()
+	nodes := d.maintainers(v)
+	others := nodes
+	if i := slices.Index(nodes, target); i >= 0 {
+		// The next in rank comes first, so that nodes that fail in turn hide no other.
+		others = slices.Concat(nodes[i+1:], nodes[:i])
+	}
+	if v.GetMaintenance() && slices.Contains(nodes, target) {
+		// It stands, whoever asked for it. A node that took an epoch is copying, for as long as that
+		// takes: another attach would start the copy over.
+		stalled := v.GetEpoch() == seen.epoch && now.Sub(seen.at) >= dr.Stall && now.Sub(rec.down) >= dr.Stall
+		if stalled && len(others) == 0 {
+			seen.at = now
+		}
+		if !stalled || len(others) == 0 || !draining {
+			return VolumeState{State: Maintenance, Node: target}, nil
+		}
+		nodes = others
+	} else if seen.working && seen.node == target && len(others) > 0 {
+		// The node ended its maintenance with a move pending: its start failed.
+		nodes = others
+	}
+	if !draining {
+		return waiting(fmt.Sprintf("node %s is not draining", dr.node))
+	}
+	if len(nodes) == 0 {
+		return waiting("no eligible node")
+	}
+	r, err := dr.c.AttachMaintenance(ctx, &metav1.AttachMaintenanceRequest{Volume: v.GetId(), Node: nodes[0]})
+	switch status.Code(err) {
+	case codes.OK:
+	case codes.Unimplemented:
+		return waiting("the metadata service is older")
+	case codes.NotFound, codes.FailedPrecondition:
+		// The volume deleted or damaged, or the node refused: the next step sees which.
+		return waiting(status.Convert(err).Message())
+	default:
+		return VolumeState{}, err
+	}
+	if !r.GetApplied() { // a client took it since the read
+		*seen = sighting{}
+		return VolumeState{State: InUse, Node: r.GetVolume().GetTarget()}, nil
+	}
+	*seen = sighting{node: nodes[0], epoch: r.GetVolume().GetEpoch(), at: now, working: true}
+	return VolumeState{State: Maintenance, Node: nodes[0]}, nil
 }
 
 // errVolumeGone reports a volume deleted since the step listed it.
@@ -306,6 +509,27 @@ func (d *destinations) why(ch *metav1.ChunkMeta, node, refusal, collided string,
 	return "every candidate refused earlier in this step: " + strings.Join(all, "; ")
 }
 
+// maintainers is the nodes that may be the volume's maintenance target (docs/issues/17, S16), the
+// one with the most of its chunks first, the lowest id among equals.
+func (d *destinations) maintainers(v *metav1.Volume) []string {
+	chunks := map[string]int{}
+	for _, ch := range v.GetChunks() {
+		on := replicaNodes(ch)
+		if to := ch.GetMovingToRef().GetNode(); !slices.Contains(on, to) {
+			on = append(on, to)
+		}
+		for _, id := range on {
+			n := d.nodes[id]
+			if _, witness := n.GetLabels()[WitnessLabel]; n.GetAlive() && !n.GetDraining() && !witness {
+				chunks[id]++
+			}
+		}
+	}
+	return slices.SortedFunc(maps.Keys(chunks), func(a, b string) int {
+		return cmp.Or(cmp.Compare(chunks[b], chunks[a]), strings.Compare(a, b))
+	})
+}
+
 func filter(nodes []string, keep func(string) bool) []string {
 	var out []string
 	for _, n := range nodes {
@@ -414,10 +638,6 @@ chunks:
 	if blocked.Chunks > 0 {
 		p.BlockedVolumes = append(p.BlockedVolumes, blocked)
 	}
-	// A target would not help a blocked chunk.
-	if v.GetTarget() == "" && p.Remaining > blocked.Chunks {
-		p.Unattached = append(p.Unattached, v.GetId())
-	}
 	return p, moved, nil
 }
 
@@ -475,8 +695,9 @@ func Run(ctx context.Context, c metav1.MetadataServiceClient, node string, inter
 	if generation == 0 {
 		return status.Error(codes.FailedPrecondition, "drain generation is 0; CheckDrain is required")
 	}
+	d := NewDrainer(c, node)
 	for {
-		p, err := Step(ctx, c, node)
+		p, err := d.Step(ctx)
 		if err != nil {
 			return err
 		}

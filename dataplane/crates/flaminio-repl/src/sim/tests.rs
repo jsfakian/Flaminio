@@ -948,6 +948,7 @@ fn scenario_config(nodes: u32, min_isr: usize) -> Config {
         local_read_fail_pct: 0,
         forge_epoch_pct: 0,
         invalid_fenced_pct: 0,
+        maintenance: false,
     }
 }
 
@@ -1009,6 +1010,148 @@ fn removal_in_flight() -> Sim {
     Sim::scripted(scenario_config(4, 1), vec![vec![0, 1, 2]], script)
 }
 
+/// One chunk on nodes 0 and 1 of 3, and maintenance. A node lists its volumes every second, and a
+/// message takes 500 us, so a start is asked for 2 ms after a listing and applied 500 us later.
+fn maintained(bugs: Bugs, script: &[(u64, Action)]) -> (Sim, Result<Report, String>) {
+    let mut cfg = scenario_config(3, 1);
+    cfg.maintenance = true;
+    let mut sim = Sim::scripted(cfg, vec![vec![0, 1]], script.to_vec()).with_bugs(bugs);
+    let result = sim.run_mut();
+    (sim, result)
+}
+
+/// The volume's client on node 0 goes, node 1's copy is to move to node 2, and node 2 maintains
+/// the volume. Its links to the others are slow, so the copy takes a while.
+const TO_NODE_2: [(u64, Action); 7] = [
+    (0, Action::Attach(0)),
+    (500 * MS, Action::Write(0, 0, 0)),
+    (1_500 * MS, Action::Slow(0, 2, 100 * MS)),
+    (1_500 * MS, Action::Slow(1, 2, 100 * MS)),
+    (1_500 * MS, Action::Unhold(0)),
+    (1_500 * MS, Action::Move(0, 1, 2)),
+    (1_500 * MS, Action::AttachMaintenance(2)),
+];
+
+fn then(at: u64, action: Action) -> Vec<(u64, Action)> {
+    let mut script = TO_NODE_2.to_vec();
+    script.push((at, action));
+    script
+}
+
+/// Each bug's shortest run: caught with the bug, and clean without it.
+#[test]
+fn scenarios_of_holds_and_maintenance_catch_each_bug() {
+    use Action::*;
+    let over_held = "maintenance over a held record";
+    let cases = [
+        (
+            held(|b| b.maintenance_ignores_held = true),
+            vec![(0, Attach(0)), (SEC, AttachMaintenance(1))],
+            over_held,
+        ),
+        (
+            // Between the start's asking and its commit.
+            held(|b| b.start_ignores_hold = true),
+            then(2 * SEC + 2_200, Publish(2)),
+            over_held,
+        ),
+        (
+            // The client that came in between has gone again.
+            held(|b| b.start_ignores_hold = true),
+            [
+                then(2 * SEC + 2_200, Publish(2)),
+                vec![(2 * SEC + 2_300, Unhold(2))],
+            ]
+            .concat(),
+            "not its maintenance",
+        ),
+        (
+            held(|b| b.unhold_any_node = true),
+            vec![(0, Attach(0)), (SEC, Unhold(1))],
+            "hold lost",
+        ),
+        (
+            held(|b| b.publish_keeps_unheld = true),
+            vec![(0, Attach(0)), (SEC, Unhold(0)), (2 * SEC, Publish(0))],
+            "hold lost",
+        ),
+        (
+            // The client's attach ends the target, which then ends its maintenance, too late.
+            held(|b| b.end_any_hold = true),
+            then(2_100 * MS, Publish(2)),
+            over_held,
+        ),
+        (
+            // Without work the first maintenance is ended, while the node is asked again.
+            held(|b| b.end_ignores_epoch = true),
+            vec![
+                (0, Attach(0)),
+                (1_500 * MS, Unhold(0)),
+                (1_500 * MS, AttachMaintenance(2)),
+                (2 * SEC + 2_200, AttachMaintenance(2)),
+            ],
+            "not its maintenance",
+        ),
+        (
+            held(|b| b.restart_keeps_maintenance = true),
+            then(2_100 * MS, AgentRestart(2)),
+            "hold lost",
+        ),
+        (skips_run_mark(), TO_NODE_2.to_vec(), "RunMark"),
+    ];
+    for (bugs, script, class) in cases {
+        maintained(Bugs::default(), &script).1.expect(class);
+        let error = maintained(bugs, &script).1.expect_err(class);
+        assert!(error.contains(class), "{bugs:?}: {error}");
+    }
+}
+
+/// A maintenance target carries out the move of a volume without a client, one never attached
+/// included, then ends itself and its maintenance: the controller's attach follows only that.
+#[test]
+fn scenario_maintenance_moves_a_volume_without_a_client() {
+    for (script, epochs) in [(&TO_NODE_2[..], 4), (&TO_NODE_2[2..], 3)] {
+        let (sim, report) = maintained(Bugs::default(), script);
+        let report = report.unwrap();
+        assert_eq!(
+            (report.maintenance_starts, report.maintenance_moves),
+            (1, 1)
+        );
+        // The attaches, one start, and the controller's attach once the chaos is over.
+        assert_eq!(report.final_epoch, 1 + epochs);
+        assert_eq!(sim.meta.volume(VOL).unwrap().chunks[0].replicas, [0, 2]);
+    }
+}
+
+/// A client's attach on the maintenance node, by publish or by the agent's restart, takes the
+/// volume in the middle of the move, and the client's target completes it.
+#[test]
+fn scenario_a_client_takes_over_from_maintenance() {
+    for attach in [Action::Publish(2), Action::AgentRestart(2)] {
+        let (sim, report) = maintained(Bugs::default(), &then(2_100 * MS, attach));
+        let report = report.unwrap();
+        assert_eq!(
+            (report.maintenance_starts, report.maintenance_moves),
+            (1, 0)
+        );
+        let v = sim.meta.volume(VOL).unwrap();
+        assert_eq!((v.epoch, v.target, v.held()), (5, Some(2), true));
+        assert_eq!(v.chunks[0].replicas, [0, 2]);
+    }
+}
+
+/// The maintenance node restarts in the middle of the move, and starts again under a new epoch.
+#[test]
+fn scenario_maintenance_starts_again_after_a_restart() {
+    let (_, report) = maintained(Bugs::default(), &then(2_100 * MS, Action::Restart(2)));
+    let report = report.unwrap();
+    assert_eq!(
+        (report.maintenance_starts, report.maintenance_moves),
+        (2, 1)
+    );
+    assert_eq!(report.final_epoch, 6);
+}
+
 #[test]
 fn scenario_split_brain() {
     split_brain().run().unwrap();
@@ -1068,7 +1211,7 @@ fn searching() -> bool {
 }
 
 /// Runs `seed` with `bugs`. Independent coverage, budget and authority failures are catches,
-/// alongside linearizability/agreement. Other classes (`liveness:`, `event storm`) are counted
+/// alongside linearizability/agreement, the holds and the run marks. Other classes (`liveness:`, `event storm`) are counted
 /// in `skipped` and passed over. Every failing seed must pass with no bug on: one that does not
 /// is a bug in the protocol or the simulator, not a catch, and panics.
 fn try_seed(bugs: Bugs, config: Configure, seed: u64, skipped: &mut Vec<u64>) -> Option<String> {
@@ -1085,6 +1228,10 @@ fn try_seed(bugs: Bugs, config: Configure, seed: u64, skipped: &mut Vec<u64>) ->
         "uncertainty not covered",
         "uncertainty budget exceeded",
         "invalid Fenced accepted",
+        "maintenance over a held record",
+        "not its maintenance",
+        "hold lost",
+        "RunMark",
     ]
     .iter()
     .any(|class| err.contains(class))
@@ -1228,6 +1375,44 @@ fn todays_pump_gives_the_same_runs() {
         }
     }
     eprintln!("{compared} runs compared, {waited} with waited pumps");
+}
+
+fn campaign_maintenance(seeds: std::ops::Range<u64>) {
+    let (mut starts, mut moves) = (0, 0);
+    for seed in seeds {
+        let r = Sim::new(seed, Config::maintenance(seed))
+            .run()
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        starts += r.maintenance_starts;
+        moves += r.maintenance_moves;
+    }
+    eprintln!("{starts} maintenance targets completed {moves} moves");
+    assert!(starts > 0 && moves > 0, "the campaign maintained nothing");
+}
+
+/// Volumes without a client, and maintenance targets, among the usual faults (docs/issues/17).
+#[test]
+fn campaign_with_maintenance() {
+    campaign_maintenance(seeds());
+}
+
+#[test]
+#[ignore = "slow in debug builds: run with `make sim`"]
+fn campaign_with_maintenance_in_release() {
+    campaign_maintenance(0..2_000);
+}
+
+fn held(f: impl FnOnce(&mut crate::meta::Bugs)) -> Bugs {
+    let mut b = Bugs::default();
+    f(&mut b.meta);
+    b
+}
+
+fn skips_run_mark() -> Bugs {
+    Bugs {
+        maintenance_skips_run_mark: true,
+        ..Bugs::default()
+    }
 }
 
 fn target(f: impl FnOnce(&mut crate::target::Bugs)) -> Bugs {
@@ -1474,6 +1659,74 @@ mutation!(
     replica(|b| b.no_resync_filter = true),
     20_000,
     more_chunks
+);
+
+// The checks of the holds and of maintenance starts (docs/issues/17). First caught, from seed 0 on
+// 2026-12-23: maintenance over held at 0, start over held at 502 and over unheld at 1889,
+// unhold for another node at 1, publish keeping unheld at 7, end over held at 18 and at another
+// epoch at 351, restart keeping maintenance at 18, without the run mark at 0.
+mutation!(
+    catches_maintenance_over_held,
+    held(|b| b.maintenance_ignores_held = true),
+    20_000,
+    Config::maintenance,
+    "maintenance over a held record"
+);
+mutation!(
+    catches_start_over_held,
+    held(|b| b.start_ignores_hold = true),
+    20_000,
+    Config::maintenance,
+    "maintenance over a held record"
+);
+mutation!(
+    catches_start_over_unheld,
+    held(|b| b.start_ignores_hold = true),
+    20_000,
+    Config::maintenance,
+    "not its maintenance"
+);
+mutation!(
+    catches_unhold_for_another_node,
+    held(|b| b.unhold_any_node = true),
+    20_000,
+    Config::maintenance,
+    "hold lost"
+);
+mutation!(
+    catches_publish_keeping_unheld,
+    held(|b| b.publish_keeps_unheld = true),
+    20_000,
+    Config::maintenance,
+    "hold lost"
+);
+mutation!(
+    catches_end_over_held,
+    held(|b| b.end_any_hold = true),
+    20_000,
+    Config::maintenance,
+    "maintenance over a held record"
+);
+mutation!(
+    catches_end_at_another_epoch,
+    held(|b| b.end_ignores_epoch = true),
+    20_000,
+    Config::maintenance,
+    "not its maintenance"
+);
+mutation!(
+    catches_restart_keeping_maintenance,
+    held(|b| b.restart_keeps_maintenance = true),
+    20_000,
+    Config::maintenance,
+    "hold lost"
+);
+mutation!(
+    catches_maintenance_without_run_mark,
+    skips_run_mark(),
+    20_000,
+    Config::maintenance,
+    "RunMark"
 );
 
 // #83 executable model witnesses. These are bounded deterministic schedules; native

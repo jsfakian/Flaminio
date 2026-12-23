@@ -1162,3 +1162,91 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation, 2026-12-23
+
+Built in the units of [units.md](units.md). Reviews are of these parts, each covered once and then by its deltas:
+
+| Part | Paths | First pass |
+|---|---|---|
+| Go | `api/proto`, `meta`, `control` | `main`..`cabd0b18` |
+| Rust | `dataplane` | after unit 6 |
+| Lab and documents | `scripts`, `Makefile`, `docs` | after unit 8 |
+
+### Review round 1, Go (`main`..`cabd0b18`)
+
+- **Security:** 1 Medium, 1 Low, 1 Nit, all fixed. G1-S1: a node's agent could settle for good the use of a volume
+  that only a drain gave it (decisions 21). G1-S2: an unpublish of an impossible id failed for ever (22). G1-S3: the
+  wording of a damaged record beside an instance that is down.
+- **Correctness:** 3 Low, 1 Nit, all fixed. G1-C1: the comment of `unless_target`. G1-C2: the admission check of a
+  maintenance epoch had no test. G1-C3 and G1-C4: the same as S2 and S3.
+
+### Review round 1, Rust (`main`..`8467086d`, `dataplane`)
+
+- **Security:** 1 Medium, 3 Low, 1 Nit. S1, the starvation of volumes behind ones that cannot be read; S2, a page read
+  without a bound; S4, tokens in `Debug` output; S5, the bound of `--max-maintenance`: fixed. S3: accepted
+  (decisions 25).
+- **Correctness:** 1 Medium, 2 Low, 1 Nit, all fixed. C1 and C4: the same as S1 and S5. C2: a node with a failed store
+  took epochs. C3: the simulator did not check an end's epoch, nor a start over an unheld record.
+
+### Review round 2, Go (`cabd0b18`..`089e78ca`)
+
+- **Security:** clear; round 1's findings are closed.
+- **Correctness:** round 1's are closed. 2 Low, both fixed. G2-C1: decisions 21 had no simulator check. G2-C2: the
+  contract did not state its refusals.
+
+### Review, lab check and documents, first pass (`main`..`089e78ca`)
+
+- **Security:** 1 High, 1 Low, 1 Nit. **Correctness:** 2 High (one of them the same), 3 Medium, 4 Low, 2 Nits. All fixed.
+- L1-S1 = L1-C2 (High): the way back told the operator to attach each marked volume, which is refused for a
+  filesystem and seals an unknown use as raw for good.
+- L1-C1 (High): the check read the data from a node that had it before the drain, so a wrong copy passed.
+- L1-C3 to C5 (Medium): a failed pod step left its volume behind; the restore relied on the feature under test; the
+  pod step passed with no maintenance target running.
+- The rest: a drain left running after a failure, a failed probe read as "no CSI driver", the protocol's row of
+  `UnholdVolume`, time limits, and the namespace. L1-C9, a bug the ADR names, had been added meanwhile (R1-C3).
+
+### Review round 2, Rust (`8467086d`..`7d0b0645`)
+
+- **Security:** 1 Medium, 1 Low, 2 Nits. S1: page reads of a running target piled up in the queue shared with
+  heartbeats. S2: rows had no bound in bytes. S3: a trickling read. S4: a set never pruned.
+- **Correctness:** 1 Medium, 3 Low. C1 and C2: two guards without a test. C3: a start that took its epoch and failed
+  was tried again without the back-off of S11. C4: the same as S4. Round 1's findings are closed, R1-S2 with S1 and S2.
+
+### Review round 2, lab check and documents (`089e78ca`..`c0168255`)
+
+- **Security:** 1 Low, 1 Nit. **Correctness:** 1 Medium (the same as the Low), 1 Nit. All fixed. L2-C1 = L2-S1: after
+  a failed pod step the restore attached the pod's volume as raw, which is always refused, so it still needed a
+  maintenance target. The other findings of the first pass are closed.
+
+### Review round 3
+
+- **Rust** (`7d0b0645`..`697ce713`). Correctness: clear, 1 Nit, fixed. Security: 2 Low, fixed. R3-S1: the ends and
+  starts of one listing had no limit. R3-S2: a page's bound was on the wire, not in memory.
+- **Lab check** (`c0168255`..`ea12f9e3`). Correctness and safety: 1 Low, 2 Nits, fixed. L3-C1: a pod that did not
+  start on one node was tried again only there.
+
+### Review round 4 (`697ce713`..`a3d0b02d`, and the lab check since `ea12f9e3`)
+
+- **Security and correctness:** 1 Low, the same in both, fixed. R4-C1 = R4-S1: a page's rows were checked before they
+  were kept, its header was not. Also fixed, from outside the range: a log line for each invalid id of a listing.
+  Every other finding is closed.
+
+### Review round 5 (`a3d0b02d`..`019822e1`)
+
+- **Correctness:** clear. **Security:** round 4's is closed; 1 Low, fixed. R5-S1: a page's size was checked once it was
+  decoded, and a field sent twice leaves memory that its own encoding does not show. The client now refuses such a
+  reply by its size as sent.
+
+### Review round 6 (`019822e1`..`45312a6c`)
+
+Clear, both. 1 Nit, a test's comment, fixed. No finding is open.
+
+### Conformance, 2026-12-23 (`cf3423c3`)
+
+PASS: S1 to S20, the invariant and decisions 1 to 25. Two statements of ADR 0014 were corrected: which test covers the
+authorization, and a rule on forgotten nodes, which do not exist (decisions 12). S8 is tested through the drain only;
+the ending of a target with its process, and the rollback order, rest on reading.
+
+**Owed:** `make drain-unattached` and `make drain-test`, on lab nodes that can attach a volume; the first start of a
+maintenance target through the daemon's main loop, which needs `ublk`.

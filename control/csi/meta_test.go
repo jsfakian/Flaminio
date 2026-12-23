@@ -87,7 +87,7 @@ func TestMetaInitializationSafeFailover(t *testing.T) {
 			var calls [2]int
 			expected := &metav1.InitializationRequest{Volume: "v", Node: "a", FirstEpoch: 10, ExpectedEpoch: 12, Operation: "12345678-1234-4234-8234-123456789abc", TargetNonce: []byte{7}}
 			prepare := &metav1.PrepareVolumeUseRequest{Volume: "v", Node: "a", FirstEpoch: 10, Profile: 2}
-			volume := &metav1.Volume{Id: "v", Epoch: 12, UseProfile: 2, Initialization: &metav1.InitializationState{State: 3, Operation: expected.Operation, Node: "a", Epoch: 12, FirstEpoch: 10, EffectiveProfile: 2}}
+			volume := &metav1.Volume{Id: "v", Held: true, Epoch: 12, UseProfile: 2, Initialization: &metav1.InitializationState{State: 3, Operation: expected.Operation, Node: "a", Epoch: 12, FirstEpoch: 10, EffectiveProfile: 2}}
 			m := &Meta{}
 			for i := range 2 {
 				m.clients = append(m.clients, initializationMetaClient{call: func(ctx context.Context, name string, r proto.Message) (proto.Message, error) {

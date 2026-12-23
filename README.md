@@ -35,7 +35,8 @@ and you restore from an encrypted, immutable backup.
 > - when a node is powered off, its pod comes back on the other node with its data in about
 >   two minutes;
 > - a node can be drained while it serves I/O: its replicas move to another node, verified
->   under load;
+>   under load. Volumes that no client holds move too ([#17](docs/issues/17/spec.md); not yet run in
+>   the lab);
 > - a pod reads its volume at 91% of the raw disk at QD1 (69% at QD32, 55% for 1M sequential:
 >   [work in progress](docs/followups.md));
 > - a chaos run (replica restarts, partitions, metadata outages, slow links, crashed targets)
@@ -172,7 +173,8 @@ publish it anywhere.
   root-owned kubelet inventory per node
   and the fail-closed admission policy `deploy/csi/admission.yaml`. Upgrading an existing
   installation is quiesced: drain volumes, upgrade the metadata service and nodes, then the
-  driver. See the [#79 upgrade notes](docs/upgrade/79-csi-mount-ownership.md) and
+  driver. A volume detached before the upgrade that records holds needs one `flaminio-meta unhold`
+  ([order, and going back](docs/lab.md#upgrading-and-going-back-docsissues17)). See the [#79 upgrade notes](docs/upgrade/79-csi-mount-ownership.md) and
   [ADR 0021](docs/adr/0021-csi-mount-ownership-is-durable-and-kernel-corroborated.md).
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
   - Meets the baseline: Ubuntu 24.04 (6.8), Ubuntu 22.04 with the HWE kernel, RHEL / Rocky /
@@ -193,7 +195,8 @@ publish it anywhere.
 - **Cloud (phase 5)**
 
 The current node runtime supports 1–16 attached volumes (`--max-volumes`, default 8), each on
-its own device and attachment generation. Persist `--state-dir` (default `/var/lib/flaminio`)
+its own device and attachment generation, and besides them up to `--max-maintenance` (0–16, default 2)
+targets without a device, which move the volumes that no client holds during a drain. Persist `--state-dir` (default `/var/lib/flaminio`)
 across restarts: its per-volume epoch marks become durable before any target Hello. CSI checks
 the daemon's authoritative device lifetime around a pinned device fd before tools or mounts.
 The [#15 report](docs/issues/15/report.md) records local validation; held-device/kernel,

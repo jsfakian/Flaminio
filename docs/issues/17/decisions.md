@@ -757,3 +757,159 @@ approval, and is not approved itself. No change narrows the intent.
     registry shows the winner's device entry `starting`, so the winner has reserved; in both
     orders. Round 20 replaced "the fake metadata client has received the winner's held
     request": that client is only in the engine-side tests, not in this node test.
+
+## Settled before implementation, 2026-12-23
+
+The plan predates #15's shipped code, #78, #90 and #18. Its rules (S1 to S20) stand unchanged. Where the
+design's mechanics name code that changed since, these win over its text:
+
+1. **Two attach paths, one table.** #90 has `Attach` (`meta/service/attach_identity.go`) and, for paged legacy
+   volumes, `AttachIdentityVolume` (`paged.go`). Both follow the design's transition table, `unless_target` and
+   `only_if_target` included, so a volume of either kind can be held, unheld and maintained.
+2. **An epoch change keeps #90's conditions.** Every transition that takes an epoch (`AttachMaintenance`,
+   `StartMaintenance`) bumps the replica gate and compares the header, the gate, the identity mode and the
+   tombstone, as a client attach does. `UnholdVolume` and `EndMaintenance` change the header only, and compare
+   it and the mode.
+3. **The token.** `StartMaintenance` signs what `Attach` signs today: the first epoch, the legacy incarnation
+   when there is one, and the data plane's target nonce, which the request therefore carries. It never seals or
+   changes a volume's use profile. A volume still to be formatted (`FreshFs`) or of unknown use can be
+   maintained, or a drain could never move one that was never attached (S15): a maintenance target has no
+   device, and the next client attach takes a new epoch before any formatting.
+4. **The registry is `flaminio-io/src/runtime.rs`,** which #15 shipped as a module of its own, with `Node`. The
+   design's `mod registry` in `ublk.rs` is not made; its rule stays: one method inserts a maintenance entry
+   and queues its attach in one hold of the lock, and no other module can insert one.
+5. **#18's drain and #78's check are in.** `choose`, `BlockedError`, blocked chunks and `CheckDrain` stay as
+   they are; the `Drainer` is built around them, as #18's decisions (R1-C4) say. `Unattached` goes.
+6. **Field and tag numbers** are checked against today's `meta.proto` before use: `held = 16` and
+   `maintenance = 17` are still free in `Volume`. The model's vectors that #90 added
+   (`isr-identity-vectors.jsonl`) carry the mark too, since the service now runs the identity model.
+
+7. **A held volume carries no mark** (found by unit 1, before any code). Since #90 a metadata instance refuses
+   a header with a field it does not know (`DataLoss`), so S19's "an old instance rewrites the header and loses
+   the mark" cannot happen: with the design's `hold: client`, every attach by a new instance would make the
+   volume unusable through an older one, in the middle of an upgrade. So `Hold` has two values, `unheld` and
+   `maintenance`; a client attach clears it, and a record with a target and no mark is held, as S6 already says.
+   Any other value is held too. Every rule keeps its meaning. In S19's order no marked record exists until every
+   metadata instance is new, since unholds and maintenance attaches come later.
+   **Rolling back** is where S19 becomes stricter: an older instance cannot read an unheld volume, or one under
+   maintenance. It fails closed (no client loses its volume), until a new instance answers. So before a rollback
+   the drain and the callers of unhold are rolled back first, and the metadata service only once no
+   volume is marked. Corrected by the review of unit 8 (L1-S1, High): this said to attach each marked volume once,
+   and the administrator's `attach` command sends no use, so it is refused for a filesystem and seals an unknown
+   use as raw for good. A client's attach (a pod's publish) clears the mark. #18's rule, no rollback once this version has created a volume, holds beside it.
+   An older instance's `DataLoss` to a publish or an unhold moves on to the next instance within the call, like
+   `Unimplemented` (unit 4); if every instance gives it, it is reported as it is, for it can be real damage.
+8. **Four calls take an epoch for a client, not two** (found by unit 1). `PrepareVolumeUse`, which is what
+   `ControllerPublishVolume` calls, follows the `Publish` row: a new epoch even for the same node when the
+   volume is not held. `ReserveInitialization` is a client attach and clears the mark. Both commit through
+   `commitUsePlan`, which must carry the mark; `Attach` and `AttachIdentityVolume` set the header themselves
+   and must too. S19's check of the publish's answer is on `PrepareVolumeUse`. Any later call that changes the
+   epoch or the target goes through the table: a test lists them.
+
+9. **A private initialization stays held** (unit 1). It is bound to its epoch, which the next attach would
+   change, so while it is reserved or started `Unhold` answers `applied=false`, and an unpublish succeeds without
+   it. The volume is held until a later unhold; a drain reports it as in use. Fail-safe, and rare: the node has
+   to be lost, or the pod removed, in the middle of the first format.
+10. **The epoch's maximum:** a transition that would pass it is refused, as a client attach is.
+
+11. **What the calls answer** (unit 2). `UnholdVolume` and `AttachMaintenance` answer the volume without its
+   chunks, paged or not: reading them could only fail a call that has committed. `StartMaintenance` answers them
+   as `Attach` does, or for a paged legacy volume the header alone, and `ReadIdentityVolumePage` reads the rest.
+   Its answer also has `target_handoff = 3`, without which its request's nonce (item 3) would serve nothing.
+12. **No forgotten mark** (unit 2). #13 shipped without one, so no call refuses a forgotten node. The node of a
+   maintenance attach must be registered; that is not compared at the commit, as registrations are never removed.
+
+13. **An unhold that fails keeps the unpublish failing,** so Kubernetes retries it and none is lost (S19), a
+   quarantined volume's included: it cannot attach elsewhere until it is repaired either. `applied=false` and
+   `NotFound` are successes.
+14. **The `Maintainer`'s bookkeeping** (unit 3). A volume has one read in flight, a running
+   one included. A `Get` or a start without an answer is given up after 10 s, a read in pages 10 s after its last
+   page; one that fails frees its place at once (item 24). A page that is not the last has 128 rows, as the service
+   sends them, and a page larger than the service's own bound is refused before it is decoded, for attaches and
+   refreshes too. A start that
+   failed or was never answered, and whose epoch a later listing shows, is ended at that epoch and backs off (S11).
+   A drain's new ask in between cannot be told from it, and is ended once at most: the drain asks again. An end is
+   sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted volume; a
+   record read without work is ended the same way, and not read again at that epoch. A volume has one end in
+   flight, given up after 10 s. The first is sent at once, unless an earlier one of the volume is in flight; a
+   listing sends others only while fewer than 16 are in flight, those that waited longest first. A listing begins
+   at most two reads for each place under the limit, and so no more starts. A volume in back-off and asked for
+   again is still read, so a record without work is ended. Of a listing of more than 1,024 volumes, which the
+   service does not send, the node keeps 1,024 waiting, by turn and not by name. The header
+   and each row of a page are checked before they are kept, with the service's own bounds on their lists.
+
+15. **The CSI driver** (unit 4). The publish's first read moves past an older instance too. A publish that only
+   older instances answer is `Unavailable` (#79 gave `FailedPrecondition`). A data-plane refusal the plugin does not
+   name stays `Unavailable`, as today, so the 30-s answer needs no case of its own. Other calls (`DeleteVolume`,
+   `ValidateVolumeCapabilities`, the node plugin's reads) still stop at an older instance's `DataLoss` for an
+   unheld volume, in the upgrade's window only.
+16. **The socket's status lines** (unit 4, for unit 6): `attachment-status`, `attachment-status-v2` and
+   `initialization-status` pass over a maintenance entry, as `status` does, and `attach-operation` and
+   `attach-init` give S12's two answers as `attach` does. Else the plugin would hide them.
+17. **Accepted: an unhold names a node, not an epoch.** One delayed in an instance could land after a new publish to
+   the same node, and a drain could then take the volume from that client, whose target is fenced as by any later
+   attach: no data is at risk. Kubernetes publishes again only once the unpublish has answered, and the call ends
+   with its caller, so it needs a commit already on its way to etcd.
+18. **A forced detach and a new publish on the same node** take a new epoch (S1), where the old one was kept before:
+   a device still running from before is fenced, and the volume is staged again.
+
+19. **The engine** (unit 5).
+   - `Output::Maintain` also carries the epoch and the handoff: the node verifies with one and reports a refusal by
+     the other.
+   - A maintenance target is `Attached` once its run mark is durable. A client's also waits for the local replica's
+     Hello, for its I/O only.
+   - A pending store replacement (#90) is work, like a move.
+   - An attach refused before its target ran is `StartFailed`, whatever the cause. The one `EndMaintenance` it sends
+     at that epoch changes nothing if the record moved on.
+   - A local store failure under a running target ends it as `Detached`, without a back-off. A clock or store fault
+     keeps a maintenance generation's outputs, so its `Detached` always comes.
+   - The use profile is checked for consistency; any phase is accepted (item 3).
+
+20. **The drain** (unit 7).
+   - Another node is the next in S16's rank after the one that failed, wrapping round, so nodes that fail in turn
+     hide no other. The design's "first candidate" went back and forth between two.
+   - Work is a move pending on any chunk of the volume, as the Terms say, not only on the draining node's.
+   - A volume with a blocked chunk and no move pending waits with #18's reason, and nothing is asked for it; `Run`
+     ends with `BlockedError` once only blocked replicas are left. While another of its chunks moves, it is
+     maintained.
+   - An ask refused with `NotFound` or `FailedPrecondition` is the volume's reason, and is made again at the next step.
+     On a node that is not draining nothing is asked: `node N is not draining`.
+   - `VolumeState` also has `NoProgress`: its text needs no clock.
+   - Left: when someone else asks the same node again after its end, this drain may count it as started. It then shows
+     no progress, and asks elsewhere once the node is lost.
+
+21. **What cannot be undone needs a held volume** (review G1-S1, Medium). A drain makes nodes the target of volumes
+   no client gave them, so a node's agent could have reserved the first format of such a volume, or sealed its
+   unknown use, for good. `ReserveInitialization`, and an `only_if_target` attach of a volume of unknown use, are now
+   refused unless the volume is held. A publish holds it first, so no client loses anything. This narrows item 8 and
+   S4's restart in those two cases only; S5's client attaches by an administrator are as before.
+22. **An unpublish of an id no volume can have succeeds** (G1-S2): there is nothing to retry for.
+
+23. **The node** (unit 6).
+   - Maintenance entries are a map of their own beside the devices', so every device command passes over them without
+     a check. Its fields are private to `runtime::maintenance`, whose `reserve_maintenance` alone inserts.
+   - S12 is inside the one client reservation that every attach command uses: the wait and the reserve are in one hold
+     of the lock. A maintenance start that takes the place meanwhile is ended too, within the same limit.
+   - There is no startup `--attach`: #79 refuses the flag. `startup_attempt` is not built.
+   - The wait counts against the attach's own limit, which stays below the plugin's.
+   - The engine's outputs are routed in its order, so an end frees its place before the next start is tried.
+   - Under a clock quarantine `maintenance end` answers that there is no target: the engine has ended them all.
+   - A start waits on the main thread for the metadata service, at most 30 s, as an attach does, and attaches queue
+     behind it.
+
+24. **A volume that fails waits behind the others** (review R1-C1, R1-S1, Medium). A failed or unanswered read or
+   start frees its place, and its volume goes behind those not yet tried, so volumes that cannot be read never keep
+   the places of a node. A volume listed for the first time goes before those already
+   tried. Accepted: one listed together with many that fail waits for at most one turn of each, four a listing at
+   the default limit (R3-S1). A node whose store has failed starts nothing (R1-C2). `--max-maintenance` is 0 to 16
+   (R1-C4, R1-S5).
+25. **Accepted: the token of an ended maintenance epoch could start a device** (R1-S3, Low). The engine refuses a
+   client attach on a maintenance record, but once that maintenance has ended the record only says that no client
+   holds the volume. Refusing every record that is not held would close it, and would also refuse every attach
+   while the metadata service is older than the data plane, since it does not send `held`. Using the gap takes the
+   node's `io` certificate and root on it, which already give a target's token; an epoch that ran is refused by its
+   run mark, so there are never two targets of one epoch.
+
+An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
+from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
+a conflict with a rule S1 to S20 stops the unit instead.

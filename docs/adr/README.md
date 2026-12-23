@@ -35,4 +35,4 @@ of a superseding decision.
 | [0011](0011-snapshot-and-backup-commit-boundaries.md) | Snapshot and backup commit boundaries | Proposed |
 | [0012](0012-privileged-data-plane-pod.md) | A privileged data-plane pod, until privilege separation | Proposed |
 | [0013](0013-certificates-rotate-by-file-replacement.md) | A certificate is rotated by replacing its files; every process watches its own | Proposed |
-| [0014](0014-maintenance-attach-only-while-not-held.md) | A target that no client asked for is admitted only while no client holds the volume | Proposed |
+| [0014](0014-maintenance-attach-only-while-not-held.md) | A target that no client asked for is admitted only while no client holds the volume | Accepted |

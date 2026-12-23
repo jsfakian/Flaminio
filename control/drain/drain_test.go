@@ -227,7 +227,7 @@ func TestDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Remaining != 8 || p.Moving != 8 || !slices.Equal(p.Unattached, []string{"v2"}) {
+	if p.Remaining != 8 || p.Moving != 8 || !slices.Equal(states(p), []string{"v1: in use on a", "v2: maintenance on a"}) {
 		t.Fatalf("first step: %+v", p)
 	}
 	// Each chunk has one move pending, to c: a second step requests nothing more.
@@ -241,7 +241,7 @@ func TestDrain(t *testing.T) {
 		}
 	}
 	completeMoves(t, c, "v1")
-	if p, _ := Step(ctx, c, "b"); p.Remaining != 4 || !slices.Equal(p.Unattached, []string{"v2"}) {
+	if p, _ := Step(ctx, c, "b"); p.Remaining != 4 || !slices.Equal(states(p), []string{"v2: maintenance on a"}) {
 		t.Fatalf("after v1 moved: %+v", p)
 	}
 	if _, err := c.Attach(ctx, &metav1.AttachRequest{Volume: "v2", Node: "c"}); err != nil {
@@ -296,7 +296,7 @@ func v2Moved(t *testing.T, c metav1.MetadataServiceClient, p Progress) {
 			t.Fatalf("v2 chunk %d: move %q -> %q", i, ch.GetMovingFromRef().GetNode(), ch.GetMovingToRef().GetNode())
 		}
 	}
-	if p.Remaining != 4 || p.Moving != 4 || len(p.Unattached) != 0 {
+	if p.Remaining != 4 || p.Moving != 4 || !slices.Equal(states(p), []string{"v2: in use on a"}) {
 		t.Fatalf("progress counts the deleted volume: %+v", p)
 	}
 }

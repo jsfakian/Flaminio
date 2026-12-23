@@ -94,6 +94,7 @@ type UseSnapshot struct {
 	FirstEpoch    uint64
 	Epoch         uint64
 	Target        string
+	Hold          string
 	Revision      int64
 	Creating      bool
 	Deleting      bool
@@ -159,6 +160,14 @@ func (s UseSnapshot) authority() UseAuthority {
 	return u
 }
 
+// held is Header.Held.
+func (s UseSnapshot) held() bool { return held(s.Target, s.Hold) }
+
+// initializing reports a private initialization, which is bound to its epoch and node.
+func (u *UseAuthority) initializing() bool {
+	return u != nil && (u.State == UseReserved || u.State == UseStarted)
+}
+
 func (s UseSnapshot) validate() error {
 	if !ValidID(s.Volume) || (s.Target != "" && !ValidID(s.Target)) || s.CreateProfile > UseProfileExt4 {
 		return fmt.Errorf("%w: use snapshot identity", ErrInvalid)
@@ -169,6 +178,9 @@ func (s UseSnapshot) validate() error {
 	u := s.authority()
 	if err := u.Validate(s.FirstEpoch, s.Epoch); err != nil {
 		return err
+	}
+	if u.initializing() && !s.held() {
+		return fmt.Errorf("%w: initialization of a volume that is not held", ErrUseConflict)
 	}
 	return u.ValidateIdentity(s.CreateProfile, s.Target)
 }
@@ -187,7 +199,7 @@ func (u UseAuthority) ValidateIdentity(createProfile UseProfile, target string) 
 	return nil
 }
 
-// PlanOrdinaryAdmission admits an existing ordinary target without advancing its epoch
+// PlanOrdinaryAdmission admits the ordinary target of a held volume without advancing its epoch
 // or granting credentials. Unlike Prepare, private initialization states always refuse.
 // Unknown may still require a sealing CAS, including at the maximum epoch.
 func PlanOrdinaryAdmission(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
@@ -198,7 +210,7 @@ func PlanOrdinaryAdmission(current, expected UseSnapshot, node string, profile U
 	if err != nil {
 		return UsePlan{}, err
 	}
-	if p.After.Target != node {
+	if p.After.Target != node || !p.After.held() {
 		return UsePlan{}, fmt.Errorf("%w: ordinary target changed", ErrUseConflict)
 	}
 	if err := p.admitOrdinary(profile); err != nil {
@@ -245,12 +257,13 @@ func usePlan(current, expected UseSnapshot) (UsePlan, error) {
 	return UsePlan{Before: before, After: after}, nil
 }
 
+// advance is Header.Attach.
 func (p *UsePlan) advance(node string) error {
 	if p.After.Epoch == ^uint64(0) {
 		return fmt.Errorf("%w: use epoch exhausted", ErrUseConflict)
 	}
 	p.After.Epoch++
-	p.After.Target = node
+	p.After.Target, p.After.Hold = node, ""
 	p.Changed = true
 	return nil
 }
@@ -299,8 +312,17 @@ func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProf
 	return p, nil
 }
 
+// PlanRestartUse is PlanOrdinaryUse for the target's own node. It does not seal Unknown, which is
+// for good, unless a client holds the volume (docs/issues/17).
+func PlanRestartUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
+	if !current.held() && current.authority().State == UseUnknown {
+		return UsePlan{}, fmt.Errorf("%w: no client holds the volume, and its use is not settled", ErrUseConflict)
+	}
+	return PlanOrdinaryUse(current, expected, node, profile)
+}
+
 // PlanPrepareUse reserves a FreshFs target under a new epoch without a public token.
-// Every admitted same-target retry preserves its epoch, including ordinary modes; Unknown
+// Every admitted same-target retry on a held volume preserves its epoch, including ordinary modes; Unknown
 // may still need a sealing CAS. Another target cannot transfer Reserved or Started work.
 func PlanPrepareUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
 	if !ValidID(node) || profile > UseProfileExt4 {
@@ -315,7 +337,7 @@ func PlanPrepareUse(current, expected UseSnapshot, node string, profile UseProfi
 		if profile != UseProfileExt4 {
 			return UsePlan{}, fmt.Errorf("%w: initialization profile", ErrUseConflict)
 		}
-		if p.After.Target == node {
+		if p.After.Target == node && p.After.held() {
 			return p, nil
 		}
 		if p.After.Use.State != UseFreshFs {
@@ -329,7 +351,7 @@ func PlanPrepareUse(current, expected UseSnapshot, node string, profile UseProfi
 		if err := p.admitOrdinary(profile); err != nil {
 			return UsePlan{}, err
 		}
-		if p.After.Target != node {
+		if p.After.Target != node || !p.After.held() {
 			if err := p.advance(node); err != nil {
 				return UsePlan{}, err
 			}
@@ -394,6 +416,11 @@ func PlanReserveInitialization(current, expected UseSnapshot, r InitializationIn
 	}
 	if u.State != UseFreshFs {
 		return UsePlan{}, fmt.Errorf("%w: initialization already reserved or unavailable", ErrUseConflict)
+	}
+	// A reservation is for good. A node that is the target without a client, for maintenance or
+	// after one, takes none (docs/issues/17): Prepare holds the volume first.
+	if !p.After.held() {
+		return UsePlan{}, fmt.Errorf("%w: no client holds the volume", ErrUseConflict)
 	}
 	if err := p.advance(r.Node); err != nil {
 		return UsePlan{}, err

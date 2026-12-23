@@ -53,6 +53,11 @@ const (
 	MetadataService_ReplaceReplicaStore_FullMethodName     = "/flaminio.meta.v1.MetadataService/ReplaceReplicaStore"
 	MetadataService_ReadIdentityVolumePage_FullMethodName  = "/flaminio.meta.v1.MetadataService/ReadIdentityVolumePage"
 	MetadataService_AttachIdentityVolume_FullMethodName    = "/flaminio.meta.v1.MetadataService/AttachIdentityVolume"
+	MetadataService_UnholdVolume_FullMethodName            = "/flaminio.meta.v1.MetadataService/UnholdVolume"
+	MetadataService_AttachMaintenance_FullMethodName       = "/flaminio.meta.v1.MetadataService/AttachMaintenance"
+	MetadataService_StartMaintenance_FullMethodName        = "/flaminio.meta.v1.MetadataService/StartMaintenance"
+	MetadataService_EndMaintenance_FullMethodName          = "/flaminio.meta.v1.MetadataService/EndMaintenance"
+	MetadataService_ListMaintenance_FullMethodName         = "/flaminio.meta.v1.MetadataService/ListMaintenance"
 	MetadataService_CompleteInitialReplicas_FullMethodName = "/flaminio.meta.v1.MetadataService/CompleteInitialReplicas"
 	MetadataService_OpenReplicaGrant_FullMethodName        = "/flaminio.meta.v1.MetadataService/OpenReplicaGrant"
 	MetadataService_ReadReplicaGrantPage_FullMethodName    = "/flaminio.meta.v1.MetadataService/ReadReplicaGrantPage"
@@ -131,6 +136,7 @@ type MetadataServiceClient interface {
 	PrepareVolumeUse(ctx context.Context, in *PrepareVolumeUseRequest, opts ...grpc.CallOption) (*VolumeResponse, error)
 	// Reserves one initialization operation for the current target process. Caller: that
 	// node's agent. Exact Reserved retries may recover credentials with the same nonce.
+	// FAILED_PRECONDITION while no client holds the volume: a drain's target formats nothing.
 	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
@@ -172,6 +178,22 @@ type MetadataServiceClient interface {
 	// Attaches a paged identity volume and issues its capability token.
 	// Caller: an administrator; or, with only_if_target, the node's agent for itself.
 	AttachIdentityVolume(ctx context.Context, in *AttachIdentityVolumeRequest, opts ...grpc.CallOption) (*AttachIdentityVolumeResponse, error)
+	// Records that a client's attach on node has ended. Applied only if node is the target and
+	// the volume is held, and not while its first format is reserved or started there. Changes no
+	// epoch. Caller: an administrator.
+	UnholdVolume(ctx context.Context, in *UnholdVolumeRequest, opts ...grpc.CallOption) (*UnholdVolumeResponse, error)
+	// Makes node the target of a volume that no client holds, under a new epoch, for
+	// maintenance. Issues no token. Caller: an administrator.
+	AttachMaintenance(ctx context.Context, in *AttachMaintenanceRequest, opts ...grpc.CallOption) (*AttachMaintenanceResponse, error)
+	// Takes a new epoch and its token, only while node is the maintenance target. Caller: that
+	// node's data plane.
+	StartMaintenance(ctx context.Context, in *StartMaintenanceRequest, opts ...grpc.CallOption) (*StartMaintenanceResponse, error)
+	// Ends node's maintenance of the volume: applied only while the record is a maintenance record
+	// naming node at epoch. Changes no epoch. Caller: that node's data plane.
+	EndMaintenance(ctx context.Context, in *EndMaintenanceRequest, opts ...grpc.CallOption) (*EndMaintenanceResponse, error)
+	// Volumes that name node as their maintenance target: at most 1024, the first by name. Caller:
+	// that node's data plane, or an administrator.
+	ListMaintenance(ctx context.Context, in *ListMaintenanceRequest, opts ...grpc.CallOption) (*ListMaintenanceResponse, error)
 	// Consumes durable INITIAL pending refs after create and fence are durable.
 	// Caller: that node's data plane.
 	CompleteInitialReplicas(ctx context.Context, in *CompleteInitialReplicasRequest, opts ...grpc.CallOption) (*CompleteInitialReplicasResponse, error)
@@ -462,6 +484,56 @@ func (c *metadataServiceClient) AttachIdentityVolume(ctx context.Context, in *At
 	return out, nil
 }
 
+func (c *metadataServiceClient) UnholdVolume(ctx context.Context, in *UnholdVolumeRequest, opts ...grpc.CallOption) (*UnholdVolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnholdVolumeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_UnholdVolume_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) AttachMaintenance(ctx context.Context, in *AttachMaintenanceRequest, opts ...grpc.CallOption) (*AttachMaintenanceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AttachMaintenanceResponse)
+	err := c.cc.Invoke(ctx, MetadataService_AttachMaintenance_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) StartMaintenance(ctx context.Context, in *StartMaintenanceRequest, opts ...grpc.CallOption) (*StartMaintenanceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartMaintenanceResponse)
+	err := c.cc.Invoke(ctx, MetadataService_StartMaintenance_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) EndMaintenance(ctx context.Context, in *EndMaintenanceRequest, opts ...grpc.CallOption) (*EndMaintenanceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EndMaintenanceResponse)
+	err := c.cc.Invoke(ctx, MetadataService_EndMaintenance_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ListMaintenance(ctx context.Context, in *ListMaintenanceRequest, opts ...grpc.CallOption) (*ListMaintenanceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListMaintenanceResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ListMaintenance_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *metadataServiceClient) CompleteInitialReplicas(ctx context.Context, in *CompleteInitialReplicasRequest, opts ...grpc.CallOption) (*CompleteInitialReplicasResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CompleteInitialReplicasResponse)
@@ -664,6 +736,7 @@ type MetadataServiceServer interface {
 	PrepareVolumeUse(context.Context, *PrepareVolumeUseRequest) (*VolumeResponse, error)
 	// Reserves one initialization operation for the current target process. Caller: that
 	// node's agent. Exact Reserved retries may recover credentials with the same nonce.
+	// FAILED_PRECONDITION while no client holds the volume: a drain's target formats nothing.
 	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	// buf:lint:ignore RPC_REQUEST_STANDARD_NAME
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
@@ -705,6 +778,22 @@ type MetadataServiceServer interface {
 	// Attaches a paged identity volume and issues its capability token.
 	// Caller: an administrator; or, with only_if_target, the node's agent for itself.
 	AttachIdentityVolume(context.Context, *AttachIdentityVolumeRequest) (*AttachIdentityVolumeResponse, error)
+	// Records that a client's attach on node has ended. Applied only if node is the target and
+	// the volume is held, and not while its first format is reserved or started there. Changes no
+	// epoch. Caller: an administrator.
+	UnholdVolume(context.Context, *UnholdVolumeRequest) (*UnholdVolumeResponse, error)
+	// Makes node the target of a volume that no client holds, under a new epoch, for
+	// maintenance. Issues no token. Caller: an administrator.
+	AttachMaintenance(context.Context, *AttachMaintenanceRequest) (*AttachMaintenanceResponse, error)
+	// Takes a new epoch and its token, only while node is the maintenance target. Caller: that
+	// node's data plane.
+	StartMaintenance(context.Context, *StartMaintenanceRequest) (*StartMaintenanceResponse, error)
+	// Ends node's maintenance of the volume: applied only while the record is a maintenance record
+	// naming node at epoch. Changes no epoch. Caller: that node's data plane.
+	EndMaintenance(context.Context, *EndMaintenanceRequest) (*EndMaintenanceResponse, error)
+	// Volumes that name node as their maintenance target: at most 1024, the first by name. Caller:
+	// that node's data plane, or an administrator.
+	ListMaintenance(context.Context, *ListMaintenanceRequest) (*ListMaintenanceResponse, error)
 	// Consumes durable INITIAL pending refs after create and fence are durable.
 	// Caller: that node's data plane.
 	CompleteInitialReplicas(context.Context, *CompleteInitialReplicasRequest) (*CompleteInitialReplicasResponse, error)
@@ -819,6 +908,21 @@ func (UnimplementedMetadataServiceServer) ReadIdentityVolumePage(context.Context
 }
 func (UnimplementedMetadataServiceServer) AttachIdentityVolume(context.Context, *AttachIdentityVolumeRequest) (*AttachIdentityVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AttachIdentityVolume not implemented")
+}
+func (UnimplementedMetadataServiceServer) UnholdVolume(context.Context, *UnholdVolumeRequest) (*UnholdVolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UnholdVolume not implemented")
+}
+func (UnimplementedMetadataServiceServer) AttachMaintenance(context.Context, *AttachMaintenanceRequest) (*AttachMaintenanceResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AttachMaintenance not implemented")
+}
+func (UnimplementedMetadataServiceServer) StartMaintenance(context.Context, *StartMaintenanceRequest) (*StartMaintenanceResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartMaintenance not implemented")
+}
+func (UnimplementedMetadataServiceServer) EndMaintenance(context.Context, *EndMaintenanceRequest) (*EndMaintenanceResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EndMaintenance not implemented")
+}
+func (UnimplementedMetadataServiceServer) ListMaintenance(context.Context, *ListMaintenanceRequest) (*ListMaintenanceResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListMaintenance not implemented")
 }
 func (UnimplementedMetadataServiceServer) CompleteInitialReplicas(context.Context, *CompleteInitialReplicasRequest) (*CompleteInitialReplicasResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CompleteInitialReplicas not implemented")
@@ -1333,6 +1437,96 @@ func _MetadataService_AttachIdentityVolume_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MetadataService_UnholdVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnholdVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).UnholdVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_UnholdVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).UnholdVolume(ctx, req.(*UnholdVolumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_AttachMaintenance_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AttachMaintenanceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).AttachMaintenance(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_AttachMaintenance_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).AttachMaintenance(ctx, req.(*AttachMaintenanceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_StartMaintenance_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartMaintenanceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).StartMaintenance(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_StartMaintenance_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).StartMaintenance(ctx, req.(*StartMaintenanceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_EndMaintenance_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndMaintenanceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).EndMaintenance(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_EndMaintenance_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).EndMaintenance(ctx, req.(*EndMaintenanceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ListMaintenance_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListMaintenanceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ListMaintenance(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ListMaintenance_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ListMaintenance(ctx, req.(*ListMaintenanceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MetadataService_CompleteInitialReplicas_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CompleteInitialReplicasRequest)
 	if err := dec(in); err != nil {
@@ -1691,6 +1885,26 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AttachIdentityVolume",
 			Handler:    _MetadataService_AttachIdentityVolume_Handler,
+		},
+		{
+			MethodName: "UnholdVolume",
+			Handler:    _MetadataService_UnholdVolume_Handler,
+		},
+		{
+			MethodName: "AttachMaintenance",
+			Handler:    _MetadataService_AttachMaintenance_Handler,
+		},
+		{
+			MethodName: "StartMaintenance",
+			Handler:    _MetadataService_StartMaintenance_Handler,
+		},
+		{
+			MethodName: "EndMaintenance",
+			Handler:    _MetadataService_EndMaintenance_Handler,
+		},
+		{
+			MethodName: "ListMaintenance",
+			Handler:    _MetadataService_ListMaintenance_Handler,
 		},
 		{
 			MethodName: "CompleteInitialReplicas",

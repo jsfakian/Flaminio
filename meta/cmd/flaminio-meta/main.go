@@ -7,6 +7,8 @@
 //	flaminio-meta [--server host:7400] create <volume> <size> [replicas] [min-isr] [chunk] [prefer-node] [failure-domain] [policy]
 //	flaminio-meta [--server host:7400] get <volume>
 //	flaminio-meta [--server host:7400] [--target-nonce HEX] attach <volume> <node> [unless-target|only-if-target]
+//	flaminio-meta [--server host:7400] unhold <volume> <node>     (its client's attach on node has ended)
+//	flaminio-meta [--server host:7400] maintain <volume> <node>     (maintenance attach, if no client holds it)
 //	flaminio-meta [--server host:7400] delete <volume>
 //	flaminio-meta [--server host:7400] volumes
 //	flaminio-meta [--server host:7400] stores [volume]     (lost stores, blocked chunks, quarantines)
@@ -233,15 +235,20 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|delete|volumes|stores|move|drain|undrain|tombstones|confirm|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|tombstones|confirm|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   confirm <volume> <node> --replicas-deleted: only through lab.sh vol-confirm, which checks on the
   node first; never typed by hand or taken from shell history. Confirm as the node's IO or an
   administrator. A node confirmed while it still holds replicas keeps them, and a volume created
   again with that name serves their data there, or is deposed by them (docs/issues/14).
+  unhold: records that the client's attach on <node> has ended, so that a drain may move the volume:
+  only once it is detached there. Without "applied" in the answer, nothing changed.
+  maintain: makes <node> the volume's maintenance target, unless a client holds the volume (then the
+  answer has no "applied", and nothing changed).
   move: refused if the volume's failure domain is strict and does not allow <to> (get shows it).
-  drain: exits 1, naming the volumes, once no replica left on the node has a destination.
+  drain: exits 1, naming the volumes, once no replica left on the node has a destination. A volume
+  that no client holds is moved by a maintenance target, which the drain asks for.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -538,6 +545,14 @@ func client(args []string, stdout, stderr io.Writer) error {
 				UnlessTarget: mode == "unless-target", OnlyIfTarget: mode == "only-if-target",
 				TargetNonce: targetNonce,
 			})
+		}
+	case "unhold":
+		if err = need(2); err == nil {
+			out, err = c.UnholdVolume(ctx, &metav1.UnholdVolumeRequest{Volume: args[1], Node: args[2]})
+		}
+	case "maintain":
+		if err = need(2); err == nil {
+			out, err = c.AttachMaintenance(ctx, &metav1.AttachMaintenanceRequest{Volume: args[1], Node: args[2]})
 		}
 	case "delete":
 		if err = need(1); err == nil {

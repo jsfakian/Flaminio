@@ -3419,7 +3419,7 @@ mod tests {
     //! unless a test holds them back: a failed local read (docs/issues/5), and the order of
     //! bulk work (docs/issues/11).
     use super::*;
-    use crate::meta::{ChunkMeta, MetaRequest, Metadata};
+    use crate::meta::{ChunkMeta, Hold, MetaRequest, Metadata};
     use crate::msg::Request;
     use crate::replica::Replica;
     use crate::sim::Rng;
@@ -3448,6 +3448,7 @@ mod tests {
             let view = VolumeMeta {
                 epoch: 3,
                 target: Some(TARGET),
+                hold: Hold::Unmarked,
                 min_isr: 1,
                 blocks_per_chunk: BLOCKS,
                 chunks: vec![ChunkMeta {
@@ -3471,6 +3472,7 @@ mod tests {
         let view = VolumeMeta {
             epoch: 3,
             target: Some(TARGET),
+            hold: Hold::Unmarked,
             min_isr: 1,
             blocks_per_chunk: blocks,
             chunks: placement

@@ -62,6 +62,9 @@ pub enum Call {
     ListReleases(pb::ListReleasesRequest),
     ConfirmRelease(pb::ConfirmReleaseRequest),
     ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest),
+    ListMaintenance(pb::ListMaintenanceRequest),
+    StartMaintenance(pb::StartMaintenanceRequest),
+    EndMaintenance(pb::EndMaintenanceRequest),
 }
 
 impl Call {
@@ -91,12 +94,15 @@ impl Call {
             Self::ConfirmDeletion(r) => r.volume.as_bytes(),
             Self::ConfirmRelease(r) => r.volume.as_bytes(),
             Self::ReplaceReplicaStore(r) => r.volume.as_bytes(),
+            Self::StartMaintenance(r) => r.volume.as_bytes(),
+            Self::EndMaintenance(r) => r.volume.as_bytes(),
             Self::RegisterNode(_)
             | Self::NodeHeartbeat(_)
             | Self::ListNodes(_)
             | Self::ObserveEnrollmentStore(_)
             | Self::ListTombstones(_)
-            | Self::ListReleases(_) => &[],
+            | Self::ListReleases(_)
+            | Self::ListMaintenance(_) => &[],
         }
     }
 }
@@ -125,6 +131,9 @@ pub enum Answer {
     ListReleases(pb::ListReleasesResponse),
     ConfirmRelease(pb::ConfirmReleaseResponse),
     ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse),
+    ListMaintenance(pb::ListMaintenanceResponse),
+    StartMaintenance(pb::StartMaintenanceResponse),
+    EndMaintenance(pb::EndMaintenanceResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
         code: tonic::Code,
@@ -451,6 +460,11 @@ async fn call_any(
     last
 }
 
+/// The largest page of a volume: the service sends no larger one (`identityPageBound` in
+/// meta/service), whatever the names and moves in it. A larger reply is refused before it is decoded:
+/// a decoded message can hold more memory than its own encoding shows.
+pub const VOLUME_PAGE_BYTES: usize = 393_216;
+
 async fn unary<Req, Resp>(
     ch: Channel,
     method: &'static str,
@@ -460,8 +474,22 @@ where
     Req: prost::Message + Send + Sync + 'static,
     Resp: prost::Message + Default + Send + Sync + 'static,
 {
+    unary_within(ch, method, req, 4 << 20).await
+}
+
+/// `unary`, with a reply of at most `max_reply` bytes.
+async fn unary_within<Req, Resp>(
+    ch: Channel,
+    method: &'static str,
+    req: Req,
+    max_reply: usize,
+) -> Result<Resp, tonic::Status>
+where
+    Req: prost::Message + Send + Sync + 'static,
+    Resp: prost::Message + Default + Send + Sync + 'static,
+{
     let mut grpc = tonic::client::Grpc::new(ch)
-        .max_decoding_message_size(4 << 20)
+        .max_decoding_message_size(max_reply)
         .max_encoding_message_size(4 << 20);
     grpc.ready()
         .await
@@ -498,9 +526,11 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::CompleteInitialReplicas(r) => unary(ch, "CompleteInitialReplicas", r)
             .await
             .map(Answer::CompleteInitialReplicas),
-        Call::ReadIdentityVolumePage(r) => unary(ch, "ReadIdentityVolumePage", r)
-            .await
-            .map(Answer::ReadIdentityVolumePage),
+        Call::ReadIdentityVolumePage(r) => {
+            unary_within(ch, "ReadIdentityVolumePage", r, VOLUME_PAGE_BYTES)
+                .await
+                .map(Answer::ReadIdentityVolumePage)
+        }
         Call::AttachIdentityVolume(r) => unary(ch, "AttachIdentityVolume", r)
             .await
             .map(Answer::AttachIdentityVolume),
@@ -520,6 +550,15 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::ReplaceReplicaStore(r) => unary(ch, "ReplaceReplicaStore", r)
             .await
             .map(Answer::ReplaceReplicaStore),
+        Call::ListMaintenance(r) => unary(ch, "ListMaintenance", r)
+            .await
+            .map(Answer::ListMaintenance),
+        Call::StartMaintenance(r) => unary(ch, "StartMaintenance", r)
+            .await
+            .map(Answer::StartMaintenance),
+        Call::EndMaintenance(r) => unary(ch, "EndMaintenance", r)
+            .await
+            .map(Answer::EndMaintenance),
     };
     r.unwrap_or_else(|s| Answer::Failed {
         code: s.code(),
@@ -529,6 +568,11 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
 
 /// Encoded size of one grant page, used to enforce the 136 KiB cap.
 pub fn grant_page_encoded_len(page: &pb::ReadReplicaGrantPageResponse) -> usize {
+    prost::Message::encoded_len(page)
+}
+
+/// Encoded size of one page of a volume, used to enforce [`VOLUME_PAGE_BYTES`].
+pub fn volume_page_encoded_len(page: &pb::ReadIdentityVolumePageResponse) -> usize {
     prost::Message::encoded_len(page)
 }
 

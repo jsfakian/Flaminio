@@ -740,7 +740,9 @@ claims them.
 1. `Cordoned`: no new chunks are placed on it.
 2. `Draining`: each chunk replica gets a new replica elsewhere (copy plus live write mirroring,
    §11.4). Once the new replica joins the ISR, the old one is removed. **Redundancy never drops
-   during a drain.** Controllers retain the drain generation from the mark and call `CheckDrain`
+   during a drain.** A volume that no client holds is moved by a target without a device, which the
+   drain asks for on a node that has, or is about to have, one of its replicas (docs/issues/17).
+   Controllers retain the drain generation from the mark and call `CheckDrain`
    before treating the node as empty: a zero visible-volume scan alone is not completion
    (docs/issues/78).
 3. `Drained`, then `release`: the per-disk keys are destroyed (crypto-erase), NVMe
@@ -955,7 +957,7 @@ then depose it, and whose data it adopts.
 |---|---|---|
 | Malicious or compromised **tenant pod** | Read or alter other tenants' volumes | No data-plane network reachability from pods (NetworkPolicy and a dedicated port on host networking), CSI path validation, nosuid/nodev mounts |
 | **Network attacker** on the cluster or storage network | Sniff or tamper with data and control traffic | mTLS everywhere, with kTLS on the data path |
-| **Compromised node** | Read or alter volumes it does not host targets for | Capability tokens scoped by volume, epoch and node. Encryption at the target, so replica nodes see only ciphertext. Authenticated mode |
+| **Compromised node** | Read or alter volumes it does not host targets for | Capability tokens scoped by volume, epoch and node. Encryption at the target, so replica nodes see only ciphertext. Authenticated mode. During a drain a maintenance node hosts the target of a volume that no client holds: only an administrator names it, and the node gets no token before (docs/issues/17) |
 | **Stolen, RMA'd or decommissioned disk** | Recover data | Encryption at rest, crypto-erase on release, secure erase |
 | **Compromised backup bucket** | Read, alter or delete backups | Client-side encryption, keyed addressing, Object Lock, write-only uploader credentials |
 | **Over-privileged Kubernetes user** | Destroy data | Split RBAC (admin CRDs vs tenant), admission policy, audit log, deletion protection |
@@ -1125,6 +1127,20 @@ Standard objects (`StorageClass`, `PVC`, `VolumeSnapshotClass`) remain the tenan
   empty list does not make a rollback safe), with no creation running
   (add the connection flags; `metactl` in the lab):
   `for v in $(flaminio-meta volumes | jq -r '.ids[]?'); do flaminio-meta get "$v" | jq -r '.volume | select(.failureDomain == "rack" or .failureDomain == "zone") | .id'; done`
+- **Recorded holds (docs/issues/17).** The record of a volume says when no client holds it, and a drain
+  moves only those without help from a client's target. *Upgrading*, each step once the whole of the
+  one before is done: every metadata instance; the data planes, the CSI driver and `lab.sh`; then
+  `flaminio-meta drain`. Then unhold, once, each volume that was detached before the upgrade
+  (`flaminio-meta unhold <volume> <node>`): its record still says held, so no drain moves it.
+  *Going back*, the reverse order: stop the drains; then the CSI driver and `lab.sh`, and the data
+  planes; the metadata service last, and only once no record names a target without being held. A
+  client's attach clears that mark: start a pod that uses the volume. `flaminio-meta attach` is not a way to
+  do it: it attaches as raw, for good where the volume's use is not recorded yet. An older
+  metadata service cannot read a volume that is marked not held or under maintenance (`DataLoss`):
+  no client loses it, but it cannot attach until a newer instance answers. A CSI driver newer than
+  the metadata service fails every publish and unpublish. The rule on recorded failure domains above
+  holds beside this one, and is the stricter: once this version has created a volume, there is no going back.
+  The commands are in the [lab guide](lab.md#upgrading-and-going-back-docsissues17).
 - **Versioning.** The on-disk format uses compat/ro-compat/incompat feature flags. The
   replication protocol negotiates its version per session. Version N-1 interoperates with N.
   New on-disk features are enabled only after an explicit `finalize` step, so a rollback stays

@@ -20,7 +20,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 8 | Deleting a volume's replicas | Done: 100 PVC create/delete cycles leave the stores' used space where it started. After #90 activation, own-node IO lists and confirms exact store refs | With the node agent (step 6) | [#8](https://github.com/jsfakian/Flaminio/issues/8) |
 | 9 | The data plane in Kubernetes | `flaminio-io node` runs as a systemd unit beside the kubelet; the CSI node plugin drives it through its control socket | With the node agent (step 6) | [#12](https://github.com/jsfakian/Flaminio/issues/12) |
 | 10 | A faster first attach after a restart | Attach limits sized for what an attach does now (docs/issues/6); partition scanning goes off once libublk accepts the flag (ublk-org/libublk-rs#72) | With item 2 | [#6](https://github.com/jsfakian/Flaminio/issues/6) |
-| 11 | Draining volumes that are not attached | A drain moves only attached volumes: their target carries the moves out | With the operator | [#17](https://github.com/jsfakian/Flaminio/issues/17) |
+| 11 | Draining volumes that are not attached | Built: a drain moves a volume that no client holds through a maintenance target, a target without a device. `make drain-unattached` has not run yet | A run on hosts that can attach a volume | [#17](https://github.com/jsfakian/Flaminio/issues/17) |
 | 12 | Zero-copy local reads after an attach | With `--zero-copy`, local reads that waited for reconciliation fail with EINVAL, and the target drops the local replica for 3 s each time | Before the chaos run (step 8) | [#5](https://github.com/jsfakian/Flaminio/issues/5) |
 | 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | #90 deletes released copies; older ones that no record names, and `ForgetNode` for a store that is gone, remain | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
 | 14 | Tombstones on nodes outside Kubernetes | After #90 activation, own-node IO sweeps; the CSI agent cannot list or confirm. For a data node that must be confirmed by hand (fl-c), an operator uses `lab.sh vol-confirm` as that node's IO | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
@@ -282,14 +282,22 @@ wait for it.
 
 ## 11. Draining volumes that are not attached
 
-Moves are carried out by the volume's target, so a volume without one keeps its replicas on a
-draining node until it is next attached. The drain lists such volumes.
+Moves are carried out by the volume's target, so a volume without one kept its replicas on a
+draining node until it was next attached.
 
 **Steps:**
-1. **A maintenance target.** The drain attaches the volume to a node that can serve it but has
-   no device for it: a target without a ublk device, which resyncs and moves, then detaches.
-   That needs targets without devices, which come with item 5 (several volumes per node).
-2. *Done when:* draining a node that holds replicas of unattached volumes completes, and
+1. ✅ **A maintenance target** ([#17](issues/17/decisions.md)). The record says whether a client holds the
+   volume. For one that is not held, the drain makes a node with a replica, or about to have one,
+   its target, without a ublk device; it resyncs and moves, then ends.
+2. **Left: `make drain-unattached`,** which has not run yet.
+3. **Left, by design:**
+   - a held volume whose target does not run is not moved: the drain waits for it;
+   - a volume detached before this change needs one `flaminio-meta unhold`
+     ([lab guide](lab.md#upgrading-and-going-back-docsissues17));
+   - a volume that no client holds and that is short of replicas, with no drain, is not repaired;
+   - each node's listing of its maintenance reads every volume's header, every 5 s: an index would
+     avoid it.
+4. *Done when:* draining a node that holds replicas of unattached volumes completes, and
    attaching those volumes afterwards finds their data on the new nodes.
 
 ## 12. Zero-copy local reads after an attach

@@ -208,7 +208,7 @@ func (f *prepareMetaFake) Attach(context.Context, *metav1.AttachRequest) (*metav
 
 func TestControllerPublishPrepareChecks(t *testing.T) {
 	good := func() *metav1.Volume {
-		return &metav1.Volume{Id: "v", Epoch: 5, Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4,
+		return &metav1.Volume{Id: "v", Held: true, Epoch: 5, Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4,
 			Initialization: &metav1.InitializationState{FirstEpoch: 4}}
 	}
 	for _, x := range []struct {
@@ -225,11 +225,11 @@ func TestControllerPublishPrepareChecks(t *testing.T) {
 		{"no first epoch", &metav1.Volume{Id: "v", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4}, good(), false, mountCap(""), codes.FailedPrecondition, 0},
 		{"contradicts create profile", good(), good(), false, blockCap(), codes.FailedPrecondition, 0},
 		{"another volume read", &metav1.Volume{Id: "w", Initialization: &metav1.InitializationState{FirstEpoch: 4}}, good(), false, mountCap(""), codes.Internal, 0},
-		{"old server", good(), good(), true, mountCap(""), codes.FailedPrecondition, 1},
-		{"reply other target", good(), &metav1.Volume{Id: "v", Target: "b", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
-		{"reply other incarnation", good(), &metav1.Volume{Id: "v", Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 9}}, false, mountCap(""), codes.Internal, 1},
-		{"reply other profile", good(), &metav1.Volume{Id: "v", Target: "a", Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
-		{"reply other volume", good(), &metav1.Volume{Id: "w", Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
+		{"old server", good(), good(), true, mountCap(""), codes.Unavailable, 1},
+		{"reply other target", good(), &metav1.Volume{Held: true, Id: "v", Target: "b", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
+		{"reply other incarnation", good(), &metav1.Volume{Held: true, Id: "v", Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 9}}, false, mountCap(""), codes.Internal, 1},
+		{"reply other profile", good(), &metav1.Volume{Held: true, Id: "v", Target: "a", Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
+		{"reply other volume", good(), &metav1.Volume{Held: true, Id: "w", Target: "a", UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 4}}, false, mountCap(""), codes.Internal, 1},
 	} {
 		f := &prepareMetaFake{volume: x.volume, prepared: x.prepared, unimplemented: x.unimpl}
 		c := &Controller{Meta: serveMeta(t, f)}
@@ -515,7 +515,7 @@ func TestControllerPublishPrepareWire(t *testing.T) {
 			}
 			name := fmt.Sprintf("created %v, block=%v", created, block)
 			read := &metav1.Volume{Id: "v", Epoch: 3, Target: "old", UseProfile: created, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
-			placed := &metav1.Volume{Id: "v", Epoch: 9, Target: "n", UseProfile: created, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
+			placed := &metav1.Volume{Held: true, Id: "v", Epoch: 9, Target: "n", UseProfile: created, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 			m, log := serveRecorded(t, &prepareWireFake{volume: read, prepared: placed})
 			c := &Controller{Meta: m}
 			r, err := c.ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: vc})
@@ -539,18 +539,18 @@ func TestControllerPublishPrepareWire(t *testing.T) {
 	// Volume.use_profile is create identity: a Prepare reply that reports the requested
 	// profile for an Unknown-created volume is not that volume.
 	read := &metav1.Volume{Id: "v", Epoch: 3, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
-	sealed := &metav1.Volume{Id: "v", Epoch: 4, Target: "n", UseProfile: metav1.UseProfile_USE_PROFILE_RAW, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
+	sealed := &metav1.Volume{Held: true, Id: "v", Epoch: 4, Target: "n", UseProfile: metav1.UseProfile_USE_PROFILE_RAW, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
 	m, _ := serveRecorded(t, &prepareWireFake{volume: read, prepared: sealed})
 	_, err := (&Controller{Meta: m}).ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: blockCap()})
 	wantCode(t, "reply rewrites an unknown create profile", err, codes.Internal)
-	// An empty reply is not a placement.
+	// An empty reply is not a placement: it is not held (docs/issues/17, S19).
 	m, _ = serveRecorded(t, &prepareWireFake{volume: read})
 	_, err = (&Controller{Meta: m}).ControllerPublishVolume(ctx, &csi.ControllerPublishVolumeRequest{VolumeId: "v", NodeId: "n", VolumeCapability: blockCap()})
-	wantCode(t, "empty prepare reply", err, codes.Internal)
+	wantCode(t, "empty prepare reply", err, codes.Unavailable)
 }
 
-// 79-U6a-5: GetVolume and Prepare errors pass through unchanged (Unimplemented Prepare
-// excepted); a failed read sends no Prepare; nothing falls back to Attach.
+// 79-U6a-5: GetVolume and Prepare errors pass through unchanged (Unimplemented Prepare, an
+// older instance's, is Unavailable: docs/issues/17, S19); a failed read sends no Prepare; nothing falls back to Attach.
 func TestControllerPublishPrepareErrors(t *testing.T) {
 	ctx := context.Background()
 	read := &metav1.Volume{Id: "v", Epoch: 3, UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, Initialization: &metav1.InitializationState{FirstEpoch: 2}}
@@ -566,7 +566,8 @@ func TestControllerPublishPrepareErrors(t *testing.T) {
 	for _, x := range []struct{ code, want codes.Code }{
 		{codes.FailedPrecondition, codes.FailedPrecondition}, {codes.Aborted, codes.Aborted}, {codes.NotFound, codes.NotFound},
 		{codes.PermissionDenied, codes.PermissionDenied}, {codes.InvalidArgument, codes.InvalidArgument},
-		{codes.Unavailable, codes.Unavailable}, {codes.Unimplemented, codes.FailedPrecondition},
+		{codes.Unavailable, codes.Unavailable}, {codes.Unimplemented, codes.Unavailable},
+		{codes.DataLoss, codes.DataLoss},
 	} {
 		m, log := serveRecorded(t, &prepareWireFake{volume: read, prepareErr: status.Error(x.code, "prepare")})
 		c := &Controller{Meta: m}

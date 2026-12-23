@@ -118,6 +118,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
 	@bash scripts/tools/block-contracts-test.sh
+	@bash scripts/tools/drain-unattached-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
 	@bash scripts/tools/phys-node-test.sh
 	@bash scripts/tools/failover-policy-test.sh
@@ -281,7 +282,7 @@ net-check: ## End-to-end check: fl-a -> rhythm-backup -> fl-b
 ##@ Lab: metadata (phase 1; VM=w is the witness, VM=cluster all three)
 
 .PHONY: node-up node-down node-status vol-create vol-attach vol-show vol-delete node-fault node-fault-both multi-vol
-node-up: ## Phase-1 nodes (MAX_VOLUMES=8, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
+node-up: ## Phase-1 nodes (MAX_VOLUMES=8, MAX_MAINTENANCE=2, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
 	FORMAT=$(or $(FORMAT),0) $(LAB) node up $(VM)
 
 node-down: ## Stop the phase-1 nodes
@@ -315,7 +316,7 @@ multi-vol: ## Two distinct verified volumes for at least 10 minutes, then depose
 block-contracts: ## The kernel's view of the block durability contract (#84), on a 1 GiB volume of its own (NODE=a|b|physical node, CONFIRM=yes); then VOL=<run> make vol-delete
 	NODE='$(or $(NODE),a)' CONFIRM='$(CONFIRM)' scripts/checks/block-contracts.sh
 
-.PHONY: data-node-up agent-disks drain-test domain-drain-test
+.PHONY: data-node-up agent-disks drain-test domain-drain-test drain-unattached
 data-node-up: ## fl-c, a third data node: VM, overlay, identities, build, disk claimed by the node agent, node
 	$(LAB) data-node-up
 
@@ -327,6 +328,9 @@ drain-test: ## Verified writes while fl-b is drained into fl-c; fl-c alone then 
 
 domain-drain-test: ## Drains keep a zone/strict volume's zones, or fail and say why; bestEffort falls back (no other volume may exist)
 	$(LAB) domain-drain-test
+
+drain-unattached: ## Drains of fl-b move volumes that no client holds, through a crash of the maintenance node; ends with drain-test (SIZE=4G; no other volume may exist)
+	SIZE='$(or $(SIZE),4G)' scripts/checks/drain-unattached.sh
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

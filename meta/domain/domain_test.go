@@ -38,6 +38,7 @@ type vector struct {
 	After   struct {
 		Epoch  uint64        `json:"epoch"`
 		Target string        `json:"target"`
+		Hold   string        `json:"hold"`
 		Chunks []vectorChunk `json:"chunks"`
 	} `json:"after"`
 }
@@ -53,6 +54,7 @@ func TestVectors(t *testing.T) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 1<<20)
 	line, applied, rejected := 0, 0, 0
+	attaches := map[string][2]int{} // op: applied, refused
 	for sc.Scan() {
 		line++
 		var x vector
@@ -64,8 +66,6 @@ func TestVectors(t *testing.T) {
 			v = NewVolume(Spec{ID: "v", MinISR: x.MinISR}, x.Placement)
 			v.Start(x.FirstEpoch)
 			continue
-		case "attach":
-			v.Attach(x.Node)
 		case "move":
 			ok := CheckMove(&v.Chunks[x.Chunk], x.From, x.To)
 			if ok != x.Applied {
@@ -92,14 +92,30 @@ func TestVectors(t *testing.T) {
 					v.Chunks[c.Chunk] = named[i]
 				}
 			}
+		default:
+			ok, known := applyTransition(&v.Header, x.Op, x.Node, x.Epoch)
+			if !known {
+				t.Fatalf("line %d: op %q", line, x.Op)
+			}
+			if ok != x.Applied {
+				t.Fatalf("line %d: %s applied %v, Rust model says %v", line, x.Op, ok, x.Applied)
+			}
+			n := attaches[x.Op]
+			if ok {
+				n[0]++
+			} else {
+				n[1]++
+			}
+			attaches[x.Op] = n
 		}
 		if x.Applied {
 			applied++
 		} else {
 			rejected++
 		}
-		if v.Epoch != x.After.Epoch || v.Target != x.After.Target {
-			t.Fatalf("line %d: epoch %d target %q, want %d %q", line, v.Epoch, v.Target, x.After.Epoch, x.After.Target)
+		if v.Epoch != x.After.Epoch || v.Target != x.After.Target || v.Hold != x.After.Hold {
+			t.Fatalf("line %d: epoch %d target %q hold %q, want %d %q %q", line, v.Epoch, v.Target, v.Hold,
+				x.After.Epoch, x.After.Target, x.After.Hold)
 		}
 		for i, c := range x.After.Chunks {
 			got := v.Chunks[i]
@@ -118,6 +134,12 @@ func TestVectors(t *testing.T) {
 	}
 	if applied < 1000 || rejected < 500 {
 		t.Fatalf("too few vectors: %d applied, %d rejected", applied, rejected)
+	}
+	for _, op := range []string{"attach", "publish", "restart", "unhold", "attach_maintenance", "start_maintenance", "end_maintenance"} {
+		refusable := op != "attach" && op != "publish"
+		if n := attaches[op]; n[0] < 20 || refusable && n[1] < 20 {
+			t.Errorf("too few %s vectors: %d applied, %d refused", op, n[0], n[1])
+		}
 	}
 	t.Logf("%d transitions match the Rust model (%d applied, %d rejected)", applied+rejected, applied, rejected)
 }

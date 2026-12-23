@@ -575,7 +575,8 @@ func TestFailureDomainCommands(t *testing.T) {
 	}
 	out, progress, err := f.run(admin, "drain", "fl-b", "20s")
 	if err == nil || out != "" || !strings.Contains(err.Error(), "drain of fl-b cannot finish: 1 chunk replicas have no destination: v (zone/strict, 1 chunks: ") ||
-		!strings.Contains(progress, "1 blocked (no destination): v (zone/strict") {
+		!strings.Contains(progress, "1 blocked (no destination): v (zone/strict") ||
+		!strings.Contains(progress, "; v: waiting: no destination (zone/strict)\n") {
 		t.Fatalf("drain: stdout %q, stderr %q, %v", out, progress, err)
 	}
 	run("undrain", "fl-b")
@@ -585,5 +586,50 @@ func TestFailureDomainCommands(t *testing.T) {
 	}
 	if !strings.Contains(usage, "drain: exits 1") || !strings.Contains(usage, "move: refused if") {
 		t.Fatal("the usage text does not say how move and drain fail")
+	}
+}
+
+// unhold and maintain print the answer, and succeed when it says nothing changed (docs/issues/17).
+func TestUnholdAndMaintain(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	if err := f.create("v"); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []struct {
+		args                       []string
+		applied, held, maintenance bool
+		target                     string
+	}{
+		{[]string{"attach", "v", "fl-a"}, false, true, false, "fl-a"},
+		{[]string{"maintain", "v", "fl-b"}, false, true, false, "fl-a"},
+		{[]string{"unhold", "v", "fl-b"}, false, true, false, "fl-a"},
+		{[]string{"unhold", "v", "fl-a"}, true, false, false, "fl-a"},
+		{[]string{"maintain", "v", "fl-b"}, true, false, true, "fl-b"},
+	} {
+		out, _, err := f.run(admin, x.args...)
+		if err != nil {
+			t.Fatalf("%v: %v", x.args, err)
+		}
+		var r struct {
+			Applied bool
+			Volume  struct {
+				Target            string
+				Held, Maintenance bool
+			}
+		}
+		if err := json.Unmarshal([]byte(out), &r); err != nil || r.Applied != x.applied || r.Volume.Held != x.held ||
+			r.Volume.Maintenance != x.maintenance || r.Volume.Target != x.target {
+			t.Fatalf("%v: %v in %s", x.args, err, out)
+		}
+	}
+	calls := f.total()
+	for _, command := range []string{"unhold", "maintain"} {
+		if _, _, err := f.run(admin, command, "v"); err == nil || f.total() != calls {
+			t.Fatalf("%s without a node: %v", command, err)
+		}
+		if !strings.Contains(usage, "|"+command+"|") {
+			t.Fatalf("the usage text does not name %s", command)
+		}
 	}
 }

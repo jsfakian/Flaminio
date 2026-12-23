@@ -34,6 +34,10 @@ struct Incarnation {
     starts: usize,
     create_profile: Option<Profile>,
     op: Option<(String, String, u64, Vec<u8>)>,
+    /// Whether a client's attach stood at the last commit.
+    held: bool,
+    /// The epoch of the commit that settled an unknown use while no client held the volume.
+    sealed_unheld: Option<u64>,
 }
 
 // This oracle knows the contract's forbidden states, never the planners, target registry,
@@ -73,6 +77,19 @@ fn check(history: &[Event]) -> Result<Counts, &'static str> {
                 if matches!(u.state, State::Unknown | State::SealedRaw) {
                     i.nonfresh_seen = true;
                 }
+                let held = !snapshot.target.is_empty() && !snapshot.unheld;
+                if matches!(u.state, State::Reserved | State::Started) {
+                    if i.state == Some(State::FreshFs) && !i.held {
+                        return Err("NoReservationUnheld");
+                    }
+                    if !held {
+                        return Err("NoUnholdOfInitialization");
+                    }
+                }
+                if i.state == Some(State::Unknown) && u.state != State::Unknown && !i.held {
+                    i.sealed_unheld = Some(snapshot.epoch);
+                }
+                i.held = held;
                 if u.state == State::Reserved {
                     if !i.fresh_origin || i.nonfresh_seen {
                         return Err("NoGrantFromNonfreshHistory");
@@ -167,6 +184,12 @@ fn check(history: &[Event]) -> Result<Counts, &'static str> {
                     return Err("NoPublicInitAdmission");
                 }
                 match event {
+                    // A Prepare settles the use too, but it holds the volume and issues nothing.
+                    Event::OrdinaryCredentialsIssued { epoch, .. }
+                        if i.sealed_unheld == Some(*epoch) =>
+                    {
+                        return Err("NoSealUnheld");
+                    }
                     Event::OrdinaryCredentialsIssued { .. } => counts.ordinary += 1,
                     Event::PublicTargetStarted { .. } => counts.targets += 1,
                     Event::PublicExposure { .. } => counts.exposures += 1,
@@ -352,6 +375,95 @@ fn bypass_public_init_admission_is_caught_at_started_issuance_before_engine_gate
             assert_eq!(m.history(), issued);
         }
     }
+}
+
+/// The two ways a volume that no client holds has a target, n1.
+const UNHELD: [fn(&mut Model); 2] = [
+    |m| {
+        m.prepare("n1", Profile::Ext4).unwrap();
+        m.unhold("n1").unwrap();
+    },
+    |m| {
+        m.attach_maintenance("n1").unwrap();
+    },
+];
+
+#[test]
+fn reserve_unheld_mutant_is_caught() {
+    for unheld in UNHELD {
+        for mutation in [Mutation::None, Mutation::ReserveUnheld] {
+            let fresh = Origin::NewEmptyVolume;
+            let mut m = Model::new("v", Profile::Ext4, fresh, 10, mutation).unwrap();
+            unheld(&mut m);
+            let before = m.history().len();
+            let result = m.reserve(&request(&m));
+            if mutation == Mutation::ReserveUnheld {
+                assert_eq!(result, Ok(Permission::ReservedCredentials));
+                assert_eq!(check(m.history()).unwrap_err(), "NoReservationUnheld");
+                continue;
+            }
+            assert!(result.is_err());
+            assert_eq!(m.history().len(), before);
+            // A publish holds it first, under a new epoch.
+            let epoch = m.snapshot().epoch;
+            m.prepare("n1", Profile::Ext4).unwrap();
+            assert_eq!(m.snapshot().epoch, epoch + 1);
+            m.reserve(&request(&m)).unwrap();
+            assert_eq!(check(m.history()).unwrap().reserved, 1);
+        }
+    }
+}
+
+#[test]
+fn seal_unheld_mutant_is_caught() {
+    // A prepare would settle the use, so only a maintenance attach leaves it unknown.
+    for mutation in [Mutation::None, Mutation::SealUnheld] {
+        let mut m = Model::new("v", Profile::Unknown, Origin::LegacyVolume, 10, mutation).unwrap();
+        m.attach_maintenance("n1").unwrap();
+        let before = m.history().len();
+        let result = m.ordinary_attach("n1", Profile::Raw, &[7; 32]);
+        if mutation == Mutation::SealUnheld {
+            assert_eq!(result, Ok(Permission::OrdinaryCredentials));
+            assert_eq!(check(m.history()).unwrap_err(), "NoSealUnheld");
+            continue;
+        }
+        assert!(result.is_err());
+        assert_eq!(m.history().len(), before);
+        // A publish settles it. Once settled, the node attaches again held or not.
+        m.prepare("n1", Profile::Raw).unwrap();
+        m.unhold("n1").unwrap();
+        m.ordinary_attach("n1", Profile::Raw, &[7; 32]).unwrap();
+        assert!(m.snapshot().held());
+        assert_eq!(check(m.history()).unwrap().ordinary, 1);
+    }
+}
+
+#[test]
+fn a_private_initialization_stays_held() {
+    let mut m = prepared(Profile::Ext4, Origin::NewEmptyVolume, Mutation::None);
+    assert!(m.unhold("n2").is_err());
+    m.reserve(&request(&m)).unwrap();
+    assert!(m.unhold("n1").is_err());
+    m.start(&request(&m)).unwrap();
+    assert!(m.unhold("n1").is_err());
+    assert!(m.attach_maintenance("n2").is_err());
+    let mut h = m.history().to_vec();
+    m.finish(&request(&m)).unwrap();
+    m.unhold("n1").unwrap();
+    assert!(m.unhold("n1").is_err());
+    m.attach_maintenance("n2").unwrap();
+    assert!(check(m.history()).is_ok());
+    // The oracle sees an unhold in the middle of it.
+    let Some(Event::AuthorityCommitted { mut snapshot }) = h
+        .iter()
+        .rfind(|e| matches!(e, Event::AuthorityCommitted { .. }))
+        .cloned()
+    else {
+        panic!("no commit");
+    };
+    snapshot.unheld = true;
+    h.push(Event::AuthorityCommitted { snapshot });
+    assert_eq!(check(&h).unwrap_err(), "NoUnholdOfInitialization");
 }
 
 #[test]

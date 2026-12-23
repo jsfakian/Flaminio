@@ -1,7 +1,7 @@
 //! Metadata-service transitions (protocol spec §2).
 //!
 //! The metadata service is linearizable (etcd). Its transitions on the replication path:
-//! - [`MetaRequest::Attach`] bumps the epoch;
+//! - [`MetaRequest::Attach`] bumps the epoch, as do the other attaches of [`Transition`];
 //! - [`MetaRequest::ChangeIsr`] is applied only under the current epoch and the expected ISR
 //!   versions. Only the target makes it. It may also change a chunk's replica set, to carry out
 //!   a requested move;
@@ -37,16 +37,136 @@ pub struct ChunkMeta {
     pub moving: Option<(NodeId, NodeId)>,
 }
 
+/// What a volume's record says besides its target (docs/issues/17). A held volume has no mark, so
+/// a record with a target that predates the marks is held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Hold {
+    #[default]
+    Unmarked,
+    /// The client's attach on the target has ended.
+    Unheld,
+    /// The target is a maintenance target.
+    Maintenance,
+}
+
+/// The changes of a volume's epoch, target and hold, each for a node (docs/issues/17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// A client attach: always applies.
+    Attach,
+    /// A client attach that changes nothing if the volume is held and the node is its target.
+    Publish,
+    /// A client attach by the target's own node.
+    Restart,
+    /// The client's attach on the node has ended.
+    Unhold,
+    /// Makes the node the maintenance target of a volume that is not held.
+    AttachMaintenance,
+    /// The maintenance target takes a new epoch.
+    StartMaintenance,
+    /// Ends the maintenance that the node has at `epoch`.
+    EndMaintenance { epoch: Epoch },
+}
+
+/// Mutations of [`Transition`]'s table that the simulator must catch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Bugs {
+    /// Attach for maintenance over a held record.
+    pub maintenance_ignores_held: bool,
+    /// Start maintenance whatever the hold, for the target.
+    pub start_ignores_hold: bool,
+    /// Unhold for a node that is not the target.
+    pub unhold_any_node: bool,
+    /// A publish to the target of an unheld record changes nothing.
+    pub publish_keeps_unheld: bool,
+    /// End maintenance for the target whatever the hold and epoch.
+    pub end_any_hold: bool,
+    /// End the target's maintenance at whatever epoch.
+    pub end_ignores_epoch: bool,
+    /// A restart over a maintenance record keeps the mark.
+    pub restart_keeps_maintenance: bool,
+}
+
+impl Transition {
+    /// Applies the transition to a record, or returns false and changes nothing.
+    fn apply(
+        self,
+        node: NodeId,
+        epoch: &mut Epoch,
+        target: &mut Option<NodeId>,
+        hold: &mut Hold,
+        bugs: Bugs,
+    ) -> bool {
+        let is_target = *target == Some(node);
+        let held = is_held(*target, *hold);
+        let maintained = is_target && *hold == Hold::Maintenance;
+        let (new_epoch, mark) = match self {
+            Transition::Publish
+                if is_target && (held || bugs.publish_keeps_unheld && *hold == Hold::Unheld) =>
+            {
+                return true;
+            }
+            Transition::Attach | Transition::Publish => (true, Hold::Unmarked),
+            Transition::Restart if is_target => {
+                let keep = bugs.restart_keeps_maintenance && maintained;
+                (true, if keep { *hold } else { Hold::Unmarked })
+            }
+            Transition::Unhold if held && (is_target || bugs.unhold_any_node) => {
+                (false, Hold::Unheld)
+            }
+            Transition::AttachMaintenance if !held || bugs.maintenance_ignores_held => {
+                (true, Hold::Maintenance)
+            }
+            Transition::StartMaintenance if maintained || is_target && bugs.start_ignores_hold => {
+                (true, Hold::Maintenance)
+            }
+            Transition::EndMaintenance { epoch: at }
+                if maintained && (at == *epoch || bugs.end_ignores_epoch)
+                    || is_target && bugs.end_any_hold =>
+            {
+                (false, Hold::Unheld)
+            }
+            _ => return false,
+        };
+        if new_epoch {
+            let Some(next) = epoch.checked_add(1) else {
+                return false;
+            };
+            *epoch = next;
+            *target = Some(node);
+        }
+        *hold = mark;
+        true
+    }
+}
+
+fn is_held(target: Option<NodeId>, hold: Hold) -> bool {
+    target.is_some() && hold == Hold::Unmarked
+}
+
 /// A volume as the metadata service records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMeta {
     pub epoch: Epoch,
     /// Node of the current target, if attached.
     pub target: Option<NodeId>,
+    pub hold: Hold,
     /// Writes block rather than proceed with fewer in-sync copies.
     pub min_isr: usize,
     pub blocks_per_chunk: Block,
     pub chunks: Vec<ChunkMeta>,
+}
+
+impl VolumeMeta {
+    /// A client's attach stands.
+    pub fn held(&self) -> bool {
+        is_held(self.target, self.hold)
+    }
+
+    /// A move is pending on a chunk.
+    pub fn has_work(&self) -> bool {
+        self.chunks.iter().any(|c| c.moving.is_some())
+    }
 }
 
 /// One chunk's part of a [`MetaRequest::ChangeIsr`].
@@ -65,6 +185,22 @@ pub struct IsrChange {
 pub enum MetaRequest {
     /// Make `node` the volume's target under a new epoch.
     Attach { vol: VolumeId, node: NodeId },
+    /// [`Transition::Publish`].
+    Publish { vol: VolumeId, node: NodeId },
+    /// [`Transition::Restart`].
+    Restart { vol: VolumeId, node: NodeId },
+    /// [`Transition::Unhold`].
+    Unhold { vol: VolumeId, node: NodeId },
+    /// [`Transition::AttachMaintenance`].
+    AttachMaintenance { vol: VolumeId, node: NodeId },
+    /// [`Transition::StartMaintenance`].
+    StartMaintenance { vol: VolumeId, node: NodeId },
+    /// [`Transition::EndMaintenance`].
+    EndMaintenance {
+        vol: VolumeId,
+        node: NodeId,
+        epoch: Epoch,
+    },
     /// Change ISRs atomically, conditional on `epoch` and every `expected_ver`.
     ChangeIsr {
         vol: VolumeId,
@@ -97,6 +233,8 @@ pub enum MetaReply {
 #[derive(Debug, Clone, Default)]
 pub struct Metadata {
     volumes: BTreeMap<VolumeId, VolumeMeta>,
+    #[cfg(test)]
+    pub bugs: Bugs,
 }
 
 impl Metadata {
@@ -125,6 +263,7 @@ impl Metadata {
             VolumeMeta {
                 epoch: first,
                 target: None,
+                hold: Hold::Unmarked,
                 min_isr,
                 blocks_per_chunk,
                 chunks,
@@ -136,19 +275,38 @@ impl Metadata {
         self.volumes.get(&vol)
     }
 
+    fn transition(&mut self, vol: VolumeId, node: NodeId, t: Transition) -> MetaReply {
+        #[cfg(test)]
+        let bugs = self.bugs;
+        #[cfg(not(test))]
+        let bugs = Bugs::default();
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            return MetaReply::NotFound { vol };
+        };
+        let applied = t.apply(node, &mut v.epoch, &mut v.target, &mut v.hold, bugs);
+        let view = v.clone();
+        if applied {
+            MetaReply::Applied { vol, view }
+        } else {
+            MetaReply::Rejected { vol, view }
+        }
+    }
+
     /// Applies one request (spec §2).
     pub fn handle(&mut self, req: &MetaRequest) -> MetaReply {
         match req {
-            MetaRequest::Attach { vol, node } => {
-                let Some(v) = self.volumes.get_mut(vol) else {
-                    return MetaReply::NotFound { vol: *vol };
-                };
-                v.epoch += 1;
-                v.target = Some(*node);
-                MetaReply::Applied {
-                    vol: *vol,
-                    view: v.clone(),
-                }
+            MetaRequest::Attach { vol, node } => self.transition(*vol, *node, Transition::Attach),
+            MetaRequest::Publish { vol, node } => self.transition(*vol, *node, Transition::Publish),
+            MetaRequest::Restart { vol, node } => self.transition(*vol, *node, Transition::Restart),
+            MetaRequest::Unhold { vol, node } => self.transition(*vol, *node, Transition::Unhold),
+            MetaRequest::AttachMaintenance { vol, node } => {
+                self.transition(*vol, *node, Transition::AttachMaintenance)
+            }
+            MetaRequest::StartMaintenance { vol, node } => {
+                self.transition(*vol, *node, Transition::StartMaintenance)
+            }
+            MetaRequest::EndMaintenance { vol, node, epoch } => {
+                self.transition(*vol, *node, Transition::EndMaintenance { epoch: *epoch })
             }
             MetaRequest::ChangeIsr {
                 vol,
@@ -325,6 +483,7 @@ pub struct IdentityVolume {
     pub first_epoch: Epoch,
     pub epoch: Epoch,
     pub target: Option<NodeId>,
+    pub hold: Hold,
     pub min_isr: usize,
     pub profile: Profile,
     pub snapshot_profile: bool,
@@ -472,6 +631,7 @@ impl IdentityMetadata {
                 first_epoch,
                 epoch: first_epoch,
                 target: None,
+                hold: Hold::Unmarked,
                 min_isr,
                 profile,
                 snapshot_profile: false,
@@ -489,10 +649,27 @@ impl IdentityMetadata {
     }
 
     pub fn attach(&mut self, vol: VolumeId, node: NodeId) -> Result<IdentityVolume, &'static str> {
+        self.transition(vol, node, Transition::Attach)
+    }
+
+    /// Applies one row of the table. A new epoch raises the replica gate too.
+    pub fn transition(
+        &mut self,
+        vol: VolumeId,
+        node: NodeId,
+        t: Transition,
+    ) -> Result<IdentityVolume, &'static str> {
         let v = self.volumes.get_mut(&vol).ok_or("volume")?;
-        v.epoch = v.epoch.checked_add(1).ok_or("epoch")?;
-        v.target = Some(node);
-        self.bump_gate(vol)?;
+        let (epoch, hold) = (v.epoch, v.hold);
+        let bugs = Bugs::default();
+        if !t.apply(node, &mut v.epoch, &mut v.target, &mut v.hold, bugs) {
+            return Err("refused");
+        }
+        if v.epoch != epoch {
+            self.bump_gate(vol)?;
+        } else if v.hold != hold {
+            self.revision = self.revision.saturating_add(1);
+        }
         Ok(self.volumes[&vol].clone())
     }
 
@@ -937,6 +1114,184 @@ mod tests {
             };
             assert_eq!(view.epoch, e as u64);
             assert_eq!(view.target, Some(e));
+        }
+    }
+
+    /// Every row of the table over every kind of record, in both models: when it applies, and
+    /// the whole record after it (docs/issues/17, S1-S6, S11).
+    #[test]
+    fn transitions_follow_the_table() {
+        use Hold::{Maintenance, Unheld, Unmarked};
+        use Transition as T;
+        const E: Epoch = 9;
+        // Never attached; held, as a record older than the marks is; unheld; under maintenance.
+        let records = [
+            (None, Unmarked),
+            (Some(1), Unmarked),
+            (Some(1), Unheld),
+            (Some(1), Maintenance),
+        ];
+        let rows = [
+            T::Attach,
+            T::Publish,
+            T::Restart,
+            T::Unhold,
+            T::AttachMaintenance,
+            T::StartMaintenance,
+            T::EndMaintenance { epoch: E },
+            T::EndMaintenance { epoch: E - 1 },
+        ];
+        for (target, hold) in records {
+            for node in [1, 2] {
+                for t in rows {
+                    let (at, held) = (target == Some(node), target.is_some() && hold == Unmarked);
+                    let maintained = at && hold == Maintenance;
+                    let client = Some((E + 1, Some(node), Unmarked));
+                    let want = match t {
+                        T::Attach => client,
+                        T::Publish if held && at => Some((E, target, hold)),
+                        T::Publish => client,
+                        T::Restart => client.filter(|_| at),
+                        T::Unhold => (held && at).then_some((E, target, Unheld)),
+                        T::AttachMaintenance => (!held).then_some((E + 1, Some(node), Maintenance)),
+                        T::StartMaintenance => maintained.then_some((E + 1, target, Maintenance)),
+                        T::EndMaintenance { epoch } => {
+                            (maintained && epoch == E).then_some((E, target, Unheld))
+                        }
+                    };
+                    let after = want.unwrap_or((E, target, hold));
+                    let case = format!("{t:?} for {node} over {target:?} {hold:?}");
+
+                    let mut m = meta();
+                    let v = m.volumes.get_mut(&7).unwrap();
+                    (v.epoch, v.target, v.hold) = (E, target, hold);
+                    let chunks = v.chunks.clone();
+                    assert_eq!(v.held(), held, "{case}");
+                    let vol = 7;
+                    let reply = m.handle(&match t {
+                        T::Attach => MetaRequest::Attach { vol, node },
+                        T::Publish => MetaRequest::Publish { vol, node },
+                        T::Restart => MetaRequest::Restart { vol, node },
+                        T::Unhold => MetaRequest::Unhold { vol, node },
+                        T::AttachMaintenance => MetaRequest::AttachMaintenance { vol, node },
+                        T::StartMaintenance => MetaRequest::StartMaintenance { vol, node },
+                        T::EndMaintenance { epoch } => {
+                            MetaRequest::EndMaintenance { vol, node, epoch }
+                        }
+                    });
+                    let applied = matches!(reply, MetaReply::Applied { .. });
+                    assert_eq!(applied, want.is_some(), "{case}");
+                    let v = m.volume(7).unwrap();
+                    assert_eq!((v.epoch, v.target, v.hold), after, "{case}");
+                    assert_eq!(v.chunks, chunks, "{case}");
+
+                    let mut m = IdentityMetadata::default();
+                    let store = ReplicaRef::new(1, [1; 16]);
+                    m.create_volume(7, 1, 1, Profile::Ordinary, vec![vec![store]], [7; 16])
+                        .unwrap();
+                    let v = m.volumes.get_mut(&7).unwrap();
+                    (v.epoch, v.target, v.hold) = (E, target, hold);
+                    let gate = v.replica_gate;
+                    let applied = m.transition(7, node, t).is_ok();
+                    assert_eq!(applied, want.is_some(), "{case}");
+                    let v = m.volume(7).unwrap();
+                    assert_eq!((v.epoch, v.target, v.hold), after, "{case}");
+                    assert_eq!(v.replica_gate, gate + (after.0 - E), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Each switch breaks its own row, so the simulator has something to catch.
+    #[test]
+    fn injected_bugs_break_their_rows() {
+        type Case = (
+            fn(&mut Bugs),
+            Option<NodeId>,
+            Hold,
+            MetaRequest,
+            Epoch,
+            Hold,
+        );
+        let (vol, on, off) = (7, 1, 2);
+        let cases: [Case; 7] = [
+            (
+                |b| b.maintenance_ignores_held = true,
+                Some(on),
+                Hold::Unmarked,
+                MetaRequest::AttachMaintenance { vol, node: off },
+                10,
+                Hold::Maintenance,
+            ),
+            (
+                |b| b.start_ignores_hold = true,
+                Some(on),
+                Hold::Unmarked,
+                MetaRequest::StartMaintenance { vol, node: on },
+                10,
+                Hold::Maintenance,
+            ),
+            (
+                |b| b.unhold_any_node = true,
+                Some(on),
+                Hold::Unmarked,
+                MetaRequest::Unhold { vol, node: off },
+                9,
+                Hold::Unheld,
+            ),
+            (
+                |b| b.publish_keeps_unheld = true,
+                Some(on),
+                Hold::Unheld,
+                MetaRequest::Publish { vol, node: on },
+                9,
+                Hold::Unheld,
+            ),
+            (
+                |b| b.end_any_hold = true,
+                Some(on),
+                Hold::Unmarked,
+                MetaRequest::EndMaintenance {
+                    vol,
+                    node: on,
+                    epoch: 3,
+                },
+                9,
+                Hold::Unheld,
+            ),
+            (
+                |b| b.end_ignores_epoch = true,
+                Some(on),
+                Hold::Maintenance,
+                MetaRequest::EndMaintenance {
+                    vol,
+                    node: on,
+                    epoch: 8,
+                },
+                9,
+                Hold::Unheld,
+            ),
+            (
+                |b| b.restart_keeps_maintenance = true,
+                Some(on),
+                Hold::Maintenance,
+                MetaRequest::Restart { vol, node: on },
+                10,
+                Hold::Maintenance,
+            ),
+        ];
+        for (set, target, hold, req, epoch, after) in cases {
+            for broken in [false, true] {
+                let mut m = meta();
+                let v = m.volumes.get_mut(&vol).unwrap();
+                (v.epoch, v.target, v.hold) = (9, target, hold);
+                if broken {
+                    set(&mut m.bugs);
+                }
+                m.handle(&req);
+                let v = m.volume(vol).unwrap();
+                assert_eq!((v.epoch, v.hold) == (epoch, after), broken, "{req:?}");
+            }
         }
     }
 

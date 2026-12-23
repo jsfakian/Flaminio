@@ -16,6 +16,9 @@ use flaminio_uring::EventFd;
 use crate::devices::{HeldDevice, Rdev};
 use crate::ublk::{Event, Waiter};
 
+mod maintenance;
+pub(crate) use maintenance::Start;
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -119,7 +122,10 @@ fn frontend_index(frontend: &Frontend) -> FrontendIndex {
     )
 }
 pub(crate) struct Registry {
+    /// Devices only.
     pub entries: BTreeMap<String, Arc<Entry>>,
+    /// Maintenance targets, which have no device: a volume never has both.
+    maintenance: maintenance::Entries,
     /// Read-only frontends by (volume, attachment generation, readonly device key), until
     /// their device is deleted. Lock order: registry -> entry -> frontend -> engine, nested in
     /// `reserve_readonly` and `readonly_running`; under the registry, `remove_readonly` takes
@@ -161,6 +167,7 @@ pub(crate) struct Runtime {
     pub access: OnceLock<Weak<dyn EngineAccess>>,
     pub next_id: Mutex<u32>,
     metrics: Mutex<Metrics>,
+    waits: maintenance::Waits,
 }
 #[derive(Default)]
 struct Metrics {
@@ -183,6 +190,7 @@ impl Runtime {
         Arc::new(Self {
             registry: Mutex::new(Registry {
                 entries: BTreeMap::new(),
+                maintenance: Default::default(),
                 readonly: BTreeMap::new(),
                 deletes: BTreeMap::new(),
                 marks,
@@ -199,6 +207,7 @@ impl Runtime {
             access: OnceLock::new(),
             next_id: Mutex::new(first_id),
             metrics: Mutex::new(Metrics::default()),
+            waits: Default::default(),
         })
     }
     pub(crate) fn send(&self, input: Input) {
@@ -211,7 +220,7 @@ impl Runtime {
         reply: mpsc::Sender<Result<usize, String>>,
     ) -> Result<(), String> {
         let mut registry = self.registry.lock().expect("registry");
-        if registry.entries.contains_key(volume) {
+        if registry.entries.contains_key(volume) || registry.maintenance.holds(volume) {
             return Err("volume is attached or attaching here".into());
         }
         registry
@@ -289,6 +298,7 @@ impl Runtime {
             )),
         })
     }
+    #[cfg(test)]
     pub(crate) fn reserve(
         self: &Arc<Self>,
         volume: &str,
@@ -296,11 +306,23 @@ impl Runtime {
     ) -> Result<Reservation, String> {
         self.reserve_authorized(volume, proof, AttachmentAuthority::Normal)
     }
+    #[cfg(test)]
     pub(crate) fn reserve_authorized(
         self: &Arc<Self>,
         volume: &str,
         proof: VerifiedHandoff,
         authority: AttachmentAuthority,
+    ) -> Result<Reservation, String> {
+        self.reserve_within(volume, proof, authority, crate::control::ATTACH_LIMIT)
+    }
+    /// Reserves the volume for a client attach. A maintenance target of it ends first, which may
+    /// take up to `within`, the attach's own limit.
+    pub(crate) fn reserve_within(
+        self: &Arc<Self>,
+        volume: &str,
+        proof: VerifiedHandoff,
+        authority: AttachmentAuthority,
+        within: Duration,
     ) -> Result<Reservation, String> {
         if !crate::epochs::valid_volume(volume) {
             return Err(format!("{volume}: invalid volume name"));
@@ -321,7 +343,8 @@ impl Runtime {
                 "{volume}: FirstEpoch 0 cannot start a fresh filesystem initialization"
             ));
         }
-        let mut registry = self.registry.lock().expect("registry");
+        let registry = self.registry.lock().expect("registry");
+        let mut registry = self.end_for_client(registry, volume, claims.epoch, within)?;
         registry
             .deletes
             .retain(|_, done| !done.load(Ordering::Acquire));
@@ -410,6 +433,9 @@ impl Runtime {
     }
     pub(crate) fn route(&self, outputs: Vec<Output>) {
         for output in outputs {
+            let Some(output) = self.route_maintenance(output) else {
+                continue;
+            };
             let (volume, generation) = match &output {
                 Output::Attached {
                     volume, generation, ..
@@ -1172,6 +1198,31 @@ impl<D: BlockDevice> Node<D> {
             waiting: Mutex::new(None),
         }
     }
+    /// Routes lifecycle outputs, in the engine's order: a start must find the place that an end
+    /// before it freed.
+    fn route(&self, outputs: Vec<Output>) {
+        let mut rest = Vec::new();
+        for output in outputs {
+            if let Output::Maintain {
+                volume,
+                epoch,
+                token,
+                handoff,
+            } = output
+            {
+                self.runtime.route(std::mem::take(&mut rest));
+                self.runtime.maintain(Start {
+                    volume,
+                    epoch,
+                    token: token.0,
+                    handoff: handoff.0,
+                });
+            } else {
+                rest.push(output);
+            }
+        }
+        self.runtime.route(rest);
+    }
     pub(crate) fn pump(&self, origin: Option<RawFd>) {
         let (outputs, wakes) = {
             let mut core = self.core.lock().expect("engine");
@@ -1184,7 +1235,7 @@ impl<D: BlockDevice> Node<D> {
         for wake in wakes {
             wake.signal();
         }
-        self.runtime.route(outputs);
+        self.route(outputs);
     }
     /// The writable device of `generation` ended: drop its routes. Its read-only frontends'
     /// routes stay: their tags still wait for the engine's answer (`NotAttached` once the
@@ -1377,7 +1428,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
             for wake in wakes {
                 wake.signal();
             }
-            self.runtime.route(outputs);
+            self.route(outputs);
             if stop {
                 self.runtime.report();
                 return Ok(());
@@ -2381,6 +2432,7 @@ mod tests {
             ..Default::default()
         }));
         fixture.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: fixture.proof.clone(),
@@ -2487,6 +2539,7 @@ mod tests {
             v.id = "w".into();
         }
         fixture.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -2585,6 +2638,7 @@ mod tests {
             v.epoch = 6;
         }
         node.core.lock().unwrap().handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 3,
             proof: proof("v", 6, &NONCE),
@@ -3417,6 +3471,7 @@ mod tests {
             ..Default::default()
         }));
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: f.proof.clone(),
@@ -3428,6 +3483,7 @@ mod tests {
         );
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -3503,6 +3559,7 @@ mod tests {
         let mut f = Fixture::new();
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -3544,6 +3601,7 @@ mod tests {
         let mut f = Fixture::new();
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -3637,6 +3695,7 @@ mod tests {
             let mut f = Fixture::new();
             f.metadata.lock().unwrap().id = "w".into();
             f.engine.handle(Input::Attach {
+                kind: flaminio_node::engine::Kind::Client,
                 volume: "w".into(),
                 generation: 2,
                 proof: proof("w", 5, &NONCE),
@@ -3690,6 +3749,7 @@ mod tests {
                 generation: 2,
             });
             f.engine.handle(Input::Attach {
+                kind: flaminio_node::engine::Kind::Client,
                 volume: "w".into(),
                 generation: 3,
                 proof: proof("w", 6, &NONCE),
@@ -3750,6 +3810,7 @@ mod tests {
             ..Default::default()
         }));
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: f.proof.clone(),
@@ -3797,6 +3858,7 @@ mod tests {
         // Logical elapsed time exceeds the original lease. No physical timing is claimed.
         let mut f = Fixture::configured(None, 64 << 30, Some(Duration::from_nanos(1)));
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: f.proof.clone(),
@@ -3808,6 +3870,7 @@ mod tests {
         );
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),

@@ -8,7 +8,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use flaminio_metaclient::{Answer, Call, Config, MetaClient, call_blocking, pb};
-use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
+use flaminio_repl::meta::{
+    ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
+};
 use flaminio_repl::replica::Replica;
 use flaminio_repl::target::{Output, Target};
 use flaminio_repl::types::{NodeId, Timing, Value};
@@ -638,6 +640,7 @@ fn volume_meta(volume: &pb::Volume) -> VolumeMeta {
     VolumeMeta {
         epoch: volume.epoch,
         target: Some(node_id(&volume.target)),
+        hold: Hold::Unmarked,
         min_isr: volume.min_isr as usize,
         blocks_per_chunk: u32::try_from(volume.chunk_bytes / 4096).unwrap(),
         chunks: volume.chunks.iter().map(chunk_meta).collect(),
@@ -1274,4 +1277,161 @@ fn a_store_is_replaced_with_the_go_service() {
     assert_eq!(tombstones(&a).len(), 1, "another store's row stays");
     b.open_store(&new.device_uuid);
     eprintln!("interop: grants, initial completion, replacement, releases, tombstones: ok");
+}
+
+/// A volume that no client holds, maintained by fl-a as its engine does. The administrator's calls
+/// are not the data plane's client's.
+#[test]
+#[ignore = "needs a metadata service: make meta-interop"]
+fn maintenance_with_the_go_service() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+    #[derive(Clone, PartialEq, Message)]
+    struct VolumeAndNode {
+        #[prost(string, tag = "1")]
+        volume: String,
+        #[prost(string, tag = "2")]
+        node: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct Applied {
+        #[prost(bool, tag = "1")]
+        applied: bool,
+        #[prost(message, optional, tag = "2")]
+        volume: Option<pb::Volume>,
+    }
+
+    let _stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
+    let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").expect("set by make meta-interop");
+    let a = Io::new("fl-a", &addr);
+    let cfg = a.cfg.clone();
+    let read = |file: &str| std::fs::read_to_string(format!("{dir}/{file}")).unwrap();
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
+        .identity(Identity::from_pem(read("admin.crt"), read("admin.key")))
+        .domain_name("127.0.0.1");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let admin = rt.block_on(async {
+        let endpoint = Endpoint::from_shared(format!("https://{addr}")).unwrap();
+        endpoint.tls_config(tls).unwrap().connect().await.unwrap()
+    });
+    let named = || VolumeAndNode {
+        volume: "maintained".into(),
+        node: "fl-a".into(),
+    };
+    let asked = |method| -> Applied { rt.block_on(geometry_unary(admin.clone(), method, named())) };
+    let io = |call| a.call(call);
+    // Placement takes live nodes only.
+    let alive = io(Call::NodeHeartbeat(pb::NodeHeartbeatRequest {
+        node: named().node,
+        store_uuid: a.store.device_uuid.clone(),
+        store_generation: a.generation,
+    }));
+    assert!(matches!(alive, Answer::NodeHeartbeat(_)), "{alive:?}");
+    let get = || {
+        let id = named().volume;
+        match io(Call::GetVolume(pb::GetVolumeRequest { id })) {
+            Answer::GetVolume(r) => r.volume.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let marks = |v: &pb::Volume| (v.held, v.maintenance);
+    let listed = || {
+        let node = named().node;
+        match io(Call::ListMaintenance(pb::ListMaintenanceRequest { node })) {
+            Answer::ListMaintenance(r) => r.entries,
+            other => panic!("{other:?}"),
+        }
+    };
+    let end = |epoch| {
+        let VolumeAndNode { volume, node } = named();
+        let request = pb::EndMaintenanceRequest {
+            volume,
+            node,
+            epoch,
+        };
+        match io(Call::EndMaintenance(request)) {
+            Answer::EndMaintenance(r) => r.applied,
+            other => panic!("{other:?}"),
+        }
+    };
+    let start = || {
+        let VolumeAndNode { volume, node } = named();
+        io(Call::StartMaintenance(pb::StartMaintenanceRequest {
+            volume,
+            node,
+            target_nonce: vec![1; 32],
+        }))
+    };
+
+    let _: GeometryVolumeResponse = rt.block_on(geometry_unary(
+        admin.clone(),
+        "CreateVolume",
+        GeometryCreate {
+            id: named().volume,
+            size_bytes: 2 << 20,
+            chunk_bytes: 1 << 20,
+            replicas: 1,
+            min_isr: 1,
+            ..Default::default()
+        },
+    ));
+    let _: GeometryAttachResponse = rt.block_on(geometry_unary(
+        admin.clone(),
+        "Attach",
+        GeometryAttach {
+            volume: named().volume,
+            node: named().node,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(marks(&get()), (true, false));
+    assert!(!asked("AttachMaintenance").applied, "a client holds it");
+    assert!(listed().is_empty());
+    let refused = start();
+    assert!(
+        matches!(
+            refused,
+            Answer::Failed {
+                code: tonic::Code::FailedPrecondition,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+
+    assert!(asked("UnholdVolume").applied);
+    assert_eq!(marks(&get()), (false, false));
+    let attached = asked("AttachMaintenance");
+    assert!(attached.applied);
+    let epoch = attached.volume.unwrap().epoch;
+    let entry = |epoch| pb::MaintenanceEntry {
+        volume: named().volume,
+        epoch,
+    };
+    assert_eq!(listed(), [entry(epoch)]);
+    let answer = start();
+    let Answer::StartMaintenance(started) = answer else {
+        panic!("StartMaintenance failed: {answer:?}");
+    };
+    let v = started.volume.unwrap();
+    assert_eq!(
+        (v.epoch, v.chunks.len(), marks(&v)),
+        (epoch + 1, 2, (false, true))
+    );
+    assert!(!started.token.is_empty());
+    assert_eq!(&started.target_handoff[..6], b"FLCH\x01\x01");
+    assert_eq!(&started.target_handoff[6..38], &[1; 32]);
+    assert_eq!(get(), v);
+    assert_eq!(listed(), [entry(epoch + 1)]);
+    assert!(!end(epoch), "an earlier epoch");
+    assert!(end(epoch + 1));
+    assert!(!end(epoch + 1));
+    assert!(listed().is_empty());
+    assert_eq!(marks(&get()), (false, false));
+    eprintln!("interop: ListMaintenance, StartMaintenance, EndMaintenance: ok");
 }

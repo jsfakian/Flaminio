@@ -38,7 +38,10 @@ use flaminio_net::session::AcceptedIdentity;
 use flaminio_repl::extent::Extent;
 use flaminio_repl::geometry::{self, Geometry};
 use flaminio_repl::initialization::{Profile, valid_operation};
-use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
+use flaminio_repl::maintenance::{End, MAX_LISTED, Maintainer, Output as MOut};
+use flaminio_repl::meta::{
+    ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
+};
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
 use flaminio_repl::release::Listed;
 use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
@@ -188,6 +191,18 @@ pub struct EngineConfig {
     pub max_io: Block,
     /// Interval of node-liveness heartbeats; None: none.
     pub heartbeat: Option<Duration>,
+    /// Most maintenance targets at a time (docs/issues/17, S14); 0 starts none.
+    pub max_maintenance: usize,
+}
+
+/// What an attach and its target are for: the volume's record at their epoch decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A consumer of the volume, through a device.
+    Client,
+    /// The volume's pending moves (docs/issues/17): no device, and no client I/O. Its generation
+    /// ends with one `Output::Detached`, whatever ends it.
+    Maintenance,
 }
 
 /// Client I/O on a volume. Offsets and lengths are 4 KiB-aligned.
@@ -454,6 +469,7 @@ pub enum Input {
         volume: String,
         proof: VerifiedHandoff,
         generation: u64,
+        kind: Kind,
     },
     /// Operation-bound normal attachment or private initialization, using separately verified
     /// FLCI authority for the latter. No mutation RPC or agent credential is used by this engine.
@@ -491,6 +507,18 @@ pub enum Input {
     Detach {
         volume: String,
         generation: u64,
+    },
+    /// End the maintenance attach or target of this generation, and nothing else. `why` is for
+    /// the log.
+    DetachMaintenance {
+        volume: String,
+        generation: u64,
+        why: &'static str,
+    },
+    /// The driver refused the start of this `Output::Maintain`: no attach follows.
+    MaintainFailed {
+        volume: String,
+        epoch: u64,
     },
     /// Delete the local replicas of a volume deleted from the metadata service (see
     /// `ReplicaService::begin_delete`). Refused while this node is its target.
@@ -534,6 +562,14 @@ pub enum Output {
         generation: u64,
         epoch: u64,
     },
+    /// Start a maintenance target of `volume` with this token and handoff: `Input::Attach` of
+    /// kind maintenance, or `Input::MaintainFailed`, answers it, once.
+    Maintain {
+        volume: String,
+        epoch: u64,
+        token: Secret,
+        handoff: Secret,
+    },
     /// A piece of a direct read to read from the local store (see [`LocalRead`]).
     LocalRead(LocalRead),
     /// A piece of a direct read that came from another replica: copy it to the operation's
@@ -545,6 +581,16 @@ pub enum Output {
         at: usize,
         data: Bytes,
     },
+}
+
+/// A signed credential, which no log or panic message may show.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub Vec<u8>);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Secret").finish_non_exhaustive()
+    }
 }
 
 // Equality compares observable results; a permit is an uncloneable delivery capability,
@@ -634,6 +680,20 @@ impl PartialEq for Output {
                     epoch: be,
                 },
             ) => ag == bg && a == b && ae == be,
+            (
+                Self::Maintain {
+                    volume: a,
+                    epoch: ae,
+                    token: at,
+                    handoff: ah,
+                },
+                Self::Maintain {
+                    volume: b,
+                    epoch: be,
+                    token: bt,
+                    handoff: bh,
+                },
+            ) => a == b && ae == be && at == bt && ah == bh,
             (Self::LocalRead(a), Self::LocalRead(b)) => a == b,
             (
                 Self::Piece {
@@ -711,6 +771,7 @@ struct TargetRt {
     view: VolumeMeta,
     /// The attach attempt that owns this target, including its metadata requests.
     generation: u64,
+    kind: Kind,
     token: Vec<u8>,
     authority: AttachmentAuthority,
     /// The volume's first epoch, from the token: the local replica's session carries it, as a
@@ -742,9 +803,16 @@ struct TargetRt {
     /// Outstanding read requests to replicas: (node, req) → expected bytes.
     reads: BTreeMap<(NodeId, u64), usize>,
     deposed_reported: bool,
+    /// The metadata service has no such volume any more.
+    gone: bool,
 }
 
 impl TargetRt {
+    /// A move is pending on a chunk, a replacement included, as far as the target knows.
+    fn has_work(&self) -> bool {
+        self.view.has_work() || self.members.rows().iter().any(|r| r.moving.is_some())
+    }
+
     /// The id of node `name` in this target's views, adding it if new. A new node's address
     /// comes from the next node list ([`TargetRt::missing_addrs`]).
     fn node_id(&mut self, name: &str) -> NodeId {
@@ -880,6 +948,16 @@ impl TargetRt {
     }
 }
 
+fn end_text(why: End) -> &'static str {
+    match why {
+        End::NoWork => "no work left",
+        End::Deposed => "deposed",
+        End::Gone => "the volume is gone",
+        End::Detached => "detached",
+        End::StartFailed => "the start failed",
+    }
+}
+
 fn valid_node_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -905,6 +983,12 @@ fn volume_lid(v: &pb::Volume) -> [u8; 16] {
     lid
 }
 
+/// The rows of each page of a volume but its last: what is asked for, and what the service sends.
+const PAGE_ROWS: usize = 128;
+/// A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too. The client
+/// refuses a larger reply already.
+const PAGE_BYTES: usize = flaminio_metaclient::VOLUME_PAGE_BYTES;
+
 fn page_request(
     volume: &str,
     first_epoch: u64,
@@ -917,7 +1001,7 @@ fn page_request(
         volume: volume.to_string(),
         first_epoch,
         next_chunk,
-        limit: 128,
+        limit: PAGE_ROWS as u32,
         expected_header_revision: header_revision,
         expected_replica_gate_revision: gate_revision,
         accepted_encryption_profile: String::new(),
@@ -931,6 +1015,9 @@ fn apply_page(
     page: &mut PageAssembly,
     r: pb::ReadIdentityVolumePageResponse,
 ) -> Result<bool, String> {
+    if flaminio_metaclient::volume_page_encoded_len(&r) > PAGE_BYTES {
+        return Err("paged volume page exceeds the size of a page".into());
+    }
     let header = r.header.ok_or("paged volume page has no header")?;
     if header.id != page.header.id && !page.header.id.is_empty() {
         return Err("paged volume page names another volume".into());
@@ -938,6 +1025,10 @@ fn apply_page(
     if page.chunks.is_empty() {
         if header.first_epoch != page.first_epoch || header.legacy_incarnation != page.lid {
             return Err("paged volume page predicates changed".into());
+        }
+        // The service sends the chunks as rows only. As for a row, checked before it is kept.
+        if !header.chunks.is_empty() || header.fenced_refs.len() > MAX_FENCED_REFS {
+            return Err("paged volume page has an invalid header".into());
         }
         page.header = header;
         page.header_revision = r.header_revision;
@@ -952,19 +1043,29 @@ fn apply_page(
     if r.header_revision == 0 || r.replica_gate_revision == 0 {
         return Err("paged volume page has no committed revisions".into());
     }
+    if r.chunks.len() < PAGE_ROWS && !r.complete {
+        return Err("paged volume page is neither full nor the last".into());
+    }
+    let h = &page.header;
+    let shape = geometry::validate(h.size_bytes, h.chunk_bytes, h.replicas, h.min_isr)
+        .map_err(|e| format!("unsupported volume geometry: {e}"))?;
+    if r.chunks.len() > shape.chunks as usize - page.chunks.len() {
+        return Err("paged volume has more rows than its geometry".into());
+    }
+    let (replicas, min_isr) = (h.replicas as usize, h.min_isr as usize);
     for row in r.chunks {
         if row.index as usize != page.chunks.len() {
             return Err("paged volume page is not contiguous".into());
         }
         let chunk = row.chunk.ok_or("paged volume page has an empty chunk")?;
+        if !valid_page_row(&chunk, replicas, min_isr) {
+            return Err("paged volume page has an invalid row".into());
+        }
         page.chunks.push(chunk);
     }
     page.next_chunk = r.next_chunk;
     if r.complete {
-        if page.chunks.len() != page.header.chunks.len() && !page.header.chunks.is_empty() {
-            return Err("paged volume page count does not match its header".into());
-        }
-        page.header.chunks = page.chunks.clone();
+        page.header.chunks = std::mem::take(&mut page.chunks);
         page.header.paged_legacy = true;
         Ok(true)
     } else if r.next_chunk as usize != page.chunks.len() {
@@ -972,6 +1073,21 @@ fn apply_page(
     } else {
         Ok(false)
     }
+}
+
+/// The service records no more released copies of a chunk (`MaxReleasedRefs` in meta/domain).
+const MAX_RELEASED_REFS: usize = 2;
+/// Nor more fenced copies of a volume (`MaxFenceHolders`, there too).
+const MAX_FENCED_REFS: usize = 16;
+
+/// Bounds what a row of a page takes in memory, where an empty reference is far larger than in the
+/// page. The lists that [`valid_chunk_membership`] does not count are no longer than the service
+/// records them (`IdentityChunk.Validate` in meta/domain).
+fn valid_page_row(c: &pb::ChunkMeta, replicas: usize, min_isr: usize) -> bool {
+    c.released_refs.len() <= MAX_RELEASED_REFS
+        && c.initial_pending_refs.len() <= replicas
+        && c.isr_refs.len() <= replicas + 1
+        && valid_chunk_membership(std::slice::from_ref(c), replicas, min_isr)
 }
 
 fn uuid_text(uuid: [u8; 16]) -> String {
@@ -982,6 +1098,35 @@ fn new_operation() -> Option<Vec<u8>> {
     let mut op = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut op).ok()?;
     (op != [0; 16]).then_some(op.to_vec())
+}
+
+fn hold(v: &pb::Volume) -> Hold {
+    if v.maintenance && !v.held {
+        Hold::Maintenance
+    } else if v.held || v.target.is_empty() {
+        Hold::Unmarked
+    } else {
+        Hold::Unheld
+    }
+}
+
+/// A record as the [`Maintainer`] reads it: its epoch, whether it names `node`, which is node 0
+/// there, and which chunks have a move pending, of either kind.
+fn maintenance_view(node: &str, v: &pb::Volume) -> VolumeMeta {
+    let chunk = |c: &pb::ChunkMeta| ChunkMeta {
+        replicas: Vec::new(),
+        isr: BTreeSet::new(),
+        isr_ver: c.isr_ver,
+        moving: (c.moving_to_ref.is_some() || !c.moving_to.is_empty()).then_some((0, 0)),
+    };
+    VolumeMeta {
+        epoch: v.epoch,
+        target: Some(NodeId::from(v.target != node)),
+        hold: hold(v),
+        min_isr: v.min_isr as usize,
+        blocks_per_chunk: 0,
+        chunks: v.chunks.iter().map(chunk).collect(),
+    }
 }
 
 type PeerStores = BTreeMap<String, ([u8; 16], u64, Option<SocketAddr>)>;
@@ -1167,6 +1312,7 @@ struct Attaching {
     /// another (docs/issues/6).
     attempt: u64,
     generation: u64,
+    kind: Kind,
     proof: VerifiedHandoff,
     authority: AttachmentAuthority,
     volume: Option<pb::Volume>,
@@ -1268,6 +1414,21 @@ enum MetaWait {
         volume: String,
         generation: u64,
         chunks: Vec<u32>,
+    },
+    ListMaintenance,
+    /// The [`Maintainer`]'s read of a volume, for its attempt, and what its pages gave so far.
+    MaintenanceView {
+        volume: String,
+        attempt: u64,
+        page: Option<Box<PageAssembly>>,
+    },
+    StartMaintenance {
+        volume: String,
+        attempt: u64,
+    },
+    EndMaintenance {
+        volume: String,
+        attempt: u64,
     },
 }
 
@@ -1392,6 +1553,14 @@ pub struct Engine<D: BlockDevice> {
     release_busy: bool,
     /// Deletions of released copies to confirm, one call at a time.
     release_confirms: std::collections::VecDeque<pb::ConfirmReleaseRequest>,
+    maintainer: Maintainer<String>,
+    /// Maintenance generations, each until its `Detached` is taken: a clock or store fault drops
+    /// none of their outputs.
+    maintaining: BTreeSet<u64>,
+    next_maintenance: Instant,
+    maintenance_busy: bool,
+    /// The metadata service is older than maintenance, which was logged.
+    maintenance_unknown: bool,
     /// Whether the metadata service has this node's registration.
     registration: Registration,
     /// Successful registrations so far: a heartbeat's NotFound counts only if no registration
@@ -1412,6 +1581,8 @@ struct Deleting {
 const TOMBSTONE_SWEEP: Duration = Duration::from_secs(5);
 /// A sweep reads every chunk record, in pages: rarer than the tombstones', which are indexed.
 const RELEASE_SWEEP: Duration = Duration::from_secs(30);
+/// How often the volumes that this node maintains are listed.
+const MAINTENANCE_SCAN: Duration = Duration::from_secs(5);
 
 // 16,384 chunks (4 TiB at 256 MiB/chunk) take 64 deletion commits at the default
 // journal budget. Each turn releases the engine between commits; disk timing is qualified
@@ -1433,6 +1604,7 @@ impl<D: BlockDevice> Engine<D> {
             net.clock_domain()
                 .quarantine(crate::clock::ClockFault::Profile);
         }
+        let maintainer = Maintainer::new(0, cfg.max_maintenance);
         let mut e = Self {
             cfg,
             service,
@@ -1487,6 +1659,11 @@ impl<D: BlockDevice> Engine<D> {
             release_cursor: String::new(),
             release_busy: false,
             release_confirms: std::collections::VecDeque::new(),
+            maintainer,
+            maintaining: BTreeSet::new(),
+            next_maintenance: now,
+            maintenance_busy: false,
+            maintenance_unknown: false,
             deaf_until: None,
             registration: Registration::Needed,
             registrations: 0,
@@ -1575,7 +1752,8 @@ impl<D: BlockDevice> Engine<D> {
         let sample = self.sample()?;
         self.fail_store_targets();
         let rt = self.targets.get(volume)?;
-        if rt.sm.is_deposed()
+        if rt.kind != Kind::Client
+            || rt.sm.is_deposed()
             || !rt.authority.same_operation(authority)
             || !authority.matches_proof(proof)
             || !proof.is_current(&self.nonce, authority.purpose())
@@ -1656,7 +1834,7 @@ impl<D: BlockDevice> Engine<D> {
             .filter_map(|o| match o {
                 Output::Attached {
                     volume, generation, ..
-                } => Some((volume.clone(), *generation)),
+                } if !self.maintaining.contains(generation) => Some((volume.clone(), *generation)),
                 _ => None,
             })
             .collect();
@@ -1677,20 +1855,19 @@ impl<D: BlockDevice> Engine<D> {
                         ..
                     }
             ) || matches!(o, Output::Piece { op, .. } if permitted.contains(op))
+                || matches!(o, Output::Maintain { .. })
+                || matches!(o, Output::Attached { generation, .. }
+                    | Output::MarkEpoch { generation, .. }
+                    | Output::Detached { generation, .. } if self.maintaining.contains(generation))
         });
         for (volume, attach) in std::mem::take(&mut self.attaching) {
-            self.out.push(Output::AttachFailed {
-                volume,
-                generation: attach.generation,
-                why: "clock quarantined; operator restart required".into(),
-            });
+            let (generation, epoch) = (attach.generation, attach.proof.claims().epoch);
+            let why = "clock quarantined; operator restart required";
+            self.refuse(volume, generation, attach.kind, epoch, why);
         }
         for (volume, rt) in std::mem::take(&mut self.prepared) {
-            self.out.push(Output::AttachFailed {
-                volume,
-                generation: rt.generation,
-                why: "clock quarantined; operator restart required".into(),
-            });
+            let why = "clock quarantined; operator restart required";
+            self.refuse(volume, rt.generation, rt.kind, rt.view.epoch, why);
         }
         for (volume, (generation, _, _)) in std::mem::take(&mut self.pending_attached) {
             self.out.push(Output::AttachFailed {
@@ -1699,8 +1876,14 @@ impl<D: BlockDevice> Engine<D> {
                 why: "clock quarantined; operator restart required".into(),
             });
         }
-        for (_, mut rt) in std::mem::take(&mut self.targets) {
+        for (volume, mut rt) in std::mem::take(&mut self.targets) {
             rt.sm.invalidate_clock();
+            if rt.kind == Kind::Maintenance {
+                let why = "clock quarantined; operator restart required";
+                let (generation, epoch) = (rt.generation, rt.view.epoch);
+                self.maintenance_ended(volume, generation, epoch, End::Detached, why);
+                continue;
+            }
             for op in rt.ops.keys() {
                 self.out.push(Output::Done {
                     generation: rt.generation,
@@ -1748,9 +1931,16 @@ impl<D: BlockDevice> Engine<D> {
                 permit: None,
             }),
             Input::Attach {
-                volume, generation, ..
+                volume,
+                generation,
+                proof,
+                kind,
+            } => {
+                let why = "clock quarantined; operator restart required";
+                self.refuse(volume, generation, kind, proof.claims().epoch, why);
             }
-            | Input::AttachOperation {
+            Input::MaintainFailed { volume, epoch } => self.maintain_failed(volume, epoch),
+            Input::AttachOperation {
                 volume, generation, ..
             } => self.out.push(Output::AttachFailed {
                 volume,
@@ -1782,6 +1972,13 @@ impl<D: BlockDevice> Engine<D> {
     pub fn take_output(&mut self) -> Vec<Output> {
         let _ = self.sample();
         self.fail_store_targets();
+        if !self.maintaining.is_empty() {
+            for o in &self.out {
+                if let Output::Detached { generation, .. } = o {
+                    self.maintaining.remove(generation);
+                }
+            }
+        }
         std::mem::take(&mut self.out)
     }
 
@@ -1812,22 +2009,31 @@ impl<D: BlockDevice> Engine<D> {
         volume: String,
         proof: VerifiedHandoff,
         generation: u64,
+        kind: Kind,
         authority: AttachmentAuthority,
     ) {
+        let epoch = proof.claims().epoch;
+        if kind == Kind::Maintenance {
+            self.maintaining.insert(generation);
+        }
         if self.service.store().is_poisoned() {
-            self.out.push(Output::AttachFailed {
+            self.refuse(
                 volume,
                 generation,
-                why: IoError::StoreFailed.to_string(),
-            });
+                kind,
+                epoch,
+                &IoError::StoreFailed.to_string(),
+            );
             return;
         }
         if self.pending_delete.contains(&volume) {
-            self.out.push(Output::AttachFailed {
+            self.refuse(
                 volume,
                 generation,
-                why: "volume is pending deletion".into(),
-            });
+                kind,
+                epoch,
+                "volume is pending deletion",
+            );
             return;
         }
         if generation == 0
@@ -1835,28 +2041,22 @@ impl<D: BlockDevice> Engine<D> {
             || !authority.matches_proof(&proof)
             || !proof.matches_target(&volume, &self.cfg.node, proof.claims().epoch)
         {
-            self.out.push(Output::AttachFailed {
+            self.refuse(
                 volume,
                 generation,
-                why: "a current-process agent/admin Attach handoff is required".into(),
-            });
+                kind,
+                epoch,
+                "a current-process agent/admin Attach handoff is required",
+            );
             return;
         }
         if self.targets.contains_key(&volume) {
-            self.out.push(Output::AttachFailed {
-                volume,
-                generation,
-                why: "already attached".into(),
-            });
+            self.refuse(volume, generation, kind, epoch, "already attached");
             return;
         }
         // Each attach gets an answer: a second one would silently replace the first.
         if self.attaching.contains_key(&volume) || self.prepared.contains_key(&volume) {
-            self.out.push(Output::AttachFailed {
-                volume,
-                generation,
-                why: "already attaching".into(),
-            });
+            self.refuse(volume, generation, kind, epoch, "already attaching");
             return;
         }
         if !flaminio_repl::admission::target_epoch_allowed(
@@ -1864,11 +2064,13 @@ impl<D: BlockDevice> Engine<D> {
             self.run_marks.get(&volume).copied().unwrap_or(0),
             self.service.volume_fence(&volume),
         ) {
-            self.out.push(Output::AttachFailed {
+            self.refuse(
                 volume,
                 generation,
-                why: "epoch: at or below the volume's run mark or local fence".into(),
-            });
+                kind,
+                epoch,
+                "epoch: at or below the volume's run mark or local fence",
+            );
             return;
         }
         let attempt = self.next_attempt;
@@ -1878,6 +2080,7 @@ impl<D: BlockDevice> Engine<D> {
             Attaching {
                 attempt,
                 generation,
+                kind,
                 proof,
                 authority,
                 volume: None,
@@ -1917,7 +2120,8 @@ impl<D: BlockDevice> Engine<D> {
                 volume,
                 proof,
                 generation,
-            } => self.begin_attach(volume, proof, generation, AttachmentAuthority::Normal),
+                kind,
+            } => self.begin_attach(volume, proof, generation, kind, AttachmentAuthority::Normal),
             Input::AttachOperation {
                 volume,
                 proof,
@@ -1931,7 +2135,7 @@ impl<D: BlockDevice> Engine<D> {
                         why: "operation-bound attachment requires an operation".into(),
                     });
                 } else {
-                    self.begin_attach(volume, proof, generation, authority);
+                    self.begin_attach(volume, proof, generation, Kind::Client, authority);
                 }
             }
             Input::Marked { volume, generation } => {
@@ -1944,7 +2148,20 @@ impl<D: BlockDevice> Engine<D> {
                     let epoch = rt.view.epoch;
                     self.run_marks.insert(volume.clone(), epoch);
                     let size = rt.size;
+                    let kind = rt.kind;
                     self.targets.insert(volume.clone(), rt);
+                    if kind == Kind::Maintenance {
+                        // It serves no client, so it waits for no session: it runs from here.
+                        self.out.push(Output::Attached {
+                            volume: volume.clone(),
+                            generation,
+                            epoch,
+                            size,
+                        });
+                        self.drain(now, &volume);
+                        self.fail_store_targets();
+                        return true;
+                    }
                     self.drain(now, &volume);
                     let local_hello = self.pending_hello.values().any(|pending| {
                         pending.volume == volume && matches!(pending.sink, HelloSink::Local { .. })
@@ -1985,6 +2202,12 @@ impl<D: BlockDevice> Engine<D> {
             }
             Input::Deafen { until } => self.deaf_until = Some(until),
             Input::Detach { volume, generation } => self.detach(&volume, generation),
+            Input::DetachMaintenance {
+                volume,
+                generation,
+                why,
+            } => self.end_maintenance(&volume, generation, End::Detached, why),
+            Input::MaintainFailed { volume, epoch } => self.maintain_failed(volume, epoch),
             Input::DeleteReplicas { volume, reply } => {
                 if self.targets.contains_key(&volume)
                     || self.attaching.contains_key(&volume)
@@ -2071,6 +2294,7 @@ impl<D: BlockDevice> Engine<D> {
         self.delete_turn(now);
         self.tombstone_turn(now);
         self.release_turn(now);
+        self.maintenance_turn(now);
         self.fail_store_targets();
     }
 
@@ -2537,7 +2761,8 @@ impl<D: BlockDevice> Engine<D> {
         let Some(size) = self
             .targets
             .get(volume)
-            .filter(|rt| rt.generation == generation && !rt.sm.is_deposed())
+            .filter(|rt| rt.generation == generation && rt.kind == Kind::Client)
+            .filter(|rt| !rt.sm.is_deposed())
             .map(|rt| rt.size)
         else {
             return Err("no writable attachment to serve read-only".into());
@@ -3201,16 +3426,7 @@ impl<D: BlockDevice> Engine<D> {
                         }
                         // An empty answer would leave the attach waiting for good.
                         None => {
-                            let generation = self
-                                .attaching
-                                .remove(&volume)
-                                .expect("attaching")
-                                .generation;
-                            self.out.push(Output::AttachFailed {
-                                volume,
-                                generation,
-                                why: "the metadata service has no such volume".into(),
-                            });
+                            self.fail_attach(volume, "the metadata service has no such volume");
                             return;
                         }
                     },
@@ -3264,16 +3480,7 @@ impl<D: BlockDevice> Engine<D> {
                         a.nodes = Some(r.nodes);
                     }
                     (_, Answer::Failed { message, .. }) => {
-                        let generation = self
-                            .attaching
-                            .remove(&volume)
-                            .expect("attaching")
-                            .generation;
-                        self.out.push(Output::AttachFailed {
-                            volume,
-                            generation,
-                            why: message,
-                        });
+                        self.fail_attach(volume, &message);
                         return;
                     }
                     _ => return,
@@ -3282,7 +3489,8 @@ impl<D: BlockDevice> Engine<D> {
                     a.attempt == attempt && a.volume.is_some() && a.nodes.is_some()
                 }) {
                     let a = self.attaching.remove(&volume).expect("attaching");
-                    let generation = a.generation;
+                    let (generation, kind) = (a.generation, a.kind);
+                    let token_epoch = a.proof.claims().epoch;
                     match self.prepare_target(now, &volume, a) {
                         Ok(rt) => {
                             let epoch = rt.view.epoch;
@@ -3293,11 +3501,7 @@ impl<D: BlockDevice> Engine<D> {
                                 epoch,
                             })
                         }
-                        Err(why) => self.out.push(Output::AttachFailed {
-                            volume: volume.clone(),
-                            generation,
-                            why,
-                        }),
+                        Err(why) => self.refuse(volume, generation, kind, token_epoch, &why),
                     }
                 }
             }
@@ -3318,6 +3522,12 @@ impl<D: BlockDevice> Engine<D> {
                 else {
                     return;
                 };
+                if let Answer::Failed { code, .. } = &answer
+                    && *code == flaminio_metaclient::Code::NotFound
+                {
+                    self.volume_gone(now, us, &volume, sm_req);
+                    return;
+                }
                 let Answer::ChangeIsr(r) = answer else { return };
                 if r.epoch > rt.view.epoch {
                     // Fencing precedes payload validation: even an unusable payload must
@@ -3379,6 +3589,12 @@ impl<D: BlockDevice> Engine<D> {
                 else {
                     return;
                 };
+                if let Answer::Failed { code, .. } = &answer
+                    && *code == flaminio_metaclient::Code::NotFound
+                {
+                    self.volume_gone(now, us, &volume, sm_req);
+                    return;
+                }
                 // Without an answer the target's read times out, and it reads again later.
                 if let Answer::Failed { message, .. } = &answer
                     && message.contains("paged")
@@ -3437,28 +3653,18 @@ impl<D: BlockDevice> Engine<D> {
                 {
                     return;
                 }
-                let fail = |engine: &mut Self, volume: String, why: String| {
-                    if let Some(a) = engine.attaching.remove(&volume) {
-                        engine.out.push(Output::AttachFailed {
-                            volume,
-                            generation: a.generation,
-                            why,
-                        });
-                    }
-                };
                 match answer {
                     Answer::ReadIdentityVolumePage(r) => {
                         let Some(a) = self.attaching.get_mut(&volume) else {
                             return;
                         };
                         let Some(page) = a.page.as_mut() else {
-                            fail(self, volume, "paged attach lost its candidate view".into());
+                            self.fail_attach(volume, "paged attach lost its candidate view");
                             return;
                         };
                         match apply_page(page, r) {
                             Ok(true) => {
-                                a.volume = Some(page.header.clone());
-                                a.page = None;
+                                a.volume = a.page.take().map(|page| page.header);
                             }
                             Ok(false) => {
                                 let next = page.next_chunk;
@@ -3483,13 +3689,13 @@ impl<D: BlockDevice> Engine<D> {
                                 return;
                             }
                             Err(why) => {
-                                fail(self, volume, why);
+                                self.fail_attach(volume, &why);
                                 return;
                             }
                         }
                     }
                     Answer::Failed { message, .. } => {
-                        fail(self, volume, message);
+                        self.fail_attach(volume, &message);
                         return;
                     }
                     _ => return,
@@ -3498,7 +3704,8 @@ impl<D: BlockDevice> Engine<D> {
                     a.attempt == attempt && a.volume.is_some() && a.nodes.is_some()
                 }) {
                     let a = self.attaching.remove(&volume).expect("attaching");
-                    let generation = a.generation;
+                    let (generation, kind) = (a.generation, a.kind);
+                    let token_epoch = a.proof.claims().epoch;
                     match self.prepare_target(now, &volume, a) {
                         Ok(rt) => {
                             let epoch = rt.view.epoch;
@@ -3509,11 +3716,7 @@ impl<D: BlockDevice> Engine<D> {
                                 epoch,
                             })
                         }
-                        Err(why) => self.out.push(Output::AttachFailed {
-                            volume: volume.clone(),
-                            generation,
-                            why,
-                        }),
+                        Err(why) => self.refuse(volume, generation, kind, token_epoch, &why),
                     }
                 }
             }
@@ -3533,6 +3736,12 @@ impl<D: BlockDevice> Engine<D> {
                 else {
                     return;
                 };
+                if let Answer::Failed { code, .. } = &answer
+                    && *code == flaminio_metaclient::Code::NotFound
+                {
+                    self.volume_gone(now, us, &volume, sm_req);
+                    return;
+                }
                 match answer {
                     Answer::ReadIdentityVolumePage(r) => {
                         if rt.page.is_none() {
@@ -3556,7 +3765,7 @@ impl<D: BlockDevice> Engine<D> {
                         let page = rt.page.as_mut().expect("page");
                         match apply_page(page, r) {
                             Ok(true) => {
-                                let v = page.header.clone();
+                                let v = std::mem::take(&mut page.header);
                                 rt.page = None;
                                 self.apply_refresh(now, us, &volume, generation, sm_req, v);
                             }
@@ -3734,6 +3943,27 @@ impl<D: BlockDevice> Engine<D> {
                 self.close_stale_role_sessions(now, &volume);
                 self.drain(now, &volume);
             }
+            MetaWait::ListMaintenance => self.on_maintenance_list(answer),
+            // The answer to a call that was given up: its place is another's now.
+            MetaWait::MaintenanceView {
+                volume, attempt, ..
+            }
+            | MetaWait::StartMaintenance { volume, attempt }
+                if self.maintainer.attempt(&volume) != Some(attempt) => {}
+            MetaWait::MaintenanceView { volume, page, .. } => {
+                self.on_maintenance_view(volume, page, answer)
+            }
+            MetaWait::StartMaintenance { volume, .. } => {
+                self.on_maintenance_started(volume, answer)
+            }
+            MetaWait::EndMaintenance { volume, attempt } => {
+                self.maintainer.on_end_answered(&volume, attempt);
+                if let Answer::Failed { code, message } = answer {
+                    eprintln!(
+                        "flaminio-node: {volume}: ending the maintenance failed: {code:?}: {message}"
+                    );
+                }
+            }
             MetaWait::Nodes { volume, generation } => {
                 if self
                     .targets
@@ -3900,7 +4130,21 @@ impl<D: BlockDevice> Engine<D> {
             ));
         }
         let claims = a.proof.claims();
-        a.authority.admit(&v, claims.first_epoch)?;
+        match (a.kind, hold(&v) == Hold::Maintenance) {
+            // The token of a maintenance that ended passes too: accepted (docs/issues/17,
+            // decisions, item 25).
+            (Kind::Client, false) => a.authority.admit(&v, claims.first_epoch)?,
+            // Whatever its use is: a maintenance target serves no client.
+            (Kind::Maintenance, true) => {
+                validate_use(&v, claims.first_epoch)?;
+            }
+            (Kind::Client, true) => {
+                return Err("epoch: a maintenance epoch starts no device".into());
+            }
+            (Kind::Maintenance, false) => {
+                return Err("epoch: the record is not a maintenance record".into());
+            }
+        }
         if claims.legacy_incarnation != volume_lid(&v)
             || (claims.first_epoch == 0) != (v.first_epoch == 0 && v.identity_schema == 2)
         {
@@ -3962,6 +4206,7 @@ impl<D: BlockDevice> Engine<D> {
         let view = VolumeMeta {
             epoch: v.epoch,
             target: Some(local),
+            hold: hold(&v),
             min_isr: v.min_isr as usize,
             blocks_per_chunk: geometry.blocks_per_chunk,
             chunks,
@@ -3982,6 +4227,7 @@ impl<D: BlockDevice> Engine<D> {
             sm,
             view,
             generation: a.generation,
+            kind: a.kind,
             token: a.proof.capability().to_vec(),
             authority: a.authority,
             first_epoch: claims.first_epoch,
@@ -4003,6 +4249,7 @@ impl<D: BlockDevice> Engine<D> {
             subs: BTreeMap::new(),
             reads: BTreeMap::new(),
             deposed_reported: false,
+            gone: false,
         };
         if identity {
             let rows = v.chunks.iter().map(|c| rt.row(c)).collect();
@@ -4027,7 +4274,7 @@ impl<D: BlockDevice> Engine<D> {
         let Some(rt) = self
             .targets
             .get_mut(volume)
-            .filter(|rt| rt.generation == generation)
+            .filter(|rt| rt.generation == generation && rt.kind == Kind::Client)
         else {
             self.out.push(Output::Done {
                 generation,
@@ -4267,6 +4514,14 @@ impl<D: BlockDevice> Engine<D> {
                 )
             })
         });
+        if let Some(rt) = self.targets.get(volume)
+            && deposed.is_some()
+            && rt.kind == Kind::Maintenance
+        {
+            let why = if rt.gone { End::Gone } else { End::Deposed };
+            self.end_maintenance(volume, rt.generation, why, end_text(why));
+            return;
+        }
         if let Some((generation, sessions)) = deposed {
             if let Some(rt) = self.targets.get_mut(volume) {
                 rt.deposed_reported = true;
@@ -4296,21 +4551,18 @@ impl<D: BlockDevice> Engine<D> {
         }
         // Do not publish an attach/mark produced earlier in this batch after the store failed.
         // A running target below receives the same stopping lifecycle as a failed device.
-        self.out
-            .retain(|output| !matches!(output, Output::Attached { .. } | Output::MarkEpoch { .. }));
+        self.out.retain(|output| {
+            !matches!(output, Output::Attached { generation, .. } | Output::MarkEpoch { generation, .. }
+                if !self.maintaining.contains(generation))
+        });
         for (volume, attach) in std::mem::take(&mut self.attaching) {
-            self.out.push(Output::AttachFailed {
-                volume,
-                generation: attach.generation,
-                why: IoError::StoreFailed.to_string(),
-            });
+            let (generation, epoch) = (attach.generation, attach.proof.claims().epoch);
+            let why = IoError::StoreFailed.to_string();
+            self.refuse(volume, generation, attach.kind, epoch, &why);
         }
         for (volume, rt) in std::mem::take(&mut self.prepared) {
-            self.out.push(Output::AttachFailed {
-                volume,
-                generation: rt.generation,
-                why: IoError::StoreFailed.to_string(),
-            });
+            let why = IoError::StoreFailed.to_string();
+            self.refuse(volume, rt.generation, rt.kind, rt.view.epoch, &why);
         }
         let unpublished = std::mem::take(&mut self.pending_attached);
         for (volume, (generation, _, _)) in &unpublished {
@@ -4323,9 +4575,14 @@ impl<D: BlockDevice> Engine<D> {
         let targets: Vec<_> = self
             .targets
             .iter()
-            .map(|(volume, rt)| (volume.clone(), rt.generation))
+            .map(|(volume, rt)| (volume.clone(), rt.generation, rt.kind))
             .collect();
-        for (volume, generation) in targets {
+        for (volume, generation, kind) in targets {
+            if kind == Kind::Maintenance {
+                let why = IoError::StoreFailed.to_string();
+                self.end_maintenance(&volume, generation, End::Detached, &why);
+                continue;
+            }
             eprintln!("flaminio-node: {volume}: {}", IoError::StoreFailed);
             self.remove_target(&volume, generation, IoError::StoreFailed);
             if !unpublished.contains_key(&volume) {
@@ -4335,6 +4592,10 @@ impl<D: BlockDevice> Engine<D> {
     }
 
     fn detach(&mut self, volume: &str, generation: u64) {
+        if self.maintenance_epoch(volume, generation).is_some() {
+            self.end_maintenance(volume, generation, End::Detached, "detached");
+            return;
+        }
         // An attach still waiting for the metadata service ends too: its answers are ignored.
         self.remove_target(volume, generation, IoError::NotAttached);
         // Every read-only frontend of the generation stops with it.
@@ -4399,6 +4660,353 @@ impl<D: BlockDevice> Engine<D> {
             self.local_reads
                 .retain(|_, p| p.volume != volume || p.generation != generation);
         }
+    }
+
+    /// The one answer to an attach that starts no target.
+    fn refuse(&mut self, volume: String, generation: u64, kind: Kind, epoch: u64, why: &str) {
+        match kind {
+            Kind::Client => self.out.push(Output::AttachFailed {
+                volume,
+                generation,
+                why: why.into(),
+            }),
+            Kind::Maintenance => {
+                self.maintenance_ended(volume, generation, epoch, End::StartFailed, why)
+            }
+        }
+    }
+
+    fn fail_attach(&mut self, volume: String, why: &str) {
+        if let Some(a) = self.attaching.remove(&volume) {
+            self.refuse(volume, a.generation, a.kind, a.proof.claims().epoch, why);
+        }
+    }
+
+    /// The metadata service has no such volume: its target ends, as a deposed one does.
+    fn volume_gone(&mut self, now: Instant, us: u64, volume: &str, sm_req: u64) {
+        if let Some(rt) = self.targets.get_mut(volume) {
+            rt.gone = true;
+            rt.sm.on_meta(us, sm_req, &MetaReply::NotFound { vol: 0 });
+            self.drain(now, volume);
+        }
+    }
+
+    // --- Maintenance targets (docs/issues/17) ------------------------------------------------
+
+    /// This node's maintenance targets, to read.
+    pub fn maintenance(&self) -> &Maintainer<String> {
+        &self.maintainer
+    }
+
+    fn maintenance_turn(&mut self, now: Instant) {
+        if self.cfg.max_maintenance == 0
+            || self.maintenance_busy
+            || now < self.next_maintenance
+            || self.service.store_generation() == 0
+        {
+            return;
+        }
+        self.next_maintenance = now + MAINTENANCE_SCAN;
+        self.maintenance_busy = true;
+        self.meta_call(
+            Call::ListMaintenance(pb::ListMaintenanceRequest {
+                node: self.cfg.node.clone(),
+            }),
+            MetaWait::ListMaintenance,
+        );
+    }
+
+    fn on_maintenance_list(&mut self, answer: Answer) {
+        self.maintenance_busy = false;
+        let entries = match answer {
+            Answer::ListMaintenance(r) => r.entries,
+            Answer::Failed { code, message } => {
+                let older = code == flaminio_metaclient::Code::Unimplemented;
+                if !older || !std::mem::replace(&mut self.maintenance_unknown, true) {
+                    eprintln!("flaminio-node: maintenance list failed: {code:?}: {message}");
+                }
+                return;
+            }
+            _ => return,
+        };
+        if entries.len() > MAX_LISTED {
+            // Cut by the `Maintainer`, which knows whose turn it is, and not here by name.
+            eprintln!(
+                "flaminio-node: maintenance list: {} volumes, more than {MAX_LISTED}: the others \
+                 wait for a later list",
+                entries.len()
+            );
+        }
+        let mut list = Vec::with_capacity(entries.len());
+        let mut invalid = 0;
+        for e in entries {
+            // Listed names reach log lines, the control socket and the run marks' path.
+            if !valid_node_name(&e.volume) {
+                invalid += 1;
+                continue;
+            }
+            self.maintainer
+                .busy(e.volume.clone(), self.occupied(&e.volume));
+            list.push((e.volume, e.epoch));
+        }
+        if invalid > 0 {
+            eprintln!("flaminio-node: maintenance list: {invalid} invalid volume ids");
+        }
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        self.maintainer.on_list(sample.elapsed_us(), &list);
+        self.drive_maintenance(None);
+    }
+
+    /// No maintenance target of the volume can start: it has a target or an attach here, or is
+    /// being deleted, or the store has failed.
+    fn occupied(&self, volume: &str) -> bool {
+        self.service.store().is_poisoned()
+            || self.targets.contains_key(volume)
+            || self.attaching.contains_key(volume)
+            || self.prepared.contains_key(volume)
+            || self.pending_delete.contains(volume)
+    }
+
+    /// Only a volume that does not exist is reported as such: any other failure is a failed call.
+    fn on_maintenance_view(
+        &mut self,
+        volume: String,
+        page: Option<Box<PageAssembly>>,
+        answer: Answer,
+    ) {
+        let record = match (answer, page) {
+            (Answer::GetVolume(r), None) => match r.volume {
+                Some(v) => Some(v),
+                None => return self.maintenance_call_failed(volume, "no volume in the answer"),
+            },
+            (Answer::ReadIdentityVolumePage(r), Some(mut page)) => {
+                if page.chunks.is_empty()
+                    && let Some(header) = &r.header
+                {
+                    // No token names the incarnation yet: the first page does.
+                    page.first_epoch = header.first_epoch;
+                    page.lid = header.legacy_incarnation.clone();
+                }
+                match apply_page(&mut page, r) {
+                    Ok(true) => Some(page.header),
+                    Ok(false) => return self.read_maintenance_page(volume, page),
+                    Err(why) => return self.maintenance_call_failed(volume, &why),
+                }
+            }
+            (
+                Answer::Failed {
+                    code: flaminio_metaclient::Code::NotFound,
+                    ..
+                },
+                _,
+            ) => None,
+            (Answer::Failed { message, .. }, None) if message.contains("paged") => {
+                let page = Box::new(PageAssembly {
+                    header: pb::Volume {
+                        id: volume.clone(),
+                        ..Default::default()
+                    },
+                    chunks: Vec::new(),
+                    header_revision: 0,
+                    gate_revision: 0,
+                    next_chunk: 0,
+                    first_epoch: 0,
+                    lid: Vec::new(),
+                });
+                return self.read_maintenance_page(volume, page);
+            }
+            (Answer::Failed { code, message }, _) => {
+                return self.maintenance_call_failed(volume, &format!("{code:?}: {message}"));
+            }
+            _ => return self.maintenance_call_failed(volume, "unexpected answer"),
+        };
+        if let Some(v) = &record
+            && let Err(why) = validate_volume(&volume, v)
+        {
+            return self.maintenance_call_failed(volume, &why);
+        }
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        let view = record.map(|v| maintenance_view(&self.cfg.node, &v));
+        self.maintainer.busy(volume.clone(), self.occupied(&volume));
+        self.maintainer
+            .on_view(sample.elapsed_us(), volume, view.as_ref());
+        self.drive_maintenance(None);
+    }
+
+    /// A read or a start failed: the [`Maintainer`] gives its place to the next volume.
+    fn maintenance_call_failed(&mut self, volume: String, why: &str) {
+        eprintln!("flaminio-node: {volume}: maintenance: {why}");
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        self.maintainer.on_failed(sample.elapsed_us(), &volume);
+        self.drive_maintenance(None);
+    }
+
+    fn read_maintenance_page(&mut self, volume: String, page: Box<PageAssembly>) {
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        self.maintainer.on_page(sample.elapsed_us(), &volume);
+        let attempt = self.maintainer.attempt(&volume).unwrap_or(0);
+        self.meta_call(
+            Call::ReadIdentityVolumePage(page_request(
+                &volume,
+                page.first_epoch,
+                &page.lid,
+                page.next_chunk,
+                page.header_revision,
+                page.gate_revision,
+            )),
+            MetaWait::MaintenanceView {
+                volume,
+                attempt,
+                page: Some(page),
+            },
+        );
+    }
+
+    /// A start that failed may have taken its epoch: a later listing shows it, and the
+    /// [`Maintainer`] ends it.
+    fn on_maintenance_started(&mut self, volume: String, answer: Answer) {
+        match answer {
+            Answer::StartMaintenance(r) => {
+                let Some(v) = r.volume.filter(|v| v.id == volume) else {
+                    return self.maintenance_call_failed(volume, "started another volume");
+                };
+                self.maintainer
+                    .on_started(volume, &maintenance_view(&self.cfg.node, &v));
+                self.drive_maintenance(Some((r.token, r.target_handoff)));
+            }
+            Answer::Failed { code, message } => {
+                self.maintenance_call_failed(volume, &format!("start: {code:?}: {message}"));
+            }
+            _ => self.maintenance_call_failed(volume, "unexpected answer to a start"),
+        }
+    }
+
+    /// Carries out what the [`Maintainer`] decided. `grant` is the token and handoff of the start
+    /// it was just told of.
+    fn drive_maintenance(&mut self, mut grant: Option<(Vec<u8>, Vec<u8>)>) {
+        for o in self.maintainer.take_output() {
+            let node = self.cfg.node.clone();
+            match o {
+                MOut::Get(volume) => self.meta_call(
+                    Call::GetVolume(pb::GetVolumeRequest { id: volume.clone() }),
+                    MetaWait::MaintenanceView {
+                        attempt: self.maintainer.attempt(&volume).unwrap_or(0),
+                        volume,
+                        page: None,
+                    },
+                ),
+                MOut::StartMaintenance(volume) => self.meta_call(
+                    Call::StartMaintenance(pb::StartMaintenanceRequest {
+                        volume: volume.clone(),
+                        node,
+                        target_nonce: self.nonce.to_vec(),
+                    }),
+                    MetaWait::StartMaintenance {
+                        attempt: self.maintainer.attempt(&volume).unwrap_or(0),
+                        volume,
+                    },
+                ),
+                MOut::EndMaintenance(volume, epoch) => self.meta_call(
+                    Call::EndMaintenance(pb::EndMaintenanceRequest {
+                        volume: volume.clone(),
+                        node,
+                        epoch,
+                    }),
+                    MetaWait::EndMaintenance {
+                        attempt: self.maintainer.end_attempt(&volume).unwrap_or(0),
+                        volume,
+                    },
+                ),
+                MOut::Start { vol, view } => {
+                    let (token, handoff) = grant.take().unwrap_or_default();
+                    self.out.push(Output::Maintain {
+                        volume: vol,
+                        epoch: view.epoch,
+                        token: Secret(token),
+                        handoff: Secret(handoff),
+                    });
+                }
+                // Given again at the next view, if its target does not run yet, or still has a
+                // move that the record had no longer.
+                MOut::End { vol, why } => {
+                    if let Some(rt) = self.targets.get(&vol)
+                        && (why != End::NoWork || !rt.has_work())
+                    {
+                        self.end_maintenance(&vol, rt.generation, why, end_text(why));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The epoch of a maintenance generation that lives, and whether its target runs.
+    fn maintenance_epoch(&self, volume: &str, generation: u64) -> Option<(u64, bool)> {
+        let ours = |g: u64, kind: Kind| g == generation && kind == Kind::Maintenance;
+        let target = |rts: &BTreeMap<String, TargetRt>| {
+            rts.get(volume)
+                .filter(|rt| ours(rt.generation, rt.kind))
+                .map(|rt| rt.view.epoch)
+        };
+        if let Some(epoch) = target(&self.targets) {
+            return Some((epoch, true));
+        }
+        target(&self.prepared)
+            .or_else(|| {
+                (self.attaching.get(volume))
+                    .filter(|a| ours(a.generation, a.kind))
+                    .map(|a| a.proof.claims().epoch)
+            })
+            .map(|epoch| (epoch, false))
+    }
+
+    /// Ends a maintenance generation, if it lives. One whose target never ran is a failed start,
+    /// whatever ended it.
+    fn end_maintenance(&mut self, volume: &str, generation: u64, why: End, text: &str) {
+        let Some((epoch, ran)) = self.maintenance_epoch(volume, generation) else {
+            return;
+        };
+        self.remove_target(volume, generation, IoError::NotAttached);
+        let why = if ran { why } else { End::StartFailed };
+        self.maintenance_ended(volume.to_string(), generation, epoch, why, text);
+    }
+
+    /// The last word on a maintenance generation, which the engine holds no more: the
+    /// [`Maintainer`] knows of its end before the driver takes `Detached`.
+    fn maintenance_ended(
+        &mut self,
+        volume: String,
+        generation: u64,
+        epoch: u64,
+        why: End,
+        text: &str,
+    ) {
+        let what = if why == End::StartFailed {
+            "start failed"
+        } else {
+            "target ended"
+        };
+        eprintln!("flaminio-node: {volume}: maintenance {what} at epoch {epoch}: {text}");
+        // Without a clock nothing starts again, so no back-off matters.
+        let now = self.sample().map_or(0, |s| s.elapsed_us());
+        self.maintainer.on_ended(now, volume.clone(), epoch, why);
+        self.maintaining.insert(generation);
+        self.out.push(Output::Detached { volume, generation });
+        self.drive_maintenance(None);
+    }
+
+    fn maintain_failed(&mut self, volume: String, epoch: u64) {
+        let now = self.sample().map_or(0, |s| s.elapsed_us());
+        self.maintainer
+            .on_ended(now, volume, epoch, End::StartFailed);
+        self.drive_maintenance(None);
     }
 
     fn sub_done(&mut self, volume: &str, sub: u64, result: OpResult<Payload>) {
@@ -5432,7 +6040,7 @@ impl<D: BlockDevice> Engine<D> {
         let rt = self
             .targets
             .get_mut(volume)
-            .filter(|rt| rt.generation == generation)?;
+            .filter(|rt| rt.generation == generation && rt.kind == Kind::Client)?;
         let b = BLOCK as u64;
         if len == 0
             || !offset.is_multiple_of(b)
@@ -5777,6 +6385,8 @@ fn from_frame(f: Frame) -> Option<(u64, Response<Payload>)> {
 
 #[cfg(test)]
 mod metadata_tests {
+    mod maintenance;
+
     use super::*;
     use flaminio_format::Uuid;
     use flaminio_format::layout::LayoutParams;
@@ -5817,23 +6427,37 @@ mod metadata_tests {
             })
         }
     }
-    fn proof() -> VerifiedHandoff {
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-        let key = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
-        let mut token = b"FLCT\x02\x00\x01v".to_vec();
-        token.extend_from_slice(&7u64.to_be_bytes());
+    /// A token for fl-a and its handoff to this process: of an old volume with `lid`.
+    fn signed(volume: &str, epoch: u64, lid: Option<[u8; 16]>) -> (Vec<u8>, Vec<u8>) {
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+        let mut token = b"FLCT".to_vec();
+        token.push(if lid.is_some() { 3 } else { 2 });
+        token.extend_from_slice(&(volume.len() as u16).to_be_bytes());
+        token.extend_from_slice(volume.as_bytes());
+        token.extend_from_slice(&epoch.to_be_bytes());
         token.extend_from_slice(b"\x00\x04fl-a");
         token.extend_from_slice(&0i64.to_be_bytes());
-        token.extend_from_slice(&1u64.to_be_bytes());
+        token.extend_from_slice(&u64::from(lid.is_none()).to_be_bytes());
+        token.extend_from_slice(&lid.map_or(vec![], Vec::from));
         token.extend_from_slice(key.sign(&token).as_ref());
         let mut handoff = b"FLCH\x01\x01".to_vec();
         handoff.extend_from_slice(&[83; 32]);
         handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
         handoff.extend_from_slice(key.sign(&handoff).as_ref());
+        (token, handoff)
+    }
+
+    fn verified((token, handoff): &(Vec<u8>, Vec<u8>)) -> VerifiedHandoff {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
         flaminio_net::token::TokenKey::from_raw(key.public_key().as_ref())
             .unwrap()
-            .verify_handoff(&token, &handoff, &[83; 32], Purpose::Normal)
+            .verify_handoff(token, handoff, &[83; 32], Purpose::Normal)
             .unwrap()
+    }
+
+    fn proof() -> VerifiedHandoff {
+        verified(&signed("v", 7, None))
     }
 
     struct NoMeta;
@@ -5875,6 +6499,10 @@ mod metadata_tests {
 
     impl Fixture {
         fn new(generation: u64) -> Self {
+            Self::with_chunks(generation, 2)
+        }
+
+        fn with_chunks(generation: u64, count: u32) -> Self {
             let timing = Timing {
                 lease: 10,
                 drift_ppm: 0,
@@ -5887,9 +6515,10 @@ mod metadata_tests {
             let view = VolumeMeta {
                 epoch: 7,
                 target: Some(0),
+                hold: Hold::Unmarked,
                 min_isr: 1,
                 blocks_per_chunk: 256,
-                chunks: (0..2)
+                chunks: (0..count)
                     .map(|_| ChunkMeta {
                         replicas: vec![0, 1],
                         isr: [0, 1].into(),
@@ -5918,7 +6547,7 @@ mod metadata_tests {
                     session: hello.session,
                     req: hello.req,
                     body: Response::Fenced {
-                        uncertain: vec![(0, vec![]), (1, vec![])],
+                        uncertain: (0..count).map(|c| (c, vec![])).collect(),
                     },
                 },
             );
@@ -5931,7 +6560,7 @@ mod metadata_tests {
                         req,
                         body: MetaRequest::ChangeIsr { changes, .. },
                     } => {
-                        assert_eq!(changes.len(), 2);
+                        assert_eq!(changes.len(), 64.min(count as usize));
                         Some(req)
                     }
                     _ => None,
@@ -5997,6 +6626,7 @@ mod metadata_tests {
                     timing,
                     max_io: 1,
                     heartbeat: None,
+                    max_maintenance: 2,
                 },
                 ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
                 net,
@@ -6019,13 +6649,14 @@ mod metadata_tests {
                     sm,
                     view,
                     generation,
+                    kind: Kind::Client,
                     token: vec![],
                     authority: AttachmentAuthority::Normal,
                     first_epoch: 7,
                     legacy_incarnation: [0; 16],
                     paged: false,
                     page: None,
-                    size: 2 << 20,
+                    size: u64::from(count) << 20,
                     chunk_size: 1 << 20,
                     replica_count: 2,
                     nodes: vec!["fl-a".into(), "fl-b".into()],
@@ -6037,6 +6668,7 @@ mod metadata_tests {
                     subs: BTreeMap::new(),
                     reads: BTreeMap::new(),
                     deposed_reported: false,
+                    gone: false,
                     members: Membership::default(),
                     identity: false,
                     replace_busy: false,
@@ -6048,7 +6680,7 @@ mod metadata_tests {
                     volume: "v".into(),
                     generation,
                     sm_req: isr_req,
-                    chunks: vec![0, 1],
+                    chunks: (0..count.min(64)).collect(),
                 },
             );
             engine.meta_waits.insert(
@@ -6068,13 +6700,13 @@ mod metadata_tests {
                     ..Default::default()
                 }),
                 id: "v".into(),
-                size_bytes: 2 << 20,
+                size_bytes: u64::from(count) << 20,
                 chunk_bytes: 1 << 20,
                 replicas: 2,
                 min_isr: 1,
                 epoch: 7,
                 target: "fl-a".into(),
-                chunks: (0..2)
+                chunks: (0..count)
                     .map(|_| pb::ChunkMeta {
                         replicas: vec!["fl-a".into(), "fl-b".into()],
                         isr: vec!["fl-a".into(), "fl-b".into()],
@@ -6603,6 +7235,7 @@ mod metadata_tests {
                     "v",
                     Attaching {
                         generation: 1,
+                        kind: Kind::Client,
                         attempt: 1,
                         proof: proof(),
                         authority: AttachmentAuthority::Normal,
@@ -6675,6 +7308,7 @@ mod metadata_tests {
                 "v",
                 Attaching {
                     generation: 1,
+                    kind: Kind::Client,
                     attempt: 1,
                     proof: proof(),
                     authority: AttachmentAuthority::Normal,
@@ -7140,6 +7774,7 @@ mod metadata_tests {
                 .contains("under way")
         );
         f.engine.handle(Input::Attach {
+            kind: Kind::Client,
             volume: "w".into(),
             proof: proof(),
             generation: 2,
@@ -7232,6 +7867,7 @@ mod metadata_tests {
         assert_eq!(f.engine.service.volume_fence("w"), u64::MAX);
         assert_eq!(f.engine.attachment_generation("v"), Some(1));
         f.engine.handle(Input::Attach {
+            kind: Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof(),
@@ -7341,6 +7977,7 @@ mod metadata_tests {
                 authority,
             },
             None => Input::Attach {
+                kind: Kind::Client,
                 volume: "v".into(),
                 generation,
                 proof: proof(),
@@ -8424,50 +9061,44 @@ mod metadata_tests {
 
     const LID: [u8; 16] = [9; 16];
 
-    /// Makes "v" what enrollment leaves of an old volume too large for one reply: of first epoch
-    /// 0, named by its incarnation, and read in pages.
-    fn paged(f: &mut Fixture) {
+    /// The chunks of a volume that is read in two pages, and the first of its second page.
+    const PAGED: u32 = SECOND + 2;
+    const SECOND: u32 = PAGE_ROWS as u32;
+
+    /// "v" is what enrollment leaves of an old volume too large for one reply: of first epoch 0,
+    /// named by its incarnation, and read in pages.
+    fn paged() -> Fixture {
+        let mut f = Fixture::with_chunks(1, PAGED);
         f.identity();
         f.volume.first_epoch = 0;
         f.volume.legacy_incarnation = LID.to_vec();
         f.volume.initialization.as_mut().unwrap().first_epoch = 0;
         let rt = f.engine.targets.get_mut("v").unwrap();
         (rt.first_epoch, rt.legacy_incarnation) = (0, LID);
+        f
     }
 
     fn legacy_proof() -> VerifiedHandoff {
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-        let key = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
-        let mut token = b"FLCT\x03\x00\x01v".to_vec();
-        token.extend_from_slice(&7u64.to_be_bytes());
-        token.extend_from_slice(b"\x00\x04fl-a");
-        token.extend_from_slice(&0i64.to_be_bytes());
-        token.extend_from_slice(&0u64.to_be_bytes());
-        token.extend_from_slice(&LID);
-        token.extend_from_slice(key.sign(&token).as_ref());
-        let mut handoff = b"FLCH\x01\x01".to_vec();
-        handoff.extend_from_slice(&[83; 32]);
-        handoff.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &token).as_ref());
-        handoff.extend_from_slice(key.sign(&handoff).as_ref());
-        flaminio_net::token::TokenKey::from_raw(key.public_key().as_ref())
-            .unwrap()
-            .verify_handoff(&token, &handoff, &[83; 32], Purpose::Normal)
-            .unwrap()
+        verified(&signed("v", 7, Some(LID)))
     }
 
-    /// The page of one chunk that the service answers for "v" at header revision 40, gate 41.
+    /// The page from `chunk` on that the service answers for "v" at header revision 40, gate 41.
     fn page_of(f: &Fixture, chunk: u32) -> pb::ReadIdentityVolumePageResponse {
         let mut header = f.volume.clone();
         header.chunks.clear();
         header.paged_legacy = true;
+        let count = f.volume.chunks.len() as u32;
+        let next_chunk = count.min(chunk + PAGE_ROWS as u32);
         pb::ReadIdentityVolumePageResponse {
             header: Some(header),
-            chunks: vec![pb::IndexedChunk {
-                index: chunk,
-                chunk: Some(f.volume.chunks[chunk as usize].clone()),
-            }],
-            next_chunk: chunk + 1,
-            complete: chunk as usize + 1 == f.volume.chunks.len(),
+            chunks: (chunk..next_chunk)
+                .map(|index| pb::IndexedChunk {
+                    index,
+                    chunk: Some(f.volume.chunks[index as usize].clone()),
+                })
+                .collect(),
+            next_chunk,
+            complete: next_chunk == count,
             header_revision: 40,
             replica_gate_revision: 41,
         }
@@ -8509,14 +9140,14 @@ mod metadata_tests {
 
     /// Starts an attach of a volume whose GetVolume refuses as paged.
     fn attach_in_pages() -> (Fixture, Arc<Mutex<Vec<Call>>>) {
-        let mut f = Fixture::new(1);
-        paged(&mut f);
+        let mut f = paged();
         let calls = Arc::new(Mutex::new(Vec::new()));
         f.engine.meta = Box::new(RecMeta(calls.clone()));
         f.engine.targets.clear();
         f.engine.meta_waits.clear();
         f.engine.out.clear();
         f.engine.handle(Input::Attach {
+            kind: Kind::Client,
             volume: "v".into(),
             generation: 15,
             proof: legacy_proof(),
@@ -8553,10 +9184,10 @@ mod metadata_tests {
         let page = page_of(&f, 0);
         answer_attach_page(&mut f, page);
         // The next page is of the same header and gate, or the service refuses it.
-        assert_eq!(pages_asked(&calls), [(1, 40, 41)]);
+        assert_eq!(pages_asked(&calls), [(SECOND, 40, 41)]);
         assert!(f.engine.prepared.is_empty(), "started on a partial read");
         assert!(f.engine.take_output().is_empty());
-        let page = page_of(&f, 1);
+        let page = page_of(&f, SECOND);
         answer_attach_page(&mut f, page);
         assert!(matches!(
             &f.engine.take_output()[..],
@@ -8570,13 +9201,30 @@ mod metadata_tests {
         let rt = &f.engine.targets["v"];
         assert!(rt.paged && rt.identity);
         assert_eq!((rt.first_epoch, rt.legacy_incarnation), (0, LID));
-        assert_eq!(rt.view.chunks.len(), 2);
+        assert_eq!(rt.view.chunks.len(), PAGED as usize);
     }
 
     #[test]
     fn pages_that_do_not_make_one_view_fail_the_attach() {
         type Change = fn(&mut pb::ReadIdentityVolumePageResponse);
-        let cases: [(&str, Change); 9] = [
+        let cases: [(&str, Change); 12] = [
+            ("no progress", |p| {
+                p.chunks.clear();
+                (p.next_chunk, p.complete) = (SECOND, false);
+            }),
+            ("little progress", |p| {
+                p.chunks.truncate(1);
+                (p.next_chunk, p.complete) = (SECOND + 1, false);
+            }),
+            ("too many rows", |p| {
+                let row = p.chunks[0].clone();
+                let row = |index| pb::IndexedChunk {
+                    index,
+                    ..row.clone()
+                };
+                p.chunks = (SECOND..2 * SECOND).map(row).collect();
+                (p.next_chunk, p.complete) = (2 * SECOND, false);
+            }),
             ("header", |p| p.header_revision += 1),
             ("gate", |p| p.replica_gate_revision += 1),
             ("epoch", |p| p.header.as_mut().unwrap().first_epoch = 1),
@@ -8584,7 +9232,7 @@ mod metadata_tests {
                 p.header.as_mut().unwrap().legacy_incarnation = vec![8; 16]
             }),
             ("volume", |p| p.header.as_mut().unwrap().id = "w".into()),
-            ("gap", |p| p.chunks[0].index = 2),
+            ("gap", |p| p.chunks[0].index += 1),
             ("repeat", |p| p.chunks[0].index = 0),
             ("no row", |p| p.chunks[0].chunk = None),
             ("short", |p| p.chunks.clear()),
@@ -8593,7 +9241,7 @@ mod metadata_tests {
             let (mut f, calls) = attach_in_pages();
             let page = page_of(&f, 0);
             answer_attach_page(&mut f, page);
-            let mut page = page_of(&f, 1);
+            let mut page = page_of(&f, SECOND);
             change(&mut page);
             pages_asked(&calls);
             answer_attach_page(&mut f, page);
@@ -8625,8 +9273,7 @@ mod metadata_tests {
 
     #[test]
     fn a_paged_refresh_applies_whole_or_not_at_all() {
-        let mut f = Fixture::new(1);
-        paged(&mut f);
+        let mut f = paged();
         let calls = Arc::new(Mutex::new(Vec::new()));
         f.engine.meta = Box::new(RecMeta(calls.clone()));
         for c in &mut f.volume.chunks {
@@ -8637,6 +9284,7 @@ mod metadata_tests {
             let chunks = &f.engine.targets["v"].view.chunks;
             chunks.iter().map(|c| c.isr_ver).collect::<Vec<_>>()
         };
+        let all = |version| vec![version; PAGED as usize];
         let answer = |f: &mut Fixture, page| {
             let id = wait_of(f, |w| matches!(w, MetaWait::RefreshPage { .. }));
             let answer = Answer::ReadIdentityVolumePage(page);
@@ -8646,13 +9294,13 @@ mod metadata_tests {
         assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
         let first = page_of(&f, 0);
         answer(&mut f, first.clone());
-        assert_eq!(pages_asked(&calls), [(1, 40, 41)]);
-        assert_eq!(versions(&f), [0, 0], "half a view was applied");
+        assert_eq!(pages_asked(&calls), [(SECOND, 40, 41)]);
+        assert_eq!(versions(&f), all(0), "half a view was applied");
         // The gate moved between the pages: what was read is dropped, and nothing asked again now.
-        let mut second = page_of(&f, 1);
+        let mut second = page_of(&f, SECOND);
         second.replica_gate_revision += 1;
         answer(&mut f, second);
-        assert_eq!(versions(&f), [0, 0]);
+        assert_eq!(versions(&f), all(0));
         assert!(f.engine.targets["v"].page.is_none());
         assert!(pages_asked(&calls).is_empty());
         // The target's next read starts from the first page.
@@ -8662,9 +9310,203 @@ mod metadata_tests {
         f.engine.drain(Instant::now(), "v");
         assert_eq!(pages_asked(&calls), [(0, 0, 0)]);
         answer(&mut f, first);
-        let second = page_of(&f, 1);
+        let second = page_of(&f, SECOND);
         answer(&mut f, second);
-        assert_eq!(versions(&f), [5, 5]);
+        assert_eq!(versions(&f), all(5));
+    }
+
+    /// Applies a page to a read that has none yet.
+    fn read_of(page: pb::ReadIdentityVolumePageResponse) -> (PageAssembly, Result<bool, String>) {
+        let header = page.header.as_ref().unwrap();
+        let mut read = PageAssembly {
+            header: pb::Volume::default(),
+            chunks: Vec::new(),
+            header_revision: 0,
+            gate_revision: 0,
+            next_chunk: 0,
+            first_epoch: header.first_epoch,
+            lid: header.legacy_incarnation.clone(),
+        };
+        let applied = apply_page(&mut read, page);
+        (read, applied)
+    }
+
+    /// The row of a chunk with every list as long as the service can record it: five replicas and
+    /// the destination of a move, all in sync, and two released copies.
+    fn largest_row() -> pb::ChunkMeta {
+        let store = |i: usize| store_of(&format!("{i:0>128}"), 81);
+        let stores = |n| (0..n).map(store).collect::<Vec<_>>();
+        pb::ChunkMeta {
+            identity_schema: 2,
+            replica_refs: stores(6),
+            isr_refs: stores(6),
+            moving_from_ref: Some(store(0)),
+            moving_to_ref: Some(store(5)),
+            released_refs: stores(2),
+            isr_ver: u64::MAX,
+            move_kind: 1,
+            move_operation: vec![7; 16],
+            initial_operation: vec![7; 16],
+            ..Default::default()
+        }
+    }
+
+    /// A page takes every volume the service can have, and no byte more than it sends.
+    #[test]
+    fn a_page_holds_what_the_service_can_send() {
+        let apply = |page| read_of(page).1;
+        let len = flaminio_metaclient::volume_page_encoded_len;
+        // Names of 128 bytes, five replicas, and in every chunk a move and all it can have besides.
+        let mut f = paged();
+        f.volume.id = "v".repeat(128);
+        f.volume.target = "n".repeat(128);
+        f.volume.fenced_refs = vec![store_of(&"n".repeat(128), 81); 16];
+        (f.volume.replicas, f.volume.epoch) = (5, u64::MAX);
+        f.volume.chunks.fill(largest_row());
+        let mut page = page_of(&f, 0);
+        assert!(len(&page) > PAGE_BYTES * 9 / 10, "{}", len(&page));
+        assert_eq!(apply(page.clone()), Ok(false));
+        // Up to the bound and past it, by a text that no service gives.
+        let pad = |page: &mut pb::ReadIdentityVolumePageResponse, bytes| {
+            let header = page.header.as_mut().unwrap();
+            header.target.push_str(&"x".repeat(bytes));
+        };
+        // The first makes every length as wide as it will be.
+        pad(&mut page, 20_000);
+        let rest = PAGE_BYTES - len(&page);
+        pad(&mut page, rest);
+        assert_eq!(len(&page), PAGE_BYTES);
+        assert_eq!(apply(page.clone()), Ok(false));
+        pad(&mut page, 1);
+        assert!(apply(page).unwrap_err().contains("exceeds"));
+    }
+
+    /// A row is refused at its page, before it is kept, when a list in it is longer than any that
+    /// the service records: an empty reference is far larger in memory than in the page.
+    #[test]
+    fn a_page_with_a_longer_row_than_the_service_records_is_refused() {
+        let mut f = paged();
+        f.volume.replicas = 5;
+        f.volume.chunks.fill(largest_row());
+        let first = page_of(&f, 0);
+        let apply = |row: &pb::ChunkMeta| {
+            let mut page = first.clone();
+            page.chunks[1].chunk = Some(row.clone());
+            let (read, applied) = read_of(page);
+            assert_eq!(read.chunks.len(), if applied.is_ok() { 128 } else { 1 });
+            applied
+        };
+        // A new chunk none of whose copies is there yet.
+        let initial = pb::ChunkMeta {
+            replica_refs: largest_row().replica_refs[..5].to_vec(),
+            isr_refs: largest_row().isr_refs[..5].to_vec(),
+            initial_pending_refs: largest_row().replica_refs[..5].to_vec(),
+            moving_from_ref: None,
+            moving_to_ref: None,
+            released_refs: vec![],
+            move_kind: 0,
+            move_operation: vec![],
+            ..largest_row()
+        };
+        let names = |n: usize| (0..n).map(|i| format!("{i:0>128}")).collect::<Vec<_>>();
+        let named = pb::ChunkMeta {
+            replicas: names(6),
+            isr: names(6),
+            moving_from: names(1).remove(0),
+            moving_to: names(6).remove(5),
+            ..Default::default()
+        };
+        for row in [&largest_row(), &initial, &named] {
+            assert_eq!(apply(row), Ok(false));
+        }
+        type Longer = fn(&mut pb::ChunkMeta);
+        let cases: [(&str, &pb::ChunkMeta, Longer); 9] = [
+            ("replicas", &largest_row(), |c| {
+                c.replica_refs.push(store_of("n", 81))
+            }),
+            ("in sync", &largest_row(), |c| {
+                c.isr_refs.push(store_of("n", 81))
+            }),
+            ("released", &largest_row(), |c| {
+                c.released_refs.push(Default::default())
+            }),
+            ("pending", &initial, |c| {
+                c.initial_pending_refs.push(Default::default())
+            }),
+            ("names beside references", &largest_row(), |c| {
+                c.replicas.push(String::new())
+            }),
+            ("in-sync names beside references", &largest_row(), |c| {
+                c.isr.push(String::new())
+            }),
+            ("replica names", &named, |c| c.replicas.push("n".into())),
+            ("in-sync names", &named, |c| c.isr.push("n".into())),
+            ("references beside names", &named, |c| {
+                c.isr_refs = vec![Default::default(); 7]
+            }),
+        ];
+        for (name, row, longer) in cases {
+            let mut row = row.clone();
+            longer(&mut row);
+            assert!(apply(&row).unwrap_err().contains("invalid row"), "{name}");
+        }
+    }
+
+    /// So is a header with chunks of its own, which the service sends as rows, or too many fences.
+    #[test]
+    fn a_page_with_a_longer_header_than_the_service_sends_is_refused() {
+        let mut f = paged();
+        f.volume.fenced_refs = vec![store_of("n", 81); 16];
+        let first = page_of(&f, 0);
+        assert_eq!(read_of(first.clone()).1, Ok(false));
+        type Longer = fn(&mut pb::Volume);
+        let cases: [(&str, Longer); 2] = [
+            ("chunks", |h| h.chunks.push(Default::default())),
+            ("fences", |h| h.fenced_refs.push(Default::default())),
+        ];
+        for (name, longer) in cases {
+            let mut page = first.clone();
+            longer(page.header.as_mut().unwrap());
+            let (read, applied) = read_of(page);
+            assert!(applied.unwrap_err().contains("invalid header"), "{name}");
+            assert!(read.header.chunks.is_empty() && read.header.fenced_refs.is_empty());
+        }
+    }
+
+    /// A finished read is the header with every row, moved there and not copied.
+    #[test]
+    fn a_finished_read_holds_its_rows_once() {
+        let f = paged();
+        let (mut read, applied) = read_of(page_of(&f, 0));
+        assert_eq!(applied, Ok(false));
+        assert_eq!(apply_page(&mut read, page_of(&f, SECOND)), Ok(true));
+        assert!(read.chunks.is_empty());
+        assert_eq!(read.header.chunks, f.volume.chunks);
+    }
+
+    #[test]
+    fn a_refresh_page_not_full_or_with_too_many_rows_is_dropped() {
+        for rows in [0, 1, SECOND - 1, PAGED + 1] {
+            let mut f = paged();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            f.engine.meta = Box::new(RecMeta(calls.clone()));
+            f.answer(REFRESH, too_large());
+            pages_asked(&calls);
+            let mut page = page_of(&f, 0);
+            let row = page.chunks.remove(0);
+            page.chunks = (0..rows)
+                .map(|index| pb::IndexedChunk {
+                    index,
+                    ..row.clone()
+                })
+                .collect();
+            page.next_chunk = rows;
+            let id = wait_of(&f, |w| matches!(w, MetaWait::RefreshPage { .. }));
+            let answer = Answer::ReadIdentityVolumePage(page);
+            f.engine.on_meta(Instant::now(), id, answer);
+            assert!(f.engine.targets["v"].page.is_none(), "{rows}");
+            assert!(pages_asked(&calls).is_empty(), "{rows}");
+        }
     }
 
     /// Metadata that fails at any step of a Hello opens no session and keeps no slot or grant

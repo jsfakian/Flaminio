@@ -1,13 +1,18 @@
 # Issue #17: Draining volumes that are not attached — design
 
 How the [spec](spec.md)'s rules are built; [decisions](decisions.md).
-Approved 2026-11-13; not implemented.
-Proposed with it: [ADR 0014](../../adr/0014-maintenance-attach-only-while-not-held.md).
-Settled at approval, 2026-11-13: the spec's open questions 1 to 10, each with its recommendation; ADR 0014 (numbered 0007 then) stays Proposed in docs/adr/ until accepted in its own step (see decisions.md, Settled at approval).
+Approved 2026-11-13; built 2026-12-23 ([units](units.md)).
+With it: [ADR 0014](../../adr/0014-maintenance-attach-only-while-not-held.md).
+Settled at approval, 2026-11-13: the spec's open questions 1 to 10, each with its recommendation; ADR 0014 (numbered 0007 then), Accepted with the pull request.
 Changed after approval, in rounds 1 to 18 of the plan review (2026-11-14; decisions.md, with
 each finding's id). #17's release is now an unhold (`UnholdVolume`, `flaminio-meta unhold`, the
 record's `unheld`), since #13 keeps "release" for copies to delete; the approval lines keep the
 old word.
+
+**Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled before implementation, 2026-12-23", differs, it
+wins over this text: a held volume carries no mark (`Hold` is `unheld` or `maintenance`), so an older metadata
+service cannot read a marked volume, and it goes back only once none is marked; four calls take an epoch
+for a client; the registry is `runtime.rs`; the drain asks the next node in rank.
 
 The facts it starts from:
 - **One attach, one writer.** `Header.Attach` alone sets `Target` and bumps `Epoch`
