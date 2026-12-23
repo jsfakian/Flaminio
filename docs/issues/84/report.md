@@ -169,3 +169,8 @@ partition's refusal (C1, Medium) and an unchecked step that succeeded (C2) had n
 Security: C3's first fix returned 255, on which an unattended campaign resumes, so a container that
 restarted meanwhile would have become the state to compare with. The step now stops with exit 1 and says
 why (S1, S2).
+
+### Kernel check, 2026-12-23
+
+On `rhythm` and `rhythm-backup` (the user's instruction), copy and zero-copy with two queues: four passes
+([results](../../benchmarks/2026-12-23-block-contracts.md)). Evidence on kernel 6.6 remains.

@@ -70,7 +70,8 @@ full lint/test/race/hygiene/contracts/sim and quick sanitizers pass. See the
 Local injected-clock/native/model fixtures do not qualify physical hardware; unqualified lab
 VMs are refused. Block-interface conformance
 ([#84](https://github.com/jsfakian/Flaminio/issues/84)) has its tests and a kernel check
-(`make block-contracts`); evidence on the minimum kernel, 6.6, remains. Remaining audit findings need their own
+(`make block-contracts`), which [passed on kernel 7.0](benchmarks/2026-12-23-block-contracts.md);
+evidence on the minimum kernel, 6.6, remains. Remaining audit findings need their own
 adversarial checks. Proposed ADRs 0007–0011 record the other design corrections.
 
 [#90](https://github.com/jsfakian/Flaminio/issues/90) binds replica membership to the opened

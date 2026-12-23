@@ -331,8 +331,8 @@ take hours and reformat disks; run it only after explicit authorization and scra
 ### Block durability contract (#84)
 
 `make block-contracts NODE=<node> CONFIRM=yes` measures what NODE's kernel sees of a volume: a
-cacheless device without discard, no flush, FUA or discard issued to it, and the store's flush
-reaching the data disk ([procedure and result](issues/84/kernel-check.md)). NODE is `a`, `b`, or a
+cacheless device without discard, no flush, FUA or discard issued to it, and the store flushing its
+own device ([procedure](issues/84/kernel-check.md), [results](benchmarks/2026-12-23-block-contracts.md)). NODE is `a`, `b`, or a
 physical node, with no volume attached and another data node alive. One run measures the buffer mode
 and queue count its node already runs with, so it takes two; on rhythm:
 
