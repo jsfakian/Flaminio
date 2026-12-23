@@ -101,7 +101,8 @@ The steps, with random data from a file in that directory:
    (`--device`), and the limits and the `mq/` count under `/sys/block/<dev>/`.
 2. Start a trace: the instance `/sys/kernel/tracing/instances/flaminio-bc`, with events
    `block:block_rq_issue`, filtered to the ublk device, and `block:block_bio_queue`, filtered to the
-   store's own device (a disk, a loop device or a logical volume). Not the requests of the disks
+   store's own device (a disk, a loop device or a logical volume; a partition is `guard`, for the
+   kernel reports its bios as the whole disk's). Not the requests of the disks
    under a logical volume: an md array and the other volumes on it flush those too.
 3. Write 8 × 1 MiB at offset 0, then `fsync` (`conv=nocreat,fsync`): the empty flush.
 4. Write 2 × 512 KiB from 256 KiB before the first chunk boundary with `O_DSYNC`

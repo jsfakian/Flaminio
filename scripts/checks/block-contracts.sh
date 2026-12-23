@@ -142,7 +142,12 @@ case $state in
 esac
 
 # node.sh attaches with this client on a physical node (scripts/lab.sh phys up installs it).
-! is_phys "$node" || member_ssh "$node" "test -x /opt/flaminio/bin/flaminio-meta" </dev/null || end refused no-meta-client
+if is_phys "$node"; then
+    rc=0
+    member_ssh "$node" "test -x /opt/flaminio/bin/flaminio-meta" </dev/null || rc=$?
+    ((rc != 255)) || end refused nodes-not-alive
+    ((rc == 0)) || end refused no-meta-client
+fi
 
 # --- The run: each step once ---
 

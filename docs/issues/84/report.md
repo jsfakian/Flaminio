@@ -152,4 +152,12 @@ Range `190bb54..7b5d718`; correctness, then security. 2 High, 3 Medium, 7 Low, 2
   once made.
 
 Found while trying the commands on the servers: the Rust coreutils' `dd` on `rhythm` cannot read with
-`O_DIRECT`. **State: needs an incremental review.**
+`O_DIRECT`.
+
+### Review round 2
+
+Range `7b5d718..e0482eb`; correctness, then security. 1 Medium, 3 Low, 3 Nits, all fixed: the installed
+client has a script test (C1); a store on a partition is refused, since its flushes cannot be told from the
+disk's others (C2); a server lost during a step ends with 255 (C3); decisions.md states what the flush
+control shows (C4); the trace fixture's shape, a lost connection named as such, and `python3 -I` as root
+(Nits). Security: nothing of Low or worse. **State: needs an incremental review.**

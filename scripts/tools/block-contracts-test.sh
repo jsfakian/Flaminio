@@ -89,7 +89,7 @@ fake_guest() {
 }
 run_on_vm() { fake_guest "$@"; }
 run_on_phys() { fake_guest "$@"; }
-phys_ssh() { [[ $2 == "test -x /opt/flaminio/bin/flaminio-meta" && ! -e $STATE/no-client ]]; }
+phys_ssh() { [[ $2 == "test -x /opt/flaminio/bin/flaminio-meta" ]] && return "$(cat "$STATE/no-client" 2>/dev/null || echo 0)"; }
 phys_snapshot() {
     local c
     c=$(nth docker)
@@ -225,9 +225,14 @@ echo "/gymreel-web 1 running t1 1" >"$s/docker.4"
 host NODE=rhythm-backup
 gives 1 fail guard "" yes
 new_host "a physical node without the metadata client"
-touch "$s/no-client"
+echo 1 >"$s/no-client"
 host NODE=rhythm
 gives 2 refused no-meta-client "" no
+unlogged 'metactl create'
+new_host "a physical node that no longer answers"
+echo 255 >"$s/no-client"
+host NODE=rhythm
+gives 2 refused nodes-not-alive "" no
 unlogged 'metactl create'
 new_host "a physical node refuses the attach"
 echo 1 >"$s/attach.rc"
@@ -384,9 +389,9 @@ gives 1 fail interrupted "" yes
 # case's file everywhere else.
 stub sudo 'echo "sudo $*" >>"$STATE/calls"
 case "$1 ${2:-}" in
-    "python3 -c")
+    "python3 -I")
         [[ ! -e $STATE/no-socket ]] || exit 1
-        k=${4%% *}
+        k=${5%% *}
         [[ ! -e $STATE/$k-late || $(cat "$STATE/step") -lt $(cat "$STATE/late-from") ]] || k=$k-late
         cat "$STATE/$k"
         exit
@@ -401,10 +406,10 @@ shift 3
 [[ ! -e $STATE/stuck || $* != *"$(cat "$STATE/stuck")"* ]] || exit 137
 exec "$@"'
 # The reader, on the case's file and without O_DIRECT.
-stub python3 'if [[ ${3:-} == /dev/ublkb1 ]]; then
-    code=${2/ | os.O_DIRECT/}
-    [[ $code != "$2" ]] || exit 1
-    exec /usr/bin/python3 -c "$code" "$STATE/device" "${@:4}"
+stub python3 'if [[ ${4:-} == /dev/ublkb1 ]]; then
+    code=${3/ | os.O_DIRECT/}
+    [[ $code != "$3" ]] || exit 1
+    exec /usr/bin/python3 -I -c "$code" "$STATE/device" "${@:5}"
 fi
 exec /usr/bin/python3 "$@"'
 stub taskset 'shift 2; exec "$@"'
@@ -444,7 +449,7 @@ fi
 if ((write)); then
     [[ ! -e $STATE/one-less || $seek != 0 ]] || count=$((count - 1))
     awk -v n="$count" "BEGIN { for (i = 0; i < n; i++) print \"  dd-1 [000] ..... 1.0: block_rq_issue: 259,1 WS 4096 () 0 + 8 none,0,0 [dd]\" }" >>"$TRACEFS_ROOT/instances/flaminio-bc/trace"
-    [[ -e $STATE/no-flush ]] || echo "  io-2 [001] ..... 1.0: block_bio_queue: $(cat "$STATE/disk") FF 0 0 + 0 none,0,0 [io]" >>"$TRACEFS_ROOT/instances/flaminio-bc/trace"
+    [[ -e $STATE/no-flush ]] || echo "  io-2 [001] ..... 1.0: block_bio_queue: $(cat "$STATE/disk") FF 0 + 0 [io]" >>"$TRACEFS_ROOT/instances/flaminio-bc/trace"
     [[ ! -e $STATE/corrupt-$seek ]] || printf x | /bin/dd of="$STATE/device" bs=1 seek="$seek" conv=notrunc status=none
 fi'
 
@@ -547,6 +552,13 @@ echo dm-0 >"$s/store"
 echo 8,0 >"$s/disk"
 guest run
 ends 1 backing-not-flushed
+new_guest "the store on a partition"
+block sda1 8:1
+touch "$s/sys/block/sda1/partition"
+echo sda1 >"$s/store"
+guest run
+ends 1 guard
+wrote 0
 new_guest "the store on a loop device"
 block loop7 7:7
 echo loop7 >"$s/store"

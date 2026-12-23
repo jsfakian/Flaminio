@@ -363,9 +363,11 @@ run "time-out after a lost connection: 255" 255 'record vol1 "[\"fl-a\"]"; print
 run "an older flaminio-meta" 1 'record vol1 "[\"fl-a\"]"; echo unknown >"$w/polls"; delete_volume vol1'
 said "make meta-up"
 # Volumes on the physical nodes (#84): run_on_phys is the fake VMs' run_on_vm.
-run_on_phys() { run_on_vm "$@"; }
+# $w/phys-lost: the connection to the server goes at the first step, for good.
+run_on_phys() { if [[ -e $w/phys-lost && $3 != status ]]; then echo >"$w/phys-lost.now"; return 255; else run_on_vm "$@"; fi; }
 phys_snapshot() {
     rec "snapshot $1"
+    [[ ! -e $w/phys-lost.now ]] || return 255
     # gymreel: scripts/lab.conf's guard on rhythm-backup. $w/restarts: a container restarts at that call.
     echo "/gymreel-api 1 $(cat "$w/container" 2>/dev/null || echo running) t $([[ ! -e $w/restarts ]] || grep -c "node.sh $(cat "$w/restarts")" "$w/calls") 0"
 }
@@ -415,6 +417,10 @@ called "metactl delete|node.sh" no
 run "a container restarts at the detach: nothing deleted" 1 \
     'echo detach >"$w/restarts"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
 said "stopped or restarted"
+called "metactl delete" no
+run "the server is lost at the detach: 255" 255 \
+    'touch "$w/phys-lost"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
+said "not checked after it"
 called "metactl delete" no
 run "a container restarts at the first delete: stops there" 1 \
     'echo delete >"$w/restarts"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'

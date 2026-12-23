@@ -127,7 +127,7 @@ identity() {
 # read_range OFFSET BYTES: that range of the device, past the page cache, into $work/read. Not with
 # dd: the Rust coreutils' reads with O_DIRECT fail (Ubuntu 26.04).
 read_range() {
-    on_device python3 -c 'import mmap, os, sys
+    on_device python3 -I -c 'import mmap, os, sys
 dev, out, at, left = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 fd, buf = os.open(dev, os.O_RDONLY | os.O_DIRECT), memoryview(mmap.mmap(-1, 1 << 20))
 with open(out, "wb") as f:
@@ -204,7 +204,8 @@ run() {
     path=$(readlink -e "$backing") || guard "$backing does not resolve"
     path=$(readlink -e "$sysfs/class/block/${path##*/}") || guard "$backing is not a block device"
     store=$(cat "$path/dev") || guard "cannot read $backing's number"
-    [[ ! -e $path/partition ]] || path=${path%/*}
+    # The kernel reports a partition's bios as its whole disk's: another partition's flush would do.
+    [[ ! -e $path/partition ]] || guard "$backing is a partition: its flushes cannot be told apart"
     backing_cache=$(cat "$path/queue/write_cache") || guard "cannot read $backing's write_cache"
     log "$RUN is $dev ($devno): $mode, $queues queues; store on $backing ($store, $backing_cache); CPUs ${cpus[*]}"
 

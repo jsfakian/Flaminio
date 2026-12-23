@@ -21,7 +21,7 @@ data_disk() {
 control() {
     local sock=/run/flaminio/node.sock
     [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || sock=${CONTROL_SOCKET:-$sock}
-    sudo python3 -c 'import socket, sys
+    sudo python3 -I -c 'import socket, sys
 s = socket.socket(socket.AF_UNIX)
 s.settimeout(float(sys.argv[3]))
 s.connect(sys.argv[2])
@@ -104,8 +104,11 @@ attach_target() {
     [[ $VOLUME =~ $id && $NODE =~ $id ]] || die "invalid volume or node id"
     local nonce out pair token handoff answer path remaining start=$SECONDS
     local meta_bin=/usr/local/bin/flaminio-meta p=/etc/flaminio/pki
-    [[ ${PHYS_NODE:-0} != 1 ]] || meta_bin=$(phys_bin flaminio-meta) || return
-    [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || meta_bin=${META_BIN:-$meta_bin}
+    if [[ ${PHYS_NODE:-0} == 1 ]]; then
+        meta_bin=$(phys_bin flaminio-meta "${PHYS_META_BIN:-}") || return
+    elif [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
+        meta_bin=${META_BIN:-$meta_bin}
+    fi
     nonce=$(attach_challenge) || return
     remaining=$((60 - SECONDS + start))
     ((remaining > 1)) || die "attach challenge exhausted the caller wait"
