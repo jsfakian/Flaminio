@@ -345,6 +345,7 @@ impl MetaClient {
         let mut endpoints = Vec::new();
         for e in &cfg.endpoints {
             let host = e.rsplit_once(':').map_or(e.as_str(), |(h, _)| h);
+            let host = host.trim_matches(['[', ']']); // of an IPv6 address
             let bad = |why: String| ClientError::Endpoint(e.clone(), why);
             let ep = Endpoint::from_shared(format!("https://{e}"))
                 .map_err(|err| bad(err.to_string()))?

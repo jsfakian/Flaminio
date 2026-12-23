@@ -47,13 +47,14 @@ impl Ca {
         Self { params, key, dir }
     }
 
-    /// Issues a pair for `uri` at 127.0.0.1 to `name`'s files, with a given serial.
+    /// Issues a pair for `uri` at 127.0.0.1 and ::1 to `name`'s files, with a given serial.
     pub fn issue(&self, name: &str, uri: &str, serial: u64) -> Files {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.serial_number = Some(serial.into());
         params.subject_alt_names = vec![
             SanType::URI(uri.try_into().unwrap()),
-            SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])),
+            SanType::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()),
+            SanType::IpAddress(std::net::Ipv6Addr::LOCALHOST.into()),
         ];
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,

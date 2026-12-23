@@ -17,7 +17,8 @@ use rustls::server::{
     ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
 };
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
+pub use rustls::{ClientConfig, ServerConfig};
+use rustls::{RootCertStore, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -67,6 +68,20 @@ fn certs(path: &Path, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsErr
     Ok(v)
 }
 
+/// Whether nothing but blanks follows the last PEM block: else `pem` was cut inside the marker
+/// of a next one, which the parser takes for text.
+fn whole(pem: &[u8]) -> bool {
+    const END: &[u8] = b"-----END ";
+    let Some(last) = pem.windows(END.len()).rposition(|w| w == END) else {
+        return false;
+    };
+    let label = &pem[last + END.len()..];
+    label
+        .windows(5)
+        .position(|w| w == b"-----")
+        .is_some_and(|end| label[end + 5..].trim_ascii().is_empty())
+}
+
 /// What a read of the certificate and of the key found: the digest of each file, or None for
 /// one that could not be read. It tells two reads apart without keeping another copy of the key.
 type Contents = [Option<Vec<u8>>; 2];
@@ -80,6 +95,14 @@ struct Leaf {
     /// Seconds since the epoch, as `not_after`.
     not_before: i64,
     not_after: i64,
+}
+
+/// A certificate and its key, as read from their files.
+struct Loaded {
+    key: CertifiedKey,
+    leaf: Leaf,
+    /// See [`whole`]. Not required at start.
+    whole: bool,
 }
 
 impl Leaf {
@@ -124,7 +147,7 @@ fn rfc3339(seconds: i64) -> String {
 
 impl Files {
     /// Reads the certificate and the key, which must match.
-    fn read_pair(&self) -> (Contents, Result<(CertifiedKey, Leaf), TlsError>) {
+    fn read_pair(&self) -> (Contents, Result<Loaded, TlsError>) {
         let read = |path: &Path| std::fs::read(path).map_err(|e| pem_error(path, e));
         let (cert, key) = (read(&self.cert), read(&self.key));
         let digest = |b: &Result<Vec<u8>, TlsError>| {
@@ -137,10 +160,15 @@ impl Files {
         };
         let contents = [digest(&cert), digest(&key)];
         let pair = || {
-            let chain = certs(&self.cert, &cert?)?;
+            let cert = cert?;
+            let chain = certs(&self.cert, &cert)?;
             let key = PrivateKeyDer::from_pem_slice(&key?).map_err(|e| pem_error(&self.key, e))?;
             let leaf = Leaf::parse(&chain[0]).map_err(|e| pem_error(&self.cert, e))?;
-            Ok((CertifiedKey::from_der(chain, key, &provider())?, leaf))
+            Ok(Loaded {
+                key: CertifiedKey::from_der(chain, key, &provider())?,
+                leaf,
+                whole: whole(&cert),
+            })
         };
         (contents, pair())
     }
@@ -149,7 +177,7 @@ impl Files {
     /// Its configurations present what [`Pair::reload`] last picked up.
     pub fn pair(&self) -> Result<Arc<Pair>, TlsError> {
         let (contents, pair) = self.read_pair();
-        let (key, leaf) = pair?;
+        let Loaded { key, leaf, .. } = pair?;
         let ca = std::fs::read(&self.ca).map_err(|e| pem_error(&self.ca, e))?;
         let mut roots = RootCertStore::empty();
         for c in certs(&self.ca, &ca)? {
@@ -344,18 +372,21 @@ impl Pair {
             match pair {
                 // A read between the renewer's two renames finds one file of each pair.
                 Err(e) => Some((e.to_string(), again)),
-                Ok((_, leaf)) if leaf.identity != w.leaf.identity => {
+                Ok(Loaded { whole: false, .. }) => {
+                    Some((format!("{} is cut short", self.files.cert.display()), again))
+                }
+                Ok(Loaded { leaf, .. }) if leaf.identity != w.leaf.identity => {
                     let (new, own) = (leaf.identity.join(","), w.leaf.identity.join(","));
                     Some((format!("its identity is {new:?}, not {own:?}"), true))
                 }
-                Ok((_, leaf)) if now < leaf.not_before => Some((
+                Ok(Loaded { leaf, .. }) if now < leaf.not_before => Some((
                     format!("not valid before {}", rfc3339(leaf.not_before)),
                     true,
                 )),
-                Ok((_, leaf)) if now >= leaf.not_after => {
+                Ok(Loaded { leaf, .. }) if now >= leaf.not_after => {
                     Some((format!("expired at {}", rfc3339(leaf.not_after)), true))
                 }
-                Ok((key, leaf)) => {
+                Ok(Loaded { key, leaf, .. }) => {
                     *self.key.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(key);
                     events.push(Event::PickedUp(leaf.shown()));
                     w.leaf = leaf;
@@ -388,7 +419,7 @@ impl Pair {
     pub fn watch(
         self: &Arc<Self>,
         every: Duration,
-        log: impl Fn(Event) + Send + 'static,
+        mut log: impl FnMut(Event) + Send + 'static,
     ) -> std::io::Result<()> {
         let shown = {
             let w = self.watched.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,7 +431,7 @@ impl Pair {
             .name("flaminio-certs".into())
             .spawn(move || {
                 while let Some(p) = pair.upgrade() {
-                    p.reload(SystemTime::now()).into_iter().for_each(&log);
+                    p.reload(SystemTime::now()).into_iter().for_each(&mut log);
                     drop(p);
                     thread::sleep(every);
                 }
@@ -419,7 +450,11 @@ impl Watched {
         }
         let life = (self.leaf.not_after - self.leaf.not_before).max(1);
         let twelfths = left.saturating_mul(12) / life;
+        // More may be left than at the last warning, once a clock that ran ahead is corrected:
+        // the warnings are then due again.
+        self.expired = false;
         if twelfths >= self.warned {
+            self.warned = twelfths.min(FIRST_WARNING);
             return None;
         }
         self.warned = twelfths;

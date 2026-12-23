@@ -618,6 +618,7 @@ dependencies = [
  "io-uring",
  "libc",
  "libublk",
+ "rcgen",
  "ring",
  "serde",
  "serde_json",

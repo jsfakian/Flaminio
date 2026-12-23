@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use flaminio_metaclient::MetaClient;
 use flaminio_net::frame::ALPN_V4;
-use flaminio_net::tls::{Files, Pair, RELOAD_INTERVAL};
+use flaminio_net::tls::{ClientConfig, Files, Pair, RELOAD_INTERVAL, ServerConfig};
 use flaminio_net::token::TokenKey;
 use flaminio_node::engine::{Engine, EngineConfig, Input, Output};
 use flaminio_node::net::{self, NetConfig, ServerSide};
@@ -300,13 +300,42 @@ fn io_pair(c: &NodeConfig) -> Result<Arc<Pair>, String> {
     files.pair().map_err(|e| e.to_string())
 }
 
-fn meta_config(c: &NodeConfig, pair: &Arc<Pair>) -> Result<flaminio_metaclient::Config, String> {
-    Ok(flaminio_metaclient::Config {
+/// What the node's connections present and verify.
+struct NodeTls {
+    /// Replication, accepting and connecting.
+    server: Arc<ServerConfig>,
+    client: Arc<ClientConfig>,
+    /// The metadata client.
+    meta: Arc<ClientConfig>,
+}
+
+/// The configurations of the node's one pair, whose files are read `every` so often from now on,
+/// and whose events go to `out`. A log that cannot be written stops nothing.
+fn node_tls(
+    c: &NodeConfig,
+    every: Duration,
+    mut out: impl std::io::Write + Send + 'static,
+) -> Result<NodeTls, String> {
+    let pair = io_pair(c)?;
+    let tls = NodeTls {
+        server: pair.server_config(&[ALPN_V4]).map_err(|e| e.to_string())?,
+        client: pair.client_config(&[ALPN_V4]).map_err(|e| e.to_string())?,
+        meta: pair.client_config(&[b"h2"]).map_err(|e| e.to_string())?,
+    };
+    pair.watch(every, move |event| {
+        let _ = writeln!(out, "flaminio-io: {event}");
+    })
+    .map_err(|e| format!("certificate thread: {e}"))?;
+    Ok(tls)
+}
+
+fn meta_config(c: &NodeConfig, tls: Arc<ClientConfig>) -> flaminio_metaclient::Config {
+    flaminio_metaclient::Config {
         endpoints: c.meta.clone(),
-        tls: pair.client_config(&[b"h2"]).map_err(|e| e.to_string())?,
+        tls,
         trust_domain: c.trust_domain.clone(),
         timeout: Duration::from_secs(3),
-    })
+    }
 }
 
 /// Starts everything but the engine's own thread: store, replica service, network thread,
@@ -341,7 +370,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     );
     let service = ReplicaService::new(store);
 
-    let pair = io_pair(c)?;
+    let tls = node_tls(c, RELOAD_INTERVAL, std::io::stderr())?;
     let token_pub = c.pki.join("token.pub");
     let token_key =
         std::fs::read_to_string(&token_pub).map_err(|e| format!("{}: {e}", token_pub.display()))?;
@@ -360,10 +389,10 @@ pub(crate) fn build<D: BlockDevice + 'static>(
             store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
-                tls: pair.server_config(&[ALPN_V4]).map_err(|e| e.to_string())?,
+                tls: tls.server,
                 token_key,
             }),
-            client: Some(pair.client_config(&[ALPN_V4]).map_err(|e| e.to_string())?),
+            client: Some(tls.client),
         },
         Arc::new(move |e| {
             let _ = net_tx.lock().expect("sink").send(Input::Net(e));
@@ -375,7 +404,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     let (meta_tx, meta_wake) = (Mutex::new(tx.clone()), wake);
     let mut meta_clock = admission.domain.observer();
     let meta = MetaClient::spawn_guarded(
-        meta_config(c, &pair)?,
+        meta_config(c, tls.meta),
         move |id, answer| {
             let _ = meta_tx
                 .lock()
@@ -391,8 +420,6 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         },
     )
     .map_err(|e| format!("metadata client: {e}"))?;
-    pair.watch(RELOAD_INTERVAL, |event| eprintln!("flaminio-io: {event}"))
-        .map_err(|e| format!("certificate thread: {e}"))?;
 
     let cfg = EngineConfig {
         node: c.node.clone(),
@@ -503,8 +530,11 @@ fn observe_enrollment<D: BlockDevice>(c: &NodeConfig, dev: D) -> Result<(), Stri
     if challenge == [0; 32] {
         return Err("enrollment challenge is zero".into());
     }
+    let tls = io_pair(c)?
+        .client_config(&[b"h2"])
+        .map_err(|e| e.to_string())?;
     let answer = flaminio_metaclient::call_blocking(
-        &meta_config(c, &io_pair(c)?)?,
+        &meta_config(c, tls),
         flaminio_metaclient::Call::ObserveEnrollmentStore(
             flaminio_metaclient::pb::ObserveEnrollmentStoreRequest {
                 operation: operation.to_vec(),
@@ -596,6 +626,121 @@ mod tests {
         ];
         a.extend_from_slice(extra);
         a.into_iter().map(String::from).collect()
+    }
+
+    /// Keeps what it is given, and fails as a standard error whose reader is gone.
+    struct BrokenLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BrokenLog {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A handshake in memory: the leaf the server presented, the client's, and the protocol.
+    fn handshake(
+        server: &Arc<ServerConfig>,
+        client: &Arc<ClientConfig>,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use futures_rustls::rustls::{ClientConnection, ServerConnection};
+        let mut s = ServerConnection::new(server.clone()).unwrap();
+        let mut c = ClientConnection::new(client.clone(), "127.0.0.1".try_into().unwrap()).unwrap();
+        while s.is_handshaking() || c.is_handshaking() {
+            let (mut to_server, mut to_client) = (Vec::new(), Vec::new());
+            while c.wants_write() {
+                c.write_tls(&mut to_server).unwrap();
+            }
+            let mut bytes = &to_server[..];
+            while !bytes.is_empty() {
+                s.read_tls(&mut bytes).unwrap();
+                s.process_new_packets().unwrap();
+            }
+            while s.wants_write() {
+                s.write_tls(&mut to_client).unwrap();
+            }
+            let mut bytes = &to_client[..];
+            while !bytes.is_empty() {
+                c.read_tls(&mut bytes).unwrap();
+                c.process_new_packets().unwrap();
+            }
+            assert!(to_server.len() + to_client.len() > 0, "stalled");
+        }
+        (
+            c.peer_certificates().unwrap()[0].to_vec(),
+            s.peer_certificates().unwrap()[0].to_vec(),
+            c.alpn_protocol().unwrap_or_default().to_vec(),
+        )
+    }
+
+    /// Every configuration of the node presents a renewed pair, though its log is broken.
+    #[test]
+    fn the_node_presents_a_renewed_pair_everywhere() {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
+        let dir = std::env::temp_dir().join(format!("flaminio-node-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ca = CertificateParams::new(vec![]).unwrap();
+        ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        std::fs::write(dir.join("ca.crt"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+        // Installs a pair at `name`'s files, and returns its certificate.
+        let install = |name: &str| {
+            let mut p = CertificateParams::new(vec![]).unwrap();
+            p.subject_alt_names = vec![
+                SanType::URI("spiffe://td/flaminio/node/n1/io".try_into().unwrap()),
+                SanType::IpAddress([127, 0, 0, 1].into()),
+            ];
+            p.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            let key = KeyPair::generate().unwrap();
+            let cert = p
+                .signed_by(&key, &Issuer::from_params(&ca, &ca_key))
+                .unwrap();
+            std::fs::write(dir.join(format!("{name}.crt")), cert.pem()).unwrap();
+            std::fs::write(dir.join(format!("{name}.key")), key.serialize_pem()).unwrap();
+            cert.der().to_vec()
+        };
+        let first = install("io");
+        install("peer");
+        let peer = Files {
+            cert: dir.join("peer.crt"),
+            key: dir.join("peer.key"),
+            ca: dir.join("ca.crt"),
+        };
+        let peer = peer.pair().unwrap();
+        let mut c = parse(&args(&[])).unwrap();
+        c.pki = dir.clone();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let tls = node_tls(&c, Duration::from_millis(5), BrokenLog(log.clone())).unwrap();
+
+        // The leaf each configuration presents to a peer that takes its protocol only.
+        let presented = || {
+            let server = handshake(&tls.server, &peer.client_config(&[ALPN_V4]).unwrap());
+            let client = handshake(&peer.server_config(&[ALPN_V4]).unwrap(), &tls.client);
+            let meta = handshake(&peer.server_config(&[b"h2"]).unwrap(), &tls.meta);
+            assert_eq!([&server.2[..], &client.2], [ALPN_V4, ALPN_V4]);
+            assert_eq!(meta.2, b"h2");
+            [server.0, client.1, meta.1]
+        };
+        assert!(presented().iter().all(|leaf| *leaf == first));
+        let renewed = install("io");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !presented().iter().all(|leaf| *leaf == renewed) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a configuration keeps the first pair"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("flaminio-io: "), "{log}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

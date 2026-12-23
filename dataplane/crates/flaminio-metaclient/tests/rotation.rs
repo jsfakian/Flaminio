@@ -69,7 +69,7 @@ fn serve(
         let heartbeat = tower::service_fn(|req: http::Request<tonic::body::Body>| async {
             // The scheme and authority of the endpoint, as with tonic's own TLS.
             assert_eq!(req.uri().scheme_str(), Some("https"));
-            assert_eq!(req.uri().host(), Some("127.0.0.1"));
+            assert!(matches!(req.uri().host(), Some("127.0.0.1" | "[::1]")));
             let codec = tonic_prost::ProstCodec::<
                 pb::NodeHeartbeatResponse,
                 pb::NodeHeartbeatRequest,
@@ -223,6 +223,24 @@ fn a_refused_server_is_left_for_the_next_endpoint() {
     let (meta, _meta) = serve(any, meta, Handshakes::default());
     let endpoints = vec![io.to_string(), meta.to_string()];
     let cfg = common::config(&ca.issue("client", IO, 3), endpoints, TIMEOUT);
+    let answer = call_blocking(
+        &cfg,
+        Call::NodeHeartbeat(pb::NodeHeartbeatRequest::default()),
+    );
+    assert!(matches!(answer, Ok(Answer::NodeHeartbeat(_))), "{answer:?}");
+}
+
+#[test]
+fn an_ipv6_endpoint_is_reached() {
+    let any = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0));
+    if let Err(e) = std::net::TcpListener::bind(any) {
+        eprintln!("skipped, no ::1 here: {e}");
+        return;
+    }
+    let ca = Ca::new();
+    let tls = resuming_server(&ca.issue("meta", META, 1));
+    let (addr, _server) = serve(any, tls, Handshakes::default());
+    let cfg = common::config(&ca.issue("client", IO, 2), vec![addr.to_string()], TIMEOUT);
     let answer = call_blocking(
         &cfg,
         Call::NodeHeartbeat(pb::NodeHeartbeatRequest::default()),

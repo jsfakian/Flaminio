@@ -248,7 +248,7 @@ fn an_unusable_pair_keeps_the_old() {
         std::fs::write(&files.key, key).unwrap();
     };
     // What is installed, the reason, and the read that reports it.
-    let cases: [(&str, &dyn Fn(), &str, usize); 9] = [
+    let cases: [(&str, &dyn Fn(), &str, usize); 10] = [
         ("mismatch", &mismatch, "KeyMismatch", 1),
         (
             "no certificate",
@@ -273,6 +273,17 @@ fn an_unusable_pair_keeps_the_old() {
                 std::fs::write(&f.cert, chain).unwrap();
             },
             "b.crt: ",
+            1,
+        ),
+        (
+            "chain cut inside a marker",
+            &|| {
+                let f = good(2);
+                let mut chain = std::fs::read(&f.cert).unwrap();
+                chain.extend_from_slice(b"-----BEG");
+                std::fs::write(&f.cert, chain).unwrap();
+            },
+            "b.crt is cut short",
             1,
         ),
         (
@@ -697,4 +708,48 @@ fn rotation_logs() {
     }
     assert_eq!(lines(end), [format!("certificate expired: {in_use}")]);
     assert_eq!(lines(end + HOUR), none);
+}
+
+/// Text before and between the certificates, and blanks after the last, are no cut; and a start
+/// refuses no more than it did.
+#[test]
+fn text_around_the_certificates_is_allowed() {
+    let ca = Ca::new("text");
+    let pair = ca.issue("a", A, 0xa1).pair().unwrap();
+    let files = ca.issue("a", A, 0xa2);
+    let leaf = std::fs::read_to_string(&files.cert).unwrap();
+    let bundle = std::fs::read_to_string(&files.ca).unwrap();
+    let text = format!("subject: fl-a\n{leaf}\nissuer: CA\n{bundle}\n \r\n");
+    std::fs::write(&files.cert, &text).unwrap();
+    assert!(picked_up(&pair.reload(SystemTime::now()), "a2"));
+    std::fs::write(&files.cert, text + "after").unwrap();
+    assert_eq!(pair.reload(SystemTime::now()), []);
+    assert_eq!(pair.reload(SystemTime::now()).len(), 1);
+    files.pair().unwrap();
+}
+
+/// A clock that ran far ahead and is corrected does not silence the warnings due later.
+#[test]
+fn a_corrected_clock_warns_again() {
+    let ca = Ca::new("clock");
+    let t = 1_800_000_000;
+    let pair = ca.install("a", A, 0xa1, t, t + 12 * HOUR).pair().unwrap();
+    // With `left` hours left, less a second: an expiry, a warning, or nothing.
+    let said = |left: i64| match pair.reload(at(t + (12 - left) * HOUR + 1)).as_slice() {
+        [] => "",
+        [Event::ExpiresSoon(_)] => "soon",
+        [Event::Expired(_)] => "expired",
+        other => panic!("{other:?}"),
+    };
+    assert_eq!([said(0), said(0)], ["expired", ""]);
+    // To the middle of the life, and on to the end.
+    assert_eq!(
+        [said(6), said(4), said(4), said(1)],
+        ["", "soon", "", "soon"]
+    );
+    // To the last third: what was warned of before is not again, what comes later is.
+    assert_eq!([said(3), said(3), said(2)], ["", "", "soon"]);
+    assert_eq!([said(1), said(0), said(0)], ["soon", "expired", ""]);
+    // Corrected to where it was warned of already: only the expiry is due again.
+    assert_eq!([said(1), said(0)], ["", "expired"]);
 }
