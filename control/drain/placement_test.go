@@ -408,15 +408,20 @@ func TestDrainNamesTheRuleBeforeTheRefusal(t *testing.T) {
 // S14, S12: a refusal for a cause of the destination's own takes it out of the step, for every
 // chunk; with no node left a chunk is blocked, not refused, and the step does not fail.
 func TestDrainTakesARefusedDestinationOut(t *testing.T) {
-	for _, code := range []codes.Code{codes.FailedPrecondition, codes.ResourceExhausted} {
+	// A failed precondition needs the word; no room is always the destination's.
+	for code, text := range map[codes.Code]string{
+		codes.FailedPrecondition: "destination %s has no current capacity report",
+		codes.ResourceExhausted:  "node %s has no room",
+	} {
 		t.Run(code.String(), func(t *testing.T) {
+			why := func(node string) string { return fmt.Sprintf(text, node) }
 			asked := map[string]int{}
 			refused := []string{"c"}
 			c, _, store := client(t, onMove(func(r *metav1.MoveReplicaRequest) error {
 				to := r.GetToRef().GetNode()
 				asked[to]++
 				if slices.Contains(refused, to) {
-					return status.Errorf(code, "destination %s has no current capacity report", to)
+					return status.Error(code, why(to))
 				}
 				return nil
 			}))
@@ -429,16 +434,16 @@ func TestDrainTakesARefusedDestinationOut(t *testing.T) {
 			refused = []string{"c", "d"}
 			p := step(t, c, "b")
 			// The first chunk was refused itself; the later ones name their own candidates.
-			later := "every candidate refused earlier in this step: c: destination c has no current capacity report; d: destination d has no current capacity report"
+			later := "every candidate refused earlier in this step: c: " + why("c") + "; d: " + why("d")
 			if p.Remaining != 3 || p.Blocked != 3 || p.Refused != 0 || len(p.BlockedVolumes) != 2 ||
-				p.BlockedVolumes[0].Why != "destination d has no current capacity report" || p.BlockedVolumes[1].Why != later {
+				p.BlockedVolumes[0].Why != why("d") || p.BlockedVolumes[1].Why != later {
 				t.Fatalf("step: %+v", p)
 			}
 			if asked["c"] != 1 || asked["d"] != 1 {
 				t.Fatalf("asked %v", asked)
 			}
 			err := runBlocked(t, c, "b")
-			for _, why := range []string{"2 chunks: destination d has no current capacity report)", "1 chunks: " + later + ")"} {
+			for _, why := range []string{"2 chunks: " + why("d") + ")", "1 chunks: " + later + ")"} {
 				if !strings.Contains(err.Error(), why) || !strings.Contains(p.String(), why) {
 					t.Fatalf("%q is not in %q and %q", why, err, p)
 				}

@@ -112,8 +112,9 @@ message NodeCharge {
   at <w> ppm, <c> B and 1 slot per copy`.
 - **Left out of a create:** appended to either create error: `; no capacity report: <ids>`,
   `; no readable capacity ledger (flaminio-meta capacity-init): <ids>`.
-- **`MoveReplica` destination:** `FAILED_PRECONDITION`, `node <to> has no current capacity
-  report`, or `node <to> has no readable capacity ledger: run flaminio-meta capacity-init`.
+- **`MoveReplica` destination:** `FAILED_PRECONDITION`, `destination <to> has no current
+  capacity report`, or `destination <to> has no readable capacity ledger: run flaminio-meta
+  capacity-init` (the first word is #18's rule: `domain.DestinationRefusal`).
 - **Too many nodes:** `FAILED_PRECONDITION`, `placement uses <k> nodes, at most 116`.
 - **Contention** on a ledger after 32 attempts: `ABORTED`, `too much contention`, as today.
 - **`NodeHeartbeat`:** a report from any identity but the node's data plane:

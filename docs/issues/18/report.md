@@ -322,4 +322,11 @@ Range `008ef07..fb2b7fa`; correctness and security. 3 Low (one found by both), 5
   lab check restores each thing even if another fails (N2, S2); a test that unknown words come before the
   bound of releases (N3). Left: labels have no length limit (S3); that belongs to `RegisterNode`, and a node
   can block these drains by its labels in any case (design, "Named, not accepted").
-**State: needs an incremental review.**
+
+### Review round 2
+
+Range `fb2b7fa..c592a3f`. Security: nothing of Low or worse; 2 Nits, fixed: a test of the first word of the
+other refusal of a destination (S1), and #72's plan names the rule (S2).
+Correctness: 2 Medium, fixed, without a change of runtime code: #72's contract, #18's design and the proto
+comment state the wording that the drain depends on (C1); the capacity refusal and the changed store's
+refusal have tests that fail without the rule (C2). **State: clear.**

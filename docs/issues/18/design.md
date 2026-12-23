@@ -169,14 +169,17 @@ today; the registered check before the loop stays):
     marker comes from the constant the service builds its message with, not from a literal in
     the drain. The chunk is counted blocked and refused for the step; the destination stays a
     candidate for the other chunks: the collision concerns that chunk only (S14).
-  - **Any other `FailedPrecondition`, or `ResourceExhausted`** (issue #72's destination without
+  - **A `FailedPrecondition` whose message starts with `destination `
+    (`domain.DestinationRefusal`), or `ResourceExhausted`** (issue #72's destination without
     a report, a ledger or room; issue #78's draining destination): issue #72's rule. The
     destination leaves the step's candidates, for the later chunks and volumes too, and `choose`
     runs again for the chunk under the same rules (allowed set, level, fall-back). None left:
     the chunk is blocked, not refused, and the step goes on (S11, S14); the last refusal's
     message is its reason, in the progress line and in `BlockedError`, not in a failed step (a
     change to #72's S8, whichever of #72 and #18 lands second). Neither plan's code is needed for
-    this rule: today no other `FailedPrecondition` or `ResourceExhausted` comes.
+    this rule.
+  - **Any other `FailedPrecondition`** concerns the volume: its chunk is blocked with that message,
+    and no destination is taken out (decisions.md, "Settled at implementation").
   - **Other errors** as today.
 - **With issue #13** (whichever of #13 and #18 lands second; #13's decisions, hand-offs to #45
   and #18), `choose` follows this order:
@@ -218,7 +221,7 @@ today; the registered check before the loop stays):
   a pending move: one whose chunks are all blocked ends it, as `TestDrain`'s `v2` does. The
   condition is on these counts alone, not on `Unattached`.
 - **`BlockedError.Error()`:** `drain of b cannot finish: 6 chunk replicas have no destination:
-  v1 (zone/strict, 4 chunks: replica "c" has no zone label), v3 (node/strict, 2 chunks: node d
+  v1 (zone/strict, 4 chunks: replica "c" has no zone label), v3 (node/strict, 2 chunks: destination d
   has no current capacity report); b stays draining (undrain clears it)`: each volume with its
   reason, as `String()` gives it. A refusal's message is used verbatim, in its own plan's form
   (#72's ids unquoted); #18's own reasons quote with `%q`.
@@ -261,11 +264,12 @@ today; the registered check before the loop stays):
   `Internal` for an unknown stored word. `FailedPrecondition` for a collision, its message
   starting with the fixed text `failure domain collision: ` (the refusal above).
   `FailedPrecondition` also carries other causes once other plans land: issue #72's destination
-  without a current capacity report or a readable ledger (`node <to> has no …`), issue #78's
+  without a current capacity report or a readable ledger (`destination <to> has no …`), issue #78's
   draining destination (`destination "b" is draining`); `ResourceExhausted` issue #72's
   destination without room. The drain tells a collision by the code and the prefix
-  `domain.ErrCollision.Error() + ": "`, and treats every other `FailedPrecondition` and
-  `ResourceExhausted` by #72's rule (the drain).
+  `domain.ErrCollision.Error() + ": "`, and a refusal of the destination by
+  `ResourceExhausted` or a message starting with `destination `; both follow #72's rule (the drain).
+  Any other `FailedPrecondition` concerns the volume.
 - **`CreateVolume` answers:** as today, but under `strict` at `rack` or `zone` with two replicas
   or more no replica goes on a node without the label; too few domains left: `FailedPrecondition`
   (`ErrPlacement`), today's message and, last, `; N nodes without a zone label left out` (`rack
@@ -386,7 +390,7 @@ today; the registered check before the loop stays):
   while `Strict` refuses its other candidate: `Why` `Strict`'s reason for that candidate, not the
   refusal (reason 5); a second chunk, of the same volume and of a later volume, whose only
   usable node c the first chunk's #72-style refusal took out: blocked, its `Why` exactly `every
-  candidate refused earlier in this step: c: node c has no current capacity report`, naming its
+  candidate refused earlier in this step: c: destination c has no current capacity report`, naming its
   own candidate, not the first chunk, and not `no eligible node` (reason 4); `TestDrain`'s
   "nowhere to go": no error, `Blocked == Remaining == 8`, `Why` `no eligible node` (reason 3).
 - **An unknown staying replica** (`drain_test.go`, R2-C1): a `zone`/`strict` volume created on

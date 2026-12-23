@@ -360,6 +360,14 @@ func TestMoveRuleAsksNoMore(t *testing.T) {
 			status.Convert(err).Message() != `destination "e" is draining` {
 			t.Fatalf("draining destination: %v", err)
 		}
+		// The drain tells a destination's own refusal by its first word.
+		_, err := s.MoveReplica(context.Background(), &metav1.MoveReplicaRequest{
+			Volume: "odd", FirstEpoch: getVolume(t, s, "odd").GetFirstEpoch(), ExpectedVer: v.GetIsrVer(),
+			FromRef: refsOfNodes(from)[0], ToRef: refsOfNodes("d")[0], ExpectedStoreGeneration: 99, Operation: bytes16(1),
+		})
+		if code(err) != codes.FailedPrecondition || !strings.HasPrefix(status.Convert(err).Message(), domain.DestinationRefusal) {
+			t.Fatalf("a destination whose store changed: %v", err)
+		}
 		for _, words := range [][2]string{{"region", "strict"}, {"zone", "loose"}} {
 			rewriteHeader(t, s, "odd", func(h *domain.IdentityHeader) { h.FailureDomain, h.FailureDomainPolicy = words[0], words[1] })
 			_, err := moveChunk(context.Background(), s, "odd", 0, from, "d")

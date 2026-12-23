@@ -160,7 +160,8 @@ type MetadataServiceClient interface {
 	// (docs/replication-protocol.md §7, moves). Refused with FAILED_PRECONDITION, the message
 	// starting "failure domain collision: ", when the volume is strict and the destination shares a
 	// domain at its level with a replica that stays, or, at rack or zone, when the destination or a
-	// replica that stays has no label there. Caller: an administrator.
+	// replica that stays has no label there; starting "destination ", when it concerns the
+	// destination whatever the volume. Caller: an administrator.
 	MoveReplica(ctx context.Context, in *MoveReplicaRequest, opts ...grpc.CallOption) (*MoveReplicaResponse, error)
 	// Replaces a same-node replica store after the old ref is excluded from the ISR.
 	// Caller: the data plane of the volume's current target node.
@@ -692,7 +693,8 @@ type MetadataServiceServer interface {
 	// (docs/replication-protocol.md §7, moves). Refused with FAILED_PRECONDITION, the message
 	// starting "failure domain collision: ", when the volume is strict and the destination shares a
 	// domain at its level with a replica that stays, or, at rack or zone, when the destination or a
-	// replica that stays has no label there. Caller: an administrator.
+	// replica that stays has no label there; starting "destination ", when it concerns the
+	// destination whatever the volume. Caller: an administrator.
 	MoveReplica(context.Context, *MoveReplicaRequest) (*MoveReplicaResponse, error)
 	// Replaces a same-node replica store after the old ref is excluded from the ISR.
 	// Caller: the data plane of the volume's current target node.
