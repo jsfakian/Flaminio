@@ -79,7 +79,7 @@ func (s *Service) attachIdentity(ctx context.Context, r *metav1.AttachRequest) (
 		if r.GetOnlyIfTarget() && h.Target != r.GetNode() {
 			return nil, errStatus(fmt.Errorf("%w: %s's target is %q, not %s", domain.ErrNotTarget, h.ID, h.Target, r.GetNode()))
 		}
-		if r.GetUnlessTarget() && h.Target == r.GetNode() {
+		if r.GetUnlessTarget() && h.Held() && h.Target == r.GetNode() {
 			// The ordinary-only model gate runs even on this credential-free shortcut.
 			// It can seal Unknown without deposing an admitted target at maximum epoch.
 			p, err := domain.PlanOrdinaryAdmission(snapshot, snapshot, r.GetNode(), profile)
@@ -106,7 +106,7 @@ func (s *Service) attachIdentity(ctx context.Context, r *metav1.AttachRequest) (
 		if err != nil {
 			return nil, errStatus(err)
 		}
-		h.Epoch, h.Target, h.Use = p.After.Epoch, p.After.Target, p.After.Use
+		h.Epoch, h.Target, h.Hold, h.Use = p.After.Epoch, p.After.Target, p.After.Hold, p.After.Use
 		hb, err := domain.EncodeIdentityHeader(h)
 		if err != nil {
 			return nil, errStatus(err)

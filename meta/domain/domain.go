@@ -55,6 +55,8 @@ type Header struct {
 	// it was recorded.
 	FirstEpoch uint64 `json:"first_epoch,omitempty"`
 	Target     string `json:"target,omitempty"`
+	// Hold is empty, HoldUnheld or HoldMaintenance (docs/issues/17). See Held.
+	Hold string `json:"hold,omitempty"`
 	// True until every chunk record is written.
 	Creating bool `json:"creating,omitempty"`
 	// True once a deletion has begun: the volume no longer exists for any other operation, and
@@ -342,10 +344,87 @@ func (h *Header) Start(first uint64) {
 	h.FirstEpoch = first
 }
 
-// Attach makes node the volume's target under a new epoch.
+// The marks of a volume with a target that no client holds (docs/issues/17). A held volume has
+// none: an instance that does not know the field refuses a header with one.
+const (
+	// HoldUnheld: the client's attach on the target has ended.
+	HoldUnheld = "unheld"
+	// HoldMaintenance: the target is a maintenance target.
+	HoldMaintenance = "maintenance"
+)
+
+// held also counts a mark this version does not know.
+func held(target, hold string) bool {
+	return target != "" && hold != HoldUnheld && hold != HoldMaintenance
+}
+
+// Held reports whether a client's attach stands. It does on a record with a target that predates
+// the marks.
+func (h *Header) Held() bool { return held(h.Target, h.Hold) }
+
+// Maintenance reports whether the target is a maintenance target.
+func (h *Header) Maintenance() bool { return h.Hold == HoldMaintenance }
+
+// Attach makes node the volume's target for a client, under a new epoch. UsePlan.advance is the
+// same row for the calls that also admit a use.
 func (h *Header) Attach(node string) {
 	h.Epoch++
-	h.Target = node
+	h.Target, h.Hold = node, ""
+}
+
+// Publish is Attach, except that it changes nothing if a client already holds the volume on node.
+func (h *Header) Publish(node string) {
+	if !h.Held() || h.Target != node {
+		h.Attach(node)
+	}
+}
+
+// Restart is Attach by the target's own node. Like the transitions below, it reports whether it
+// applied, and changes nothing if not.
+func (h *Header) Restart(node string) bool {
+	if h.Target != node {
+		return false
+	}
+	h.Attach(node)
+	return true
+}
+
+// Unhold records that the client's attach on node has ended. A private initialization belongs to
+// its epoch, which the next attach would change: its volume stays held until it finishes.
+func (h *Header) Unhold(node string) bool {
+	if !h.Held() || h.Target != node || h.Use.initializing() {
+		return false
+	}
+	h.Hold = HoldUnheld
+	return true
+}
+
+// AttachMaintenance makes node the maintenance target of a volume no client holds.
+func (h *Header) AttachMaintenance(node string) bool {
+	if h.Held() {
+		return false
+	}
+	h.Attach(node)
+	h.Hold = HoldMaintenance
+	return true
+}
+
+// StartMaintenance takes a new epoch for the maintenance target.
+func (h *Header) StartMaintenance(node string) bool {
+	if !h.Maintenance() || h.Target != node {
+		return false
+	}
+	h.Epoch++
+	return true
+}
+
+// EndMaintenance ends the maintenance that node has at epoch.
+func (h *Header) EndMaintenance(node string, epoch uint64) bool {
+	if !h.Maintenance() || h.Target != node || h.Epoch != epoch {
+		return false
+	}
+	h.Hold = HoldUnheld
+	return true
 }
 
 // CheckIsrChange reports whether a ChangeIsr request is valid against the volume: the epoch is

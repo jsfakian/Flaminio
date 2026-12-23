@@ -1,6 +1,6 @@
 //! Test vectors for the metadata service's transitions (protocol spec §2).
 //!
-//! Drives [`Metadata`] through random sequences of `Attach`, `ChangeIsr` (with replica-set
+//! Drives [`Metadata`] through random sequences of attach transitions, `ChangeIsr` (with replica-set
 //! changes for moves) and `MoveReplica`, valid and not,
 //! and prints one JSON object per line: the request and the reply. The Go metadata service
 //! replays them (`meta/domain`), so both implementations follow the same table. A volume is
@@ -9,10 +9,13 @@
 //!
 //! `cargo run -p flaminio-repl --example meta_vectors > ../meta/testdata/isr-vectors.jsonl`
 
+#[path = "support/transitions.rs"]
+mod transitions;
+
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use flaminio_repl::meta::{IsrChange, MetaReply, MetaRequest, Metadata, VolumeMeta};
+use flaminio_repl::meta::{IsrChange, MetaReply, MetaRequest, Metadata, Transition, VolumeMeta};
 use flaminio_repl::sim::Rng;
 use flaminio_repl::types::NodeId;
 
@@ -38,10 +41,9 @@ fn view(v: &VolumeMeta) -> String {
             )
         })
         .collect();
-    let target = v.target.map(|t| format!("n{t}")).unwrap_or_default();
     format!(
-        "{{\"epoch\":{},\"target\":\"{target}\",\"chunks\":[{}]}}",
-        v.epoch,
+        "{{{},\"chunks\":[{}]}}",
+        transitions::record(v.epoch, v.target, v.hold),
         chunks.join(",")
     )
 }
@@ -78,10 +80,21 @@ fn main() {
         .unwrap();
         for _ in 0..r.range(5, 40) {
             let v = m.volume(1).unwrap().clone();
-            let req = if r.pct(15) {
-                MetaRequest::Attach {
-                    vol: 1,
-                    node: r.range(0, n_nodes as u64 - 1) as NodeId,
+            let mut attach = None;
+            let req = if r.pct(30) {
+                let (t, node) = transitions::pick(&mut r, n_nodes, v.epoch, v.target, v.hold);
+                attach = Some(transitions::request(t, node));
+                let vol = 1;
+                match t {
+                    Transition::Attach => MetaRequest::Attach { vol, node },
+                    Transition::Publish => MetaRequest::Publish { vol, node },
+                    Transition::Restart => MetaRequest::Restart { vol, node },
+                    Transition::Unhold => MetaRequest::Unhold { vol, node },
+                    Transition::AttachMaintenance => MetaRequest::AttachMaintenance { vol, node },
+                    Transition::StartMaintenance => MetaRequest::StartMaintenance { vol, node },
+                    Transition::EndMaintenance { epoch } => {
+                        MetaRequest::EndMaintenance { vol, node, epoch }
+                    }
                 }
             } else if r.pct(15) {
                 // Mostly from a replica to a node without one.
@@ -171,10 +184,6 @@ fn main() {
                 MetaReply::NotFound { .. } => unreachable!(),
             };
             let line = match &req {
-                MetaRequest::Attach { node, .. } => format!(
-                    "{{\"op\":\"attach\",\"node\":\"n{node}\",\"applied\":{applied},\"after\":{}}}",
-                    view(after)
-                ),
                 MetaRequest::ChangeIsr { epoch, changes, .. } => {
                     let cs: Vec<String> = changes
                         .iter()
@@ -203,7 +212,11 @@ fn main() {
                     "{{\"op\":\"move\",\"chunk\":{chunk},\"from\":\"n{from}\",\"to\":\"n{to}\",\"applied\":{applied},\"after\":{}}}",
                     view(after)
                 ),
-                MetaRequest::Get { .. } => unreachable!(),
+                _ => format!(
+                    "{{{},\"applied\":{applied},\"after\":{}}}",
+                    attach.unwrap(),
+                    view(after)
+                ),
             };
             out.push_str(&line);
             out.push('\n');

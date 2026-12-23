@@ -772,7 +772,9 @@ design's mechanics name code that changed since, these win over its text:
    it and the mode.
 3. **The token.** `StartMaintenance` signs what `Attach` signs today: the first epoch, the legacy incarnation
    when there is one, and the data plane's target nonce, which the request therefore carries. It never seals or
-   changes a volume's use profile, and is refused where an ordinary attach would be.
+   changes a volume's use profile. A volume still to be formatted (`FreshFs`) or of unknown use can be
+   maintained, or a drain could never move one that was never attached (S15): a maintenance target has no
+   device, and the next client attach takes a new epoch before any formatting.
 4. **The registry is `flaminio-io/src/runtime.rs`,** which #15 shipped as a module of its own, with `Node`. The
    design's `mod registry` in `ublk.rs` is not made; its rule stays: one method inserts a maintenance entry
    and queues its attach in one hold of the lock, and no other module can insert one.
@@ -801,6 +803,12 @@ design's mechanics name code that changed since, these win over its text:
    `commitUsePlan`, which must carry the mark; `Attach` and `AttachIdentityVolume` set the header themselves
    and must too. S19's check of the publish's answer is on `PrepareVolumeUse`. Any later call that changes the
    epoch or the target goes through the table: a test lists them.
+
+9. **A private initialization stays held** (unit 1). It is bound to its epoch, which the next attach would
+   change, so while it is reserved or started `Unhold` answers `applied=false`, and an unpublish succeeds without
+   it. The volume is held until a later unhold; a drain reports it as in use. Fail-safe, and rare: the node has
+   to be lost, or the pod removed, in the middle of the first format.
+10. **The epoch's maximum:** a transition that would pass it is refused, as a client attach is.
 
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;

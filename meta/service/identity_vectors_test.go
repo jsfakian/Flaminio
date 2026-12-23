@@ -14,6 +14,8 @@ import (
 
 type identityVector struct {
 	Op                 string    `json:"op"`
+	Node               string    `json:"node"`
+	Epoch              uint64    `json:"epoch"`
 	MinISR             uint32    `json:"min_isr"`
 	From               string    `json:"from"`
 	To                 string    `json:"to"`
@@ -26,6 +28,9 @@ type identityVector struct {
 	NewReplicas        *[]string `json:"new_replicas"`
 	Applied            bool      `json:"applied"`
 	After              struct {
+		Epoch    uint64   `json:"epoch"`
+		Target   string   `json:"target"`
+		Hold     string   `json:"hold"`
 		Replicas []string `json:"replicas"`
 		ISR      []string `json:"isr"`
 		ISRVer   uint64   `json:"isr_ver"`
@@ -124,6 +129,20 @@ func TestIdentityVectors(t *testing.T) {
 				domain.ApplyIdentityIsrChange(chunks, changes)
 				c = chunks[0]
 			}
+		case "attach":
+			h.Attach(x.Node)
+		case "publish":
+			h.Publish(x.Node)
+		case "restart":
+			ok = h.Restart(x.Node)
+		case "unhold":
+			ok = h.Unhold(x.Node)
+		case "attach_maintenance":
+			ok = h.AttachMaintenance(x.Node)
+		case "start_maintenance":
+			ok = h.StartMaintenance(x.Node)
+		case "end_maintenance":
+			ok = h.EndMaintenance(x.Node, x.Epoch)
 		default:
 			t.Fatalf("line %d: op %q", line, x.Op)
 		}
@@ -140,6 +159,10 @@ func TestIdentityVectors(t *testing.T) {
 			applied[x.Op]++
 		} else {
 			refused[x.Op]++
+		}
+		if h.Epoch != x.After.Epoch || h.Target != x.After.Target || h.Hold != x.After.Hold {
+			t.Fatalf("line %d: after %s: epoch %d target %q hold %q, want %d %q %q", line, x.Op,
+				h.Epoch, h.Target, h.Hold, x.After.Epoch, x.After.Target, x.After.Hold)
 		}
 		want := c
 		want.ReplicaRefs, want.ISRRefs = vectorRefs(t, x.After.Replicas), vectorRefs(t, x.After.ISR)
@@ -174,7 +197,8 @@ func TestIdentityVectors(t *testing.T) {
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)
 	}
-	for op, least := range map[string]int{"move": 100, "replace": 50, "confirm": 100, "change_isr": 500} {
+	for op, least := range map[string]int{"move": 100, "replace": 50, "confirm": 100, "change_isr": 500,
+		"restart": 20, "unhold": 20, "attach_maintenance": 20, "start_maintenance": 20, "end_maintenance": 20} {
 		if applied[op] < least || refused[op] < least {
 			t.Errorf("too few %s vectors: %d applied, %d refused", op, applied[op], refused[op])
 		}

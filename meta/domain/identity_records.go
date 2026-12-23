@@ -173,7 +173,7 @@ var identityChunkFields = []string{
 
 var identityHeaderFields = []string{
 	"id", "size_bytes", "chunk_bytes", "replicas", "min_isr", "epoch", "first_epoch",
-	"target", "creating", "deleting", "create_operation", "create_spec",
+	"target", "hold", "creating", "deleting", "create_operation", "create_spec",
 	"admission_generation", "use", "identity_schema", "fenced_refs", "paged_legacy",
 	"legacy_incarnation", "identity_state", "quarantine", "quarantined_chunks",
 	"snapshot_profile", "root_profile", "capacity_profile",

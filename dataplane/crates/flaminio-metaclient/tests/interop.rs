@@ -8,7 +8,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use flaminio_metaclient::{Answer, Call, Config, MetaClient, call_blocking, pb};
-use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
+use flaminio_repl::meta::{
+    ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
+};
 use flaminio_repl::replica::Replica;
 use flaminio_repl::target::{Output, Target};
 use flaminio_repl::types::{NodeId, Timing, Value};
@@ -638,6 +640,7 @@ fn volume_meta(volume: &pb::Volume) -> VolumeMeta {
     VolumeMeta {
         epoch: volume.epoch,
         target: Some(node_id(&volume.target)),
+        hold: Hold::Unmarked,
         min_isr: volume.min_isr as usize,
         blocks_per_chunk: u32::try_from(volume.chunk_bytes / 4096).unwrap(),
         chunks: volume.chunks.iter().map(chunk_meta).collect(),

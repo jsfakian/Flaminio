@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::check::{CKind, COp, check_register};
 use super::{Data, MS, Rng, SEC};
 use crate::extent::Extent;
+use crate::meta::{Hold, MetaReply, MetaRequest, VolumeMeta};
 use crate::meta::{IdentityBugs, IdentityMetadata, InitialResult, MAX_RELEASED, ReplaceRequest};
-use crate::meta::{MetaReply, MetaRequest, VolumeMeta};
 use crate::msg::{FromReplica, HelloIdentity, Request, Response, ToReplica};
 use crate::release::{Here, Listed, may_delete};
 use crate::replacement::{self, Change, Membership, Row, Step};
@@ -1362,6 +1362,7 @@ fn view(epoch: Epoch, target: NodeId, min_isr: usize, members: &Membership) -> V
     VolumeMeta {
         epoch,
         target: Some(target),
+        hold: Hold::Unmarked,
         min_isr,
         blocks_per_chunk: BLOCKS,
         chunks: members.rows().iter().map(Row::view).collect(),

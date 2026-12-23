@@ -23,7 +23,7 @@ func useSnapshot(h domain.Header, revision int64, tombstoned bool) domain.UseSna
 	}
 	return domain.UseSnapshot{
 		Volume: h.ID, CreateProfile: profile, FirstEpoch: h.FirstEpoch, Epoch: h.Epoch,
-		Target: h.Target, Revision: revision, Creating: h.Creating, Deleting: h.Deleting,
+		Target: h.Target, Hold: h.Hold, Revision: revision, Creating: h.Creating, Deleting: h.Deleting,
 		Tombstoned: tombstoned, Use: h.Use,
 	}
 }
@@ -90,7 +90,7 @@ func (s *Service) commitUsePlan(ctx context.Context, h domain.Header, p domain.U
 		// A compare-only transaction assigns no new header revision.
 		return h, p.Before.Revision, nil
 	}
-	h.Epoch, h.Target, h.Use = p.After.Epoch, p.After.Target, p.After.Use
+	h.Epoch, h.Target, h.Hold, h.Use = p.After.Epoch, p.After.Target, p.After.Hold, p.After.Use
 	var b []byte
 	var err error
 	cmps := useComparisons(p)
@@ -104,7 +104,7 @@ func (s *Service) commitUsePlan(ctx context.Context, h domain.Header, p domain.U
 		if rerr != nil {
 			return h, 0, rerr
 		}
-		ih.Epoch, ih.Target, ih.Use = h.Epoch, h.Target, h.Use
+		ih.Epoch, ih.Target, ih.Hold, ih.Use = h.Epoch, h.Target, h.Hold, h.Use
 		b, err = domain.EncodeIdentityHeader(ih)
 		if err != nil {
 			return h, 0, err

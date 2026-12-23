@@ -38,7 +38,9 @@ use flaminio_net::session::AcceptedIdentity;
 use flaminio_repl::extent::Extent;
 use flaminio_repl::geometry::{self, Geometry};
 use flaminio_repl::initialization::{Profile, valid_operation};
-use flaminio_repl::meta::{ChunkMeta, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta};
+use flaminio_repl::meta::{
+    ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
+};
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
 use flaminio_repl::release::Listed;
 use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
@@ -3962,6 +3964,7 @@ impl<D: BlockDevice> Engine<D> {
         let view = VolumeMeta {
             epoch: v.epoch,
             target: Some(local),
+            hold: Hold::Unmarked,
             min_isr: v.min_isr as usize,
             blocks_per_chunk: geometry.blocks_per_chunk,
             chunks,
@@ -5887,6 +5890,7 @@ mod metadata_tests {
             let view = VolumeMeta {
                 epoch: 7,
                 target: Some(0),
+                hold: Hold::Unmarked,
                 min_isr: 1,
                 blocks_per_chunk: 256,
                 chunks: (0..2)
