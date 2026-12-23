@@ -481,6 +481,9 @@ func client(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	if files.Cert == "" && (files.Key != "" || files.CA != "") {
+		return errors.New("--key and --ca need --cert: without it the connection is plain text")
+	}
 	creds := insecure.NewCredentials()
 	if files.Cert != "" {
 		cfg, err := files.ClientConfig()

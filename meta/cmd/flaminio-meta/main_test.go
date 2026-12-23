@@ -749,3 +749,14 @@ func TestStopBeforeServing(t *testing.T) {
 		}
 	}
 }
+
+// Half a TLS configuration is refused, not answered with a plain-text connection.
+func TestClientNeedsItsCertificate(t *testing.T) {
+	for _, flag := range []string{"--ca", "--key"} {
+		var out bytes.Buffer
+		err := client([]string{"--server", "127.0.0.1:1", flag, "x", "nodes"}, &out, &out)
+		if err == nil || !strings.Contains(err.Error(), "need --cert") {
+			t.Fatalf("%s alone: %v", flag, err)
+		}
+	}
+}
