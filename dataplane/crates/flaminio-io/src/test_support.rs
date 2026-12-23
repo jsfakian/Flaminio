@@ -317,6 +317,12 @@ impl MetaPort for Meta {
                 code: flaminio_metaclient::Code::FailedPrecondition,
                 message: "replacement fixture is not used by this test".into(),
             },
+            Call::ListMaintenance(_) | Call::StartMaintenance(_) | Call::EndMaintenance(_) => {
+                Answer::Failed {
+                    code: flaminio_metaclient::Code::Unimplemented,
+                    message: "maintenance is not modelled by this test".into(),
+                }
+            }
         };
         self.sender.send(Input::Meta { id, answer }).unwrap();
     }
@@ -334,6 +340,7 @@ impl Fixture {
     pub fn new() -> Self {
         let mut f = Self::unattached(None);
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             generation: 1,
             volume: "v".into(),
             proof: f.proof.clone(),
@@ -443,6 +450,7 @@ impl Fixture {
                 timing: Timing::default(),
                 max_io: 64,
                 heartbeat,
+                max_maintenance: 0,
             },
             ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
             net,

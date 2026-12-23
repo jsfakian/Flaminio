@@ -839,6 +839,18 @@ design's mechanics name code that changed since, these win over its text:
 18. **A forced detach and a new publish on the same node** take a new epoch (S1), where the old one was kept before:
    a device still running from before is fenced, and the volume is staged again.
 
+19. **The engine** (unit 5).
+   - `Output::Maintain` also carries the epoch and the handoff: the node verifies with one and reports a refusal by
+     the other.
+   - A maintenance target is `Attached` once its run mark is durable. A client's also waits for the local replica's
+     Hello, for its I/O only.
+   - A pending store replacement (#90) is work, like a move.
+   - An attach refused before its target ran is `StartFailed`, whatever the cause. The one `EndMaintenance` it sends
+     at that epoch changes nothing if the record moved on.
+   - A local store failure under a running target ends it as `Detached`, without a back-off. A clock or store fault
+     keeps a maintenance generation's outputs, so its `Detached` always comes.
+   - The use profile is checked for consistency; any phase is accepted (item 3).
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.

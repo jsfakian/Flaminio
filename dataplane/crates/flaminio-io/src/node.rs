@@ -380,6 +380,8 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         timing: Timing::default(),
         max_io: 256,
         heartbeat: Some(Duration::from_secs(3)),
+        // Until the node starts them (docs/issues/17, unit 6).
+        max_maintenance: 0,
     };
     let mut engine = Engine::new(
         cfg,
@@ -424,6 +426,7 @@ pub(crate) fn log_output(o: &Output) {
         Output::Done { .. }
         | Output::LocalRead(_)
         | Output::Piece { .. }
+        | Output::Maintain { .. }
         | Output::MarkEpoch { .. } => {}
     }
 }

@@ -2381,6 +2381,7 @@ mod tests {
             ..Default::default()
         }));
         fixture.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: fixture.proof.clone(),
@@ -2487,6 +2488,7 @@ mod tests {
             v.id = "w".into();
         }
         fixture.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -2585,6 +2587,7 @@ mod tests {
             v.epoch = 6;
         }
         node.core.lock().unwrap().handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 3,
             proof: proof("v", 6, &NONCE),
@@ -3417,6 +3420,7 @@ mod tests {
             ..Default::default()
         }));
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: f.proof.clone(),
@@ -3428,6 +3432,7 @@ mod tests {
         );
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -3503,6 +3508,7 @@ mod tests {
         let mut f = Fixture::new();
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -3544,6 +3550,7 @@ mod tests {
         let mut f = Fixture::new();
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),
@@ -3637,6 +3644,7 @@ mod tests {
             let mut f = Fixture::new();
             f.metadata.lock().unwrap().id = "w".into();
             f.engine.handle(Input::Attach {
+                kind: flaminio_node::engine::Kind::Client,
                 volume: "w".into(),
                 generation: 2,
                 proof: proof("w", 5, &NONCE),
@@ -3690,6 +3698,7 @@ mod tests {
                 generation: 2,
             });
             f.engine.handle(Input::Attach {
+                kind: flaminio_node::engine::Kind::Client,
                 volume: "w".into(),
                 generation: 3,
                 proof: proof("w", 6, &NONCE),
@@ -3750,6 +3759,7 @@ mod tests {
             ..Default::default()
         }));
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: f.proof.clone(),
@@ -3797,6 +3807,7 @@ mod tests {
         // Logical elapsed time exceeds the original lease. No physical timing is claimed.
         let mut f = Fixture::configured(None, 64 << 30, Some(Duration::from_nanos(1)));
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "v".into(),
             generation: 1,
             proof: f.proof.clone(),
@@ -3808,6 +3819,7 @@ mod tests {
         );
         f.metadata.lock().unwrap().id = "w".into();
         f.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: "w".into(),
             generation: 2,
             proof: proof("w", 5, &NONCE),

@@ -62,6 +62,9 @@ pub enum Call {
     ListReleases(pb::ListReleasesRequest),
     ConfirmRelease(pb::ConfirmReleaseRequest),
     ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest),
+    ListMaintenance(pb::ListMaintenanceRequest),
+    StartMaintenance(pb::StartMaintenanceRequest),
+    EndMaintenance(pb::EndMaintenanceRequest),
 }
 
 impl Call {
@@ -91,12 +94,15 @@ impl Call {
             Self::ConfirmDeletion(r) => r.volume.as_bytes(),
             Self::ConfirmRelease(r) => r.volume.as_bytes(),
             Self::ReplaceReplicaStore(r) => r.volume.as_bytes(),
+            Self::StartMaintenance(r) => r.volume.as_bytes(),
+            Self::EndMaintenance(r) => r.volume.as_bytes(),
             Self::RegisterNode(_)
             | Self::NodeHeartbeat(_)
             | Self::ListNodes(_)
             | Self::ObserveEnrollmentStore(_)
             | Self::ListTombstones(_)
-            | Self::ListReleases(_) => &[],
+            | Self::ListReleases(_)
+            | Self::ListMaintenance(_) => &[],
         }
     }
 }
@@ -125,6 +131,9 @@ pub enum Answer {
     ListReleases(pb::ListReleasesResponse),
     ConfirmRelease(pb::ConfirmReleaseResponse),
     ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse),
+    ListMaintenance(pb::ListMaintenanceResponse),
+    StartMaintenance(pb::StartMaintenanceResponse),
+    EndMaintenance(pb::EndMaintenanceResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
         code: tonic::Code,
@@ -520,6 +529,15 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::ReplaceReplicaStore(r) => unary(ch, "ReplaceReplicaStore", r)
             .await
             .map(Answer::ReplaceReplicaStore),
+        Call::ListMaintenance(r) => unary(ch, "ListMaintenance", r)
+            .await
+            .map(Answer::ListMaintenance),
+        Call::StartMaintenance(r) => unary(ch, "StartMaintenance", r)
+            .await
+            .map(Answer::StartMaintenance),
+        Call::EndMaintenance(r) => unary(ch, "EndMaintenance", r)
+            .await
+            .map(Answer::EndMaintenance),
     };
     r.unwrap_or_else(|s| Answer::Failed {
         code: s.code(),

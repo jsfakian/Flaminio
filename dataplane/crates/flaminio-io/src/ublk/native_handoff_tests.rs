@@ -136,6 +136,7 @@ fn make_engine(
             timing: Timing::default(),
             max_io: 64,
             heartbeat: None,
+            max_maintenance: 0,
         },
         ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
         net,
@@ -255,6 +256,7 @@ fn socket_command_reply(
                 .unwrap()
                 .handle(if entry.authority.operation().is_none() {
                     Input::Attach {
+                        kind: flaminio_node::engine::Kind::Client,
                         generation: entry.generation,
                         volume: entry.volume.clone(),
                         proof: entry.proof.clone(),

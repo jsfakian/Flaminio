@@ -98,6 +98,16 @@ impl<K: Ord + Clone> Maintainer<K> {
         std::mem::take(&mut self.out)
     }
 
+    /// The places taken under the limit.
+    pub fn places(&self) -> usize {
+        self.volumes.len()
+    }
+
+    /// A failed start keeps the volume from another.
+    pub fn backs_off(&self, vol: &K, now: Time) -> bool {
+        (self.ended.get(vol)).is_some_and(|e| e.not_before.is_some_and(|t| now < t))
+    }
+
     /// The node has a target or an attach of the volume, or is deleting it: nothing starts there.
     /// For a volume whose maintenance target runs it changes nothing.
     pub fn busy(&mut self, vol: K, busy: bool) {
@@ -153,13 +163,9 @@ impl<K: Ord + Clone> Maintainer<K> {
             Some(&State::Reading { epoch, .. }) => {
                 self.volumes.remove(&vol);
                 if let Some(v) = view.filter(|v| v.epoch == epoch && self.named(v)) {
-                    let backs_off = self
-                        .ended
-                        .get(&vol)
-                        .is_some_and(|e| e.not_before.is_some_and(|t| now < t));
                     if !v.has_work() {
                         self.out.push(Output::EndMaintenance(vol, epoch));
-                    } else if !backs_off && !self.busy.contains(&vol) {
+                    } else if !self.backs_off(&vol, now) && !self.busy.contains(&vol) {
                         self.volumes
                             .insert(vol.clone(), State::Starting { since: now });
                         self.out.push(Output::StartMaintenance(vol));

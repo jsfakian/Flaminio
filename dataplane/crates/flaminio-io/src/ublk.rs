@@ -916,6 +916,7 @@ fn prepare_attachment_inner<D: BlockDevice, F: crate::epochs::MarkFs>(
         }
     } else {
         Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
             volume: entry.volume.clone(),
             generation: entry.generation,
             proof: entry.proof.clone(),
@@ -3437,6 +3438,7 @@ mod clock_acceptance {
                 .verify_handoff(&token, &handoff, &nonce, Purpose::Normal)
                 .unwrap();
             f.engine.handle(Input::Attach {
+                kind: flaminio_node::engine::Kind::Client,
                 generation: 1,
                 volume: "v".into(),
                 proof,
