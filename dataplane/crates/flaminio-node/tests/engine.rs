@@ -627,6 +627,19 @@ fn start_node_with_store(
     start_node_at(listener, [1; 16], name, files, token_key, model, store)
 }
 
+/// Short, so that a test of a failure does not wait long for it.
+fn short() -> Timing {
+    Timing {
+        lease: 1_000_000,
+        drift_ppm: 100_000,
+        heartbeat: 200_000,
+        request_timeout: 500_000,
+        reconnect: 200_000,
+        meta_timeout: 1_000_000,
+        refresh: 1_000_000,
+    }
+}
+
 fn start_node_at(
     listener: TcpListener,
     opened_store: [u8; 16],
@@ -635,6 +648,29 @@ fn start_node_at(
     token_key: TokenKey,
     model: Arc<Mutex<Model>>,
     store: Store<MemDevice>,
+) -> Node {
+    start_node_timed(
+        listener,
+        opened_store,
+        name,
+        files,
+        token_key,
+        model,
+        store,
+        short(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_node_timed(
+    listener: TcpListener,
+    opened_store: [u8; 16],
+    name: &str,
+    files: &Files,
+    token_key: TokenKey,
+    model: Arc<Mutex<Model>>,
+    store: Store<MemDevice>,
+    timing: Timing,
 ) -> Node {
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel::<Input>();
@@ -654,15 +690,7 @@ fn start_node_at(
     let cfg = EngineConfig {
         node: name.into(),
         address: addr.to_string(),
-        timing: Timing {
-            lease: 1_000_000,
-            drift_ppm: 100_000,
-            heartbeat: 200_000,
-            request_timeout: 500_000,
-            reconnect: 200_000,
-            meta_timeout: 1_000_000,
-            refresh: 1_000_000,
-        },
+        timing,
         max_io: 64,
         heartbeat: None,
     };
@@ -4419,8 +4447,18 @@ fn a_new_volume_of_many_chunks_opens() {
         ..Default::default()
     }));
     let start = |name: &str| {
-        let store = store_of_size(8 * LARGE_STORE);
-        start_node_with_store(name, &ids[name], key.clone(), model.clone(), store)
+        // The timing of a real node: with the short one, a slow machine (the sanitizers on a
+        // small CI runner) loses the lease while it opens 1000 chunks.
+        start_node_timed(
+            TcpListener::bind((LOCALHOST, 0)).unwrap(),
+            [1; 16],
+            name,
+            &ids[name],
+            key.clone(),
+            model.clone(),
+            store_of_size(8 * LARGE_STORE),
+            Timing::default(),
+        )
     };
     let (a, _b) = (start("fl-a"), start("fl-b"));
     wait_model(&model, "two registered nodes", |m| m.nodes.len() == 2);

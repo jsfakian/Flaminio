@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -188,6 +189,7 @@ type listing struct {
 			Node       string `json:"node"`
 			DeviceUuid string `json:"deviceUuid"`
 		} `json:"ref"`
+		Pending []string `json:"pending"`
 	} `json:"tombstones"`
 }
 
@@ -222,8 +224,13 @@ func TestTombstones(t *testing.T) {
 	if len(l.Tombstones) != 1 || l.Tombstones[0].Volume != "v1" || l.Tombstones[0].Ref == nil {
 		t.Fatalf("every node's tombstones: %s", out)
 	}
+	// scripts/lab.sh waits for these nodes.
+	if p := l.Tombstones[0].Pending; len(p) != 2 || !slices.Contains(p, "fl-a") {
+		t.Fatalf("pending for %v, not for both holders", p)
+	}
 	out, _, err = f.run(admin, "tombstones", "fl-a")
-	if l := parse(t, out); err != nil || len(l.Tombstones) != 1 || l.Tombstones[0].Volume != "v1" {
+	if l := parse(t, out); err != nil || len(l.Tombstones) != 1 || l.Tombstones[0].Volume != "v1" ||
+		!slices.Equal(l.Tombstones[0].Pending, []string{"fl-a"}) {
 		t.Fatalf("fl-a's tombstones: %s %v", out, err)
 	}
 	out, _, err = f.run(admin, "tombstones", "fl-d")

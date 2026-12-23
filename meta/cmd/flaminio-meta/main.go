@@ -533,7 +533,8 @@ func client(args []string, stdout, stderr io.Writer) error {
 			out, err = c.DrainNode(ctx, &metav1.DrainNodeRequest{Node: args[1], Draining: false})
 		}
 	case "tombstones":
-		// One node's, or every registered node's, each tombstone once.
+		// One node's, or every registered node's, each tombstone once, pending for the nodes
+		// among them that list it: the service answers for one store at a time.
 		var listed *metav1.ListNodesResponse
 		if listed, err = c.ListNodes(ctx, &metav1.ListNodesRequest{}); err != nil {
 			break
@@ -543,7 +544,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 			want = args[1]
 		}
 		all := &metav1.ListTombstonesResponse{}
-		seen := map[string]bool{}
+		seen := map[string]*metav1.Tombstone{}
 		for _, n := range listed.GetNodes() {
 			if want != "" && n.GetId() != want {
 				continue
@@ -556,10 +557,12 @@ func client(args []string, stdout, stderr io.Writer) error {
 				break
 			}
 			for _, t := range tombs {
-				if !seen[t.GetVolume()] {
-					seen[t.GetVolume()] = true
+				if seen[t.GetVolume()] == nil {
+					seen[t.GetVolume()] = t
 					all.Tombstones = append(all.Tombstones, t)
 				}
+				first := seen[t.GetVolume()]
+				first.Pending = append(first.Pending, n.GetId())
 			}
 		}
 		if err == nil && want != "" && !slices.ContainsFunc(listed.GetNodes(), func(n *metav1.Node) bool { return n.GetId() == want }) {

@@ -429,6 +429,10 @@ Reviewed `5b29d22..1416048`, correctness and security together: clear, 2 Nits, f
 volume's chunks now refuses the page instead of reading it again until the call's deadline, and the lock
 test reports the bug instead of hanging. **State: clear.**
 
+Later, the review of #84 found that `flaminio-meta tombstones` no longer named the pending nodes, as
+the service now answers for one store at a time: `make vol-delete` waited for nothing and said that no
+tombstone was left. The command now names the nodes that list each tombstone (`TestTombstones`).
+
 ## Lab run
 
 2026-12-23, on `rhythm` and `rhythm-backup` (qualified physical clock), at `9c815e4`. A temporary
