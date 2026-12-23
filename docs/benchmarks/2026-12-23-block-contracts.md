@@ -11,7 +11,8 @@
 
 In every run the kernel advertised 4096-byte logical and physical blocks, `write through`, no FUA and no
 discard or write-zeroes; it answered BLKDISCARD with EOPNOTSUPP; and every range read back equal. libublk
-0.4.8. The result lines: [data](data/84-block-contracts-2026-12-23.jsonl).
+0.4.8. The result lines: [data](data/84-block-contracts-2026-12-23.jsonl); the CPUs are
+from the check's log.
 
 **Setup.** One RF2 volume of 1 GiB per run, with a replica on each server. The stores were new 8 GiB image
 files on loop devices (`write back`), and the metadata service a temporary one with its own etcd on fl-a:
@@ -21,6 +22,6 @@ servers alone. A volume of 40 chunks (more than one batch of 32 first copies, #9
 replicas in sync in every chunk, and 1 MiB in each of the 40 read back equal. Afterwards the servers' own
 node program, stores and settings were back, and their containers had not restarted.
 
-**Limits.** This is evidence for these two 7.0 kernels only. The minimum kernel, 6.6, is not measured. No
-fault or power loss was injected, and the trace shows that the store flushes its device, not what the
+**Limits.** This is evidence for these two 7.0 kernels only. The minimum kernel, 6.6, is not measured, and
+neither is a store on a physical disk stack: #84 stays open for both. No fault or power loss was injected, and the trace shows that the store flushes its device, not what the
 device then does.

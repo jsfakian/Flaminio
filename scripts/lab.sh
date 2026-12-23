@@ -2692,10 +2692,11 @@ detached_everywhere() {
 # node's IO sweep does, and an operator, through vol-confirm, for a node without a sweep
 # (fl-c). A stopped node is started first, so that its replicas are deleted too: FORMAT_NODE (the
 # campaign's node, which the campaign formats anyway) with its store formatted, any other as it
-# is. Callers run it before stopping or formatting a node: a stopped node's sweep cannot delete.
+# is; a stopped physical node is refused. Callers run it before stopping or formatting a node: a
+# stopped node's sweep cannot delete.
 # It waits TOMBSTONE_WAIT seconds (120) for the IO sweeps. It exits 255 when ssh loses its
-# connection (a campaign resumes), 1 on any other stop; RERUN is the command to run again after
-# a confirmation by hand.
+# connection (a campaign resumes), 1 on any other stop, and when a server's containers cannot be
+# checked after a step (phys_checked); RERUN is the command to run again after a confirmation by hand.
 delete_volume() {
     local vol=$1 format=${2:-} nodes stopped vm out rc start pending="" node
     valid_id "$vol" || die "'$vol' is not a volume id"

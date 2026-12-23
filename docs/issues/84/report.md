@@ -173,4 +173,11 @@ why (S1, S2).
 ### Kernel check, 2026-12-23
 
 On `rhythm` and `rhythm-backup` (the user's instruction), copy and zero-copy with two queues: four passes
-([results](../../benchmarks/2026-12-23-block-contracts.md)). Evidence on kernel 6.6 remains.
+([results](../../benchmarks/2026-12-23-block-contracts.md)). The stores were image files on loop devices:
+evidence on kernel 6.6 and on a physical disk stack remains, and #84 stays open for it.
+
+### Review round 4
+
+Range `aac6cfe..d4a39dd`; correctness, then security. 1 Medium, 1 Low, 3 Nits, all in documents and comments,
+all fixed: the results named only the kernel as still missing (C1); kernel-check.md said that nothing had run
+on a server (C2); `delete_volume`'s exit codes; where the CPUs come from. **State: clear.**

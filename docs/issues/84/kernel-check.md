@@ -4,7 +4,7 @@ Part of the [design](design.md): what `scripts/checks/block-contracts.sh` and
 `scripts/guest/block-contracts.sh` do, and the interfaces their implementers and the script
 tests build against. Accepted with the plan, 2026-11-13. Updated on 2026-12-23 to what is built:
 physical nodes, several volumes a node (#15), and an attach whose credentials `node.sh` gets
-itself ([decisions](decisions.md)). Nothing here has run on a server.
+itself ([decisions](decisions.md)). Results: [2026-12-23](../../benchmarks/2026-12-23-block-contracts.md).
 
 ## Procedure
 
