@@ -9,7 +9,7 @@ old word.
 
 **Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled before implementation, 2026-12-23", differs, it
 wins over this text: an older metadata service refuses a marked volume (`DataLoss`) instead of losing its mark
-(S19); going back also needs each marked volume attached once; a first format, or settling an unknown use, needs a held
+(S19); the metadata service goes back only once no volume is marked; a first format, or settling an unknown use, needs a held
 volume (S4). The lab check is written, not run.
 
 ## Terms

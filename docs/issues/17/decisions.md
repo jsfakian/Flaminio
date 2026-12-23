@@ -793,8 +793,10 @@ design's mechanics name code that changed since, these win over its text:
    metadata instance is new, since unholds and maintenance attaches come later.
    **Rolling back** is where S19 becomes stricter: an older instance cannot read an unheld volume, or one under
    maintenance. It fails closed (no client loses its volume), until a new instance answers. So before a rollback
-   the drain and the callers of unhold are rolled back first, then each marked volume is attached once, which
-   clears the mark. #18's rule, no rollback once this version has created a volume, holds beside it.
+   the drain and the callers of unhold are rolled back first, and the metadata service only once no
+   volume is marked. Corrected by the review of unit 8 (L1-S1, High): this said to attach each marked volume once,
+   and the administrator's `attach` command sends no use, so it is refused for a filesystem and seals an unknown
+   use as raw for good. A client's attach (a pod's publish) clears the mark. #18's rule, no rollback once this version has created a volume, holds beside it.
    An older instance's `DataLoss` to a publish or an unhold moves on to the next instance within the call, like
    `Unimplemented` (unit 4); if every instance gives it, it is reported as it is, for it can be real damage.
 8. **Four calls take an epoch for a client, not two** (found by unit 1). `PrepareVolumeUse`, which is what

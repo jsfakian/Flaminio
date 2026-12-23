@@ -87,8 +87,8 @@ its way today:
   lets a maintenance attach depose a live target. Data stays safe: it is a failover. I/O on the
   old node fails. If the maintenance node is the client's own, the client's next restart there
   takes the volume back. If it is another node, that restart is refused (`only_if_target`, as
-  after any attach elsewhere) until an administrator attaches the volume to the client's node
-  again or Kubernetes publishes it again: a lockout, by procedure only.
+  after any attach elsewhere) until Kubernetes publishes the volume to the client's node again
+  (or, for a raw volume, an administrator attaches it there): a lockout, by procedure only.
 - **Risk accepted: a wider set of target nodes.** A node becomes a target where an administrator
   says, not only where a consumer runs. The drain names only nodes that store the volume or are
   about to; the service does not enforce that rule. The choice lasts as long as the work: the
@@ -99,8 +99,10 @@ its way today:
   such an answer to the next instance within one call, and past a publish answered without `held`; if no
   new instance answers, the call is unavailable and retried, so no unhold is lost.
 - **Going back** is the other way: the drain and the callers of unhold (the CSI controller, `lab.sh`)
-  first, then each volume with a mark is attached once, which clears it, then the metadata service. Issue
-  #18's rule is stricter: no way back once this version has created a volume.
+  first, then the metadata service, only once no volume has a mark. A client's attach clears it, with
+  the use the client asks for (a pod's publish); an administrator's plain attach is not a substitute, since
+  it seals an unknown use as raw. Issue #18's rule is stricter: no way back once this version has
+  created a volume.
 - **Volumes detached before this change** stay held until one unhold by hand.
 - **More transitions to keep in step** between the model, the service, the vectors and the
   simulator.

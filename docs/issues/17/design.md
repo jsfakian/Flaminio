@@ -11,7 +11,7 @@ old word.
 
 **Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled before implementation, 2026-12-23", differs, it
 wins over this text: a held volume carries no mark (`Hold` is `unheld` or `maintenance`), so an older metadata
-service cannot read a marked volume, and going back needs each one attached first; four calls take an epoch
+service cannot read a marked volume, and it goes back only once none is marked; four calls take an epoch
 for a client; the registry is `runtime.rs`; the drain asks the next node in rank.
 
 The facts it starts from:

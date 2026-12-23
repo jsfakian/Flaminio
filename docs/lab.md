@@ -425,8 +425,8 @@ volume or is about to. The progress names each volume left:
 12 chunk replicas left, 12 moving; vol1: in use on fl-a; vol2: maintenance on fl-c; vol3: waiting: no eligible node
 ```
 
-- `in use on NODE`: held; its target there makes the moves. If none runs, the drain waits: attach the
-  volume, or unhold it once it is detached.
+- `in use on NODE`: held; its target there makes the moves. If none runs, the drain waits: start
+  its client again (its pod, or `vol attach` for a test volume), or unhold it once it is detached.
 - `maintenance on NODE`: that node was **asked**. The line does not say that a target runs there; the
   node's socket does.
 - `waiting: WHY`: nothing makes its moves now.
@@ -539,15 +539,20 @@ A drained node's chunks stay on its disk until replica garbage collection exists
 *Going back*, the other way round:
 1. stop the drains, and start none;
 2. the CSI driver and `lab.sh`, which unhold, and the data planes;
-3. attach every volume that is marked not held, or under maintenance, once: that clears the mark. An
-   older metadata service cannot read a marked volume (`DataLoss`): it cannot attach until a newer
-   instance answers, though nothing is lost.
+3. the metadata service, last, and **only once no volume is marked** not held or under maintenance: an older
+   one cannot read a marked volume (`DataLoss`), so it could not attach, though nothing is lost. This lists the
+   marked volumes:
 
    ```bash
    for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r '.volume | select(.target and (.held | not)) | "\(.id) \(.target)"'; done
-   metactl attach <volume> <node>      # each one; the list is then empty
    ```
-4. the metadata service, last: a CSI driver newer than it fails every publish and unpublish.
+
+   A client's attach clears the mark, and with step 2 done nothing sets it again. For a volume of Kubernetes,
+   start a pod that uses it; for a test volume of the lab, `lab.sh vol attach`. **Never clear it with
+   `flaminio-meta attach` on a volume of Kubernetes:** that command attaches as a raw volume. It is refused for
+   one that holds a filesystem, and it settles for good, as raw, one whose use is not recorded yet (not
+   published since #90): no pod could then mount its filesystem. While a volume is still marked, keep the newer
+   metadata service: the older CSI driver and data planes work with it.
 
 And only if this version has created no volume: the rule on recorded failure
 domains ("No rollback of the metadata service", above) holds too.

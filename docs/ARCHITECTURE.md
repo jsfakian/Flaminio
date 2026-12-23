@@ -1133,8 +1133,9 @@ Standard objects (`StorageClass`, `PVC`, `VolumeSnapshotClass`) remain the tenan
   `flaminio-meta drain`. Then unhold, once, each volume that was detached before the upgrade
   (`flaminio-meta unhold <volume> <node>`): its record still says held, so no drain moves it.
   *Going back*, the reverse order: stop the drains; then the CSI driver and `lab.sh`, and the data
-  planes; then attach each volume whose record names a target and is not held once
-  (`flaminio-meta attach <volume> <node>`), which clears the mark; the metadata service last. An older
+  planes; the metadata service last, and only once no record names a target without being held. A
+  client's attach clears that mark: start a pod that uses the volume. `flaminio-meta attach` is not a way to
+  do it: it attaches as raw, for good where the volume's use is not recorded yet. An older
   metadata service cannot read a volume that is marked not held or under maintenance (`DataLoss`):
   no client loses it, but it cannot attach until a newer instance answers. A CSI driver newer than
   the metadata service fails every publish and unpublish. The rule on recorded failure domains above
