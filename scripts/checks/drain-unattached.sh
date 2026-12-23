@@ -108,9 +108,24 @@ pod_ready() {
         jq -e '.metadata.deletionTimestamp == null and any(.status.conditions[]?; .type == "Ready" and .status == "True")'
 }
 
-# The pod holds its volume, started again if it was scaled to 0.
+# start_pod NODE...: the test pod runs, on one of these. Scaled up in the same change, so that no pod
+# starts from the template before it.
+start_pod() {
+    local patch
+    patch=$(jq -cn '{spec: {replicas: 1, template: {spec: {affinity: {nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [$ARGS.positional[] |
+            {matchFields: [{key: "metadata.name", operator: "In", values: [.]}]}]}}}}}}}' --args "$@")
+    kubectl_lab patch statefulset -n flaminio-test data --type=merge -p "$patch" >/dev/null
+}
+
+# The pod holds its volume. If it is not Ready it is started afresh, wherever it can run: a StatefulSet
+# does not replace such a pod for a new template alone.
 hold_pod_volume() {
-    kubectl_lab scale statefulset -n flaminio-test data --replicas=1 >/dev/null
+    local rc=0
+    pod_ready >/dev/null 2>&1 || rc=$?
+    ((rc != 0)) || return 0
+    start_pod "$VM_A" "$VM_B"
+    kubectl_lab delete pod -n flaminio-test data-0 --ignore-not-found --wait=false >/dev/null
     wait_for "the pod to hold $pod_volume" 300 pod_ready
 }
 
@@ -153,7 +168,7 @@ restore() {
     try "start the nodes of $VM_A and $VM_B by hand (make node-up)" ensure_nodes
     try "start $VM_C's node by hand" ensure_node_c
     try "not every node is alive" wait_for "the three nodes to be alive" 60 all_alive
-    if ((pod == 1)); then
+    if ((pod == 1)); then # at 2, its replicas have moved back already
         [[ -n $pod_volume ]] || find_pod_volume 2>/dev/null
         if [[ -n $pod_volume ]]; then
             try "the pod does not hold $pod_volume: its replicas may stay on $VM_C" hold_pod_volume
@@ -360,7 +375,7 @@ drain_through_crash() {
 }
 
 pod_under_maintenance() {
-    local v busy="" epoch patch
+    local v busy="" epoch
     # It fails if someone made the namespace since the check began, which is then left alone.
     kubectl_lab create namespace flaminio-test >/dev/null ||
         die "cannot create the namespace flaminio-test, so this run leaves it alone (if the connection was lost, look for an empty one)"
@@ -382,17 +397,14 @@ pod_under_maintenance() {
     drain_until "a maintenance target of $v ran" maintainer "$v"
     [[ $busy != "$VM_C" ]] || die "$v is maintained on $VM_C, where this pod cannot run, so nothing was shown: run again"
     log "$busy runs the maintenance target of $v: starting the pod there"
-    # Scaled up in the same change, so that no pod starts from the template before it.
-    patch=$(jq -cn --arg n "$busy" '{spec: {replicas: 1, template: {spec: {affinity: {nodeAffinity: {
-        requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [
-            {matchFields: [{key: "metadata.name", operator: "In", values: [$n]}]}]}}}}}}}')
-    kubectl_lab patch statefulset -n flaminio-test data --type=merge -p "$patch" >/dev/null
+    start_pod "$busy"
     wait_for "the pod to be Ready" 300 pod_ready
     [[ $(data_pod_says) == "verified on $busy" ]] || die "the pod on a volume under maintenance on $busy: $(data_pod_says)"
     end_drain "$v"
     says "$v" "in use on $busy" || die "the moves ended before the pod held $v, so nothing was shown: run again"
     move_back
     VOL=$v wait_for "$VM_C to delete its released copies of $v" 120 released
+    pod=2
     delete_namespace
     pod=0
     wait_for "the pod's volume to be deleted" 180 gone "$v"
