@@ -247,7 +247,8 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   maintain: makes <node> the volume's maintenance target, unless a client holds the volume (then the
   answer has no "applied", and nothing changed).
   move: refused if the volume's failure domain is strict and does not allow <to> (get shows it).
-  drain: exits 1, naming the volumes, once no replica left on the node has a destination.
+  drain: exits 1, naming the volumes, once no replica left on the node has a destination. A volume
+  that no client holds is moved by a maintenance target, which the drain asks for.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 

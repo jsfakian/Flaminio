@@ -575,7 +575,8 @@ func TestFailureDomainCommands(t *testing.T) {
 	}
 	out, progress, err := f.run(admin, "drain", "fl-b", "20s")
 	if err == nil || out != "" || !strings.Contains(err.Error(), "drain of fl-b cannot finish: 1 chunk replicas have no destination: v (zone/strict, 1 chunks: ") ||
-		!strings.Contains(progress, "1 blocked (no destination): v (zone/strict") {
+		!strings.Contains(progress, "1 blocked (no destination): v (zone/strict") ||
+		!strings.Contains(progress, "; v: waiting: no destination (zone/strict)\n") {
 		t.Fatalf("drain: stdout %q, stderr %q, %v", out, progress, err)
 	}
 	run("undrain", "fl-b")

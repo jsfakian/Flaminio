@@ -231,7 +231,7 @@ func TestDrainMovesTheRestAndFails(t *testing.T) {
 		!slices.Equal(p.BlockedVolumes, []BlockedVolume{{ID: "v1", Level: "zone", Policy: "strict", Why: why, Chunks: 4}}) {
 		t.Fatalf("step: %+v", p)
 	}
-	if want := "6 chunk replicas left, 2 moving; 4 blocked (no destination): v1 (zone/strict, 4 chunks: " + why + "); waiting for a target: [v2]"; p.String() != want {
+	if want := "6 chunk replicas left, 2 moving; 4 blocked (no destination): v1 (zone/strict, 4 chunks: " + why + "); v1: waiting: no destination (zone/strict); v2: waiting: node b is not draining"; p.String() != want {
 		t.Fatalf("progress %q\nwant %q", p, want)
 	}
 

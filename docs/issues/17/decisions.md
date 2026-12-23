@@ -851,6 +851,19 @@ design's mechanics name code that changed since, these win over its text:
      keeps a maintenance generation's outputs, so its `Detached` always comes.
    - The use profile is checked for consistency; any phase is accepted (item 3).
 
+20. **The drain** (unit 7).
+   - Another node is the next in S16's rank after the one that failed, wrapping round, so nodes that fail in turn
+     hide no other. The design's "first candidate" went back and forth between two.
+   - Work is a move pending on any chunk of the volume, as the Terms say, not only on the draining node's.
+   - A volume with a blocked chunk and no move pending waits with #18's reason, and nothing is asked for it; `Run`
+     ends with `BlockedError` once only blocked replicas are left. While another of its chunks moves, it is
+     maintained.
+   - An ask refused with `NotFound` or `FailedPrecondition` is the volume's reason, and is made again at the next step.
+     On a node that is not draining nothing is asked: `node N is not draining`.
+   - `VolumeState` also has `NoProgress`: its text needs no clock.
+   - Left: when someone else asks the same node again after its end, this drain may count it as started. It then shows
+     no progress, and asks elsewhere once the node is lost.
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.
