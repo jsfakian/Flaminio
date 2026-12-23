@@ -142,6 +142,7 @@ func (s *Service) createIdentityAttempt(ctx context.Context, spec domain.Spec, c
 			ID: spec.ID, SizeBytes: spec.SizeBytes, ChunkBytes: spec.ChunkBytes,
 			Replicas: spec.Replicas, MinISR: spec.MinISR, Use: &u, Creating: true,
 			AdmissionGeneration: gateRev,
+			FailureDomain:       spec.Domain.String(), FailureDomainPolicy: spec.Policy.String(),
 		},
 		IdentitySchema: domain.IdentitySchema,
 	}

@@ -157,7 +157,10 @@ type MetadataServiceClient interface {
 	ChangeIsr(ctx context.Context, in *ChangeIsrRequest, opts ...grpc.CallOption) (*ChangeIsrResponse, error)
 	// Requests that a chunk's replica move from one node to another. Only the request is
 	// recorded: the volume's target carries it out, under its epoch, with ChangeIsr
-	// (docs/replication-protocol.md §7, moves). Caller: an administrator.
+	// (docs/replication-protocol.md §7, moves). Refused with FAILED_PRECONDITION, the message
+	// starting "failure domain collision: ", when the volume is strict and the destination shares a
+	// domain at its level with a replica that stays, or, at rack or zone, when the destination or a
+	// replica that stays has no label there. Caller: an administrator.
 	MoveReplica(ctx context.Context, in *MoveReplicaRequest, opts ...grpc.CallOption) (*MoveReplicaResponse, error)
 	// Replaces a same-node replica store after the old ref is excluded from the ISR.
 	// Caller: the data plane of the volume's current target node.
@@ -686,7 +689,10 @@ type MetadataServiceServer interface {
 	ChangeIsr(context.Context, *ChangeIsrRequest) (*ChangeIsrResponse, error)
 	// Requests that a chunk's replica move from one node to another. Only the request is
 	// recorded: the volume's target carries it out, under its epoch, with ChangeIsr
-	// (docs/replication-protocol.md §7, moves). Caller: an administrator.
+	// (docs/replication-protocol.md §7, moves). Refused with FAILED_PRECONDITION, the message
+	// starting "failure domain collision: ", when the volume is strict and the destination shares a
+	// domain at its level with a replica that stays, or, at rack or zone, when the destination or a
+	// replica that stays has no label there. Caller: an administrator.
 	MoveReplica(context.Context, *MoveReplicaRequest) (*MoveReplicaResponse, error)
 	// Replaces a same-node replica store after the old ref is excluded from the ISR.
 	// Caller: the data plane of the volume's current target node.

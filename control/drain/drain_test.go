@@ -208,8 +208,16 @@ func TestDrain(t *testing.T) {
 	}
 
 	// Nowhere to go: the witness takes no data.
-	if _, err := Step(ctx, c, "b"); err == nil {
-		t.Fatal("a drain with no destination did not fail")
+	blocked, err := Step(ctx, c, "b")
+	if err != nil || blocked.Remaining != 8 || blocked.Blocked != 8 || blocked.Refused != 0 || !slices.Equal(blocked.BlockedVolumes, []BlockedVolume{
+		{ID: "v1", Level: "node", Policy: "strict", Why: "no eligible node", Chunks: 4},
+		{ID: "v2", Level: "node", Policy: "strict", Why: "no eligible node", Chunks: 4},
+	}) {
+		t.Fatalf("a drain with no destination: %+v %v", blocked, err)
+	}
+	// v2 waits for a target, but has nothing to move: it does not keep the drain going.
+	if stuck := runBlocked(t, c, "b"); stuck.Node != "b" || len(stuck.Volumes) != 2 {
+		t.Fatalf("run with no destination: %v", stuck)
 	}
 	addNode(t, c, "c", nil)
 	if _, err := c.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "b", Draining: true}); err != nil {

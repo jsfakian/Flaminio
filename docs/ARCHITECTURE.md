@@ -526,7 +526,7 @@ sessions. Do not delete a chunk's last data/fence record merely because its cont
 | `replicas` | 3 | Target replication factor (1–5) |
 | `minInSyncReplicas` | 2 | Writes **block** rather than proceed with fewer in-sync copies |
 | `failureDomain` | `node` | The level that replicas of one chunk must be spread across |
-| `failureDomainPolicy` | `strict` | `strict` refuses placement if the topology is short. `bestEffort` falls back to the next level down |
+| `failureDomainPolicy` | `strict` | `strict` refuses placement if the topology is short; at `rack` or `zone`, with two replicas or more, a node without that label counts as no domain and gets no replica. Moves and drains keep the same rule. `bestEffort` falls back to the next level down |
 | `dataLocality` | `preferred` | `disabled` / `preferred` / `required`: keep one replica on the consumer's node |
 | `chunkSize` | 256Mi | Unit of placement and rebuild |
 
@@ -1110,6 +1110,17 @@ Standard objects (`StorageClass`, `PVC`, `VolumeSnapshotClass`) remain the tenan
   volumes it creates. No volume is created during a rolling upgrade of the metadata service, nor
   during a downgrade: an older instance creates volumes at epoch 0 again, which leftover replicas
   fenced near a revision depose for good.
+- **Recorded failure domains (docs/issues/18) end the rollback.** Volumes record the level and
+  policy they were created with. Headers of identity volumes are read strictly, so an older
+  metadata service refuses every volume this version created (`DataLoss`): it cannot read, attach
+  or move one, completes no drain, and can only delete it, as a damaged one. Do not roll the metadata service back below this
+  version once it has created a volume. Nothing enforces the rule; going forward again restores
+  service, with nothing lost. An instance from before store identities (docs/issues/90), which is
+  not supported once they are active, would instead drop the level and policy of every volume
+  attached meanwhile, silently and for good: they then read as `node`, `strict`, and only creating
+  the volume again restores them. To list the `rack` and `zone` volumes, with no creation running
+  (add the connection flags; `metactl` in the lab):
+  `for v in $(flaminio-meta volumes | jq -r '.ids[]?'); do flaminio-meta get "$v" | jq -r '.volume | select(.failureDomain == "rack" or .failureDomain == "zone") | .id'; done`
 - **Versioning.** The on-disk format uses compat/ro-compat/incompat feature flags. The
   replication protocol negotiates its version per session. Version N-1 interoperates with N.
   New on-disk features are enabled only after an explicit `finalize` step, so a rollback stays
@@ -1131,7 +1142,7 @@ Standard objects (`StorageClass`, `PVC`, `VolumeSnapshotClass`) remain the tenan
 | On-disk format, journal | Property tests; crash-consistency testing with `dm-log-writes` replay at every write boundary; fuzzing of all parsers |
 | Disk faults | `dm-flakey`, `dm-dust` (bad sectors), `dm-delay` (gray failure), hot-unplug in VMs |
 | Cluster faults | Chaos Mesh / Litmus: node kill, network partition, packet loss, zone loss, API-server outage |
-| Upgrades | Every release tested N-1 → N with live I/O, and N → N-1 rollback before finalize |
+| Upgrades | Every release tested N-1 → N with live I/O, and N → N-1 rollback before finalize. For the release that records failure domains (§18), creating the first volume is the finalize step |
 | Performance | Nightly fio and pgbench on fixed hardware. Regressions block release |
 
 ## 20. Open questions

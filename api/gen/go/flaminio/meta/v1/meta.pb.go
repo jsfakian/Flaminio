@@ -1271,10 +1271,15 @@ type Volume struct {
 	// Immutable canonical creation identity, distinct from subsequently sealed effective use.
 	UseProfile     UseProfile           `protobuf:"varint,9,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
 	Initialization *InitializationState `protobuf:"bytes,10,opt,name=initialization,proto3" json:"initialization,omitempty"`
-	IdentitySchema uint32               `protobuf:"varint,22,opt,name=identity_schema,json=identitySchema,proto3" json:"identity_schema,omitempty"`
-	FencedRefs     []*ReplicaRef        `protobuf:"bytes,23,rep,name=fenced_refs,json=fencedRefs,proto3" json:"fenced_refs,omitempty"`
-	PagedLegacy    bool                 `protobuf:"varint,24,opt,name=paged_legacy,json=pagedLegacy,proto3" json:"paged_legacy,omitempty"`
-	FirstEpoch     uint64               `protobuf:"varint,25,opt,name=first_epoch,json=firstEpoch,proto3" json:"first_epoch,omitempty"`
+	// Failure domain level the creation asked for: "node", "rack" or "zone", not one a bestEffort
+	// placement fell back to. "node" for a volume created before it was recorded. Never empty.
+	FailureDomain string `protobuf:"bytes,18,opt,name=failure_domain,json=failureDomain,proto3" json:"failure_domain,omitempty"`
+	// "strict" or "bestEffort"; "strict" for a volume created before it was recorded. Never empty.
+	FailureDomainPolicy string        `protobuf:"bytes,19,opt,name=failure_domain_policy,json=failureDomainPolicy,proto3" json:"failure_domain_policy,omitempty"`
+	IdentitySchema      uint32        `protobuf:"varint,22,opt,name=identity_schema,json=identitySchema,proto3" json:"identity_schema,omitempty"`
+	FencedRefs          []*ReplicaRef `protobuf:"bytes,23,rep,name=fenced_refs,json=fencedRefs,proto3" json:"fenced_refs,omitempty"`
+	PagedLegacy         bool          `protobuf:"varint,24,opt,name=paged_legacy,json=pagedLegacy,proto3" json:"paged_legacy,omitempty"`
+	FirstEpoch          uint64        `protobuf:"varint,25,opt,name=first_epoch,json=firstEpoch,proto3" json:"first_epoch,omitempty"`
 	// Empty, or the exact 16-byte legacy incarnation.
 	LegacyIncarnation []byte `protobuf:"bytes,26,opt,name=legacy_incarnation,json=legacyIncarnation,proto3" json:"legacy_incarnation,omitempty"`
 	unknownFields     protoimpl.UnknownFields
@@ -1381,6 +1386,20 @@ func (x *Volume) GetInitialization() *InitializationState {
 	return nil
 }
 
+func (x *Volume) GetFailureDomain() string {
+	if x != nil {
+		return x.FailureDomain
+	}
+	return ""
+}
+
+func (x *Volume) GetFailureDomainPolicy() string {
+	if x != nil {
+		return x.FailureDomainPolicy
+	}
+	return ""
+}
+
 func (x *Volume) GetIdentitySchema() uint32 {
 	if x != nil {
 		return x.IdentitySchema
@@ -1424,12 +1443,14 @@ type CreateVolumeRequest struct {
 	Replicas   uint32                 `protobuf:"varint,4,opt,name=replicas,proto3" json:"replicas,omitempty"`
 	MinIsr     uint32                 `protobuf:"varint,5,opt,name=min_isr,json=minIsr,proto3" json:"min_isr,omitempty"`
 	// If set and eligible, every chunk has a replica on this node: the node the volume will
-	// first be attached to, whose reads then stay local.
+	// first be attached to, whose reads then stay local. Ignored if a strict policy leaves the node
+	// out for want of a label (below).
 	PreferNode string `protobuf:"bytes,6,opt,name=prefer_node,json=preferNode,proto3" json:"prefer_node,omitempty"`
 	// Failure domain level: "node" (default), "rack", or "zone". Replicas of one chunk are
 	// placed in distinct domains at this level (ARCHITECTURE §8.2, §9).
 	FailureDomain string `protobuf:"bytes,7,opt,name=failure_domain,json=failureDomain,proto3" json:"failure_domain,omitempty"`
-	// "strict" (default) refuses if the topology is short; "bestEffort" falls back a level.
+	// "strict" (default) refuses if the topology is short and, at rack or zone with two replicas or
+	// more, places none on a node without that label; "bestEffort" falls back a level.
 	FailureDomainPolicy string `protobuf:"bytes,8,opt,name=failure_domain_policy,json=failureDomainPolicy,proto3" json:"failure_domain_policy,omitempty"`
 	// Only genuinely new explicit filesystem creation grants first initialization.
 	UseProfile    UseProfile `protobuf:"varint,9,opt,name=use_profile,json=useProfile,proto3,enum=flaminio.meta.v1.UseProfile" json:"use_profile,omitempty"`
@@ -6778,7 +6799,7 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\x12\x1f\n" +
 	"\vfirst_epoch\x18\x05 \x01(\x04R\n" +
 	"firstEpoch\x12I\n" +
-	"\x11effective_profile\x18\x06 \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\x10effectiveProfile\"\xd9\x04\n" +
+	"\x11effective_profile\x18\x06 \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\x10effectiveProfile\"\xb4\x05\n" +
 	"\x06Volume\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -6793,7 +6814,9 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\vuse_profile\x18\t \x01(\x0e2\x1c.flaminio.meta.v1.UseProfileR\n" +
 	"useProfile\x12M\n" +
 	"\x0einitialization\x18\n" +
-	" \x01(\v2%.flaminio.meta.v1.InitializationStateR\x0einitialization\x12'\n" +
+	" \x01(\v2%.flaminio.meta.v1.InitializationStateR\x0einitialization\x12%\n" +
+	"\x0efailure_domain\x18\x12 \x01(\tR\rfailureDomain\x122\n" +
+	"\x15failure_domain_policy\x18\x13 \x01(\tR\x13failureDomainPolicy\x12'\n" +
 	"\x0fidentity_schema\x18\x16 \x01(\rR\x0eidentitySchema\x12=\n" +
 	"\vfenced_refs\x18\x17 \x03(\v2\x1c.flaminio.meta.v1.ReplicaRefR\n" +
 	"fencedRefs\x12!\n" +

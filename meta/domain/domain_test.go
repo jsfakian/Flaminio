@@ -3,6 +3,8 @@ package domain
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -406,6 +408,238 @@ func TestCheckedGeometry(t *testing.T) {
 		s.SizeBytes += 1 << 20
 		if e := s.Validate(); e == nil {
 			t.Fatalf("RF%d over budget accepted", r+1)
+		}
+	}
+}
+
+// NewVolume records the level and policy asked for, defaults included; a header without them, or
+// with words of a later version, is told apart (docs/issues/18, S1, S3, S4).
+func TestHeaderPlacement(t *testing.T) {
+	for _, level := range []FailureDomain{DomainNode, DomainRack, DomainZone} {
+		for _, policy := range []PlacementPolicy{PolicyStrict, PolicyBestEffort} {
+			h := NewVolume(Spec{ID: "v", Domain: level, Policy: policy}, nil).Header
+			if h.FailureDomain != level.String() || h.FailureDomainPolicy != policy.String() {
+				t.Fatalf("%s/%s recorded as %q/%q", level, policy, h.FailureDomain, h.FailureDomainPolicy)
+			}
+			if l, p, err := h.Placement(); err != nil || l != level || p != policy {
+				t.Fatalf("%s/%s reads as %s/%s, %v", level, policy, l, p, err)
+			}
+		}
+	}
+	if h := NewVolume(Spec{ID: "v"}, nil).Header; h.FailureDomain != "node" || h.FailureDomainPolicy != "strict" {
+		t.Fatalf("defaults recorded as %q/%q", h.FailureDomain, h.FailureDomainPolicy)
+	}
+
+	old := IdentityHeader{IdentitySchema: IdentitySchema, Header: Header{
+		ID: "v", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinISR: 1, Epoch: 7, FirstEpoch: 7,
+		CreateOperation: strings.Repeat("a", 32),
+		// Asked for zone, before the header recorded it.
+		CreateSpec: &CreateSpec{SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinISR: 1, Domain: DomainZone},
+	}}
+	b, err := EncodeIdentityHeader(old)
+	if err != nil || strings.Contains(string(b), `"failure_domain":"`) {
+		t.Fatalf("old header: %s, %v", b, err)
+	}
+	h, err := DecodeIdentityHeader(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, p, err := h.Placement(); err != nil || l != DomainNode || p != PolicyStrict {
+		t.Fatalf("old header reads as %s/%s, %v", l, p, err)
+	}
+	if again, err := EncodeIdentityHeader(h); err != nil || string(again) != string(b) {
+		t.Fatalf("old header written back as %s, %v", again, err)
+	}
+	h.FailureDomain, h.FailureDomainPolicy = "zone", "strict"
+	if b, err = EncodeIdentityHeader(h); err != nil {
+		t.Fatal(err)
+	}
+	if h, err = DecodeIdentityHeader(b); err != nil || h.FailureDomain != "zone" || h.FailureDomainPolicy != "strict" {
+		t.Fatalf("recorded header: %+v, %v", h, err)
+	}
+	for _, words := range [][2]string{{"region", "strict"}, {"zone", "loose"}} {
+		h := Header{FailureDomain: words[0], FailureDomainPolicy: words[1]}
+		if _, _, err := h.Placement(); err == nil {
+			t.Fatalf("%v read as known", words)
+		}
+	}
+}
+
+func TestCollision(t *testing.T) {
+	a := NodeLoad{ID: "a", Zone: "z1", Rack: "r1"}
+	b := NodeLoad{ID: "b", Zone: "z2", Rack: "r2"}
+	bare, bare2 := NodeLoad{ID: "u"}, NodeLoad{ID: "w"}
+	for _, x := range []struct {
+		level       FailureDomain
+		to          NodeLoad
+		staying     []NodeLoad
+		with, value string
+		ok          bool
+	}{
+		{DomainZone, NodeLoad{ID: "c", Zone: "z2", Rack: "r1"}, []NodeLoad{a, b}, "b", "z2", true},
+		{DomainRack, NodeLoad{ID: "c", Zone: "z2", Rack: "r1"}, []NodeLoad{a, b}, "a", "r1", true},
+		{DomainNode, NodeLoad{ID: "c", Zone: "z2", Rack: "r1"}, []NodeLoad{a, b}, "", "", false},
+		{DomainNode, NodeLoad{ID: "b"}, []NodeLoad{a, b}, "b", "b", true},
+		{DomainZone, NodeLoad{ID: "c", Zone: "z3"}, []NodeLoad{a, b}, "", "", false},
+		// The first staying replica in order is named.
+		{DomainZone, NodeLoad{ID: "c", Zone: "z1"}, []NodeLoad{{ID: "x", Zone: "z1"}, a}, "x", "z1", true},
+		// Nodes without the label share one domain.
+		{DomainZone, bare, []NodeLoad{a, bare2}, "w", "", true},
+		{DomainRack, bare, []NodeLoad{bare2}, "w", "", true},
+		{DomainZone, bare, []NodeLoad{a}, "", "", false},
+		{DomainZone, a, nil, "", "", false},
+	} {
+		if with, value, ok := Collision(x.level, x.to, x.staying); with != x.with || value != x.value || ok != x.ok {
+			t.Errorf("%s: %v beside %v: %q %q %v", x.level, x.to, x.staying, with, value, ok)
+		}
+	}
+}
+
+func TestStrict(t *testing.T) {
+	a := NodeLoad{ID: "a", Zone: "z1", Rack: "r1"}
+	b := NodeLoad{ID: "b", Zone: "z2", Rack: "r2"}
+	bare := NodeLoad{ID: "u"}
+	for _, x := range []struct {
+		level   FailureDomain
+		to      NodeLoad
+		staying []NodeLoad
+		want    string
+	}{
+		{DomainZone, NodeLoad{ID: "c", Zone: "z1"}, []NodeLoad{b, a}, `destination "c" shares zone "z1" with replica "a"`},
+		{DomainRack, NodeLoad{ID: "c", Rack: "r2"}, []NodeLoad{a, b}, `destination "c" shares rack "r2" with replica "b"`},
+		{DomainNode, NodeLoad{ID: "a"}, []NodeLoad{a}, `destination "a" shares node "a" with replica "a"`},
+		{DomainNode, bare, []NodeLoad{a, {ID: "w"}}, ""},
+		{DomainZone, NodeLoad{ID: "c", Zone: "z3"}, []NodeLoad{a, b}, ""},
+		{DomainRack, NodeLoad{ID: "c", Zone: "z1", Rack: "r3"}, []NodeLoad{a, b}, ""},
+		{DomainZone, NodeLoad{ID: "c", Rack: "r3"}, []NodeLoad{a}, `destination "c" has no zone label`},
+		{DomainRack, NodeLoad{ID: "c", Zone: "z3"}, []NodeLoad{a}, `destination "c" has no rack label`},
+		{DomainZone, a, []NodeLoad{b, bare}, `replica "u" has no zone label`},
+		{DomainRack, a, []NodeLoad{bare}, `replica "u" has no rack label`},
+		// An unknown staying replica refuses every destination: it is named first.
+		{DomainZone, NodeLoad{ID: "c"}, []NodeLoad{a, bare}, `replica "u" has no zone label`},
+		{DomainZone, NodeLoad{ID: "c", Zone: "z2"}, []NodeLoad{b, bare}, `replica "u" has no zone label`},
+		{DomainZone, bare, nil, ""},
+		{DomainZone, NodeLoad{ID: "c", Zone: "q\"\n"}, []NodeLoad{{ID: "a", Zone: "q\"\n"}}, `destination "c" shares zone "q\"\n" with replica "a"`},
+	} {
+		if got := Strict(x.level, x.to, x.staying); got != x.want {
+			t.Errorf("%s: %v beside %v: %q, want %q", x.level, x.to, x.staying, got, x.want)
+		}
+	}
+}
+
+// Under strict at rack or zone, two replicas or more never go to a node without the label, though
+// it is the least loaded (docs/issues/18, S5).
+func TestPlaceStrictLeavesOutUnlabelled(t *testing.T) {
+	for _, level := range []FailureDomain{DomainZone, DomainRack} {
+		t.Run(level.String(), func(t *testing.T) {
+			label := LabelZone
+			if level == DomainRack {
+				label = LabelRack
+			}
+			node := func(id string, replicas int, domain string) NodeLoad {
+				return LoadFromLabels(id, replicas, map[string]string{label: domain})
+			}
+			bare := []NodeLoad{LoadFromLabels("absent", 0, nil), node("empty", 0, "")}
+			nodes := append(slices.Clone(bare), node("a", 50, "d1"), node("b", 50, "d2"))
+			for _, prefer := range []string{"", "empty"} {
+				p, err := Place(nodes, 8, 2, prefer, level, PolicyStrict)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, c := range p {
+					if slices.Contains(c, "absent") || slices.Contains(c, "empty") {
+						t.Fatalf("prefer %q: replicas on %v", prefer, c)
+					}
+				}
+			}
+			if s := LeftOut(nodes, 2, level, PolicyStrict); s != "" {
+				t.Fatalf("labelled domains suffice: %q", s)
+			}
+
+			short := append(slices.Clone(bare), node("a", 50, "d1"))
+			if _, err := Place(short, 1, 2, "", level, PolicyStrict); !errors.Is(err, ErrPlacement) {
+				t.Fatalf("one labelled domain for two replicas: %v", err)
+			}
+			if s, want := LeftOut(short, 2, level, PolicyStrict), "; 2 nodes without a "+level.String()+" label left out"; s != want {
+				t.Fatalf("suffix %q, want %q", s, want)
+			}
+			for name, s := range map[string]string{
+				"none left out":  LeftOut([]NodeLoad{node("a", 0, "d1"), node("b", 0, "d1")}, 2, level, PolicyStrict),
+				"too few nodes":  LeftOut(short, 4, level, PolicyStrict),
+				"bestEffort":     LeftOut(short, 2, level, PolicyBestEffort),
+				"level node":     LeftOut(short, 2, DomainNode, PolicyStrict),
+				"single replica": LeftOut(short, 1, level, PolicyStrict),
+			} {
+				if s != "" {
+					t.Errorf("%s: %q", name, s)
+				}
+			}
+			for _, x := range []struct {
+				replicas int
+				policy   PlacementPolicy
+			}{{1, PolicyStrict}, {2, PolicyBestEffort}} {
+				p, err := Place(short, 1, x.replicas, "", level, x.policy)
+				if err != nil || !slices.Contains(p[0], "absent") {
+					t.Fatalf("%d replicas, %s: %v, %v", x.replicas, x.policy, p, err)
+				}
+			}
+			// PlaceRefs, which creation calls, ends the refusal with the count.
+			var stores []ObservedStore
+			for i, n := range short {
+				stores = append(stores, ObservedStore{NodeLoad: n, UUID: fmt.Sprintf("%08d-0000-4000-8000-000000000001", i), Generation: 1})
+			}
+			_, err := PlaceRefs(stores, 1, 2, "", level, PolicyStrict)
+			if !errors.Is(err, ErrPlacement) || !strings.HasSuffix(err.Error(), LeftOut(short, 2, level, PolicyStrict)) {
+				t.Fatalf("PlaceRefs: %v", err)
+			}
+		})
+	}
+}
+
+// Place and LeftOut agree on every small topology, by the one predicate (docs/issues/18, S5).
+func TestLeftOutPredicate(t *testing.T) {
+	label := map[FailureDomain]string{DomainRack: LabelRack, DomainZone: LabelZone, DomainNode: "other"}
+	topologies := [][]string{ // each node's label: "-" for none
+		{"d1", "d2", "d3"}, {"d1", "d2", "-"}, {"d1", "d1", "", "-"}, {"d1", "-", "", ""}, {"-", ""}, {"d1"}, {"-"}, {"d1", "d2", "d2", ""},
+	}
+	for _, level := range []FailureDomain{DomainNode, DomainRack, DomainZone} {
+		for _, policy := range []PlacementPolicy{PolicyStrict, PolicyBestEffort} {
+			for _, replicas := range []int{1, 2, 3} {
+				for _, topology := range topologies {
+					name := fmt.Sprintf("%s/%s/%d/%q", level, policy, replicas, topology)
+					var nodes []NodeLoad
+					out, kept := 0, map[string]bool{}
+					for i, l := range topology {
+						labels := map[string]string{}
+						if l != "-" {
+							labels[label[level]] = l
+						}
+						n := LoadFromLabels(fmt.Sprintf("n%d", i), 0, labels)
+						nodes = append(nodes, n)
+						want := level != DomainNode && policy == PolicyStrict && replicas >= 2 && (l == "" || l == "-")
+						if leftOut(n, replicas, level, policy) != want {
+							t.Errorf("%s: node %d left out: %v", name, i, !want)
+						}
+						if want {
+							out++
+						} else {
+							kept[n.domainKey(level)] = true
+						}
+					}
+					_, err := Place(nodes, 2, replicas, "", level, policy)
+					caused := errors.Is(err, ErrPlacement) && out > 0 && len(nodes) >= replicas && len(kept) < replicas
+					want := ""
+					if caused {
+						want = fmt.Sprintf("; %d nodes without a %s label left out", out, level)
+					}
+					if got := LeftOut(nodes, replicas, level, policy); got != want {
+						t.Errorf("%s: %q, want %q (%v)", name, got, want, err)
+					}
+					if out > 0 && len(nodes) >= replicas && len(kept) < replicas && err == nil {
+						t.Errorf("%s: placed with too few labelled domains", name)
+					}
+				}
+			}
 		}
 	}
 }

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -176,6 +177,7 @@ var identityHeaderFields = []string{
 	"admission_generation", "use", "identity_schema", "fenced_refs", "paged_legacy",
 	"legacy_incarnation", "identity_state", "quarantine", "quarantined_chunks",
 	"snapshot_profile", "root_profile", "capacity_profile",
+	"failure_domain", "failure_domain_policy",
 }
 
 var legacyChunkFields = []string{"replicas", "isr", "moving"}
@@ -286,6 +288,9 @@ func PlaceRefs(nodes []ObservedStore, n int, replicas int, prefer string, domain
 		byID[s.ID] = s
 	}
 	placed, err := Place(loads, n, replicas, prefer, domain, policy)
+	if errors.Is(err, ErrPlacement) {
+		err = fmt.Errorf("%w%s", err, LeftOut(loads, replicas, domain, policy))
+	}
 	if err != nil {
 		return nil, err
 	}

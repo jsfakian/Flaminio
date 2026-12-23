@@ -281,3 +281,58 @@ Made after the approval of 2026-11-13, in round 6 of this batch's plan review of
 - **R6-B2 (Low):** the forced step asserts the refusal itself: `FailedPrecondition`, the message
   starting with `domain.ErrCollision.Error() + ": "` and naming the cleared replica's node, so
   another refusal or a no-op cannot pass. Design Tests.
+
+## Settled at implementation, 2026-12-23
+
+Built on `issue/90-store-incarnation-authority` at `008ef078`, which moved the code this plan was
+written against. Where the design could not be followed as written, the spec's rule is kept. No
+rule of the spec contradicts #90's.
+
+- **The record stays two header fields, though #76's `create_spec` already holds the level and
+  policy.** A header written between #76 and this change names `zone` in `create_spec`, but its
+  chunks were placed before `Place` left out unlabelled nodes, and S3 says it reads as `node`,
+  `strict`. Reading `create_spec` would break S3 and the claim that no volume recording `rack` or
+  `zone` was placed before the rule.
+- **A rollback fails closed instead of dropping the record** (changes what S16 and Q5 say, not the
+  rule). #90 reads identity headers strictly, so an instance at #90 (checked with `008ef078`)
+  answers `DataLoss` to a get, an attach, a move and every `CheckDrain` once this version has created
+  a volume, `node` ones included, as S1 records defaults too; a deletion still works. So the documented
+  rule is wider: no rollback once this version has created any volume, and that first creation is
+  §19's finalize step. The silent loss of Q5 is left only for an instance from before #90, which
+  #90 does not support once identities are active; the docs say both.
+- **`Volume` fields 18 and 19** as in Contracts: both are still free (used: 1–10, 22–26).
+- **The move's transaction** compares 10 keys at most, with 2 operations: #90's five (placement
+  gate, chunk, header, replica gate, identity mode), the destination's node record and at most 4
+  staying replicas'. The limit is 120 (`kv.MaxTxnOps`), and #90's budget allows 12
+  (`docs/issues/90/budgets.md`). The node records are compared although a changed registration
+  advances the placement gate, which is compared too: S8 asks for the records themselves, and
+  `ReplaceReplicaStore` does the same. They are read together (`ReadSet`), not one by one.
+- **A missing staying record needs no second read.** It is unknown (S5), so the move is refused on
+  that read. The design's S8 case "the hook registers a missing record: read again" cannot occur;
+  in its place, a record changed without a gate advance must make the request read again.
+- **"The first of the staying replicas" is the first by node id:** #90 keeps replica refs sorted,
+  not in placement order.
+- **Creation's suffix is added in `domain.PlaceRefs`,** not in `createVolume`: only there is the list
+  that `Place` saw, without the nodes that have no observed store.
+- **`flaminio-meta move` is repaired.** #90 made the service refuse the node names the command still
+  sent, so no move by hand worked, and S5's refusal could not be reached from it. It now reads the
+  volume and the nodes, and sends exact store refs.
+- **#13's part in the drain is built here,** as #90 built its releases (`released_refs`, at most 2,
+  deleted by each node's sweep) but not the drain's half: a chunk at the bound, or one that only
+  releasing nodes may take, waits in `Progress.Held` and is not blocked. A release is told by the
+  exact store, as `CheckIdentityMove` does: a copy on a node's earlier store does not keep the chunk
+  off its present one. `String()` shows how many wait and the first reason, not all. #13's
+  `Progress.Released` count is not built: it is not part of #18's rules.
+- **Unknown words come before the bound of releases:** such a chunk is blocked, not waiting, as no
+  deletion would unblock it.
+- **#17, #45 and #72 have not landed,** so their halves of the hand-offs stay due with them. The rule
+  for other refusals (S14) already serves #78's draining destination and #90's
+  `destination lifetime`, a store that changed since the listing, which failed the step before.
+- **`BlockedError` is checked before `CheckDrain`,** as designed, so the last progress line of a
+  blocked drain does not count pending creations or incoming moves.
+- **The drain's new tests are in `control/drain/placement_test.go`,** beside `drain_test.go`.
+- **The lab check** (`make domain-drain-test`) is written and has not run. Differences from the
+  design: no `DELETE_RELEASED`, as every running node deletes its released copies; it waits 120 s,
+  not 60, for them, as the sweep's period is 30 s; and it reads them with `get`, as there is no
+  `releases` command. `dz18b` is drained back before it is deleted, so that no deletion waits for
+  `vol-confirm` on fl-c.

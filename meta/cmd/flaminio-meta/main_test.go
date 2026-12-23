@@ -512,3 +512,78 @@ func TestGeometryAdminRejectsOverflowBeforeRPC(t *testing.T) {
 		}
 	}
 }
+
+// get and create print the recorded failure domain; move and drain fail, with the reason, when it
+// leaves no destination (docs/issues/18).
+func TestFailureDomainCommands(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	run := func(args ...string) string {
+		t.Helper()
+		out, _, err := f.run(admin, args...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out
+	}
+	label := func(node, zone string) {
+		t.Helper()
+		run("register", node, node+":7411", "topology.kubernetes.io/zone="+zone)
+	}
+	label("fl-a", "z1")
+	label("fl-b", "z2")
+	recorded := func(out string) {
+		t.Helper()
+		var r struct {
+			Volume struct{ FailureDomain, FailureDomainPolicy string }
+		}
+		if err := json.Unmarshal([]byte(out), &r); err != nil || r.Volume.FailureDomain != "zone" || r.Volume.FailureDomainPolicy != "strict" {
+			t.Fatalf("%v in %s", err, out)
+		}
+	}
+	// The other nodes have no zone: the replicas go to fl-a and fl-b.
+	recorded(run("create", "v", "1M", "2", "1", "1M", "", "zone", "strict"))
+	recorded(run("get", "v"))
+	key := "/flaminio/v1/chunks/v/00000000"
+	e, ok, err := f.store.Get(context.Background(), key)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	ch, err := domain.DecodeIdentityChunk(e.Value, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.InitialPendingRefs = nil // as once its nodes have created it
+	b, err := domain.EncodeIdentityChunk(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.store.Txn(context.Background(), nil, []kv.Op{{Key: key, Value: b}}); err != nil || !ok {
+		t.Fatal(err)
+	}
+
+	label("fl-c", "z1")
+	out, _, err := f.run(admin, "move", "v", "0", "fl-b", "fl-c")
+	if status.Code(err) != codes.FailedPrecondition || out != "" ||
+		!strings.Contains(err.Error(), `shares zone "z1" with replica "fl-a"`) {
+		t.Fatalf("move into fl-a's zone: %q, %v", out, err)
+	}
+	for _, args := range [][]string{{"move", "v", "1", "fl-b", "fl-c"}, {"move", "v", "0", "fl-c", "fl-d"}, {"move", "v", "0", "fl-b", "nope"}} {
+		if out, _, err := f.run(admin, args...); err == nil || out != "" {
+			t.Fatalf("%v: %q, %v", args, out, err)
+		}
+	}
+	out, progress, err := f.run(admin, "drain", "fl-b", "20s")
+	if err == nil || out != "" || !strings.Contains(err.Error(), "drain of fl-b cannot finish: 1 chunk replicas have no destination: v (zone/strict, 1 chunks: ") ||
+		!strings.Contains(progress, "1 blocked (no destination): v (zone/strict") {
+		t.Fatalf("drain: stdout %q, stderr %q, %v", out, progress, err)
+	}
+	run("undrain", "fl-b")
+	label("fl-c", "z3")
+	if out := run("move", "v", "0", "fl-b", "fl-c"); !strings.Contains(out, `"applied": true`) {
+		t.Fatalf("move to a zone of its own: %s", out)
+	}
+	if !strings.Contains(usage, "drain: exits 1") || !strings.Contains(usage, "move: refused if") {
+		t.Fatal("the usage text does not say how move and drain fail")
+	}
+}
