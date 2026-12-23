@@ -1447,6 +1447,14 @@ impl<P: Clone + Debug> Target<P> {
             .is_some_and(|s| !s.open)
     }
 
+    /// True once `n`'s current session accepted its Hello reply.
+    pub fn session_open(&self, n: NodeId) -> bool {
+        self.peers
+            .get(&n)
+            .and_then(|p| p.session.as_ref())
+            .is_some_and(|s| s.open)
+    }
+
     /// Drops the current session and opens a new Hello without treating the replica as failed.
     /// Immutable identity grants cannot change in place, so a membership or move that changes
     /// roles uses this path instead of `fail_peer`.

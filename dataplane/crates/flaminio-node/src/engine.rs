@@ -698,9 +698,13 @@ enum Sess {
 /// A Hello refused because the volume's membership changed while the replica read its grant,
 /// which the target's own changes do. Only the grant is stale: the next Hello gets a new one.
 const GRANT_CHANGED: &str = "grant_changed";
-/// How often in a row the target sends such a Hello again at once. After that the refusal counts
-/// as any other: the request timeout fails the session.
-const GRANT_RETRIES: u32 = 4;
+/// The refusal of the Hello that completed the node's initial copies: only a new session, whose
+/// grant names them as earned, may use them.
+const INITIAL_REOPEN: &str = "initial_complete_reopen";
+/// How often in a row the target sends a Hello refused for one of these reasons again at once.
+/// After that the refusal counts as any other: the request timeout fails the session. The replica
+/// chooses the reason, so without a bound a faulty one would stay in the ISR and block writes.
+const HELLO_RETRIES: u32 = 4;
 
 struct TargetRt {
     sm: Target<Payload>,
@@ -730,8 +734,8 @@ struct TargetRt {
     addrs: Vec<Option<SocketAddr>>,
     local: NodeId,
     sessions: BTreeMap<NodeId, Sess>,
-    /// Hellos sent again at once since the node's last open session ([`GRANT_CHANGED`]).
-    grant_retries: BTreeMap<NodeId, u32>,
+    /// Hellos sent again at once since the node's last open session ([`HELLO_RETRIES`]).
+    hello_retries: BTreeMap<NodeId, u32>,
     ops: BTreeMap<u64, ClientOp>,
     /// Target operation → (client operation, byte offset in it, length).
     subs: BTreeMap<u64, (u64, usize, usize)>,
@@ -2429,18 +2433,8 @@ impl<D: BlockDevice> Engine<D> {
                         "flaminio-node: {vol}: session to {} lost: {why}",
                         self.node_name(&vol, node)
                     );
-                    // INITIAL completion refuses the first Hello and requires a new one.
-                    // Retry immediately instead of waiting for the request timeout.
-                    if self
-                        .targets
-                        .get(&vol)
-                        .is_some_and(|rt| rt.sm.hello_pending(node))
-                    {
-                        if why.contains("initial_complete_reopen") {
-                            self.retry_hello(now, &vol, node);
-                        } else if why.contains(GRANT_CHANGED) {
-                            self.retry_changed_grant(now, &vol, node);
-                        }
+                    if why.contains(INITIAL_REOPEN) || why.contains(GRANT_CHANGED) {
+                        self.retry_refused_hello(now, &vol, node);
                     }
                 }
             }
@@ -4004,7 +3998,7 @@ impl<D: BlockDevice> Engine<D> {
             addrs,
             local,
             sessions: BTreeMap::new(),
-            grant_retries: BTreeMap::new(),
+            hello_retries: BTreeMap::new(),
             ops: BTreeMap::new(),
             subs: BTreeMap::new(),
             reads: BTreeMap::new(),
@@ -4743,10 +4737,12 @@ impl<D: BlockDevice> Engine<D> {
             req,
             body,
         };
-        if matches!(m.body, Response::Fenced { .. }) {
-            rt.grant_retries.remove(&from);
-        }
+        let pending = rt.sm.hello_pending(from);
         rt.sm.on_reply(us, from, &m);
+        // Only a reply the target accepted ends the count: the replica chooses what it sends.
+        if pending && rt.sm.session_open(from) {
+            rt.hello_retries.remove(&from);
+        }
     }
 
     fn roles_for(rt: &TargetRt, node: NodeId) -> BTreeMap<u32, Role> {
@@ -4893,14 +4889,18 @@ impl<D: BlockDevice> Engine<D> {
         self.drain(now, volume);
     }
 
-    /// Sends the Hello again after [`GRANT_CHANGED`], at most [`GRANT_RETRIES`] times in a row.
-    /// Waiting for the request timeout instead would fail a healthy member.
-    fn retry_changed_grant(&mut self, now: Instant, volume: &str, node: NodeId) {
+    /// Sends a Hello refused with [`INITIAL_REOPEN`] or [`GRANT_CHANGED`] again, at most
+    /// [`HELLO_RETRIES`] times in a row. Waiting for the request timeout instead would fail a
+    /// healthy member.
+    fn retry_refused_hello(&mut self, now: Instant, volume: &str, node: NodeId) {
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
-        let tries = rt.grant_retries.entry(node).or_default();
-        if *tries < GRANT_RETRIES {
+        if !rt.sm.hello_pending(node) {
+            return;
+        }
+        let tries = rt.hello_retries.entry(node).or_default();
+        if *tries < HELLO_RETRIES {
             *tries += 1;
             self.retry_hello(now, volume, node);
         }
@@ -5372,14 +5372,10 @@ impl<D: BlockDevice> Engine<D> {
                         Frame::Stale { req, fenced },
                     );
                     self.drain(now, &volume);
-                } else if reason == "initial_complete_reopen"
+                } else if matches!(reason, INITIAL_REOPEN | GRANT_CHANGED)
                     && let Some(local) = self.targets.get(&volume).map(|rt| rt.local)
                 {
-                    self.retry_hello(now, &volume, local);
-                } else if reason == GRANT_CHANGED
-                    && let Some(local) = self.targets.get(&volume).map(|rt| rt.local)
-                {
-                    self.retry_changed_grant(now, &volume, local);
+                    self.retry_refused_hello(now, &volume, local);
                 }
             }
         }
@@ -6020,7 +6016,7 @@ mod metadata_tests {
                     addrs: vec![Some("127.0.0.1:1".parse().unwrap()); 2],
                     local: 0,
                     sessions: BTreeMap::new(),
-                    grant_retries: BTreeMap::new(),
+                    hello_retries: BTreeMap::new(),
                     ops: BTreeMap::new(),
                     subs: BTreeMap::new(),
                     reads: BTreeMap::new(),
@@ -8716,6 +8712,10 @@ mod metadata_tests {
 
     /// Fails the grant in progress as the service does when the membership changed meanwhile.
     fn change_grant(f: &mut Fixture) {
+        fail_grant_finish(f, flaminio_metaclient::Code::Aborted);
+    }
+
+    fn fail_grant_finish(f: &mut Fixture, code: flaminio_metaclient::Code) {
         let steps: [fn(&MetaWait) -> bool; 2] = [
             |w| matches!(w, MetaWait::OpenGrant { .. }),
             |w| matches!(w, MetaWait::GrantPage { .. }),
@@ -8729,7 +8729,7 @@ mod metadata_tests {
         f.answer(
             id,
             Answer::Failed {
-                code: flaminio_metaclient::Code::Aborted,
+                code,
                 message: "grant authority changed".into(),
             },
         );
@@ -8745,7 +8745,7 @@ mod metadata_tests {
         f.finish_hellos();
         for _ in 0..2 {
             f.engine.retry_hello(Instant::now(), "v", 0);
-            for _ in 0..GRANT_RETRIES {
+            for _ in 0..HELLO_RETRIES {
                 change_grant(&mut f);
                 assert_eq!(f.engine.pending_hello.len(), 1, "no new Hello");
             }
@@ -8756,33 +8756,85 @@ mod metadata_tests {
             ));
         }
         f.engine.retry_hello(Instant::now(), "v", 0);
-        for _ in 0..=GRANT_RETRIES {
+        for _ in 0..=HELLO_RETRIES {
             change_grant(&mut f);
         }
         assert!(f.engine.pending_hello.is_empty(), "retried without a bound");
         assert_eq!(f.engine.net.admission().pending_count(), 0);
     }
 
-    /// The same refusal from a remote replica, which arrives as its connection's close.
+    /// The same refusal from a remote replica, which arrives as its connection's close. Replies
+    /// that open no session do not renew the bound.
     #[test]
     fn a_remote_changed_grant_does_not_wait_for_the_timeout() {
-        for (why, again) in [("refused: grant_changed", true), ("refused: grant", false)] {
-            let mut f = Fixture::new(2);
-            let session = |f: &Fixture| match f.engine.targets["v"].sessions.get(&1) {
-                Some(Sess::Remote { key, .. }) => Some(*key),
-                _ => None,
-            };
-            f.engine.retry_hello(Instant::now(), "v", 1);
-            let mut key = session(&f).expect("no session to fl-b");
-            for turn in 1..=GRANT_RETRIES + 1 {
-                f.engine.handle(Input::Net(NetEvent::Lost {
-                    key,
-                    why: why.into(),
-                }));
-                let next = session(&f).expect("no session to fl-b");
-                assert_eq!(next != key, again && turn <= GRANT_RETRIES, "{why}, {turn}");
-                key = next;
+        for (why, again) in [
+            (format!("refused: {GRANT_CHANGED}"), true),
+            (format!("refused: {INITIAL_REOPEN}"), true),
+            ("refused: grant".into(), false),
+        ] {
+            for unknown_reply in [false, true] {
+                let mut f = Fixture::new(2);
+                let session = |f: &Fixture| match f.engine.targets["v"].sessions.get(&1) {
+                    Some(Sess::Remote { key, session, .. }) => (*key, *session),
+                    _ => panic!("no session to fl-b"),
+                };
+                f.engine.retry_hello(Instant::now(), "v", 1);
+                for turn in 1..=HELLO_RETRIES + 1 {
+                    let (key, id) = session(&f);
+                    if unknown_reply {
+                        let (uuid, generation, _) = f.engine.peer_stores["fl-b"].clone();
+                        let frame = Frame::FencedIdentity {
+                            req: u64::MAX,
+                            actual_device_uuid: uuid,
+                            actual_store_generation: generation,
+                            epoch: f.engine.targets["v"].sm.epoch(),
+                            session: id,
+                            uncertain: Default::default(),
+                        };
+                        f.engine.handle(Input::Net(NetEvent::Reply { key, frame }));
+                    }
+                    f.engine.handle(Input::Net(NetEvent::Lost {
+                        key,
+                        why: why.clone(),
+                    }));
+                    assert_eq!(
+                        session(&f).0 != key,
+                        again && turn <= HELLO_RETRIES,
+                        "{why}, {turn}"
+                    );
+                }
             }
+        }
+    }
+
+    /// What a remote replica answers when its grant's last step fails: only a changed membership
+    /// is named as such.
+    #[test]
+    fn a_replica_names_a_changed_grant_in_its_refusal() {
+        use flaminio_metaclient::Code;
+        for (code, reason) in [(Code::Aborted, GRANT_CHANGED), (Code::Unavailable, "grant")] {
+            let mut f = Fixture::new(1);
+            let (tx, rx) = channel::unbounded();
+            f.engine.handle(Input::Net(NetEvent::Opened {
+                conn: 7,
+                accepted: Box::new(opened_identity(
+                    "v",
+                    "fl-b",
+                    7,
+                    1,
+                    2 << 20,
+                    1 << 20,
+                    vec![0],
+                )),
+                replies: tx,
+            }));
+            fail_grant_finish(&mut f, code);
+            let replies: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert!(
+                matches!(&replies[..], [Reply::Close(why)] if why == reason),
+                "{code:?}: {} replies",
+                replies.len()
+            );
         }
     }
 

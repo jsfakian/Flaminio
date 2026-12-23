@@ -80,8 +80,10 @@ identity profiles refuse. After ordinary ISR removal the current target drives
 `ReplaceReplicaStore` and reconstructs the current chunk before join. Nodes delete the copies
 that moves and replacements release. Still open: a move or replacement whose destination store is
 lost again cannot be cancelled, and a store that is gone keeps its release slot (#13). Lab
-checks remain pending: shared VMs refuse #83 storage admission, and no physical
-store-replacement campaign has been run. #61 cloud policy and #45 recovery stages are not
+checks passed on the two physical servers, disk replacement under load included
+([report](issues/90/report.md)). With two volumes rebuilding at once under writes over 1 GbE, one
+copy timed out 4 times before it went on: copies in flight are bounded for each volume, not for
+each link. #61 cloud policy and #45 recovery stages are not
 part of this issue. The issue-local ADR stays Proposed.
 
 ## 1. Read performance

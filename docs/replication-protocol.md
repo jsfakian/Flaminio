@@ -116,9 +116,10 @@ selects the profile from the volume's first epoch.
   Hello; there is no in-place grant extension. `BeginResync` on a session opened before that
   change is refused.
 - **A Hello whose grant changed meanwhile** (`grant_changed`: the volume's membership moved while
-  the replica read the grant, which the target's own next change does) is sent again at once, at
-  most 4 times until a session opens. Any other refusal waits for the request timeout, which
-  fails the member.
+  the replica read the grant, which the target's own next change does) is sent again at once. So
+  is one that completed the node's initial copies (`initial_complete_reopen`). Both together are
+  sent again at most 4 times until a session opens. `Stale` deposes the target; any other refusal
+  waits for the request timeout, which fails the member.
 - **Before accepting a Hello reply**, the target validates the complete `FencedIdentity`
   report: the actual store UUID and generation match the session, sorted unique in-range chunk
   IDs, every captured required chunk present, bounded counts and checked ordered nonoverlapping

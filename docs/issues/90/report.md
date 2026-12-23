@@ -353,8 +353,24 @@ Security review: needs_fix (2 Medium, 1 Low, 1 Nit). All fixed:
 The first version of the fix left a removal whose answer was lost unknown to the target (cluster
 simulator, seed 18204): it now asks until it learns the outcome. 40,000 seeds pass.
 
-The reviewer's six sequences were run again on the fixed code. The fixes of this round have not been
-reviewed.
+The reviewer's six sequences were run again on the fixed code.
+
+### Round 10
+
+Reviewed `7963ee6..ce06785`: the round 9 fixes and the lab's LAB-1 fix. Code review: 1 Low, 3 Nits.
+Security review: needs_fix (2 Medium). Round 9's fixes were found complete. All fixed:
+
+- **S10-1 (Medium), C10-3:** any `Fenced` reply renewed the bound on a changed grant's retries, even one
+  the target then ignored. A faulty replica could stay in the ISR and block writes without end. Only a
+  session that opens ends the count now.
+- **S10-2 (Medium)** a refusal for a completed initial copy was retried without a bound: same effect. One
+  count covers both reasons.
+- **C10-1 (Low)** the reason a remote replica sends was not tested:
+  `a_replica_names_a_changed_grant_in_its_refusal`.
+- **C10-2, C10-4 (Nits)** a local refusal after the request timeout no longer skips the reconnect delay;
+  the protocol document names every refusal that is not left to the timeout.
+
+Three injected bugs (count ended by any reply, no reason sent, no bound) each fail a test.
 
 ## Lab run
 
@@ -382,7 +398,7 @@ chunks rebuilt so far left the ISR and rejoined. Data stayed correct. The Hello 
 (`grant_changed`); tests `a_changed_grant_is_asked_for_again_at_once` and
 `a_remote_changed_grant_does_not_wait_for_the_timeout`. With the fix the other disk was replaced the same
 way: 7 such refusals, no timeout after any of them, no rebuilt chunk dropped, 111 s against about 165 s.
-The fix has not been reviewed.
+The fix was reviewed in round 10.
 
 **Open:** with both volumes rebuilding at once under writes over 1 GbE, the copy of one timed out 4 times
 before its first chunk joined, then went on. Copies in flight are bounded for each volume, not for each
