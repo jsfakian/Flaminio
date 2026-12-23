@@ -328,6 +328,32 @@ writes; repetitions alternate A/B and compare each median share of raw. The arch
 binds the selected binary without changing HOME or versioned function logic. The campaign can
 take hours and reformat disks; run it only after explicit authorization and scratch-volume checks.
 
+### Block durability contract (#84)
+
+`make block-contracts NODE=<node> CONFIRM=yes` measures what NODE's kernel sees of a volume: a
+cacheless device without discard, no flush, FUA or discard issued to it, and the store's flush
+reaching the data disk ([procedure and result](issues/84/kernel-check.md)). NODE is `a`, `b`, or a
+physical node, with no volume attached and another data node alive. One run measures the buffer mode
+and queue count its node already runs with, so it takes two; on rhythm:
+
+```bash
+QUEUES=2 scripts/lab.sh phys node-up rhythm && make block-contracts NODE=rhythm CONFIRM=yes
+VOL=<run> make vol-delete                 # <run>: the id the check prints
+ZERO_COPY=1 QUEUES=2 scripts/lab.sh phys node-up rhythm && make block-contracts NODE=rhythm CONFIRM=yes
+VOL=<run> make vol-delete
+scripts/lab.sh phys node-up rhythm        # restore: the node with its default settings
+```
+
+- **The check changes** three things: it creates one 1 GiB RF2 volume `bc-…`, attaches it on NODE and
+  writes under 32 MiB to it. It deletes, detaches, restarts and formats nothing.
+- **The restore** is the command it prints. After an interrupted run it also prints what to check
+  and remove on NODE by hand; the next run refuses until both are done.
+- **`make vol-delete` finds the volume's nodes itself:** a volume on the physical nodes alone is
+  detached and deleted there, and no data VM's node is asked or started. It refuses, with nothing
+  deleted, while the node of one of them is not running.
+- Exit 0 is a pass, 1 a failure, 2 a refusal (nothing was changed), 3 unsupported. The result is
+  also in `.lab/block-contracts/<run>.json`.
+
 ### A third data node, and drains (step 6)
 
 ```bash
@@ -933,6 +959,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make node-fault` | lab | 5–10 min | verified writes through a replica restart; ISR restored; failover |
 | `make node-fault-both` | admitted physical deployment | two fault runs | both volume roles through replica restart and failover |
 | `make multi-vol` | admitted physical deployment | at least 10 min plus setup | distinct verified volumes, continuous overlapping completions, isolation on deposition |
+| `make block-contracts NODE=… CONFIRM=yes` | admitted node | about 2 min per run, two runs | the [block durability contract](#block-durability-contract-84) as the kernel sees it: limits, issued requests, discard refused, read back; leaves its volume for `make vol-delete` |
 | `make bench-ab A=REV B=REV` | admitted physical deployment | hours | pinned-build read/write shares of raw; reset-disk writes require explicit authorization |
 | `make partition-test` | lab | 3–5 min | the old target, cut off, serves no stale reads and loses no acknowledged write |
 | `make bench-pod` | lab | 10 min | reads from a pod with a Flaminio volume against the raw disk |

@@ -132,5 +132,10 @@ Approved with the recommended answer to each open question (see Settled at appro
   the run's own volume with `status VOLUME`, whose answer names the volume, its state and its device,
   instead of the plain `status`. A volume of another id attached on NODE still refuses the run: the
   data disk's trace must show the run's own flushes.
+- **`make vol-delete`, the check's restore, covers the physical nodes:** it knew the data VMs only,
+  whose nodes #83 refuses to start. It now takes the volume's nodes from its record, or from its
+  tombstone.
+- **No new store test:** `crash_consistency.rs` and `async_commit.rs` already show S2 and S6 (every
+  acknowledged write survives a power cut; a commit that did not land is never acknowledged).
 - **`classify_node_request` serves the read-only device too:** its handler first refuses every op but
   READ with EPERM, as before; the classifier decides the rest.

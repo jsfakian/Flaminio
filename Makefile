@@ -117,6 +117,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/node-scripts-test.sh
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
+	@bash scripts/tools/block-contracts-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
 	@bash scripts/tools/phys-node-test.sh
 	@bash scripts/tools/failover-policy-test.sh
@@ -309,6 +310,10 @@ node-fault-both: ## Run node-fault for VOL and VOL2 with roles swapped
 
 multi-vol: ## Two distinct verified volumes for at least 10 minutes, then depose one (VOL2=vol2)
 	$(LAB) multi-vol
+
+.PHONY: block-contracts
+block-contracts: ## The kernel's view of the block durability contract (#84), on a 1 GiB volume of its own (NODE=a|b|physical node, CONFIRM=yes); then VOL=<run> make vol-delete
+	NODE='$(or $(NODE),a)' CONFIRM='$(CONFIRM)' scripts/checks/block-contracts.sh
 
 .PHONY: data-node-up agent-disks drain-test
 data-node-up: ## fl-c, a third data node: VM, overlay, identities, build, disk claimed by the node agent, node

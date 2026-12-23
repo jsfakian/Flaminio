@@ -2590,13 +2590,47 @@ meta_failed() {
     die "$1: $2"
 }
 
-# detach_all VOLUME: detaches VOLUME on every data node, and prints those whose node is not
-# running.
-detach_all() {
-    local vol=$1 vm out rc
-    for vm in $(data_vms); do
+# volume_nodes VOLUME: where delete_volume deletes VOLUME. The data VMs; with replicas (or pending
+# deletions) on a physical node, the physical nodes too; with all of them there, only those: the
+# VMs' nodes, which #83 refuses to start, hold nothing of it.
+volume_nodes() {
+    local vol=$1 phys nodes node rc=0 on_vm=0 on_phys=0
+    phys=$(phys_members)
+    [[ -n $phys ]] || {
+        data_vms
+        return
+    }
+    meta_retry get "$vol" || rc=$?
+    ((rc != 255)) || lost "$VM_A"
+    if ((rc == 0)); then
+        nodes=$(jq -r "[.volume.chunks[] | $chunk_replica_nodes | .[]] | unique | .[]" <<<"$META_OUT") || die "reading $vol's replicas failed"
+    else
+        [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "get $vol" "$META_ERR"
         rc=0
-        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
+        meta_retry tombstones || rc=$?
+        ((rc != 255)) || lost "$VM_A"
+        ((rc == 0)) || meta_failed tombstones "$META_ERR"
+        nodes=$(jq -r --arg v "$vol" '[.tombstones // [] | .[] | select(.volume == $v) | .pending // [] | .[]] | unique | .[]' <<<"$META_OUT") ||
+            die "reading $vol's tombstone failed"
+    fi
+    for node in $nodes; do
+        if is_phys "$node"; then on_phys=1; else on_vm=1; fi
+    done
+    case $on_phys$on_vm in
+        10) echo "$phys" ;;
+        11) echo "$(data_vms) $phys" ;;
+        *) data_vms ;;
+    esac
+}
+
+# detach_all VOLUME [NODES]: detaches VOLUME on NODES (every data VM), and prints those whose node
+# is not running.
+detach_all() {
+    local vol=$1 nodes=${2:-} vm out rc
+    [[ -n $nodes ]] || nodes=$(data_vms)
+    for vm in $nodes; do
+        rc=0
+        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_member "$vm" "$SCRIPTS/guest/node.sh" detach </dev/null) || rc=$?
         case "$rc $out" in
             "0 detached" | "0 not attached") ;;
             "3 not running") echo "$vm" ;;
@@ -2629,7 +2663,7 @@ detached_everywhere() {
     done
 }
 
-# delete_volume VOLUME [FORMAT_NODE]: deletes VOLUME, then its replicas on every data node, and
+# delete_volume VOLUME [FORMAT_NODE]: deletes VOLUME, then its replicas on its nodes (volume_nodes), and
 # waits for its tombstone to go (docs/issues/14, S5). It never confirms a deletion: each data
 # node's IO sweep does, and an operator, through vol-confirm, for a node without a sweep
 # (fl-c). A stopped node is started first, so that its replicas are deleted too: FORMAT_NODE (the
@@ -2639,10 +2673,14 @@ detached_everywhere() {
 # connection (a campaign resumes), 1 on any other stop; RERUN is the command to run again after
 # a confirmation by hand.
 delete_volume() {
-    local vol=$1 format=${2:-} stopped vm out rc start pending="" node
+    local vol=$1 format=${2:-} nodes stopped vm out rc start pending="" node
     valid_id "$vol" || die "'$vol' is not a volume id"
+    nodes=$(volume_nodes "$vol") || return
     # Detached everywhere, before the metadata service forgets where it is attached.
-    stopped=$(detach_all "$vol") || return
+    stopped=$(detach_all "$vol" "$nodes") || return
+    for vm in $stopped; do
+        ! is_phys "$vm" || die "$vm: its node is not running, so $vol's replicas there cannot be deleted; nothing deleted. Start it (scripts/lab.sh phys node-up $vm), then run again: ${RERUN:-the interrupted command}"
+    done
     rc=0
     meta_retry delete "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
@@ -2666,9 +2704,9 @@ delete_volume() {
     ((rc != 255)) || lost "$VM_A"
     ((rc != 0)) || die "$vol exists again (created meanwhile): its replicas are left as they are"
     [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "get $vol" "$META_ERR"
-    for vm in $(data_vms); do
+    for vm in $nodes; do
         rc=0
-        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" delete) || rc=$?
+        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_member "$vm" "$SCRIPTS/guest/node.sh" delete </dev/null) || rc=$?
         ((rc != 255)) || lost "$vm"
         [[ $rc == 0 && $out =~ ^deleted\ [0-9]+$ ]] || die "deleting $vol's replicas on $vm: ${out:-exit $rc}"
         log "$vm: ${out#deleted } replicas of $vol deleted"
@@ -2686,7 +2724,7 @@ delete_volume() {
                 return 0
             }
             for node in $pending; do
-                [[ " $(vms_of all) " != *" $node "* ]] || continue
+                [[ " $(vms_of all) $(phys_members) " != *" $node "* ]] || continue
                 [[ $node == "$VM_C" ]] || die "$vol is pending for $node, which is not a data node with a sweep: no procedure applies"
                 die "$vol is pending for $node, which has no sweep: waiting cannot help. Its replicas there are deleted: confirm by hand, then run the interrupted command again:
     scripts/lab.sh vol-confirm $vol $node

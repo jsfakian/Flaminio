@@ -21,7 +21,7 @@ extract() {
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
         on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
 }
-for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed detach_all detached_everywhere delete_volume cmd_vol_confirm \
+for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed volume_nodes detach_all detached_everywhere delete_volume cmd_vol_confirm \
     delete_wbench write_volume write_start write_restore write_reset write_whole; do
     # shellcheck source=/dev/null
     source <(extract "$f")
@@ -362,6 +362,36 @@ said "the last listing of the tombstones failed: .*code = Unavailable"
 run "time-out after a lost connection: 255" 255 'record vol1 "[\"fl-a\"]"; printf "pending fl-a\nfail 255\n" >"$w/polls"; delete_volume vol1'
 run "an older flaminio-meta" 1 'record vol1 "[\"fl-a\"]"; echo unknown >"$w/polls"; delete_volume vol1'
 said "make meta-up"
+# Volumes on the physical nodes (#84): run_on_phys is the fake VMs' run_on_vm.
+run_on_phys() { run_on_vm "$@"; }
+mkdir -p "$LOCAL_STATE_DIR/phys/rhythm" "$LOCAL_STATE_DIR/phys/rhythm-backup"
+touch "$LOCAL_STATE_DIR/phys/rhythm/member" "$LOCAL_STATE_DIR/phys/rhythm-backup/member"
+run "on the physical nodes alone: no VM is asked" 0 \
+    'touch "$w/down/fl-a" "$w/down/fl-b"; echo vol1 >"$w/attached/rhythm"
+     record vol1 "[\"rhythm\",\"rhythm-backup\"]"; printf "pending rhythm\ngone\n" >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-" no
+for node in rhythm rhythm-backup; do
+    called "run_on_vm $node node.sh detach"
+    called "run_on_vm $node node.sh delete"
+done
+run "deleted already, pending on a physical node: finished there" 0 \
+    'touch "$w/down/fl-a"; echo vol1 >"$w/deleted"; printf "pending rhythm\ngone\n" >"$w/polls"; delete_volume vol1'
+called "run_on_vm rhythm node.sh delete"
+called "run_on_vm fl-" no
+run "on a VM and a physical node: both kinds" 0 \
+    'record vol1 "[\"fl-a\",\"rhythm\"]"; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm fl-a node.sh delete"
+called "run_on_vm rhythm node.sh delete"
+run "on VMs, with physical members: the VMs only" 0 'record vol1 "[\"fl-a\"]"; echo gone >"$w/polls"; delete_volume vol1'
+called "run_on_vm rhythm" no
+run "a physical node that is not running: nothing deleted" 1 \
+    'touch "$w/down/rhythm-backup"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'
+said "scripts/lab.sh phys node-up rhythm-backup"
+called "metactl delete" no
+called "cmd_node" no
+run "a record that cannot be read: nothing deleted" 1 'echo "not json" >"$w/meta/vol1"; delete_volume vol1'
+called "metactl delete|node.sh" no
+rm -r "$LOCAL_STATE_DIR/phys"
 # The harness never confirms.
 for c in $(seq 1 "$n"); do
     ! grep -qE "confirm" "$t/case.$c/calls" || {
