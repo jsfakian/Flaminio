@@ -460,6 +460,11 @@ async fn call_any(
     last
 }
 
+/// The largest page of a volume: the service sends no larger one (`identityPageBound` in
+/// meta/service), whatever the names and moves in it. A larger reply is refused before it is decoded:
+/// a decoded message can hold more memory than its own encoding shows.
+pub const VOLUME_PAGE_BYTES: usize = 393_216;
+
 async fn unary<Req, Resp>(
     ch: Channel,
     method: &'static str,
@@ -469,8 +474,22 @@ where
     Req: prost::Message + Send + Sync + 'static,
     Resp: prost::Message + Default + Send + Sync + 'static,
 {
+    unary_within(ch, method, req, 4 << 20).await
+}
+
+/// `unary`, with a reply of at most `max_reply` bytes.
+async fn unary_within<Req, Resp>(
+    ch: Channel,
+    method: &'static str,
+    req: Req,
+    max_reply: usize,
+) -> Result<Resp, tonic::Status>
+where
+    Req: prost::Message + Send + Sync + 'static,
+    Resp: prost::Message + Default + Send + Sync + 'static,
+{
     let mut grpc = tonic::client::Grpc::new(ch)
-        .max_decoding_message_size(4 << 20)
+        .max_decoding_message_size(max_reply)
         .max_encoding_message_size(4 << 20);
     grpc.ready()
         .await
@@ -507,9 +526,11 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
         Call::CompleteInitialReplicas(r) => unary(ch, "CompleteInitialReplicas", r)
             .await
             .map(Answer::CompleteInitialReplicas),
-        Call::ReadIdentityVolumePage(r) => unary(ch, "ReadIdentityVolumePage", r)
-            .await
-            .map(Answer::ReadIdentityVolumePage),
+        Call::ReadIdentityVolumePage(r) => {
+            unary_within(ch, "ReadIdentityVolumePage", r, VOLUME_PAGE_BYTES)
+                .await
+                .map(Answer::ReadIdentityVolumePage)
+        }
         Call::AttachIdentityVolume(r) => unary(ch, "AttachIdentityVolume", r)
             .await
             .map(Answer::AttachIdentityVolume),
@@ -550,7 +571,7 @@ pub fn grant_page_encoded_len(page: &pb::ReadReplicaGrantPageResponse) -> usize 
     prost::Message::encoded_len(page)
 }
 
-/// Encoded size of one page of a volume, used to enforce the service's cap.
+/// Encoded size of one page of a volume, used to enforce [`VOLUME_PAGE_BYTES`].
 pub fn volume_page_encoded_len(page: &pb::ReadIdentityVolumePageResponse) -> usize {
     prost::Message::encoded_len(page)
 }

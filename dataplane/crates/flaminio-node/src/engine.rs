@@ -985,9 +985,9 @@ fn volume_lid(v: &pb::Volume) -> [u8; 16] {
 
 /// The rows of each page of a volume but its last: what is asked for, and what the service sends.
 const PAGE_ROWS: usize = 128;
-/// The service sends no larger page (`identityPageBound` in meta/service), whatever the names and
-/// moves in it. A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too.
-const PAGE_BYTES: usize = 393_216;
+/// A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too. The client
+/// refuses a larger reply already.
+const PAGE_BYTES: usize = flaminio_metaclient::VOLUME_PAGE_BYTES;
 
 fn page_request(
     volume: &str,

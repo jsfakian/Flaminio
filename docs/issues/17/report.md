@@ -1231,3 +1231,9 @@ Built in the units of [units.md](units.md). Reviews are of these parts, each cov
 - **Security and correctness:** 1 Low, the same in both, fixed. R4-C1 = R4-S1: a page's rows were checked before they
   were kept, its header was not. Also fixed, from outside the range: a log line for each invalid id of a listing.
   Every other finding is closed.
+
+### Review round 5 (`a3d0b02d`..`019822e1`)
+
+- **Correctness:** clear. **Security:** round 4's is closed; 1 Low, fixed. R5-S1: a page's size was checked once it was
+  decoded, and a field sent twice leaves memory that its own encoding does not show. The client now refuses such a
+  reply by its size as sent.

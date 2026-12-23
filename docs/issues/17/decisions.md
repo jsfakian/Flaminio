@@ -825,7 +825,8 @@ design's mechanics name code that changed since, these win over its text:
 14. **The `Maintainer`'s bookkeeping** (unit 3). A volume has one read in flight, a running
    one included. A `Get` or a start without an answer is given up after 10 s, a read in pages 10 s after its last
    page; one that fails frees its place at once (item 24). A page that is not the last has 128 rows, as the service
-   sends them, and no page is larger than the service's own bound, for attaches and refreshes too. A start that
+   sends them, and a page larger than the service's own bound is refused before it is decoded, for attaches and
+   refreshes too. A start that
    failed or was never answered, and whose epoch a later listing shows, is ended at that epoch and backs off (S11).
    A drain's new ask in between cannot be told from it, and is ended once at most: the drain asks again. An end is
    sent again while a listing still shows the ended epoch, for every end but a deposition or a deleted volume; a
