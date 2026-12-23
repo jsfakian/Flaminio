@@ -26,8 +26,8 @@ const (
 	grantPageRows     = 256
 	grantPageBytes    = 136 << 10
 	grantOpenMaxBytes = 512 << 10
-	// grantRangeBytes bounds one range read of a page's chunks.
-	grantRangeBytes = 1 << 20
+	// grantRangeRows bounds one range read of a page's chunks: 2 MiB of the largest records.
+	grantRangeRows = 256
 )
 
 type grantRecord struct {
@@ -351,40 +351,35 @@ func (s *Service) ReadReplicaGrantPage(ctx context.Context, r *metav1.ReadReplic
 }
 
 // grantChunks returns the records of the sorted chunks in want at the snapshot, by key; a chunk
-// without one is absent. Chunks close together are read as a range: one request each would keep
-// a session of a large volume from opening before its request timeout.
+// without one is absent. It reads windows of neighbouring chunks, of which a node holds only
+// some: a request for each chunk would keep a session of a large volume from opening before its
+// request timeout.
 func (s *Service) grantChunks(ctx context.Context, snap kv.Snapshot, volume string, want []uint32) (map[string]kv.Entry, error) {
 	out := make(map[string]kv.Entry, len(want))
-	if len(want) == 0 {
-		return out, nil
-	}
-	first, last := want[0], want[len(want)-1]
-	if span := int(last-first) + 1; span <= 2*len(want) {
-		after, end := "", chunkKey(volume, last)
+	for len(want) > 0 {
+		first := want[0]
+		after := ""
 		if first > 0 {
 			after = chunkKey(volume, first-1)
 		}
-		for {
-			page, next, complete, err := s.kv.ListPage(ctx, snap, chunkPrefix(volume), after, span, grantRangeBytes)
-			if err != nil {
-				return nil, err
-			}
-			for _, e := range page {
-				out[e.Key] = e
-			}
-			if complete || len(page) == 0 || next >= end {
-				return out, nil
-			}
-			after = next
-		}
-	}
-	for _, idx := range want {
-		e, ok, err := s.kv.GetAt(ctx, snap, chunkKey(volume, idx))
+		limit := min(int(want[len(want)-1]-first)+1, grantRangeRows)
+		page, _, complete, err := s.kv.ListPage(ctx, snap, chunkPrefix(volume), after, limit, 0)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			out[e.Key] = e
+		read := make(map[string]kv.Entry, len(page))
+		for _, e := range page {
+			read[e.Key] = e
+		}
+		// Every chunk up to the last record read is settled: read, or absent.
+		for len(want) > 0 && (complete || len(page) > 0 && chunkKey(volume, want[0]) <= page[len(page)-1].Key) {
+			if e, ok := read[chunkKey(volume, want[0])]; ok {
+				out[e.Key] = e
+			}
+			want = want[1:]
+		}
+		if len(page) == 0 && !complete {
+			return nil, fmt.Errorf("empty snapshot page of volume %q", volume)
 		}
 	}
 	return out, nil

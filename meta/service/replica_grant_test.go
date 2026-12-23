@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -463,16 +464,18 @@ func TestExpiredReplicaGrant(t *testing.T) {
 	})
 }
 
-// readsKV counts snapshot reads, and stops the first range read until it is released.
+// readsKV counts range reads at a snapshot, refuses single ones of chunks, and stops the first range read until it is released.
 type readsKV struct {
 	kv.KV
-	gets, lists atomic.Int64
-	entered     chan struct{}
-	release     chan struct{}
+	lists   atomic.Int64
+	entered chan struct{}
+	release chan struct{}
 }
 
 func (k *readsKV) GetAt(ctx context.Context, snap kv.Snapshot, key string) (kv.Entry, bool, error) {
-	k.gets.Add(1)
+	if strings.HasPrefix(key, prefix+"chunks/") {
+		return kv.Entry{}, false, fmt.Errorf("single read of %s", key)
+	}
 	return k.KV.GetAt(ctx, snap, key)
 }
 
@@ -484,28 +487,21 @@ func (k *readsKV) ListPage(ctx context.Context, snap kv.Snapshot, prefix, after 
 	return k.KV.ListPage(ctx, snap, prefix, after, limit, maxBytes)
 }
 
-// A grant's chunks are read as ranges where they lie close together, at the snapshot, and a
-// chunk without a record is absent.
-func TestGrantChunksAreReadInRanges(t *testing.T) {
+// A grant's chunks are read in windows at the snapshot, few even when the node holds a small
+// part of the volume, and a chunk without a record is absent.
+func TestGrantChunksAreReadInWindows(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
+		const chunks = 1200
 		var ops []kv.Op
-		put := func(volume string, i uint32, size int) {
-			ops = append(ops, kv.Op{Key: chunkKey(volume, i), Value: bytes.Repeat([]byte{byte(i)}, size)})
-		}
-		for i := range uint32(20) {
+		for i := range uint32(chunks) {
 			if i != 7 {
-				put("v", i, 100)
+				ops = append(ops, kv.Op{Key: chunkKey("v", i), Value: fmt.Appendf(nil, "v %d", i)})
 			}
 		}
-		put("v", 10000, 100)
-		put("v1", 0, 100)
-		// Three values of which two exceed one range read.
-		for i := range uint32(3) {
-			put("big", i, grantRangeBytes*2/5)
-		}
-		for _, op := range ops {
-			if ok, err := store.Txn(ctx, nil, []kv.Op{op}); err != nil || !ok {
+		ops = append(ops, kv.Op{Key: chunkKey("v1", 0), Value: []byte("v1 0")}, kv.Op{Key: chunkKey("v", 60000), Value: []byte("v 60000")})
+		for batch := range slices.Chunk(ops, 64) {
+			if ok, err := store.Txn(ctx, nil, batch); err != nil || !ok {
 				t.Fatal(ok, err)
 			}
 		}
@@ -516,51 +512,49 @@ func TestGrantChunksAreReadInRanges(t *testing.T) {
 		if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: chunkKey("v", 3), Value: []byte("later")}}); err != nil || !ok {
 			t.Fatal(ok, err)
 		}
-		all := make([]uint32, 20)
-		for i := range all {
-			all[i] = uint32(i)
+		every := func(step, from, to uint32) (out []uint32) {
+			for i := from; i < to; i += step {
+				out = append(out, i)
+			}
+			return out
 		}
+		reads := &readsKV{KV: store}
+		s, _ := keyedService(t, reads)
 		for name, c := range map[string]struct {
-			volume      string
-			want        []uint32
-			missing     int
-			gets, lists int64
+			want  []uint32
+			lists int64
 		}{
-			"none":            {"v", nil, 0, 0, 0},
-			"whole":           {"v", all, 1, 0, 1},
-			"later page":      {"v", all[8:], 0, 0, 1},
-			"every other one": {"v", []uint32{2, 4, 6, 8}, 0, 0, 1},
-			"far apart":       {"v", []uint32{0, 9, 10000}, 0, 3, 0},
-			"large records":   {"big", []uint32{0, 1, 2}, 0, 0, 2},
+			"none":             {nil, 0},
+			"one":              {[]uint32{5}, 1},
+			"a whole page":     {every(1, 0, 256), 1},
+			"a later page":     {every(1, 256, 512), 1},
+			"every fourth":     {every(4, 0, 1024), 4},
+			"far apart":        {[]uint32{0, 9, 60000}, 2},
+			"past the end":     {[]uint32{chunks - 1, chunks, chunks + 5}, 1},
+			"after every one":  {[]uint32{60000, 60001}, 1},
+			"only absent ones": {[]uint32{7}, 1},
 		} {
-			reads := &readsKV{KV: store}
-			s, _ := keyedService(t, reads)
-			reads.gets.Store(0)
 			reads.lists.Store(0)
-			got, err := s.grantChunks(ctx, snap, c.volume, c.want)
+			got, err := s.grantChunks(ctx, snap, "v", c.want)
 			if err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
-			if gets, lists := reads.gets.Load(), reads.lists.Load(); gets != c.gets || lists != c.lists {
-				t.Errorf("%s: %d single and %d range reads", name, gets, lists)
+			if lists := reads.lists.Load(); lists != c.lists {
+				t.Errorf("%s: %d range reads, want %d", name, lists, c.lists)
 			}
-			found := 0
 			for _, i := range c.want {
-				e, ok := got[chunkKey(c.volume, i)]
-				if ok {
-					found++
-					if len(e.Value) < 100 || e.Value[0] != byte(i) {
-						t.Errorf("%s: chunk %d is not the snapshot's", name, i)
-					}
+				e, ok := got[chunkKey("v", i)]
+				exists := i < chunks && i != 7 || i == 60000
+				if ok != exists || ok && string(e.Value) != fmt.Sprintf("v %d", i) {
+					t.Errorf("%s: chunk %d: %v %q", name, i, ok, e.Value)
 				}
 			}
-			if found != len(c.want)-c.missing {
-				t.Errorf("%s: %d of %d chunks", name, found, len(c.want))
+			if len(got) > len(c.want) {
+				t.Errorf("%s: %d records for %d chunks", name, len(got), len(c.want))
 			}
 		}
 		store.EndSnapshot(ctx, snap.Handle)
-		s, _ := keyedService(t, store)
-		if _, err := s.grantChunks(ctx, snap, "v", all); err == nil {
+		if _, err := s.grantChunks(ctx, snap, "v", []uint32{0}); err == nil {
 			t.Error("read a snapshot that ended")
 		}
 	})
@@ -577,18 +571,21 @@ func TestAGrantPageReadBlocksNoOtherGrant(t *testing.T) {
 		page <- err
 	}()
 	<-reads.entered
-	other := make(chan struct{})
+	free := openGrant(t, s, token, vol, "b", []uint32{0})
+	other := make(chan error, 1)
 	go func() {
-		defer close(other)
-		finishGrant(t, s, "b", openGrant(t, s, token, vol, "b", []uint32{0}))
+		_, err := s.ReadReplicaGrantPage(identityIO("b"), &metav1.ReadReplicaGrantPageRequest{Grant: free.Grant})
+		other <- err
 	}()
 	select {
-	case <-other:
+	case err := <-other:
+		if err != nil {
+			t.Error(err)
+		}
 	case <-time.After(20 * time.Second):
 		t.Error("another grant waited for a page read")
 	}
 	close(reads.release)
-	<-other
 	if err := <-page; err != nil {
 		t.Fatal(err)
 	}

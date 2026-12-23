@@ -400,7 +400,7 @@ Low, 1 Nit. All fixed:
   grant back once the session is open.
 - **C12-2 (Medium)** a grant page was read one record at a time under the lock of all grants. By the
   reviewer's estimate, sessions of a volume of a few thousand chunks would never open within the request
-  timeout. A page is now one range read, outside that lock.
+  timeout. It is now a few range reads, outside that lock.
 - **S12-1 (Low)** the target asked members to settle chunks whose first copies were still pending. They
   drop that request, so a late refresh failed a healthy member of a new volume.
 - **C12-3, C12-4 (Low), S12-2 (Nit)** the engine tests' model pages grants as the service does, the
@@ -408,9 +408,20 @@ Low, 1 Nit. All fixed:
   tested to change nothing.
 
 Tests: `a_chunk_with_initial_copies_pending_is_not_settled`, `a_refused_completion_changes_no_chunk`,
-`TestGrantChunksAreReadInRanges`, `TestAGrantPageReadBlocksNoOtherGrant`. Three injected bugs (settle
+`TestGrantChunksAreReadInWindows`, `TestAGrantPageReadBlocksNoOtherGrant`. Three injected bugs (settle
 while pending, a completion that is not atomic, a grant kept) each fail a test. The time to open a large
 volume against etcd over a network has not been measured.
+
+### Round 13
+
+Reviewed `b0f856c..5b29d22`. Security review: clear; S13-1 (Nit: page reads in progress are not counted
+against the grant limits, which gives a caller nothing `GetVolume` does not) is left. Code review:
+1 Medium, 2 Nits, fixed:
+
+- **C13-1 (Medium)** a page was read as a range only where the node holds at least half of the volume's
+  chunks: with four nodes or more it was still one request per chunk. It is now read in windows of 256
+  chunks, whatever the node holds.
+- **C13-2, C13-3 (Nits)** the bound of one range read, and a test that failed outside its goroutine.
 
 ## Lab run
 
@@ -514,3 +525,9 @@ missing from the design's lab section, the retry decision) is corrected. Added s
 `enrollment_observes_the_opened_store` (`make meta-interop`), `TestRacingActivations`, and a version 3
 token body shared by the Go and Rust tests; each fails when its code is broken. A move destination's full copy has a unit test only, and `flaminio-meta stores`
 does not show a quarantined pending deletion.
+
+### Re-run after round 12
+
+Checked `dde0dec..5b29d22`: **PASS**. S1 to S9 and every design row the delta touches pass; the lab
+campaign has run. No contract drift. Limits of the lab evidence: it ran at `9c815e4`, and only the LAB-1
+fix was run there again. Batched completion and the fixes of rounds 10 to 13 have not run in the lab.

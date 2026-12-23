@@ -180,7 +180,7 @@ rows and≤136KiB. Validate the bounded request **before** allocating a snapshot
 Open captures header/node/gate/mode at its snapshot and requires ACTIVE. An empty chunk vector
 requires an explicit exact-ref retained fence-holder assignment; it is not a general cleanup
 permission for any token holder. Each page reads only
-requested chunk IDs at that snapshot (as a range where they lie close together), validates the complete assignment/role/operation and
+requested chunk IDs at that snapshot (in windows of neighbouring chunks), validates the complete assignment/role/operation and
 stores compact rows. Cursor is the exact next row offset from the private server record, not
 authentication by itself. Retry of the immediately previous cursor returns the byte-identical
 cached page; cursor jumps, mixed IDs/callers or changed digest abort. Partial pages cannot be
