@@ -145,7 +145,7 @@ logged() {
     fi
 }
 
-meta_flags='^--server 10\.77\.0\.1:7400 --cert /etc/flaminio/pki/agent\.crt --key /etc/flaminio/pki/agent\.key --ca /etc/flaminio/pki/ca\.crt'
+meta_flags='^--server 10\.77\.0\.1:7400 --cert /etc/flaminio/pki/io\.crt --key /etc/flaminio/pki/io\.key --ca /etc/flaminio/pki/ca\.crt'
 
 # node.sh detach and delete: one line on stdout, distinct exits.
 fresh && echo "ok detached v" >"$s/answers" && guest node.sh detach && want "detach" 0 detached
@@ -178,8 +178,8 @@ fresh && installed k3s-agent inactive "" && guest confirm.sh check && want "chec
 fresh && echo '{}' >"$s/tombstones" && echo 4343 >"$s/pgrep.flaminio-csi" && guest confirm.sh check &&
     want "check, not listed (before the sweep checks)" 0 "not listed"
 fresh && echo 1 >"$s/tombstones.rc" && guest confirm.sh check && want "check, the listing fails" 1 ""
-fresh && echo 4343 >"$s/pgrep.flaminio-csi" && guest confirm.sh check && want "check, a CSI plugin" 1 ""
-fresh && echo 4343 >"$s/pgrep.flaminio-agent" && guest confirm.sh check && want "check, an agent" 1 ""
+fresh && echo 4343 >"$s/pgrep.flaminio-csi" && guest confirm.sh check && want "check, a CSI plugin" 0 listed
+fresh && echo 4343 >"$s/pgrep.flaminio-agent" && guest confirm.sh check && want "check, an agent" 0 listed
 fresh && installed k3s active enabled && guest confirm.sh check && want "check, k3s active" 1 ""
 fresh && installed k3s-agent failed disabled && guest confirm.sh check && want "check, k3s-agent failed" 1 ""
 fresh && installed k3s-agent inactive enabled && guest confirm.sh check && want "check, k3s-agent enabled" 1 ""
@@ -230,11 +230,14 @@ fresh && echo "ok 0 replicas deleted" >"$s/answers" && echo '{}' >"$s/confirmed"
     want "confirm, confirmed by another caller" 1 ""
 fresh && guest confirm.sh && want "no step" 1 ""
 fresh && echo "not json" >"$s/tombstones" && guest confirm.sh check && want "check, an unreadable listing" 1 ""
-# A sweep that starts between check and confirm refuses the confirmation.
+# CSI and the agent are not sweepers; a Kubernetes unit that starts between check and confirm refuses.
 fresh && echo "ok 0 replicas deleted" >"$s/answers" && echo 4343 >"$s/pgrep.flaminio-csi" && guest confirm.sh confirm &&
-    want "confirm, a CSI plugin since the check" 1 ""
-logged "confirm, a CSI plugin since the check" meta.log confirm no
-logged "confirm, a CSI plugin since the check" socket.log . no
+    want "confirm, a CSI plugin since the check" 0 '{"volume":"v","nodes":["fl-a","fl-c"],"pending":["fl-a"]}'
+logged "confirm, a CSI plugin since the check" meta.log confirm
+fresh && echo "ok 0 replicas deleted" >"$s/answers" && installed kubelet active enabled && guest confirm.sh confirm &&
+    want "confirm, kubelet active since the check" 1 ""
+logged "confirm, kubelet active since the check" meta.log confirm no
+logged "confirm, kubelet active since the check" socket.log . no
 fresh && echo "ok 0 replicas deleted" >"$s/answers" && installed k3s-agent inactive enabled && guest confirm.sh confirm &&
     want "confirm, k3s-agent enabled since the check" 1 ""
 logged "confirm, k3s-agent enabled since the check" meta.log confirm no

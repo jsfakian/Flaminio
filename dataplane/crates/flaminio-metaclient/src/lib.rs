@@ -11,9 +11,12 @@ pub mod pb;
 /// The status code of a failed call, for callers that build or match [`Answer::Failed`].
 pub use tonic::Code;
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
@@ -31,6 +34,13 @@ pub struct Config {
     pub timeout: Duration,
 }
 
+/// Control-class queue depth. Heartbeats, registration, ISR and initial completion share it.
+pub const CONTROL_QUEUE: usize = 128;
+/// Bootstrap-class queue depth. Grant open/page/finish/cancel share it.
+pub const BOOTSTRAP_QUEUE: usize = 128;
+/// One metadata RPC, including endpoint attempts, stays within this bound.
+pub const RPC_BUDGET: Duration = Duration::from_secs(6);
+
 /// A call to the metadata service.
 #[derive(Debug, Clone)]
 pub enum Call {
@@ -39,9 +49,62 @@ pub enum Call {
     RegisterNode(pb::RegisterNodeRequest),
     NodeHeartbeat(pb::NodeHeartbeatRequest),
     ListNodes(pb::ListNodesRequest),
+    OpenReplicaGrant(pb::OpenReplicaGrantRequest),
+    ReadReplicaGrantPage(pb::ReadReplicaGrantPageRequest),
+    FinishReplicaGrant(pb::FinishReplicaGrantRequest),
+    CancelReplicaGrant(pb::CancelReplicaGrantRequest),
+    CompleteInitialReplicas(pb::CompleteInitialReplicasRequest),
+    ReadIdentityVolumePage(pb::ReadIdentityVolumePageRequest),
+    AttachIdentityVolume(pb::AttachIdentityVolumeRequest),
+    ObserveEnrollmentStore(pb::ObserveEnrollmentStoreRequest),
+    ListTombstones(pb::ListTombstonesRequest),
+    ConfirmDeletion(pb::ConfirmDeletionRequest),
+    ListReleases(pb::ListReleasesRequest),
+    ConfirmRelease(pb::ConfirmReleaseRequest),
+    ReplaceReplicaStore(pb::ReplaceReplicaStoreRequest),
+}
+
+impl Call {
+    /// Grant paging is bootstrap work; completion and ordinary metadata stay control.
+    pub fn bootstrap(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenReplicaGrant(_)
+                | Self::ReadReplicaGrantPage(_)
+                | Self::FinishReplicaGrant(_)
+                | Self::CancelReplicaGrant(_)
+        )
+    }
+
+    /// Whose work the call is, for taking turns: its volume or grant, or the node's own.
+    fn lane(&self) -> &[u8] {
+        match self {
+            Self::GetVolume(r) => r.id.as_bytes(),
+            Self::ChangeIsr(r) => r.volume.as_bytes(),
+            Self::OpenReplicaGrant(r) => r.volume.as_bytes(),
+            Self::ReadReplicaGrantPage(r) => &r.grant,
+            Self::FinishReplicaGrant(r) => &r.grant,
+            Self::CancelReplicaGrant(r) => &r.grant,
+            Self::CompleteInitialReplicas(r) => r.volume.as_bytes(),
+            Self::ReadIdentityVolumePage(r) => r.volume.as_bytes(),
+            Self::AttachIdentityVolume(r) => r.volume.as_bytes(),
+            Self::ConfirmDeletion(r) => r.volume.as_bytes(),
+            Self::ConfirmRelease(r) => r.volume.as_bytes(),
+            Self::ReplaceReplicaStore(r) => r.volume.as_bytes(),
+            Self::RegisterNode(_)
+            | Self::NodeHeartbeat(_)
+            | Self::ListNodes(_)
+            | Self::ObserveEnrollmentStore(_)
+            | Self::ListTombstones(_)
+            | Self::ListReleases(_) => &[],
+        }
+    }
 }
 
 /// The answer to a call.
+///
+/// Identity fields enlarge `Volume`; boxing would change every existing caller.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Answer {
     GetVolume(pb::GetVolumeResponse),
@@ -49,6 +112,19 @@ pub enum Answer {
     RegisterNode(pb::RegisterNodeResponse),
     NodeHeartbeat(pb::NodeHeartbeatResponse),
     ListNodes(pb::ListNodesResponse),
+    OpenReplicaGrant(pb::OpenReplicaGrantResponse),
+    ReadReplicaGrantPage(pb::ReadReplicaGrantPageResponse),
+    FinishReplicaGrant(pb::FinishReplicaGrantResponse),
+    CancelReplicaGrant(pb::CancelReplicaGrantResponse),
+    CompleteInitialReplicas(pb::CompleteInitialReplicasResponse),
+    ReadIdentityVolumePage(pb::ReadIdentityVolumePageResponse),
+    AttachIdentityVolume(pb::AttachIdentityVolumeResponse),
+    ObserveEnrollmentStore(pb::ObserveEnrollmentStoreResponse),
+    ListTombstones(pb::ListTombstonesResponse),
+    ConfirmDeletion(pb::ConfirmDeletionResponse),
+    ListReleases(pb::ListReleasesResponse),
+    ConfirmRelease(pb::ConfirmReleaseResponse),
+    ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse),
     /// The service refused the call, or no endpoint answered.
     Failed {
         code: tonic::Code,
@@ -66,18 +142,120 @@ pub enum ClientError {
     Thread(#[from] std::io::Error),
 }
 
-/// A running client. Dropping it stops its thread once queued calls are done.
+const CONTROL_WORKERS: usize = 4;
+const BOOTSTRAP_WORKERS: usize = 2;
+const MAX_ENDPOINT_ATTEMPTS: usize = 2;
+const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(200)];
+
+/// How often a worker with nothing queued delivers Busy answers and checks its admission again:
+/// one that waited for a call would hold both until the next one.
+const IDLE_CHECK: Duration = Duration::from_millis(50);
+
+/// Why a queue gave no call.
+enum Empty {
+    Idle,
+    Closed,
+}
+
+/// Queued calls. Lanes take turns, so one volume's calls do not hold up another's; a lane's
+/// own calls keep their order.
+#[derive(Default)]
+struct Lanes {
+    lanes: VecDeque<VecDeque<(u64, Call)>>,
+    len: usize,
+}
+
+impl Lanes {
+    fn push(&mut self, item: (u64, Call)) {
+        self.len += 1;
+        let lane = (self.lanes.iter_mut()).find(|l| l[0].1.lane() == item.1.lane());
+        match lane {
+            Some(lane) => lane.push_back(item),
+            None => self.lanes.push_back(VecDeque::from([item])),
+        }
+    }
+
+    fn pop(&mut self) -> Option<(u64, Call)> {
+        let mut lane = self.lanes.pop_front()?;
+        let item = lane.pop_front()?;
+        self.len -= 1;
+        if !lane.is_empty() {
+            self.lanes.push_back(lane);
+        }
+        Some(item)
+    }
+}
+
+struct ClassQueue {
+    items: Mutex<Lanes>,
+    cv: Condvar,
+    cap: usize,
+    closed: AtomicBool,
+}
+
+impl ClassQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            items: Mutex::new(Lanes::default()),
+            cv: Condvar::new(),
+            cap,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn try_push(&self, item: (u64, Call)) -> bool {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) || items.len >= self.cap {
+            return false;
+        }
+        items.push(item);
+        self.cv.notify_one();
+        true
+    }
+
+    /// The next call, or `Idle` after `IDLE_CHECK` without one.
+    fn pop(&self) -> Result<(u64, Call), Empty> {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if items.len == 0 && !self.closed.load(Ordering::Acquire) {
+            (items, _) = self
+                .cv
+                .wait_timeout(items, IDLE_CHECK)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        match items.pop() {
+            Some(item) => Ok(item),
+            None if self.closed.load(Ordering::Acquire) => Err(Empty::Closed),
+            None => Err(Empty::Idle),
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
+/// A running client. Dropping it stops its workers once queued calls are done.
 pub struct MetaClient {
-    tx: mpsc::Sender<(u64, Call)>,
+    control: Arc<ClassQueue>,
+    bootstrap: Arc<ClassQueue>,
+    busy: mpsc::Sender<(u64, Answer)>,
+}
+
+impl Drop for MetaClient {
+    fn drop(&mut self) {
+        self.control.close();
+        self.bootstrap.close();
+    }
 }
 
 const SERVICE: &str = "/flaminio.meta.v1.MetadataService/";
 
 impl MetaClient {
-    /// Starts the client thread. `on_answer(id, answer)` runs on that thread for each call.
+    /// Starts the client workers. `on_answer(id, answer)` may run on any worker thread.
     pub fn spawn(
         cfg: Config,
-        on_answer: impl Fn(u64, Answer) + Send + 'static,
+        on_answer: impl Fn(u64, Answer) + Send + Sync + 'static,
     ) -> Result<Self, ClientError> {
         Self::spawn_guarded(cfg, on_answer, || true)
     }
@@ -87,8 +265,8 @@ impl MetaClient {
     /// this gate cannot undo it and must never infer a new epoch from cancellation.
     pub fn spawn_guarded(
         cfg: Config,
-        on_answer: impl Fn(u64, Answer) + Send + 'static,
-        mut admit: impl FnMut() -> bool + Send + 'static,
+        on_answer: impl Fn(u64, Answer) + Send + Sync + 'static,
+        admit: impl FnMut() -> bool + Send + 'static,
     ) -> Result<Self, ClientError> {
         if cfg.endpoints.is_empty() {
             return Err(ClientError::NoEndpoints);
@@ -96,7 +274,7 @@ impl MetaClient {
         let tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
             .identity(Identity::from_pem(&cfg.cert_pem, &cfg.key_pem));
-        let mut channels = Vec::new();
+        let mut endpoints = Vec::new();
         for e in &cfg.endpoints {
             let host = e.rsplit_once(':').map_or(e.as_str(), |(h, _)| h);
             let ep = Endpoint::from_shared(format!("https://{e}"))
@@ -104,52 +282,105 @@ impl MetaClient {
                 .map_err(|err| ClientError::Endpoint(e.clone(), err.to_string()))?
                 .timeout(cfg.timeout)
                 .connect_timeout(cfg.timeout);
-            channels.push(ep);
+            endpoints.push(ep);
         }
-        let (tx, rx) = mpsc::channel::<(u64, Call)>();
-        thread::Builder::new()
-            .name("flaminio-meta".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                // Lazy connections: one per endpoint, kept for the client's life.
-                let chans: Vec<Channel> =
-                    rt.block_on(async { channels.into_iter().map(|e| e.connect_lazy()).collect() });
-                let mut preferred = 0;
-                while let Ok((id, call)) = rx.recv() {
-                    if !admit() {
-                        break;
-                    }
-                    let answer = rt.block_on(call_any(
-                        &chans,
-                        &mut preferred,
-                        cfg.timeout,
-                        call,
-                        &mut admit,
-                    ));
-                    if !admit() {
-                        break;
-                    }
-                    on_answer(id, answer);
-                }
-            })?;
-        Ok(Self { tx })
+        let endpoints = Arc::new(endpoints);
+        let control = Arc::new(ClassQueue::new(CONTROL_QUEUE));
+        let bootstrap = Arc::new(ClassQueue::new(BOOTSTRAP_QUEUE));
+        let (busy, busy_rx) = mpsc::channel::<(u64, Answer)>();
+        let busy_rx = Arc::new(Mutex::new(busy_rx));
+        let on_answer = Arc::new(on_answer);
+        let admit = Arc::new(Mutex::new(admit));
+        let preferred = Arc::new(AtomicUsize::new(0));
+        let timeout = cfg.timeout;
+        for (class, workers, queue) in [
+            ("control", CONTROL_WORKERS, control.clone()),
+            ("bootstrap", BOOTSTRAP_WORKERS, bootstrap.clone()),
+        ] {
+            for i in 0..workers {
+                let queue = queue.clone();
+                let busy_rx = busy_rx.clone();
+                let on_answer = on_answer.clone();
+                let admit = admit.clone();
+                let preferred = preferred.clone();
+                let endpoints = endpoints.clone();
+                thread::Builder::new()
+                    .name(format!("flaminio-meta-{class}-{i}"))
+                    .spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("tokio runtime");
+                        // Lazy connections belong to this worker's runtime, as the
+                        // original single worker created them on its own runtime.
+                        let chans: Vec<Channel> = rt.block_on(async {
+                            endpoints.iter().map(|e| e.connect_lazy()).collect()
+                        });
+                        loop {
+                            loop {
+                                // Not held while the answer is delivered.
+                                let next =
+                                    busy_rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+                                let Ok((id, answer)) = next else { break };
+                                on_answer(id, answer);
+                            }
+                            if !admit.lock().unwrap_or_else(|e| e.into_inner())() {
+                                break;
+                            }
+                            let (id, call) = match queue.pop() {
+                                Ok(item) => item,
+                                Err(Empty::Idle) => continue,
+                                Err(Empty::Closed) => break,
+                            };
+                            let mut admit_call =
+                                || admit.lock().unwrap_or_else(|e| e.into_inner())();
+                            let answer = rt.block_on(call_any(
+                                &chans,
+                                &preferred,
+                                timeout,
+                                call,
+                                &mut admit_call,
+                            ));
+                            if !admit.lock().unwrap_or_else(|e| e.into_inner())() {
+                                break;
+                            }
+                            on_answer(id, answer);
+                        }
+                    })?;
+            }
+        }
+        Ok(Self {
+            control,
+            bootstrap,
+            busy,
+        })
     }
 
-    /// Queues a call. Its answer goes to the callback, with `id`.
+    /// Queues a call. Its answer goes to the callback, with `id`. A full class queue
+    /// answers Busy immediately so the engine never blocks on metadata.
     pub fn call(&self, id: u64, call: Call) {
-        let _ = self.tx.send((id, call));
+        let queued = if call.bootstrap() {
+            self.bootstrap.try_push((id, call))
+        } else {
+            self.control.try_push((id, call))
+        };
+        if !queued {
+            let _ = self.busy.send((
+                id,
+                Answer::Failed {
+                    code: tonic::Code::ResourceExhausted,
+                    message: "metadata queue is full".into(),
+                },
+            ));
+        }
     }
 }
 
-/// Tries the preferred endpoint, then the others, until one answers. Each gets `timeout` for
-/// the whole call: the channel's own timeouts cover connecting and the request, but not the
-/// TLS handshake, which an endpoint that accepts connections and then hangs never finishes.
+/// Tries at most two endpoints within the 6s RPC budget, with 100/200ms backoff. An endpoint
+/// that fails stops being preferred, so later calls reach the endpoints this one did not try.
 async fn call_any(
     chans: &[Channel],
-    preferred: &mut usize,
+    preferred: &AtomicUsize,
     timeout: Duration,
     call: Call,
     admit: &mut dyn FnMut() -> bool,
@@ -158,19 +389,38 @@ async fn call_any(
         code: tonic::Code::Unavailable,
         message: "no endpoint answered".into(),
     };
-    for k in 0..chans.len() {
+    if chans.is_empty() {
+        return last;
+    }
+    let start = Instant::now();
+    let budget = RPC_BUDGET;
+    let attempts = MAX_ENDPOINT_ATTEMPTS.min(chans.len());
+    let first = preferred.load(Ordering::Relaxed);
+    for attempt in 0..attempts {
         if !admit() {
             return Answer::Failed {
                 code: tonic::Code::Cancelled,
                 message: "process admission closed".into(),
             };
         }
-        let i = (*preferred + k) % chans.len();
-        let answer = tokio::time::timeout(timeout, call_one(chans[i].clone(), call.clone()))
+        if attempt > 0 {
+            let backoff = RETRY_BACKOFF[attempt - 1];
+            if start.elapsed().saturating_add(backoff) >= budget {
+                break;
+            }
+            tokio::time::sleep(backoff).await;
+        }
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = timeout.min(remaining);
+        let i = (first + attempt) % chans.len();
+        let answer = tokio::time::timeout(slice, call_one(chans[i].clone(), call.clone()))
             .await
             .unwrap_or_else(|_| Answer::Failed {
                 code: tonic::Code::DeadlineExceeded,
-                message: format!("no answer within {timeout:?}"),
+                message: format!("no answer within {slice:?}"),
             });
         match answer {
             // tonic reports its own call and connect timeouts as Cancelled: an endpoint that
@@ -183,10 +433,17 @@ async fn call_any(
                         | tonic::Code::Cancelled
                 ) =>
             {
+                // Only if no other worker has moved the preference meanwhile.
+                let _ = preferred.compare_exchange(
+                    i,
+                    (i + 1) % chans.len(),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
                 last = Answer::Failed { code, message };
             }
             a => {
-                *preferred = i;
+                preferred.store(i, Ordering::Relaxed);
                 return a;
             }
         }
@@ -226,11 +483,53 @@ async fn call_one(ch: Channel, call: Call) -> Answer {
             .await
             .map(Answer::NodeHeartbeat),
         Call::ListNodes(r) => unary(ch, "ListNodes", r).await.map(Answer::ListNodes),
+        Call::OpenReplicaGrant(r) => unary(ch, "OpenReplicaGrant", r)
+            .await
+            .map(Answer::OpenReplicaGrant),
+        Call::ReadReplicaGrantPage(r) => unary(ch, "ReadReplicaGrantPage", r)
+            .await
+            .map(Answer::ReadReplicaGrantPage),
+        Call::FinishReplicaGrant(r) => unary(ch, "FinishReplicaGrant", r)
+            .await
+            .map(Answer::FinishReplicaGrant),
+        Call::CancelReplicaGrant(r) => unary(ch, "CancelReplicaGrant", r)
+            .await
+            .map(Answer::CancelReplicaGrant),
+        Call::CompleteInitialReplicas(r) => unary(ch, "CompleteInitialReplicas", r)
+            .await
+            .map(Answer::CompleteInitialReplicas),
+        Call::ReadIdentityVolumePage(r) => unary(ch, "ReadIdentityVolumePage", r)
+            .await
+            .map(Answer::ReadIdentityVolumePage),
+        Call::AttachIdentityVolume(r) => unary(ch, "AttachIdentityVolume", r)
+            .await
+            .map(Answer::AttachIdentityVolume),
+        Call::ObserveEnrollmentStore(r) => unary(ch, "ObserveEnrollmentStore", r)
+            .await
+            .map(Answer::ObserveEnrollmentStore),
+        Call::ListTombstones(r) => unary(ch, "ListTombstones", r)
+            .await
+            .map(Answer::ListTombstones),
+        Call::ConfirmDeletion(r) => unary(ch, "ConfirmDeletion", r)
+            .await
+            .map(Answer::ConfirmDeletion),
+        Call::ListReleases(r) => unary(ch, "ListReleases", r).await.map(Answer::ListReleases),
+        Call::ConfirmRelease(r) => unary(ch, "ConfirmRelease", r)
+            .await
+            .map(Answer::ConfirmRelease),
+        Call::ReplaceReplicaStore(r) => unary(ch, "ReplaceReplicaStore", r)
+            .await
+            .map(Answer::ReplaceReplicaStore),
     };
     r.unwrap_or_else(|s| Answer::Failed {
         code: s.code(),
         message: s.message().to_string(),
     })
+}
+
+/// Encoded size of one grant page, used to enforce the 136 KiB cap.
+pub fn grant_page_encoded_len(page: &pb::ReadReplicaGrantPageResponse) -> usize {
+    prost::Message::encoded_len(page)
 }
 
 /// Makes one call and waits for its answer. For tools and tests, not the engine.
@@ -245,4 +544,58 @@ pub fn call_blocking(client_cfg: &Config, call: Call) -> Result<Answer, ClientEr
         code: tonic::Code::Unavailable,
         message: "client stopped".into(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volumes_take_turns_and_each_keeps_its_order() {
+        let queue = ClassQueue::new(CONTROL_QUEUE);
+        let refresh = |id: &str| Call::GetVolume(pb::GetVolumeRequest { id: id.into() });
+        for id in 0..CONTROL_QUEUE as u64 - 2 {
+            assert!(queue.try_push((id, refresh("busy"))));
+        }
+        assert!(queue.try_push((900, refresh("quiet"))));
+        assert!(queue.try_push((901, Call::NodeHeartbeat(Default::default()))));
+        assert!(!queue.try_push((902, refresh("quiet"))), "accepted cap+1");
+        let order: Vec<u64> = std::iter::from_fn(|| queue.pop().ok().map(|(id, _)| id))
+            .take(5)
+            .collect();
+        assert_eq!(order, [0, 900, 901, 1, 2]);
+        assert!(queue.try_push((903, refresh("quiet"))));
+    }
+
+    #[test]
+    fn control_progress_is_reserved_under_a_bootstrap_flood() {
+        let bootstrap = ClassQueue::new(BOOTSTRAP_QUEUE);
+        for i in 0..BOOTSTRAP_QUEUE {
+            assert!(bootstrap.try_push((
+                i as u64,
+                Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest::default()),
+            )));
+        }
+        assert!(
+            !bootstrap.try_push((
+                999,
+                Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest::default())
+            )),
+            "bootstrap queue accepted cap+1"
+        );
+        let control = ClassQueue::new(CONTROL_QUEUE);
+        assert!(control.try_push((
+            10_000,
+            Call::CompleteInitialReplicas(pb::CompleteInitialReplicasRequest::default()),
+        )));
+        assert!(
+            matches!(control.pop(), Ok((10_000, _))),
+            "ready control call waited behind bootstrap"
+        );
+        assert!(
+            !Call::CompleteInitialReplicas(pb::CompleteInitialReplicasRequest::default())
+                .bootstrap()
+        );
+        assert!(Call::OpenReplicaGrant(pb::OpenReplicaGrantRequest::default()).bootstrap());
+    }
 }

@@ -172,6 +172,13 @@ pub fn repl_frame(data: &[u8]) {
         let b = encoded.expect("valid decoded frames must pass checked encoding");
         assert_eq!(&b[4..], data);
     }
+    if let Ok(f) = Frame::decode_v4(data)
+        && !matches!(f, Frame::Refused { .. })
+    {
+        let encoded = f.encode_checked();
+        let b = encoded.expect("accepted v4 frames must pass checked encoding");
+        assert_eq!(&b[4..], data);
+    }
 }
 
 /// Capability tokens come from the network: verification must never panic. The input is verified

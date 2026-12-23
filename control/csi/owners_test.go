@@ -254,10 +254,10 @@ func TestProfileRecordStrictSchema(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := decodeProfile(profileKey("vol-1", 7), b); err != nil {
+		if _, err := decodeProfile(profileKey("vol-1", 7, ""), b); err != nil {
 			t.Fatalf("%s: %v", b, err)
 		}
-		if _, err := decodeProfile(profileKey("vol-1", 8), b); err == nil {
+		if _, err := decodeProfile(profileKey("vol-1", 8, ""), b); err == nil {
 			t.Fatal("profile accepted under another incarnation key")
 		}
 	}
@@ -265,7 +265,7 @@ func TestProfileRecordStrictSchema(t *testing.T) {
 	if string(b) != `{"schema":1,"volume":"vol-1","first_epoch":7,"profile":2,"operation":"","authority_epoch":0,"target_nonce":"","purpose":"","initialization_progress":"none"}` {
 		t.Fatalf("profile encoding %s", b)
 	}
-	if profileKey("vol-1", 7) != stateKey("vol-1:7") || !stateKeyName(profileKey("vol-1", 7)) {
+	if profileKey("vol-1", 7, "") != stateKey("vol-1:7") || !stateKeyName(profileKey("vol-1", 7, "")) {
 		t.Fatal("profile key is not lowercase SHA-256 of volume:FirstEpoch")
 	}
 	for name, raw := range map[string]string{
@@ -276,7 +276,7 @@ func TestProfileRecordStrictSchema(t *testing.T) {
 		"null purpose":   strings.Replace(string(b), `"purpose":""`, `"purpose":null`, 1),
 		"oversized":      string(b) + strings.Repeat(" ", maxProfileRecordBytes),
 	} {
-		if _, err := decodeProfile(profileKey("vol-1", 7), []byte(raw)); err == nil {
+		if _, err := decodeProfile(profileKey("vol-1", 7, ""), []byte(raw)); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
@@ -510,7 +510,7 @@ func TestOwnerRecordExactCanonicalBytes(t *testing.T) {
 		if _, err := decodeOwner(ownerKey(r.Path), []byte(strings.Replace(string(mustEncodeOwner(t, r)), `"purpose":`, extra+`"purpose":`, 1))); err == nil {
 			t.Errorf("owner accepted %s", extra)
 		}
-		if _, err := decodeProfile(profileKey("vol-1", 7), []byte(strings.Replace(want, `"purpose":`, extra+`"purpose":`, 1))); err == nil {
+		if _, err := decodeProfile(profileKey("vol-1", 7, ""), []byte(strings.Replace(want, `"purpose":`, extra+`"purpose":`, 1))); err == nil {
 			t.Errorf("profile accepted %s", extra)
 		}
 	}
@@ -1344,4 +1344,43 @@ func FuzzOwnerRecordDecode(f *testing.F) {
 			t.Fatalf("readonly device %q in %s", state, r.Phase)
 		}
 	})
+}
+
+func TestSchema2OwnerRequiresLegacyLIDAndRefusesMismatch(t *testing.T) {
+	lid := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	ok := testStageOwner(testStagePath)
+	ok.Schema, ok.FirstEpoch, ok.IdentityProfile, ok.LegacyIncarnation = 2, 0, "legacy-lid-v1", strp(lid)
+	if err := ok.validate(); err != nil {
+		t.Fatalf("valid schema2 owner refused: %v", err)
+	}
+	b, err := encodeOwner(ok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeOwner(ownerKey(ok.Path), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Schema != 2 || got.FirstEpoch != 0 || got.IdentityProfile != "legacy-lid-v1" || got.LegacyIncarnation == nil || *got.LegacyIncarnation != lid {
+		t.Fatalf("schema2 round trip: %+v", got)
+	}
+
+	bad := map[string]func(*ownerRecord){
+		"positive first epoch": func(r *ownerRecord) { r.FirstEpoch = 7 },
+		"missing profile":      func(r *ownerRecord) { r.IdentityProfile = "" },
+		"wrong profile":        func(r *ownerRecord) { r.IdentityProfile = "positive-v1" },
+		"missing LID":          func(r *ownerRecord) { r.LegacyIncarnation = nil },
+		"zero LID":             func(r *ownerRecord) { r.LegacyIncarnation = strp("00000000-0000-0000-0000-000000000000") },
+		"init purpose":         func(r *ownerRecord) { r.Purpose = purposeInitialization },
+		"schema1 with LID": func(r *ownerRecord) {
+			r.Schema, r.FirstEpoch, r.IdentityProfile, r.LegacyIncarnation = 1, 7, "legacy-lid-v1", strp(lid)
+		},
+	}
+	for name, mutate := range bad {
+		r := ok
+		mutate(&r)
+		if err := r.validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
 }

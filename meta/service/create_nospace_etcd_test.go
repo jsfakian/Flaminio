@@ -21,19 +21,13 @@ func TestEmbeddedEtcdNoSpaceDeleteOnlyGC(t *testing.T) {
 	defer cl.KV.Close()
 	ctx := context.Background()
 	store := cl.KV
-	s := New(store, Options{})
+	s := newTestService(t, store, Options{})
 
-	h := domain.Header{
+	writeCreatingHeader(t, store, domain.Header{
 		ID: "ens", SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinISR: 1,
 		Creating: true, Epoch: 0,
-	}
-	hb, _ := encodeRecord(h)
-	if _, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey("ens"), Rev: 0}}, []kv.Op{
-		{Key: volumeKey("ens"), Value: hb},
-		{Key: chunkKey("ens", 0), Value: []byte(`{"replicas":["a","b"],"isr":["a","b"],"isr_ver":1}`)},
-	}); err != nil || !ok {
-		t.Fatal(err)
-	}
+	})
+	writeTestChunk(t, store, "ens", 0, domain.Chunk{Replicas: []string{"a", "b"}, ISR: []string{"a", "b"}, ISRVer: 1})
 	op := "cccccccccccccccccccccccccccccccc"
 	for i := 0; i < 3; i++ {
 		if _, err := store.Txn(ctx, nil, []kv.Op{{
@@ -43,13 +37,8 @@ func TestEmbeddedEtcdNoSpaceDeleteOnlyGC(t *testing.T) {
 		}
 	}
 	// Published header seeded before the alarm: DeleteVolume needs a Deleting mark Put.
-	pub := domain.Header{ID: "epub", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Epoch: 1}
-	pb, _ := encodeRecord(pub)
-	if _, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey("epub"), Rev: 0}}, []kv.Op{
-		{Key: volumeKey("epub"), Value: pb},
-	}); err != nil || !ok {
-		t.Fatal(err)
-	}
+	writeTestHeader(t, store, domain.Header{ID: "epub", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Epoch: 1, FirstEpoch: 1})
+	writeTestChunk(t, store, "epub", 0, domain.Chunk{Replicas: []string{"a"}, ISR: []string{"a"}, ISRVer: 1})
 
 	cl.ActivateNoSpace(t)
 

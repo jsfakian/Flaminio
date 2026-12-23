@@ -253,18 +253,25 @@ func (s *Service) recoverRoot(ctx context.Context, kr kv.KeyRev) (bool, error) {
 	}
 	op := parseCreateOpFromRootKey(kr.Key)
 
-	he, hok, herr := s.kv.GetBounded(ctx, volumeKey(root.Volume), domain.MaxCreateRecordBytes)
+	he, hok, herr := s.kv.GetBounded(ctx, volumeKey(root.Volume), domain.MaxIdentityHeaderBytes)
 	var h domain.Header
+	var ih domain.IdentityHeader
+	identity := false
 	if herr != nil && !errors.Is(herr, kv.ErrOversized) {
 		return false, herr
 	}
 	if hok && herr == nil {
-		h, _ = decodeHeaderBounded(he.Value)
+		ih, identity, _ = decodeStoredHeader(root.Volume, he.Value)
+		h = ih.Header
 	}
 
 	switch root.State {
 	case rootCleaning, rootCopying:
 		if hok && h.Creating && !h.Deleting && h.CreateOperation == op {
+			if identity {
+				_, err := s.helpIdentityCreate(ctx, op, he.Rev, ih)
+				return err == nil, err
+			}
 			_, err := s.helpCreate(ctx, op, he.Rev, h)
 			return err == nil, err
 		}
@@ -340,18 +347,22 @@ func (s *Service) gcRoot(ctx context.Context, rootKey string, rootRev int64, hea
 }
 
 func (s *Service) recoverHeader(ctx context.Context, kr kv.KeyRev) (bool, error) {
-	e, ok, err := s.kv.GetBounded(ctx, kr.Key, domain.MaxCreateRecordBytes)
+	e, ok, err := s.kv.GetBounded(ctx, kr.Key, domain.MaxIdentityHeaderBytes)
 	if err != nil || !ok {
 		return false, err
 	}
-	h, err := decodeHeaderBounded(e.Value)
+	ih, identity, err := decodeStoredHeader(kr.Key[len(prefix+"volumes/"):], e.Value)
 	if err != nil {
 		return false, err
 	}
+	h := ih.Header
 	id := h.ID
 	if id == "" {
 		id = kr.Key[len("/flaminio/v1/volumes/"):]
 		h.ID = id
+	}
+	if s.identityActive(ctx) && !identity {
+		return false, status.Error(codes.FailedPrecondition, "legacy volume requires identity inventory")
 	}
 	// Deleting first.
 	if h.Deleting {
@@ -376,6 +387,10 @@ func (s *Service) recoverHeader(ctx context.Context, kr kv.KeyRev) (bool, error)
 		root, err := decodeRoot(re.Value)
 		if err != nil {
 			return false, err
+		}
+		if identity {
+			err = s.progressIdentityCreate(ctx, h.CreateOperation, root, re.Rev, e.Rev, h.Replicas)
+			return err == nil, err
 		}
 		_, err = s.progressCreate(ctx, h.CreateOperation, root, re.Rev, e.Rev, &domain.Volume{Header: h})
 		return err == nil, err

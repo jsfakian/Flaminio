@@ -2,6 +2,9 @@
 //!
 //! A connection carries one session (see [`crate::session`]): `Hello` names the volume, the
 //! epoch and the session once, and later requests carry only a request id.
+//!
+//! Identity sessions use the composed version-4 profile: `HelloIdentity` (`0x32`) and
+//! `FencedIdentity` (`0x51`). Legacy `Hello`/`Fenced` never alias those messages.
 
 use bytes::Bytes;
 use flaminio_repl::extent::Extent;
@@ -19,6 +22,14 @@ pub const MAX_BODY: usize = MAX_BLOCKS as usize * BLOCK + 128;
 pub const MAX_UNCERTAIN: usize = 1 << 16;
 /// Most chunks of one volume on one node, as listed in `Hello` or `Fenced`.
 pub const MAX_CHUNKS: usize = 1 << 16;
+/// Identity Hello version.
+pub const IDENTITY_VERSION: u16 = 4;
+/// Most chunks in a root-profile identity Hello. Roots refuse until that profile exists.
+pub const MAX_ROOT_CHUNKS: usize = 4096;
+/// Largest identity Hello token, including a future root ticket.
+pub const MAX_IDENTITY_TOKEN: usize = crate::token::MAX_IDENTITY_LEN;
+/// ALPN required by every identity session.
+pub const ALPN_V4: &[u8] = b"flaminio-repl/4";
 
 const _: () = assert!(MAX_UNCERTAIN == UNCERTAINTY_BUDGET as usize);
 const _: () = assert!(MAX_CHUNKS == UNCERTAINTY_BUDGET as usize);
@@ -35,6 +46,24 @@ pub enum Frame {
         epoch: u64,
         session: u64,
         volume: String,
+        token: Vec<u8>,
+        size: u64,
+        chunk_size: u64,
+        chunks: Vec<u32>,
+    },
+    /// Version-4 identity Hello. The token remains opaque to the codec.
+    HelloIdentity {
+        version: u16,
+        profile: u8,
+        mode: u8,
+        req: u64,
+        epoch: u64,
+        session: u64,
+        first_epoch: u64,
+        volume: String,
+        receiver_node: String,
+        expected_device_uuid: [u8; 16],
+        expected_store_generation: u64,
         token: Vec<u8>,
         size: u64,
         chunk_size: u64,
@@ -92,6 +121,15 @@ pub enum Frame {
         req: u64,
         uncertain: Vec<(u32, Vec<Extent>)>,
     },
+    /// Version-4 identity Fenced reply, bound to the exact opened store.
+    FencedIdentity {
+        req: u64,
+        actual_device_uuid: [u8; 16],
+        actual_store_generation: u64,
+        epoch: u64,
+        session: u64,
+        uncertain: Vec<(u32, Vec<Extent>)>,
+    },
     Ok {
         req: u64,
     },
@@ -139,6 +177,60 @@ pub enum EncodeError {
     TooLarge(usize),
 }
 
+/// Volume and node IDs on the identity wire: metadata grammar, 1..128 bytes.
+pub fn valid_identity_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+fn identity_chunk_limit(profile: u8) -> Option<usize> {
+    match profile {
+        0 | 1 | 3 | 4 => Some(MAX_CHUNKS),
+        2 => Some(MAX_ROOT_CHUNKS),
+        _ => None,
+    }
+}
+
+fn identity_mode_ok(profile: u8, mode: u8) -> bool {
+    match profile {
+        0 | 1 | 3 | 4 => mode == 0,
+        2 => matches!(mode, 1..=3),
+        _ => false,
+    }
+}
+
+fn identity_first_epoch_ok(profile: u8, first_epoch: u64) -> bool {
+    match profile {
+        0..=2 => first_epoch != 0,
+        3 | 4 => first_epoch == 0,
+        _ => false,
+    }
+}
+
+fn nonzero_uuid(uuid: &[u8; 16]) -> bool {
+    uuid.iter().any(|&b| b != 0)
+}
+
+/// Checked HelloIdentity body length, including the tag.
+pub fn hello_identity_body_len(
+    volume: usize,
+    receiver: usize,
+    token: usize,
+    chunks: usize,
+) -> Result<usize, EncodeError> {
+    chunks
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(volume))
+        .and_then(|bytes| bytes.checked_add(receiver))
+        .and_then(|bytes| bytes.checked_add(token))
+        .and_then(|bytes| bytes.checked_add(87))
+        .ok_or(EncodeError::Invalid("HelloIdentity body length overflow"))
+}
+
 /// The Fenced body length, excluding its prefix. Count limits are checked by the caller.
 fn fenced_body_len(chunks: usize, extents: usize) -> Result<usize, EncodeError> {
     let body = chunks
@@ -150,6 +242,119 @@ fn fenced_body_len(chunks: usize, extents: usize) -> Result<usize, EncodeError> 
         })
         .and_then(|bytes| bytes.checked_add(13))
         .ok_or(EncodeError::Invalid("Fenced body length overflow"))?;
+    if body > MAX_BODY {
+        return Err(EncodeError::TooLarge(body));
+    }
+    Ok(body)
+}
+
+/// The FencedIdentity body length, including the tag.
+fn fenced_identity_body_len(chunks: usize, extents: usize) -> Result<usize, EncodeError> {
+    let body = chunks
+        .checked_mul(8)
+        .and_then(|rows| {
+            extents
+                .checked_mul(8)
+                .and_then(|exts| rows.checked_add(exts))
+        })
+        .and_then(|bytes| bytes.checked_add(53))
+        .ok_or(EncodeError::Invalid("FencedIdentity body length overflow"))?;
+    if body > MAX_BODY {
+        return Err(EncodeError::TooLarge(body));
+    }
+    Ok(body)
+}
+
+fn check_uncertain(uncertain: &[(u32, Vec<Extent>)]) -> Result<usize, EncodeError> {
+    if uncertain.len() > MAX_CHUNKS {
+        return Err(EncodeError::Invalid("too many uncertain chunks"));
+    }
+    let mut total = 0usize;
+    let mut previous_chunk = None;
+    for (chunk, exts) in uncertain {
+        if previous_chunk.is_some_and(|previous| previous >= *chunk) {
+            return Err(EncodeError::Invalid("uncertain chunks are not ordered"));
+        }
+        previous_chunk = Some(*chunk);
+        total = total
+            .checked_add(exts.len())
+            .ok_or(EncodeError::Invalid("uncertain extent count overflow"))?;
+        if total > MAX_UNCERTAIN {
+            return Err(EncodeError::Invalid("too many uncertain extents"));
+        }
+        let mut previous_end = None;
+        for ext in exts {
+            let end = ext
+                .start
+                .checked_add(ext.len)
+                .filter(|_| ext.len != 0)
+                .ok_or(EncodeError::Invalid("uncertain extent"))?;
+            if previous_end.is_some_and(|previous| previous > ext.start) {
+                return Err(EncodeError::Invalid(
+                    "uncertain extents overlap or are unordered",
+                ));
+            }
+            previous_end = Some(end);
+        }
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_hello_identity(
+    version: u16,
+    profile: u8,
+    mode: u8,
+    epoch: u64,
+    session: u64,
+    first_epoch: u64,
+    volume: &str,
+    receiver_node: &str,
+    expected_device_uuid: &[u8; 16],
+    expected_store_generation: u64,
+    token: &[u8],
+    size: u64,
+    chunk_size: u64,
+    chunks: &[u32],
+) -> Result<usize, EncodeError> {
+    if version != IDENTITY_VERSION {
+        return Err(EncodeError::Invalid("HelloIdentity version"));
+    }
+    let Some(limit) = identity_chunk_limit(profile) else {
+        return Err(EncodeError::Invalid("HelloIdentity profile"));
+    };
+    if !identity_mode_ok(profile, mode) {
+        return Err(EncodeError::Invalid("HelloIdentity mode"));
+    }
+    if epoch == 0 || session == 0 || expected_store_generation == 0 {
+        return Err(EncodeError::Invalid("HelloIdentity identity is zero"));
+    }
+    if !identity_first_epoch_ok(profile, first_epoch) {
+        return Err(EncodeError::Invalid("HelloIdentity first_epoch"));
+    }
+    if !valid_identity_id(volume) || !valid_identity_id(receiver_node) {
+        return Err(EncodeError::Invalid("HelloIdentity id"));
+    }
+    if !nonzero_uuid(expected_device_uuid) {
+        return Err(EncodeError::Invalid("HelloIdentity store UUID"));
+    }
+    if token.len() > MAX_IDENTITY_TOKEN {
+        return Err(EncodeError::Invalid("HelloIdentity token is too long"));
+    }
+    if chunks.len() > limit {
+        return Err(EncodeError::Invalid("too many chunks in HelloIdentity"));
+    }
+    let geometry = flaminio_repl::geometry::validate_scalar(size, chunk_size)
+        .map_err(|e| EncodeError::Invalid(e.0))?;
+    if chunks.windows(2).any(|pair| pair[0] >= pair[1])
+        || chunks.iter().any(|&chunk| chunk >= geometry.chunks)
+    {
+        return Err(EncodeError::Invalid(
+            "HelloIdentity chunks must be unique, ascending and in range",
+        ));
+    }
+    let body =
+        hello_identity_body_len(volume.len(), receiver_node.len(), token.len(), chunks.len())?;
     if body > MAX_BODY {
         return Err(EncodeError::TooLarge(body));
     }
@@ -187,6 +392,9 @@ fn count_fenced_decode(count: impl FnOnce(&mut FencedDecodeWork)) {
 
 mod tag {
     pub const HELLO: u8 = 1;
+    pub const HELLO_V2: u8 = 0x10;
+    pub const HELLO_ROOT: u8 = 0x20;
+    pub const HELLO_IDENTITY: u8 = 0x32;
     pub const HEARTBEAT: u8 = 2;
     pub const WRITE: u8 = 3;
     pub const READ: u8 = 4;
@@ -197,6 +405,7 @@ mod tag {
     pub const MAPPED: u8 = 9;
     pub const DISCARD: u8 = 10;
     pub const FENCED: u8 = 64;
+    pub const FENCED_IDENTITY: u8 = 0x51;
     pub const OK: u8 = 65;
     pub const DATA: u8 = 66;
     pub const STALE: u8 = 67;
@@ -303,40 +512,116 @@ impl Frame {
             }
             return Ok(w.0);
         }
+        if let Frame::HelloIdentity {
+            version,
+            profile,
+            mode,
+            req,
+            epoch,
+            session,
+            first_epoch,
+            volume,
+            receiver_node,
+            expected_device_uuid,
+            expected_store_generation,
+            token,
+            size,
+            chunk_size,
+            chunks,
+        } = self
+        {
+            let body = check_hello_identity(
+                *version,
+                *profile,
+                *mode,
+                *epoch,
+                *session,
+                *first_epoch,
+                volume,
+                receiver_node,
+                expected_device_uuid,
+                *expected_store_generation,
+                token,
+                *size,
+                *chunk_size,
+                chunks,
+            )?;
+            let len = body
+                .checked_add(4)
+                .ok_or(EncodeError::Invalid("HelloIdentity frame length overflow"))?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| EncodeError::Invalid("HelloIdentity allocation failed"))?;
+            bytes.extend_from_slice(&(body as u32).to_le_bytes());
+            let mut w = W(bytes);
+            w.u8(tag::HELLO_IDENTITY);
+            w.u16(*version);
+            w.u8(*profile);
+            w.u8(*mode);
+            w.u64(*req);
+            w.u64(*epoch);
+            w.u64(*session);
+            w.u64(*first_epoch);
+            w.short_bytes(volume.as_bytes());
+            w.short_bytes(receiver_node.as_bytes());
+            w.0.extend_from_slice(expected_device_uuid);
+            w.u64(*expected_store_generation);
+            w.short_bytes(token);
+            w.u64(*size);
+            w.u64(*chunk_size);
+            w.u32(chunks.len() as u32);
+            for &chunk in chunks {
+                w.u32(chunk);
+            }
+            return Ok(w.0);
+        }
+        if let Frame::FencedIdentity {
+            req,
+            actual_device_uuid,
+            actual_store_generation,
+            epoch,
+            session,
+            uncertain,
+        } = self
+        {
+            if *actual_store_generation == 0 || *epoch == 0 || *session == 0 {
+                return Err(EncodeError::Invalid("FencedIdentity identity is zero"));
+            }
+            if !nonzero_uuid(actual_device_uuid) {
+                return Err(EncodeError::Invalid("FencedIdentity store UUID"));
+            }
+            let total = check_uncertain(uncertain)?;
+            let body = fenced_identity_body_len(uncertain.len(), total)?;
+            let len = body
+                .checked_add(4)
+                .ok_or(EncodeError::Invalid("FencedIdentity frame length overflow"))?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| EncodeError::Invalid("FencedIdentity allocation failed"))?;
+            bytes.extend_from_slice(&(body as u32).to_le_bytes());
+            let mut w = W(bytes);
+            w.u8(tag::FENCED_IDENTITY);
+            w.u64(*req);
+            w.0.extend_from_slice(actual_device_uuid);
+            w.u64(*actual_store_generation);
+            w.u64(*epoch);
+            w.u64(*session);
+            w.u32(uncertain.len() as u32);
+            for (chunk, exts) in uncertain {
+                w.u32(*chunk);
+                w.u32(exts.len() as u32);
+                for ext in exts {
+                    w.ext(ext);
+                }
+            }
+            return Ok(w.0);
+        }
         let Frame::Fenced { req, uncertain } = self else {
             return Ok(self.encode());
         };
-        if uncertain.len() > MAX_CHUNKS {
-            return Err(EncodeError::Invalid("too many uncertain chunks"));
-        }
-        let mut total = 0usize;
-        let mut previous_chunk = None;
-        for (chunk, exts) in uncertain {
-            if previous_chunk.is_some_and(|previous| previous >= *chunk) {
-                return Err(EncodeError::Invalid("uncertain chunks are not ordered"));
-            }
-            previous_chunk = Some(*chunk);
-            total = total
-                .checked_add(exts.len())
-                .ok_or(EncodeError::Invalid("uncertain extent count overflow"))?;
-            if total > MAX_UNCERTAIN {
-                return Err(EncodeError::Invalid("too many uncertain extents"));
-            }
-            let mut previous_end = None;
-            for ext in exts {
-                let end = ext
-                    .start
-                    .checked_add(ext.len)
-                    .filter(|_| ext.len != 0)
-                    .ok_or(EncodeError::Invalid("uncertain extent"))?;
-                if previous_end.is_some_and(|previous| previous > ext.start) {
-                    return Err(EncodeError::Invalid(
-                        "uncertain extents overlap or are unordered",
-                    ));
-                }
-                previous_end = Some(end);
-            }
-        }
+        let total = check_uncertain(uncertain)?;
         let body = fenced_body_len(uncertain.len(), total)?;
         let len = body
             .checked_add(4)
@@ -382,6 +667,63 @@ impl Frame {
                 w.u64(*epoch);
                 w.u64(*session);
                 w.short_bytes(volume.as_bytes());
+                w.short_bytes(token);
+                w.u64(*size);
+                w.u64(*chunk_size);
+                w.u32(chunks.len() as u32);
+                for c in chunks {
+                    w.u32(*c);
+                }
+            }
+            Frame::HelloIdentity {
+                version,
+                profile,
+                mode,
+                req,
+                epoch,
+                session,
+                first_epoch,
+                volume,
+                receiver_node,
+                expected_device_uuid,
+                expected_store_generation,
+                token,
+                size,
+                chunk_size,
+                chunks,
+            } => {
+                assert!(
+                    check_hello_identity(
+                        *version,
+                        *profile,
+                        *mode,
+                        *epoch,
+                        *session,
+                        *first_epoch,
+                        volume,
+                        receiver_node,
+                        expected_device_uuid,
+                        *expected_store_generation,
+                        token,
+                        *size,
+                        *chunk_size,
+                        chunks,
+                    )
+                    .is_ok(),
+                    "invalid HelloIdentity"
+                );
+                w.u8(tag::HELLO_IDENTITY);
+                w.u16(*version);
+                w.u8(*profile);
+                w.u8(*mode);
+                w.u64(*req);
+                w.u64(*epoch);
+                w.u64(*session);
+                w.u64(*first_epoch);
+                w.short_bytes(volume.as_bytes());
+                w.short_bytes(receiver_node.as_bytes());
+                w.0.extend_from_slice(expected_device_uuid);
+                w.u64(*expected_store_generation);
                 w.short_bytes(token);
                 w.u64(*size);
                 w.u64(*chunk_size);
@@ -468,6 +810,41 @@ impl Frame {
             Frame::Fenced { req, uncertain } => {
                 w.u8(tag::FENCED);
                 w.u64(*req);
+                w.u32(uncertain.len() as u32);
+                for (chunk, exts) in uncertain {
+                    w.u32(*chunk);
+                    w.u32(exts.len() as u32);
+                    for x in exts {
+                        w.ext(x);
+                    }
+                }
+            }
+            Frame::FencedIdentity {
+                req,
+                actual_device_uuid,
+                actual_store_generation,
+                epoch,
+                session,
+                uncertain,
+            } => {
+                assert!(
+                    *actual_store_generation != 0 && *epoch != 0 && *session != 0,
+                    "FencedIdentity identity is zero"
+                );
+                assert!(
+                    nonzero_uuid(actual_device_uuid),
+                    "FencedIdentity store UUID"
+                );
+                assert!(
+                    check_uncertain(uncertain).is_ok(),
+                    "invalid FencedIdentity rows"
+                );
+                w.u8(tag::FENCED_IDENTITY);
+                w.u64(*req);
+                w.0.extend_from_slice(actual_device_uuid);
+                w.u64(*actual_store_generation);
+                w.u64(*epoch);
+                w.u64(*session);
                 w.u32(uncertain.len() as u32);
                 for (chunk, exts) in uncertain {
                     w.u32(*chunk);
@@ -768,6 +1145,200 @@ impl Frame {
         }
         Ok(f)
     }
+
+    /// Decodes a version-4 identity session body. Legacy Hello/Fenced never alias the new
+    /// messages. Snapshot and root payload tags stay unknown until those profiles exist.
+    pub fn decode_v4(body: &[u8]) -> Result<Frame, DecodeError> {
+        if body.len() > MAX_BODY {
+            return Err(DecodeError::TooLarge(body.len()));
+        }
+        let Some(&t) = body.first() else {
+            return Err(DecodeError::Truncated);
+        };
+        match t {
+            tag::HELLO | tag::HELLO_V2 | tag::HELLO_ROOT | tag::FENCED => {
+                Err(DecodeError::Invalid("legacy Hello/Fenced is forbidden"))
+            }
+            tag::HELLO_IDENTITY => decode_hello_identity(body),
+            tag::FENCED_IDENTITY => decode_fenced_identity(body),
+            _ => Frame::decode(body),
+        }
+    }
+}
+
+fn decode_hello_identity(body: &[u8]) -> Result<Frame, DecodeError> {
+    let mut r = R(body);
+    let t = r.u8()?;
+    if t != tag::HELLO_IDENTITY {
+        return Err(DecodeError::Invalid("HelloIdentity tag"));
+    }
+    let version = r.u16()?;
+    let profile = r.u8()?;
+    let mode = r.u8()?;
+    let req = r.u64()?;
+    let epoch = r.u64()?;
+    let session = r.u64()?;
+    let first_epoch = r.u64()?;
+    let volume = String::from_utf8(r.short_bytes()?.to_vec())
+        .map_err(|_| DecodeError::Invalid("volume id is not UTF-8"))?;
+    let receiver_node = String::from_utf8(r.short_bytes()?.to_vec())
+        .map_err(|_| DecodeError::Invalid("receiver id is not UTF-8"))?;
+    let mut expected_device_uuid = [0; 16];
+    expected_device_uuid.copy_from_slice(r.take(16)?);
+    let expected_store_generation = r.u64()?;
+    let token_bytes = r.short_bytes()?;
+    if token_bytes.len() > MAX_IDENTITY_TOKEN {
+        return Err(DecodeError::Invalid("HelloIdentity token is too long"));
+    }
+    let token = token_bytes.to_vec();
+    let size = r.u64()?;
+    let chunk_size = r.u64()?;
+    let n = r.u32()? as usize;
+    let Some(limit) = identity_chunk_limit(profile) else {
+        return Err(DecodeError::Invalid("HelloIdentity profile"));
+    };
+    if n > limit {
+        return Err(DecodeError::Invalid("too many chunks"));
+    }
+    if n > r.0.len() / 4 {
+        return Err(DecodeError::Truncated);
+    }
+    let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact(n)
+        .map_err(|_| DecodeError::Invalid("HelloIdentity allocation failed"))?;
+    for _ in 0..n {
+        chunks.push(r.u32()?);
+    }
+    if !r.0.is_empty() {
+        return Err(DecodeError::Invalid("trailing bytes"));
+    }
+    check_hello_identity(
+        version,
+        profile,
+        mode,
+        epoch,
+        session,
+        first_epoch,
+        &volume,
+        &receiver_node,
+        &expected_device_uuid,
+        expected_store_generation,
+        &token,
+        size,
+        chunk_size,
+        &chunks,
+    )
+    .map_err(|e| match e {
+        EncodeError::Invalid(why) => DecodeError::Invalid(why),
+        EncodeError::TooLarge(n) => DecodeError::TooLarge(n),
+    })?;
+    Ok(Frame::HelloIdentity {
+        version,
+        profile,
+        mode,
+        req,
+        epoch,
+        session,
+        first_epoch,
+        volume,
+        receiver_node,
+        expected_device_uuid,
+        expected_store_generation,
+        token,
+        size,
+        chunk_size,
+        chunks,
+    })
+}
+
+fn decode_uncertain_rows(r: &mut R<'_>) -> Result<Vec<(u32, Vec<Extent>)>, DecodeError> {
+    let n = r.u32()? as usize;
+    if n > MAX_CHUNKS {
+        return Err(DecodeError::Invalid("too many uncertain chunks"));
+    }
+    if n > r.0.len() / 8 {
+        return Err(DecodeError::Truncated);
+    }
+    let mut uncertain = Vec::new();
+    uncertain
+        .try_reserve_exact(n)
+        .map_err(|_| DecodeError::Invalid("Fenced allocation failed"))?;
+    let mut total = 0usize;
+    let mut previous_chunk = None;
+    for _ in 0..n {
+        let chunk = r.u32()?;
+        if previous_chunk.is_some_and(|previous| previous >= chunk) {
+            return Err(DecodeError::Invalid("uncertain chunks are not ordered"));
+        }
+        previous_chunk = Some(chunk);
+        let m = r.u32()? as usize;
+        total = total
+            .checked_add(m)
+            .ok_or(DecodeError::Invalid("uncertain extent count overflow"))?;
+        if total > MAX_UNCERTAIN {
+            return Err(DecodeError::Invalid("too many uncertain extents"));
+        }
+        if m > r.0.len() / 8 {
+            return Err(DecodeError::Truncated);
+        }
+        let mut exts = Vec::new();
+        exts.try_reserve_exact(m)
+            .map_err(|_| DecodeError::Invalid("Fenced allocation failed"))?;
+        let mut previous_end = None;
+        for _ in 0..m {
+            let ext = r.any_ext()?;
+            if previous_end.is_some_and(|previous| previous > ext.start) {
+                return Err(DecodeError::Invalid(
+                    "uncertain extents overlap or are unordered",
+                ));
+            }
+            previous_end = Some(ext.start + ext.len);
+            exts.push(ext);
+        }
+        uncertain.push((chunk, exts));
+    }
+    Ok(uncertain)
+}
+
+fn decode_fenced_identity(body: &[u8]) -> Result<Frame, DecodeError> {
+    let mut r = R(body);
+    let t = r.u8()?;
+    if t != tag::FENCED_IDENTITY {
+        return Err(DecodeError::Invalid("FencedIdentity tag"));
+    }
+    let req = r.u64()?;
+    let mut actual_device_uuid = [0; 16];
+    actual_device_uuid.copy_from_slice(r.take(16)?);
+    let actual_store_generation = r.u64()?;
+    let epoch = r.u64()?;
+    let session = r.u64()?;
+    if actual_store_generation == 0 || epoch == 0 || session == 0 {
+        return Err(DecodeError::Invalid("FencedIdentity identity is zero"));
+    }
+    if !nonzero_uuid(&actual_device_uuid) {
+        return Err(DecodeError::Invalid("FencedIdentity store UUID"));
+    }
+    let uncertain = decode_uncertain_rows(&mut r)?;
+    if !r.0.is_empty() {
+        return Err(DecodeError::Invalid("trailing bytes"));
+    }
+    let extents = uncertain.iter().map(|(_, exts)| exts.len()).sum();
+    let expected = fenced_identity_body_len(uncertain.len(), extents).map_err(|e| match e {
+        EncodeError::Invalid(why) => DecodeError::Invalid(why),
+        EncodeError::TooLarge(n) => DecodeError::TooLarge(n),
+    })?;
+    if body.len() != expected {
+        return Err(DecodeError::Invalid("FencedIdentity body length"));
+    }
+    Ok(Frame::FencedIdentity {
+        req,
+        actual_device_uuid,
+        actual_store_generation,
+        epoch,
+        session,
+        uncertain,
+    })
 }
 
 struct R<'a>(&'a [u8]);
@@ -1450,5 +2021,236 @@ mod tests {
             Err(DecodeError::TooLarge(MAX_BODY + 1))
         );
         assert_eq!(Frame::body_len([0; 4]), Err(DecodeError::Truncated));
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn ordinary_hello() -> Frame {
+        Frame::HelloIdentity {
+            version: 4,
+            profile: 0,
+            mode: 0,
+            req: 1,
+            epoch: 2,
+            session: 3,
+            first_epoch: 1,
+            volume: "v".into(),
+            receiver_node: "n".into(),
+            expected_device_uuid: {
+                let mut u = [0; 16];
+                u[15] = 1;
+                u
+            },
+            expected_store_generation: 1,
+            token: vec![0],
+            size: 1 << 20,
+            chunk_size: 1 << 20,
+            chunks: vec![0],
+        }
+    }
+
+    #[test]
+    fn identity_v4_shared_vectors_round_trip_and_legacy_refuse() {
+        let vectors = [
+            (
+                "5e0000003204000000010000000000000002000000000000000300000000000000010000000000000001007601006e000000000000000000000000000000010100000000000000010000000010000000000000001000000000000100000000000000",
+                ordinary_hello(),
+            ),
+            (
+                "5e0000003204000100010000000000000002000000000000000300000000000000010000000000000001007601006e000000000000000000000000000000010100000000000000010000000010000000000000001000000000000100000000000000",
+                {
+                    let mut f = ordinary_hello();
+                    if let Frame::HelloIdentity { profile, .. } = &mut f {
+                        *profile = 1;
+                    }
+                    f
+                },
+            ),
+            (
+                "5e0000003204000203010000000000000002000000000000000300000000000000010000000000000001007601006e000000000000000000000000000000010100000000000000010000000010000000000000001000000000000100000000000000",
+                {
+                    let mut f = ordinary_hello();
+                    if let Frame::HelloIdentity { profile, mode, .. } = &mut f {
+                        *profile = 2;
+                        *mode = 3;
+                    }
+                    f
+                },
+            ),
+            (
+                "3d00000051010000000000000000000000000000000000000000000001010000000000000002000000000000000300000000000000010000000000000000000000",
+                Frame::FencedIdentity {
+                    req: 1,
+                    actual_device_uuid: {
+                        let mut u = [0; 16];
+                        u[15] = 1;
+                        u
+                    },
+                    actual_store_generation: 1,
+                    epoch: 2,
+                    session: 3,
+                    uncertain: vec![(0, vec![])],
+                },
+            ),
+        ];
+        for (want, frame) in vectors {
+            let encoded = frame.encode_checked().unwrap();
+            assert_eq!(encoded, hex(want), "vector bytes");
+            assert_eq!(Frame::decode_v4(&encoded[4..]).unwrap(), frame);
+            assert!(
+                Frame::decode(&encoded[4..]).is_err()
+                    || matches!(
+                        frame,
+                        Frame::FencedIdentity { .. } | Frame::HelloIdentity { .. }
+                    )
+            );
+        }
+        let hello = samples()[0].encode();
+        assert!(Frame::decode_v4(&hello[4..]).is_err(), "legacy Hello");
+        let fenced = samples()
+            .iter()
+            .find(|f| matches!(f, Frame::Fenced { .. }))
+            .unwrap()
+            .encode();
+        assert!(Frame::decode_v4(&fenced[4..]).is_err(), "legacy Fenced");
+        let mut bad = ordinary_hello().encode_checked().unwrap();
+        bad[5] = 3; // version 3
+        assert!(Frame::decode_v4(&bad[4..]).is_err());
+        let mut zero = ordinary_hello();
+        if let Frame::HelloIdentity {
+            expected_device_uuid,
+            ..
+        } = &mut zero
+        {
+            *expected_device_uuid = [0; 16];
+        }
+        assert!(zero.encode_checked().is_err());
+        let mut trailing = ordinary_hello().encode_checked().unwrap();
+        trailing.push(0);
+        assert!(Frame::decode_v4(&trailing[4..]).is_err());
+    }
+
+    /// The string at `key` of the shared fixture, whose keys are unique.
+    fn fixture<'a>(raw: &'a str, key: &str) -> &'a str {
+        let needle = format!("\"{key}\": \"");
+        let start = raw.find(&needle).unwrap_or_else(|| panic!("missing {key}")) + needle.len();
+        &raw[start..start + raw[start..].find('"').unwrap()]
+    }
+
+    fn keys<'a>(raw: &'a str, section: &str) -> Vec<&'a str> {
+        let start = raw.find(&format!("\"{section}\": {{")).unwrap();
+        let body = &raw[start..start + raw[start..].find('}').unwrap()];
+        body.lines()
+            .skip(1)
+            .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next())
+            .collect()
+    }
+
+    fn shared_fixture() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../api/testdata/replica-identity-v4.json");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    #[test]
+    fn identity_v4_shared_json_vectors_match_codec() {
+        let raw = shared_fixture();
+        let vectors = keys(&raw, "vectors");
+        assert_eq!(vectors.len(), 8);
+        for key in vectors {
+            let bytes = hex(fixture(&raw, key));
+            let frame = Frame::decode_v4(&bytes[4..]).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(frame.encode_checked().unwrap(), bytes, "{key}");
+            assert!(
+                Frame::decode(&bytes[4..]).is_err(),
+                "{key}: legacy decoder accepted identity bytes"
+            );
+        }
+        let refused = keys(&raw, "refused");
+        assert_eq!(refused.len(), 18);
+        for key in refused {
+            let bytes = hex(fixture(&raw, key));
+            assert!(Frame::decode_v4(&bytes[4..]).is_err(), "{key} was accepted");
+        }
+    }
+
+    #[test]
+    fn identity_v4_shared_maximal_frames_match_codec() {
+        let raw = shared_fixture();
+        for (key, p, m, first, n) in [
+            ("max_ordinary0", 0, 0, 1, MAX_CHUNKS),
+            ("max_snapshot1", 1, 0, 1, MAX_CHUNKS),
+            ("max_roots2", 2, 3, 1, MAX_ROOT_CHUNKS),
+            ("max_legacy_ordinary3", 3, 0, 0, MAX_CHUNKS),
+            ("max_legacy_snapshot4", 4, 0, 0, MAX_CHUNKS),
+        ] {
+            let mut frame = ordinary_hello();
+            if let Frame::HelloIdentity {
+                profile,
+                mode,
+                first_epoch,
+                volume,
+                receiver_node,
+                token,
+                size,
+                chunks,
+                ..
+            } = &mut frame
+            {
+                *size = 1 << 36;
+                (*profile, *mode, *first_epoch) = (p, m, first);
+                (*volume, *receiver_node) = ("v".repeat(128), "n".repeat(128));
+                *token = vec![7; MAX_IDENTITY_TOKEN];
+                *chunks = (0..n as u32).collect();
+            }
+            let bytes = frame.encode_checked().unwrap();
+            let sum: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(
+                fixture(&raw, key),
+                format!("{}:{sum}", bytes.len()),
+                "{key}"
+            );
+            assert_eq!(Frame::decode_v4(&bytes[4..]).unwrap(), frame, "{key}");
+            if let Frame::HelloIdentity { chunks, .. } = &mut frame {
+                chunks.push(n as u32);
+            }
+            assert!(frame.encode_checked().is_err(), "{key}: one chunk too many");
+        }
+    }
+
+    #[test]
+    fn identity_v4_shared_tokens_verify_by_version() {
+        let raw = shared_fixture();
+        let key = crate::token::TokenKey::from_raw(&hex(fixture(&raw, "public_key"))).unwrap();
+        // (token, a legacy session accepts it, an identity session accepts it)
+        for (name, legacy, identity) in [
+            ("token_v1", true, false),
+            ("token_v2", true, true),
+            ("token_v3", false, true),
+            ("token_v3_max", false, true),
+            ("token_v3_zero_lid", false, false),
+        ] {
+            let token = hex(fixture(&raw, name));
+            assert_eq!(key.verify(&token).is_ok(), legacy, "{name}");
+            assert_eq!(key.verify_identity(&token).is_ok(), identity, "{name}");
+            let mut forged = token.clone();
+            forged[8] ^= 1;
+            assert!(key.verify_identity(&forged).is_err(), "{name}: forged");
+        }
+        let largest = hex(fixture(&raw, "token_v3_max"));
+        assert_eq!(largest.len(), crate::token::MAX_LEN_V3);
+        assert_eq!(
+            key.verify_identity(&largest).unwrap().legacy_incarnation,
+            [5; 16]
+        );
     }
 }

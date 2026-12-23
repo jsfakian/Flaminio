@@ -375,7 +375,7 @@ func (s *seamHarness) mutations(mark int) []string {
 
 func (s *seamHarness) profileOf(volume string, first uint64) (incarnationProfile, bool) {
 	s.t.Helper()
-	p, found, err := s.store.profile(volume, first)
+	p, found, err := s.store.profile(volume, first, "")
 	if err != nil {
 		s.t.Fatal(err)
 	}

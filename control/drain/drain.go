@@ -9,6 +9,8 @@ package drain
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -29,6 +31,9 @@ type Progress struct {
 	Remaining, Moving int
 	// Volumes with replicas on the node and no target to move them.
 	Unattached []string
+	// Volumes whose membership the metadata service refuses to give, such as quarantined ones: this
+	// drain moves none of their replicas. CheckDrain still counts them.
+	Unavailable []string
 	// PendingCreations and Incoming come from CheckDrain (docs/issues/78): earlier creating
 	// reservations and recorded moves into the node. Printed when nonzero; Remaining==0 alone
 	// never certifies completion.
@@ -45,6 +50,9 @@ func (p Progress) String() string {
 	}
 	if len(p.Unattached) > 0 {
 		s += fmt.Sprintf("; waiting for a target: %v", p.Unattached)
+	}
+	if len(p.Unavailable) > 0 {
+		s += fmt.Sprintf("; unavailable volumes: %v", p.Unavailable)
 	}
 	return s
 }
@@ -68,27 +76,37 @@ func Step(ctx context.Context, c metav1.MetadataServiceClient, node string) (Pro
 		if status.Code(err) == codes.NotFound {
 			continue // deleted since it was listed
 		}
+		if status.Code(err) == codes.FailedPrecondition {
+			p.Unavailable = append(p.Unavailable, id)
+			continue
+		}
 		if err != nil {
 			return p, err
 		}
-		vols = append(vols, g.GetVolume())
-		for _, ch := range g.GetVolume().GetChunks() {
-			for _, n := range ch.GetReplicas() {
+		v := g.GetVolume()
+		if v.GetIdentitySchema() != 2 {
+			return p, status.Error(codes.FailedPrecondition, "drain requires identity membership")
+		}
+		vols = append(vols, v)
+		for _, ch := range v.GetChunks() {
+			for _, n := range replicaNodes(ch) {
 				load[n]++
 			}
-			if ch.GetMovingTo() != "" {
-				load[ch.GetMovingTo()]++
+			if to := ch.GetMovingToRef().GetNode(); to != "" {
+				load[to]++
 			}
 		}
 	}
+	byID := map[string]*metav1.Node{}
 	var candidates []string
 	for _, n := range nodes.GetNodes() {
-		if _, witness := n.GetLabels()[WitnessLabel]; n.GetId() != node && n.GetAlive() && !witness && !n.GetDraining() {
+		byID[n.GetId()] = n
+		if _, witness := n.GetLabels()[WitnessLabel]; n.GetId() != node && n.GetAlive() && !witness && !n.GetDraining() && n.GetStoreUuid() != "" && n.GetStoreGeneration() != 0 {
 			candidates = append(candidates, n.GetId())
 		}
 	}
 	for _, v := range vols {
-		vp, moved, err := stepVolume(ctx, c, node, v, candidates, load)
+		vp, moved, err := stepVolume(ctx, c, node, v, candidates, load, byID)
 		if errors.Is(err, errVolumeGone) {
 			// Deleted since it was listed: its replicas go with its tombstone (docs/issues/8), and the
 			// moves it was given no longer weigh on their destinations.
@@ -113,25 +131,35 @@ var errVolumeGone = errors.New("volume deleted")
 // stepVolume requests the moves of one volume's chunk replicas on the node, and reports what is
 // left of it, and the destinations of the moves it was given.
 func stepVolume(ctx context.Context, c metav1.MetadataServiceClient, node string, v *metav1.Volume,
-	candidates []string, load map[string]int) (p Progress, moved []string, err error) {
+	candidates []string, load map[string]int, nodes map[string]*metav1.Node) (p Progress, moved []string, err error) {
 	waiting := false
 	for i, ch := range v.GetChunks() {
-		if !slices.Contains(ch.GetReplicas(), node) {
+		from := replicaOn(ch, node)
+		if from == nil {
 			continue
 		}
 		p.Remaining++
 		if v.GetTarget() == "" {
 			waiting = true
 		}
-		if ch.GetMovingFrom() != "" {
+		if ch.GetMovingFromRef() != nil {
 			p.Moving++
 			continue
 		}
-		to := leastLoaded(candidates, ch.GetReplicas(), load)
+		to := leastLoaded(candidates, replicaNodes(ch), load)
 		if to == "" {
 			return p, moved, fmt.Errorf("volume %s chunk %d: no node to move to (live, not a witness, not draining, without a replica of it)", v.GetId(), i)
 		}
-		r, err := c.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: v.GetId(), Chunk: uint32(i), From: node, To: to})
+		dest := nodes[to]
+		if dest == nil || dest.GetStoreUuid() == "" || dest.GetStoreGeneration() == 0 {
+			return p, moved, fmt.Errorf("volume %s chunk %d: destination %q has no observed store", v.GetId(), i, to)
+		}
+		r, err := c.MoveReplica(ctx, &metav1.MoveReplicaRequest{
+			Volume: v.GetId(), Chunk: uint32(i), FirstEpoch: v.GetFirstEpoch(), ExpectedVer: ch.GetIsrVer(),
+			FromRef: from, ToRef: &metav1.ReplicaRef{Node: to, DeviceUuid: dest.GetStoreUuid()},
+			ExpectedStoreGeneration: dest.GetStoreGeneration(), Operation: moveOperation(v.GetId(), uint32(i), from, to, dest.GetStoreUuid()),
+			LegacyIncarnation: v.GetLegacyIncarnation(),
+		})
 		if status.Code(err) == codes.NotFound {
 			// The volume deleted since it was listed, or the destination gone: tell which.
 			switch _, gerr := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: v.GetId()}); status.Code(gerr) {
@@ -155,6 +183,38 @@ func stepVolume(ctx context.Context, c metav1.MetadataServiceClient, node string
 		p.Unattached = append(p.Unattached, v.GetId())
 	}
 	return p, moved, nil
+}
+
+func replicaNodes(ch *metav1.ChunkMeta) []string {
+	out := make([]string, 0, len(ch.GetReplicaRefs()))
+	for _, r := range ch.GetReplicaRefs() {
+		out = append(out, r.GetNode())
+	}
+	return out
+}
+
+func replicaOn(ch *metav1.ChunkMeta, node string) *metav1.ReplicaRef {
+	for _, r := range ch.GetReplicaRefs() {
+		if r.GetNode() == node {
+			return r
+		}
+	}
+	return nil
+}
+
+func moveOperation(volume string, chunk uint32, from *metav1.ReplicaRef, to, toUUID string) []byte {
+	h := sha256.New()
+	h.Write([]byte("FLDRAIN-MOVE-1"))
+	h.Write([]byte(volume))
+	var idx [4]byte
+	binary.BigEndian.PutUint32(idx[:], chunk)
+	h.Write(idx[:])
+	h.Write([]byte(from.GetNode()))
+	h.Write([]byte(from.GetDeviceUuid()))
+	h.Write([]byte(to))
+	h.Write([]byte(toUUID))
+	sum := h.Sum(nil)
+	return sum[:16]
 }
 
 func leastLoaded(candidates, exclude []string, load map[string]int) string {

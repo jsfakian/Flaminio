@@ -221,126 +221,10 @@ func (s *Service) createVolume(ctx context.Context, spec domain.Spec) (*domain.V
 	if _, err := s.ensurePlacementGate(ctx); err != nil {
 		return nil, err
 	}
-
-	// Classify any existing raw header before planning.
-	if v, err := s.resumeOrRefuse(ctx, spec.ID, cs); err != nil || v != nil {
-		return v, err
-	}
-
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, err
-			}
-			if v, err := s.resumeOrRefuse(ctx, spec.ID, cs); err != nil || v != nil {
-				return v, err
-			}
-		}
-		v, err := s.createVolumeAttempt(ctx, spec, cs)
-		if errors.Is(err, errGateConflict) {
-			continue
-		}
-		return v, err
-	}
-	return nil, status.Error(codes.Aborted, "too much contention")
-}
-
-func (s *Service) createVolumeAttempt(ctx context.Context, spec domain.Spec, cs domain.CreateSpec) (*domain.Volume, error) {
-	placement, gateRev, err := s.planPlacement(ctx, spec)
-	if err != nil {
+	if _, _, err := s.requireActive(ctx); err != nil {
 		return nil, err
 	}
-	v := domain.NewVolume(spec, placement)
-	v.Creating = true
-	v.CreateOperation = "" // set at admission
-	v.AdmissionGeneration = gateRev
-	specCopy := cs
-	v.CreateSpec = &specCopy
-
-	op, err := newOperationID()
-	if err != nil {
-		return nil, err
-	}
-	root := createRoot{
-		Schema: createRootSchema, Volume: spec.ID, Spec: cs,
-		State: rootPreparing, ChunkCount: len(v.Chunks),
-	}
-	rootRev, err := s.createInitialRoot(ctx, op, root)
-	if err != nil {
-		return nil, err
-	}
-	if rootRev == 0 {
-		// Uncertain/false: reread; absent → abandon this op ID.
-		if e, ok, err := s.kv.GetBounded(ctx, createRootKey(op), domain.MaxCreateRecordBytes); err != nil {
-			return nil, err
-		} else if !ok {
-			return nil, status.Errorf(codes.Aborted, "create operation %s was not admitted; retry", truncID(op))
-		} else {
-			r, err := decodeRoot(e.Value)
-			if err != nil {
-				return nil, err
-			}
-			root, rootRev = r, e.Rev
-		}
-	}
-
-	root, rootRev, err = s.stagePlans(ctx, op, root, rootRev, v.Chunks)
-	if err != nil {
-		return nil, err
-	}
-	root.State = rootSealed
-	rb, err := encodeRecord(root)
-	if err != nil {
-		return nil, err
-	}
-	ok, err := s.kv.Txn(ctx, []kv.Cmp{{Key: createRootKey(op), Rev: rootRev}}, []kv.Op{{Key: createRootKey(op), Value: rb}})
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		e, found, err := s.kv.GetBounded(ctx, createRootKey(op), domain.MaxCreateRecordBytes)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, status.Errorf(codes.Aborted, "create operation %s disappeared before seal; retry", truncID(op))
-		}
-		root, err = decodeRoot(e.Value)
-		if err != nil {
-			return nil, err
-		}
-		rootRev = e.Rev
-		if root.State == rootPreparing {
-			return nil, status.Errorf(codes.Aborted, "create operation %s still preparing; retry", truncID(op))
-		}
-	} else {
-		e, found, err := s.kv.GetBounded(ctx, createRootKey(op), domain.MaxCreateRecordBytes)
-		if err != nil || !found {
-			if err != nil {
-				return nil, err
-			}
-			return nil, status.Errorf(codes.Aborted, "create operation %s missing after seal", truncID(op))
-		}
-		root, err = decodeRoot(e.Value)
-		if err != nil {
-			return nil, err
-		}
-		rootRev = e.Rev
-	}
-
-	claim, _, err := s.admitCreate(ctx, op, root, rootRev, gateRev, v)
-	if err != nil {
-		var done errResumeDone
-		if errors.As(err, &done) {
-			return done.v, nil
-		}
-		return nil, err
-	}
-	root, rootRev, err = s.rereadRoot(ctx, op)
-	if err != nil {
-		return nil, err
-	}
-	return s.progressCreate(ctx, op, root, rootRev, claim, v)
+	return s.createIdentityVolume(ctx, spec)
 }
 
 func truncID(op string) string {
@@ -353,7 +237,7 @@ func truncID(op string) string {
 // resumeOrRefuse returns an existing volume when an identical create is already admitted or
 // complete, AlreadyExists on conflict, Aborted for deleting/published cases, or (nil,nil) to plan.
 func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.CreateSpec) (*domain.Volume, error) {
-	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxCreateRecordBytes)
+	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxIdentityHeaderBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -365,9 +249,39 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		}
 		return nil, nil
 	}
-	h, err := decodeHeaderBounded(e.Value)
+	ih, identity, err := decodeStoredHeader(id, e.Value)
 	if err != nil {
 		return nil, err
+	}
+	h := ih.Header
+	if s.identityActive(ctx) && !identity {
+		return nil, status.Error(codes.FailedPrecondition, "legacy volume requires identity inventory")
+	}
+	if s.identityActive(ctx) && !h.Creating && !h.Deleting {
+		ih, chunks, _, err := s.readIdentityVolume(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ih.CreateSpec != nil {
+			if !ih.CreateSpec.Equal(want) {
+				return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
+			}
+		} else if _, err := compatibleCreateIdentity(ih.Header, want); err != nil {
+			return nil, err
+		}
+		v := &domain.Volume{Header: ih.Header}
+		for _, c := range chunks {
+			nodes := make([]string, len(c.ReplicaRefs))
+			isr := make([]string, len(c.ISRRefs))
+			for i, r := range c.ReplicaRefs {
+				nodes[i] = r.Node
+			}
+			for i, r := range c.ISRRefs {
+				isr[i] = r.Node
+			}
+			v.Chunks = append(v.Chunks, domain.Chunk{Replicas: nodes, ISR: isr, ISRVer: c.ISRVer})
+		}
+		return v, nil
 	}
 	// Deleting before Creating / missing-root (S6/S7).
 	if h.Deleting {
@@ -396,6 +310,9 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		if !h.CreateSpec.Equal(want) {
 			return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
 		}
+		if identity {
+			return s.helpIdentityCreate(ctx, h.CreateOperation, e.Rev, ih)
+		}
 		return s.helpCreate(ctx, h.CreateOperation, e.Rev, h)
 	}
 	// Visible volume.
@@ -411,36 +328,6 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		// Legacy visible: scalar-only match succeeds without mutation.
 	}
 	return s.readVolume(ctx, id)
-}
-
-// planPlacement reads the placement gate first, then nodes and load, and computes placement.
-// The returned gate revision must be compared by the winning claim (docs/issues/78).
-func (s *Service) planPlacement(ctx context.Context, spec domain.Spec) ([][]string, int64, error) {
-	gateRev, err := s.readPlacementGate(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	nodes, err := s.nodes(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	load, err := s.replicaLoad(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	var candidates []domain.NodeLoad
-	for _, n := range nodes {
-		if _, witness := n.GetLabels()[WitnessLabel]; n.GetAlive() && !witness && !n.GetDraining() {
-			candidates = append(candidates, domain.LoadFromLabels(n.GetId(), load[n.GetId()], n.GetLabels()))
-		}
-	}
-	h := domain.Header{ID: spec.ID, SizeBytes: spec.SizeBytes, ChunkBytes: spec.ChunkBytes, Replicas: spec.Replicas, MinISR: spec.MinISR}
-	count, err := h.ChunkCount()
-	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
-	}
-	placement, err := domain.Place(candidates, count, int(spec.Replicas), spec.PreferNode, spec.Domain, spec.Policy)
-	return placement, gateRev, err
 }
 
 // replicaLoad pages public chunk keys and counts replicas. Private create-plans are not listed.
@@ -461,6 +348,25 @@ func (s *Service) replicaLoad(ctx context.Context) (map[string]int, error) {
 				return nil, err
 			}
 			if !ok {
+				continue
+			}
+			var probe struct {
+				IdentitySchema uint32 `json:"identity_schema"`
+			}
+			_ = json.Unmarshal(e.Value, &probe)
+			if probe.IdentitySchema == domain.IdentitySchema {
+				c, err := domain.DecodeIdentityChunk(e.Value, 5)
+				if err != nil {
+					continue
+				}
+				seen := map[string]bool{}
+				for _, r := range c.ReplicaRefs {
+					if !seen[r.Node] {
+						load[r.Node]++
+						seen[r.Node] = true
+					}
+				}
+				after = kr.Key
 				continue
 			}
 			c, err := decodeChunkBounded(e.Value)
@@ -515,170 +421,6 @@ func (s *Service) createInitialRoot(ctx context.Context, op string, root createR
 	}
 	return rev, nil
 }
-
-func (s *Service) stagePlans(ctx context.Context, op string, root createRoot, rootRev int64, chunks []domain.Chunk) (createRoot, int64, error) {
-	for root.Staged < uint32(len(chunks)) {
-		if root.State != rootPreparing {
-			break
-		}
-		start := root.Staged
-		end := min(start+createBatchSize, uint32(len(chunks)))
-		ops := make([]kv.Op, 0, int(end-start)+1)
-		for i := start; i < end; i++ {
-			b, err := encodeRecord(chunks[i])
-			if err != nil {
-				return root, 0, err
-			}
-			ops = append(ops, kv.Op{Key: createPlanKey(op, i), Value: b})
-		}
-		next := root
-		next.Staged = end
-		rb, err := encodeRecord(next)
-		if err != nil {
-			return root, 0, err
-		}
-		ops = append(ops, kv.Op{Key: createRootKey(op), Value: rb})
-		ok, err := s.kv.Txn(ctx, []kv.Cmp{{Key: createRootKey(op), Rev: rootRev}}, ops)
-		if err != nil {
-			return root, 0, err
-		}
-		if !ok {
-			e, found, err := s.kv.GetBounded(ctx, createRootKey(op), domain.MaxCreateRecordBytes)
-			if err != nil {
-				return root, 0, err
-			}
-			if !found {
-				return root, 0, status.Errorf(codes.Aborted, "create operation %s revoked during staging", truncID(op))
-			}
-			root, err = decodeRoot(e.Value)
-			if err != nil {
-				return root, 0, err
-			}
-			rootRev = e.Rev
-			continue
-		}
-		root = next
-		e, found, err := s.kv.GetBounded(ctx, createRootKey(op), domain.MaxCreateRecordBytes)
-		if err != nil || !found {
-			if err != nil {
-				return root, 0, err
-			}
-			return root, 0, status.Errorf(codes.Aborted, "create operation %s missing after staging", truncID(op))
-		}
-		root, err = decodeRoot(e.Value)
-		if err != nil {
-			return root, 0, err
-		}
-		rootRev = e.Rev
-	}
-	return root, rootRev, nil
-}
-
-func (s *Service) admitCreate(ctx context.Context, op string, root createRoot, rootRev, gateRev int64, v *domain.Volume) (claim int64, newRootRev int64, err error) {
-	if root.State != rootSealed && root.State != rootCleaning && root.State != rootCopying && root.State != rootComplete {
-		return 0, 0, status.Errorf(codes.Aborted, "create operation %s not sealed", truncID(op))
-	}
-	if root.State != rootSealed {
-		// Already admitted: discover header; keep its recorded admission generation.
-		e, ok, err := s.kv.GetBounded(ctx, volumeKey(root.Volume), domain.MaxCreateRecordBytes)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !ok {
-			return 0, 0, status.Errorf(codes.Aborted, "create operation %s admitted but header missing", truncID(op))
-		}
-		h, err := decodeHeaderBounded(e.Value)
-		if err != nil {
-			return 0, 0, err
-		}
-		if h.CreateOperation != op {
-			return 0, 0, status.Errorf(codes.Aborted, "create operation %s no longer owns %q", truncID(op), root.Volume)
-		}
-		return e.Rev, rootRev, nil
-	}
-	if gateRev <= 0 {
-		return 0, 0, status.Error(codes.FailedPrecondition, "placement gate is unavailable")
-	}
-	v.CreateOperation = op
-	spec := root.Spec
-	v.CreateSpec = &spec
-	v.Creating = true
-	v.Epoch = 0
-	v.Target = ""
-	v.FirstEpoch = 0
-	v.AdmissionGeneration = gateRev
-	hb, err := encodeRecord(v.Header)
-	if err != nil {
-		return 0, 0, err
-	}
-	next := root
-	next.State = rootCleaning
-	next.Next = 0
-	rb, err := encodeRecord(next)
-	if err != nil {
-		return 0, 0, err
-	}
-	cmps := []kv.Cmp{
-		{Key: createRootKey(op), Rev: rootRev},
-		{Key: volumeKey(root.Volume), Rev: 0},
-		{Key: tombstoneKey(root.Volume), Rev: 0},
-		{Key: placementGateKey, Rev: gateRev},
-	}
-	ops := []kv.Op{
-		{Key: volumeKey(root.Volume), Value: hb},
-		{Key: createRootKey(op), Value: rb},
-	}
-	claim, ok, err := s.kv.TxnRev(ctx, cmps, ops)
-	if err != nil {
-		return 0, 0, err
-	}
-	if !ok {
-		// Discover: never infer uncommitted admission from a failed reply.
-		// Taken id before gate conflict (docs/issues/78).
-		if v2, err := s.resumeOrRefuse(ctx, root.Volume, root.Spec); err != nil || v2 != nil {
-			if v2 != nil {
-				return 0, 0, errResumeDone{v: v2}
-			}
-			return 0, 0, err
-		}
-		ge, gok, err := s.kv.Get(ctx, placementGateKey)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !gok || ge.Rev != gateRev {
-			return 0, 0, errGateConflict
-		}
-		e, found, err := s.kv.GetBounded(ctx, createRootKey(op), domain.MaxCreateRecordBytes)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !found {
-			return 0, 0, status.Errorf(codes.Aborted, "create operation %s discarded before admission; retry", truncID(op))
-		}
-		root, err = decodeRoot(e.Value)
-		if err != nil {
-			return 0, 0, err
-		}
-		if root.State == rootSealed {
-			// Name/root conflict before admission: discard unadmitted work by GC eligibility later;
-			// this caller replans under a fresh op.
-			return 0, 0, status.Errorf(codes.Aborted, "volume %q could not be admitted; retry", root.Volume)
-		}
-		he, hok, err := s.kv.GetBounded(ctx, volumeKey(root.Volume), domain.MaxCreateRecordBytes)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !hok {
-			return 0, 0, status.Errorf(codes.Aborted, "create operation %s state %s without header", truncID(op), root.State)
-		}
-		return he.Rev, e.Rev, nil
-	}
-	return claim, claim, nil // root wrote in same txn → same rev on etcd; Mem too
-}
-
-type errResumeDone struct{ v *domain.Volume }
-
-func (e errResumeDone) Error() string { return "create already complete" }
 
 func (s *Service) helpCreate(ctx context.Context, op string, claim int64, h domain.Header) (*domain.Volume, error) {
 	if h.CreateSpec == nil {

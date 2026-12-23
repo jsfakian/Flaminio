@@ -1108,6 +1108,8 @@ labrun() {
                 index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
                 on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh")
         done
+        export chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
+        ensure_identity_active() { :; }
         # shellcheck source=/dev/null
         source <(declare -f phys_guarded | sed '1s/phys_guarded/real_guarded/')
         GUARDS=

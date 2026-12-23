@@ -22,6 +22,12 @@ import (
 // allows socket paths of only 104 bytes.
 func controlServer(t *testing.T, delay time.Duration, answer string, lines chan<- string) string {
 	t.Helper()
+	return controlServerFunc(t, delay, func(string) string { return answer }, lines)
+}
+
+// controlServerFunc is controlServer with the answer chosen by command.
+func controlServerFunc(t *testing.T, delay time.Duration, answerTo func(line string) string, lines chan<- string) string {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "fl")
 	if err != nil {
 		t.Fatal(err)
@@ -44,6 +50,7 @@ func controlServer(t *testing.T, delay time.Duration, answer string, lines chan<
 			if lines != nil {
 				lines <- strings.TrimSpace(line)
 			}
+			answer := answerTo(strings.TrimSpace(line))
 			if answer == "" {
 				<-done
 			} else {

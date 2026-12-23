@@ -1,8 +1,8 @@
 # Issue #90: Store-bound replica membership — design
 
 [Issue](https://github.com/jsfakian/Flaminio/issues/90) · [spec](spec.md) ·
-[decisions](decisions.md) · [Proposed ADR](adr-proposal.md). **Unapproved draft; not implemented.**
-Moved from #61 at `5696573a126c0abe26347d3c9700e557489613cf`; its historical approvals are
+[decisions](decisions.md) · [Proposed ADR](adr-proposal.md). **Approved 2026-11-20;
+implemented on the issue branch** ([report](report.md)). Moved from #61 at `5696573a126c0abe26347d3c9700e557489613cf`; its historical approvals are
 provenance, not approval of #90 or of these corrections.
 
 The facts it starts from:
@@ -71,7 +71,8 @@ join; do not erase/recreate history. With root profile, transfer and durably ver
 committed **and pinned** root and its receipts using #58's root/barrier transitions, including
 roots retained by ongoing ships/readers. Current-only reconstruction is never sufficient.
 
-A pure `CompletionFrontier` binds first_epoch, epoch, newRef, replacement operation, chunk
+The join's frontier (as built: the chunk version, epoch and operation that `ChangeIsr` compares,
+with no separate `CompletionFrontier` type, as the profiles below it refuse) binds first_epoch, epoch, newRef, replacement operation, chunk
 version, snapshot catalog/header revision, current generation and root-set/barrier digest.
 Cut/root/membership updates share the existing target metadata mutation slot. Before proposing
 join, recheck against the latest view; `ChangeIsr` compares header/chunk versions plus operation
@@ -138,6 +139,10 @@ requires separately authorized qualified physical fixtures admitted by physical-
 same RF2 workload and exact disk ownership; it is unavailable in the current VM lab. Never
 invent physical attestations or a bypass. Save topology/claims, stop load, delete only owned
 volumes through exact cleanup, restore configuration and verify baseline after authorized work.
+
+One more check needs a converted volume and a real `ublk` device: enroll a volume of first epoch 0,
+then attach, write, read and detach it through the CSI driver
+([decisions](decisions.md): tested in parts until then).
 
 Implementation updates protocol §§1/3/6/7/9, architecture §10.1, README, lab guide/follow-ups,
 Make help and CLI to actual behavior and evidence. #61 remains cloud policy and #45 recovery

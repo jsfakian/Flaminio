@@ -31,8 +31,6 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
-	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,54 +75,6 @@ func nodeKey(id string) string            { return prefix + "nodes/" + id }
 func aliveKey(id string) string           { return prefix + "alive/" + id }
 func tombstoneKey(id string) string       { return prefix + "tombstones/" + id }
 
-// tombstoneRecord is the etcd value for a deleted volume until every node that held its
-// chunks has confirmed local deletion (docs/followups.md §8).
-type tombstoneRecord struct {
-	Nodes     []string        `json:"nodes"`
-	Confirmed map[string]bool `json:"confirmed,omitempty"`
-}
-
-func (t tombstoneRecord) pending() []string {
-	var out []string
-	for _, n := range t.Nodes {
-		if !t.Confirmed[n] {
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
-func tombstonePB(id string, t tombstoneRecord) *metav1.Tombstone {
-	return &metav1.Tombstone{Volume: id, Nodes: append([]string{}, t.Nodes...), Pending: t.pending()}
-}
-
-// replicaNodes returns every node that held (or was moving) a replica of the volume's chunks.
-func replicaNodes(chunks []domain.Chunk) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	add := func(n string) {
-		if n == "" {
-			return
-		}
-		if _, ok := seen[n]; ok {
-			return
-		}
-		seen[n] = struct{}{}
-		out = append(out, n)
-	}
-	for _, c := range chunks {
-		for _, n := range c.Replicas {
-			add(n)
-		}
-		if c.Moving != nil {
-			add(c.Moving.From)
-			add(c.Moving.To)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
 // Service is the metadata service.
 type Service struct {
 	metav1.UnimplementedMetadataServiceServer
@@ -139,6 +89,12 @@ type Service struct {
 	recoveryCursors  []sourceCursor
 	recoveryCohort   map[string]rootObservation
 	recoveryPrev     map[string]rootObservation
+
+	grantOnce  sync.Once
+	grantTable *grantTable
+
+	legacySrcMu sync.Mutex
+	legacySrc   []byte
 }
 
 // New returns a service on store.
@@ -159,9 +115,13 @@ func errStatus(err error) error {
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, domain.ErrExists):
 		return status.Error(codes.AlreadyExists, err.Error())
-	case errors.Is(err, domain.ErrPlacement), errors.Is(err, domain.ErrNotTarget), errors.Is(err, domain.ErrUseConflict):
+	case errors.Is(err, domain.ErrPlacement), errors.Is(err, domain.ErrNotTarget), errors.Is(err, domain.ErrUseConflict), errors.Is(err, domain.ErrPrecondition), errors.Is(err, domain.ErrOverflow):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, domain.ErrUseChanged):
+	case errors.Is(err, domain.ErrUseChanged), errors.Is(err, domain.ErrConflict):
+		return status.Error(codes.Aborted, err.Error())
+	case errors.Is(err, domain.ErrNoRoom):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, kv.ErrSnapshotGone):
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, kv.ErrOversized):
 		return status.Error(codes.DataLoss, err.Error())
@@ -185,6 +145,25 @@ func (s *Service) RegisterNode(ctx context.Context, r *metav1.RegisterNodeReques
 	n := r.GetNode()
 	if n == nil || !domain.ValidID(n.GetId()) {
 		return nil, errStatus(fmt.Errorf("%w: node needs a valid id", domain.ErrInvalid))
+	}
+	if n.GetStoreGeneration() != 0 {
+		return nil, errStatus(fmt.Errorf("%w: callers never supply a store generation", domain.ErrInvalid))
+	}
+	if n.GetStoreUuid() != "" && !domain.ValidStoreUUID(n.GetStoreUuid()) {
+		return nil, errStatus(fmt.Errorf("%w: store uuid", domain.ErrInvalid))
+	}
+	mode, _, err := s.ensureIdentityMode(ctx)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	if mode.Mode == domain.ModeActive {
+		return s.registerIdentityNode(ctx, n)
+	}
+	if mode.Mode != domain.ModeLegacy {
+		return nil, status.Error(codes.FailedPrecondition, "RegisterNode is refused while enrolling; observe the store through ObserveEnrollmentStore")
+	}
+	if n.GetStoreUuid() != "" {
+		return nil, status.Error(codes.FailedPrecondition, "store identity is reported through ObserveEnrollmentStore until activation")
 	}
 	// Merge labels into any existing record so the data plane's address registration does not
 	// wipe failure-domain labels the agent set, and the agent can overlay zone/rack without
@@ -261,16 +240,10 @@ func (s *Service) RegisterNode(ctx context.Context, r *metav1.RegisterNodeReques
 }
 
 func (s *Service) NodeHeartbeat(ctx context.Context, r *metav1.NodeHeartbeatRequest) (*metav1.NodeHeartbeatResponse, error) {
-	if _, ok, err := s.kv.Get(ctx, nodeKey(r.GetNode())); err != nil || !ok {
-		if err == nil {
-			err = fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, r.GetNode())
-		}
-		return nil, errStatus(err)
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-	if err := s.kv.PutTTL(ctx, aliveKey(r.GetNode()), []byte("1"), s.opts.TTL); err != nil {
-		return nil, errStatus(err)
-	}
-	return &metav1.NodeHeartbeatResponse{TtlSeconds: uint32(s.opts.TTL / time.Second)}, nil
+	return s.heartbeatIdentity(ctx, r)
 }
 
 func (s *Service) ListNodes(ctx context.Context, _ *metav1.ListNodesRequest) (*metav1.ListNodesResponse, error) {
@@ -307,7 +280,14 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 			return nil, err
 		}
 		id := strings.TrimPrefix(e.Key, prefix+"nodes/")
-		out = append(out, &metav1.Node{Id: id, Address: rec.Address, Labels: rec.Labels, Alive: live[id], Draining: draining[id]})
+		node := &metav1.Node{Id: id, Address: rec.Address, Labels: rec.Labels, Alive: live[id], Draining: draining[id]}
+		if life, _, ok, err := s.readLifetime(ctx, id); err != nil {
+			return nil, err
+		} else if ok && life.LastUUID != nil {
+			node.StoreUuid = *life.LastUUID
+			node.StoreGeneration = life.Generation
+		}
+		out = append(out, node)
 	}
 	return out, nil
 }
@@ -315,9 +295,28 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 // readHeader returns a volume's header and its revision. A volume still being created does not
 // exist yet.
 func (s *Service) readHeader(ctx context.Context, id string) (domain.Header, int64, error) {
-	e, ok, err := s.kv.Get(ctx, volumeKey(id))
+	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxIdentityHeaderBytes)
 	if err != nil {
 		return domain.Header{}, 0, err
+	}
+	if ok {
+		ih, identity, err := decodeStoredHeader(id, e.Value)
+		if err != nil {
+			return domain.Header{}, 0, err
+		}
+		if identity {
+			h := ih.Header
+			if ih.IdentityState == domain.IdentityStateQuarantined {
+				return h, e.Rev, status.Error(codes.FailedPrecondition, "volume is quarantined")
+			}
+			if h.Creating || h.Deleting {
+				return h, 0, fmt.Errorf("%w: volume %q", domain.ErrNotFound, id)
+			}
+			if (h.CreateOperation == "") != (h.CreateSpec == nil) {
+				return h, 0, status.Errorf(codes.DataLoss, "volume %q has an incomplete create identity", id)
+			}
+			return h, e.Rev, nil
+		}
 	}
 	return decodeHeader(id, e, ok)
 }
@@ -415,6 +414,27 @@ func (s *Service) readVolumeView(ctx context.Context, id string, expectedRevisio
 		for i, e := range entries {
 			if e.Key != chunkKey(id, uint32(i)) {
 				return nil, 0, status.Errorf(codes.Internal, "volume %q: chunk key %q, want %q", id, e.Key, chunkKey(id, uint32(i)))
+			}
+			var probe struct {
+				IdentitySchema uint32 `json:"identity_schema"`
+			}
+			_ = json.Unmarshal(e.Value, &probe)
+			if probe.IdentitySchema == domain.IdentitySchema {
+				c, err := domain.DecodeIdentityChunk(e.Value, h.Replicas)
+				if err != nil {
+					return nil, 0, status.Error(codes.DataLoss, err.Error())
+				}
+				if c.IdentityState == domain.IdentityStateQuarantined {
+					return nil, 0, status.Error(codes.FailedPrecondition, "chunk is quarantined")
+				}
+				for _, r := range c.ReplicaRefs {
+					v.Chunks[i].Replicas = append(v.Chunks[i].Replicas, r.Node)
+				}
+				for _, r := range c.ISRRefs {
+					v.Chunks[i].ISR = append(v.Chunks[i].ISR, r.Node)
+				}
+				v.Chunks[i].ISRVer = c.ISRVer
+				continue
 			}
 			if err := json.Unmarshal(e.Value, &v.Chunks[i]); err != nil {
 				return nil, 0, status.Errorf(codes.Internal, "volume %q: chunk %d: %v", id, i, err)
@@ -521,33 +541,22 @@ func (s *Service) CreateVolume(ctx context.Context, r *metav1.CreateVolumeReques
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	return &metav1.CreateVolumeResponse{Volume: volumePB(v)}, nil
-}
-
-// deleteChunks deletes a volume's chunk records, in batches, each conditional on `cmps`: a
-// creation's claim, or a deleted header still being absent. It stops, reporting false, when the
-// condition fails: the chunk records are someone else's by then (a newer creation's).
-func (s *Service) deleteChunks(ctx context.Context, id string, cmps []kv.Cmp) (bool, error) {
-	entries, err := s.kv.List(ctx, chunkPrefix(id))
+	vol, err := s.volumeResponse(ctx, v)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	for len(entries) > 0 {
-		n := min(len(entries), kv.MaxTxnOps)
-		ops := make([]kv.Op, n)
-		for i := range n {
-			ops[i] = kv.Op{Key: entries[i].Key, Delete: true}
-		}
-		ok, err := s.kv.Txn(ctx, cmps, ops)
-		if err != nil || !ok {
-			return false, err
-		}
-		entries = entries[n:]
-	}
-	return true, nil
+	return &metav1.CreateVolumeResponse{Volume: vol}, nil
 }
 
 func (s *Service) GetVolume(ctx context.Context, r *metav1.GetVolumeRequest) (*metav1.GetVolumeResponse, error) {
+	if s.identityActive(ctx) {
+		h, chunks, _, err := s.readIdentityVolume(ctx, r.GetId())
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		return &metav1.GetVolumeResponse{Volume: identityVolumePB(h, chunks)}, nil
+	}
+	// Read-only legacy inventory remains available before activation.
 	v, err := s.readVolume(ctx, r.GetId())
 	if err != nil {
 		return nil, errStatus(err)
@@ -563,180 +572,26 @@ func (s *Service) GetVolume(ctx context.Context, r *metav1.GetVolumeRequest) (*m
 // marked; the next DeleteVolume of the volume finishes it. It drops the chunk records last. Nodes
 // delete their local replicas and ConfirmDeletion; the tombstone goes when all have confirmed.
 func (s *Service) DeleteVolume(ctx context.Context, r *metav1.DeleteVolumeRequest) (*metav1.DeleteVolumeResponse, error) {
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, errStatus(err)
-			}
-		}
-		e, ok, err := s.kv.GetBounded(ctx, volumeKey(r.GetId()), domain.MaxCreateRecordBytes)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if !ok {
-			// A deletion whose chunk records were not all deleted (deleteChunks failed after its
-			// commit) leaves them for its retry to clear, while the header is still absent.
-			if err := s.cleanupOrphanPublicChunks(ctx, r.GetId()); err != nil {
-				return nil, errStatus(err)
-			}
-			return nil, errStatus(fmt.Errorf("%w: volume %q", domain.ErrNotFound, r.GetId()))
-		}
-		// A header that does not parse needs no mark: readHeader fails on it, so no move or ISR
-		// change can commit against it either, and the deletion must still be able to remove it.
-		rev := e.Rev
-		h, herr := decodeHeaderBounded(e.Value)
-		if herr == nil && isUnpublishedCreating(h) {
-			// Never-published creating claim: delete-only proof-based rollback (docs/issues/76 S8).
-			// No Deleting mark Put — that would fail under etcd NOSPACE and is unnecessary for
-			// an incarnation that never authorized materialization.
-			h.ID = r.GetId()
-			if err := s.stepUnpublishedRollback(ctx, h, rev); err != nil {
-				if status.Code(err) == codes.Aborted {
-					continue
-				}
-				return nil, errStatus(err)
-			}
-			return &metav1.DeleteVolumeResponse{}, nil
-		}
-		if herr == nil && !h.Deleting {
-			h.Deleting = true
-			b, _ := json.Marshal(h)
-			marked, ok, err := s.kv.TxnRev(ctx, []kv.Cmp{{Key: e.Key, Rev: e.Rev}}, []kv.Op{{Key: e.Key, Value: b}})
-			if err != nil {
-				return nil, errStatus(err)
-			}
-			if !ok {
-				continue
-			}
-			// The revision the mark wrote: no read, so nothing can come between.
-			rev = marked
-		}
-		// Marked: no move or ISR change can commit now, so the listing below stays current.
-		entries, err := s.kv.List(ctx, chunkPrefix(r.GetId()))
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		chunks := make([]domain.Chunk, 0, len(entries))
-		for _, ce := range entries {
-			var c domain.Chunk
-			if err := json.Unmarshal(ce.Value, &c); err != nil {
-				return nil, errStatus(err)
-			}
-			chunks = append(chunks, c)
-		}
-		ops := []kv.Op{{Key: e.Key, Delete: true}}
-		if nodes := replicaNodes(chunks); len(nodes) > 0 {
-			tb, _ := json.Marshal(tombstoneRecord{Nodes: nodes})
-			ops = append(ops, kv.Op{Key: tombstoneKey(r.GetId()), Value: tb})
-		}
-		ok, err = s.kv.Txn(ctx, []kv.Cmp{{Key: e.Key, Rev: rev}}, ops)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if ok {
-			// The header must stay absent: a creation that claims the id meanwhile deletes the
-			// leftovers itself, under its own claim, and these records are its own by then.
-			_, err := s.deleteChunks(ctx, r.GetId(), []kv.Cmp{{Key: e.Key, Rev: 0}})
-			return &metav1.DeleteVolumeResponse{}, errStatus(err)
-		}
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-	return nil, status.Error(codes.Aborted, "too much contention")
+	return s.deleteIdentityVolume(ctx, r)
 }
 
 func (s *Service) ListTombstones(ctx context.Context, r *metav1.ListTombstonesRequest) (*metav1.ListTombstonesResponse, error) {
-	if !domain.ValidID(r.GetNode()) {
-		return nil, errStatus(fmt.Errorf("%w: node id %q", domain.ErrInvalid, r.GetNode()))
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-	entries, err := s.kv.List(ctx, prefix+"tombstones/")
-	if err != nil {
-		return nil, errStatus(err)
-	}
-	out := &metav1.ListTombstonesResponse{}
-	for _, e := range entries {
-		var t tombstoneRecord
-		if err := json.Unmarshal(e.Value, &t); err != nil {
-			return nil, errStatus(err)
-		}
-		if t.Confirmed[r.GetNode()] {
-			continue
-		}
-		pending := false
-		for _, n := range t.Nodes {
-			if n == r.GetNode() {
-				pending = true
-				break
-			}
-		}
-		if !pending {
-			continue
-		}
-		id := strings.TrimPrefix(e.Key, prefix+"tombstones/")
-		out.Tombstones = append(out.Tombstones, tombstonePB(id, t))
-	}
-	return out, nil
+	return s.listIdentityTombstones(ctx, r)
 }
 
 func (s *Service) ConfirmDeletion(ctx context.Context, r *metav1.ConfirmDeletionRequest) (*metav1.ConfirmDeletionResponse, error) {
-	if !domain.ValidID(r.GetVolume()) || !domain.ValidID(r.GetNode()) {
-		return nil, errStatus(fmt.Errorf("%w: volume %q, node %q", domain.ErrInvalid, r.GetVolume(), r.GetNode()))
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, errStatus(err)
-			}
-		}
-		e, ok, err := s.kv.Get(ctx, tombstoneKey(r.GetVolume()))
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if !ok {
-			// Already fully confirmed and removed: idempotent success.
-			return &metav1.ConfirmDeletionResponse{}, nil
-		}
-		var t tombstoneRecord
-		if err := json.Unmarshal(e.Value, &t); err != nil {
-			return nil, errStatus(err)
-		}
-		named := false
-		for _, n := range t.Nodes {
-			if n == r.GetNode() {
-				named = true
-				break
-			}
-		}
-		if !named {
-			return nil, errStatus(fmt.Errorf("%w: node %q is not on tombstone %q", domain.ErrInvalid, r.GetNode(), r.GetVolume()))
-		}
-		if t.Confirmed == nil {
-			t.Confirmed = map[string]bool{}
-		}
-		already := t.Confirmed[r.GetNode()]
-		t.Confirmed[r.GetNode()] = true
-		var op kv.Op
-		if len(t.pending()) == 0 {
-			op = kv.Op{Key: e.Key, Delete: true}
-		} else {
-			b, _ := json.Marshal(t)
-			op = kv.Op{Key: e.Key, Value: b}
-		}
-		rev, ok, err := s.kv.TxnRev(ctx, []kv.Cmp{{Key: e.Key, Rev: e.Rev}}, []kv.Op{op})
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if ok {
-			if !already {
-				logConfirmation(ctx, r.GetVolume(), r.GetNode(), t.pending(), rev)
-			}
-			return &metav1.ConfirmDeletionResponse{}, nil
-		}
-	}
-	return nil, status.Error(codes.Aborted, "too much contention")
+	return s.confirmIdentityDeletion(ctx, r)
 }
 
-// logConfirmation records a confirmation that newly confirmed a node, for audit after the fact
-// (docs/issues/14, S4): the caller, where it called from and with which certificate, and the
-// write's revision. A confirmation is what lets a deleted volume's id be created again.
 func logConfirmation(ctx context.Context, volume, node string, pending []string, rev int64) {
 	caller := "unauthenticated"
 	if id, ok := callerOf(ctx); ok {
@@ -756,211 +611,22 @@ func logConfirmation(ctx context.Context, volume, node string, pending []string,
 }
 
 func (s *Service) Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error) {
-	profile, err := requestedUseProfile(r.GetUseProfile())
-	if err != nil {
-		return nil, errStatus(err)
-	}
-	if !domain.ValidID(r.GetVolume()) {
-		return nil, errStatus(fmt.Errorf("%w: volume id %q", domain.ErrInvalid, r.GetVolume()))
-	}
-	if nonce := r.GetTargetNonce(); len(nonce) != 0 {
-		if !captoken.ValidTargetNonce(nonce) {
-			return nil, errStatus(fmt.Errorf("%w: target_nonce must be 32 bytes and not all zero", domain.ErrInvalid))
-		}
-		if r.GetUnlessTarget() {
-			return nil, errStatus(fmt.Errorf("%w: target_nonce and unless_target together", domain.ErrInvalid))
-		}
-	}
-	if !domain.ValidID(r.GetNode()) {
-		return nil, errStatus(fmt.Errorf("%w: node id %q", domain.ErrInvalid, r.GetNode()))
-	}
-	if r.GetUnlessTarget() && r.GetOnlyIfTarget() {
-		return nil, errStatus(fmt.Errorf("%w: unless_target and only_if_target together", domain.ErrInvalid))
-	}
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, errStatus(err)
-			}
-		}
-		h, rev, err := s.readHeader(ctx, r.GetVolume())
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if _, err := h.ChunkCount(); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
-		}
-		if h.ID != r.GetVolume() {
-			return nil, status.Error(codes.DataLoss, "volume header id disagrees with its key")
-		}
-		_, tombstoned, err := s.kv.Get(ctx, tombstoneKey(h.ID))
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		snapshot := useSnapshot(h, rev, tombstoned)
-		if r.GetOnlyIfTarget() && h.Target != r.GetNode() {
-			return nil, errStatus(fmt.Errorf("%w: %s's target is %q, not %s", domain.ErrNotTarget, h.ID, h.Target, r.GetNode()))
-		}
-		if r.GetUnlessTarget() && h.Target == r.GetNode() {
-			// The ordinary-only model gate runs even on this credential-free shortcut.
-			// It can seal Unknown without deposing an admitted target at maximum epoch.
-			p, err := domain.PlanOrdinaryAdmission(snapshot, snapshot, r.GetNode(), profile)
-			if err != nil {
-				return nil, errStatus(err)
-			}
-			committed, revision, err := s.commitUsePlan(ctx, h, p)
-			if errors.Is(err, domain.ErrUseChanged) {
-				continue
-			}
-			if err != nil {
-				return nil, errStatus(err)
-			}
-			v, err := s.pinnedUseVolume(ctx, committed, revision)
-			if err != nil {
-				return nil, useResponseError(committed, revision, p.Changed, err)
-			}
-			return &metav1.AttachResponse{Volume: volumePB(v)}, nil
-		}
-		p, err := domain.PlanOrdinaryUse(snapshot, snapshot, r.GetNode(), profile)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		h.Epoch, h.Target, h.Use = p.After.Epoch, p.After.Target, p.After.Use
-		b, err := encodeRecord(h)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		attachRev, ok, err := s.kv.TxnRev(ctx, useComparisons(p), []kv.Op{{Key: volumeKey(h.ID), Value: b}})
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if !ok {
-			continue
-		}
-		// This write is known to have committed. Every response error retains its epoch and
-		// revision; a superseding header prevents a pinned response, without undoing the write.
-		committedError := func(err error) error {
-			mapped := status.Convert(errStatus(err))
-			return status.Errorf(mapped.Code(), "attach committed volume=%s epoch=%d revision=%d; response unavailable: %s",
-				h.ID, h.Epoch, attachRev, mapped.Message())
-		}
-		v, _, err := s.readVolumeView(ctx, h.ID, attachRev)
-		if err != nil {
-			return nil, committedError(err)
-		}
-		if !reflect.DeepEqual(v.Header, h) {
-			return nil, committedError(status.Error(codes.Internal, "pinned header does not match committed attach"))
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, committedError(err)
-		}
-		out := &metav1.AttachResponse{Volume: volumePB(v)}
-		if s.opts.TokenKey != nil {
-			out.Token, err = captoken.Sign(s.opts.TokenKey, captoken.Claims{
-				Volume: v.ID, Epoch: v.Epoch, FirstEpoch: v.FirstEpoch, Node: v.Target, IssuedAt: time.Now().Unix(),
-			})
-			if err != nil {
-				return nil, committedError(status.Error(codes.Internal, err.Error()))
-			}
-			if len(r.GetTargetNonce()) != 0 {
-				out.TargetHandoff, err = captoken.SignHandoff(s.opts.TokenKey, captoken.HandoffNormal, r.GetTargetNonce(), out.Token)
-				if err != nil {
-					return nil, committedError(status.Error(codes.Internal, err.Error()))
-				}
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, committedError(err)
-		}
-		return out, nil
-	}
-	return nil, status.Error(codes.Aborted, "too much contention")
+	return s.attachIdentity(ctx, r)
 }
 
 func (s *Service) ChangeIsr(ctx context.Context, r *metav1.ChangeIsrRequest) (*metav1.ChangeIsrResponse, error) {
-	if len(r.GetChanges()) > domain.MaxChangesPerRequest {
-		return nil, errStatus(fmt.Errorf("%w: more than %d changes", domain.ErrInvalid, domain.MaxChangesPerRequest))
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-	changes := make([]domain.IsrChange, len(r.GetChanges()))
-	keys := make([]string, len(changes)+1)
-	keys[0] = volumeKey(r.GetVolume())
-	for i, c := range r.GetChanges() {
-		changes[i] = domain.IsrChange{Chunk: c.GetChunk(), ExpectedVer: c.GetExpectedVer(), NewISR: c.GetNewIsr(),
-			ChangeReplicas: c.GetChangeReplicas(), NewReplicas: c.GetNewReplicas()}
-		keys[i+1] = chunkKey(r.GetVolume(), c.GetChunk())
-	}
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, errStatus(err)
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, errStatus(err)
-		}
-		snapshot, err := s.kv.ReadSet(ctx, keys)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		h, rev, err := decodeHeader(r.GetVolume(), snapshot[0].Entry, snapshot[0].Found)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		count, err := h.ChunkCount()
-		if err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
-		}
-		cmps := []kv.Cmp{{Key: volumeKey(h.ID), Rev: rev}}
-		named := make([]domain.Chunk, len(changes))
-		for i, c := range changes {
-			if uint64(c.Chunk) >= uint64(count) {
-				return nil, errStatus(fmt.Errorf("%w: chunk %d out of range", domain.ErrInvalid, c.Chunk))
-			}
-			e := snapshot[i+1].Entry
-			if !snapshot[i+1].Found {
-				return nil, status.Errorf(codes.Internal, "volume %q: chunk %d missing", h.ID, c.Chunk)
-			}
-			if err := json.Unmarshal(e.Value, &named[i]); err != nil {
-				return nil, status.Errorf(codes.Internal, "volume %q: chunk %d: %v", h.ID, c.Chunk, err)
-			}
-			cmps = append(cmps, kv.Cmp{Key: e.Key, Rev: e.Rev})
-		}
-		reply := func(applied bool) *metav1.ChangeIsrResponse {
-			out := &metav1.ChangeIsrResponse{Applied: applied, Epoch: h.Epoch}
-			for _, c := range named {
-				out.Chunks = append(out.Chunks, chunkPB(c))
-			}
-			return out
-		}
-		// Only the current target may change ISRs. Another caller gets the current state,
-		// which tells a deposed target that it has been deposed.
-		caller, authenticated := callerOf(ctx)
-		if authenticated && caller.Node != h.Target {
-			return reply(false), nil
-		}
-		if !domain.CheckIsrChange(&h, named, r.GetEpoch(), changes) {
-			return reply(false), nil
-		}
-		domain.ApplyIsrChange(named, changes)
-		ops := make([]kv.Op, len(changes))
-		for i, c := range changes {
-			b, _ := json.Marshal(named[i])
-			ops[i] = kv.Op{Key: chunkKey(h.ID, c.Chunk), Value: b}
-		}
-		ok, err := s.kv.Txn(ctx, cmps, ops)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if ok {
-			return reply(true), nil
-		}
-	}
-	return nil, status.Error(codes.Aborted, "too much contention")
+	return s.changeIdentityIsr(ctx, r)
 }
 
 func drainKey(node string) string { return prefix + "drain/" + node }
 
 func (s *Service) DrainNode(ctx context.Context, r *metav1.DrainNodeRequest) (*metav1.DrainNodeResponse, error) {
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
+	}
 	if !domain.ValidID(r.GetNode()) {
 		return nil, errStatus(fmt.Errorf("%w: node id %q", domain.ErrInvalid, r.GetNode()))
 	}
@@ -1009,11 +675,16 @@ func (s *Service) markDrain(ctx context.Context, node string) (*metav1.DrainNode
 		if !gok {
 			continue
 		}
+		_, modeRev, err := s.requireActive(ctx)
+		if err != nil {
+			return nil, err
+		}
 		rev, applied, err := s.kv.TxnRev(ctx,
 			[]kv.Cmp{
 				{Key: nodeKey(node), Rev: ne.Rev},
 				{Key: placementGateKey, Rev: ge.Rev},
 				{Key: drainKey(node), Rev: 0},
+				{Key: identityModeKey(), Rev: modeRev},
 			},
 			[]kv.Op{
 				{Key: drainKey(node), Value: []byte("1")},
@@ -1061,10 +732,15 @@ func (s *Service) unmarkDrain(ctx context.Context, node string) (*metav1.DrainNo
 		if !gok {
 			continue
 		}
+		_, modeRev, err := s.requireActive(ctx)
+		if err != nil {
+			return nil, err
+		}
 		applied, err := s.kv.Txn(ctx,
 			[]kv.Cmp{
 				{Key: drainKey(node), Rev: de.Rev},
 				{Key: placementGateKey, Rev: ge.Rev},
+				{Key: identityModeKey(), Rev: modeRev},
 			},
 			[]kv.Op{
 				{Key: drainKey(node), Delete: true},
@@ -1104,75 +780,8 @@ func (s *Service) ListVolumes(ctx context.Context, _ *metav1.ListVolumesRequest)
 // move then finds the volume gone (NotFound). An attach meanwhile makes the move read again.
 // A currently draining destination is refused before any CheckMove no-op.
 func (s *Service) MoveReplica(ctx context.Context, r *metav1.MoveReplicaRequest) (*metav1.MoveReplicaResponse, error) {
-	if !domain.ValidID(r.GetFrom()) || !domain.ValidID(r.GetTo()) {
-		return nil, errStatus(fmt.Errorf("%w: node ids %q, %q", domain.ErrInvalid, r.GetFrom(), r.GetTo()))
+	if _, _, err := s.requireActive(ctx); err != nil {
+		return nil, err
 	}
-	to := r.GetTo()
-	for attempt := range retries {
-		if attempt > 0 {
-			if err := backoff(ctx, attempt); err != nil {
-				return nil, errStatus(err)
-			}
-		}
-		gateRev, err := s.readPlacementGate(ctx)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if _, ok, err := s.kv.Get(ctx, nodeKey(to)); err != nil || !ok {
-			if err == nil {
-				err = fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, to)
-			}
-			return nil, errStatus(err)
-		}
-		draining, err := s.nodeIsDraining(ctx, to)
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if draining {
-			return nil, status.Errorf(codes.FailedPrecondition, "destination %q is draining", to)
-		}
-		h, hrev, err := s.readHeader(ctx, r.GetVolume())
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		count, err := h.ChunkCount()
-		if err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %q: %v; operator action is required", h.ID, err)
-		}
-		if uint64(r.GetChunk()) >= uint64(count) {
-			return nil, errStatus(fmt.Errorf("%w: chunk %d out of range", domain.ErrInvalid, r.GetChunk()))
-		}
-		e, ok, err := s.kv.Get(ctx, chunkKey(h.ID, r.GetChunk()))
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if !ok {
-			return nil, errStatus(s.chunkMissing(ctx, h.ID, r.GetChunk()))
-		}
-		var c domain.Chunk
-		if err := json.Unmarshal(e.Value, &c); err != nil {
-			return nil, errStatus(err)
-		}
-		if !domain.CheckMove(&c, r.GetFrom(), to) {
-			return &metav1.MoveReplicaResponse{Applied: false, Chunk: chunkPB(c)}, nil
-		}
-		domain.ApplyMove(&c, r.GetFrom(), to)
-		b, _ := json.Marshal(c)
-		// Gate + header + chunk: a concurrent mark/undrain or registration invalidates a stale
-		// admission pass (docs/issues/78). The header compare also fences deletion (#8).
-		ok, err = s.kv.Txn(ctx,
-			[]kv.Cmp{
-				{Key: placementGateKey, Rev: gateRev},
-				{Key: e.Key, Rev: e.Rev},
-				{Key: volumeKey(h.ID), Rev: hrev},
-			},
-			[]kv.Op{{Key: e.Key, Value: b}})
-		if err != nil {
-			return nil, errStatus(err)
-		}
-		if ok {
-			return &metav1.MoveReplicaResponse{Applied: true, Chunk: chunkPB(c)}, nil
-		}
-	}
-	return nil, status.Error(codes.Aborted, "too much contention")
+	return s.moveIdentityReplica(ctx, r)
 }

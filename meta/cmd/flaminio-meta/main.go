@@ -9,28 +9,34 @@
 //	flaminio-meta [--server host:7400] [--target-nonce HEX] attach <volume> <node> [unless-target|only-if-target]
 //	flaminio-meta [--server host:7400] delete <volume>
 //	flaminio-meta [--server host:7400] volumes
+//	flaminio-meta [--server host:7400] stores [volume]     (lost stores, blocked chunks, quarantines)
 //	flaminio-meta [--server host:7400] move <volume> <chunk> <from> <to>
 //	flaminio-meta [--server host:7400] drain <node> [timeout]     (default 30m; waits until done)
 //	flaminio-meta [--server host:7400] undrain <node>
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
 //	flaminio-meta [--server host:7400] --trust-domain <td> confirm <volume> <node> --replicas-deleted
+//	flaminio-meta [--server host:7400] enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
 //
-// Sizes take K, M, G and T suffixes (powers of 1024).
+// Sizes take K, M, G and T suffixes (powers of 1024). Create, attach and ordinary mutation
+// require identity mode ACTIVE. A new database starts LEGACY; enroll-store is administrator
+// maintenance. After activation, get reports replicaRefs/isrRefs and nodes report storeUuid
+// and storeGeneration.
 //
 // The server requires mutual TLS: --tls-cert/--tls-key are its certificate, --tls-ca verifies
 // callers, whose SPIFFE IDs must be in --trust-domain. --token-key signs capability tokens.
 // --etcd-cert/--etcd-key/--etcd-ca authenticate it to etcd. --insecure turns all of that off,
 // for development only. The client takes --cert, --key and --ca.
 //
-// confirm records that node holds no replica of volume any more, as node's own agent (its
-// certificate, in --trust-domain); --replicas-deleted asserts it. Its only supported entry point
-// is `lab.sh vol-confirm`, which checks on the node first, never a command typed or taken from
-// shell history. A wrong confirmation lets the id be created again while the node still holds
-// replicas: the new volume then serves the old one's data there, or is deposed by them
-// (docs/issues/14).
+// confirm records that node holds no replica of volume any more, as node's own IO or an
+// administrator (the certificate, in --trust-domain); --replicas-deleted asserts it. Its only
+// supported entry point is `lab.sh vol-confirm`, which checks on the node first, never a
+// command typed or taken from shell history. A wrong confirmation lets the id be created again
+// while the node still holds replicas: the new volume then serves the old one's data there, or
+// is deposed by them (docs/issues/14).
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -225,13 +231,15 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|delete|volumes|move|drain|undrain|tombstones|confirm [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|delete|volumes|stores|move|drain|undrain|tombstones|confirm|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   confirm <volume> <node> --replicas-deleted: only through lab.sh vol-confirm, which checks on the
-  node first; never typed by hand or taken from shell history. A node confirmed while it still
-  holds replicas keeps them, and a volume created again with that name serves their data there,
-  or is deposed by them (docs/issues/14).`
+  node first; never typed by hand or taken from shell history. Confirm as the node's IO or an
+  administrator. A node confirmed while it still holds replicas keeps them, and a volume created
+  again with that name serves their data there, or is deposed by them (docs/issues/14).
+  enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
+  Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
 // replicasDeleted is confirm's acknowledgement: the caller asserts that every replica of the
 // volume on the node is deleted.
@@ -262,13 +270,14 @@ func confirmArgs(args []string) (volume, node string, err error) {
 	return pos[0], pos[1], nil
 }
 
-// agentIdentity is the identity in the client certificate, which must be node's agent in
-// trustDomain: the leaf (the file's first certificate, as tls.LoadX509KeyPair loads it) with
-// exactly one URI SAN, read as pki.PeerIdentity reads a peer's. It is checked before any call.
-// Its validity dates and its chain to the CA are left to the server, which verifies both.
-func agentIdentity(files pki.Files, trustDomain, node string) (pki.Identity, error) {
+// cleanupIdentity is the identity in the client certificate, which must be node's IO or an
+// administrator in trustDomain: the leaf (the file's first certificate, as tls.LoadX509KeyPair
+// loads it) with exactly one URI SAN, read as pki.PeerIdentity reads a peer's. It is checked
+// before any call. Its validity dates and its chain to the CA are left to the server, which
+// verifies both.
+func cleanupIdentity(files pki.Files, trustDomain, node string) (pki.Identity, error) {
 	fail := func(format string, a ...any) (pki.Identity, error) {
-		return pki.Identity{}, fmt.Errorf("confirm for %s: %s: only %s's own agent confirms, through lab.sh vol-confirm",
+		return pki.Identity{}, fmt.Errorf("confirm for %s: %s: only %s's own IO or an administrator confirms, through lab.sh vol-confirm",
 			node, fmt.Sprintf(format, a...), node)
 	}
 	if trustDomain == "" {
@@ -295,10 +304,52 @@ func agentIdentity(files pki.Files, trustDomain, node string) (pki.Identity, err
 	if id.TrustDomain != trustDomain {
 		return fail("%s is in trust domain %q, want %q", id, id.TrustDomain, trustDomain)
 	}
-	if id.Admin != "" || id.Component != "agent" || id.Node != node {
+	if id.Admin == "" && (id.Component != "io" || id.Node != node) {
 		return fail("the certificate is %s", id)
 	}
 	return id, nil
+}
+
+func nodeStore(ctx context.Context, c metav1.MetadataServiceClient, node string) (string, uint64, error) {
+	l, err := c.ListNodes(ctx, &metav1.ListNodesRequest{})
+	if err != nil {
+		return "", 0, err
+	}
+	for _, n := range l.GetNodes() {
+		if n.GetId() != node {
+			continue
+		}
+		if n.GetStoreUuid() == "" || n.GetStoreGeneration() == 0 {
+			return "", 0, fmt.Errorf("%s has no observed store identity", node)
+		}
+		return n.GetStoreUuid(), n.GetStoreGeneration(), nil
+	}
+	return "", 0, fmt.Errorf("%s is not registered", node)
+}
+
+func listIdentityTombstones(ctx context.Context, c metav1.MetadataServiceClient, node, uuid string, gen uint64) ([]*metav1.Tombstone, error) {
+	var (
+		out    []*metav1.Tombstone
+		cursor []byte
+	)
+	for range 1024 {
+		r, err := c.ListTombstones(ctx, &metav1.ListTombstonesRequest{
+			Node: node, Ref: &metav1.ReplicaRef{Node: node, DeviceUuid: uuid},
+			ObservedStoreGeneration: gen, Limit: 32, Cursor: cursor,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r.GetTombstones()...)
+		if r.GetComplete() {
+			return out, nil
+		}
+		if len(r.GetNextCursor()) == 0 || bytes.Equal(r.GetNextCursor(), cursor) {
+			return nil, errors.New("tombstone list cursor did not advance")
+		}
+		cursor = r.GetNextCursor()
+	}
+	return nil, errors.New("tombstone list exceeded its page bound")
 }
 
 // pendingFor returns the tombstone of volume in a node's listing, if it lists it.
@@ -359,7 +410,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 		if volume, node, err = confirmArgs(args[1:]); err != nil {
 			return err
 		}
-		if identity, err = agentIdentity(files, *trustDomain, node); err != nil {
+		if identity, err = cleanupIdentity(files, *trustDomain, node); err != nil {
 			return err
 		}
 	}
@@ -460,6 +511,8 @@ func client(args []string, stdout, stderr io.Writer) error {
 		}
 	case "volumes":
 		out, err = c.ListVolumes(ctx, &metav1.ListVolumesRequest{})
+	case "stores":
+		return reportStores(ctx, c, argOr(args, 1, ""), stdout)
 	case "move":
 		if err = need(4); err == nil {
 			var chunk uint64
@@ -480,54 +533,77 @@ func client(args []string, stdout, stderr io.Writer) error {
 			out, err = c.DrainNode(ctx, &metav1.DrainNodeRequest{Node: args[1], Draining: false})
 		}
 	case "tombstones":
-		// One node's, or every registered node's, each tombstone once.
-		var nodes []string
+		// One node's, or every registered node's, each tombstone once, pending for the nodes
+		// among them that list it: the service answers for one store at a time.
+		var listed *metav1.ListNodesResponse
+		if listed, err = c.ListNodes(ctx, &metav1.ListNodesRequest{}); err != nil {
+			break
+		}
+		want := ""
 		if len(args) > 1 {
-			nodes = []string{args[1]}
-		} else {
-			var l *metav1.ListNodesResponse
-			if l, err = c.ListNodes(ctx, &metav1.ListNodesRequest{}); err != nil {
-				break
-			}
-			for _, n := range l.GetNodes() {
-				nodes = append(nodes, n.GetId())
-			}
+			want = args[1]
 		}
 		all := &metav1.ListTombstonesResponse{}
-		seen := map[string]bool{}
-		for _, n := range nodes {
-			var l *metav1.ListTombstonesResponse
-			if l, err = c.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: n}); err != nil {
+		seen := map[string]*metav1.Tombstone{}
+		for _, n := range listed.GetNodes() {
+			if want != "" && n.GetId() != want {
+				continue
+			}
+			if n.GetStoreUuid() == "" || n.GetStoreGeneration() == 0 {
+				continue
+			}
+			var tombs []*metav1.Tombstone
+			if tombs, err = listIdentityTombstones(ctx, c, n.GetId(), n.GetStoreUuid(), n.GetStoreGeneration()); err != nil {
 				break
 			}
-			for _, t := range l.GetTombstones() {
-				if !seen[t.GetVolume()] {
-					seen[t.GetVolume()] = true
+			for _, t := range tombs {
+				if seen[t.GetVolume()] == nil {
+					seen[t.GetVolume()] = t
 					all.Tombstones = append(all.Tombstones, t)
 				}
+				first := seen[t.GetVolume()]
+				first.Pending = append(first.Pending, n.GetId())
 			}
+		}
+		if err == nil && want != "" && !slices.ContainsFunc(listed.GetNodes(), func(n *metav1.Node) bool { return n.GetId() == want }) {
+			err = fmt.Errorf("%s is not registered", want)
 		}
 		slices.SortFunc(all.Tombstones, func(a, b *metav1.Tombstone) int { return strings.Compare(a.GetVolume(), b.GetVolume()) })
 		out = all
+	case "enroll-store":
+		if len(args) < 2 {
+			return errors.New(enrollUsage)
+		}
+		return enrollStore(ctx, c, files, args[1:], stdout)
 	case "confirm":
 		// Read first: confirm only what the read shows pending for the node. The service's
 		// empty answer cannot say more, so what is printed comes from the read.
-		var l *metav1.ListTombstonesResponse
-		if l, err = c.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: node}); err != nil {
+		var uuid string
+		var gen uint64
+		if uuid, gen, err = nodeStore(ctx, c, node); err != nil {
 			break
 		}
-		t := pendingFor(l, volume)
+		var tombs []*metav1.Tombstone
+		if tombs, err = listIdentityTombstones(ctx, c, node, uuid, gen); err != nil {
+			break
+		}
+		t := pendingFor(&metav1.ListTombstonesResponse{Tombstones: tombs}, volume)
 		if t == nil {
 			fmt.Fprintf(stderr, "%s: %s is not pending for %s: nothing to confirm\n", identity, volume, node)
 			out = &metav1.Tombstone{}
 			break
 		}
-		fmt.Fprintf(stderr, "%s: confirming %s for %s: tombstone nodes %v, pending %v\n",
-			identity, volume, node, t.GetNodes(), t.GetPending())
-		if _, err = c.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: volume, Node: node}); err != nil {
+		fmt.Fprintf(stderr, "%s: confirming %s for %s: ref %s/%s first_epoch %d\n",
+			identity, volume, node, t.GetRef().GetNode(), t.GetRef().GetDeviceUuid(), t.GetFirstEpoch())
+		if _, err = c.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{
+			Volume: volume, Node: node, Ref: t.GetRef(), FirstEpoch: t.GetFirstEpoch(),
+			ObservedStoreGeneration: gen, ExpectedRootRevision: t.GetRootRevision(),
+			ExpectedRefRevision: t.GetRefRevision(), DeletionOperation: t.GetDeletionOperation(),
+			LegacyIncarnation: t.GetLegacyIncarnation(),
+		}); err != nil {
 			break
 		}
-		t.Pending = slices.DeleteFunc(t.Pending, func(n string) bool { return n == node })
+		t.PendingRef = false
 		out = t
 	default:
 		err = fmt.Errorf("unknown command %q", args[0])

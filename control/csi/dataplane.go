@@ -130,13 +130,19 @@ type VolumeState struct {
 // DeviceIdentity is sampled under one daemon entry lock. Empty State means absent.
 // The path is never used to learn an expected identity in the strict profile.
 type DeviceIdentity struct {
-	Volume, State, BootUUID, Device           string
+	Volume, State, BootUUID, Device, LID      string
 	Instance, Generation, FirstEpoch, Diskseq uint64
 	Rdev                                      deviceNumber
 }
 
 func (d DeviceIdentity) validLifetime() bool {
-	return domain.ValidID(d.Volume) && canonicalBootUUID(d.BootUUID) && d.Instance != 0 && d.Generation != 0 && d.FirstEpoch != 0 && d.Diskseq != 0 && d.Rdev != (deviceNumber{})
+	if !domain.ValidID(d.Volume) || !canonicalBootUUID(d.BootUUID) || d.Instance == 0 || d.Generation == 0 || d.Diskseq == 0 || d.Rdev == (deviceNumber{}) {
+		return false
+	}
+	if d.FirstEpoch == 0 {
+		return canonicalBootUUID(d.LID)
+	}
+	return d.LID == ""
 }
 
 // ConditionalDetacher is the strict cleanup seam. The complete node lifecycle
@@ -152,6 +158,9 @@ func (s ControlSocket) DetachDevice(ctx context.Context, expected DeviceIdentity
 		return errors.New("data plane: complete valid device lifetime required for conditional detach")
 	}
 	line := fmt.Sprintf("detach-device %s %s %d %d %d %s %d", expected.Volume, expected.BootUUID, expected.Instance, expected.Generation, expected.FirstEpoch, expected.Rdev, expected.Diskseq)
+	if expected.FirstEpoch == 0 {
+		line = fmt.Sprintf("detach-device-v2 %s %s %d %d %d %s %s %d", expected.Volume, expected.BootUUID, expected.Instance, expected.Generation, expected.FirstEpoch, expected.LID, expected.Rdev, expected.Diskseq)
+	}
 	answer, err := s.command(ctx, line)
 	var reply controlError
 	if errors.As(err, &reply) && string(reply) == expected.Volume+": identity: stale attachment" {
@@ -370,6 +379,9 @@ func (s ControlSocket) OperationStatus(ctx context.Context, volume, operation st
 	}
 	answer, err := s.command(ctx, command+" "+volume+" "+operation)
 	var reply controlError
+	if purpose == purposeNormal && errors.As(err, &reply) && strings.Contains(string(reply), "attachment-status-v2") {
+		answer, err = s.command(ctx, "attachment-status-v2 "+volume+" "+operation)
+	}
 	if errors.As(err, &reply) && string(reply) == volume+": stale attachment operation or purpose" {
 		return operationStatus{}, errStaleOperation
 	}
@@ -402,6 +414,9 @@ func parseOperationStatus(volume, operation, answer string) (operationStatus, er
 		return operationStatus{State: "starting", Epoch: epoch}, nil
 	case "bound":
 		id, err := parseDeviceInfo(volume, f[3])
+		if err != nil {
+			id, err = parseDeviceInfoV2(volume, f[3])
+		}
 		if err != nil || id.State == "starting" || id.Device == "" {
 			return bad()
 		}
@@ -499,6 +514,61 @@ func parseDeviceInfo(volume, answer string) (DeviceIdentity, error) {
 			return bad()
 		}
 		r.Diskseq, err = decimal(f[8], 64)
+		if err != nil || r.Diskseq == 0 {
+			return bad()
+		}
+	}
+	return r, nil
+}
+
+func parseDeviceInfoV2(volume, answer string) (DeviceIdentity, error) {
+	if len(answer) > 1023 {
+		return DeviceIdentity{}, errors.New("data plane: oversized device-info-v2")
+	}
+	if answer == "none" {
+		return DeviceIdentity{}, nil
+	}
+	f := strings.Split(answer, " ")
+	bad := func() (DeviceIdentity, error) {
+		return DeviceIdentity{}, fmt.Errorf("data plane: invalid device-info-v2 %q", answer)
+	}
+	if len(f) != 7 && len(f) != 10 || f[0] != volume || !domain.ValidID(f[0]) || !validState(f[1]) || !canonicalBootUUID(f[2]) {
+		return bad()
+	}
+	if (f[1] == "starting") != (len(f) == 7) {
+		return bad()
+	}
+	r := DeviceIdentity{Volume: f[0], State: f[1], BootUUID: f[2]}
+	for i, p := range []*uint64{&r.Instance, &r.Generation} {
+		n, err := decimal(f[i+3], 64)
+		if err != nil || n == 0 {
+			return bad()
+		}
+		*p = n
+	}
+	first, err := decimal(f[5], 64)
+	if err != nil || strconv.FormatUint(first, 10) != f[5] {
+		return bad()
+	}
+	r.FirstEpoch = first
+	if first == 0 {
+		if !canonicalBootUUID(f[6]) {
+			return bad()
+		}
+		r.LID = f[6]
+	} else if f[6] != "-" {
+		return bad()
+	}
+	if len(f) == 10 {
+		r.Device = f[7]
+		if !validUblkPath(r.Device) {
+			return DeviceIdentity{}, deviceError{r.Device, "not a canonical ublk device path"}
+		}
+		r.Rdev, err = parseDeviceNumber(f[8])
+		if err != nil {
+			return bad()
+		}
+		r.Diskseq, err = decimal(f[9], 64)
 		if err != nil || r.Diskseq == 0 {
 			return bad()
 		}

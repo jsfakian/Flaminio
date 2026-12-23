@@ -1,6 +1,7 @@
 package csi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -29,7 +30,7 @@ type lifecycleState interface {
 	createOwner(r ownerRecord) error
 	replaceOwner(prev, next ownerRecord) error
 	retireOwner(prev ownerRecord) error
-	profile(volume string, firstEpoch uint64) (incarnationProfile, bool, error)
+	profile(volume string, firstEpoch uint64, lid string) (incarnationProfile, bool, error)
 	putProfile(next incarnationProfile) error
 	holdWitness(r ownerRecord, p *pinnedPath) error
 	heldWitness(path string) bool
@@ -85,6 +86,8 @@ type lifecycleDataplane interface {
 type lifecycleMeta interface {
 	GetVolume(ctx context.Context, id string) (*metav1.Volume, error)
 	Attach(ctx context.Context, r *metav1.AttachRequest) (*metav1.AttachResponse, error)
+	AttachIdentityVolume(ctx context.Context, r *metav1.AttachIdentityVolumeRequest) (*metav1.AttachIdentityVolumeResponse, error)
+	readPagedVolumePinned(ctx context.Context, id string, firstEpoch uint64, lid []byte, headerRev, gateRev int64) (*metav1.Volume, error)
 	ReserveInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error)
 	StartInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.InitializationResponse, error)
 	FinishInitialization(ctx context.Context, r *metav1.InitializationRequest) (*metav1.VolumeResponse, error)
@@ -249,12 +252,17 @@ func (q lifecycleRequest) sameRequest(r ownerRecord) bool {
 
 func (l *nodeLifecycle) newOwner(q lifecycleRequest, firstEpoch uint64, operation string, purpose operationPurpose, nonce []byte) ownerRecord {
 	b := l.bootstrap()
-	return ownerRecord{
+	rec := ownerRecord{
 		Schema: stateSchema, Path: q.path, Kind: q.kind, Volume: q.volume, Stage: q.stage, Capability: q.capability,
 		Readonly: q.readonly, Phase: phaseReservedUnbound, LeafDev: deviceNumber{}.String(), FirstEpoch: firstEpoch,
 		BootID: b.bootID, MountNamespace: b.namespace, MountOptions: []string{}, SuperOptions: []string{},
 		Operation: operation, TargetNonce: nonce, Purpose: purpose,
 	}
+	if firstEpoch == 0 {
+		rec.Schema = 2
+		rec.IdentityProfile = "legacy-lid-v1"
+	}
+	return rec
 }
 
 // pathStatus maps a path inspection or pin failure: traversal of a symlink or another
@@ -372,7 +380,11 @@ func (l *nodeLifecycle) stage(ctx context.Context, q lifecycleRequest) error {
 		current = &rec
 	}
 	if !found {
-		if err := l.preflight(q, first, nil); err != nil {
+		lid := ""
+		if first == 0 {
+			lid = uuidText(v.GetLegacyIncarnation())
+		}
+		if err := l.preflightLID(q, first, lid, nil); err != nil {
 			return err
 		}
 	}
@@ -380,8 +392,11 @@ func (l *nodeLifecycle) stage(ctx context.Context, q lifecycleRequest) error {
 	if err != nil {
 		return err
 	}
+	if first == 0 && init {
+		return status.Error(codes.FailedPrecondition, "FirstEpoch 0 cannot start a fresh filesystem initialization")
+	}
 	if !found {
-		rec, err = l.reserve(ctx, q, first, init)
+		rec, err = l.reserve(ctx, q, v, first, init)
 		if err != nil {
 			return err
 		}
@@ -401,7 +416,11 @@ func (l *nodeLifecycle) volume(ctx context.Context, id string) (*metav1.Volume, 
 	}
 	first := v.GetInitialization().GetFirstEpoch()
 	if first == 0 {
-		return nil, 0, status.Error(codes.FailedPrecondition, "volume has no verified first epoch; it needs the quiesced upgrade")
+		if v.GetIdentitySchema() != 2 || len(v.GetLegacyIncarnation()) != 16 || bytes.Equal(v.GetLegacyIncarnation(), make([]byte, 16)) {
+			return nil, 0, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires the enrolled legacy incarnation profile")
+		}
+	} else if len(v.GetLegacyIncarnation()) != 0 {
+		return nil, 0, status.Error(codes.FailedPrecondition, "positive FirstEpoch cannot carry a legacy incarnation")
 	}
 	if v.GetTarget() != l.node {
 		return nil, 0, status.Error(codes.FailedPrecondition, "volume is not published to this node")
@@ -459,8 +478,12 @@ func useAdmits(v *metav1.Volume, profile domain.UseProfile, node string, rec *ow
 // preflight scans every path record and the incarnation profile before an intent and
 // again after the device pin (S3): no other stage or publication of this volume, and no
 // incompatible or uncertain incarnation history. Records of other volumes are ignored.
-// first 0 checks the records only.
+// first 0 checks the FE0 profile cache keyed by the enrolled LID.
 func (l *nodeLifecycle) preflight(q lifecycleRequest, first uint64, rec *ownerRecord) error {
+	return l.preflightLID(q, first, "", rec)
+}
+
+func (l *nodeLifecycle) preflightLID(q lifecycleRequest, first uint64, lid string, rec *ownerRecord) error {
 	records, err := l.state.ownerRecords()
 	if err != nil {
 		return l.stateError(err)
@@ -476,25 +499,24 @@ func (l *nodeLifecycle) preflight(q lifecycleRequest, first uint64, rec *ownerRe
 			return status.Error(codes.FailedPrecondition, "a publication of this volume depends on an unprepared stage")
 		}
 	}
-	if first == 0 {
-		return nil
-	}
-	p, found, err := l.state.profile(q.volume, first)
-	if err != nil {
-		return l.stateError(err)
-	}
-	if found && p.Profile != q.capability.profile() {
-		return status.Error(codes.AlreadyExists, "this volume incarnation was used with another access type")
-	}
-	if found && p.InitializationProgress == progressStarted && (rec == nil || rec.Operation != p.Operation) {
-		return status.Error(codes.FailedPrecondition, "an earlier initialization outcome is uncertain; quiesced manual recovery is required")
+	if first != 0 || lid != "" {
+		p, found, err := l.state.profile(q.volume, first, lid)
+		if err != nil {
+			return l.stateError(err)
+		}
+		if found && p.Profile != q.capability.profile() {
+			return status.Error(codes.AlreadyExists, "this volume incarnation was used with another access type")
+		}
+		if found && p.InitializationProgress == progressStarted && (rec == nil || rec.Operation != p.Operation) {
+			return status.Error(codes.FailedPrecondition, "an earlier initialization outcome is uncertain; quiesced manual recovery is required")
+		}
 	}
 	return nil
 }
 
 // reserve fsyncs the unbound intent, with the current daemon challenge, before any
 // metadata grant or daemon attach (S2), and records the incarnation's profile cache.
-func (l *nodeLifecycle) reserve(ctx context.Context, q lifecycleRequest, first uint64, init bool) (ownerRecord, error) {
+func (l *nodeLifecycle) reserve(ctx context.Context, q lifecycleRequest, v *metav1.Volume, first uint64, init bool) (ownerRecord, error) {
 	op, err := l.operationID()
 	if err != nil {
 		return ownerRecord{}, err
@@ -507,16 +529,24 @@ func (l *nodeLifecycle) reserve(ctx context.Context, q lifecycleRequest, first u
 	if init {
 		purpose = purposeInitialization
 	}
-	if _, found, err := l.state.profile(q.volume, first); err != nil {
+	lid := ""
+	if first == 0 {
+		lid = uuidText(v.GetLegacyIncarnation())
+	}
+	if _, found, err := l.state.profile(q.volume, first, lid); err != nil {
 		return ownerRecord{}, l.stateError(err)
 	} else if !found {
 		p := incarnationProfile{Schema: stateSchema, Volume: q.volume, FirstEpoch: first, Profile: q.capability.profile(),
-			TargetNonce: stateNonce{}, InitializationProgress: progressNone}
+			TargetNonce: stateNonce{}, InitializationProgress: progressNone, LegacyIncarnation: lid}
 		if err := l.state.putProfile(p); err != nil {
 			return ownerRecord{}, l.stateError(err)
 		}
 	}
 	rec := l.newOwner(q, first, op, purpose, nonce)
+	if first == 0 {
+		lid := uuidText(v.GetLegacyIncarnation())
+		rec.LegacyIncarnation = &lid
+	}
 	if err := l.state.createOwner(rec); err != nil {
 		return ownerRecord{}, l.stateError(err)
 	}
@@ -617,7 +647,11 @@ func (l *nodeLifecycle) prepareStage(ctx context.Context, q lifecycleRequest, re
 	if mounted(insp) {
 		return rec, status.Error(codes.FailedPrecondition, "stage path has a mount its record does not explain")
 	}
-	if err := l.preflight(q, rec.FirstEpoch, &rec); err != nil {
+	lid := ""
+	if rec.LegacyIncarnation != nil {
+		lid = *rec.LegacyIncarnation
+	}
+	if err := l.preflightLID(q, rec.FirstEpoch, lid, &rec); err != nil {
 		return rec, err
 	}
 	if !rec.block() {
@@ -772,6 +806,7 @@ func (l *nodeLifecycle) publish(ctx context.Context, q lifecycleRequest) error {
 	}
 	if !found {
 		rec = l.newOwner(q, stage.FirstEpoch, stage.Operation, purposeNormal, stateNonce{})
+		rec.Schema, rec.IdentityProfile, rec.LegacyIncarnation = stage.Schema, stage.IdentityProfile, stage.LegacyIncarnation
 		if err := l.state.createOwner(rec); err != nil {
 			return l.stateError(err)
 		}
@@ -962,6 +997,9 @@ func recordedIdentity(r ownerRecord) (DeviceIdentity, bool) {
 	}
 	id := DeviceIdentity{Volume: r.Volume, BootUUID: r.BootID, Device: *r.DevicePath, Instance: *r.DaemonInstance,
 		Generation: *r.AttachGeneration, FirstEpoch: r.FirstEpoch, Diskseq: *r.DeviceDiskseq, Rdev: rdev}
+	if r.LegacyIncarnation != nil {
+		id.LID = *r.LegacyIncarnation
+	}
 	return id, id.validLifetime()
 }
 

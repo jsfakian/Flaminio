@@ -68,9 +68,10 @@ func SignHandoff(key ed25519.PrivateKey, purpose HandoffPurpose, nonce, token []
 }
 
 // VerifyHandoff checks both signatures, the exact capability digest and the current process
-// nonce/purpose. Strict targets require a nonlegacy incarnation. The caller must also match
-// the returned volume/node/epoch against its identity and current metadata view; metadata's
-// birth/epoch fence identifies the incarnation, whose first epoch comes from these claims.
+// nonce/purpose. Strict targets accept a proven FE0 FLCTv3 with a nonzero legacy incarnation.
+// The caller must also match the returned volume/node/epoch against its identity and current
+// metadata view; metadata's birth/epoch fence identifies the incarnation, whose first epoch
+// comes from these claims.
 func VerifyHandoff(pub ed25519.PublicKey, purpose HandoffPurpose, nonce, token, handoff []byte) (Claims, error) {
 	if len(pub) != ed25519.PublicKeySize || len(handoff) != HandoffLen ||
 		!ValidTargetNonce(nonce) || !validHandoffPurpose(purpose) {
@@ -82,7 +83,14 @@ func VerifyHandoff(pub ed25519.PublicKey, purpose HandoffPurpose, nonce, token, 
 		return Claims{}, ErrInvalidHandoff
 	}
 	claims, err := Verify(pub, token)
-	if err != nil || claims.FirstEpoch == 0 {
+	if err != nil {
+		return Claims{}, ErrInvalidHandoff
+	}
+	if claims.FirstEpoch == 0 {
+		if len(claims.LegacyIncarnation) != 16 {
+			return Claims{}, ErrInvalidHandoff
+		}
+	} else if len(claims.LegacyIncarnation) != 0 {
 		return Claims{}, ErrInvalidHandoff
 	}
 	digest := sha256.Sum256(token)

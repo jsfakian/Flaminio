@@ -3,6 +3,8 @@
 //! `"FLCT"`, version 1 or 2, then (big-endian) `u16` volume length and volume, `u64` epoch, `u16`
 //! node length and node, `i64` issue time, in version 2 only the `u64` first epoch of the volume
 //! (above 0 and below the epoch: docs/issues/30), and a 64-byte Ed25519 signature over all of it.
+//! Identity sessions additionally accept version 3: first epoch 0 and a nonzero 16-byte legacy
+//! incarnation (docs/issues/90).
 
 use ring::signature::{ED25519, UnparsedPublicKey};
 
@@ -10,6 +12,10 @@ const MAGIC: &[u8; 4] = b"FLCT";
 const SIG: usize = 64;
 /// Largest token accepted.
 pub const MAX_LEN: usize = 4 + 1 + 2 + 255 + 8 + 2 + 255 + 8 + 8 + SIG;
+/// Largest version-3 identity token: version 2 plus the 16-byte legacy incarnation.
+pub const MAX_LEN_V3: usize = MAX_LEN + 16;
+/// Codec allowance for an identity Hello token, including a future root ticket.
+pub const MAX_IDENTITY_LEN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claims {
@@ -19,8 +25,23 @@ pub struct Claims {
     pub issued_at: i64,
     /// The volume's first epoch, below `epoch`; 0 for a volume without one (a version 1 token).
     /// A replica fenced below it holds only what earlier volumes of the name left
-    /// (docs/issues/30, S5).
+    /// (docs/issues/30, S5). Version 3 proven FE0 tokens also use 0, with a nonzero LID.
     pub first_epoch: u64,
+    /// Nonzero only for a version-3 FE0 token.
+    pub legacy_incarnation: [u8; 16],
+}
+
+/// Claims of a token accepted by an identity session. Version 1 is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityClaims {
+    pub volume: String,
+    pub epoch: u64,
+    pub node: String,
+    pub issued_at: i64,
+    pub first_epoch: u64,
+    /// Nonzero only for a version-3 FE0 token.
+    pub legacy_incarnation: [u8; 16],
+    pub version: u8,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -72,6 +93,16 @@ impl TokenKey {
         parse(body)
     }
 
+    /// Verifies a token for an identity session: FLCTv2 or FLCTv3 only.
+    pub fn verify_identity(&self, tok: &[u8]) -> Result<IdentityClaims, TokenError> {
+        if tok.len() > MAX_LEN_V3 || tok.len() < SIG {
+            return Err(TokenError::Invalid);
+        }
+        let (body, sig) = tok.split_at(tok.len() - SIG);
+        self.verify_signature(body, sig)?;
+        parse_identity(body)
+    }
+
     pub(crate) fn verify_signature(&self, body: &[u8], sig: &[u8]) -> Result<(), TokenError> {
         UnparsedPublicKey::new(&ED25519, &self.0)
             .verify(body, sig)
@@ -108,6 +139,7 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         .to_string();
     let issued_at = i64::from_be_bytes(take(8)?.try_into().expect("8"));
     let mut first_epoch = 0;
+    let legacy_incarnation = [0; 16];
     if version == 2 {
         first_epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
         if first_epoch == 0 || first_epoch >= epoch {
@@ -123,6 +155,63 @@ fn parse(body: &[u8]) -> Result<Claims, TokenError> {
         node,
         issued_at,
         first_epoch,
+        legacy_incarnation,
+    })
+}
+
+fn parse_identity(body: &[u8]) -> Result<IdentityClaims, TokenError> {
+    let mut r = body;
+    let mut take = |n: usize| -> Result<&[u8], TokenError> {
+        if r.len() < n {
+            return Err(TokenError::Invalid);
+        }
+        let (a, b) = r.split_at(n);
+        r = b;
+        Ok(a)
+    };
+    if take(4)? != MAGIC {
+        return Err(TokenError::Invalid);
+    }
+    let version = take(1)?[0];
+    if version != 2 && version != 3 {
+        return Err(TokenError::Invalid);
+    }
+    let n = u16::from_be_bytes(take(2)?.try_into().expect("2")) as usize;
+    let volume = std::str::from_utf8(take(n)?)
+        .map_err(|_| TokenError::Invalid)?
+        .to_string();
+    let epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
+    let n = u16::from_be_bytes(take(2)?.try_into().expect("2")) as usize;
+    let node = std::str::from_utf8(take(n)?)
+        .map_err(|_| TokenError::Invalid)?
+        .to_string();
+    let issued_at = i64::from_be_bytes(take(8)?.try_into().expect("8"));
+    let first_epoch = u64::from_be_bytes(take(8)?.try_into().expect("8"));
+    let mut legacy_incarnation = [0; 16];
+    if version == 2 {
+        if first_epoch == 0 || first_epoch >= epoch {
+            return Err(TokenError::Invalid);
+        }
+    } else {
+        if first_epoch != 0 {
+            return Err(TokenError::Invalid);
+        }
+        legacy_incarnation.copy_from_slice(take(16)?);
+        if legacy_incarnation == [0; 16] {
+            return Err(TokenError::Invalid);
+        }
+    }
+    if !r.is_empty() || volume.is_empty() || node.is_empty() {
+        return Err(TokenError::Invalid);
+    }
+    Ok(IdentityClaims {
+        volume,
+        epoch,
+        node,
+        issued_at,
+        first_epoch,
+        legacy_incarnation,
+        version,
     })
 }
 
@@ -175,10 +264,37 @@ mod tests {
     }
 
     /// The token bodies of Go's `TestBodies` (`pkg/captoken`), byte for byte: version 1 for a
-    /// volume without a first epoch, version 2 with one (docs/issues/30).
+    /// volume without a first epoch, version 2 with one (docs/issues/30), version 3 for a converted
+    /// volume of first epoch 0 (docs/issues/90).
     const BODY_V1: &str =
         "464c43540100087076632d3062316300000000000000070004666c2d62000000006ac81ee0";
     const BODY_V2: &str = "464c43540200087076632d3062316300066517289880080004666c2d62000000006ac81ee00006651728988000";
+    const BODY_V3: &str = "464c43540300087076632d3062316300000000000000070004666c2d62000000006ac81ee00000000000000000000102030405060708090a0b0c0d0e0f";
+
+    #[test]
+    fn the_go_body_of_a_converted_volume_decodes() {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&SEED).unwrap();
+        let key = TokenKey::from_raw(kp.public_key().as_ref()).unwrap();
+        let bytes = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let c = key.verify_identity(&signed(&kp, bytes(BODY_V3))).unwrap();
+        assert_eq!(
+            (c.volume.as_str(), c.epoch, c.node.as_str(), c.issued_at),
+            ("pvc-0b1c", 7, "fl-b", 1791500000)
+        );
+        assert_eq!((c.version, c.first_epoch), (3, 0));
+        assert_eq!(c.legacy_incarnation, std::array::from_fn(|i| i as u8));
+        // Without its incarnation, or with a zero one, it is no token.
+        let short = &BODY_V3[..BODY_V3.len() - 32];
+        for body in [short.to_string(), format!("{short}{}", "00".repeat(16))] {
+            let token = signed(&kp, bytes(&body));
+            assert_eq!(key.verify_identity(&token), Err(TokenError::Invalid));
+        }
+    }
 
     #[test]
     fn go_compatible_vectors() {
@@ -244,6 +360,14 @@ mod tests {
             body(3, "pvc-0b1c", epoch, "fl-b", 1791500000, Some(first)),
         );
         assert_eq!(key.verify(&tok), Err(TokenError::Invalid));
+        let mut v3 = body(3, "pvc-0b1c", epoch, "fl-b", 1791500000, Some(0));
+        v3.extend_from_slice(&[9; 16]);
+        let v3 = signed(&kp, v3);
+        assert_eq!(key.verify(&v3), Err(TokenError::Invalid));
+        let claims = key.verify_identity(&v3).unwrap();
+        assert_eq!(claims.version, 3);
+        assert_eq!(claims.first_epoch, 0);
+        assert_eq!(claims.legacy_incarnation, [9; 16]);
     }
 
     #[test]

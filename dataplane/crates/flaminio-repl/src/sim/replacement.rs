@@ -1,0 +1,1955 @@
+//! Simulation of store losses: replacement, moves and the deletion of released copies.
+//!
+//! Every decision is the production code's: [`Target`] and [`ReplicaCore`](crate::replica) for
+//! I/O, [`Bootstrap`] for sessions, [`Membership`] for exact stores and replacements,
+//! [`may_delete`] for released copies. The metadata service is [`IdentityMetadata`], whose
+//! transitions the Go service replays (`isr-identity-vectors.jsonl`). What the node engine does
+//! around them is modeled here: it opens a session per Hello, closes one whose roles changed, has
+//! one replacement request outstanding, and sweeps released copies one call at a time.
+//!
+//! During **chaos**, stores are lost (the node comes back with an empty one), nodes restart,
+//! connections break, targets are deposed, moves are requested, and metadata answers are late or
+//! lost. A loss never takes a chunk's last good copy. Then the run settles, and checks:
+//! - linearizability per block, final reads included;
+//! - no copy is deleted while the metadata service names it;
+//! - full, equal replicas on current stores, no move left, and no copy nobody names, for every
+//!   chunk but one left in a state that only an administrator can repair ([`World::stuck`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::check::{CKind, COp, check_register};
+use super::{Data, MS, Rng, SEC};
+use crate::extent::Extent;
+use crate::meta::{IdentityBugs, IdentityMetadata, InitialResult, MAX_RELEASED, ReplaceRequest};
+use crate::meta::{MetaReply, MetaRequest, VolumeMeta};
+use crate::msg::{FromReplica, HelloIdentity, Request, Response, ToReplica};
+use crate::release::{Here, Listed, may_delete};
+use crate::replacement::{self, Change, Membership, Row, Step};
+use crate::replica::{self, Bootstrap, BootstrapAction, GrantPage, Replica};
+use crate::target::{self, Op, OpResult, Output, Target};
+use crate::types::{
+    Block, BootstrapId, ChunkIdx, Epoch, NodeId, Profile, ReplicaRef, Role, StoreGeneration,
+    StoreId, Time, Timing, Value, VolumeId,
+};
+
+const VOL: VolumeId = 1;
+const CHUNKS: ChunkIdx = 3;
+const BLOCKS: Block = 6;
+const RF: usize = 3;
+const CHAOS: Time = 20 * SEC;
+const SETTLE: Time = 20 * SEC;
+/// Client operations per block during chaos: the checker's limit, less the final read.
+const MAX_BLOCK_OPS: usize = super::check::MAX_OPS - 8;
+
+const TIMING: Timing = Timing {
+    lease: SEC,
+    drift_ppm: 0,
+    heartbeat: 200 * MS,
+    request_timeout: 400 * MS,
+    reconnect: 50 * MS,
+    meta_timeout: 300 * MS,
+    refresh: 250 * MS,
+};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Bugs {
+    pub members: replacement::Bugs,
+    pub target: target::Bugs,
+    pub replica: replica::Bugs,
+    pub meta: IdentityBugs,
+    /// Delete what a listing named, whatever happened on the node since it was asked for.
+    pub delete_by_old_listing: bool,
+}
+
+struct Node {
+    store: StoreId,
+    generation: StoreGeneration,
+    replica: Replica,
+    held: BTreeSet<ChunkIdx>,
+    boot: Bootstrap,
+    /// Restarts and store losses.
+    inc: u64,
+    sessions: u64,
+    last_session: u64,
+    sweeping: bool,
+}
+
+impl Node {
+    fn blank(node: NodeId, generation: StoreGeneration, inc: u64, bugs: &Bugs) -> Self {
+        let mut store = [0; 16];
+        store[..8].copy_from_slice(&generation.to_be_bytes());
+        store[15] = node as u8 + 1;
+        let mut n = Self {
+            store,
+            generation,
+            replica: Replica::with_chunk_size(BLOCKS),
+            held: BTreeSet::new(),
+            boot: Bootstrap::new(store, generation),
+            inc,
+            sessions: 0,
+            last_session: 0,
+            sweeping: false,
+        };
+        n.replica.core.bugs = bugs.replica;
+        n.boot.bugs = bugs.replica;
+        n
+    }
+
+    fn me(&self, node: NodeId) -> ReplicaRef {
+        ReplicaRef::new(node, self.store)
+    }
+}
+
+/// A target, and what its node engine keeps beside it.
+struct Runtime {
+    node: NodeId,
+    epoch: Epoch,
+    sm: Target<Data>,
+    members: Membership,
+    /// The stores of the last node list.
+    observed: BTreeMap<NodeId, (StoreId, StoreGeneration)>,
+    roles: BTreeMap<NodeId, BTreeMap<ChunkIdx, Role>>,
+    /// Current session of each node, and those whose connection broke.
+    busy: bool,
+    /// The chunks of the request under way, when `busy`.
+    asked: Vec<ChunkIdx>,
+    wake_at: Option<Time>,
+    /// Client operations in flight: target operation → history index.
+    ops: BTreeMap<u64, usize>,
+}
+
+struct Hist {
+    invoke: Time,
+    ret: Option<Time>,
+    chunk: ChunkIdx,
+    ext: Extent,
+    write: Option<Value>,
+    read: Data,
+}
+
+/// A metadata call of a target.
+#[derive(Debug, Clone)]
+enum Call {
+    Get { req: u64 },
+    Nodes,
+    Change { req: u64, changes: Vec<Change> },
+    Drop(Vec<Change>),
+    Replace(ReplaceRequest),
+}
+
+#[derive(Debug, Clone)]
+enum Answer {
+    Rows {
+        req: Option<u64>,
+        epoch: Epoch,
+        rows: Vec<(ChunkIdx, Row)>,
+    },
+    /// The stores the nodes last registered.
+    Nodes(BTreeMap<NodeId, (StoreId, StoreGeneration)>),
+    /// No usable answer: the call may have been applied.
+    Failed { req: Option<u64> },
+}
+
+#[derive(Debug, Clone)]
+enum Ev {
+    /// A request on a session's connection. A Hello names the store the target expects.
+    ToReplica {
+        target: u64,
+        to: NodeId,
+        expected: Option<(StoreId, StoreGeneration)>,
+        msg: ToReplica<Data>,
+    },
+    FromReplica {
+        target: u64,
+        from: NodeId,
+        msg: FromReplica<Data>,
+    },
+    Call {
+        target: u64,
+        epoch: Epoch,
+        call: Call,
+    },
+    Answered {
+        target: u64,
+        answer: Answer,
+    },
+    Wake {
+        target: u64,
+    },
+    Client,
+    Fault,
+    Controller,
+    Sweep {
+        node: NodeId,
+    },
+    Listed {
+        node: NodeId,
+        inc: u64,
+        listed: Listed,
+        chunks: Vec<(ChunkIdx, u64)>,
+    },
+    Confirm {
+        store: ReplicaRef,
+        chunks: Vec<(ChunkIdx, u64)>,
+    },
+    SweepEnds {
+        node: NodeId,
+        inc: u64,
+    },
+}
+
+/// What a run went through, so that tests can tell it covered enough.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Report {
+    pub losses: u32,
+    pub replaced: u32,
+    pub moves: u32,
+    pub deleted: u32,
+    pub kept: u32,
+    pub returned: u32,
+    /// Chunks left in a state that only an administrator can repair.
+    pub stuck: u32,
+}
+
+pub struct World {
+    now: Time,
+    seq: u64,
+    queue: BTreeMap<(Time, u64), Ev>,
+    rng: Rng,
+    bugs: Bugs,
+    meta: IdentityMetadata,
+    nodes: Vec<Node>,
+    targets: BTreeMap<u64, Runtime>,
+    next_target: u64,
+    next_op: u64,
+    next_attempt: u64,
+    next_value: Value,
+    /// Messages of one direction of a link arrive in order.
+    last_arrival: BTreeMap<(u64, NodeId, bool), Time>,
+    /// Sessions whose connection broke: (target, node, session).
+    broken: BTreeSet<(u64, NodeId, u64)>,
+    newest: BTreeMap<(u64, NodeId), u64>,
+    history: Vec<Hist>,
+    chaos: bool,
+    min_isr: usize,
+    spare: bool,
+    /// Calls of a target that the service does not answer, in a scripted run.
+    unanswered: fn(&Call) -> bool,
+    /// Nodes that nothing reaches.
+    cut: BTreeSet<NodeId>,
+    released_before: BTreeSet<(ChunkIdx, ReplicaRef)>,
+    /// When a chunk lost its last in-sync copy.
+    no_source: BTreeMap<ChunkIdx, Time>,
+    report: Report,
+    failure: Option<String>,
+}
+
+fn all(refs: &[ReplicaRef]) -> BTreeSet<ReplicaRef> {
+    refs.iter().copied().collect()
+}
+
+impl World {
+    fn new(seed: u64, bugs: Bugs) -> Self {
+        let mut rng = Rng::new(seed);
+        let n = rng.range(4, 5) as NodeId;
+        let min_isr = rng.range(1, 2) as usize;
+        let firsts = [0; CHUNKS as usize].map(|_| rng.range(0, 1) as NodeId);
+        Self::placed(rng, bugs, n, min_isr, firsts)
+    }
+
+    /// Chunk `c` goes on three nodes in a row from `firsts[c] + c`.
+    fn placed(
+        mut rng: Rng,
+        bugs: Bugs,
+        n: NodeId,
+        min_isr: usize,
+        firsts: [NodeId; CHUNKS as usize],
+    ) -> Self {
+        let spare = rng.pct(90);
+        let mut meta = IdentityMetadata::default();
+        meta.bugs = bugs.meta;
+        let nodes: Vec<Node> = (0..n).map(|i| Node::blank(i, 1, 0, &bugs)).collect();
+        for (i, node) in nodes.iter().enumerate() {
+            meta.register_store(i as NodeId, node.store).unwrap();
+        }
+        let placement = (0..CHUNKS)
+            .map(|c| {
+                (0..RF as NodeId)
+                    .map(|i| (firsts[c as usize] + i + c) % n)
+                    .map(|i| nodes[i as usize].me(i))
+                    .collect()
+            })
+            .collect();
+        meta.create_volume(VOL, 1, min_isr, Profile::Ordinary, placement, [7; 16])
+            .unwrap();
+        let mut w = Self {
+            now: 1,
+            seq: 0,
+            queue: BTreeMap::new(),
+            rng,
+            bugs,
+            meta,
+            nodes,
+            targets: BTreeMap::new(),
+            next_target: 1,
+            next_op: 1,
+            next_attempt: 1,
+            next_value: 1,
+            last_arrival: BTreeMap::new(),
+            broken: BTreeSet::new(),
+            newest: BTreeMap::new(),
+            history: Vec::new(),
+            chaos: true,
+            min_isr,
+            spare,
+            unanswered: |_| false,
+            cut: BTreeSet::new(),
+            released_before: BTreeSet::new(),
+            no_source: BTreeMap::new(),
+            report: Report::default(),
+            failure: None,
+        };
+        w.attach(0);
+        w.at(10 * MS, Ev::Client);
+        // The initial copies confirm before anything fails.
+        w.at(3 * SEC, Ev::Fault);
+        w.at(SEC, Ev::Controller);
+        for node in 0..n {
+            w.at(SEC + u64::from(node) * 100 * MS, Ev::Sweep { node });
+        }
+        w
+    }
+
+    fn at(&mut self, delay: Time, ev: Ev) {
+        self.seq += 1;
+        self.queue.insert((self.now + delay, self.seq), ev);
+    }
+
+    fn fail(&mut self, why: String) {
+        let at = self.now;
+        self.failure.get_or_insert(format!("at {at} µs: {why}"));
+    }
+
+    // --- Assertions, on what the stores hold rather than on what the target believes ---
+
+    /// Whether `value` of a block is older than an acknowledged write: that write was submitted
+    /// after the one of `value` was acknowledged.
+    fn stale(&self, chunk: ChunkIdx, block: Block, value: Value) -> bool {
+        let on = |h: &&Hist| h.write.is_some() && h.chunk == chunk && h.ext.contains(block);
+        let written = match value {
+            0 => 0,
+            v => self
+                .history
+                .iter()
+                .find(|h| h.write == Some(v))
+                .and_then(|h| h.ret)
+                .unwrap_or(Time::MAX),
+        };
+        self.history
+            .iter()
+            .filter(on)
+            .any(|h| h.ret.is_some() && h.invoke > written)
+    }
+
+    /// The first block of the range that `r`'s store holds an outdated copy of.
+    fn outdated(&self, r: ReplicaRef, chunk: ChunkIdx, ext: Extent) -> Option<Block> {
+        let replica = &self.nodes[r.node as usize].replica;
+        ext.blocks()
+            .find(|&b| self.stale(chunk, b, replica.block(VOL, chunk, b).unwrap_or(0)))
+    }
+
+    /// `full_range_before_join` and `frontier_current_at_join`: a member joins with every
+    /// acknowledged block, by a change decided on the current record.
+    fn check_change(&mut self, change: &Change, old: &Row) {
+        let chunk = change.chunk;
+        let operation = old.moving.map(|m| m.operation);
+        if change.expected_ver != old.version || change.operation != operation {
+            self.fail(format!(
+                "frontier_current_at_join: applied {change:?} to {old:?}"
+            ));
+        }
+        for &r in change.isr.iter().filter(|r| !old.isr.contains(r)) {
+            if !self.current(r) {
+                continue;
+            }
+            match self.outdated(r, chunk, Extent::new(0, BLOCKS)) {
+                Some(b) => self.fail(format!(
+                    "full_range_before_join: {r:?} joined chunk {chunk} without block {b}"
+                )),
+                // The last source may be lost once the copy is complete.
+                None => drop(self.no_source.remove(&chunk)),
+            }
+        }
+    }
+
+    /// `pending_initial_blocks_io`, `no_authoritative_source_no_success` and
+    /// `ack_lease_ref_isolation`: what must hold as operation `i` succeeds.
+    fn check_success(&mut self, i: usize) {
+        let h = &self.history[i];
+        let (chunk, ext, invoke, write) = (h.chunk, h.ext, h.invoke, h.write.is_some());
+        let c = &self.chunks()[chunk as usize];
+        if !c.initial_pending.is_empty() {
+            self.fail(format!("pending_initial_blocks_io: chunk {chunk}"));
+            return;
+        }
+        // Until the leases of the last members end, a target may still answer.
+        if self
+            .no_source
+            .get(&chunk)
+            .is_some_and(|&t| invoke > t + 2 * TIMING.lease)
+        {
+            self.fail(format!("no_authoritative_source_no_success: chunk {chunk}"));
+            return;
+        }
+        if !write {
+            return;
+        }
+        let members: Vec<_> = c.isr_refs.clone();
+        for r in members {
+            if self.current(r)
+                && let Some(b) = self.outdated(r, chunk, ext)
+            {
+                self.fail(format!(
+                    "ack_lease_ref_isolation: chunk {chunk} block {b} acknowledged without {r:?}"
+                ));
+            }
+        }
+    }
+
+    fn has_source(&self, chunk: ChunkIdx) -> bool {
+        let c = &self.chunks()[chunk as usize];
+        c.isr_refs.iter().any(|r| self.current(*r))
+    }
+
+    fn chunks(&self) -> &[crate::meta::IdentityChunk] {
+        &self.meta.volume(VOL).expect("volume").chunks
+    }
+
+    fn current(&self, r: ReplicaRef) -> bool {
+        self.nodes[r.node as usize].store == r.store
+    }
+
+    fn observed(&self) -> BTreeMap<NodeId, (StoreId, StoreGeneration)> {
+        (0..self.nodes.len() as NodeId)
+            .map(|n| (n, self.nodes[n as usize].store))
+            .map(|(n, store)| (n, (store, self.nodes[n as usize].generation)))
+            .collect()
+    }
+
+    /// The chunks that can no longer reach their full replica set by themselves. A store that
+    /// is gone deletes nothing, so each lost store keeps its release; and a move or replacement
+    /// whose destination is lost cannot end. No such chunk holds up another.
+    fn stuck(&self) -> BTreeSet<ChunkIdx> {
+        let stuck = |c: &crate::meta::IdentityChunk| {
+            c.isr_refs.iter().filter(|r| self.current(**r)).count() < self.min_isr
+                || c.moving_to.is_some_and(|to| !self.current(to))
+                || c.released.iter().filter(|r| !self.current(**r)).count() >= MAX_RELEASED
+        };
+        (0..)
+            .zip(self.chunks())
+            .filter_map(|(i, c)| stuck(c).then_some(i))
+            .collect()
+    }
+
+    // --- Network ---
+
+    fn delay(&mut self) -> Time {
+        if self.chaos && self.rng.pct(2) {
+            self.rng.range(10 * MS, 600 * MS)
+        } else {
+            self.rng.range(50, MS)
+        }
+    }
+
+    fn deliver_in_order(&mut self, target: u64, node: NodeId, up: bool, ev: Ev) {
+        let delay = self.delay();
+        let last = self.last_arrival.entry((target, node, up)).or_default();
+        let at = (self.now + delay).max(*last + 1);
+        *last = at;
+        let delay = at - self.now;
+        self.at(delay, ev);
+    }
+
+    fn call(&mut self, target: u64, epoch: Epoch, call: Call) {
+        let delay = self.delay();
+        self.at(
+            delay,
+            Ev::Call {
+                target,
+                epoch,
+                call,
+            },
+        );
+    }
+
+    // --- Targets ---
+
+    fn attach(&mut self, node: NodeId) {
+        let v = self.meta.attach(VOL, node).expect("attach");
+        // The node's data plane has one target of the volume.
+        self.end_targets(|rt| rt.node == node);
+        let mut members = Membership::new(v.chunks.iter().map(|c| c.row()).collect());
+        members.bugs = self.bugs.members;
+        let view = view(v.epoch, node, self.min_isr, &members);
+        let mut sm = Target::new(node, VOL, &view, TIMING, 2, self.now);
+        sm.bugs = self.bugs.target;
+        for (i, row) in members.rows().iter().enumerate() {
+            sm.set_pending_initial(i as ChunkIdx, row.pending_initial);
+        }
+        let id = self.next_target;
+        self.next_target += 1;
+        let observed = self.observed();
+        for (&n, &(store, _)) in &observed {
+            sm.withhold(n, members.withheld(n, store));
+        }
+        self.targets.insert(
+            id,
+            Runtime {
+                node,
+                epoch: v.epoch,
+                sm,
+                members,
+                observed,
+                roles: BTreeMap::new(),
+                busy: false,
+                asked: Vec::new(),
+                wake_at: None,
+                ops: BTreeMap::new(),
+            },
+        );
+        self.drain(id);
+    }
+
+    fn end_targets(&mut self, ends: impl Fn(&Runtime) -> bool) {
+        self.targets.retain(|_, rt| !ends(rt));
+    }
+
+    /// Carries out what the target asks for, then advances a replacement: the engine's `drain`.
+    fn drain(&mut self, id: u64) {
+        while let Some(rt) = self.targets.get_mut(&id) {
+            let out = rt.sm.take_output();
+            if rt.sm.is_deposed() {
+                self.targets.remove(&id);
+                return;
+            }
+            if out.is_empty() {
+                break;
+            }
+            for o in out {
+                self.output(id, o);
+            }
+        }
+        let Some(rt) = self.targets.get_mut(&id) else {
+            return;
+        };
+        if !rt.busy {
+            let step = rt
+                .members
+                .next_step(self.min_isr, |n| rt.observed.get(&n).copied());
+            if let Some(step) = step {
+                rt.busy = true;
+                rt.asked = match &step {
+                    Step::Drop(changes) => changes.iter().map(|c| c.chunk).collect(),
+                    Step::Start { chunk, .. } => vec![*chunk],
+                };
+                let epoch = rt.epoch;
+                let call = match step {
+                    Step::Drop(changes) => Call::Drop(changes),
+                    Step::Start {
+                        chunk,
+                        expected_ver,
+                        old,
+                        new,
+                        generation,
+                    } => Call::Replace(ReplaceRequest {
+                        vol: VOL,
+                        chunk,
+                        old,
+                        new,
+                        expected_ver,
+                        expected_generation: generation,
+                        operation: self.operation(),
+                        profile: Profile::Ordinary,
+                    }),
+                };
+                self.call(id, epoch, call);
+            }
+        }
+        let now = self.now;
+        if let Some(rt) = self.targets.get_mut(&id)
+            && let Some(at) = rt.sm.next_wakeup(now).map(|t| t.max(now + 1))
+            && rt.wake_at.is_none_or(|t| at < t)
+        {
+            rt.wake_at = Some(at);
+            self.at(at - now, Ev::Wake { target: id });
+        }
+    }
+
+    fn operation(&mut self) -> [u8; 16] {
+        self.next_attempt += 1;
+        let mut op = [1; 16];
+        op[..8].copy_from_slice(&self.next_attempt.to_be_bytes());
+        op
+    }
+
+    fn output(&mut self, id: u64, o: Output<Data>) {
+        let Some(rt) = self.targets.get_mut(&id) else {
+            return;
+        };
+        match o {
+            Output::Send { to, msg } => {
+                // §5: the target of the current epoch reads only from the service's ISR.
+                if let Request::Read { chunk, .. } = msg.body
+                    && let Some(v) = self.meta.volume(VOL).filter(|v| v.epoch == rt.epoch)
+                    && !v.chunks[chunk as usize]
+                        .isr_refs
+                        .iter()
+                        .any(|r| r.node == to)
+                {
+                    self.fail(format!("read of chunk {chunk} from {to}, out of the ISR"));
+                    return;
+                }
+                let expected = matches!(msg.body, Request::Hello { .. }).then(|| {
+                    self.newest.insert((id, to), msg.session);
+                    rt.roles.insert(to, roles(&rt.members, &rt.sm, to));
+                    rt.observed[&to]
+                });
+                self.deliver_in_order(
+                    id,
+                    to,
+                    true,
+                    Ev::ToReplica {
+                        target: id,
+                        to,
+                        expected,
+                        msg,
+                    },
+                );
+            }
+            Output::Meta { req, body } => {
+                let epoch = rt.epoch;
+                let call = match body {
+                    MetaRequest::ChangeIsr { changes, .. } => {
+                        let stores = |n| rt.observed.get(&n).map(|&(store, _)| store);
+                        let changes = rt.members.name_changes(&changes, stores);
+                        if changes.is_empty() {
+                            return;
+                        }
+                        Call::Change { req, changes }
+                    }
+                    _ => {
+                        self.call(id, epoch, Call::Nodes);
+                        Call::Get { req }
+                    }
+                };
+                self.call(id, epoch, call);
+            }
+            Output::Done { op, result } => {
+                let Some(i) = rt.ops.remove(&op) else {
+                    return;
+                };
+                let h = &mut self.history[i];
+                match result {
+                    OpResult::Written => {}
+                    OpResult::Read(data) => h.read = data,
+                    OpResult::Failed | OpResult::Unreadable => return,
+                }
+                h.ret = Some(self.now);
+                self.check_success(i);
+            }
+        }
+    }
+
+    fn answered(&mut self, id: u64, answer: Answer) {
+        let now = self.now;
+        let Some(rt) = self.targets.get_mut(&id) else {
+            return;
+        };
+        let (req, epoch, rows) = match answer {
+            Answer::Nodes(observed) => {
+                rt.observed = observed;
+                self.renew_sessions(id, BTreeSet::new());
+                return;
+            }
+            Answer::Failed { req } => {
+                if req.is_none() {
+                    rt.busy = false;
+                    rt.members.refuse(&std::mem::take(&mut rt.asked));
+                }
+                self.drain(id);
+                return;
+            }
+            Answer::Rows { req, epoch, rows } => (req, epoch, rows),
+        };
+        match req {
+            Some(req) if !rt.sm.accepts_meta_reply(req) => return,
+            // The engine reads the rows of an applied change only.
+            None => {
+                rt.busy = false;
+                let asked = std::mem::take(&mut rt.asked);
+                if rows.is_empty() {
+                    rt.members.refuse(&asked);
+                }
+            }
+            Some(_) if rows.len() == CHUNKS as usize => rt.members.retry_refused(),
+            Some(_) => {}
+        }
+        if epoch == rt.epoch {
+            for (chunk, row) in rows {
+                if let Some(node) = rt.members.merge(chunk, row) {
+                    rt.sm.require_full_copy(chunk, node);
+                }
+            }
+        }
+        if let Some(req) = req {
+            let mut view = view(rt.epoch, rt.node, self.min_isr, &rt.members);
+            view.epoch = epoch;
+            let reply = MetaReply::Applied { vol: VOL, view };
+            rt.sm.on_meta(now, req, &reply);
+        }
+        // Grants are immutable: a session whose pending count or roles changed starts again.
+        let mut again = BTreeSet::new();
+        for (i, row) in rt.members.rows().iter().enumerate() {
+            if rt.sm.pending_initial(i as ChunkIdx) != row.pending_initial {
+                rt.sm
+                    .set_pending_initial(i as ChunkIdx, row.pending_initial);
+                again.extend(rt.roles.keys().copied());
+            }
+        }
+        self.renew_sessions(id, again);
+    }
+
+    /// Opens again the sessions of `again`, and those whose roles changed.
+    fn renew_sessions(&mut self, id: u64, mut again: BTreeSet<NodeId>) {
+        let now = self.now;
+        let Some(rt) = self.targets.get_mut(&id) else {
+            return;
+        };
+        for (&n, &(store, _)) in &rt.observed {
+            rt.sm.withhold(n, rt.members.withheld(n, store));
+        }
+        let stale = rt
+            .roles
+            .iter()
+            .filter(|(n, held)| **held != roles(&rt.members, &rt.sm, **n));
+        again.extend(stale.map(|(&n, _)| n));
+        for n in again {
+            rt.roles.remove(&n);
+            rt.sm.rehello(now, n);
+        }
+        self.drain(id);
+    }
+
+    // --- The metadata service ---
+
+    fn serve(&mut self, target: u64, epoch: Epoch, call: Call) {
+        if (self.unanswered)(&call) || self.chaos && self.rng.pct(3) {
+            let req = match call {
+                // The target's own timeout covers its requests.
+                Call::Get { .. } | Call::Nodes | Call::Change { .. } => return,
+                Call::Drop(_) | Call::Replace(_) => None,
+            };
+            let answer = Answer::Failed { req };
+            self.at(TIMING.meta_timeout, Ev::Answered { target, answer });
+            return;
+        }
+        let before: Vec<_> = self.chunks().to_vec();
+        let (req, named, changed) = match &call {
+            Call::Nodes => {
+                let answer = Answer::Nodes(self.observed());
+                let delay = self.delay();
+                self.at(delay, Ev::Answered { target, answer });
+                return;
+            }
+            Call::Get { req } => (Some(*req), (0..CHUNKS).collect(), None),
+            Call::Change { req, changes } => {
+                let ok = self.meta.change_isr(VOL, epoch, changes);
+                (
+                    Some(*req),
+                    changes.iter().map(|c| c.chunk).collect(),
+                    ok.then_some(changes),
+                )
+            }
+            Call::Drop(changes) => {
+                let ok = self.meta.change_isr(VOL, epoch, changes);
+                // The engine reads the rows of an applied change only.
+                let chunks = changes.iter().map(|c| c.chunk).filter(|_| ok).collect();
+                (None, chunks, ok.then_some(changes))
+            }
+            Call::Replace(r) => {
+                let ok = self.meta.volume(VOL).is_some_and(|v| v.epoch == epoch)
+                    && self.meta.replace_store(*r).is_ok();
+                let chunks = if ok { vec![r.chunk] } else { Vec::new() };
+                (None, chunks, None)
+            }
+        };
+        for change in changed.into_iter().flatten() {
+            let old = &before[change.chunk as usize];
+            self.check_change(change, &old.row());
+        }
+        for (c, old) in before.iter().enumerate() {
+            let new = &self.meta.volume(VOL).expect("volume").chunks[c];
+            for r in all(&new.released).difference(&all(&old.released)) {
+                self.released_before.insert((c as ChunkIdx, *r));
+                match old.replacement {
+                    true => self.report.replaced += 1,
+                    false => self.report.moves += 1,
+                }
+            }
+            for r in all(&new.replica_refs).difference(&all(&old.replica_refs)) {
+                let back = self.released_before.contains(&(c as ChunkIdx, *r));
+                self.report.returned += u32::from(back);
+            }
+        }
+        let v = self.meta.volume(VOL).expect("volume");
+        let answer = Answer::Rows {
+            req,
+            epoch: v.epoch,
+            rows: named
+                .into_iter()
+                .map(|c: ChunkIdx| (c, v.chunks[c as usize].row()))
+                .collect(),
+        };
+        let delay = self.delay();
+        let ev = Ev::Answered { target, answer };
+        // An answer lost on the way leaves the caller not knowing.
+        if self.chaos && self.rng.pct(3) {
+            let answer = match req {
+                Some(_) => return,
+                None => Answer::Failed { req },
+            };
+            self.at(TIMING.meta_timeout, Ev::Answered { target, answer });
+        } else {
+            self.at(delay, ev);
+        }
+    }
+
+    // --- Replicas ---
+
+    fn at_replica(
+        &mut self,
+        target: u64,
+        to: NodeId,
+        expected: Option<(StoreId, StoreGeneration)>,
+        msg: ToReplica<Data>,
+    ) {
+        if self.broken.contains(&(target, to, msg.session)) {
+            return;
+        }
+        let reply = match expected {
+            Some(expected) => self.bootstrap(to, expected, &msg),
+            None => self.nodes[to as usize].replica.handle(&msg),
+        };
+        if let Some(msg) = reply {
+            let from = to;
+            self.deliver_in_order(target, to, false, Ev::FromReplica { target, from, msg });
+        }
+    }
+
+    /// Opens an identity session: every step is durable or answered at once here; the identity
+    /// witnesses cover their delays.
+    fn bootstrap(
+        &mut self,
+        node: NodeId,
+        (store, generation): (StoreId, StoreGeneration),
+        msg: &ToReplica<Data>,
+    ) -> Option<FromReplica<Data>> {
+        let Request::Hello { chunks } = &msg.body else {
+            unreachable!("only a Hello names a store");
+        };
+        self.next_attempt += 1;
+        let id = BootstrapId {
+            process_generation: 1,
+            connection_id: 1,
+            attempt: self.next_attempt,
+        };
+        let hello = HelloIdentity {
+            id,
+            peer: ReplicaRef::new(node, store),
+            expected: ReplicaRef::new(node, store),
+            generation,
+            first_epoch: 1,
+            epoch: msg.epoch,
+            session: msg.session,
+            profile: Profile::Ordinary,
+            legacy_incarnation: [0; 16],
+            chunks: chunks.clone(),
+            token_epoch: msg.epoch,
+            token_first_epoch: 1,
+        };
+        let n = &mut self.nodes[node as usize];
+        n.sessions += 1;
+        n.last_session = n.sessions;
+        n.boot.set_held(n.held.clone());
+        n.boot.set_durable_fence(n.replica.core.fenced(VOL));
+        let mut actions = n.boot.hello_accepted(hello.clone());
+        while let Some(action) = actions.pop() {
+            actions.extend(match action {
+                BootstrapAction::OpenGrant { hello, .. } => {
+                    match self.meta.open_grant_for(VOL, &hello) {
+                        Ok(g) => n.boot.grant_opened(id, g.grant, g.digest, 0),
+                        Err(_) => n.boot.cancel(id, "grant"),
+                    }
+                }
+                BootstrapAction::ReadGrantPage { grant, .. } => {
+                    let g = self.meta.grant(grant).expect("grant");
+                    let page = GrantPage {
+                        grant,
+                        cursor: 0,
+                        rows: g.rows.clone(),
+                        next: g.rows.len() as u32,
+                        complete: true,
+                        digest: g.digest,
+                    };
+                    n.boot.grant_page(id, page)
+                }
+                BootstrapAction::FinishGrant { grant, .. } => {
+                    let proof = self.meta.finish_grant(grant).expect("nothing changed");
+                    n.boot.grant_finished(id, proof, n.replica.core.fenced(VOL))
+                }
+                BootstrapAction::DeleteEarlierIncarnation { action, .. } => {
+                    n.boot.cleanup_done(id, action, true)
+                }
+                BootstrapAction::PersistFence {
+                    session,
+                    action,
+                    epoch,
+                    ..
+                } => {
+                    n.replica.core.raise_fence(VOL, epoch);
+                    n.boot.fence_durable(id, action, epoch, session)
+                }
+                BootstrapAction::CreateAuthorizedChunk {
+                    session,
+                    action,
+                    chunk,
+                    role,
+                    operation,
+                    ..
+                } => {
+                    n.replica.create_chunk(VOL, chunk, BLOCKS).expect("create");
+                    n.held.insert(chunk);
+                    n.boot
+                        .chunk_durable(id, action, chunk, role, operation, session)
+                }
+                BootstrapAction::CompleteInitialReplicas {
+                    action,
+                    operation,
+                    rows,
+                    ..
+                } => {
+                    let done =
+                        self.meta
+                            .complete_initial(VOL, hello.expected, operation, &rows, true);
+                    let ok = done.is_ok_and(|rows| {
+                        rows.iter().all(|r| {
+                            matches!(r, InitialResult::Applied | InitialResult::AlreadyEarned)
+                        })
+                    });
+                    n.boot.initial_completed(id, action, ok)
+                }
+                BootstrapAction::FencedIdentity {
+                    session, allowed, ..
+                } => {
+                    let allowed = allowed.into_iter().map(|row| (row.chunk, row)).collect();
+                    n.replica.core.install_session(VOL, session, allowed);
+                    return Some(FromReplica {
+                        vol: VOL,
+                        epoch: msg.epoch,
+                        session: msg.session,
+                        req: msg.req,
+                        body: Response::Fenced {
+                            uncertain: n.replica.core.report(VOL),
+                        },
+                    });
+                }
+                BootstrapAction::Refused { .. } => Vec::new(),
+                BootstrapAction::CancelGrant { grant, .. } => {
+                    self.meta.cancel_grant(grant);
+                    Vec::new()
+                }
+            });
+        }
+        None
+    }
+
+    // --- Released copies ---
+
+    fn sweep_delay(&mut self) -> Time {
+        if self.chaos && self.rng.pct(25) {
+            self.rng.range(SEC, 6 * SEC)
+        } else {
+            self.delay()
+        }
+    }
+
+    fn sweep(&mut self, node: NodeId) {
+        self.at(SEC, Ev::Sweep { node });
+        let n = &mut self.nodes[node as usize];
+        if n.sweeping {
+            return;
+        }
+        n.sweeping = true;
+        let (inc, me, sessions) = (n.inc, n.me(node), n.sessions);
+        let v = self.meta.volume(VOL).expect("volume");
+        let listed = Listed {
+            epoch: v.epoch,
+            sessions,
+        };
+        let chunks = (0..CHUNKS)
+            .zip(&v.chunks)
+            .filter(|(_, c)| c.released.contains(&me))
+            .map(|(i, c)| (i, c.revision))
+            .collect();
+        let delay = self.sweep_delay();
+        let ev = Ev::Listed {
+            node,
+            inc,
+            listed,
+            chunks,
+        };
+        self.at(delay, ev);
+    }
+
+    fn listed(&mut self, node: NodeId, inc: u64, listed: Listed, chunks: Vec<(ChunkIdx, u64)>) {
+        let n = &mut self.nodes[node as usize];
+        if n.inc != inc {
+            return;
+        }
+        let me = n.me(node);
+        let here = Here {
+            last_session: n.last_session,
+            starting: false,
+            fence: n.replica.core.fenced(VOL),
+        };
+        let allowed = self.bugs.delete_by_old_listing || may_delete(listed, here).is_ok();
+        if chunks.is_empty() || !allowed {
+            self.report.kept += u32::from(!chunks.is_empty());
+            n.sweeping = false;
+            return;
+        }
+        for &(chunk, _) in &chunks {
+            if !n.held.remove(&chunk) {
+                continue;
+            }
+            n.replica.remove_chunk(VOL, chunk);
+            self.report.deleted += 1;
+            let c = &self.meta.volume(VOL).expect("volume").chunks[chunk as usize];
+            if c.replica_refs.contains(&me) || c.moving_to == Some(me) {
+                let why = format!("node {node} deleted its copy of chunk {chunk}, in use: {c:?}");
+                self.failure.get_or_insert(why);
+            }
+        }
+        // The node may give up on a confirmation that still arrives, much later.
+        let delay = self.sweep_delay();
+        self.at(delay, Ev::Confirm { store: me, chunks });
+        self.at(delay.min(SEC), Ev::SweepEnds { node, inc });
+    }
+
+    // --- Clients, faults and the failover controller ---
+
+    fn client(&mut self) {
+        if self.chaos {
+            let delay = self.rng.range(5 * MS, 60 * MS);
+            self.at(delay, Ev::Client);
+        }
+        let ids: Vec<u64> = self.targets.keys().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let id = self.rng.pick(&ids);
+        if self.targets[&id].ops.len() >= 4 {
+            return;
+        }
+        let chunk = self.rng.range(0, u64::from(CHUNKS) - 1) as ChunkIdx;
+        let start = self.rng.range(0, u64::from(BLOCKS) - 1) as Block;
+        let len = self.rng.range(1, u64::from(BLOCKS - start).min(3)) as Block;
+        let ext = Extent::new(start, len);
+        let crowded = ext.blocks().any(|b| {
+            let on = |h: &&Hist| h.chunk == chunk && h.ext.contains(b);
+            self.history.iter().filter(on).count() >= MAX_BLOCK_OPS
+        });
+        if !crowded {
+            let write = self.rng.pct(55);
+            self.submit(id, chunk, ext, write);
+        }
+    }
+
+    fn submit(&mut self, id: u64, chunk: ChunkIdx, ext: Extent, write: bool) {
+        let op = self.next_op;
+        self.next_op += 1;
+        let value = write.then(|| {
+            self.next_value += 1;
+            self.next_value
+        });
+        let rt = self.targets.get_mut(&id).expect("target");
+        rt.ops.insert(op, self.history.len());
+        self.history.push(Hist {
+            invoke: self.now,
+            ret: None,
+            chunk,
+            ext,
+            write: value,
+            read: Vec::new(),
+        });
+        let kind = match value {
+            Some(v) => Op::Write {
+                chunk,
+                ext,
+                data: vec![v; ext.len as usize],
+            },
+            None => Op::Read { chunk, ext },
+        };
+        rt.sm.submit(self.now, op, kind);
+        self.drain(id);
+    }
+
+    /// Whether the store of `node` may be lost: every chunk keeps enough good copies. Most
+    /// runs also spare what the run could not recover from by itself ([`World::stuck`]).
+    fn may_lose(&self, node: NodeId) -> bool {
+        let me = self.nodes[node as usize].me(node);
+        let spare = self.spare;
+        self.chunks().iter().all(|c| {
+            let gone = |r: &ReplicaRef| *r == me || !self.current(*r);
+            let good = c.isr_refs.iter().filter(|r| !gone(r)).count();
+            let named = all(&c.replica_refs);
+            let releases = named.union(&all(&c.released)).filter(|r| gone(r)).count();
+            good >= self.min_isr
+                && c.initial_pending.is_empty()
+                && !(spare && (c.moving_to == Some(me) || releases >= MAX_RELEASED))
+        })
+    }
+
+    fn fault(&mut self) {
+        if !self.chaos {
+            return;
+        }
+        let delay = self.rng.range(100 * MS, 900 * MS);
+        self.at(delay, Ev::Fault);
+        let node = self.rng.range(0, self.nodes.len() as u64 - 1) as NodeId;
+        match self.rng.range(0, 99) {
+            0..20 => {
+                if self.may_lose(node) {
+                    self.lose(node);
+                }
+            }
+            20..30 => {
+                let n = &mut self.nodes[node as usize];
+                n.inc += 1;
+                n.sweeping = false;
+                n.replica.restart();
+                n.boot = Bootstrap::new(n.store, n.generation);
+                n.boot.bugs = self.bugs.replica;
+                self.end_targets(|rt| rt.node == node);
+            }
+            30..55 => {
+                let ids: Vec<u64> = self.targets.keys().copied().collect();
+                if !ids.is_empty() {
+                    let id = self.rng.pick(&ids);
+                    self.disconnect(id, node);
+                }
+            }
+            55..65 => self.attach(node),
+            _ => {
+                let chunk = self.rng.range(0, u64::from(CHUNKS) - 1) as ChunkIdx;
+                let from = self.chunks()[chunk as usize].replica_refs.clone();
+                let from = self.rng.pick(&from);
+                // Often back to a node that released its copy.
+                let back = (self.released_before.iter())
+                    .filter(|(c, r)| *c == chunk && self.current(*r))
+                    .map(|(_, r)| r.node)
+                    .next_back();
+                let node = back.filter(|_| self.rng.pct(50)).unwrap_or(node);
+                let to = self.nodes[node as usize].me(node);
+                let operation = self.operation();
+                let _ = self.meta.begin_move(VOL, chunk, from, to, operation);
+            }
+        }
+    }
+
+    /// The connection of the current session breaks: what is under way on it is lost, and the
+    /// node answers no more on it.
+    fn disconnect(&mut self, id: u64, node: NodeId) {
+        if let Some(&session) = self.newest.get(&(id, node)) {
+            self.broken.insert((id, node, session));
+        }
+    }
+
+    fn lose(&mut self, node: NodeId) {
+        self.report.losses += 1;
+        let old = &self.nodes[node as usize];
+        let n = Node::blank(node, old.generation + 1, old.inc + 1, &self.bugs);
+        let generation = self.meta.register_store(node, n.store).expect("register");
+        assert_eq!(generation, n.generation);
+        self.nodes[node as usize] = n;
+        self.end_targets(|rt| rt.node == node);
+        for chunk in 0..CHUNKS {
+            if !self.has_source(chunk) {
+                self.no_source.entry(chunk).or_insert(self.now);
+            }
+        }
+    }
+
+    fn controller(&mut self) {
+        self.at(SEC, Ev::Controller);
+        let epoch = self.meta.volume(VOL).expect("volume").epoch;
+        if !self.targets.values().any(|rt| rt.epoch == epoch) {
+            let node = self.rng.range(0, self.nodes.len() as u64 - 1) as NodeId;
+            self.attach(node);
+        }
+    }
+
+    // --- The run ---
+
+    fn step(&mut self) {
+        let ((at, _), ev) = self.queue.pop_first().expect("periodic events");
+        self.now = at;
+        match ev {
+            Ev::ToReplica { to, .. } if self.cut.contains(&to) => {}
+            Ev::ToReplica {
+                target,
+                to,
+                expected,
+                msg,
+            } => self.at_replica(target, to, expected, msg),
+            Ev::FromReplica { target, from, msg } => {
+                if self.broken.contains(&(target, from, msg.session)) {
+                    return;
+                }
+                if let Some(rt) = self.targets.get_mut(&target) {
+                    rt.sm.on_reply(at, from, &msg);
+                    self.drain(target);
+                }
+            }
+            Ev::Call {
+                target,
+                epoch,
+                call,
+            } => self.serve(target, epoch, call),
+            Ev::Answered { target, answer } => self.answered(target, answer),
+            Ev::Wake { target } => {
+                if let Some(rt) = self.targets.get_mut(&target) {
+                    rt.wake_at = None;
+                    rt.sm.tick(at);
+                    self.drain(target);
+                }
+            }
+            Ev::Client => self.client(),
+            Ev::Fault => self.fault(),
+            Ev::Controller => self.controller(),
+            Ev::Sweep { node } => self.sweep(node),
+            Ev::Listed {
+                node,
+                inc,
+                listed,
+                chunks,
+            } => self.listed(node, inc, listed, chunks),
+            Ev::Confirm { store, chunks } => {
+                for (chunk, revision) in chunks {
+                    self.meta.confirm_release(VOL, chunk, store, revision);
+                }
+            }
+            Ev::SweepEnds { node, inc } => {
+                let n = &mut self.nodes[node as usize];
+                if n.inc == inc {
+                    n.sweeping = false;
+                }
+            }
+        }
+    }
+
+    fn run_until(&mut self, end: Time) -> Result<(), String> {
+        while self.now < end {
+            self.step();
+            if let Some(why) = self.failure.take() {
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_settled(&self, stuck: &BTreeSet<ChunkIdx>) -> Result<(), String> {
+        for (i, c) in self.chunks().iter().enumerate() {
+            let chunk = i as ChunkIdx;
+            if stuck.contains(&chunk) {
+                continue;
+            }
+            let bad = |why: &str| Err(format!("chunk {i} {why} after settling: {c:?}"));
+            if c.moving_to.is_some() {
+                return bad("still moves");
+            }
+            if c.isr_refs.len() != RF || !c.isr_refs.iter().all(|r| self.current(*r)) {
+                return bad("lacks replicas");
+            }
+            if c.released.iter().any(|r| self.current(*r)) {
+                return bad("still releases a copy");
+            }
+            for (n, node) in self.nodes.iter().enumerate() {
+                let named = c.replica_refs.contains(&node.me(n as NodeId));
+                if node.held.contains(&chunk) != named {
+                    return bad(&format!("is held by node {n} or not, unlike its record,"));
+                }
+            }
+            for b in 0..BLOCKS {
+                let of = |r: &ReplicaRef| self.nodes[r.node as usize].replica.block(VOL, chunk, b);
+                let values: BTreeSet<_> = c.isr_refs.iter().map(of).collect();
+                if values.len() != 1 {
+                    return bad(&format!("block {b} differs between replicas: {values:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_history(&self) -> Result<(), String> {
+        for chunk in 0..CHUNKS {
+            for b in 0..BLOCKS {
+                let ops: Vec<COp> = self
+                    .history
+                    .iter()
+                    .filter(|h| h.chunk == chunk && h.ext.contains(b))
+                    .filter(|h| h.write.is_some() || h.ret.is_some())
+                    .map(|h| COp {
+                        invoke: h.invoke,
+                        ret: h.ret.unwrap_or(Time::MAX),
+                        kind: match h.write {
+                            Some(v) => CKind::Write(v),
+                            None => CKind::Read(h.read[(b - h.ext.start) as usize]),
+                        },
+                        optional: h.ret.is_none(),
+                    })
+                    .collect();
+                check_register(&ops).map_err(|e| format!("chunk {chunk} block {b}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<Report, String> {
+        if self.chaos {
+            self.run_until(CHAOS)?;
+        }
+        self.chaos = false;
+        self.run_until(CHAOS + SETTLE)?;
+        let stuck = self.stuck();
+        self.report.stuck = stuck.len() as u32;
+        let epoch = self.meta.volume(VOL).expect("volume").epoch;
+        let id = *self
+            .targets
+            .iter()
+            .find(|(_, rt)| rt.epoch == epoch)
+            .ok_or("no target after settling")?
+            .0;
+        let first = self.history.len();
+        for chunk in 0..CHUNKS {
+            self.submit(id, chunk, Extent::new(0, BLOCKS), false);
+        }
+        self.run_until(CHAOS + SETTLE + 5 * SEC)?;
+        self.check_history()?;
+        let unread = |h: &&Hist| h.ret.is_none() && !stuck.contains(&h.chunk);
+        if let Some(h) = self.history[first..].iter().find(unread) {
+            return Err(format!(
+                "the final read of chunk {} did not complete",
+                h.chunk
+            ));
+        }
+        self.check_settled(&stuck)?;
+        Ok(self.report)
+    }
+}
+
+fn view(epoch: Epoch, target: NodeId, min_isr: usize, members: &Membership) -> VolumeMeta {
+    VolumeMeta {
+        epoch,
+        target: Some(target),
+        min_isr,
+        blocks_per_chunk: BLOCKS,
+        chunks: members.rows().iter().map(Row::view).collect(),
+    }
+}
+
+fn roles(members: &Membership, sm: &Target<Data>, node: NodeId) -> BTreeMap<ChunkIdx, Role> {
+    (0..CHUNKS)
+        .zip(members.rows())
+        .filter(|(i, _)| !sm.is_withheld(node, *i))
+        .filter_map(|(i, row)| Some((i, row.role(node)?)))
+        .collect()
+}
+
+pub fn run_seed(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    World::new(seed, bugs).run()
+}
+
+/// Scripted runs: orders of events that a random run seldom has. Each settles and is checked as
+/// a random one.
+impl World {
+    fn scripted(seed: u64, bugs: Bugs) -> Result<Self, String> {
+        let mut w = World::calm(seed, bugs);
+        w.run_until(3 * SEC)?;
+        Ok(w)
+    }
+
+    fn calm(seed: u64, bugs: Bugs) -> Self {
+        let mut w = World::placed(Rng::new(seed), bugs, 5, 1, [0; CHUNKS as usize]);
+        w.chaos = false;
+        w
+    }
+
+    fn wait(&mut self, what: &str, until: impl Fn(&Self) -> bool) -> Result<(), String> {
+        let end = self.now + 5 * SEC;
+        while !until(self) {
+            if self.now > end {
+                return Err(format!("{what}: not within 5 s"));
+            }
+            self.run_until(self.now + 1)?;
+        }
+        Ok(())
+    }
+
+    /// The node loses its store, which is returned as it was.
+    fn take_store(&mut self, node: NodeId) -> Node {
+        let n = &self.nodes[node as usize];
+        let blank = Node::blank(node, n.generation, n.inc, &self.bugs);
+        let old = std::mem::replace(&mut self.nodes[node as usize], blank);
+        self.lose(node);
+        old
+    }
+
+    /// The node starts again with a store it had before.
+    fn put_back(&mut self, node: NodeId, mut old: Node) -> Result<(), String> {
+        old.generation = self.meta.register_store(node, old.store)?;
+        old.inc = self.nodes[node as usize].inc + 1;
+        old.sweeping = false;
+        old.replica.restart();
+        old.boot = Bootstrap::new(old.store, old.generation);
+        old.boot.bugs = self.bugs.replica;
+        self.nodes[node as usize] = old;
+        self.end_targets(|rt| rt.node == node);
+        Ok(())
+    }
+
+    fn break_links(&mut self, node: NodeId) {
+        let ids: Vec<u64> = self.targets.keys().copied().collect();
+        for id in ids {
+            self.disconnect(id, node);
+        }
+    }
+
+    /// The service applies a request for this ISR of chunk 0, and no answer arrives.
+    fn shrink(&mut self, isr: Vec<ReplicaRef>) -> Result<(), String> {
+        let change = Change {
+            chunk: 0,
+            expected_ver: self.chunks()[0].isr_ver,
+            isr,
+            replicas: None,
+            operation: None,
+        };
+        let epoch = self.meta.volume(VOL).expect("volume").epoch;
+        if !self.meta.change_isr(VOL, epoch, &[change]) {
+            return Err("the shrink was refused".into());
+        }
+        Ok(())
+    }
+
+    /// The service answers again, and `away`, the only copy of chunk 0, returns.
+    fn only_copy_stays(mut self, away: ReplicaRef) -> Result<Report, String> {
+        self.run_until(self.now + 3 * SEC)?;
+        self.unanswered = |_| false;
+        self.run_until(self.now + 10 * SEC)?;
+        if !self.in_isr(0, away) {
+            return Err("the only copy left the ISR".into());
+        }
+        self.cut.clear();
+        self.run()
+    }
+
+    fn in_isr(&self, chunk: ChunkIdx, r: ReplicaRef) -> bool {
+        self.chunks()[chunk as usize].isr_refs.contains(&r)
+    }
+
+    /// Moves chunk 0's replica from `from` to `to`, until `from` is released.
+    fn moves(&mut self, from: NodeId, to: NodeId) -> Result<(), String> {
+        let (from, to) = (
+            self.nodes[from as usize].me(from),
+            self.nodes[to as usize].me(to),
+        );
+        let operation = self.operation();
+        self.meta
+            .begin_move(VOL, 0, from, to, operation)
+            .map_err(|e| format!("move: {e}"))?;
+        self.wait("the move", |w| w.chunks()[0].released.contains(&from))
+    }
+}
+
+/// Nodes with a replica of chunk 0 of a scripted run, not the target's, and without one.
+const HOLDER: NodeId = 1;
+const SPARE: NodeId = 4;
+
+/// A node cannot be reached before it has made its first copies. Its chunks serve nothing until
+/// it has, and everything once it can be reached.
+pub fn first_copies_missing(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::calm(seed, bugs);
+    w.cut.insert(HOLDER);
+    w.run_until(3 * SEC)?;
+    if w.chunks()[0].initial_pending.is_empty() {
+        return Err("the first copies were made without their node".into());
+    }
+    w.cut.clear();
+    w.run()
+}
+
+/// The initial copies of chunks 0 and 1 stay pending on a node that cannot be reached, and
+/// another node fails. Chunk 2 does not name the first node: it goes on without the other.
+pub fn failure_beside_missing_copies(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::calm(seed, bugs);
+    w.cut.insert(HOLDER);
+    w.run_until(3 * SEC)?;
+    let c = &w.chunks()[2];
+    if !c.initial_pending.is_empty() || c.isr_refs.iter().any(|r| r.node == HOLDER) {
+        return Err(format!("chunk 2 is not apart: {c:?}"));
+    }
+    let target = w.targets.values().next_back().expect("a target").node;
+    let other = c.isr_refs.iter().find(|r| r.node != target);
+    let other = *other.expect("a member");
+    w.cut.insert(other.node);
+    w.break_links(other.node);
+    w.wait("the shrink of chunk 2", |w| !w.in_isr(2, other))?;
+    w.cut.clear();
+    w.run()
+}
+
+/// Of the two members left of chunk 0, one cannot be reached and then the other loses its store,
+/// under a target on a third node. The copy out of reach is the only one: it stays a member.
+pub fn loss_beside_an_unreachable_member(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, away, lost) = two_left(seed, bugs)?;
+    // The target decides to remove it, but gets no answer.
+    w.run_until(w.now + SEC)?;
+    w.lose(lost.node);
+    w.only_copy_stays(away)
+}
+
+/// The same, but a new target decides at its takeover to go on without the unreachable member,
+/// before the other loses its store.
+pub fn loss_after_a_takeover_removal(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, away, lost) = two_left(seed, bugs)?;
+    w.attach(SPARE);
+    w.run_until(w.now + 10 * SEC)?;
+    w.lose(lost.node);
+    w.only_copy_stays(away)
+}
+
+/// Again the same, but the other member returns and the lost store is put back; then the request
+/// that left out the latter, delayed until now, commits, and its answer is lost.
+pub fn delayed_removal_commits(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, away, lost) = two_left(seed, bugs)?;
+    w.run_until(w.now + SEC)?;
+    // No replacement begins, so the old store will do when it returns.
+    w.unanswered = |call| matches!(call, Call::Change { .. } | Call::Replace(_));
+    let old = w.take_store(lost.node);
+    w.run_until(w.now + SEC)?;
+    w.cut.clear();
+    w.run_until(w.now + 2 * SEC)?;
+    w.put_back(lost.node, old)?;
+    w.run_until(w.now + 2 * SEC)?;
+    w.shrink(vec![lost])?;
+    let id = *w.targets.keys().next_back().expect("a target");
+    for block in 0..BLOCKS {
+        w.submit(id, 0, Extent::new(block, 1), false);
+    }
+    w.run_until(w.now + 100 * MS)?;
+    if w.in_isr(0, away) {
+        return Err("the delayed request did not commit".into());
+    }
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// Chunk 0 with two members left, under a target on a third node whose ISR changes get no
+/// answer: the first member cannot be reached any more, the second is still there.
+fn two_left(seed: u64, bugs: Bugs) -> Result<(World, ReplicaRef, ReplicaRef), String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let isr = w.chunks()[0].isr_refs.clone();
+    let left: Vec<ReplicaRef> = isr.iter().copied().filter(|r| r.node != 0).collect();
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    w.attach(SPARE);
+    w.run_until(w.now + 2 * SEC)?;
+    w.shrink(left.clone())?;
+    let zero = isr.iter().find(|r| r.node == 0).expect("a member").node;
+    w.cut.insert(zero);
+    w.break_links(zero);
+    w.run_until(w.now + 3 * SEC)?;
+    w.cut.insert(left[0].node);
+    w.break_links(left[0].node);
+    Ok((w, left[0], left[1]))
+}
+
+/// A node's old store is put back after its replacement by a new one has begun, and another
+/// member of the chunk fails. The replacement cannot end, but the chunk goes on without both.
+pub fn old_store_returns(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let old = w.take_store(HOLDER);
+    w.wait("the replacement", |w| w.chunks()[0].moving_to.is_some())?;
+    let new = w.nodes[HOLDER as usize].me(HOLDER);
+    if w.in_isr(0, new) {
+        return Err("the new store joined at once".into());
+    }
+    w.put_back(HOLDER, old)?;
+    w.run_until(w.now + 10 * SEC)?;
+    let target = w.targets.values().next_back().expect("a target").node;
+    let mut isr = w.chunks()[0].isr_refs.iter();
+    let other = isr.find(|r| r.node != target && r.node != HOLDER);
+    let other = *other.expect("a member");
+    w.cut.insert(other.node);
+    w.break_links(other.node);
+    w.wait("the shrink of chunk 0", |w| !w.in_isr(0, other))?;
+    w.cut.clear();
+    w.run()
+}
+
+/// Two nodes lose their stores, and two chunks on both each replace another one first. Neither
+/// replacement may wait for the other.
+pub fn crossed_replacements(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    w.unanswered = |call| matches!(call, Call::Replace(_));
+    // Both hold chunks 0 and 1.
+    let lost = [1, 2].map(|n: NodeId| w.nodes[n as usize].me(n));
+    for r in lost {
+        w.lose(r.node);
+    }
+    w.wait("the shrinks", |w| {
+        (0..2).all(|c| lost.iter().all(|r| !w.in_isr(c, *r)))
+    })?;
+    for (chunk, old) in (0..).zip(lost) {
+        let operation = w.operation();
+        let request = ReplaceRequest {
+            vol: VOL,
+            chunk,
+            old,
+            new: w.nodes[old.node as usize].me(old.node),
+            expected_ver: w.chunks()[chunk as usize].isr_ver,
+            expected_generation: w.nodes[old.node as usize].generation,
+            operation,
+            profile: Profile::Ordinary,
+        };
+        w.meta.replace_store(request).map_err(String::from)?;
+    }
+    w.wait("the first copies", |w| {
+        (0..).zip(lost).all(|(c, old)| {
+            let new = w.nodes[old.node as usize].me(old.node);
+            w.in_isr(c, new)
+        })
+    })?;
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// The new store joins, fails before the old one is dropped, and joins again.
+pub fn rejoin_before_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    w.unanswered = |call| matches!(call, Call::Drop(_));
+    let node = HOLDER;
+    w.lose(node);
+    let new = w.nodes[node as usize].me(node);
+    w.wait("the join", |w| w.in_isr(0, new))?;
+    // The target opens a member's session first.
+    w.run_until(w.now + 100 * MS)?;
+    w.break_links(node);
+    w.wait("the shrink", |w| !w.in_isr(0, new))?;
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// A replica is lost once its resync is done, before the service hears of it.
+pub fn lost_while_joining(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let node = HOLDER;
+    let old = w.nodes[node as usize].me(node);
+    w.break_links(node);
+    w.wait("the shrink", |w| !w.in_isr(0, old))?;
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    let joins = |ev: &Ev| match ev {
+        Ev::Call {
+            call: Call::Change { changes, .. },
+            ..
+        } => changes.iter().any(|c| c.chunk == 0 && c.isr.contains(&old)),
+        _ => false,
+    };
+    w.wait("the join's request", |w| w.queue.values().any(joins))?;
+    w.lose(node);
+    w.run_until(w.now + 10 * MS)?;
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// A listing of released copies arrives once the chunk is back on the node.
+pub fn late_listing(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let (node, spare) = (HOLDER, SPARE);
+    w.moves(node, spare)?;
+    let listed = Listed {
+        epoch: w.meta.volume(VOL).expect("volume").epoch,
+        sessions: w.nodes[node as usize].sessions,
+    };
+    let (inc, revision) = (w.nodes[node as usize].inc, w.chunks()[0].revision);
+    w.wait("the sweep", |w| w.chunks()[0].released.is_empty())?;
+    w.moves(spare, node)?;
+    w.listed(node, inc, listed, vec![(0, revision)]);
+    w.run()
+}
+
+/// A confirmation arrives once the node released the chunk a second time.
+pub fn late_confirmation(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let (node, spare) = (HOLDER, SPARE);
+    w.moves(node, spare)?;
+    let (me, revision) = (w.nodes[node as usize].me(node), w.chunks()[0].revision);
+    w.wait("the sweep", |w| w.chunks()[0].released.is_empty())?;
+    w.moves(spare, node)?;
+    w.wait("the sweep", |w| w.chunks()[0].released.is_empty())?;
+    w.moves(node, spare)?;
+    w.meta.confirm_release(VOL, 0, me, revision);
+    w.run()
+}
+
+/// The only store with a chunk's current data is lost. Nothing can restore that chunk, and the
+/// node's others are replaced all the same.
+pub fn sole_source_lost(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let me = w.nodes[HOLDER as usize].me(HOLDER);
+    let alone = Change {
+        chunk: 0,
+        expected_ver: w.chunks()[0].isr_ver,
+        isr: vec![me],
+        replicas: None,
+        operation: None,
+    };
+    let epoch = w.meta.volume(VOL).expect("volume").epoch;
+    if !w.meta.change_isr(VOL, epoch, &[alone]) {
+        return Err("the shrink was refused".into());
+    }
+    w.lose(HOLDER);
+    let r = w.run()?;
+    if r.stuck != 1 {
+        return Err(format!("{} chunks are stuck, not one", r.stuck));
+    }
+    Ok(r)
+}
+
+/// A new target takes over right after a loss, when the other holders of chunk 0 cannot be
+/// reached. The empty store must not pass for the member that is left.
+pub fn takeover_after_loss(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let holders = w.chunks()[0].isr_refs.iter().map(|r| r.node);
+    w.cut = holders.filter(|&n| n != HOLDER).collect();
+    w.lose(HOLDER);
+    w.attach(SPARE);
+    w.run_until(w.now + 10 * SEC)?;
+    w.cut.clear();
+    let r = w.run()?;
+    if r.stuck != 0 {
+        return Err("a lost store took the place of the copies left".into());
+    }
+    Ok(r)
+}
+
+/// A replica is lost once its resync is done, while another move of its chunk is under way: no
+/// replacement can begin until the move ends, and the move waits for the join.
+pub fn lost_joiner_of_a_moving_chunk(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let old = w.nodes[HOLDER as usize].me(HOLDER);
+    w.break_links(HOLDER);
+    w.wait("the shrink", |w| !w.in_isr(0, old))?;
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    let joins = |ev: &Ev| match ev {
+        Ev::Call {
+            call: Call::Change { changes, .. },
+            ..
+        } => changes.iter().any(|c| c.chunk == 0 && c.isr.contains(&old)),
+        _ => false,
+    };
+    w.wait("the join's request", |w| w.queue.values().any(joins))?;
+    let isr = &w.chunks()[0].isr_refs;
+    let from = *isr.iter().find(|r| r.node != HOLDER).expect("a member");
+    let to = w.nodes[SPARE as usize].me(SPARE);
+    let operation = w.operation();
+    w.meta
+        .begin_move(VOL, 0, from, to, operation)
+        .map_err(|e| format!("move: {e}"))?;
+    w.lose(HOLDER);
+    w.run_until(w.now + 10 * MS)?;
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// The service never answers the requests to replace chunk 0. The node's others are replaced.
+pub fn first_refused(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    w.unanswered = |call| matches!(call, Call::Replace(r) if r.chunk == 0);
+    w.lose(HOLDER);
+    let new = w.nodes[HOLDER as usize].me(HOLDER);
+    let others = (1..CHUNKS).filter(|&c| {
+        w.chunks()[c as usize]
+            .replica_refs
+            .iter()
+            .any(|r| r.node == HOLDER)
+    });
+    let others: Vec<ChunkIdx> = others.collect();
+    w.run_until(w.now + 20 * SEC)?;
+    if others.is_empty() || !others.iter().all(|&c| w.in_isr(c, new)) {
+        return Err(format!("one of {others:?} lacks replicas"));
+    }
+    w.unanswered = |_| false;
+    w.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Run = fn(u64, Bugs) -> Result<Report, String>;
+    const SCRIPTED: [Run; 15] = [
+        first_copies_missing,
+        failure_beside_missing_copies,
+        loss_beside_an_unreachable_member,
+        loss_after_a_takeover_removal,
+        delayed_removal_commits,
+        old_store_returns,
+        crossed_replacements,
+        rejoin_before_drop,
+        lost_while_joining,
+        late_listing,
+        late_confirmation,
+        sole_source_lost,
+        first_refused,
+        takeover_after_loss,
+        lost_joiner_of_a_moving_chunk,
+    ];
+
+    #[test]
+    fn stores_are_replaced_without_losing_a_write() {
+        let mut total = Report::default();
+        let mut stuck = 0;
+        for seed in 0..100 {
+            let r = run_seed(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            total.losses += r.losses;
+            total.replaced += r.replaced;
+            total.moves += r.moves;
+            total.deleted += r.deleted;
+            total.kept += r.kept;
+            total.returned += r.returned;
+            stuck += r.stuck;
+        }
+        // The runs must have been through what they are for.
+        assert!(stuck < 30, "{stuck} chunks were not checked for progress");
+        assert!(
+            total.losses > 100
+                && total.replaced > 100
+                && total.moves > 100
+                && total.deleted > 100
+                && total.kept > 10
+                && total.returned > 10,
+            "{total:?}"
+        );
+    }
+
+    /// The wide run of `make sim`, in parts that run at the same time.
+    fn many_seeds(part: u64) {
+        for seed in (0..12_000).filter(|seed| seed % 4 == part) {
+            run_seed(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+    }
+
+    macro_rules! many_seeds {
+        ($($test:ident: $part:expr;)+) => {
+            $(#[test]
+            #[ignore = "run by `make sim`"]
+            fn $test() {
+                many_seeds($part);
+            })+
+        };
+    }
+
+    many_seeds! {
+        many_seeds_0: 0;
+        many_seeds_1: 1;
+        many_seeds_2: 2;
+        many_seeds_3: 3;
+    }
+
+    #[test]
+    fn scripted_orders_settle() {
+        for (i, run) in SCRIPTED.iter().enumerate() {
+            for seed in 0..20 {
+                run(seed, Bugs::default()).unwrap_or_else(|e| panic!("run {i}, seed {seed}: {e}"));
+            }
+        }
+    }
+
+    /// `run` must end with an error that names `check` within a few seeds.
+    fn caught(bugs: Bugs, run: Run, check: &str) {
+        let errors: Vec<String> = (0..20).filter_map(|seed| run(seed, bugs).err()).collect();
+        assert!(
+            errors.iter().any(|e| e.contains(check)),
+            "not caught by {check:?}: {errors:?}"
+        );
+    }
+
+    macro_rules! catches {
+        ($($test:ident: $($bug:ident).+, $run:expr, $check:expr;)+) => {
+            $(#[test]
+            fn $test() {
+                let mut bugs = Bugs::default();
+                bugs.$($bug).+ = true;
+                caught(bugs, $run, $check);
+            })+
+        };
+    }
+
+    catches! {
+        catches_replacement_dirty_only: members.replacement_dirty_only, run_seed,
+            "full_range_before_join";
+        catches_promote_blank_source: members.promote_blank_source, run_seed,
+            "full_range_before_join";
+        catches_rejoin_names_replicas: members.rejoin_names_replicas, rejoin_before_drop,
+            "still moves";
+        catches_hello_names_lost_copies: members.hello_names_lost_copies, crossed_replacements,
+            "the first copies";
+        catches_transfer_old_ack_lease: target.transfer_old_ack_lease, run_seed,
+            "ack_lease_ref_isolation";
+        catches_refused_first: members.refused_first, first_refused, "lacks replicas";
+        catches_new_store_stands_for_lost: target.new_store_stands_for_lost, takeover_after_loss,
+            "took the place";
+        catches_change_with_copies_pending: target.admit_pending_io, failure_beside_missing_copies,
+            "the shrink of chunk 2";
+        catches_keep_takeover_removals: target.keep_takeover_removals,
+            loss_after_a_takeover_removal, "the only copy left the ISR";
+        catches_read_after_asked_removal: target.read_after_asked_removal,
+            delayed_removal_commits, "out of the ISR";
+        catches_remove_lost_like_others: target.remove_lost_like_others,
+            loss_beside_an_unreachable_member, "the only copy left the ISR";
+        catches_old_store_stands: members.old_store_stands, old_store_returns,
+            "the shrink of chunk 0";
+        catches_keep_lost_joiner: target.keep_lost_joiner, lost_joiner_of_a_moving_chunk,
+            "still moves";
+        catches_join_for_lost_store: target.join_for_lost_store, lost_while_joining,
+            "full_range_before_join";
+        catches_join_stale_frontier: meta.join_stale_frontier, run_seed,
+            "frontier_current_at_join";
+        catches_placed_destination_rejoins: meta.placed_destination_rejoins, late_listing,
+            "the move";
+        catches_delete_by_old_listing: delete_by_old_listing, late_listing, "in use";
+        catches_confirm_without_revision: meta.confirm_without_revision, late_confirmation,
+            "unlike its record";
+    }
+
+    #[test]
+    fn catches_admit_pending_io() {
+        let mut bugs = Bugs::default();
+        // Target and replica refuse the request, and the service refuses to shrink the ISR to the
+        // copies that exist: any one of them keeps the rule.
+        bugs.target.admit_pending_io = true;
+        bugs.replica.admit_pending_io = true;
+        bugs.meta.change_while_pending = true;
+        caught(bugs, first_copies_missing, "pending_initial_blocks_io");
+    }
+}

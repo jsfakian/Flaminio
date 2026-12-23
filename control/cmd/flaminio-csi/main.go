@@ -113,10 +113,9 @@ func run(args []string) error {
 		return fmt.Errorf("node plugin refused to start: %w", err)
 	}
 	// The CSI node plugin is the node's agent for now: copy zone/rack from the Kubernetes
-	// Node into the metadata service so placement can spread across failure domains, and
-	// delete local replicas of volumes the metadata service has tombstoned.
+	// Node into the metadata service so placement can spread across failure domains.
+	// Tombstone cleanup is own-node IO: the agent cannot list or confirm identity tombstones.
 	go csi.SyncTopologyLabels(ctx, meta, kube, *nodeID)
-	go csi.SweepTombstones(ctx, meta, dataplane, *nodeID)
 	return csi.Serve(ctx, *endpoint, csi.Identity{}, nil, node)
 }
 

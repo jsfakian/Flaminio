@@ -1,0 +1,192 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/meta/domain"
+	"github.com/flaminio/flaminio/meta/kv"
+)
+
+func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*metav1.RegisterNodeResponse, error) {
+	mode, modeRev, err := s.requireActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_ = mode
+	caller, authenticated := callerOf(ctx)
+	uuid := n.GetStoreUuid()
+	if uuid != "" {
+		if authenticated && (caller.Component != "io" || caller.Node != n.GetId()) {
+			return nil, status.Error(codes.PermissionDenied, "only that node's data plane reports a store")
+		}
+	} else if authenticated && caller.Component == "io" {
+		return nil, errStatus(fmt.Errorf("%w: data-plane registration requires the opened store uuid", domain.ErrInvalid))
+	}
+	key := nodeKey(n.GetId())
+	for attempt := range retries {
+		if attempt > 0 {
+			if err := backoff(ctx, attempt); err != nil {
+				return nil, errStatus(err)
+			}
+		}
+		if _, err := s.ensurePlacementGate(ctx); err != nil {
+			return nil, errStatus(err)
+		}
+		e, ok, err := s.kv.Get(ctx, key)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		var rec nodeRecord
+		corrupt := ok && json.Unmarshal(e.Value, &rec) != nil
+		if corrupt {
+			rec = nodeRecord{}
+			ok = false
+		}
+		address := n.GetAddress()
+		if address == "" {
+			if rec.Address == "" {
+				return nil, errStatus(fmt.Errorf("%w: node %q has no address on record: it registers with one first",
+					domain.ErrNotFound, n.GetId()))
+			}
+			address = rec.Address
+		}
+		labels := map[string]string{}
+		maps.Copy(labels, rec.Labels)
+		maps.Copy(labels, n.GetLabels())
+		life, lifeRev, lifeOK, err := s.readLifetime(ctx, n.GetId())
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		if uuid == "" {
+			if !ok && rec.Address == "" && address == "" {
+				return nil, errStatus(fmt.Errorf("%w: node %q has no address on record: it registers with one first",
+					domain.ErrNotFound, n.GetId()))
+			}
+			if ok && rec.Address == address && maps.Equal(rec.Labels, labels) {
+				return &metav1.RegisterNodeResponse{}, nil
+			}
+			b, _ := json.Marshal(nodeRecord{Address: address, Labels: labels})
+			ge, gok, err := s.kv.Get(ctx, placementGateKey)
+			if err != nil {
+				return nil, errStatus(err)
+			}
+			if !gok {
+				continue
+			}
+			applied, err := s.kv.Txn(ctx,
+				[]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}},
+				[]kv.Op{{Key: key, Value: b}, bumpPlacementGateOp()},
+			)
+			if err != nil {
+				return nil, errStatus(err)
+			}
+			if applied {
+				return &metav1.RegisterNodeResponse{}, nil
+			}
+			continue
+		}
+		var prev *domain.StoreLifetime
+		if lifeOK {
+			prev = &life
+		}
+		next, changed, err := domain.NextLifetime(prev, uuid, false)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		if ok && rec.Address == address && maps.Equal(rec.Labels, labels) && !changed {
+			return &metav1.RegisterNodeResponse{}, nil
+		}
+		lb, err := domain.EncodeStoreLifetime(next)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		nb, _ := json.Marshal(nodeRecord{Address: address, Labels: labels})
+		ge, gok, err := s.kv.Get(ctx, placementGateKey)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		if !gok {
+			continue
+		}
+		cmps := []kv.Cmp{
+			{Key: key, Rev: e.Rev},
+			{Key: storeLifetimeKey(n.GetId()), Rev: lifeRev},
+			{Key: placementGateKey, Rev: ge.Rev},
+			{Key: identityModeKey(), Rev: modeRev},
+		}
+		ops := []kv.Op{
+			{Key: key, Value: nb},
+			{Key: storeLifetimeKey(n.GetId()), Value: lb},
+			bumpPlacementGateOp(),
+		}
+		if changed {
+			ops = append(ops, kv.Op{Key: aliveKey(n.GetId()), Delete: true})
+		}
+		applied, err := s.kv.Txn(ctx, cmps, ops)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		if applied {
+			return &metav1.RegisterNodeResponse{}, nil
+		}
+	}
+	return nil, status.Error(codes.Aborted, "too much contention")
+}
+
+func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeatRequest) (*metav1.NodeHeartbeatResponse, error) {
+	_, modeRev, err := s.requireActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !domain.ValidID(r.GetNode()) {
+		return nil, errStatus(fmt.Errorf("%w: node id %q", domain.ErrInvalid, r.GetNode()))
+	}
+	caller, authenticated := callerOf(ctx)
+	admin := authenticated && caller.Admin != ""
+	if authenticated && caller.Component == "agent" {
+		return nil, status.Error(codes.PermissionDenied, "agents may not heartbeat")
+	}
+	ne, nok, err := s.kv.Get(ctx, nodeKey(r.GetNode()))
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	if !nok {
+		return nil, errStatus(fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, r.GetNode()))
+	}
+	life, lifeRev, lifeOK, err := s.readLifetime(ctx, r.GetNode())
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	uuid, gen := r.GetStoreUuid(), r.GetStoreGeneration()
+	if uuid == "" && gen == 0 {
+		if authenticated && !admin {
+			return nil, errStatus(fmt.Errorf("%w: heartbeat requires the opened store lifetime", domain.ErrInvalid))
+		}
+	} else {
+		if !domain.ValidStoreUUID(uuid) || gen == 0 {
+			return nil, errStatus(fmt.Errorf("%w: heartbeat requires the opened store lifetime", domain.ErrInvalid))
+		}
+		if !lifeOK || life.LastUUID == nil || *life.LastUUID != uuid || life.Generation != gen {
+			return nil, status.Error(codes.FailedPrecondition, "heartbeat store identity does not match")
+		}
+	}
+	applied, err := s.kv.Txn(ctx,
+		[]kv.Cmp{{Key: nodeKey(r.GetNode()), Rev: ne.Rev}, {Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev}, {Key: identityModeKey(), Rev: modeRev}},
+		[]kv.Op{{Key: aliveKey(r.GetNode()), Value: []byte("1"), TTL: s.opts.TTL}},
+	)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	if !applied {
+		return nil, status.Error(codes.Aborted, "heartbeat raced a registration")
+	}
+	return &metav1.NodeHeartbeatResponse{TtlSeconds: uint32(s.opts.TTL / time.Second)}, nil
+}

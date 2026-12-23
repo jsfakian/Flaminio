@@ -18,6 +18,10 @@ type Mem struct {
 	keys    []string // sorted index for ScanKeys; seek O(log N)
 	expires map[string]time.Time
 	now     func() time.Time
+
+	snapMu    sync.Mutex
+	snapshots map[string]*memSnapshot
+	snapBytes int
 }
 
 // NewMem returns an empty in-memory KV. now is the clock for TTL keys (nil: time.Now). Its
@@ -210,6 +214,9 @@ func (m *Mem) Txn(ctx context.Context, cmps []Cmp, ops []Op) (bool, error) {
 }
 
 func (m *Mem) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, error) {
+	if len(cmps) > MaxTxnOps || len(ops) > MaxTxnOps {
+		return 0, false, fmt.Errorf("transaction too large: %d compares, %d ops", len(cmps), len(ops))
+	}
 	if err := charge(ctx); err != nil {
 		return 0, false, err
 	}
@@ -228,6 +235,9 @@ func (m *Mem) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, er
 			m.removeKey(o.Key)
 		} else {
 			m.putKey(o.Key, o.Value, m.rev)
+			if o.TTL > 0 {
+				m.expires[o.Key] = m.now().Add(o.TTL)
+			}
 		}
 	}
 	return m.rev, true, nil

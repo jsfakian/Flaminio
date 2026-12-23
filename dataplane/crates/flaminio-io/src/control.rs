@@ -104,6 +104,7 @@ pub(crate) fn serve(
             "attach-init",
             "detach",
             "detach-device",
+            "detach-device-v2",
             "delete",
             "attach-readonly",
             "detach-readonly",
@@ -131,7 +132,7 @@ pub(crate) fn serve(
                     (None, _) => format!("error: {volume}: invalid current-process target handoff"),
                     (_, Err(e)) => format!("error: {volume}: {e}"),
                     (Some(proof), Ok(limit)) => {
-                        if proof.claims().volume != *volume || proof.claims().node != runtime.node_name || proof.claims().first_epoch == 0 {
+                        if proof.claims().volume != *volume || proof.claims().node != runtime.node_name || (proof.claims().first_epoch == 0 && proof.claims().legacy_incarnation == [0; 16]) || (proof.claims().first_epoch != 0 && proof.claims().legacy_incarnation != [0; 16]) {
                             format!("error: {volume}: handoff volume, node or FirstEpoch mismatch")
                         } else if let Some(retry) = runtime.existing_retry(volume, &proof) {
                             match retry {
@@ -149,10 +150,15 @@ pub(crate) fn serve(
         ["attach-init", volume, operation, ticket, token, handoff] =>
             attach_operation(ctl, runtime, clock, volume, operation, Some(ticket), token, handoff),
         ["attachment-status", volume, operation] => runtime.operation_status(volume, operation, Purpose::Normal),
+        ["attachment-status-v2", volume, operation] => runtime.operation_status_v2(volume, operation),
         ["initialization-status", volume, operation] => runtime.operation_status(volume, operation, Purpose::Initialization),
         ["detach", volume] => runtime.detach(volume, None),
         ["detach-device", volume, identity @ ..] => match Identity::parse(identity) {
             Some(identity) => runtime.detach(volume, Some(&identity)),
+            None => format!("error: {volume}: identity: invalid attachment identity"),
+        },
+        ["detach-device-v2", volume, identity @ ..] => match flaminio_io::text::IdentityV2::parse(identity) {
+            Some(identity) => runtime.detach_v2(volume, &identity),
             None => format!("error: {volume}: identity: invalid attachment identity"),
         },
         ["attach-readonly", volume, b, i, g, f, r, d, key] => match Identity::parse(&[*b, *i, *g, *f, *r, *d]) {
@@ -171,15 +177,18 @@ pub(crate) fn serve(
         ["status"] => runtime.status(None),
         ["status", volume] => runtime.status(Some(volume)),
         ["device-info", volume] => runtime.device_info(volume),
+        ["device-info-v2", volume] => runtime.device_info_v2(volume),
         ["list"] => runtime.list(),
-        [command, volume, ..] if ["attach", "detach", "detach-device", "delete", "status", "device-info", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
-        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | list | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
+        [command, volume, ..] if ["attach", "detach", "detach-device", "detach-device-v2", "delete", "status", "device-info", "device-info-v2", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
+        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | detach-device-v2 VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH LID MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | device-info-v2 VOLUME | list | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attachment-status-v2 VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
     }
     };
     // The local profile's cap includes the newline. Valid replies are much shorter;
     // only a malformed argument or an arbitrarily long backend error can reach this bound.
-    if answer.len() > 4095 {
-        let mut end = 4095;
+    let v2 = words.first().is_some_and(|word| word.ends_with("-v2"));
+    let cap = if v2 { 1023 } else { 4095 };
+    if answer.len() > cap {
+        let mut end = cap;
         while !answer.is_char_boundary(end) {
             end -= 1;
         }
@@ -253,6 +262,11 @@ fn attach_operation(
     let Some((proof, authority)) = credentials() else {
         return "error: invalid current-process operation credentials".into();
     };
+    if ticket.is_some() && proof.claims().first_epoch == 0 {
+        return format!(
+            "error: {volume}: FirstEpoch 0 cannot start a fresh filesystem initialization"
+        );
+    }
     if let Some(retry) = runtime.existing_authorized_retry(volume, &proof, &authority) {
         return match retry {
             Ok(id) => format!("ok /dev/ublkb{id}"),

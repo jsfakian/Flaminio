@@ -14,6 +14,134 @@ pub type Epoch = u64;
 pub type Value = u64;
 /// Local monotonic time in microseconds. Each node has its own clock; no two agree.
 pub type Time = u64;
+/// Opened-store UUID. Zero is never a valid store identity.
+pub type StoreId = [u8; 16];
+/// Service-owned store lifetime generation. Zero means no verified store.
+pub type StoreGeneration = u64;
+/// Move, replacement or initial-placement operation. Zero is empty.
+pub type OperationId = [u8; 16];
+/// Proven FE0 legacy incarnation. Zero is empty.
+pub type LegacyIncarnation = [u8; 16];
+
+/// Exact replica identity: node and opened store UUID. Generation is session authority,
+/// not earned membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReplicaRef {
+    pub node: NodeId,
+    pub store: StoreId,
+}
+
+impl ReplicaRef {
+    pub fn new(node: NodeId, store: StoreId) -> Self {
+        Self { node, store }
+    }
+
+    pub fn valid(self) -> bool {
+        self.store != [0; 16]
+    }
+}
+
+/// Nonreused bootstrap attempt. Overflow closes admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BootstrapId {
+    pub process_generation: u64,
+    pub connection_id: u64,
+    pub attempt: u64,
+}
+
+impl BootstrapId {
+    pub fn checked_next(self) -> Option<Self> {
+        Some(Self {
+            process_generation: self.process_generation,
+            connection_id: self.connection_id,
+            attempt: self.attempt.checked_add(1)?,
+        })
+    }
+}
+
+/// Exact receiver identity captured by one Hello session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionRef {
+    pub store: StoreId,
+    pub store_generation: StoreGeneration,
+    pub first_epoch: Epoch,
+    pub legacy_incarnation: LegacyIncarnation,
+    pub epoch: Epoch,
+    pub session: u64,
+    pub bootstrap: BootstrapId,
+}
+
+/// Immutable per-chunk grant role. Values match the metadata wire enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Role {
+    Unspecified = 0,
+    Initial = 1,
+    Member = 2,
+    MoveDest = 3,
+    ReplacementDest = 4,
+    Rejoin = 5,
+}
+
+impl Role {
+    pub fn from_wire(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Unspecified,
+            1 => Self::Initial,
+            2 => Self::Member,
+            3 => Self::MoveDest,
+            4 => Self::ReplacementDest,
+            5 => Self::Rejoin,
+            _ => return None,
+        })
+    }
+
+    pub fn destination(self) -> bool {
+        matches!(self, Self::MoveDest | Self::ReplacementDest)
+    }
+
+    pub fn earned(self) -> bool {
+        matches!(self, Self::Member | Self::Rejoin)
+    }
+
+    pub fn creates_empty(self) -> bool {
+        matches!(self, Self::Initial | Self::MoveDest | Self::ReplacementDest)
+    }
+}
+
+/// Identity Hello profile. Snapshot and root profiles stay named and refuse until those
+/// features exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum Profile {
+    Ordinary = 0,
+    Snapshot = 1,
+    Roots = 2,
+    LegacyOrdinary = 3,
+    LegacySnapshot = 4,
+}
+
+impl Profile {
+    pub fn from_wire(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::Ordinary,
+            1 => Self::Snapshot,
+            2 => Self::Roots,
+            3 => Self::LegacyOrdinary,
+            4 => Self::LegacySnapshot,
+            _ => return None,
+        })
+    }
+
+    /// Ordinary identity-only operation. Snapshot, root and legacy-snapshot refuse.
+    pub fn supported(self) -> bool {
+        matches!(self, Self::Ordinary | Self::LegacyOrdinary)
+    }
+
+    pub fn legacy(self) -> bool {
+        matches!(self, Self::LegacyOrdinary | Self::LegacySnapshot)
+    }
+}
 
 /// Version of a write: the target's epoch and its sequence number within that epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

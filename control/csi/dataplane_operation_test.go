@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -347,5 +348,83 @@ func TestOperationAttachIsNeverResent(t *testing.T) {
 	}
 	if _, err := ok.AttachInitialization(context.Background(), "v", testOperation, append(edge, 1), edge, handoff); err == nil {
 		t.Fatal("4097-character ticket accepted")
+	}
+}
+
+// The daemon's side of this exchange is runtime.rs's
+// first_epoch_zero_exchange_matches_the_csi_driver, over the same file.
+func TestFirstEpochZeroExchange(t *testing.T) {
+	type step struct{ Command, Answer string }
+	var x struct {
+		Volume, Operation string
+		LID               string `json:"legacy_incarnation"`
+		Epoch             uint64
+		StatusV1          step `json:"status_v1"`
+		StatusStarting    step `json:"status_starting"`
+		StatusBound       step `json:"status_bound"`
+		DetachStale       step `json:"detach_stale"`
+		Detach            step
+	}
+	data, err := os.ReadFile("testdata/first-epoch-zero-control.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &x); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	run := func(call func(ControlSocket) error, steps ...step) error {
+		t.Helper()
+		lines := make(chan string, len(steps)+1)
+		answers := make(map[string]string)
+		for _, s := range steps {
+			answers[s.Command] = s.Answer
+		}
+		err := call(ControlSocket{Path: controlServerFunc(t, 0, func(line string) string { return answers[line] }, lines)})
+		// The server passes on each command before it answers, so all are here by now.
+		close(lines)
+		var sent, want []string
+		for line := range lines {
+			sent = append(sent, line)
+		}
+		for _, s := range steps {
+			want = append(want, s.Command)
+		}
+		if !slices.Equal(sent, want) {
+			t.Fatalf("sent %q, want %q: %v", sent, want, err)
+		}
+		return err
+	}
+	var got operationStatus
+	status := func(s ControlSocket) (err error) {
+		got, err = s.OperationStatus(ctx, x.Volume, x.Operation, purposeNormal)
+		return err
+	}
+	if err := run(status, x.StatusV1, x.StatusStarting); err != nil || got != (operationStatus{State: "starting", Epoch: x.Epoch}) {
+		t.Fatalf("starting: %+v %v", got, err)
+	}
+	if err := run(status, x.StatusV1, x.StatusBound); err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "bound" || got.Epoch != x.Epoch || got.Identity.FirstEpoch != 0 || got.Identity.LID != x.LID || !got.Identity.validLifetime() {
+		t.Fatalf("bound: %+v", got)
+	}
+	id := got.Identity
+	// A refusal of the versioned command is not retried, and a stale operation stays one.
+	stale := step{x.StatusBound.Command, "error: v: stale attachment operation or purpose"}
+	if err := run(status, x.StatusV1, stale); !errors.Is(err, errStaleOperation) {
+		t.Fatalf("stale: %v", err)
+	}
+	detach := func(s ControlSocket) error { return s.DetachDevice(ctx, id) }
+	if err := run(detach, x.Detach); err != nil {
+		t.Fatal(err)
+	}
+	id.LID = strings.Replace(id.LID, "01", "02", 1)
+	if err := run(detach, x.DetachStale); !errors.Is(err, errStaleDetach) {
+		t.Fatalf("another incarnation: %v", err)
+	}
+	id.LID = ""
+	if err := run(detach); err == nil {
+		t.Fatal("detached a volume of first epoch 0 without its incarnation")
 	}
 }

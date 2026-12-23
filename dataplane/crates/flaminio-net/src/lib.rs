@@ -8,7 +8,8 @@
 //! - [`handoff`]: signed local handoffs binding an exact capability to one daemon process.
 //! - [`initialization`]: operation-specific private initialization tickets, separate from I/O capabilities.
 //! - [`session`]: one connection carries one session: the first frame is a `Hello` whose token
-//!   names the session's volume and epoch, and the node of the peer's certificate.
+//!   names the session's volume and epoch, and the node of the peer's certificate. Identity
+//!   sessions require ALPN `flaminio-repl/4` and a `HelloIdentity` bound to the opened store.
 //!
 //! The identity and token formats are those of the Go control plane (`pkg/pki`,
 //! `pkg/captoken`), and the tests check the Go vectors.

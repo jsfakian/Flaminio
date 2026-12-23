@@ -6,6 +6,16 @@ use std::collections::HashMap;
 struct BridgeNode {
     node: Arc<Node<MemDevice>>,
     inputs: Mutex<mpsc::Receiver<Input>>,
+    clock: Arc<Clock>,
+}
+
+impl BridgeNode {
+    /// One step of an I/O wait. A new volume serves I/O once a periodic metadata refresh (2 s on
+    /// this clock) shows every initial copy earned, so the clock must move.
+    fn wait_step(&self) {
+        self.clock.ns.fetch_add(5_000_000, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 use crate::test_support::{Clock, signer, token_key};
 use flaminio_format::{layout::LayoutParams, mkfs::FormatOptions};
@@ -33,6 +43,13 @@ fn rawurl(bytes: &[u8]) -> String {
         .replace('+', "-")
         .replace('/', "_")
 }
+/// The store UUID the fixture places a node's replicas on (clock-handoff-interop/main.go).
+fn store_id(node: &str) -> [u8; 16] {
+    let name = format!("flaminio-test-store:{node}");
+    ring::digest::digest(&ring::digest::SHA256, name.as_bytes()).as_ref()[..16]
+        .try_into()
+        .unwrap()
+}
 fn make_engine(
     dir: &Path,
     node: &str,
@@ -48,7 +65,7 @@ fn make_engine(
         Store::format(
             &d,
             &FormatOptions {
-                disk_uuid: Uuid([83; 16]),
+                disk_uuid: Uuid(store_id(node)),
                 cluster_uuid: Uuid::NIL,
                 format_nonce: 1,
                 created_unix_secs: 0,
@@ -75,12 +92,15 @@ fn make_engine(
         NetConfig {
             clock: domain.clone(),
             trust_domain: "lab".into(),
+            local_node: node.into(),
+            opened_store: store_id(node),
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
-                tls: files.server_config().unwrap(),
+                tls: files.identity_server_config().unwrap(),
                 token_key: token_key(),
             }),
-            client: Some(files.client_config().unwrap()),
+            client: Some(files.identity_client_config().unwrap()),
         },
         Arc::new(move |e| {
             let _ = sink.lock().unwrap().send(Input::Net(e));
@@ -142,13 +162,21 @@ fn make_engine(
     let core = Arc::new(Node::new(engine, runtime.clone(), eventfd));
     let access = core.clone() as Arc<dyn crate::runtime::EngineAccess>;
     runtime.access.set(Arc::downgrade(&access)).ok().unwrap();
-    (
-        Arc::new(BridgeNode {
-            node: core,
-            inputs: Mutex::new(rx),
-        }),
-        clock,
-    )
+    let bridge = Arc::new(BridgeNode {
+        node: core,
+        inputs: Mutex::new(rx),
+        clock: clock.clone(),
+    });
+    // The engine registers the store it opened. Until it learns that store's lifetime, it
+    // refuses every session.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let registered = |b: &BridgeNode| b.node.core.lock().unwrap().service().store_generation() != 0;
+    while !registered(&bridge) {
+        assert!(Instant::now() < deadline, "{node} never registered");
+        let _ = pump(&bridge);
+        thread::sleep(Duration::from_millis(1));
+    }
+    (bridge, clock)
 }
 
 fn pump(node: &BridgeNode) -> Vec<Output> {
@@ -325,7 +353,7 @@ fn reconciled_io(node: &BridgeNode, peer: &BridgeNode, volume: &str, previously_
         if read {
             break;
         }
-        thread::sleep(Duration::from_millis(1));
+        node.wait_step();
     }
     assert!(
         read,
@@ -366,7 +394,7 @@ fn reconciled_io(node: &BridgeNode, peer: &BridgeNode, volume: &str, previously_
         if written {
             break;
         }
-        thread::sleep(Duration::from_millis(1));
+        node.wait_step();
     }
     assert!(written, "write never became durable on ISR");
 }
@@ -700,8 +728,8 @@ fn native_handoff_fixture() {
             .capability(),
         first_token
     );
-    clock.ns.store(3_000_000_000, Ordering::SeqCst);
-    peer_clock.ns.store(3_000_000_000, Ordering::SeqCst);
+    clock.ns.fetch_add(3_000_000_000, Ordering::SeqCst);
+    peer_clock.ns.fetch_add(3_000_000_000, Ordering::SeqCst);
     let mut deposed = false;
     for _ in 0..1000 {
         let _ = pump(&peer);
@@ -1293,9 +1321,12 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
             NetConfig {
                 clock: domain.clone(),
                 trust_domain: "lab".into(),
+                local_node: "fl-b".into(),
+                opened_store: [1; 16],
+                store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 server: Some(ServerSide {
                     listener,
-                    tls: files("fl-b").server_config().unwrap(),
+                    tls: files("fl-b").identity_server_config().unwrap(),
                     token_key: token_key(),
                 }),
                 client: None,
@@ -1305,7 +1336,7 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
         .unwrap();
         if authenticated {
             let mut stream = smol::block_on(async {
-                TlsConnector::from(files("fl-a").client_config().unwrap())
+                TlsConnector::from(files("fl-a").identity_client_config().unwrap())
                     .connect(
                         addr.ip().into(),
                         smol::Async::<std::net::TcpStream>::connect(addr)
@@ -1340,9 +1371,12 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
         NetConfig {
             clock: domain.clone(),
             trust_domain: "lab".into(),
+            local_node: "fl-b".into(),
+            opened_store: [1; 16],
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             server: Some(ServerSide {
                 listener,
-                tls: files("fl-b").server_config().unwrap(),
+                tls: files("fl-b").identity_server_config().unwrap(),
                 token_key: token_key(),
             }),
             client: None,
@@ -1353,26 +1387,34 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
     )
     .unwrap();
     let (token, _) = crate::test_support::credentials("v", "fl-a", 5, 1, &[83; 32]);
-    let hello = Frame::Hello {
+    let hello = Frame::HelloIdentity {
+        version: 4,
+        profile: 0,
+        mode: 0,
         req: 1,
         epoch: 5,
         session: 1,
+        first_epoch: 1,
         volume: "v".into(),
+        receiver_node: "fl-b".into(),
+        expected_device_uuid: [1; 16],
+        expected_store_generation: 1,
         token,
         size: 1 << 20,
         chunk_size: 1 << 20,
         chunks: vec![0],
     };
     let mut client = smol::block_on(async {
-        session::connect(
+        session::connect_identity(
             smol::Async::<std::net::TcpStream>::connect(addr)
                 .await
                 .unwrap(),
-            &TlsConnector::from(files("fl-a").client_config().unwrap()),
+            &TlsConnector::from(files("fl-a").identity_client_config().unwrap()),
             addr.ip(),
             "lab",
             "fl-b",
             &hello,
+            || true,
         )
         .await
         .unwrap()
@@ -1410,8 +1452,11 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
         NetConfig {
             clock: domain.clone(),
             trust_domain: "lab".into(),
+            local_node: "fl-a".into(),
+            opened_store: [1; 16],
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: None,
-            client: Some(files("fl-a").client_config().unwrap()),
+            client: Some(files("fl-a").identity_client_config().unwrap()),
         },
         Arc::new(|_| {}),
     )

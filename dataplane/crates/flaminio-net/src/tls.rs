@@ -96,6 +96,25 @@ impl Files {
             .with_client_auth_cert(l.chain, l.key)?;
         Ok(Arc::new(cfg))
     }
+
+    /// Identity server: TLS 1.3, client certificates, and exact ALPN `flaminio-repl/4`.
+    pub fn identity_server_config(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        let mut cfg = (*self.server_config()?).clone();
+        cfg.alpn_protocols = vec![crate::frame::ALPN_V4.to_vec()];
+        Ok(Arc::new(cfg))
+    }
+
+    /// Identity client: TLS 1.3, presenting our certificate, and exact ALPN `flaminio-repl/4`.
+    pub fn identity_client_config(&self) -> Result<Arc<ClientConfig>, TlsError> {
+        let mut cfg = (*self.client_config()?).clone();
+        cfg.alpn_protocols = vec![crate::frame::ALPN_V4.to_vec()];
+        Ok(Arc::new(cfg))
+    }
+}
+
+/// The negotiated ALPN must be exactly `flaminio-repl/4`.
+pub fn identity_alpn_ok(protocol: Option<&[u8]>) -> bool {
+    protocol == Some(crate::frame::ALPN_V4)
 }
 
 /// The identity of a peer whose certificate chain the handshake verified, in `trust_domain`.

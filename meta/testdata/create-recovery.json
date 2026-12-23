@@ -91,6 +91,146 @@
           }
         }
       ]
+    },
+    {
+      "name": "gc_published_legacy_0",
+      "mutant": "none",
+      "steps": [
+        {
+          "action": "put_header",
+          "rev_hint": 0,
+          "header": {
+            "id": "vol-gc-0",
+            "creating": false,
+            "deleting": false,
+            "epoch": 0,
+            "target": ""
+          }
+        },
+        {
+          "action": "mark_published",
+          "volume": "vol-gc-0"
+        },
+        {
+          "action": "list_header",
+          "volume": "vol-gc-0"
+        },
+        {
+          "action": "collect_listed",
+          "volume": "vol-gc-0"
+        }
+      ]
+    },
+    {
+      "name": "identity_gc_weak_classifier_published_legacy_0",
+      "mutant": "identity_gc_weak_classifier",
+      "expect_violation": "NoLiveAuthorityGC",
+      "steps": [
+        {
+          "action": "put_header",
+          "rev_hint": 0,
+          "header": {
+            "id": "vol-gc-1",
+            "creating": false,
+            "deleting": false,
+            "epoch": 0,
+            "target": ""
+          }
+        },
+        {
+          "action": "mark_published",
+          "volume": "vol-gc-1"
+        },
+        {
+          "action": "list_header",
+          "volume": "vol-gc-1"
+        },
+        {
+          "action": "collect_listed",
+          "volume": "vol-gc-1"
+        }
+      ]
+    },
+    {
+      "name": "gc_late_recreation",
+      "mutant": "none",
+      "steps": [
+        {
+          "action": "put_header",
+          "rev_hint": 0,
+          "header": {
+            "id": "vol-gc-2",
+            "creating": true,
+            "deleting": false,
+            "epoch": 0,
+            "target": ""
+          }
+        },
+        {
+          "action": "list_header",
+          "volume": "vol-gc-2"
+        },
+        {
+          "action": "put_header",
+          "rev_hint": 0,
+          "header": {
+            "id": "vol-gc-2",
+            "creating": false,
+            "deleting": false,
+            "epoch": 0,
+            "target": ""
+          }
+        },
+        {
+          "action": "mark_published",
+          "volume": "vol-gc-2"
+        },
+        {
+          "action": "collect_listed",
+          "volume": "vol-gc-2"
+        }
+      ]
+    },
+    {
+      "name": "identity_gc_weak_classifier_late_recreation",
+      "mutant": "identity_gc_weak_classifier",
+      "expect_violation": "NoLiveAuthorityGC",
+      "steps": [
+        {
+          "action": "put_header",
+          "rev_hint": 0,
+          "header": {
+            "id": "vol-gc-3",
+            "creating": true,
+            "deleting": false,
+            "epoch": 0,
+            "target": ""
+          }
+        },
+        {
+          "action": "list_header",
+          "volume": "vol-gc-3"
+        },
+        {
+          "action": "put_header",
+          "rev_hint": 0,
+          "header": {
+            "id": "vol-gc-3",
+            "creating": false,
+            "deleting": false,
+            "epoch": 0,
+            "target": ""
+          }
+        },
+        {
+          "action": "mark_published",
+          "volume": "vol-gc-3"
+        },
+        {
+          "action": "collect_listed",
+          "volume": "vol-gc-3"
+        }
+      ]
     }
   ]
 }

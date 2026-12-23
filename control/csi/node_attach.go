@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"strings"
@@ -60,7 +61,7 @@ func (l *nodeLifecycle) verifiedStatus(ctx context.Context, rec ownerRecord, wan
 	}
 	id := first.Identity
 	switch {
-	case first.Epoch != rec.AuthorityEpoch || id.Volume != rec.Volume || id.FirstEpoch != rec.FirstEpoch || id.BootUUID != rec.BootID || !id.validLifetime():
+	case first.Epoch != rec.AuthorityEpoch || id.Volume != rec.Volume || id.FirstEpoch != rec.FirstEpoch || id.BootUUID != rec.BootID || !id.validLifetime() || rec.LegacyIncarnation != nil && id.LID != *rec.LegacyIncarnation || rec.LegacyIncarnation == nil && id.LID != "":
 		return nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "the operation's device lifetime does not match its recorded authority")
 	case want != nil && !sameLifetime(id, *want):
 		return nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "the operation's device lifetime changed since it was recorded")
@@ -118,6 +119,9 @@ func (l *nodeLifecycle) attach(ctx context.Context, rec ownerRecord, v *metav1.V
 		}
 	}
 	if rec.Purpose == purposeInitialization {
+		if rec.FirstEpoch == 0 {
+			return rec, nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "FirstEpoch 0 cannot start a fresh filesystem initialization")
+		}
 		return l.attachInitialization(ctx, rec, v)
 	}
 	return l.attachNormal(ctx, rec)
@@ -131,6 +135,31 @@ func (l *nodeLifecycle) grant(rec ownerRecord, epoch uint64, nonce []byte) (owne
 		return rec, l.stateError(err)
 	}
 	return next, nil
+}
+
+func sameLegacyIncarnation(v *metav1.Volume, rec ownerRecord) bool {
+	if rec.FirstEpoch == 0 {
+		return rec.Schema == 2 && rec.IdentityProfile == "legacy-lid-v1" && rec.LegacyIncarnation != nil &&
+			hex.EncodeToString(v.GetLegacyIncarnation()) != "" && canonicalBootUUID(*rec.LegacyIncarnation) &&
+			bytes.Equal(v.GetLegacyIncarnation(), mustUUIDBytes(*rec.LegacyIncarnation))
+	}
+	return rec.Schema == 1 && len(v.GetLegacyIncarnation()) == 0
+}
+
+func mustUUIDBytes(s string) []byte {
+	b, err := hex.DecodeString(strings.ReplaceAll(s, "-", ""))
+	if err != nil || len(b) != 16 {
+		return nil
+	}
+	return b
+}
+
+func uuidText(b []byte) string {
+	if len(b) != 16 {
+		return ""
+	}
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
 
 // validHandoff checks a returned FLCH structurally before any daemon command: purpose,
@@ -149,20 +178,57 @@ func (l *nodeLifecycle) attachNormal(ctx context.Context, rec ownerRecord) (owne
 	if err != nil {
 		return rec, nil, DeviceIdentity{}, err
 	}
-	r, err := l.meta.Attach(ctx, &metav1.AttachRequest{Volume: rec.Volume, Node: l.node, OnlyIfTarget: true,
-		UseProfile: metav1.UseProfile(rec.Capability.profile()), TargetNonce: nonce})
+	current, err := l.meta.GetVolume(ctx, rec.Volume)
 	if err != nil {
 		return rec, nil, DeviceIdentity{}, metaError(err)
 	}
-	v := r.GetVolume()
+	var (
+		v       *metav1.Volume
+		token   []byte
+		handoff []byte
+	)
+	if current.GetPagedLegacy() {
+		r, err := l.meta.AttachIdentityVolume(ctx, &metav1.AttachIdentityVolumeRequest{
+			Volume: rec.Volume, Node: l.node, OnlyIfTarget: true,
+			UseProfile: metav1.UseProfile(rec.Capability.profile()), ExpectedFirstEpoch: rec.FirstEpoch,
+			AcceptedIdentityProfile: "identity-v4", LegacyIncarnation: current.GetLegacyIncarnation(), TargetNonce: nonce,
+		})
+		if err != nil {
+			return rec, nil, DeviceIdentity{}, metaError(err)
+		}
+		v, token, handoff = r.GetHeader(), r.GetToken(), r.GetTargetHandoff()
+		if rec.FirstEpoch == 0 && !validLegacyIncarnation(v.GetLegacyIncarnation()) {
+			return rec, nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "paged attach requires a canonical nonzero legacy incarnation")
+		}
+		assembled, err := l.meta.readPagedVolumePinned(ctx, rec.Volume, v.GetFirstEpoch(), v.GetLegacyIncarnation(), r.GetHeaderRevision(), r.GetReplicaGateRevision())
+		if err != nil {
+			if status.Code(err) == codes.Aborted {
+				return rec, nil, DeviceIdentity{}, status.Error(codes.Aborted, "paged attach page conflict; retry with a fresh attach epoch")
+			}
+			return rec, nil, DeviceIdentity{}, metaError(err)
+		}
+		if assembled.GetEpoch() != v.GetEpoch() || assembled.GetFirstEpoch() != rec.FirstEpoch ||
+			!bytes.Equal(assembled.GetLegacyIncarnation(), v.GetLegacyIncarnation()) {
+			return rec, nil, DeviceIdentity{}, status.Error(codes.Aborted, "paged attach candidate changed before target start")
+		}
+		v.Chunks = assembled.GetChunks()
+	} else {
+		r, err := l.meta.Attach(ctx, &metav1.AttachRequest{Volume: rec.Volume, Node: l.node, OnlyIfTarget: true,
+			UseProfile: metav1.UseProfile(rec.Capability.profile()), TargetNonce: nonce})
+		if err != nil {
+			return rec, nil, DeviceIdentity{}, metaError(err)
+		}
+		v, token, handoff = r.GetVolume(), r.GetToken(), r.GetTargetHandoff()
+	}
 	if v.GetId() != rec.Volume || v.GetTarget() != l.node || v.GetInitialization().GetFirstEpoch() != rec.FirstEpoch ||
-		v.GetEpoch() <= rec.FirstEpoch || rec.AuthorityEpoch != 0 && v.GetEpoch() <= rec.AuthorityEpoch || !validHandoff(r.GetToken(), r.GetTargetHandoff(), nonce, captoken.HandoffNormal) {
+		v.GetEpoch() <= rec.FirstEpoch || rec.AuthorityEpoch != 0 && v.GetEpoch() <= rec.AuthorityEpoch || !validHandoff(token, handoff, nonce, captoken.HandoffNormal) ||
+		!sameLegacyIncarnation(v, rec) {
 		return rec, nil, DeviceIdentity{}, status.Error(codes.FailedPrecondition, "metadata server did not return a process-bound target handoff for this incarnation")
 	}
 	if rec, err = l.grant(rec, v.GetEpoch(), nonce); err != nil {
 		return rec, nil, DeviceIdentity{}, err
 	}
-	_, aerr := l.dp.AttachOperation(ctx, rec.Volume, rec.Operation, r.GetToken(), r.GetTargetHandoff())
+	_, aerr := l.dp.AttachOperation(ctx, rec.Volume, rec.Operation, token, handoff)
 	next, pin, id, err := l.bind(ctx, rec)
 	if aerr != nil && errors.Is(err, errLifetimeGone) {
 		return rec, nil, DeviceIdentity{}, attachError(rec.Volume, aerr)
@@ -259,7 +325,11 @@ func (l *nodeLifecycle) initialize(ctx context.Context, q lifecycleRequest, rec 
 	if v.GetId() != rec.Volume || v.GetInitialization().GetFirstEpoch() != rec.FirstEpoch {
 		return rec, status.Error(codes.FailedPrecondition, "volume incarnation changed during initialization; quiesced manual recovery is required")
 	}
-	profile, found, err := l.state.profile(rec.Volume, rec.FirstEpoch)
+	lid := ""
+	if rec.LegacyIncarnation != nil {
+		lid = *rec.LegacyIncarnation
+	}
+	profile, found, err := l.state.profile(rec.Volume, rec.FirstEpoch, lid)
 	if err != nil {
 		return rec, l.stateError(err)
 	}
@@ -312,7 +382,11 @@ func (l *nodeLifecycle) format(ctx context.Context, q lifecycleRequest, rec owne
 		return rec, err
 	}
 	defer pin.Close()
-	if err := l.preflight(q, rec.FirstEpoch, &rec); err != nil {
+	lid := ""
+	if rec.LegacyIncarnation != nil {
+		lid = *rec.LegacyIncarnation
+	}
+	if err := l.preflightLID(q, rec.FirstEpoch, lid, &rec); err != nil {
 		return rec, err
 	}
 	insp, err := l.inspect(rec.Path, rec.Kind, false)

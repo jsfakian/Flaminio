@@ -31,6 +31,57 @@ pub fn nonzero(s: &str) -> Option<u64> {
     s.parse().ok().filter(|v| *v != 0)
 }
 
+/// Canonical decimal u64, including the single digit 0 used by FE0 lifetimes.
+pub fn decimal_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+pub fn parse_lid(s: &str) -> Option<[u8; 16]> {
+    if !canonical_boot(s) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let digits: Vec<u8> = s.bytes().filter(|b| *b != b'-').collect();
+    if digits.len() != 32 {
+        return None;
+    }
+    for (i, pair) in digits.chunks(2).enumerate() {
+        out[i] = (hex(pair[0])? << 4) | hex(pair[1])?;
+    }
+    (out != [0; 16]).then_some(out)
+}
+
+pub fn format_lid(lid: [u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        lid[0],
+        lid[1],
+        lid[2],
+        lid[3],
+        lid[4],
+        lid[5],
+        lid[6],
+        lid[7],
+        lid[8],
+        lid[9],
+        lid[10],
+        lid[11],
+        lid[12],
+        lid[13],
+        lid[14],
+        lid[15]
+    )
+}
+
 pub fn canonical_boot(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
@@ -160,6 +211,45 @@ impl Identity {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct IdentityV2 {
+    pub boot: String,
+    pub instance: u64,
+    pub generation: u64,
+    pub first_epoch: u64,
+    pub lid: Option<[u8; 16]>,
+    pub rdev: Rdev,
+    pub diskseq: u64,
+}
+impl IdentityV2 {
+    pub fn parse(words: &[&str]) -> Option<Self> {
+        if words.len() != 7 || !canonical_boot(words[0]) {
+            return None;
+        }
+        let first_epoch = decimal_u64(words[3])?;
+        let lid = if first_epoch == 0 {
+            Some(parse_lid(words[4])?)
+        } else if words[4] == "-" {
+            None
+        } else {
+            return None;
+        };
+        Some(Self {
+            boot: words[0].into(),
+            instance: nonzero(words[1])?,
+            generation: nonzero(words[2])?,
+            first_epoch,
+            lid,
+            rdev: Rdev::parse(words[5])?,
+            diskseq: nonzero(words[6])?,
+        })
+    }
+
+    pub fn lid_text(&self) -> String {
+        self.lid.map(format_lid).unwrap_or_else(|| "-".into())
+    }
+}
+
 /// A readonly device key (issue #79): exactly 32 lowercase hex digits, the plugin's 128-bit
 /// random per-publication nonce.
 pub fn valid_readonly_key(key: &str) -> bool {
@@ -211,7 +301,11 @@ pub fn decode_base64url(text: &str) -> Option<Vec<u8>> {
 /// Decode one bounded socket command. This validates text and arity only; attach proof
 /// verification, fresh clock observations and registry admission remain with the caller.
 pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
-    if bytes.len() > 64 << 10 {
+    let v2 = bytes
+        .split(|b| *b == b' ')
+        .next()
+        .is_some_and(|cmd| cmd.ends_with(b"-v2"));
+    if bytes.len() > if v2 { 1024 } else { 64 << 10 } {
         return Err("oversized command".into());
     }
     let line = std::str::from_utf8(bytes).map_err(|_| "non-UTF8 command")?;
@@ -220,6 +314,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
     let operation_command = [
         "attach-operation",
         "attachment-status",
+        "attachment-status-v2",
         "attach-init",
         "initialization-status",
     ]
@@ -228,12 +323,15 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         "attach",
         "attach-operation",
         "attachment-status",
+        "attachment-status-v2",
         "attach-init",
         "initialization-status",
         "detach",
         "detach-device",
+        "detach-device-v2",
         "delete",
         "device-info",
+        "device-info-v2",
         "attach-readonly",
         "readonly-device-info",
         "detach-readonly",
@@ -267,8 +365,15 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
     }
     let valid = match words.as_slice() {
         ["clock-status" | "attach-challenge" | "list" | "status"] => true,
-        ["detach" | "delete" | "device-info" | "status", _] => true,
-        ["attachment-status" | "initialization-status", _, operation] => valid_operation(operation),
+        [
+            "detach" | "delete" | "device-info" | "device-info-v2" | "status",
+            _,
+        ] => true,
+        [
+            "attachment-status" | "attachment-status-v2" | "initialization-status",
+            _,
+            operation,
+        ] => valid_operation(operation),
         ["attach-operation", _, operation, token, handoff] => {
             valid_operation(operation)
                 && [token, handoff]
@@ -284,6 +389,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         ["detach-device" | "detach-readonly", _, identity @ ..] => {
             Identity::parse(identity).is_some()
         }
+        ["detach-device-v2", _, identity @ ..] => IdentityV2::parse(identity).is_some(),
         ["attach-readonly", _, b, i, g, f, r, d, key] => {
             Identity::parse(&[*b, *i, *g, *f, *r, *d]).is_some() && valid_readonly_key(key)
         }
@@ -334,6 +440,57 @@ mod tests {
         operation_commands: Vec<Case>,
         readonly_keys: Vec<Case>,
         readonly_commands: Vec<Case>,
+    }
+
+    #[test]
+    fn versioned_commands_are_exact_and_bounded() {
+        const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        const LID: &str = "01010101-0101-0101-0101-010101010101";
+        const OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+        let detach = |first: &str, lid: &str| {
+            format!("detach-device-v2 v {BOOT} 7 1 {first} {lid} 259:83 12\n")
+        };
+        let max = u64::MAX.to_string();
+        for line in [
+            "device-info-v2 v\n".into(),
+            format!("attachment-status-v2 v {OP}\n"),
+            detach("0", LID),
+            detach("9", "-"),
+            detach(&max, "-"),
+        ] {
+            assert!(decode_control(line.as_bytes()).is_ok(), "{line}");
+        }
+        for line in [
+            "device-info-v2\n".into(),
+            "device-info-v2 v v\n".into(),
+            "device-info-v2 v".into(),
+            "device-info-v3 v\n".into(),
+            "attachment-status-v2 v\n".into(),
+            format!("attachment-status-v2 v {OP} {LID}\n"),
+            format!("attachment-status-v2 v {}\n", OP.to_uppercase()),
+            format!("detach-device v {BOOT} 7 1 0 259:83 12\n"),
+            detach("0", "-"),
+            detach("0", "00000000-0000-0000-0000-000000000000"),
+            detach("0", &LID.replace("01", "0A")),
+            detach("0", &LID.replace('-', "")),
+            detach("00", LID),
+            detach("+0", LID),
+            detach("9", LID),
+            detach("09", "-"),
+            detach(&format!("{max}0"), "-"),
+            detach("9", "- -"),
+        ] {
+            let valid = decode_control(line.as_bytes()).is_ok_and(|words| {
+                // The daemon's dispatch refuses the names it does not know.
+                words[0] != "device-info-v3"
+            });
+            assert!(!valid, "{line}");
+        }
+        let padded = |len: usize| format!("device-info-v2 {}v\n", " ".repeat(len - 17));
+        assert_eq!(padded(1024).len(), 1024);
+        assert!(decode_control(padded(1024).as_bytes()).is_ok());
+        let long = decode_control(padded(1025).as_bytes()).unwrap_err();
+        assert_eq!(long, "oversized command");
     }
 
     #[test]

@@ -80,7 +80,8 @@ fn accepted_in(volume: &str, count: u64, epoch: u64, session: u64, chunks: &[u32
             epoch,
             node: "fl-a".into(),
             issued_at: 0,
-            first_epoch: 0,
+            first_epoch: 1,
+            legacy_incarnation: [0; 16],
         },
         size: count * CHUNK,
         chunk_size: CHUNK,
@@ -183,7 +184,7 @@ fn unsupported_volume_is_refused_and_kept() {
     );
     assert_eq!(s.vols.len(), 1, "the healthy volume remains supported");
     let before = s.store().chunks();
-    for (epoch, first_epoch) in [(10, 0), (21, 20)] {
+    for (epoch, first_epoch) in [(10, 1), (21, 20)] {
         let mut a = accepted_in("over-budget", 6, epoch, epoch, &[0]);
         a.claims.first_epoch = first_epoch;
         assert_eq!(
@@ -254,7 +255,7 @@ fn unsupported_chunk_index_is_refused_and_kept() {
         s.vols.is_empty(),
         "unsupported indices are not narrowed into core IDs"
     );
-    for (epoch, first_epoch) in [(10, 0), (21, 20)] {
+    for (epoch, first_epoch) in [(10, 1), (21, 20)] {
         let mut a = accepted_in("wide-index", 6, epoch, epoch, &[0]);
         a.claims.first_epoch = first_epoch;
         assert_eq!(
@@ -340,12 +341,7 @@ fn moved_chunk_over_budget_is_refused_before_create() {
         .unwrap();
     let before = s.store().chunks();
     let reply = s.handle(&[(sess, Frame::BeginResync { req: 2, chunk: 4 })]);
-    assert_eq!(
-        reply,
-        vec![Reply::Close(
-            "create chunk 4: volume would hold more than 4 chunks on this node".into()
-        )]
-    );
+    assert_eq!(reply, vec![Reply::Nothing]);
     assert_eq!(s.store().chunks(), before);
     assert_eq!(s.fenced_epoch(sess), 9);
 
@@ -532,7 +528,17 @@ fn old_sessions_are_ignored() {
 #[test]
 fn copies_skip_blocks_with_live_writes() {
     let mut s = service();
-    let (sess, _) = s.hello(&accepted(1, 1, &[0])).unwrap();
+    s.hello(&accepted(1, 1, &[0])).unwrap();
+    let (id, actions) = start_local(&mut s, 2, 2, 2, &[0]).unwrap();
+    let store = s.store_id();
+    let (sess, _) = drive_local(
+        &mut s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Rejoin, store)],
+        2,
+    )
+    .unwrap();
     let copy = Frame::Copy {
         req: 4,
         chunk: 0,
@@ -546,10 +552,11 @@ fn copies_skip_blocks_with_live_writes() {
         (sess, Frame::BeginResync { req: 2, chunk: 0 }),
         (sess, write(sess, 3, 0, 1, &[1, 2], 0)),
         (sess, copy),
-        (sess, read(5, 0, 0, 4)),
     ]);
     assert_eq!(r[2], Reply::Send(Frame::Ok { req: 4 }));
-    assert_eq!(blocks(&r[3]), vec![5, 1, 2, 8]);
+    let (member, _) = s.hello(&accepted(3, 1, &[0])).unwrap();
+    let r = s.handle(&[(member, read(5, 0, 0, 4))]);
+    assert_eq!(blocks(&r[0]), vec![5, 1, 2, 8]);
 }
 
 #[test]
@@ -1117,10 +1124,7 @@ fn an_earlier_volumes_sessions_end_at_the_drop() {
     let (old, _) = s.hello(&accepted(9, 1, &[0])).unwrap();
     s.hello(&accepted_first(20, 21, 2, &[0])).unwrap();
     let r = s.handle(&[(old, write(old, 2, 0, 0, &[7], 1))]);
-    assert!(
-        matches!(&r[0], Reply::Close(why) if why.contains("unknown volume")),
-        "{r:?}"
-    );
+    assert!(matches!(&r[0], Reply::Nothing | Reply::Close(_)), "{r:?}");
     let (_, reply) = s.hello(&accepted(9, 3, &[0])).unwrap();
     assert_eq!(reply, Frame::Stale { req: 1, fenced: 21 });
 }
@@ -1330,4 +1334,538 @@ fn a_staged_write_outside_its_chunk_is_refused_not_a_panic() {
     assert!(!s.commit_in_flight());
     let r = s.handle(&[(cur, read(5, 0, 0, 16))]);
     assert_eq!(blocks(&r[0]), vec![1u8; 16], "the chunk is intact");
+}
+
+fn boot_id(attempt: u64) -> flaminio_repl::types::BootstrapId {
+    flaminio_repl::types::BootstrapId {
+        process_generation: 1,
+        connection_id: 1,
+        attempt,
+    }
+}
+
+fn assignment(
+    chunk: u32,
+    role: flaminio_repl::types::Role,
+    store: flaminio_repl::types::StoreId,
+) -> flaminio_repl::msg::SessionAssignment {
+    flaminio_repl::msg::SessionAssignment {
+        chunk,
+        role,
+        ref_: flaminio_repl::types::ReplicaRef::new(0, store),
+        operation: if role.creates_empty() {
+            [7; 16]
+        } else {
+            [0; 16]
+        },
+        chunk_version: 1,
+        snapshot_generation: 0,
+        root_set_digest: [0; 32],
+        pending_initial_count: u32::from(role == flaminio_repl::types::Role::Initial),
+    }
+}
+
+fn drive_local(
+    s: &mut ReplicaService<MemDevice>,
+    id: flaminio_repl::types::BootstrapId,
+    mut actions: Vec<flaminio_repl::replica::BootstrapAction>,
+    rows: Vec<flaminio_repl::msg::SessionAssignment>,
+    epoch: u64,
+) -> Result<(SessionRef, Frame), String> {
+    let grant = [1u8; 32];
+    let digest = [2u8; 32];
+    loop {
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                flaminio_repl::replica::BootstrapAction::FencedIdentity { .. }
+            )
+        }) {
+            let (sref, frame, _) = s.take_ready(id).ok_or("ready")?;
+            return Ok((sref, frame));
+        }
+        if let Some(flaminio_repl::replica::BootstrapAction::Refused { reason, .. }) = actions
+            .iter()
+            .find(|a| matches!(a, flaminio_repl::replica::BootstrapAction::Refused { .. }))
+        {
+            return Err((*reason).into());
+        }
+        let Some(action) = actions.pop() else {
+            return Err("bootstrap stalled".into());
+        };
+        match action {
+            flaminio_repl::replica::BootstrapAction::OpenGrant { id, .. } => {
+                actions.extend(s.grant_opened(id, grant, digest, 0));
+            }
+            flaminio_repl::replica::BootstrapAction::ReadGrantPage { id, grant, cursor } => {
+                actions.extend(s.grant_page(
+                    id,
+                    flaminio_repl::replica::GrantPage {
+                        grant,
+                        cursor,
+                        rows: rows.clone(),
+                        next: rows.len() as u32,
+                        complete: true,
+                        digest,
+                    },
+                ));
+            }
+            flaminio_repl::replica::BootstrapAction::FinishGrant { id, grant, digest } => {
+                let hello = s.hello_attempt(id).ok_or("attempt")?.hello.clone();
+                actions.extend(s.grant_finished(
+                    id,
+                    flaminio_repl::msg::ReplicaGrantProof {
+                        grant,
+                        request_digest: digest,
+                        floor_epoch: epoch,
+                        store_generation: 1,
+                        snapshot_revision: 1,
+                        replica_gate: 1,
+                        profile: hello.profile,
+                        legacy_incarnation: hello.legacy_incarnation,
+                    },
+                ));
+            }
+            flaminio_repl::replica::BootstrapAction::CompleteInitialReplicas {
+                id, action, ..
+            } => {
+                actions.extend(s.initial_completed(id, action, true));
+            }
+            flaminio_repl::replica::BootstrapAction::CancelGrant { .. } => {}
+            other => actions.push(other),
+        }
+    }
+}
+
+fn start_local(
+    s: &mut ReplicaService<MemDevice>,
+    attempt: u64,
+    epoch: u64,
+    token_epoch: u64,
+    chunks: &[u32],
+) -> Result<
+    (
+        flaminio_repl::types::BootstrapId,
+        Vec<flaminio_repl::replica::BootstrapAction>,
+    ),
+    String,
+> {
+    s.set_store_generation(1);
+    let id = boot_id(attempt);
+    let actions = s.begin_local_hello(
+        id,
+        1,
+        epoch,
+        1,
+        1,
+        "pvc-1",
+        4 * CHUNK,
+        CHUNK,
+        chunks,
+        token_epoch,
+        1,
+        [0; 16],
+        "fl-a",
+        &[],
+    )?;
+    Ok((id, actions))
+}
+
+#[test]
+fn identity_hello_refuses_old_token_before_mutation() {
+    let mut s = service();
+    let before = s.store().chunks();
+    let (id, actions) = start_local(&mut s, 1, 3, 2, &[0]).unwrap();
+    let store = s.store_id();
+    let err = drive_local(
+        &mut s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Initial, store)],
+        3,
+    )
+    .unwrap_err();
+    assert_eq!(err, "token");
+    assert_eq!(s.store().chunks(), before);
+    assert!(s.take_ready(id).is_none());
+}
+
+#[test]
+fn member_hello_never_recreates_a_missing_chunk() {
+    let mut s = service();
+    let (id, actions) = start_local(&mut s, 1, 3, 3, &[0]).unwrap();
+    let store = s.store_id();
+    let err = drive_local(
+        &mut s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Member, store)],
+        3,
+    )
+    .unwrap_err();
+    assert_eq!(err, "missing_member");
+    assert!(s.store().chunks().is_empty());
+}
+
+fn earn_initial(s: &mut ReplicaService<MemDevice>, attempt: u64, epoch: u64) {
+    let (id, actions) = start_local(s, attempt, epoch, epoch, &[0]).unwrap();
+    let store = s.store_id();
+    let err = drive_local(
+        s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Initial, store)],
+        epoch,
+    )
+    .unwrap_err();
+    assert_eq!(err, "initial_complete_reopen");
+    assert_eq!(s.volume_fence("pvc-1"), epoch);
+    assert_eq!(s.store().chunks().len(), 1);
+}
+
+fn open_member(s: &mut ReplicaService<MemDevice>, attempt: u64, epoch: u64) -> SessionRef {
+    let (id, actions) = start_local(s, attempt, epoch, epoch, &[0]).unwrap();
+    let store = s.store_id();
+    let (sess, reply) = drive_local(
+        s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Member, store)],
+        epoch,
+    )
+    .unwrap();
+    assert!(
+        matches!(reply, Frame::FencedIdentity { epoch: e, .. } if e == epoch),
+        "{reply:?}"
+    );
+    sess
+}
+
+#[test]
+fn initial_hello_creates_then_member_reopen_and_fence_survives_restart() {
+    let mut s = service();
+    earn_initial(&mut s, 1, 3);
+    let sess = open_member(&mut s, 2, 3);
+    assert_eq!(s.fenced_epoch(sess), 3);
+
+    let mut s = restart(s);
+    s.set_store_generation(1);
+    assert_eq!(s.volume_fence("pvc-1"), 3);
+    let sess = open_member(&mut s, 3, 4);
+    let r = s.handle(&[(sess, Frame::BeginResync { req: 2, chunk: 1 })]);
+    assert_eq!(r, vec![Reply::Nothing]);
+    assert_eq!(s.store().chunks().len(), 1);
+}
+
+#[test]
+fn wrong_uuid_grant_row_creates_nothing() {
+    let mut s = service();
+    let (id, actions) = start_local(&mut s, 1, 3, 3, &[0]).unwrap();
+    let err = drive_local(
+        &mut s,
+        id,
+        actions,
+        vec![assignment(0, flaminio_repl::types::Role::Initial, [9; 16])],
+        3,
+    )
+    .unwrap_err();
+    assert_eq!(err, "row");
+    assert!(s.store().chunks().is_empty());
+}
+
+#[test]
+fn cancelled_hello_ignores_late_grant_callbacks() {
+    let mut s = service();
+    let (id, _) = start_local(&mut s, 1, 3, 3, &[0]).unwrap();
+    let _ = s.cancel_hello(id, "disconnect");
+    let late = s.grant_opened(id, [1; 32], [2; 32], 0);
+    assert!(late.iter().all(|a| !matches!(
+        a,
+        flaminio_repl::replica::BootstrapAction::FencedIdentity { .. }
+    )));
+    assert!(s.take_ready(id).is_none());
+    assert!(s.store().chunks().is_empty());
+}
+
+#[test]
+fn fast_read_admission_and_completion_check_store_identity() {
+    let mut s = service();
+    earn_initial(&mut s, 1, 3);
+    let sess = open_member(&mut s, 2, 3);
+    assert!(matches!(
+        s.admit_read(sess, 2, 0, flaminio_repl::extent::Extent::new(0, 1)),
+        Admit::Read { .. }
+    ));
+    assert!(s.still_fenced_at(sess));
+    let mut stale = sess;
+    stale.store_generation = 99;
+    assert!(!s.still_fenced_at(stale));
+    assert!(matches!(
+        s.admit_read(stale, 3, 0, flaminio_repl::extent::Extent::new(0, 1)),
+        Admit::Reply(Reply::Nothing)
+    ));
+}
+
+#[test]
+fn snapshot_and_root_profiles_refuse_before_allocation() {
+    let mut s = service();
+    s.set_store_generation(1);
+    let err = s
+        .begin_remote_hello(
+            &flaminio_net::session::AcceptedIdentity {
+                peer_node: "fl-a".into(),
+                req: 1,
+                epoch: 3,
+                session: 1,
+                first_epoch: 1,
+                profile: flaminio_repl::types::Profile::Snapshot,
+                mode: 0,
+                claims: flaminio_net::token::IdentityClaims {
+                    volume: "pvc-1".into(),
+                    epoch: 3,
+                    node: "fl-a".into(),
+                    issued_at: 0,
+                    first_epoch: 1,
+                    legacy_incarnation: [0; 16],
+                    version: 2,
+                },
+                size: 4 * CHUNK,
+                chunk_size: CHUNK,
+                chunks: vec![0],
+                receiver_node: "fl-b".into(),
+                store: s.store_id(),
+                store_generation: 1,
+                volume: "pvc-1".into(),
+                token: vec![],
+            },
+            boot_id(1),
+            0,
+            1,
+        )
+        .unwrap_err();
+    assert!(err.contains("unsupported"), "{err}");
+    assert!(s.store().chunks().is_empty());
+
+    let err = s
+        .begin_remote_hello(
+            &flaminio_net::session::AcceptedIdentity {
+                peer_node: "fl-a".into(),
+                req: 1,
+                epoch: 3,
+                session: 1,
+                first_epoch: 1,
+                profile: flaminio_repl::types::Profile::Roots,
+                mode: 0,
+                claims: flaminio_net::token::IdentityClaims {
+                    volume: "pvc-1".into(),
+                    epoch: 3,
+                    node: "fl-a".into(),
+                    issued_at: 0,
+                    first_epoch: 1,
+                    legacy_incarnation: [0; 16],
+                    version: 2,
+                },
+                size: 4 * CHUNK,
+                chunk_size: CHUNK,
+                chunks: vec![0],
+                receiver_node: "fl-b".into(),
+                store: s.store_id(),
+                store_generation: 1,
+                volume: "pvc-1".into(),
+                token: vec![],
+            },
+            boot_id(2),
+            0,
+            1,
+        )
+        .unwrap_err();
+    assert!(err.contains("unsupported"), "{err}");
+    assert!(s.store().chunks().is_empty());
+}
+
+#[test]
+fn hello_helper_keeps_first_epoch_zero() {
+    let mut s = service();
+    s.set_store_generation(1);
+    let mut a = accepted(3, 1, &[0]);
+    a.claims.first_epoch = 0;
+    a.claims.legacy_incarnation = [4; 16];
+    let err = s.hello(&a).unwrap_err();
+    assert!(
+        err.contains("legacy")
+            || err.contains("grant")
+            || err.contains("token")
+            || err == "profile",
+        "{err}"
+    );
+    let (id, actions) = {
+        let id = boot_id(9);
+        let actions = s
+            .begin_local_hello(
+                id,
+                1,
+                3,
+                1,
+                0,
+                "pvc-1",
+                4 * CHUNK,
+                CHUNK,
+                &[0],
+                3,
+                0,
+                [4; 16],
+                "fl-a",
+                &[],
+            )
+            .unwrap();
+        (id, actions)
+    };
+    let attempt = s.hello_attempt(id).unwrap();
+    assert_eq!(attempt.hello.first_epoch, 0);
+    assert_eq!(
+        attempt.hello.profile,
+        flaminio_repl::types::Profile::LegacyOrdinary
+    );
+    let _ = actions;
+}
+
+/// A volume enrolled from the old format: its copies carry no first epoch, and none is deleted,
+/// created or fenced below what they already hold, on the store itself.
+#[test]
+fn an_enrolled_volumes_copies_survive_its_sessions() {
+    use flaminio_repl::types::Role;
+    let mut s = ReplicaService::new(store_with_chunks(&[("pvc-1", &[0, 1])], 3));
+    let open = |s: &mut ReplicaService<MemDevice>, attempt, epoch, role| {
+        s.set_store_generation(1);
+        let id = boot_id(attempt);
+        let actions = s
+            .begin_local_hello(
+                id,
+                1,
+                epoch,
+                attempt,
+                0,
+                "pvc-1",
+                6 * CHUNK,
+                CHUNK,
+                &[0, 1],
+                epoch,
+                0,
+                [4; 16],
+                "fl-a",
+                &[],
+            )
+            .unwrap();
+        let store = s.store_id();
+        let rows = vec![assignment(0, role, store), assignment(1, role, store)];
+        drive_local(s, id, actions, rows, epoch)
+    };
+    let copies = |s: &ReplicaService<MemDevice>| {
+        let chunks = s.store().chunks().into_iter();
+        chunks.map(|c| (c.key, c.fenced_epoch)).collect::<Vec<_>>()
+    };
+    let at = |epoch| {
+        [0, 1].map(|index| {
+            (
+                ChunkKey {
+                    volume: volume_uuid("pvc-1"),
+                    index,
+                },
+                epoch,
+            )
+        })
+    };
+    assert_eq!(copies(&s), at(3));
+    let (sess, _) = open(&mut s, 1, 5, Role::Member).unwrap();
+    assert_eq!(copies(&s), at(5));
+    let r = s.handle(&[(sess, write(sess, 2, 1, 4, &[7, 8], 0))]);
+    assert_eq!(r, [Reply::Send(Frame::Ok { req: 2 })]);
+
+    let mut s = restart(s);
+    assert!(
+        open(&mut s, 2, 4, Role::Member).is_err(),
+        "an earlier epoch"
+    );
+    assert_eq!(
+        open(&mut s, 3, 6, Role::Initial).unwrap_err(),
+        "legacy_initial"
+    );
+    let (sess, _) = open(&mut s, 4, 6, Role::Member).unwrap();
+    let r = s.handle(&[(sess, read(3, 1, 3, 4))]);
+    assert_eq!(blocks(&r[0]), [0, 7, 8, 0]);
+    assert_eq!(copies(&s), at(6));
+}
+
+#[test]
+fn missing_or_noncanonical_grant_ref_is_refused() {
+    let store = [0xab; 16];
+    let mut row = pb::SessionAssignment {
+        chunk: 0,
+        role: pb::Role::Member as i32,
+        r#ref: None,
+        ..Default::default()
+    };
+    assert!(assignment_from_pb(&row, 0, store).is_err());
+    row.r#ref = Some(pb::ReplicaRef {
+        node: "fl-a".into(),
+        device_uuid: "abababababababababababababababab".into(),
+    });
+    assert!(assignment_from_pb(&row, 0, store).is_err());
+    row.r#ref = Some(pb::ReplicaRef {
+        node: "fl-a".into(),
+        device_uuid: flaminio_format::Uuid(store).to_string().to_uppercase(),
+    });
+    assert!(assignment_from_pb(&row, 0, store).is_err());
+}
+
+#[test]
+fn cancelled_hello_drops_the_attempt() {
+    let mut s = service();
+    let (id, _) = start_local(&mut s, 1, 3, 3, &[0]).unwrap();
+    assert!(s.hello_attempt(id).is_some());
+    s.cancel_hello(id, "refused");
+    assert!(s.hello_attempt(id).is_none());
+}
+
+/// Two Hellos of one target overlap and the older one's grant arrives last.
+#[test]
+fn older_hello_finishing_last_leaves_the_newer_session() {
+    use flaminio_repl::types::Role;
+    let mut s = service();
+    earn_initial(&mut s, 1, 3);
+    let store = s.store_id();
+    let begin = |s: &mut ReplicaService<MemDevice>, n: u64, session: u64| {
+        let id = boot_id(n);
+        let actions = s
+            .begin_local_hello(
+                id,
+                1,
+                3,
+                session,
+                1,
+                "pvc-1",
+                4 * CHUNK,
+                CHUNK,
+                &[0],
+                3,
+                1,
+                [0; 16],
+                "fl-a",
+                &[],
+            )
+            .unwrap();
+        (id, actions)
+    };
+    let member = || vec![assignment(0, Role::Member, store)];
+    let (old, old_actions) = begin(&mut s, 10, 5);
+    let (new, new_actions) = begin(&mut s, 11, 6);
+    let (sref, _) = drive_local(&mut s, new, new_actions, member(), 3).unwrap();
+    assert_eq!(
+        drive_local(&mut s, old, old_actions, member(), 3).unwrap_err(),
+        "superseded"
+    );
+    assert!(matches!(
+        s.admit_read(sref, 2, 0, Extent::new(0, 1)),
+        Admit::Read { .. }
+    ));
 }

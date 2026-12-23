@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The node-side steps of `lab.sh vol-confirm` (docs/issues/14, S7), which runs them in order:
-# confirming a volume's deletion for a data node without a sweep (fl-c), by hand, as the node's
-# agent. Never run them otherwise.
+# confirming a volume's deletion for a data node without an IO sweep (fl-c), by hand, as the node's
+# IO. Never run them otherwise. CSI and the agent do not sweep.
 # Usage: confirm.sh check | delete | confirm
 #   VOLUME, NODE (this node), META (a metadata service, address:port), TRUST_DOMAIN; META_BIN,
 #   AGENT_BIN and DISK_TOOL override the paths of flaminio-meta, flaminio-agent and
 #   flaminio-disk, only under FLAMINIO_SCRIPT_TEST=1 (scripts/tools/node-scripts-test.sh)
 #   check    prints "listed" when the node's tombstones list VOLUME, after checking that
-#            nothing on the node can sweep (no CSI plugin, agent or Kubernetes agent), or
-#            "not listed": nothing to do
+#            nothing on the node can sweep (the IO sweep is the confirmer; CSI and the agent
+#            do not sweep), or "not listed": nothing to do
 #   delete   checks that the node's data plane is its flaminio-node unit, on the disk the claim
 #            policy calls ours; then deletes VOLUME's replicas: prints "deleted <n>"
 #   confirm  the same checks, a second delete that must find none, then the confirmation:
@@ -26,28 +26,26 @@ if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
 fi
 unit=flaminio-node
 
-# flaminio-meta's client, as this node's agent.
+# flaminio-meta's client, as this node's IO.
 meta() {
     local p=/etc/flaminio/pki
-    sudo "$meta_bin" --server "$META" --cert $p/agent.crt --key $p/agent.key --ca $p/ca.crt "$@"
+    sudo "$meta_bin" --server "$META" --cert $p/io.crt --key $p/io.key --ca $p/ca.crt "$@"
 }
 
-# Exactly one confirmer per node: a node with a sweep confirms by itself.
+# Exactly one confirmer per node: a node whose IO sweep is running confirms by itself.
+# CSI and the agent are not sweepers after identity activation.
 no_sweep() {
-    local proc u state
-    for proc in flaminio-csi flaminio-agent; do
-        ! pgrep -x "$proc" >/dev/null || die "$proc runs on $NODE: its sweep confirms; nothing to do by hand"
-    done
+    local u state
     # systemctl show, not is-enabled: for a missing unit, systemd 249's is-enabled prints nothing.
     # The lab's kubeadm kubelet, or a k3s (the demo's agents).
     for u in kubelet k3s k3s-agent; do
         state=$(systemctl show -p LoadState --value "$u") || die "systemctl show $u failed"
         [[ $state != not-found ]] || continue
         state=$(systemctl show -p ActiveState --value "$u")
-        [[ $state == inactive ]] || die "$u is ${state:-in an unknown state} on $NODE: a Kubernetes node runs the CSI sweep"
+        [[ $state == inactive ]] || die "$u is ${state:-in an unknown state} on $NODE: a Kubernetes node runs flaminio-node, whose sweep confirms"
         state=$(systemctl show -p UnitFileState --value "$u")
         [[ $state == disabled || $state == masked* ]] ||
-            die "$u's unit file is ${state:-in an unknown state} on $NODE, not disabled: a Kubernetes node runs the CSI sweep"
+            die "$u's unit file is ${state:-in an unknown state} on $NODE, not disabled: a Kubernetes node runs flaminio-node, whose sweep confirms"
     done
 }
 

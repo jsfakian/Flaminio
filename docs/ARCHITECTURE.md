@@ -702,10 +702,23 @@ stateDiagram-v2
     Released --> [*]
     Active --> Missing: device disappeared
     Missing --> Active: reappears (same UUID), resync stale chunks
+    Missing --> Replaced: reappears (new UUID); old membership stays unavailable
     Missing --> Failed: grace period expired
     Active --> Failed: fatal I/O errors
     Failed --> Released: replace / remove
 ```
+
+A disk is the UUID in the opened superblock, plus the metadata service's lifetime generation
+for that node. Format writes a new UUID. The node reports that opened UUID; an agent may merge
+labels and cannot supply the generation. Registration never rebinds earned membership.
+
+If the same UUID returns, the replica is the same store: after fencing, only stale chunks are
+resynced. If the node returns with a new UUID, the old membership stays named and unavailable.
+The current target may remove that ref from the ISR only where the existing minimum permits.
+The new store is not a dirty-set rejoin and is not trusted as a source. Metadata
+`ReplaceReplicaStore` can admit a same-node replacement after that ordinary shrink; the running
+target then reconstructs the current chunk and joins the new ref. There is no automatic
+below-minimum recovery or force promotion.
 
 ### 10.2 Adding capacity
 

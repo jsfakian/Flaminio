@@ -15,6 +15,14 @@ import (
 // high-entropy tokens are never committed (GitGuardian).
 var seed = bytes.Repeat([]byte{7}, ed25519.SeedSize)
 
+func TestSignRejectsZeroLegacyIncarnation(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(seed)
+	_, err := Sign(key, Claims{Volume: "v", Epoch: 1, Node: "n", IssuedAt: 1, LegacyIncarnation: make([]byte, 16)})
+	if err == nil {
+		t.Fatal("all-zero FLCTv3 LID accepted")
+	}
+}
+
 func TestSignVerify(t *testing.T) {
 	key := ed25519.NewKeyFromSeed(seed)
 	pub := key.Public().(ed25519.PublicKey)
@@ -27,7 +35,8 @@ func TestSignVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != c {
+	if got.Volume != c.Volume || got.Epoch != c.Epoch || got.Node != c.Node || got.IssuedAt != c.IssuedAt ||
+		got.FirstEpoch != c.FirstEpoch || !bytes.Equal(got.LegacyIncarnation, c.LegacyIncarnation) {
 		t.Fatalf("got %+v want %+v", got, c)
 	}
 	tok[10] ^= 1
@@ -38,10 +47,12 @@ func TestSignVerify(t *testing.T) {
 
 // The token bodies (everything before the signature), shared with flaminio-net's token tests
 // (go_compatible_vectors): a volume without a first epoch gets version 1, byte for byte as before
-// it was added; one with a first epoch gets version 2 (docs/issues/30).
+// it was added; one with a first epoch gets version 2 (docs/issues/30); a converted volume of first
+// epoch 0 gets version 3, with its legacy incarnation (docs/issues/90).
 const (
 	bodyV1 = "464c43540100087076632d3062316300000000000000070004666c2d62000000006ac81ee0"
 	bodyV2 = "464c43540200087076632d3062316300066517289880080004666c2d62000000006ac81ee00006651728988000"
+	bodyV3 = "464c43540300087076632d3062316300000000000000070004666c2d62000000006ac81ee00000000000000000000102030405060708090a0b0c0d0e0f"
 )
 
 func TestBodies(t *testing.T) {
@@ -53,6 +64,8 @@ func TestBodies(t *testing.T) {
 		{Claims{Volume: "pvc-0b1c", Epoch: 7, Node: "fl-b", IssuedAt: 1791500000}, bodyV1},
 		{Claims{Volume: "pvc-0b1c", Epoch: 1_800_000_000_000_008, Node: "fl-b", IssuedAt: 1791500000,
 			FirstEpoch: 1_800_000_000_000_000}, bodyV2},
+		{Claims{Volume: "pvc-0b1c", Epoch: 7, Node: "fl-b", IssuedAt: 1791500000,
+			LegacyIncarnation: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}}, bodyV3},
 	} {
 		tok, err := Sign(key, x.c)
 		if err != nil {
@@ -106,8 +119,12 @@ func testVectors(t *testing.T) (ed25519.PublicKey, []vector) {
 	tok2 := sign(good2)
 	long255 := string(bytes.Repeat([]byte{'v'}, 255))
 	longest := sign(Claims{Volume: long255, Epoch: 1<<64 - 1, Node: long255, IssuedAt: -1, FirstEpoch: 1<<64 - 2})
-	if len(longest) != MaxLen {
-		t.Fatalf("longest version 2 token: %d bytes, MaxLen %d", len(longest), MaxLen)
+	if len(longest) != MaxLen-16 {
+		t.Fatalf("longest version 2 token: %d bytes, want %d", len(longest), MaxLen-16)
+	}
+	longest3 := sign(Claims{Volume: long255, Epoch: 1, Node: long255, IssuedAt: -1, LegacyIncarnation: bytes.Repeat([]byte{1}, 16)})
+	if len(longest3) != MaxLen {
+		t.Fatalf("longest version 3 token: %d bytes, MaxLen %d", len(longest3), MaxLen)
 	}
 	// A version 2 body with the first epoch given, signed: Sign refuses to make these.
 	v2 := func(first uint64) string {

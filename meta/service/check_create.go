@@ -29,6 +29,20 @@ func (s *Service) CheckCreateVolume(ctx context.Context, r *metav1.CheckCreateVo
 	if err := s.checkCreateVisible(ctx, spec.ID, want); err != nil {
 		return nil, errStatus(err)
 	}
+	if s.identityActive(ctx) {
+		h, chunks, _, err := s.readIdentityVolume(ctx, spec.ID)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		legacy, err := compatibleCreateIdentity(h.Header, want)
+		if err != nil {
+			return nil, err
+		}
+		if h.SizeBytes < uint64(required) || limit > 0 && h.SizeBytes > uint64(limit) {
+			return nil, status.Error(codes.AlreadyExists, "existing volume capacity is outside the requested range")
+		}
+		return &metav1.CheckCreateVolumeResponse{Volume: identityVolumePB(h, chunks), LegacyIdentity: legacy}, nil
+	}
 	v, err := s.readVolume(ctx, spec.ID)
 	if errors.Is(err, domain.ErrNotFound) {
 		if stateErr := s.checkCreateVisible(ctx, spec.ID, want); stateErr != nil {
@@ -53,7 +67,7 @@ func (s *Service) CheckCreateVolume(ctx context.Context, r *metav1.CheckCreateVo
 }
 
 func (s *Service) checkCreateVisible(ctx context.Context, id string, want domain.CreateSpec) error {
-	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxCreateRecordBytes)
+	e, ok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxIdentityHeaderBytes)
 	if err != nil {
 		return err
 	}
@@ -65,10 +79,11 @@ func (s *Service) checkCreateVisible(ctx context.Context, id string, want domain
 		}
 		return status.Error(codes.Aborted, "volume disappeared; retry creation")
 	}
-	h, err := decodeHeaderBounded(e.Value)
+	ih, _, err := decodeStoredHeader(id, e.Value)
 	if err != nil {
 		return err
 	}
+	h := ih.Header
 	if h.Deleting {
 		return status.Error(codes.AlreadyExists, "volume is being deleted")
 	}

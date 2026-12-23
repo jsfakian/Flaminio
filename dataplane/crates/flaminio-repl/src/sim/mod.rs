@@ -21,12 +21,18 @@
 
 pub mod check;
 pub mod create_recovery;
+#[cfg(test)]
+pub mod identity;
 pub mod initialization;
 pub mod lease_clock;
+#[cfg(test)]
+mod legacy;
 #[cfg(test)]
 mod permanent_delete;
 pub mod placement_admission;
 pub mod process_handoff;
+#[cfg(test)]
+mod replacement;
 pub mod run_marks;
 
 use std::cmp::Reverse;

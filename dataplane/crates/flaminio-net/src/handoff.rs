@@ -74,9 +74,11 @@ impl VerifiedHandoff {
 
 impl TokenKey {
     /// Verify both signatures, exact FLCH encoding, exact capability digest and current
-    /// process nonce/purpose. Strict target lifetimes reject legacy FLCT first_epoch=0.
-    /// The returned opaque proof must be checked against metadata and node identity before
-    /// target allocation or a replica Hello; see [`VerifiedHandoff::matches_target`].
+    /// process nonce/purpose. Strict target lifetimes accept FLCTv2 with a positive
+    /// first epoch, or FLCTv3 with first_epoch 0 and a nonzero LID. FirstEpoch 0
+    /// without that profile is refused. The returned opaque proof must be checked
+    /// against metadata and node identity before target allocation or a replica Hello;
+    /// see [`VerifiedHandoff::matches_target`].
     pub fn verify_handoff(
         &self,
         capability: &[u8],
@@ -97,11 +99,25 @@ impl TokenKey {
         }
         self.verify_signature(body, signature)
             .map_err(|_| HandoffError::Invalid)?;
-        let claims = self.verify(capability).map_err(|_| HandoffError::Invalid)?;
+        let identity = self
+            .verify_identity(capability)
+            .map_err(|_| HandoffError::Invalid)?;
+        let claims = crate::token::Claims {
+            volume: identity.volume,
+            epoch: identity.epoch,
+            node: identity.node,
+            issued_at: identity.issued_at,
+            first_epoch: identity.first_epoch,
+            legacy_incarnation: identity.legacy_incarnation,
+        };
         if &body[6 + NONCE_LEN..] != digest(&SHA256, capability).as_ref() {
             return Err(HandoffError::Invalid);
         }
         if claims.first_epoch == 0 {
+            if claims.legacy_incarnation == [0; 16] {
+                return Err(HandoffError::Invalid);
+            }
+        } else if claims.legacy_incarnation != [0; 16] {
             return Err(HandoffError::Invalid);
         }
         Ok(VerifiedHandoff {

@@ -12,10 +12,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::types::{Block, ChunkIdx, Epoch, NodeId, VolumeId};
+use crate::msg::{HelloIdentity, ReplicaGrantProof, SessionAssignment};
+use crate::replacement::{Change, Move, Row};
+use crate::types::{
+    Block, ChunkIdx, Epoch, NodeId, OperationId, Profile, ReplicaRef, Role, StoreGeneration,
+    StoreId, VolumeId,
+};
 
 /// Maximum number of chunk changes accepted by one metadata-service ISR transaction.
 pub const MAX_CHANGES_PER_REQUEST: usize = 64;
+/// Initial copies one completion request may name (docs/issues/90/budgets.md).
+pub const MAX_INITIAL_PER_REQUEST: usize = 32;
 
 /// Placement and ISR of one chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +250,634 @@ fn valid_move(m: &ChunkMeta, new: &[NodeId], new_isr: &BTreeSet<NodeId>) -> bool
         || (m.replicas.contains(&from) && new_isr.contains(&to) && new == remove.as_slice())
 }
 
+/// Observed store of one node. Lifetime survives forget and A→B→A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreLifetime {
+    pub generation: StoreGeneration,
+    pub last_uuid: Option<StoreId>,
+}
+
+/// Identity placement of one chunk. Node-only fields stay on [`ChunkMeta`] for the
+/// existing cluster simulator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityChunk {
+    pub replica_refs: Vec<ReplicaRef>,
+    pub isr_refs: Vec<ReplicaRef>,
+    pub isr_ver: u64,
+    pub moving_from: Option<ReplicaRef>,
+    pub moving_to: Option<ReplicaRef>,
+    pub move_operation: OperationId,
+    pub replacement: bool,
+    pub initial_pending: Vec<ReplicaRef>,
+    pub initial_operation: OperationId,
+    /// Stores that hold a copy to delete: the sources of ended moves.
+    pub released: Vec<ReplicaRef>,
+    /// The record's revision: every change of it, versioned or not.
+    pub revision: u64,
+}
+
+/// Most stores a chunk releases at once.
+pub const MAX_RELEASED: usize = 2;
+
+impl IdentityChunk {
+    /// The record as the target reads it.
+    pub fn row(&self) -> Row {
+        Row {
+            replicas: self.replica_refs.clone(),
+            isr: self.isr_refs.clone(),
+            version: self.isr_ver,
+            moving: self.moving_from.zip(self.moving_to).map(|(from, to)| Move {
+                from,
+                to,
+                operation: self.move_operation,
+                replacement: self.replacement,
+            }),
+            pending_initial: self.initial_pending.len() as u32,
+            released: self.released.len(),
+        }
+    }
+
+    fn end_move(&mut self) {
+        self.moving_from = None;
+        self.moving_to = None;
+        self.move_operation = [0; 16];
+        self.replacement = false;
+    }
+
+    /// A replica-set change carries out the requested move: it adds the destination, or removes
+    /// the source once the destination is in the new ISR.
+    fn valid_move(&self, replicas: &BTreeSet<ReplicaRef>, isr: &BTreeSet<ReplicaRef>) -> bool {
+        let Some((from, to)) = self.moving_from.zip(self.moving_to) else {
+            return false;
+        };
+        let held: BTreeSet<ReplicaRef> = self.replica_refs.iter().copied().collect();
+        let mut add = held.clone();
+        let adds = add.insert(to);
+        let mut left = held;
+        let removes = left.remove(&from);
+        (adds && *replicas == add) || (removes && isr.contains(&to) && *replicas == left)
+    }
+}
+
+/// Identity volume header used by bootstrap grants and replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityVolume {
+    pub first_epoch: Epoch,
+    pub epoch: Epoch,
+    pub target: Option<NodeId>,
+    pub min_isr: usize,
+    pub profile: Profile,
+    pub snapshot_profile: bool,
+    pub root_profile: bool,
+    pub replica_gate: u64,
+    pub chunks: Vec<IdentityChunk>,
+}
+
+/// One in-flight grant. Finish is the authorization linearization point.
+#[derive(Debug, Clone)]
+pub struct GrantRecord {
+    pub grant: [u8; 32],
+    pub digest: [u8; 32],
+    pub vol: VolumeId,
+    pub hello: HelloIdentity,
+    pub rows: Vec<SessionAssignment>,
+    pub finished: Option<ReplicaGrantProof>,
+    pub snapshot_revision: u64,
+    pub gate: u64,
+}
+
+/// Result of consuming one INITIAL pending ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialResult {
+    Applied,
+    AlreadyEarned,
+}
+
+/// Arguments of one replacement admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaceRequest {
+    pub vol: VolumeId,
+    pub chunk: ChunkIdx,
+    pub old: ReplicaRef,
+    pub new: ReplicaRef,
+    pub expected_ver: u64,
+    pub expected_generation: StoreGeneration,
+    pub operation: OperationId,
+    pub profile: Profile,
+}
+
+/// Sans-I/O identity metadata: registration, grants, initial earning and replacement.
+#[derive(Debug, Clone, Default)]
+pub struct IdentityMetadata {
+    volumes: BTreeMap<VolumeId, IdentityVolume>,
+    lifetimes: BTreeMap<NodeId, StoreLifetime>,
+    grants: BTreeMap<[u8; 32], GrantRecord>,
+    next_grant: u64,
+    revision: u64,
+    #[cfg(test)]
+    pub bugs: IdentityBugs,
+}
+
+/// Metadata-side mutations caught by the identity simulator.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdentityBugs {
+    pub earn_before_initial_durable: bool,
+    pub reissue_consumed_initial: bool,
+    pub replace_without_version: bool,
+    pub accept_unsupported_profile: bool,
+    /// Apply an ISR change decided at another version, or for another move.
+    pub join_stale_frontier: bool,
+    /// Confirm a release listed before the chunk's record last changed.
+    pub confirm_without_revision: bool,
+    /// Grant a move's destination REJOIN once it is a replica, though it has no copy yet.
+    pub placed_destination_rejoins: bool,
+    /// Apply an ISR change while initial copies are still pending.
+    pub change_while_pending: bool,
+}
+
+impl IdentityMetadata {
+    pub fn register_store(
+        &mut self,
+        node: NodeId,
+        uuid: StoreId,
+    ) -> Result<StoreGeneration, &'static str> {
+        if uuid == [0; 16] {
+            return Err("uuid");
+        }
+        let entry = self.lifetimes.entry(node).or_insert(StoreLifetime {
+            generation: 0,
+            last_uuid: None,
+        });
+        if entry.last_uuid != Some(uuid) {
+            entry.generation = entry.generation.checked_add(1).ok_or("generation")?;
+            entry.last_uuid = Some(uuid);
+        } else if entry.generation == 0 {
+            entry.generation = 1;
+        }
+        self.revision = self.revision.saturating_add(1);
+        Ok(entry.generation)
+    }
+
+    pub fn lifetime(&self, node: NodeId) -> Option<StoreLifetime> {
+        self.lifetimes.get(&node).copied()
+    }
+
+    pub fn observed(&self, node: NodeId) -> Option<ReplicaRef> {
+        let life = self.lifetimes.get(&node)?;
+        Some(ReplicaRef::new(node, life.last_uuid?))
+    }
+
+    pub fn create_volume(
+        &mut self,
+        vol: VolumeId,
+        first_epoch: Epoch,
+        min_isr: usize,
+        profile: Profile,
+        placement: Vec<Vec<ReplicaRef>>,
+        initial_operation: OperationId,
+    ) -> Result<(), &'static str> {
+        if !profile.supported() {
+            return Err("unsupported_profile");
+        }
+        if first_epoch == 0 && !profile.legacy() {
+            return Err("first_epoch");
+        }
+        if profile.legacy() && first_epoch != 0 {
+            return Err("legacy");
+        }
+        let chunks = placement
+            .into_iter()
+            .map(|refs| IdentityChunk {
+                isr_refs: refs.clone(),
+                replica_refs: refs.clone(),
+                isr_ver: 0,
+                moving_from: None,
+                moving_to: None,
+                move_operation: [0; 16],
+                replacement: false,
+                initial_pending: if profile.legacy() { Vec::new() } else { refs },
+                initial_operation: if profile.legacy() {
+                    [0; 16]
+                } else {
+                    initial_operation
+                },
+                released: Vec::new(),
+                revision: 1,
+            })
+            .collect();
+        self.volumes.insert(
+            vol,
+            IdentityVolume {
+                first_epoch,
+                epoch: first_epoch,
+                target: None,
+                min_isr,
+                profile,
+                snapshot_profile: false,
+                root_profile: false,
+                replica_gate: 1,
+                chunks,
+            },
+        );
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn volume(&self, vol: VolumeId) -> Option<&IdentityVolume> {
+        self.volumes.get(&vol)
+    }
+
+    pub fn attach(&mut self, vol: VolumeId, node: NodeId) -> Result<IdentityVolume, &'static str> {
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        v.epoch = v.epoch.checked_add(1).ok_or("epoch")?;
+        v.target = Some(node);
+        self.bump_gate(vol)?;
+        Ok(self.volumes[&vol].clone())
+    }
+
+    fn bump_gate(&mut self, vol: VolumeId) -> Result<(), &'static str> {
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn select_role(
+        &self,
+        vol: VolumeId,
+        chunk: ChunkIdx,
+        r: ReplicaRef,
+    ) -> Result<SessionAssignment, &'static str> {
+        let v = self.volumes.get(&vol).ok_or("volume")?;
+        let c = v.chunks.get(chunk as usize).ok_or("chunk")?;
+        let pending = c.initial_pending.contains(&r);
+        let placed = c.replica_refs.contains(&r);
+        let in_isr = c.isr_refs.contains(&r);
+        #[cfg(test)]
+        let reissue = self.bugs.reissue_consumed_initial
+            && c.initial_operation != [0; 16]
+            && c.initial_pending.is_empty()
+            && placed;
+        #[cfg(not(test))]
+        let reissue = false;
+        #[cfg(test)]
+        let rejoins = self.bugs.placed_destination_rejoins;
+        #[cfg(not(test))]
+        let rejoins = false;
+        let (role, operation) = if reissue || (pending && c.initial_operation != [0; 16]) {
+            if v.first_epoch == 0 {
+                return Err("legacy_initial");
+            }
+            (Role::Initial, c.initial_operation)
+        } else if in_isr {
+            (Role::Member, [0; 16])
+        } else if placed && (c.replacement || c.moving_to != Some(r) || rejoins) {
+            (Role::Rejoin, [0; 16])
+        } else if c.moving_to == Some(r) {
+            (
+                if c.replacement {
+                    Role::ReplacementDest
+                } else {
+                    Role::MoveDest
+                },
+                c.move_operation,
+            )
+        } else {
+            return Err("unassigned");
+        };
+        Ok(SessionAssignment {
+            chunk,
+            role,
+            ref_: r,
+            operation,
+            chunk_version: c.isr_ver,
+            snapshot_generation: 0,
+            root_set_digest: [0; 32],
+            pending_initial_count: c.initial_pending.len() as u32,
+        })
+    }
+
+    pub fn open_grant_for(
+        &mut self,
+        vol: VolumeId,
+        hello: &HelloIdentity,
+    ) -> Result<GrantRecord, &'static str> {
+        #[cfg(test)]
+        let accept_unsupported = self.bugs.accept_unsupported_profile;
+        #[cfg(not(test))]
+        let accept_unsupported = false;
+        if !hello.profile.supported() && !accept_unsupported {
+            return Err("unsupported_profile");
+        }
+        let v = self.volumes.get(&vol).ok_or("volume")?;
+        if (v.snapshot_profile || v.root_profile || !v.profile.supported()) && !accept_unsupported {
+            return Err("unsupported_profile");
+        }
+        if (hello.profile != v.profile && !accept_unsupported)
+            || hello.first_epoch != v.first_epoch
+            || hello.epoch != v.epoch
+        {
+            return Err("epoch");
+        }
+        let life = self.lifetimes.get(&hello.expected.node).ok_or("lifetime")?;
+        if life.last_uuid != Some(hello.expected.store) || life.generation != hello.generation {
+            return Err("lifetime");
+        }
+        let mut rows = Vec::new();
+        for &chunk in &hello.chunks {
+            rows.push(self.select_role(vol, chunk, hello.expected)?);
+        }
+        self.next_grant = self.next_grant.saturating_add(1);
+        let mut grant = [0u8; 32];
+        grant[..8].copy_from_slice(&self.next_grant.to_be_bytes());
+        let mut digest = [0u8; 32];
+        digest[..8].copy_from_slice(&hello.epoch.to_be_bytes());
+        digest[8..16].copy_from_slice(&hello.session.to_be_bytes());
+        digest[16..20].copy_from_slice(&hello.expected.node.to_be_bytes());
+        let record = GrantRecord {
+            grant,
+            digest,
+            vol,
+            hello: hello.clone(),
+            rows,
+            finished: None,
+            snapshot_revision: self.revision,
+            gate: v.replica_gate,
+        };
+        self.grants.insert(grant, record.clone());
+        Ok(record)
+    }
+
+    pub fn finish_grant(&mut self, grant: [u8; 32]) -> Result<ReplicaGrantProof, &'static str> {
+        let record = self.grants.get(&grant).ok_or("grant")?.clone();
+        if let Some(proof) = record.finished {
+            return Ok(proof);
+        }
+        let v = self.volumes.get(&record.vol).ok_or("volume")?;
+        if v.replica_gate != record.gate {
+            return Err("gate");
+        }
+        let proof = ReplicaGrantProof {
+            grant,
+            request_digest: record.digest,
+            floor_epoch: record.hello.epoch,
+            store_generation: record.hello.generation,
+            snapshot_revision: record.snapshot_revision,
+            replica_gate: record.gate,
+            profile: record.hello.profile,
+            legacy_incarnation: record.hello.legacy_incarnation,
+        };
+        self.grants.get_mut(&grant).expect("grant").finished = Some(proof);
+        Ok(proof)
+    }
+
+    pub fn cancel_grant(&mut self, grant: [u8; 32]) {
+        self.grants.remove(&grant);
+    }
+
+    pub fn grant(&self, grant: [u8; 32]) -> Option<&GrantRecord> {
+        self.grants.get(&grant)
+    }
+
+    /// Consumes INITIAL pending refs after durable create/fence. Never refills a consumed bit.
+    pub fn complete_initial(
+        &mut self,
+        vol: VolumeId,
+        r: ReplicaRef,
+        operation: OperationId,
+        rows: &[(ChunkIdx, u64)],
+        durable: bool,
+    ) -> Result<Vec<InitialResult>, &'static str> {
+        #[cfg(test)]
+        let skip_durable = self.bugs.earn_before_initial_durable;
+        #[cfg(not(test))]
+        let skip_durable = false;
+        if !durable && !skip_durable {
+            return Err("not_durable");
+        }
+        if rows.is_empty() || rows.len() > MAX_INITIAL_PER_REQUEST {
+            return Err("rows");
+        }
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        let mut out = Vec::new();
+        // One transaction: a refused row leaves every chunk as it was.
+        let mut chunks = v.chunks.clone();
+        for &(chunk, expected) in rows {
+            let c = chunks.get_mut(chunk as usize).ok_or("chunk")?;
+            if c.initial_operation != operation {
+                return Err("operation");
+            }
+            if !c.initial_pending.contains(&r) {
+                if c.replica_refs.contains(&r) && c.isr_refs.contains(&r) {
+                    out.push(InitialResult::AlreadyEarned);
+                    continue;
+                }
+                return Err("consumed");
+            }
+            if c.isr_ver != expected {
+                return Err("version");
+            }
+            c.initial_pending.retain(|pending| *pending != r);
+            c.isr_ver = c.isr_ver.saturating_add(1);
+            c.revision += 1;
+            out.push(InitialResult::Applied);
+        }
+        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
+        v.chunks = chunks;
+        self.revision = self.revision.saturating_add(1);
+        Ok(out)
+    }
+
+    /// Changes ISRs atomically, under the current epoch and the expected versions. It also carries
+    /// out requested moves. The Go service follows the same table (`isr-identity-vectors.jsonl`).
+    pub fn change_isr(&mut self, vol: VolumeId, epoch: Epoch, changes: &[Change]) -> bool {
+        #[cfg(test)]
+        let (stale, unearned) = (
+            self.bugs.join_stale_frontier,
+            self.bugs.change_while_pending,
+        );
+        #[cfg(not(test))]
+        let (stale, unearned) = (false, false);
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            return false;
+        };
+        if v.epoch != epoch {
+            return false;
+        }
+        let set = |refs: &[ReplicaRef]| refs.iter().copied().collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::new();
+        for change in changes {
+            let Some(c) = v.chunks.get(change.chunk as usize) else {
+                return false;
+            };
+            let isr = set(&change.isr);
+            let current = c.isr_ver == change.expected_ver
+                && change.operation == c.moving_to.map(|_| c.move_operation);
+            if !seen.insert(change.chunk)
+                || !(c.initial_pending.is_empty() || unearned)
+                || !(current || stale)
+                || isr.len() < v.min_isr
+            {
+                return false;
+            }
+            let replicas = match &change.replicas {
+                Some(refs) if !c.valid_move(&set(refs), &isr) => return false,
+                Some(refs) => set(refs),
+                None => set(&c.replica_refs),
+            };
+            if !isr.is_subset(&replicas) {
+                return false;
+            }
+        }
+        for change in changes {
+            let c = &mut v.chunks[change.chunk as usize];
+            c.isr_refs = set(&change.isr).into_iter().collect();
+            c.isr_ver = c.isr_ver.saturating_add(1);
+            c.revision += 1;
+            if let Some(refs) = &change.replicas {
+                if let Some(from) = c.moving_from.filter(|from| !refs.contains(from)) {
+                    c.end_move();
+                    if !c.released.contains(&from) {
+                        c.released.push(from);
+                    }
+                }
+                c.replica_refs = set(refs).into_iter().collect();
+            }
+        }
+        v.replica_gate = v.replica_gate.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    /// Forgets the release of a copy its store has deleted, if the chunk's record is still the
+    /// one listed.
+    pub fn confirm_release(
+        &mut self,
+        vol: VolumeId,
+        chunk: ChunkIdx,
+        store: ReplicaRef,
+        revision: u64,
+    ) -> bool {
+        #[cfg(test)]
+        let any_revision = self.bugs.confirm_without_revision;
+        #[cfg(not(test))]
+        let any_revision = false;
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            return false;
+        };
+        let Some(c) = v.chunks.get_mut(chunk as usize) else {
+            return false;
+        };
+        if (c.revision != revision && !any_revision) || !c.released.contains(&store) {
+            return false;
+        }
+        c.released.retain(|r| *r != store);
+        c.revision += 1;
+        v.replica_gate = v.replica_gate.saturating_add(1);
+        true
+    }
+
+    pub fn replace_store(&mut self, req: ReplaceRequest) -> Result<(), &'static str> {
+        let ReplaceRequest {
+            vol,
+            chunk,
+            old,
+            new,
+            expected_ver,
+            expected_generation,
+            operation,
+            profile,
+        } = req;
+        if !profile.supported() {
+            return Err("unsupported_profile");
+        }
+        let v = self.volumes.get(&vol).ok_or("volume")?;
+        if v.snapshot_profile || v.root_profile {
+            return Err("unsupported_profile");
+        }
+        let life = self.lifetimes.get(&new.node).ok_or("lifetime")?;
+        if life.last_uuid != Some(new.store) || life.generation != expected_generation {
+            return Err("lifetime");
+        }
+        let c = v.chunks.get(chunk as usize).ok_or("chunk")?;
+        #[cfg(test)]
+        let skip_ver = self.bugs.replace_without_version;
+        #[cfg(not(test))]
+        let skip_ver = false;
+        if !skip_ver && c.isr_ver != expected_ver {
+            return Err("version");
+        }
+        if old.node != new.node || old.store == new.store {
+            return Err("refs");
+        }
+        if c.moving_to.is_some() || !c.initial_pending.is_empty() {
+            return Err("conflict");
+        }
+        if !c.replica_refs.contains(&old) || c.isr_refs.contains(&old) {
+            return Err("old_ref");
+        }
+        if c.replica_refs.contains(&new) || c.released.contains(&new) {
+            return Err("new_ref");
+        }
+        if c.released.len() >= MAX_RELEASED {
+            return Err("released");
+        }
+        if c.isr_refs.len() < v.min_isr {
+            return Err("source");
+        }
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
+        c.moving_from = Some(old);
+        c.moving_to = Some(new);
+        c.move_operation = operation;
+        c.replacement = true;
+        c.revision += 1;
+        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Records a requested move so a pre-move MEMBER session cannot BeginResync.
+    pub fn begin_move(
+        &mut self,
+        vol: VolumeId,
+        chunk: ChunkIdx,
+        from: ReplicaRef,
+        to: ReplicaRef,
+        operation: OperationId,
+    ) -> Result<(), &'static str> {
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
+        if !c.replica_refs.contains(&from)
+            || c.replica_refs.iter().any(|r| r.node == to.node)
+            || c.moving_to.is_some()
+            || c.released.contains(&to)
+            || c.released.len() >= MAX_RELEASED
+        {
+            return Err("move");
+        }
+        if !c.initial_pending.is_empty() {
+            return Err("pending");
+        }
+        c.moving_from = Some(from);
+        c.moving_to = Some(to);
+        c.move_operation = operation;
+        c.replacement = false;
+        c.revision += 1;
+        v.replica_gate = v.replica_gate.checked_add(1).ok_or("gate")?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn pending_blocks_io(&self, vol: VolumeId, chunk: ChunkIdx) -> bool {
+        self.volumes
+            .get(&vol)
+            .and_then(|v| v.chunks.get(chunk as usize))
+            .is_some_and(|c| !c.initial_pending.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +899,32 @@ mod tests {
             new_isr: set(isr),
             new_replicas: None,
         }
+    }
+
+    /// One completion is one transaction, of a bounded number of rows.
+    #[test]
+    fn a_refused_completion_changes_no_chunk() {
+        let store = ReplicaRef::new(1, [1; 16]);
+        let mut m = IdentityMetadata::default();
+        m.register_store(store.node, store.store).unwrap();
+        let many = MAX_INITIAL_PER_REQUEST + 1;
+        m.create_volume(7, 1, 1, Profile::Ordinary, vec![vec![store]; many], [7; 16])
+            .unwrap();
+        let version = m.volume(7).unwrap().chunks[0].isr_ver;
+        let mut complete = |rows: &[(ChunkIdx, u64)]| {
+            let done = m.complete_initial(7, store, [7; 16], rows, true);
+            let left = m.volume(7).unwrap().chunks.iter();
+            let left = left.filter(|c| !c.initial_pending.is_empty()).count();
+            (done.map(|rows| rows.len()), left)
+        };
+        assert_eq!(
+            complete(&[(0, version), (1, version + 1)]),
+            (Err("version"), many)
+        );
+        let all: Vec<_> = (0..many as ChunkIdx).map(|c| (c, version)).collect();
+        assert_eq!(complete(&all), (Err("rows"), many));
+        assert_eq!(complete(&[]), (Err("rows"), many));
+        assert_eq!(complete(&all[1..]), (Ok(many - 1), 1));
     }
 
     #[test]
@@ -372,5 +1033,48 @@ mod tests {
         );
         // No move pending: replica sets are fixed again.
         assert!(!applied(m.handle(&change(3, &[2, 3], &[2, 3]))));
+    }
+
+    #[test]
+    fn finish_grant_uses_the_recorded_volume_not_a_matching_epoch() {
+        let mut meta = IdentityMetadata::default();
+        let a = [1; 16];
+        let b = [2; 16];
+        meta.register_store(0, a).unwrap();
+        meta.register_store(1, b).unwrap();
+        let place = vec![vec![
+            crate::types::ReplicaRef::new(0, a),
+            crate::types::ReplicaRef::new(1, b),
+        ]];
+        meta.create_volume(1, 1, 1, Profile::Ordinary, place.clone(), [7; 16])
+            .unwrap();
+        meta.create_volume(2, 1, 1, Profile::Ordinary, place, [8; 16])
+            .unwrap();
+        meta.attach(1, 0).unwrap();
+        meta.attach(2, 0).unwrap();
+        assert_eq!(meta.volume(1).unwrap().epoch, meta.volume(2).unwrap().epoch);
+        let hello = HelloIdentity {
+            id: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+            peer: crate::types::ReplicaRef::new(0, a),
+            expected: crate::types::ReplicaRef::new(0, a),
+            generation: 1,
+            first_epoch: 1,
+            epoch: meta.volume(1).unwrap().epoch,
+            session: 1,
+            profile: Profile::Ordinary,
+            legacy_incarnation: [0; 16],
+            chunks: vec![0],
+            token_epoch: meta.volume(1).unwrap().epoch,
+            token_first_epoch: 1,
+        };
+        let record = meta.open_grant_for(1, &hello).unwrap();
+        meta.attach(2, 0).unwrap();
+        let proof = meta.finish_grant(record.grant).unwrap();
+        assert_eq!(proof.floor_epoch, hello.epoch);
+        assert_eq!(meta.grant(record.grant).unwrap().vol, 1);
     }
 }

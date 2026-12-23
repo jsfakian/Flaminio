@@ -124,9 +124,9 @@ source projections in [migration](migration.md); no legal union must fit a16KiB 
 
 | Message | Identity additions to #13/current messages |
 |---|---|
-| `VolumeReleases` | uint64 first_epoch3; ReplicaRef ref4; uint64 observed_store_generation5; int64 header_revision6,replica_gate_revision7; bytes legacy_incarnation8(empty or16) |
-| `ListReleasesRequest` | ReplicaRef ref20; uint64 observed_store_generation21 (node1 must equal ref.node) |
-| `ConfirmReleaseRequest` | ReplicaRef ref20; uint64 first_epoch21,observed_store_generation22; int64 expected_header_revision23,expected_replica_gate_revision24; existing chunks3 are `{chunk1:uint32,revision2:int64}`; bytes legacy_incarnation25(empty or16) |
+| `VolumeReleases` | uint64 first_epoch3; bytes legacy_incarnation8(empty or16); uint64 epoch9 (as built: the reply answers one ref, so it does not repeat it) |
+| `ListReleasesRequest` | ReplicaRef ref20; uint64 observed_store_generation21 (node1 must equal ref.node); string cursor22, continued from the reply's next_cursor |
+| `ConfirmReleaseRequest` | ReplicaRef ref20; uint64 first_epoch21,observed_store_generation22; existing chunks3 are `{chunk1:uint32,revision2:int64}`; bytes legacy_incarnation25(empty or16) |
 | `Tombstone` | ReplicaRef ref20; uint64 charged_bytes21,charged_slots22,first_epoch23; int64 root_revision24; bytes deletion_operation25(exact16),legacy_incarnation26(empty or16); int64 ref_revision27; bool pending28 |
 | `ListTombstonesRequest` | ReplicaRef ref20; uint64 observed_store_generation21; uint32 limit22(1..32,default32); bytes cursor23(<=1024); node1 equals ref.node |
 | `ListTombstonesResponse` | existing repeated Tombstone tombstones1(<=32); bytes next_cursor20(<=1024); bool complete21 |
@@ -163,18 +163,17 @@ confirm. Old node-only requests are `FailedPrecondition` in ACTIVE mode. Tombsto
 nodes/pending fields are omitted; all empty/unknown UUID forms refuse.
 
 Before deletion the adapter pins its open Store instance and verifies UUID/ref, first epoch,
-release row's age and #13's no-target/no-placement/fence guards. It repeats UUID/instance and
+and #13's no-target/no-placement/fence guards (no age limit: [decisions](decisions.md)). It repeats UUID/instance and
 session/deletion checks at completion; a callback for another Store instance cannot confirm.
 An unplugged A cannot be deleted/confirmed by B at the same node. A returning A must register
 its actual UUID, obtaining a fresh G, relist exact A rows and perform safe cleanup. It gets no
 old session/source/ISR authority from returning or from B's completion. A missing/reformatted
 old disk remains pending and charged; only #13's explicit permanent ForgetNode can waive it.
 
-ConfirmRelease accepts1..115 unique listed chunks, same ref/first epoch/header/gate, and compares
-header, every listed chunk, node, ledger, replica-gate and ACTIVE identity-mode (b+5<=120).
-It removes only the exact ref, bumps the gate and applies #72 releaseCharge once; it retains
-one fence slot iff it newly adds this exact ref to the bounded fence-holder set. Snapshot bytes/
-slots use m(j) from the compared header. A stale listed revision is Aborted; retry relists and
+ConfirmRelease accepts1..64 unique listed chunks, same ref/first epoch, and compares the
+header it reads, every listed chunk, store lifetime, replica-gate and ACTIVE identity-mode (b+4<=120).
+It removes only the exact ref and bumps the gate. As built it applies no #72 releaseCharge (no
+ledger on this base) and keeps no fence holder ([decisions](decisions.md)). A stale listed revision is Aborted; retry relists and
 never reuses a chunk revision with a different ref. Replaying a committed confirmation cannot
 subtract again. ConfirmDeletion compares the exact tombstone revision/incarnation, node, ledger,
 gate and mode plus the exact ref row (six comparisons), records only that row CONFIRMED,

@@ -47,7 +47,7 @@ vssh "$FROM" "set -e; for _ in \$(seq 100); do [[ -b $dev ]] && break; sleep 0.1
 rx0=$(rx)
 start=$SECONDS
 for c in $(seq 0 $((CHUNKS - 1))); do metactl "$VM_A" "$VM_A" move "$VOL" "$c" "$FROM" "$TO" >/dev/null; done
-until [[ $(metactl "$VM_A" "$VM_A" get "$VOL" | jq --arg to "$TO" '[.volume.chunks[] | select(.replicas == [$to])] | length') -eq $CHUNKS ]]; do
+until [[ $(metactl "$VM_A" "$VM_A" get "$VOL" | jq --arg to "$TO" '[.volume.chunks[] | select((if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end) == [$to])] | length') -eq $CHUNKS ]]; do
     ((SECONDS - start < 1800)) || die "the moves did not finish within 1800 s"
     sleep 5
 done

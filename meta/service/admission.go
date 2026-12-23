@@ -146,11 +146,15 @@ func (s *Service) CheckDrain(ctx context.Context, r *metav1.CheckDrainRequest) (
 		return nil, status.Error(codes.DataLoss, "invalid drain marker")
 	}
 
-	pending, err := s.countPendingCreations(ctx, d)
+	mode, _, err := s.ensureIdentityMode(ctx)
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	placement, incoming, err := s.countDrainChunks(ctx, node)
+	pending, err := s.countPendingCreations(ctx, d, mode.Mode == domain.ModeActive)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	placement, incoming, err := s.countDrainChunks(ctx, node, mode.Mode == domain.ModeActive)
 	if err != nil {
 		return nil, errStatus(err)
 	}
@@ -171,7 +175,7 @@ func (s *Service) CheckDrain(ctx context.Context, r *metav1.CheckDrainRequest) (
 	}, nil
 }
 
-func (s *Service) countPendingCreations(ctx context.Context, d int64) (uint64, error) {
+func (s *Service) countPendingCreations(ctx context.Context, d int64, identity bool) (uint64, error) {
 	entries, err := s.kv.List(ctx, prefix+"volumes/")
 	if err != nil {
 		return 0, err
@@ -182,6 +186,11 @@ func (s *Service) countPendingCreations(ctx context.Context, d int64) (uint64, e
 		if err != nil {
 			return 0, err
 		}
+		if identity {
+			if err := leftoverLegacyInventory(e.Value); err != nil {
+				return 0, err
+			}
+		}
 		if h.Creating && h.AdmissionGeneration < d {
 			n++
 		}
@@ -189,7 +198,7 @@ func (s *Service) countPendingCreations(ctx context.Context, d int64) (uint64, e
 	return n, nil
 }
 
-func (s *Service) countDrainChunks(ctx context.Context, node string) (placement, incoming uint64, err error) {
+func (s *Service) countDrainChunks(ctx context.Context, node string, identity bool) (placement, incoming uint64, err error) {
 	entries, err := s.kv.List(ctx, prefix+"chunks/")
 	if err != nil {
 		return 0, 0, err
@@ -198,6 +207,16 @@ func (s *Service) countDrainChunks(ctx context.Context, node string) (placement,
 		c, err := drainInventoryChunk(e)
 		if err != nil {
 			return 0, 0, err
+		}
+		if identity {
+			if err := leftoverLegacyInventory(e.Value); err != nil {
+				return 0, 0, err
+			}
+		}
+		if unlocatedChunk(e.Value) {
+			// Its replicas may be on any node: never report this one drained.
+			placement++
+			continue
 		}
 		for _, r := range c.Replicas {
 			if r == node {
@@ -210,6 +229,13 @@ func (s *Service) countDrainChunks(ctx context.Context, node string) (placement,
 		}
 	}
 	return placement, incoming, nil
+}
+
+// unlocatedChunk reports a quarantined chunk whose record names no replica: enrollment could not
+// tell which stores hold it.
+func unlocatedChunk(raw []byte) bool {
+	var c domain.IdentityChunk
+	return json.Unmarshal(raw, &c) == nil && c.IdentityState == domain.IdentityStateQuarantined && len(c.ReplicaRefs) == 0
 }
 
 // Inventory validates stored schema, not current geometry admission. Unsupported legacy
@@ -285,7 +311,51 @@ func inventoryObject(b []byte, schema reflect.Type, required ...string) error {
 	return nil
 }
 
+func leftoverLegacyInventory(b []byte) error {
+	var probe struct {
+		IdentitySchema uint32 `json:"identity_schema"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return nil
+	}
+	if probe.IdentitySchema != domain.IdentitySchema {
+		return status.Error(codes.FailedPrecondition, "legacy volume requires identity inventory")
+	}
+	return nil
+}
+
 func drainInventoryHeader(e kv.Entry) (domain.Header, error) {
+	var probe struct {
+		IdentitySchema uint32 `json:"identity_schema"`
+	}
+	_ = json.Unmarshal(e.Value, &probe)
+	if probe.IdentitySchema == domain.IdentitySchema {
+		if len(e.Value) > domain.MaxIdentityHeaderBytes {
+			return domain.Header{}, status.Error(codes.DataLoss, "inventory record exceeds bound")
+		}
+		ih, err := domain.DecodeIdentityHeader(e.Value)
+		if err != nil {
+			return domain.Header{}, status.Error(codes.DataLoss, err.Error())
+		}
+		h := ih.Header
+		if !domain.ValidID(h.ID) || e.Key != volumeKey(h.ID) || h.AdmissionGeneration < 0 ||
+			h.SizeBytes == 0 || h.ChunkBytes == 0 || h.Replicas == 0 || h.MinISR == 0 || h.MinISR > h.Replicas ||
+			h.Target != "" && !domain.ValidID(h.Target) || h.FirstEpoch > h.Epoch ||
+			h.Creating && (h.Epoch != 0 || h.Target != "" || h.FirstEpoch != 0) ||
+			!h.Creating && h.Epoch == 0 {
+			return domain.Header{}, status.Error(codes.DataLoss, "inconsistent volume header schema")
+		}
+		if (h.CreateOperation == "") != (h.CreateSpec == nil) {
+			return domain.Header{}, status.Error(codes.DataLoss, "incomplete create identity")
+		}
+		if h.CreateSpec != nil && (!domain.ValidID(h.CreateOperation) ||
+			h.ChunkBytes != h.CreateSpec.ChunkBytes || h.Replicas != h.CreateSpec.Replicas ||
+			h.MinISR != h.CreateSpec.MinISR || h.SizeBytes < h.CreateSpec.SizeBytes ||
+			h.Creating && h.SizeBytes != h.CreateSpec.SizeBytes) {
+			return domain.Header{}, status.Error(codes.DataLoss, "volume header disagrees with create identity")
+		}
+		return h, nil
+	}
 	if err := inventoryObject(e.Value, reflect.TypeFor[domain.Header](), "id", "size_bytes", "chunk_bytes", "replicas", "min_isr", "epoch"); err != nil {
 		return domain.Header{}, err
 	}
@@ -313,6 +383,36 @@ func drainInventoryHeader(e kv.Entry) (domain.Header, error) {
 }
 
 func drainInventoryChunk(e kv.Entry) (domain.Chunk, error) {
+	var probe struct {
+		IdentitySchema uint32 `json:"identity_schema"`
+	}
+	_ = json.Unmarshal(e.Value, &probe)
+	if probe.IdentitySchema == domain.IdentitySchema {
+		c, err := domain.DecodeIdentityChunk(e.Value, 5)
+		if err != nil {
+			var q domain.IdentityChunk
+			if json.Unmarshal(e.Value, &q) != nil || q.IdentityState != domain.IdentityStateQuarantined {
+				return domain.Chunk{}, status.Error(codes.DataLoss, "inconsistent identity chunk schema")
+			}
+			c = q
+		}
+		out := domain.Chunk{ISRVer: c.ISRVer}
+		for _, r := range c.ReplicaRefs {
+			out.Replicas = append(out.Replicas, r.Node)
+		}
+		for _, r := range c.ISRRefs {
+			out.ISR = append(out.ISR, r.Node)
+		}
+		if c.MovingFromRef != nil && c.MovingToRef != nil {
+			out.Moving = &domain.Move{From: c.MovingFromRef.Node, To: c.MovingToRef.Node}
+		}
+		volume, index, found := strings.Cut(strings.TrimPrefix(e.Key, prefix+"chunks/"), "/")
+		i, parseErr := strconv.ParseUint(index, 10, 32)
+		if !found || !domain.ValidID(volume) || parseErr != nil || e.Key != chunkKey(volume, uint32(i)) {
+			return domain.Chunk{}, status.Error(codes.DataLoss, "inconsistent chunk schema")
+		}
+		return out, nil
+	}
 	if err := inventoryObject(e.Value, reflect.TypeFor[domain.Chunk](), "replicas", "isr", "isr_ver"); err != nil {
 		return domain.Chunk{}, err
 	}

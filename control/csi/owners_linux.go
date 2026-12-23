@@ -601,17 +601,17 @@ func (st *stateStore) retireOwner(prev ownerRecord) (err error) {
 }
 
 // profile returns the corroborating cache of one incarnation; it is never a grant.
-func (st *stateStore) profile(volume string, firstEpoch uint64) (incarnationProfile, bool, error) {
+func (st *stateStore) profile(volume string, firstEpoch uint64, lid string) (incarnationProfile, bool, error) {
 	unlock, err := st.enter(false)
 	if err != nil {
 		return incarnationProfile{}, false, err
 	}
 	defer unlock()
-	return st.profileLocked(volume, firstEpoch)
+	return st.profileLocked(volume, firstEpoch, lid)
 }
 
-func (st *stateStore) profileLocked(volume string, firstEpoch uint64) (incarnationProfile, bool, error) {
-	key := profileKey(volume, firstEpoch)
+func (st *stateStore) profileLocked(volume string, firstEpoch uint64, lid string) (incarnationProfile, bool, error) {
+	key := profileKey(volume, firstEpoch, lid)
 	b, found, err := st.readLocked(st.profiles, key, maxProfileRecordBytes)
 	if err != nil || !found {
 		return incarnationProfile{}, false, err
@@ -635,7 +635,7 @@ func (st *stateStore) putProfile(next incarnationProfile) error {
 	if err != nil {
 		return err
 	}
-	prev, found, err := st.profileLocked(next.Volume, next.FirstEpoch)
+	prev, found, err := st.profileLocked(next.Volume, next.FirstEpoch, next.LegacyIncarnation)
 	if err != nil {
 		return err
 	}
@@ -649,7 +649,7 @@ func (st *stateStore) putProfile(next incarnationProfile) error {
 	if err != nil || !write {
 		return err
 	}
-	if err = st.writeLocked(st.profiles, profileKey(next.Volume, next.FirstEpoch), data, !found); err != nil {
+	if err = st.writeLocked(st.profiles, profileKey(next.Volume, next.FirstEpoch, next.LegacyIncarnation), data, !found); err != nil {
 		return err
 	}
 	if !found {

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -13,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,12 +28,19 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
 	"github.com/flaminio/flaminio/pkg/pki"
 )
 
 const td = "lab"
+
+func testStoreUUID(id string) string {
+	sum := sha256.Sum256([]byte("flaminio-test-store:" + id))
+	h := hex.EncodeToString(sum[:16])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
 
 // writeIdentity is auth_test.go's (meta/service): a key and a certificate for id, signed by ca,
 // and the CA bundle, in dir.
@@ -68,8 +78,41 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T) *fixture {
-	f := &fixture{t: t, dir: t.TempDir(), store: kv.NewMem(nil), calls: map[string]int{}}
+	store := kv.NewMem(nil)
+	activate(t, store)
+	f := serveFixture(t, store)
+	// Every node heartbeats before any create; fl-s is registered and stopped.
+	ctx := context.Background()
+	for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d", "fl-s"} {
+		if _, err := f.svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411", StoreUuid: testStoreUUID(n)}}); err != nil {
+			t.Fatal(err)
+		}
+		if n == "fl-s" {
+			continue
+		}
+		if _, err := f.svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func activate(t *testing.T, store kv.KV) {
+	t.Helper()
+	mode, err := domain.EncodeIdentityMode(domain.IdentityMode{Schema: domain.ModeSchema, Mode: domain.ModeActive, Generation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := store.Txn(context.Background(), []kv.Cmp{{Key: domain.IdentityModeKey(), Rev: 0}}, []kv.Op{{Key: domain.IdentityModeKey(), Value: mode}}); err != nil || !applied {
+		t.Fatalf("activate identity: %v %v", applied, err)
+	}
+}
+
+// serveFixture serves store, whatever its identity mode, with no nodes.
+func serveFixture(t *testing.T, store kv.KV) *fixture {
+	t.Helper()
 	var err error
+	f := &fixture{t: t, dir: t.TempDir(), store: store, calls: map[string]int{}}
 	if f.ca, err = pki.NewCA("test", time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -96,33 +139,12 @@ func newFixture(t *testing.T) *fixture {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	f.addr = lis.Addr().String()
-	// Every node heartbeats before any create; fl-s is registered and stopped.
-	ctx := context.Background()
-	for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d", "fl-s"} {
-		if _, err := f.svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411"}}); err != nil {
-			t.Fatal(err)
-		}
-		if n == "fl-s" {
-			continue
-		}
-		if _, err := f.svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	return f
 }
 
 // as is a client identity for id.
 func (f *fixture) as(name, id string) pki.Files {
 	return writeIdentity(f.t, f.ca, f.dir, name, id, pki.Client)
-}
-
-// tombstone writes a deleted volume's tombstone as DeleteVolume does.
-func (f *fixture) tombstone(volume, record string) {
-	f.t.Helper()
-	if _, err := f.store.Txn(context.Background(), nil, []kv.Op{{Key: "/flaminio/v1/tombstones/" + volume, Value: []byte(record)}}); err != nil {
-		f.t.Fatal(err)
-	}
 }
 
 // total is the number of calls that reached the service.
@@ -162,8 +184,11 @@ func (f *fixture) create(id string) error {
 
 type listing struct {
 	Tombstones []struct {
-		Volume  string   `json:"volume"`
-		Nodes   []string `json:"nodes"`
+		Volume string `json:"volume"`
+		Ref    *struct {
+			Node       string `json:"node"`
+			DeviceUuid string `json:"deviceUuid"`
+		} `json:"ref"`
 		Pending []string `json:"pending"`
 	} `json:"tombstones"`
 }
@@ -182,33 +207,40 @@ func parse(t *testing.T, s string) listing {
 func TestTombstones(t *testing.T) {
 	f := newFixture(t)
 	admin := f.as("admin", pki.AdminID(td, "ops"))
-	f.tombstone("v2", `{"nodes":["fl-b","fl-c"],"confirmed":{"fl-b":true}}`)
-	f.tombstone("v1", `{"nodes":["fl-a","fl-b"]}`)
-	// Pending only for a node that is not registered: not listed, and still the id's.
-	f.tombstone("v3", `{"nodes":["fl-x"]}`)
+	if _, err := f.svc.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{
+		Id: "v1", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinIsr: 1, PreferNode: "fl-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	out, _, err := f.run(admin, "tombstones")
 	if err != nil {
 		t.Fatal(err)
 	}
 	l := parse(t, out)
-	if len(l.Tombstones) != 2 ||
-		l.Tombstones[0].Volume != "v1" || strings.Join(l.Tombstones[0].Nodes, " ") != "fl-a fl-b" || strings.Join(l.Tombstones[0].Pending, " ") != "fl-a fl-b" ||
-		l.Tombstones[1].Volume != "v2" || strings.Join(l.Tombstones[1].Nodes, " ") != "fl-b fl-c" || strings.Join(l.Tombstones[1].Pending, " ") != "fl-c" {
+	if len(l.Tombstones) != 1 || l.Tombstones[0].Volume != "v1" || l.Tombstones[0].Ref == nil {
 		t.Fatalf("every node's tombstones: %s", out)
 	}
-	out, _, err = f.run(admin, "tombstones", "fl-c")
-	if l := parse(t, out); err != nil || len(l.Tombstones) != 1 || l.Tombstones[0].Volume != "v2" {
-		t.Fatalf("fl-c's tombstones: %s %v", out, err)
+	// scripts/lab.sh waits for these nodes.
+	if p := l.Tombstones[0].Pending; len(p) != 2 || !slices.Contains(p, "fl-a") {
+		t.Fatalf("pending for %v, not for both holders", p)
+	}
+	out, _, err = f.run(admin, "tombstones", "fl-a")
+	if l := parse(t, out); err != nil || len(l.Tombstones) != 1 || l.Tombstones[0].Volume != "v1" ||
+		!slices.Equal(l.Tombstones[0].Pending, []string{"fl-a"}) {
+		t.Fatalf("fl-a's tombstones: %s %v", out, err)
 	}
 	out, _, err = f.run(admin, "tombstones", "fl-d")
 	if err != nil || strings.TrimSpace(out) != "{}" {
 		t.Fatalf("a node with none: %q %v", out, err)
 	}
-	if err := f.create("v3"); status.Code(err) != codes.AlreadyExists {
-		t.Fatalf("create over a tombstone pending for an unregistered node: %v", err)
+	if err := f.create("v1"); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("create over a pending tombstone: %v", err)
 	}
-	// An agent may list only its own node's: the listing of every node fails, and prints nothing.
+	// An agent cannot list identity tombstones.
 	out, _, err = f.run(f.as("agent-a", pki.NodeID(td, "fl-a", "agent")), "tombstones")
 	if status.Code(err) != codes.PermissionDenied || out != "" {
 		t.Fatalf("an agent's listing of every node: %q %v", out, err)
@@ -216,11 +248,10 @@ func TestTombstones(t *testing.T) {
 }
 
 // Every refusal of confirm comes before any call (docs/issues/14, S2): its arguments, then the
-// caller's identity, which must be the node's own agent.
+// caller's identity, which must be the node's own IO or an administrator.
 func TestConfirmRefusals(t *testing.T) {
 	f := newFixture(t)
-	f.tombstone("v", `{"nodes":["fl-a","fl-c"]}`)
-	agentC := f.as("agent-c", pki.NodeID(td, "fl-c", "agent"))
+	ioC := f.as("io-c", pki.NodeID(td, "fl-c", "io"))
 	refused := func(what string, id pki.Files, args ...string) {
 		t.Helper()
 		before := f.total()
@@ -243,31 +274,29 @@ func TestConfirmRefusals(t *testing.T) {
 		"only the volume":   {"v", "--replicas-deleted"},
 		"an empty argument": {"v", "fl-c", "", "--replicas-deleted"},
 	} {
-		refused(what, agentC, append([]string{"--trust-domain", td, "confirm"}, args...)...)
+		refused(what, ioC, append([]string{"--trust-domain", td, "confirm"}, args...)...)
 	}
-	if _, _, err := f.run(agentC, "--trust-domain", td, "confirm", "v", "fl-c"); !strings.Contains(err.Error(), "--replicas-deleted asserts that every replica") {
+	if _, _, err := f.run(ioC, "--trust-domain", td, "confirm", "v", "fl-c"); !strings.Contains(err.Error(), "--replicas-deleted asserts that every replica") {
 		t.Fatalf("the refusal does not say what the token asserts: %v", err)
 	}
 
 	confirm := []string{"confirm", "v", "fl-c", "--replicas-deleted"}
 	withTD := append([]string{"--trust-domain", td}, confirm...)
 	refused("no certificate", pki.Files{}, withTD...)
-	refused("an empty --trust-domain", agentC, confirm...)
-	refused("an administrator, for a registered, stopped node", f.as("admin", pki.AdminID(td, "ops")),
-		"--trust-domain", td, "confirm", "v", "fl-s", "--replicas-deleted")
-	refused("the node's io", f.as("io-c", pki.NodeID(td, "fl-c", "io")), withTD...)
+	refused("an empty --trust-domain", ioC, confirm...)
+	refused("the node's agent", f.as("agent-c", pki.NodeID(td, "fl-c", "agent")), withTD...)
 	refused("the node's meta", f.as("meta-c", pki.NodeID(td, "fl-c", "meta")), withTD...)
-	refused("another node's agent", f.as("agent-a", pki.NodeID(td, "fl-a", "agent")), withTD...)
-	refused("another trust domain", f.as("other-c", pki.NodeID("other", "fl-c", "agent")), withTD...)
+	refused("another node's io", f.as("io-a", pki.NodeID(td, "fl-a", "io")), withTD...)
+	refused("another trust domain", f.as("other-c", pki.NodeID("other", "fl-c", "io")), withTD...)
 	refused("two URI SANs", f.twoSANs(), withTD...)
-	// The CA's certificate first, the node's agent second: the leaf is the first.
-	leafSecond := agentC
+	// The CA's certificate first, the node's IO second: the leaf is the first.
+	leafSecond := ioC
 	leafSecond.Cert = filepath.Join(f.dir, "leaf-second.crt")
-	agentPEM, err := os.ReadFile(agentC.Cert)
+	ioPEM, err := os.ReadFile(ioC.Cert)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(leafSecond.Cert, append(f.ca.CertPEM(), agentPEM...), 0o600); err != nil {
+	if err := os.WriteFile(leafSecond.Cert, append(f.ca.CertPEM(), ioPEM...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	refused("a certificate file with the leaf second", leafSecond, withTD...)
@@ -276,7 +305,7 @@ func TestConfirmRefusals(t *testing.T) {
 	}
 }
 
-// twoSANs is a client certificate for fl-c's agent with a second URI SAN, fl-a's agent.
+// twoSANs is a client certificate for fl-c's IO with a second URI SAN, fl-a's IO.
 func (f *fixture) twoSANs() pki.Files {
 	f.t.Helper()
 	key, csr, err := pki.NewKeyAndCSR()
@@ -289,7 +318,7 @@ func (f *fixture) twoSANs() pki.Files {
 		f.t.Fatal(err)
 	}
 	var uris []*url.URL
-	for _, id := range []string{pki.NodeID(td, "fl-c", "agent"), pki.NodeID(td, "fl-a", "agent")} {
+	for _, id := range []string{pki.NodeID(td, "fl-c", "io"), pki.NodeID(td, "fl-a", "io")} {
 		u, _ := url.Parse(id)
 		uris = append(uris, u)
 	}
@@ -310,42 +339,76 @@ func (f *fixture) twoSANs() pki.Files {
 	return files
 }
 
-// As the node's agent, confirm reads first, confirms only what the read shows pending for the
+// As the node's IO, confirm reads first, confirms only what the read shows pending for the
 // node, and prints what it read (docs/issues/14, S2).
-func TestConfirmAsTheNodesAgent(t *testing.T) {
+func TestConfirmAsTheNodesIO(t *testing.T) {
 	f := newFixture(t)
-	f.tombstone("v", `{"nodes":["fl-a","fl-c"]}`)
-	f.tombstone("w", `{"nodes":["fl-a"]}`)
-	agentC := f.as("agent-c", pki.NodeID(td, "fl-c", "agent"))
+	if _, err := f.svc.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{
+		Id: "v", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinIsr: 1, PreferNode: "fl-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{
+		Id: "w", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinIsr: 1, PreferNode: "fl-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "w"}); err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := f.svc.ListNodes(context.Background(), &metav1.ListNodesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := ""
+	for _, n := range nodes.Nodes {
+		page, err := f.svc.ListTombstones(context.Background(), &metav1.ListTombstonesRequest{
+			Node: n.Id, Ref: &metav1.ReplicaRef{Node: n.Id, DeviceUuid: n.StoreUuid},
+			ObservedStoreGeneration: n.StoreGeneration, Limit: 32,
+		})
+		if err != nil {
+			continue
+		}
+		for _, tb := range page.Tombstones {
+			if tb.Volume == "v" && n.Id != "fl-a" {
+				holder = n.Id
+			}
+		}
+	}
+	if holder == "" {
+		t.Fatal("deleted RF2 volume has no second holder")
+	}
+	ioHolder := f.as("io-"+holder, pki.NodeID(td, holder, "io"))
 
 	// The token after the positionals.
-	out, errOut, err := f.run(agentC, "--trust-domain", td, "confirm", "v", "fl-c", "--replicas-deleted")
+	out, errOut, err := f.run(ioHolder, "--trust-domain", td, "confirm", "v", holder, "--replicas-deleted")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got struct {
-		Volume  string
-		Nodes   []string
-		Pending []string
+		Volume string
 	}
-	if json.Unmarshal([]byte(out), &got) != nil || got.Volume != "v" || strings.Join(got.Nodes, " ") != "fl-a fl-c" || strings.Join(got.Pending, " ") != "fl-a" {
+	if json.Unmarshal([]byte(out), &got) != nil || got.Volume != "v" {
 		t.Fatalf("stdout %q", out)
 	}
-	for _, want := range []string{pki.NodeID(td, "fl-c", "agent"), " v ", "fl-c", "nodes [fl-a fl-c]", "pending [fl-a fl-c]"} {
+	for _, want := range []string{pki.NodeID(td, holder, "io"), " v ", holder} {
 		if !strings.Contains(errOut, want) {
 			t.Fatalf("stderr %q does not say %q", errOut, want)
 		}
 	}
-	if f.count("ListTombstones") != 1 || f.count("ConfirmDeletion") != 1 {
+	if f.count("ConfirmDeletion") != 1 {
 		t.Fatalf("calls %v", f.calls)
 	}
 	if err := f.create("v"); status.Code(err) != codes.AlreadyExists {
-		t.Fatalf("create while fl-a is pending: %v", err)
+		t.Fatalf("create while another replica is pending: %v", err)
 	}
 
 	// Nothing to confirm: again, an unknown volume, a node not on the tombstone.
 	for _, volume := range []string{"v", "nope", "w"} {
-		out, errOut, err := f.run(agentC, "--trust-domain", td, "confirm", volume, "fl-c", "--replicas-deleted")
+		out, errOut, err := f.run(ioHolder, "--trust-domain", td, "confirm", volume, holder, "--replicas-deleted")
 		if err != nil || strings.TrimSpace(out) != "{}" || !strings.Contains(errOut, "nothing to confirm") {
 			t.Fatalf("%s: %q %q %v", volume, out, errOut, err)
 		}
@@ -355,8 +418,8 @@ func TestConfirmAsTheNodesAgent(t *testing.T) {
 	}
 
 	// The token before the positionals; the last confirmation frees the id.
-	out, _, err = f.run(f.as("agent-a", pki.NodeID(td, "fl-a", "agent")), "--trust-domain", td, "confirm", "--replicas-deleted", "v", "fl-a")
-	if err != nil || !strings.Contains(out, `"volume": "v"`) || strings.Contains(out, "pending") {
+	out, _, err = f.run(f.as("io-a", pki.NodeID(td, "fl-a", "io")), "--trust-domain", td, "confirm", "--replicas-deleted", "v", "fl-a")
+	if err != nil || !strings.Contains(out, `"volume": "v"`) {
 		t.Fatalf("the last confirmation: %q %v", out, err)
 	}
 	if err := f.create("v"); err != nil {

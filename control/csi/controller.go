@@ -1,6 +1,7 @@
 package csi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -332,7 +333,11 @@ func (c *Controller) prepare(ctx context.Context, volume, node string, profile d
 	}
 	first := v.GetInitialization().GetFirstEpoch()
 	if first == 0 {
-		return nil, status.Error(codes.FailedPrecondition, "volume has no verified first epoch; it needs the quiesced upgrade")
+		if v.GetIdentitySchema() != 2 || len(v.GetLegacyIncarnation()) != 16 || bytes.Equal(v.GetLegacyIncarnation(), make([]byte, 16)) {
+			return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires the enrolled legacy incarnation profile")
+		}
+	} else if len(v.GetLegacyIncarnation()) != 0 {
+		return nil, status.Error(codes.FailedPrecondition, "positive FirstEpoch cannot carry a legacy incarnation")
 	}
 	if created := domain.UseProfile(v.GetUseProfile()); created != domain.UseProfileUnknown && created != profile {
 		return nil, status.Error(codes.FailedPrecondition, "capability contradicts the volume's immutable create profile")

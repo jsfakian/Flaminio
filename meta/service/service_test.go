@@ -44,7 +44,7 @@ const mib = 1 << 20
 
 // stores runs a test against the in-memory store and against a real etcd.
 func stores(t *testing.T, f func(t *testing.T, s *Service)) {
-	backends(t, func(t *testing.T, store kv.KV) { f(t, New(store, Options{})) })
+	backends(t, func(t *testing.T, store kv.KV) { f(t, newTestService(t, store, Options{})) })
 }
 
 // backends runs a test against the in-memory store and against a real etcd.
@@ -162,12 +162,10 @@ func code(err error) codes.Code { return status.Code(err) }
 func addNodes(t *testing.T, s *Service, ids ...string) {
 	ctx := context.Background()
 	for _, id := range ids {
-		if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: id, Address: id + ":7410"}}); err != nil {
+		if err := registerStore(ctx, s, id, id+":7410", nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id}); err != nil {
-			t.Fatal(err)
-		}
+		heartbeatStore(t, s, id)
 	}
 }
 
@@ -175,6 +173,12 @@ func create(s *Service, id string, chunks uint64, rf, min uint32) (*metav1.Volum
 	r, err := s.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{
 		Id: id, SizeBytes: chunks * mib, ChunkBytes: mib, Replicas: rf, MinIsr: min,
 	})
+	if err == nil {
+		_ = earnInitialChunksErr(s, id)
+		if got, gerr := s.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: id}); gerr == nil {
+			return got.Volume, nil
+		}
+	}
 	return r.GetVolume(), err
 }
 
@@ -199,10 +203,10 @@ func TestVolumeLifecycle(t *testing.T) {
 		}
 		used := map[string]int{}
 		for _, c := range v.Chunks {
-			if len(c.Isr) != 2 || c.Replicas[0] == c.Replicas[1] {
+			if len(chunkISR(c)) != 2 || chunkNodes(c)[0] == chunkNodes(c)[1] {
 				t.Fatalf("chunk %+v", c)
 			}
-			for _, n := range c.Replicas {
+			for _, n := range chunkNodes(c) {
 				used[n]++
 			}
 		}
@@ -224,27 +228,27 @@ func TestVolumeLifecycle(t *testing.T) {
 		}
 		c0 := a.Volume.Chunks[0]
 		change := func(epoch, ver uint64, isr ...string) *metav1.ChangeIsrResponse {
-			r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: epoch, Changes: []*metav1.IsrChange{{Chunk: 0, ExpectedVer: ver, NewIsr: isr}}})
+			r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: epoch, Changes: []*metav1.IsrChange{isrChange(0, ver, isr...)}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			return r
 		}
-		if r := change(e+1, 0, c0.Replicas[0]); !r.Applied || r.Chunks[0].IsrVer != 1 || len(r.Chunks[0].Isr) != 1 {
+		if r := change(e+1, 0, chunkNodes(c0)[0]); !r.Applied || r.Chunks[0].IsrVer != 1 || len(chunkISR(r.Chunks[0])) != 1 {
 			t.Fatalf("shrink: %+v", r)
 		}
 		// A retry of the same change is refused, and shows the state it produced.
-		if r := change(e+1, 0, c0.Replicas[0]); r.Applied || r.Chunks[0].IsrVer != 1 {
+		if r := change(e+1, 0, chunkNodes(c0)[0]); r.Applied || r.Chunks[0].IsrVer != 1 {
 			t.Fatalf("retry: %+v", r)
 		}
-		if r := change(e+1, 1, c0.Replicas...); !r.Applied || len(r.Chunks[0].Isr) != 2 {
+		if r := change(e+1, 1, chunkNodes(c0)...); !r.Applied || len(chunkISR(r.Chunks[0])) != 2 {
 			t.Fatalf("expand: %+v", r)
 		}
 		// A new attach deposes the old target: its changes are refused with the new epoch.
 		if _, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "v", Node: "b"}); err != nil {
 			t.Fatal(err)
 		}
-		if r := change(e+1, 2, c0.Replicas[0]); r.Applied || r.Epoch != e+2 {
+		if r := change(e+1, 2, chunkNodes(c0)[0]); r.Applied || r.Epoch != e+2 {
 			t.Fatalf("old epoch: %+v", r)
 		}
 		// unless_target: a repeated publish to the target changes nothing and issues no token;
@@ -283,14 +287,11 @@ func TestVolumeLifecycle(t *testing.T) {
 			t.Fatalf("recreate with tombstone: %v", err)
 		}
 		for _, n := range []string{"a", "b", "c"} {
-			list, err := s.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: n})
-			if err != nil {
-				t.Fatal(err)
-			}
+			list := listNodeTombstones(t, s, n)
 			if len(list.Tombstones) == 0 {
 				continue
 			}
-			if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: n}); err != nil {
+			if err := confirmNodeTombstone(t, s, n, "v"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -307,7 +308,7 @@ func TestVolumeLifecycle(t *testing.T) {
 func TestAttachEpochExhaustion(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{TokenKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
+		s := newTestService(t, store, Options{TokenKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
 		addNodes(t, s, "a")
 		if _, err := create(s, "v", 1, 1, 1); err != nil {
 			t.Fatal(err)
@@ -373,7 +374,7 @@ func TestChangeIsrBatchBoundary(t *testing.T) {
 				r.Changes[len(r.Changes)-1] = proto.Clone(r.Changes[0]).(*metav1.IsrChange)
 			}},
 			{name: "below-minimum", count: limit, code: codes.OK, alter: func(r *metav1.ChangeIsrRequest) {
-				r.Changes[len(r.Changes)-1].NewIsr = nil
+				r.Changes[len(r.Changes)-1].NewIsrRefs = nil
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -390,7 +391,7 @@ func TestChangeIsrBatchBoundary(t *testing.T) {
 				first := att.Volume.Chunks[0]
 				seed, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{
 					Volume: id, Epoch: att.Volume.Epoch,
-					Changes: []*metav1.IsrChange{{Chunk: 0, ExpectedVer: first.IsrVer, NewIsr: first.Replicas[:1]}},
+					Changes: []*metav1.IsrChange{isrChange(0, first.IsrVer, chunkNodes(first)[0])},
 				})
 				if err != nil || !seed.GetApplied() {
 					t.Fatalf("seed chunk version: %v %v", seed, err)
@@ -406,9 +407,7 @@ func TestChangeIsrBatchBoundary(t *testing.T) {
 				req := &metav1.ChangeIsrRequest{Volume: id, Epoch: before.Volume.Epoch}
 				for i := tc.count - 1; i >= 0; i-- {
 					c := before.Volume.Chunks[i]
-					req.Changes = append(req.Changes, &metav1.IsrChange{
-						Chunk: uint32(i), ExpectedVer: c.IsrVer, NewIsr: c.Replicas[:1],
-					})
+					req.Changes = append(req.Changes, isrChange(uint32(i), c.IsrVer, chunkNodes(c)[0]))
 				}
 				if tc.alter != nil {
 					tc.alter(req)
@@ -424,7 +423,7 @@ func TestChangeIsrBatchBoundary(t *testing.T) {
 				want := proto.Clone(before.Volume).(*metav1.Volume)
 				if tc.applied {
 					for _, change := range req.Changes {
-						want.Chunks[change.Chunk].Isr = slices.Clone(change.NewIsr)
+						want.Chunks[change.Chunk].IsrRefs = slices.Clone(change.NewIsrRefs)
 						want.Chunks[change.Chunk].IsrVer++
 					}
 				}
@@ -468,7 +467,7 @@ func TestTombstones(t *testing.T) {
 		}
 		nodes := map[string]struct{}{}
 		for _, c := range v.Chunks {
-			for _, n := range c.Replicas {
+			for _, n := range chunkNodes(c) {
 				nodes[n] = struct{}{}
 			}
 		}
@@ -483,12 +482,12 @@ func TestTombstones(t *testing.T) {
 		}
 		listed := map[string]bool{}
 		for n := range nodes {
-			r, err := s.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: n})
-			if err != nil || len(r.Tombstones) != 1 || r.Tombstones[0].Volume != "v" {
-				t.Fatalf("list for %s: %v %v", n, r, err)
+			r := listNodeTombstones(t, s, n)
+			if len(r.Tombstones) != 1 || r.Tombstones[0].Volume != "v" {
+				t.Fatalf("list for %s: %v", n, r)
 			}
-			if len(r.Tombstones[0].Pending) != len(nodes) {
-				t.Fatalf("pending before any confirm: %v", r.Tombstones[0].Pending)
+			if !r.Tombstones[0].GetPendingRef() {
+				t.Fatalf("pending before any confirm: %v", r.Tombstones[0])
 			}
 			listed[n] = true
 		}
@@ -497,9 +496,9 @@ func TestTombstones(t *testing.T) {
 			if listed[id] {
 				continue
 			}
-			r, err := s.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: id})
-			if err != nil || len(r.Tombstones) != 0 {
-				t.Fatalf("unrelated node %s: %v %v", id, r, err)
+			r := listNodeTombstones(t, s, id)
+			if len(r.Tombstones) != 0 {
+				t.Fatalf("unrelated node %s: %v", id, r)
 			}
 		}
 		// Confirm one node: tombstone remains for the others.
@@ -508,21 +507,21 @@ func TestTombstones(t *testing.T) {
 			first = n
 			break
 		}
-		if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: first}); err != nil {
+		if err := confirmNodeTombstone(t, s, first, "v"); err != nil {
 			t.Fatal(err)
 		}
-		r, err := s.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: first})
-		if err != nil || len(r.Tombstones) != 0 {
-			t.Fatalf("after own confirm: %v %v", r, err)
+		r := listNodeTombstones(t, s, first)
+		if len(r.Tombstones) != 0 {
+			t.Fatalf("after own confirm: %v", r)
 		}
 		remaining := 0
 		for n := range nodes {
 			if n == first {
 				continue
 			}
-			r, err := s.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: n})
-			if err != nil || len(r.Tombstones) != 1 {
-				t.Fatalf("partial confirm, %s: %v %v", n, r, err)
+			r := listNodeTombstones(t, s, n)
+			if len(r.Tombstones) != 1 {
+				t.Fatalf("partial confirm, %s: %v", n, r)
 			}
 			remaining++
 		}
@@ -531,17 +530,17 @@ func TestTombstones(t *testing.T) {
 		}
 		// Confirm the rest: tombstone gone for everyone; confirm is idempotent.
 		for n := range nodes {
-			if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: n}); err != nil {
+			if err := confirmNodeTombstone(t, s, n, "v"); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for n := range nodes {
-			r, err := s.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: n})
-			if err != nil || len(r.Tombstones) != 0 {
-				t.Fatalf("after all confirms, %s: %v %v", n, r, err)
+			r := listNodeTombstones(t, s, n)
+			if len(r.Tombstones) != 0 {
+				t.Fatalf("after all confirms, %s: %v", n, r)
 			}
 		}
-		if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: first}); err != nil {
+		if err := confirmNodeTombstone(t, s, first, "v"); err != nil {
 			t.Fatalf("idempotent confirm after tombstone gone: %v", err)
 		}
 		// While a tombstone exists, a node that never held a replica may not confirm.
@@ -551,7 +550,7 @@ func TestTombstones(t *testing.T) {
 		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "w"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "w", Node: "ghost"}); code(err) != codes.InvalidArgument {
+		if err := confirmNodeTombstone(t, s, "ghost", "w"); code(err) != codes.InvalidArgument && code(err) != codes.FailedPrecondition {
 			t.Fatalf("unnamed node on live tombstone: %v", err)
 		}
 		// Id reuse is refused until the tombstone is gone.
@@ -563,7 +562,7 @@ func TestTombstones(t *testing.T) {
 
 func TestLiveness(t *testing.T) {
 	now := time.Unix(1000, 0)
-	s := New(kv.NewMem(func() time.Time { return now }), Options{TTL: 10 * time.Second})
+	s := newTestService(t, kv.NewMem(func() time.Time { return now }), Options{TTL: 10 * time.Second})
 	addNodes(t, s, "a", "b")
 	ctx := context.Background()
 	now = now.Add(6 * time.Second)
@@ -582,7 +581,7 @@ func TestLiveness(t *testing.T) {
 }
 
 func TestWitnessHoldsNoData(t *testing.T) {
-	s := New(kv.NewMem(nil), Options{})
+	s := newTestService(t, kv.NewMem(nil), Options{})
 	ctx := context.Background()
 	addNodes(t, s, "a", "b")
 	w := &metav1.Node{Id: "w", Address: "w:7410", Labels: map[string]string{WitnessLabel: ""}}
@@ -600,16 +599,16 @@ func TestWitnessHoldsNoData(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range v.Chunks {
-		for _, n := range c.Replicas {
+		for _, n := range chunkNodes(c) {
 			if n == "w" {
-				t.Fatalf("replica on the witness: %v", c.Replicas)
+				t.Fatalf("replica on the witness: %v", chunkNodes(c))
 			}
 		}
 	}
 }
 
 func TestFailureDomainPlacement(t *testing.T) {
-	s := New(kv.NewMem(nil), Options{})
+	s := newTestService(t, kv.NewMem(nil), Options{})
 	ctx := context.Background()
 	for _, n := range []*metav1.Node{
 		{Id: "a1", Address: "a1:1", Labels: map[string]string{"topology.kubernetes.io/zone": "z1"}},
@@ -617,12 +616,11 @@ func TestFailureDomainPlacement(t *testing.T) {
 		{Id: "b1", Address: "b1:1", Labels: map[string]string{"topology.kubernetes.io/zone": "z2"}},
 		{Id: "b2", Address: "b2:1", Labels: map[string]string{"topology.kubernetes.io/zone": "z2"}},
 	} {
+		n.StoreUuid = testStoreUUID(n.Id)
 		if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: n}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n.Id}); err != nil {
-			t.Fatal(err)
-		}
+		heartbeatStore(t, s, n.Id)
 	}
 	// Strict zone with only two zones refuses three replicas.
 	if _, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{
@@ -638,8 +636,8 @@ func TestFailureDomainPlacement(t *testing.T) {
 	}
 	zoneOf := map[string]string{"a1": "z1", "a2": "z1", "b1": "z2", "b2": "z2"}
 	for _, c := range v.GetVolume().Chunks {
-		if zoneOf[c.Replicas[0]] == zoneOf[c.Replicas[1]] {
-			t.Fatalf("replicas share a zone: %v", c.Replicas)
+		if zoneOf[chunkNodes(c)[0]] == zoneOf[chunkNodes(c)[1]] {
+			t.Fatalf("replicas share a zone: %v", chunkNodes(c))
 		}
 	}
 	// Address-only re-register keeps topology labels (data plane must not wipe them).
@@ -664,7 +662,7 @@ func TestFailureDomainPlacement(t *testing.T) {
 func TestConcurrentTargets(t *testing.T) {
 	headerHistoryBackends(t, volumeKey("v"), func(t *testing.T, backend *headerHistory) {
 		store := &scheduledKV{KV: backend}
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		ctx := context.Background()
 		addNodes(t, s, "a", "b", "c", "d")
 		v, err := create(s, "v", 4, 3, 2)
@@ -697,12 +695,12 @@ func TestConcurrentTargets(t *testing.T) {
 					i := rng.IntN(len(view.Chunks))
 					c := view.Chunks[i]
 					isr := []string{}
-					for _, n := range c.Replicas {
+					for _, n := range chunkNodes(c) {
 						if rng.IntN(3) > 0 {
 							isr = append(isr, n)
 						}
 					}
-					r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: view.Epoch, Changes: []*metav1.IsrChange{{Chunk: uint32(i), ExpectedVer: c.IsrVer, NewIsr: isr}}})
+					r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: view.Epoch, Changes: []*metav1.IsrChange{isrChange(uint32(i), c.IsrVer, isr...)}})
 					if code(err) == codes.Aborted {
 						continue
 					}
@@ -735,8 +733,8 @@ func TestConcurrentTargets(t *testing.T) {
 			if c.IsrVer != uint64(perChunk[i].Load()) {
 				t.Fatalf("chunk %d: version %d after %d applied changes", i, c.IsrVer, perChunk[i].Load())
 			}
-			if len(c.Isr) < 2 {
-				t.Fatalf("chunk %d: ISR %v below the minimum", i, c.Isr)
+			if len(chunkISR(c)) < 2 {
+				t.Fatalf("chunk %d: ISR %v below the minimum", i, chunkISR(c))
 			}
 		}
 		t.Logf("%d backend-applied attaches, %d ISR changes applied", len(commits), applied.Load())
@@ -747,7 +745,7 @@ func TestConcurrentTargets(t *testing.T) {
 func TestGRPC(t *testing.T) {
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
-	metav1.RegisterMetadataServiceServer(srv, New(kv.NewMem(nil), Options{}))
+	metav1.RegisterMetadataServiceServer(srv, newTestService(t, kv.NewMem(nil), Options{}))
 	go func() { _ = srv.Serve(lis) }()
 	defer srv.Stop()
 	conn, err := grpc.NewClient("passthrough:///bufnet",
@@ -759,14 +757,14 @@ func TestGRPC(t *testing.T) {
 	defer conn.Close()
 	c := metav1.NewMetadataServiceClient(conn)
 	ctx := context.Background()
-	if _, err := c.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:1"}}); err != nil {
+	if _, err := c.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:1", StoreUuid: testStoreUUID("a")}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a"}); err != nil {
+	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a", StoreUuid: testStoreUUID("a"), StoreGeneration: 1}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := c.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "v", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1})
-	if err != nil || r.Volume.Chunks[0].Replicas[0] != "a" {
+	if err != nil || chunkNodes(r.Volume.Chunks[0])[0] != "a" {
 		t.Fatalf("%v %v", r, err)
 	}
 	if _, err := c.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "../x", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1}); code(err) != codes.InvalidArgument {
@@ -793,7 +791,7 @@ func TestMoveAndDrain(t *testing.T) {
 		}
 		move := func(from, to string) bool {
 			t.Helper()
-			r, err := s.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "v", Chunk: 0, From: from, To: to})
+			r, err := moveChunk(ctx, s, "v", 0, from, to)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -802,7 +800,7 @@ func TestMoveAndDrain(t *testing.T) {
 		if move("c", "b") || move("a", "b") {
 			t.Fatal("a move from a node without a replica, or to one with a replica, was applied")
 		}
-		if _, err := s.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "v", From: "b", To: "nope"}); code(err) != codes.NotFound {
+		if _, err := moveChunk(ctx, s, "v", 0, "b", "nope"); code(err) != codes.NotFound && code(err) != codes.FailedPrecondition {
 			t.Fatalf("a move to an unregistered node: %v", err)
 		}
 		if !move("b", "c") || move("a", "c") {
@@ -810,14 +808,17 @@ func TestMoveAndDrain(t *testing.T) {
 		}
 		g, _ := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"})
 		c0 := g.Volume.Chunks[0]
-		if c0.MovingFrom != "b" || c0.MovingTo != "c" || c0.IsrVer != 0 {
+		if c0.GetMovingFromRef().GetNode() != "b" || c0.GetMovingToRef().GetNode() != "c" || c0.IsrVer != 0 {
 			t.Fatalf("after the request: %+v", c0)
 		}
 		step := func(ver uint64, isr []string, replicas []string) bool {
 			t.Helper()
-			ch := &metav1.IsrChange{Chunk: 0, ExpectedVer: ver, NewIsr: isr}
+			ch := isrChange(0, ver, isr...)
 			if replicas != nil {
-				ch.ChangeReplicas, ch.NewReplicas = true, replicas
+				ch.ChangeReplicas, ch.NewReplicaRefs = true, refsOfNodes(replicas...)
+			}
+			if len(c0.GetMoveOperation()) != 0 {
+				ch.ExpectedMoveOperation = c0.GetMoveOperation()
 			}
 			r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: a.Volume.Epoch, Changes: []*metav1.IsrChange{ch}})
 			if err != nil {
@@ -825,11 +826,11 @@ func TestMoveAndDrain(t *testing.T) {
 			}
 			return r.Applied
 		}
-		rep := c0.Replicas // placement order
+		rep := chunkNodes(c0) // placement order
 		if step(0, []string{"a"}, []string{"a"}) {
 			t.Fatal("the source dropped before the destination joined")
 		}
-		if !step(0, c0.Isr, append(append([]string{}, rep...), "c")) {
+		if !step(0, chunkISR(c0), append(append([]string{}, rep...), "c")) {
 			t.Fatal("add the destination")
 		}
 		if !step(1, []string{"a", "b", "c"}, nil) {
@@ -845,7 +846,7 @@ func TestMoveAndDrain(t *testing.T) {
 			t.Fatal("drop the source")
 		}
 		g, _ = s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"})
-		if c := g.Volume.Chunks[0]; c.MovingFrom != "" || len(c.Replicas) != 2 || c.IsrVer != 3 {
+		if c := g.Volume.Chunks[0]; c.GetMovingFromRef() != nil || len(chunkNodes(c)) != 2 || c.IsrVer != 3 {
 			t.Fatalf("after the move: %+v", c)
 		}
 
@@ -892,6 +893,13 @@ func (k *scheduledKV) Get(ctx context.Context, key string) (kv.Entry, bool, erro
 		return k.get(ctx, key)
 	}
 	return k.KV.Get(ctx, key)
+}
+
+func (k *scheduledKV) GetBounded(ctx context.Context, key string, maxBytes int) (kv.Entry, bool, error) {
+	if k.get != nil {
+		return k.get(ctx, key)
+	}
+	return k.KV.GetBounded(ctx, key, maxBytes)
 }
 
 func (k *scheduledKV) List(ctx context.Context, prefix string) ([]kv.Entry, error) {
@@ -1019,8 +1027,7 @@ func nodeLabels(t *testing.T, s *Service, id string) (string, map[string]string)
 }
 
 func register(ctx context.Context, s *Service, id, addr string, labels map[string]string) error {
-	_, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: id, Address: addr, Labels: labels}})
-	return err
+	return registerStore(ctx, s, id, addr, labels)
 }
 
 // Two registrations of a node that interleave, one between the other's read and write, keep
@@ -1034,7 +1041,7 @@ func TestRegisterNodeInterleavedKeepsLabels(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := &interleaveKV{KV: kv.NewMem(nil), key: nodeKey("n1")}
-			s := New(store, Options{})
+			s := newTestService(t, store, Options{})
 			if existing {
 				if err := register(ctx, s, "n1", "n1:7410", map[string]string{"old": "1"}); err != nil {
 					t.Fatal(err)
@@ -1114,7 +1121,7 @@ func TestRegisterNodeOverwritesAnUnparseableRecord(t *testing.T) {
 	if _, err := m.Txn(ctx, nil, []kv.Op{{Key: nodeKey("n1"), Value: []byte("not json")}}); err != nil {
 		t.Fatal(err)
 	}
-	s := New(m, Options{})
+	s := newTestService(t, m, Options{})
 	if err := register(ctx, s, "n1", "n1:7410", map[string]string{"zone": "z1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1151,7 +1158,7 @@ func TestRegisterNodeWithoutAnAddressKeepsTheStoredOne(t *testing.T) {
 func TestRegisterNodeThatChangesNothingDoesNotWrite(t *testing.T) {
 	ctx := context.Background()
 	store := &interleaveKV{KV: kv.NewMem(nil), key: nodeKey("n1")}
-	s := New(store, Options{})
+	s := newTestService(t, store, Options{})
 	labels := map[string]string{"zone": "z1"}
 	if err := register(ctx, s, "n1", "n1:7410", labels); err != nil {
 		t.Fatal(err)
@@ -1177,7 +1184,7 @@ func interleaveStores(t *testing.T, f func(t *testing.T, store *interleaveKV)) {
 // it, so that c holds no replica: a move of chunk 0 from a to c is always accepted.
 func moveFixture(t *testing.T, store *interleaveKV) *Service {
 	t.Helper()
-	s := New(store, Options{})
+	s := newTestService(t, store, Options{})
 	addNodes(t, s, "a", "b")
 	if _, err := create(s, "v", 2, 2, 1); err != nil {
 		t.Fatal(err)
@@ -1187,15 +1194,12 @@ func moveFixture(t *testing.T, store *interleaveKV) *Service {
 }
 
 func move(ctx context.Context, s *Service, from, to string) (*metav1.MoveReplicaResponse, error) {
-	return s.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "v", Chunk: 0, From: from, To: to})
+	return moveChunk(ctx, s, "v", 0, from, to)
 }
 
 func tombstoned(t *testing.T, s *Service, node, volume string) bool {
 	t.Helper()
-	r, err := s.ListTombstones(context.Background(), &metav1.ListTombstonesRequest{Node: node})
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := tombstoneList(t, s, node)
 	return slices.ContainsFunc(r.GetTombstones(), func(tb *metav1.Tombstone) bool { return tb.GetVolume() == volume })
 }
 
@@ -1288,7 +1292,7 @@ func TestMoveReplicaAfterAnAttachReadsAgain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v.GetVolume().GetEpoch() != a.Volume.Epoch+1 || v.GetVolume().GetTarget() != "b" || v.GetVolume().GetChunks()[0].GetMovingTo() != "c" {
+		if v.GetVolume().GetEpoch() != a.Volume.Epoch+1 || v.GetVolume().GetTarget() != "b" || v.GetVolume().GetChunks()[0].GetMovingToRef().GetNode() != "c" {
 			t.Fatalf("volume %v", v.GetVolume())
 		}
 	})
@@ -1314,8 +1318,8 @@ func TestMoveReplicaAfterADeletionFails(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var c domain.Chunk
-		if err := json.Unmarshal(e.Value, &c); err != nil || c.Moving != nil {
+		c, err := domain.DecodeIdentityChunk(e.Value, 2)
+		if err != nil || c.MovingFromRef != nil || c.MovingToRef != nil {
 			t.Fatalf("chunk 0 after a refused move: %+v %v", c, err)
 		}
 	})
@@ -1328,19 +1332,9 @@ func TestDeleteVolumeFinishesAnInterruptedDeletion(t *testing.T) {
 		ctx := context.Background()
 		s := moveFixture(t, store)
 		// As a DeleteVolume that stopped after its first transaction.
-		e, _, err := store.KV.Get(ctx, volumeKey("v"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var h domain.Header
-		if err := json.Unmarshal(e.Value, &h); err != nil {
-			t.Fatal(err)
-		}
+		h := header(t, store.KV, "v")
 		h.Deleting = true
-		b, _ := json.Marshal(h)
-		if _, err := store.KV.Txn(ctx, nil, []kv.Op{{Key: volumeKey("v"), Value: b}}); err != nil {
-			t.Fatal(err)
-		}
+		writeTestHeader(t, store.KV, h)
 		if _, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"}); code(err) != codes.NotFound {
 			t.Fatalf("get of a volume being deleted: %v", err)
 		}
@@ -1370,7 +1364,7 @@ func TestDeleteVolumeFinishesAnInterruptedDeletion(t *testing.T) {
 func TestDeleteVolumeDuringItsCreation(t *testing.T) {
 	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		store.txnKey = chunkKey("v", 0)
 		hook := func() {
@@ -1418,7 +1412,7 @@ func TestMoveReplicaOfAVolumeDeletedMidCallIsNotFound(t *testing.T) {
 func TestDeleteVolumeWithADamagedHeader(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		if _, err := create(s, "v", 2, 2, 1); err != nil {
 			t.Fatal(err)
@@ -1443,7 +1437,7 @@ func TestDeleteVolumeWithADamagedHeader(t *testing.T) {
 func TestDeleteVolumeRetryClearsLeftoverChunks(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		if _, err := store.Txn(ctx, nil, []kv.Op{{Key: chunkKey("v", 0), Value: []byte("{}")}}); err != nil {
 			t.Fatal(err)
 		}
@@ -1549,9 +1543,9 @@ func TestConfirmDeletionLogsOnce(t *testing.T) {
 			Addr:     &net.TCPAddr{IP: net.IPv4(10, 77, 0, 4), Port: 40000},
 			AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}},
 		})
-		ctx = context.WithValue(ctx, identityKey{}, pki.Identity{TrustDomain: td, Node: "c", Component: "agent"})
+		ctx = context.WithValue(ctx, identityKey{}, pki.Identity{TrustDomain: td, Node: "c", Component: "io"})
 		for range 2 {
-			if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "c"}); err != nil {
+			if err := confirmListedCtx(ctx, t, s, "c", "v"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1560,8 +1554,8 @@ func TestConfirmDeletionLogsOnce(t *testing.T) {
 			t.Fatalf("%d lines for a confirmation and its repeat, want 1: %v", len(got), got)
 		}
 		l := got[0]
-		if l["caller"] != pki.NodeID(td, "c", "agent") || l["peer"] != "10.77.0.4:40000" || l["serial"] != "beef" ||
-			l["volume"] != "v" || l["node"] != "c" || fmt.Sprint(l["pending"]) != "[a b]" {
+		if l["caller"] != pki.NodeID(td, "c", "io") || l["peer"] != "10.77.0.4:40000" || l["serial"] != "beef" ||
+			l["volume"] != "v" || l["node"] != "c" {
 			t.Fatalf("log line %v", l)
 		}
 		if rev, ok := l["revision"].(float64); !ok || rev <= 0 {
@@ -1571,17 +1565,17 @@ func TestConfirmDeletionLogsOnce(t *testing.T) {
 		// Without authentication, the caller is "unauthenticated"; the last confirmation, which
 		// removes the tombstone, logs too, with nothing pending.
 		for _, n := range []string{"a", "b"} {
-			if _, err := s.ConfirmDeletion(context.Background(), &metav1.ConfirmDeletionRequest{Volume: "v", Node: n}); err != nil {
+			if err := confirmNodeTombstone(t, s, n, "v"); err != nil {
 				t.Fatal(err)
 			}
 		}
 		got = confirmations(logged())
 		if len(got) != 3 || got[1]["caller"] != "unauthenticated" || got[1]["peer"] != "" || got[1]["serial"] != "" ||
-			got[2]["pending"] != nil || got[2]["revision"].(float64) <= got[1]["revision"].(float64) {
+			got[2]["revision"].(float64) <= got[1]["revision"].(float64) {
 			t.Fatalf("log lines %v", got)
 		}
 		// The tombstone is gone: a confirmation succeeds, and logs nothing.
-		if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "c"}); err != nil {
+		if err := confirmListedCtx(ctx, t, s, "c", "v"); err != nil {
 			t.Fatal(err)
 		}
 		if got := confirmations(logged()); len(got) != 3 {
@@ -1594,19 +1588,38 @@ func TestConfirmDeletionLogsOnce(t *testing.T) {
 // the first is written again after its read, and each logs once.
 func TestConfirmDeletionInterleavedLogsEachOnce(t *testing.T) {
 	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
-		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		tombstone3(t, s)
 		logged := captureLog(t)
+		listed := tombstoneList(t, s, "a")
+		var pending *metav1.Tombstone
+		for _, tb := range listed.GetTombstones() {
+			if tb.GetVolume() == "v" {
+				pending = tb
+				break
+			}
+		}
+		if pending == nil {
+			t.Fatal("a has no pending tombstone")
+		}
 		store.key = tombstoneKey("v")
 		hook := func() {
-			if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "b"}); err != nil {
+			if err := confirmNodeTombstone(t, s, "b", "v"); err != nil {
 				t.Error(err)
 			}
 		}
 		store.txns.Store(0)
 		store.hook.Store(&hook)
-		if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "v", Node: "a"}); err != nil {
+		_, err := s.ConfirmDeletion(context.Background(), &metav1.ConfirmDeletionRequest{
+			Volume: "v", Node: "a", Ref: pending.Ref, FirstEpoch: pending.FirstEpoch,
+			ObservedStoreGeneration: 1, ExpectedRootRevision: pending.RootRevision,
+			ExpectedRefRevision: pending.RefRevision, DeletionOperation: pending.DeletionOperation,
+			LegacyIncarnation: pending.LegacyIncarnation,
+		})
+		if code(err) == codes.Aborted {
+			err = confirmNodeTombstone(t, s, "a", "v")
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got := store.txns.Load(); got != 2 {
@@ -1616,8 +1629,7 @@ func TestConfirmDeletionInterleavedLogsEachOnce(t *testing.T) {
 			t.Fatal("both confirmations should count, and c stay pending")
 		}
 		got := confirmations(logged())
-		if len(got) != 2 || got[0]["node"] != "b" || fmt.Sprint(got[0]["pending"]) != "[a c]" ||
-			got[1]["node"] != "a" || fmt.Sprint(got[1]["pending"]) != "[c]" {
+		if len(got) != 2 || got[0]["node"] != "b" || got[1]["node"] != "a" {
 			t.Fatalf("log lines %v", got)
 		}
 	})
@@ -1630,11 +1642,11 @@ func header(t *testing.T, store kv.KV, id string) domain.Header {
 	if err != nil || !ok {
 		t.Fatalf("header of %s: %v %v", id, ok, err)
 	}
-	var h domain.Header
-	if err := json.Unmarshal(e.Value, &h); err != nil {
+	ih, _, err := decodeStoredHeader(id, e.Value)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return h
+	return ih.Header
 }
 
 // deleteAndConfirm deletes a volume, and confirms its tombstone for every node, so its id can be
@@ -1647,9 +1659,7 @@ func deleteAndConfirm(t *testing.T, s *Service, id string, nodes ...string) {
 	}
 	for _, n := range nodes {
 		if tombstoned(t, s, n, id) {
-			if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: id, Node: n}); err != nil {
-				t.Fatal(err)
-			}
+			confirmListed(t, s, n, id)
 		}
 	}
 }
@@ -1674,7 +1684,7 @@ func TestCreateStartsAtTheFirstEpoch(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		pub, key, _ := ed25519.GenerateKey(nil)
-		s := New(store, Options{TokenKey: key})
+		s := newTestService(t, store, Options{TokenKey: key})
 		addNodes(t, s, "a", "b")
 		v, err := create(s, "v", 2, 2, 1)
 		if err != nil {
@@ -1720,7 +1730,7 @@ func TestCreateAgainStartsAboveTheDeletedVolume(t *testing.T) {
 func TestCreateAfterADamagedHeaderStartsAboveIt(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		if _, err := create(s, "v", 2, 2, 1); err != nil {
 			t.Fatal(err)
@@ -1743,12 +1753,12 @@ func TestALegacyVolume(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		_, key, _ := ed25519.GenerateKey(nil)
-		s := New(store, Options{TokenKey: key})
+		s := newTestService(t, store, Options{TokenKey: key})
 		addNodes(t, s, "a", "b")
 		if _, err := create(s, "v", 2, 2, 1); err != nil {
 			t.Fatal(err)
 		}
-		// As written before the change: no first_epoch, at epoch 7.
+		// Leftover legacy bytes after activation refuse; they are not silently projected.
 		h := header(t, store, "v")
 		h.FirstEpoch, h.Epoch = 0, 7
 		b, _ := json.Marshal(h)
@@ -1770,10 +1780,17 @@ func TestALegacyVolume(t *testing.T) {
 		if err != nil || before.Rev != after.Rev || !bytes.Equal(before.Value, after.Value) {
 			t.Fatalf("legacy refusal changed bytes/revision: %v", err)
 		}
-		if _, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"}); err != nil {
-			t.Fatalf("legacy metadata is not readable: %v", err)
+		if _, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"}); code(err) != codes.FailedPrecondition {
+			t.Fatalf("legacy metadata after activation: %v, want FailedPrecondition", err)
 		}
-		deleteAndConfirm(t, s, "v", "a", "b")
+		if _, err := store.Txn(ctx, nil, []kv.Op{
+			{Key: volumeKey("v"), Delete: true},
+			{Key: chunkKey("v", 0), Delete: true},
+			{Key: chunkKey("v", 1), Delete: true},
+			{Key: replicaGateKey("v"), Delete: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
 		v, err := create(s, "v", 2, 2, 1)
 		if err != nil || v.Epoch <= 7 {
 			t.Fatalf("created again at epoch %d (%v), want above 7", v.GetEpoch(), err)
@@ -1786,14 +1803,17 @@ func TestALegacyVolume(t *testing.T) {
 func TestCreateAfterAnInterruptedCreationStartsAboveItsClaim(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
-		b, _ := json.Marshal(domain.Header{ID: "v", SizeBytes: 2 * mib, ChunkBytes: mib, Replicas: 2, MinISR: 1, Creating: true})
-		claim, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey("v"), Rev: 0}}, []kv.Op{{Key: volumeKey("v"), Value: b}})
+		writeCreatingHeader(t, store, domain.Header{ID: "v", SizeBytes: 2 * mib, ChunkBytes: mib, Replicas: 2, MinISR: 1, Creating: true})
+		he, ok, err := store.Get(ctx, volumeKey("v"))
 		if err != nil || !ok {
 			t.Fatalf("claim: %v %v", ok, err)
 		}
-		deleteAndConfirm(t, s, "v", "a", "b")
+		claim := he.Rev
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+			t.Fatal(err)
+		}
 		v, err := create(s, "v", 2, 2, 1)
 		if err != nil || v.Epoch <= uint64(claim) {
 			t.Fatalf("created at epoch %d (%v), want above the interrupted claim %d", v.GetEpoch(), err, claim)
@@ -1815,7 +1835,7 @@ func coherentFixture(t *testing.T, backend kv.KV, opts Options) (*Service, *sche
 		writeTestOps(t, backend, ops...)
 	}
 	store := &scheduledKV{KV: backend}
-	s := New(store, opts)
+	s := newTestService(t, store, opts)
 	addNodes(t, s, "a", "b")
 	v, err := create(s, "v", 2, 2, 1)
 	if err != nil {
@@ -1834,6 +1854,44 @@ func writeTestOps(t *testing.T, backend kv.KV, ops ...kv.Op) {
 
 func writeTestHeader(t *testing.T, backend kv.KV, h domain.Header) {
 	t.Helper()
+	ctx := context.Background()
+	if e, ok, err := backend.Get(ctx, identityModeKey()); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		mode, err := domain.DecodeIdentityMode(e.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode.Mode == domain.ModeActive {
+			ih := domain.IdentityHeader{Header: h, IdentitySchema: domain.IdentitySchema}
+			if existing, found, gerr := backend.Get(ctx, volumeKey(h.ID)); gerr != nil {
+				t.Fatal(gerr)
+			} else if found {
+				if cur, _, derr := decodeStoredHeader(h.ID, existing.Value); derr == nil {
+					ih.FencedRefs = cur.FencedRefs
+					ih.PagedLegacy = cur.PagedLegacy
+					ih.LegacyIncarnation = cur.LegacyIncarnation
+					ih.IdentityState = cur.IdentityState
+				}
+			}
+			b, err := domain.EncodeIdentityHeader(ih)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestOps(t, backend, kv.Op{Key: volumeKey(h.ID), Value: b})
+			if _, found, gerr := backend.Get(ctx, replicaGateKey(h.ID)); gerr != nil {
+				t.Fatal(gerr)
+			} else if !found {
+				gb, err := domain.EncodeReplicaGate(domain.InitialGate())
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeTestOps(t, backend, kv.Op{Key: replicaGateKey(h.ID), Value: gb})
+			}
+			convertLegacyTestChunks(t, backend, h.ID)
+			return
+		}
+	}
 	b, err := json.Marshal(h)
 	if err != nil {
 		t.Fatal(err)
@@ -1918,6 +1976,10 @@ func TestGetVolumeClassifiesChunksOnlyAfterHeaderValidation(t *testing.T) {
 					if replacing {
 						if err != nil || !proto.Equal(got.GetVolume(), replacement) {
 							t.Fatalf("changing header classified as corruption: %v %v", got, err)
+						}
+					} else if damage == "json" {
+						if got != nil || code(err) != codes.DataLoss {
+							t.Fatalf("stable corruption returned partial/success: %v %v", got, err)
 						}
 					} else if got != nil || code(err) != codes.Internal {
 						t.Fatalf("stable corruption returned partial/success: %v %v", got, err)
@@ -2195,7 +2257,7 @@ func TestChangeIsrRejectedViewIsCoherent(t *testing.T) {
 						ctx = context.WithValue(ctx, identityKey{}, pki.Identity{Node: "c", Component: "io"})
 					}
 					req := &metav1.ChangeIsrRequest{Volume: "v", Epoch: before.Epoch, Changes: []*metav1.IsrChange{
-						{Chunk: 1, ExpectedVer: 0, NewIsr: []string{"a"}}, {Chunk: 0, ExpectedVer: 0, NewIsr: []string{"a"}},
+						isrChange(1, 0, "a"), isrChange(0, 0, "a"),
 					}}
 					if refusal == "stale-epoch" {
 						req.Epoch--
@@ -2216,8 +2278,12 @@ func TestChangeIsrRejectedViewIsCoherent(t *testing.T) {
 						} else {
 							var ops []kv.Op
 							for i, c := range before.Chunks {
-								changed := domain.Chunk{Replicas: c.Replicas, ISR: []string{"b"}, ISRVer: 7}
-								b, _ := json.Marshal(changed)
+								changed := domain.IdentityChunk{IdentitySchema: domain.IdentitySchema, ReplicaRefs: []domain.ReplicaRef{{Node: chunkNodes(c)[0], DeviceUUID: testStoreUUID(chunkNodes(c)[0])}, {Node: chunkNodes(c)[1], DeviceUUID: testStoreUUID(chunkNodes(c)[1])}}, ISRRefs: []domain.ReplicaRef{{Node: "b", DeviceUUID: testStoreUUID("b")}}, ISRVer: 7}
+								changed.ReplicaRefs = domain.SortRefs(changed.ReplicaRefs)
+								b, err := domain.EncodeIdentityChunk(changed)
+								if err != nil {
+									t.Fatal(err)
+								}
 								ops = append(ops, kv.Op{Key: chunkKey("v", uint32(i)), Value: b})
 							}
 							writeTestOps(t, backend, ops...)
@@ -2278,7 +2344,7 @@ func TestChangeIsrDuplicatePositionsAndRawCap(t *testing.T) {
 			}
 			return backend.ReadSet(ctx, keys)
 		}
-		change := &metav1.IsrChange{Chunk: 0, NewIsr: []string{"a"}}
+		change := isrChange(0, 0, "a")
 		r, err := s.ChangeIsr(context.Background(), &metav1.ChangeIsrRequest{Volume: "v", Epoch: a.Volume.Epoch, Changes: []*metav1.IsrChange{change, change}})
 		if err != nil || r.GetApplied() || r.GetEpoch() != a.Volume.Epoch || len(r.GetChunks()) != 2 || !proto.Equal(r.Chunks[0], a.Volume.Chunks[0]) || !proto.Equal(r.Chunks[1], a.Volume.Chunks[0]) || reads != 1 {
 			t.Fatalf("duplicate refusal: %v %v reads=%d", r, err, reads)
@@ -2319,9 +2385,7 @@ func TestChangeIsrCASReadRetriesAndCommitPoint(t *testing.T) {
 						return false, nil
 					}
 					if schedule == "failed-cas" && writes == 1 {
-						changed := domain.Chunk{Replicas: v.Chunks[0].Replicas, ISR: []string{"b"}, ISRVer: 1}
-						b, _ := json.Marshal(changed)
-						writeTestOps(t, backend, kv.Op{Key: chunkKey("v", 0), Value: b})
+						writeTestChunk(t, backend, "v", 0, domain.Chunk{Replicas: chunkNodes(v.Chunks[0]), ISR: []string{"b"}, ISRVer: 1})
 					}
 					ok, err := backend.Txn(ctx, cmps, ops)
 					if schedule == "commit-point" && ok {
@@ -2332,14 +2396,14 @@ func TestChangeIsrCASReadRetriesAndCommitPoint(t *testing.T) {
 					}
 					return ok, err
 				}
-				r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: v.Epoch, Changes: []*metav1.IsrChange{{Chunk: 0, NewIsr: []string{"a"}}}})
+				r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: v.Epoch, Changes: []*metav1.IsrChange{isrChange(0, 0, "a")}})
 				switch schedule {
 				case "failed-cas":
-					if err != nil || r.GetApplied() || reads != 2 || writes != 1 || r.Chunks[0].IsrVer != 1 || !slices.Equal(r.Chunks[0].Isr, []string{"b"}) {
+					if err != nil || r.GetApplied() || reads != 2 || writes != 1 || r.Chunks[0].IsrVer != 1 || !slices.Equal(chunkISR(r.Chunks[0]), []string{"b"}) {
 						t.Fatalf("failed CAS did not acquire fresh snapshot: %v %v reads=%d writes=%d", r, err, reads, writes)
 					}
 				case "commit-point":
-					if err != nil || !r.GetApplied() || r.Epoch != v.Epoch || r.Chunks[0].IsrVer != 1 || !slices.Equal(r.Chunks[0].Isr, []string{"a"}) || reads != 1 || header(t, backend, "v").Epoch != v.Epoch+1 {
+					if err != nil || !r.GetApplied() || r.Epoch != v.Epoch || r.Chunks[0].IsrVer != 1 || !slices.Equal(chunkISR(r.Chunks[0]), []string{"a"}) || reads != 1 || header(t, backend, "v").Epoch != v.Epoch+1 {
 						t.Fatalf("CAS reply lost its commit point: %v %v reads=%d", r, err, reads)
 					}
 				case "cancel":
@@ -2418,7 +2482,7 @@ func TestChangeIsrSnapshotErrors(t *testing.T) {
 		for _, failure := range []string{"missing-header", "creating", "deleting", "missing-chunk", "bad-chunk", "bad-header", "wrong-type-header", "out-of-range", "backend", "cancel", "deadline"} {
 			t.Run(failure, func(t *testing.T) {
 				s, store, v := coherentFixture(t, backend, Options{})
-				req := &metav1.ChangeIsrRequest{Volume: "v", Epoch: v.Epoch, Changes: []*metav1.IsrChange{{Chunk: 0, NewIsr: []string{"a"}}}}
+				req := &metav1.ChangeIsrRequest{Volume: "v", Epoch: v.Epoch, Changes: []*metav1.IsrChange{isrChange(0, 0, "a")}}
 				want := codes.Internal
 				switch failure {
 				case "missing-header":
@@ -2479,7 +2543,7 @@ func TestChangeIsrSnapshotErrors(t *testing.T) {
 func TestGeometryAdmissionNoMutation(t *testing.T) {
 	backends(t, func(t *testing.T, backend kv.KV) {
 		store := &countingKV{KV: backend}
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		for _, x := range []struct {
 			name string
 			v, c uint64
@@ -2507,7 +2571,7 @@ func TestGeometryAdmissionNoMutation(t *testing.T) {
 					t.Fatalf("invalid request touched backend: %+v", store)
 				}
 				entries, e := backend.List(context.Background(), prefix)
-				if e != nil || len(entries) != 0 {
+				if e != nil || len(entries) != 1 || entries[0].Key != identityModeKey() {
 					t.Fatalf("metadata changed: %v %v", entries, e)
 				}
 			})
@@ -2531,11 +2595,11 @@ func TestGeometryPlacement(t *testing.T) {
 				}
 				used := map[string]int{}
 				for _, ch := range got.Volume.Chunks {
-					if len(ch.Replicas) != int(r) || len(ch.Isr) != int(r) {
+					if len(chunkNodes(ch)) != int(r) || len(chunkISR(ch)) != int(r) {
 						t.Fatal("RF")
 					}
 					seen := map[string]bool{}
-					for _, n := range ch.Replicas {
+					for _, n := range chunkNodes(ch) {
 						if seen[n] {
 							t.Fatal("duplicate placement")
 						}
@@ -2562,7 +2626,7 @@ func TestGeometryPlacement(t *testing.T) {
 func TestCheckCreateVolumeIdentityAndStates(t *testing.T) {
 	backends(t, func(t *testing.T, backend kv.KV) {
 		store := &countingKV{KV: backend}
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		req := &metav1.CreateVolumeRequest{Id: "v", SizeBytes: 2 * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1, PreferNode: "a", FailureDomain: "node", FailureDomainPolicy: "strict"}
 		_, e := s.CreateVolume(context.Background(), req)
@@ -2622,8 +2686,7 @@ func TestCheckCreateVolumeIdentityAndStates(t *testing.T) {
 		// A supported grown current view retains its historical canonical creation size.
 		h.SizeBytes = 3 * mib
 		writeTestHeader(t, backend, h)
-		b, _ := json.Marshal(domain.Chunk{Replicas: []string{"a", "b"}, ISR: []string{"a", "b"}})
-		writeTestOps(t, backend, kv.Op{Key: chunkKey("v", 2), Value: b})
+		writeTestChunk(t, backend, "v", 2, domain.Chunk{Replicas: []string{"a", "b"}, ISR: []string{"a", "b"}, ISRVer: 1})
 		if got := check(req, 2*mib, 3*mib, codes.OK, false); got.Volume.SizeBytes != 3*mib {
 			t.Fatal("lost current grown capacity")
 		}
@@ -2668,7 +2731,12 @@ func TestCheckCreateVolumeIdentityAndStates(t *testing.T) {
 			})
 		}
 		// Missing, null, unknown and invalid new-format canonical fields cannot become legacy.
-		originalJSON, _ := json.Marshal(original)
+		writeTestHeader(t, backend, original)
+		originalEntry, _, err := backend.Get(context.Background(), volumeKey("v"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		originalJSON := originalEntry.Value
 		for _, damage := range []string{"missing", "null", "unknown", "invalid", "wrong-type"} {
 			t.Run("identity-"+damage, func(t *testing.T) {
 				var raw map[string]any
@@ -2749,7 +2817,7 @@ func TestGeometryWorstMetadataReplies(t *testing.T) {
 func TestCheckCreateVolumeRejectsMalformedDesiredBeforeRead(t *testing.T) {
 	backends(t, func(t *testing.T, backend kv.KV) {
 		store := &countingKV{KV: backend}
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		good := &metav1.CreateVolumeRequest{Id: "v", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1}
 		for name, mut := range map[string]func(*metav1.CreateVolumeRequest){
 			"id": func(r *metav1.CreateVolumeRequest) { r.Id = "../v" }, "preference": func(r *metav1.CreateVolumeRequest) { r.PreferNode = "../n" },
@@ -2803,7 +2871,7 @@ func TestGeometryUnsupportedStoredVolumesStayUnchanged(t *testing.T) {
 	backends(t, func(t *testing.T, backend kv.KV) {
 		ctx := context.Background()
 		store := &countingKV{KV: backend}
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		for _, x := range []struct {
 			name string
 			v, c uint64

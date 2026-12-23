@@ -1,9 +1,11 @@
 package csi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -103,26 +105,99 @@ func (m *Meta) GetVolume(ctx context.Context, id string) (*metav1.Volume, error)
 	r, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.GetVolumeResponse, error) {
 		return c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
 	})
+	if err != nil && status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), "paged") {
+		return m.readPagedVolume(ctx, id, 0, nil)
+	}
 	return r.GetVolume(), err
+}
+
+func (m *Meta) readPagedVolume(ctx context.Context, id string, firstEpoch uint64, lid []byte) (*metav1.Volume, error) {
+	return m.readPagedVolumePinned(ctx, id, firstEpoch, lid, 0, 0)
+}
+
+func validLegacyIncarnation(lid []byte) bool {
+	return len(lid) == 16 && canonicalBootUUID(uuidText(lid))
+}
+
+func (m *Meta) readPagedVolumePinned(ctx context.Context, id string, firstEpoch uint64, lid []byte, headerRev, gateRev int64) (*metav1.Volume, error) {
+	var (
+		header      *metav1.Volume
+		chunks      []*metav1.ChunkMeta
+		next        uint32
+		discovered  = firstEpoch
+		incarnation = lid
+		pages       int
+	)
+	if firstEpoch == 0 && len(lid) != 0 && !validLegacyIncarnation(lid) {
+		return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires a canonical nonzero legacy incarnation")
+	}
+	for {
+		pages++
+		if pages > 65536 {
+			return nil, status.Error(codes.ResourceExhausted, "paged volume assembly exceeded its page bound")
+		}
+		page, err := m.ReadIdentityVolumePage(ctx, &metav1.ReadIdentityVolumePageRequest{
+			Volume: id, FirstEpoch: discovered, NextChunk: next, Limit: 128,
+			ExpectedHeaderRevision: headerRev, ExpectedReplicaGateRevision: gateRev,
+			LegacyIncarnation: incarnation,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if page.GetHeader() == nil || page.GetHeaderRevision() == 0 || page.GetReplicaGateRevision() == 0 {
+			return nil, status.Error(codes.FailedPrecondition, "paged volume page has no committed header")
+		}
+		if header == nil {
+			header = page.GetHeader()
+			if headerRev == 0 {
+				headerRev, gateRev = page.GetHeaderRevision(), page.GetReplicaGateRevision()
+			} else if page.GetHeaderRevision() != headerRev || page.GetReplicaGateRevision() != gateRev {
+				return nil, status.Error(codes.Aborted, "paged volume page predicates changed")
+			}
+			discovered, incarnation = header.GetFirstEpoch(), header.GetLegacyIncarnation()
+			if discovered == 0 && !validLegacyIncarnation(incarnation) {
+				return nil, status.Error(codes.FailedPrecondition, "FirstEpoch 0 requires a canonical nonzero legacy incarnation")
+			}
+		} else if page.GetHeaderRevision() != headerRev || page.GetReplicaGateRevision() != gateRev ||
+			page.GetHeader().GetFirstEpoch() != discovered || !bytes.Equal(page.GetHeader().GetLegacyIncarnation(), incarnation) {
+			return nil, status.Error(codes.Aborted, "paged volume page predicates changed")
+		}
+		for _, row := range page.GetChunks() {
+			if row.GetIndex() != uint32(len(chunks)) || row.GetChunk() == nil {
+				return nil, status.Error(codes.FailedPrecondition, "paged volume page is not contiguous")
+			}
+			chunks = append(chunks, row.GetChunk())
+			if len(chunks) > 65536 {
+				return nil, status.Error(codes.ResourceExhausted, "paged volume exceeds 65536 chunks")
+			}
+		}
+		if page.GetComplete() {
+			header.Chunks = chunks
+			header.PagedLegacy = true
+			return header, nil
+		}
+		if page.GetNextChunk() <= next || page.GetNextChunk() != uint32(len(chunks)) {
+			return nil, status.Error(codes.FailedPrecondition, "paged volume next chunk does not advance")
+		}
+		next = page.GetNextChunk()
+	}
+}
+
+func (m *Meta) ReadIdentityVolumePage(ctx context.Context, r *metav1.ReadIdentityVolumePageRequest) (*metav1.ReadIdentityVolumePageResponse, error) {
+	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.ReadIdentityVolumePageResponse, error) {
+		return c.ReadIdentityVolumePage(ctx, r)
+	})
+}
+
+func (m *Meta) AttachIdentityVolume(ctx context.Context, r *metav1.AttachIdentityVolumeRequest) (*metav1.AttachIdentityVolumeResponse, error) {
+	return metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.AttachIdentityVolumeResponse, error) {
+		return c.AttachIdentityVolume(ctx, r)
+	})
 }
 
 func (m *Meta) DeleteVolume(ctx context.Context, id string) error {
 	_, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.DeleteVolumeResponse, error) {
 		return c.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: id})
-	})
-	return err
-}
-
-func (m *Meta) ListTombstones(ctx context.Context, node string) ([]*metav1.Tombstone, error) {
-	r, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.ListTombstonesResponse, error) {
-		return c.ListTombstones(ctx, &metav1.ListTombstonesRequest{Node: node})
-	})
-	return r.GetTombstones(), err
-}
-
-func (m *Meta) ConfirmDeletion(ctx context.Context, volume, node string) error {
-	_, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.ConfirmDeletionResponse, error) {
-		return c.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: volume, Node: node})
 	})
 	return err
 }

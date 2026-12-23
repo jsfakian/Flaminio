@@ -35,13 +35,13 @@ func deleteExistingInitialization(t *testing.T, b kv.KV) {
 		t.Fatal(err)
 	}
 	if found {
-		deleteAndConfirm(t, New(b, Options{}), "init", "a", "b")
+		deleteAndConfirm(t, newTestService(t, b, Options{}), "init", "a", "b")
 	}
 }
 
 func initializationFixture(t *testing.T, backend kv.KV) (*Service, *metav1.InitializationRequest) {
 	t.Helper()
-	s := New(backend, Options{TokenKey: initKey})
+	s := newTestService(t, backend, Options{TokenKey: initKey})
 	addNodes(t, s, "a", "b")
 	c, err := s.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{Id: "init", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1, UseProfile: metav1.UseProfile_USE_PROFILE_EXT4})
 	if err != nil {

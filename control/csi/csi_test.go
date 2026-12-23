@@ -3,6 +3,8 @@ package csi
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"slices"
 	"testing"
@@ -15,9 +17,28 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
 )
+
+func activateIdentity(t *testing.T, store kv.KV) {
+	t.Helper()
+	b, err := domain.EncodeIdentityMode(domain.IdentityMode{Schema: domain.ModeSchema, Mode: domain.ModeActive, Generation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := store.Txn(context.Background(), []kv.Cmp{{Key: domain.IdentityModeKey(), Rev: 0}}, []kv.Op{{Key: domain.IdentityModeKey(), Value: b}})
+	if err != nil || !applied {
+		t.Fatalf("activate identity: %v %v", applied, err)
+	}
+}
+
+func testStoreUUID(id string) string {
+	sum := sha256.Sum256([]byte("flaminio-test-store:" + id))
+	h := hex.EncodeToString(sum[:16])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
 
 // serveMeta serves `svc` on a local port and dials it. The first endpoint given to the client
 // refuses connections, so every call also exercises the move to the next instance.
@@ -43,11 +64,13 @@ func serveMeta(t *testing.T, svc metav1.MetadataServiceServer) *Meta {
 // tested in meta/service), with signed credentials and live nodes a and b.
 func metaFixture(t *testing.T) *Meta {
 	t.Helper()
-	svc := service.New(kv.NewMem(nil), service.Options{TokenKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
+	store := kv.NewMem(nil)
+	activateIdentity(t, store)
+	svc := service.New(store, service.Options{TokenKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
 	m := serveMeta(t, svc)
 	ctx := context.Background()
 	for _, n := range []string{"a", "b"} {
-		if _, err := svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411"}}); err != nil {
+		if _, err := svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411", StoreUuid: testStoreUUID(n)}}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {
@@ -115,7 +138,9 @@ func TestController(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := m.GetVolume(ctx, "pvc-local"); len(v.Chunks) != 16 || slices.ContainsFunc(v.Chunks, func(c *metav1.ChunkMeta) bool { return c.Replicas[0] != "b" }) {
+	if v, _ := m.GetVolume(ctx, "pvc-local"); len(v.Chunks) != 16 || slices.ContainsFunc(v.Chunks, func(c *metav1.ChunkMeta) bool {
+		return len(c.ReplicaRefs) == 0 || c.ReplicaRefs[0].GetNode() != "b"
+	}) {
 		t.Fatalf("chunks of pvc-local not all on b: %v", v.Chunks)
 	}
 	_, err = create("pvc-2", 1<<30, map[string]string{"replica": "2"})
@@ -195,13 +220,6 @@ func TestControllerCreateIdentityConflicts(t *testing.T) {
 	wantCode(t, "failureDomainPolicy conflict", create("pvc-id", map[string]string{"replicas": "1", "failureDomain": "zone", "failureDomainPolicy": "bestEffort"}), codes.AlreadyExists)
 	wantCode(t, "replicas conflict", create("pvc-id", map[string]string{"replicas": "2", "failureDomain": "zone"}), codes.AlreadyExists)
 }
-
-// fakeDataplane answers the Node's and the tombstone sweep's data plane: a limit of one.
-type fakeDataplane struct{}
-
-func (fakeDataplane) List(context.Context) (NodeVolumes, error) { return NodeVolumes{Limit: 1}, nil }
-
-func (fakeDataplane) Delete(context.Context, string) error { return nil }
 
 type geometryMetaFake struct {
 	metav1.UnimplementedMetadataServiceServer

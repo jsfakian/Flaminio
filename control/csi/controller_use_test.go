@@ -362,10 +362,12 @@ func serveRecorded(t *testing.T, svc metav1.MetadataServiceServer) (*Meta, *wire
 // slipped through would really create or move a volume.
 func recordedFixture(t *testing.T) (*Meta, *wireLog) {
 	t.Helper()
-	svc := service.New(kv.NewMem(nil), service.Options{TokenKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
+	store := kv.NewMem(nil)
+	activateIdentity(t, store)
+	svc := service.New(store, service.Options{TokenKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
 	ctx := context.Background()
 	for _, n := range []string{"a", "b"} {
-		if _, err := svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411"}}); err != nil {
+		if _, err := svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7411", StoreUuid: testStoreUUID(n)}}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {

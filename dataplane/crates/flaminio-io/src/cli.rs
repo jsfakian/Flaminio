@@ -19,7 +19,8 @@ use crate::volume::{Volume, VolumeLayout};
 const USAGE: &str = "\
 usage:
   flaminio-io replica --device PATH --listen ADDR [--format [--force]] [--buffered]
-      serve this disk as the remote replica of a volume (one target at a time)
+      serve this disk as the remote replica of a volume (one target at a time).
+      --format writes a new store UUID. Identity sessions bind the opened UUID.
   flaminio-io digest --device PATH --size SIZE [--chunk-size SIZE] [--volume NAME] [--epoch N]
       print a checksum of every chunk of a volume, to compare replicas offline";
 
@@ -137,6 +138,10 @@ pub fn main(cmd: &str, args: &[String]) -> Result<(), String> {
     let dev = open_device(&device, buffered)?;
     format_if_asked(&dev, &device, format, force)?;
     let store = Store::open(dev, StoreConfig::default()).map_err(|e| format!("open store: {e}"))?;
+    if store.superblock().disk_uuid.is_nil() {
+        return Err("opened store has a nil disk UUID".into());
+    }
+    eprintln!("flaminio-io: opened store {}", store.superblock().disk_uuid);
     match cmd {
         "replica" => {
             if listen.is_empty() {

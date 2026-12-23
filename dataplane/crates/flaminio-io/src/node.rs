@@ -35,7 +35,8 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --state-dir DIR      durable per-volume run marks (default /var/lib/flaminio)
       --advertise IP:PORT  replication address registered for this node (default: --listen)
       --format             format the device first (refuses an existing Flaminio disk
-                           unless --force)
+                           unless --force). Format writes a new store UUID; the new store
+                           does not inherit the old UUID's earned membership
       --force              allow --format to destroy an existing Flaminio disk
       --buffered           use the page cache instead of O_DIRECT
       --attach/--token     legacy startup flags refused; use the authorized control handshake
@@ -80,6 +81,9 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --max-volumes N      attached/starting/stopping devices, 1 to 16 (default 8). Each costs
                           depth × --io-buf per queue (64 MiB by default), virtual until touched
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
+      --enroll-operation UUID
+                           maintenance: observe the opened store for this enrollment and exit.
+                           Create, attach and replica service refuse until identity mode is ACTIVE
 
 PKI directory: io.crt and io.key (this node's data-plane identity), ca.crt (the CA bundle) and
 token.pub (the metadata service's token key). Runs in the foreground.";
@@ -118,6 +122,7 @@ pub(crate) struct NodeConfig {
     pub pipelined_commits: bool,
     pub first_fit: bool,
     pub defer_taskrun: bool,
+    pub enroll_operation: Option<[u8; 16]>,
 }
 
 fn parse(args: &[String]) -> Result<NodeConfig, String> {
@@ -152,6 +157,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         pipelined_commits: false,
         first_fit: false,
         defer_taskrun: false,
+        enroll_operation: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -206,6 +212,16 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
             "--pipelined-commits" => c.pipelined_commits = true,
             "--first-fit" => c.first_fit = true,
             "--defer-taskrun" => c.defer_taskrun = true,
+            "--enroll-operation" => {
+                let text = value()?;
+                if !flaminio_io::text::canonical_boot(&text) {
+                    return Err("--enroll-operation must be a canonical nonzero UUID".into());
+                }
+                c.enroll_operation = flaminio_io::text::parse_lid(&text);
+                if c.enroll_operation.is_none() {
+                    return Err("--enroll-operation must be a canonical nonzero UUID".into());
+                }
+            }
             "--queues" => {
                 c.queues = value()?.parse().map_err(|_| "invalid --queues")?;
                 if c.queues == 0 || c.queues > 64 {
@@ -284,9 +300,13 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         ..StoreConfig::default()
     };
     let store = Store::open(dev, config).map_err(|e| format!("open store: {e}"))?;
+    let uuid = store.superblock().disk_uuid;
+    if uuid.is_nil() {
+        return Err("opened store has a nil disk UUID".into());
+    }
     let stats = store.stats();
     eprintln!(
-        "flaminio-io: store ready, {} chunk replicas, {} of {} clusters used",
+        "flaminio-io: store ready, uuid {uuid}, {} chunk replicas, {} of {} clusters used",
         stats.chunks, stats.data_used, stats.data_clusters
     );
     let service = ReplicaService::new(store);
@@ -311,12 +331,15 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         NetConfig {
             clock: admission.domain.clone(),
             trust_domain: c.trust_domain.clone(),
+            local_node: c.node.clone(),
+            opened_store: service.store_id(),
+            store_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             server: Some(ServerSide {
                 listener,
-                tls: files.server_config().map_err(|e| e.to_string())?,
+                tls: files.identity_server_config().map_err(|e| e.to_string())?,
                 token_key,
             }),
-            client: Some(files.client_config().map_err(|e| e.to_string())?),
+            client: Some(files.identity_client_config().map_err(|e| e.to_string())?),
         },
         Arc::new(move |e| {
             let _ = net_tx.lock().expect("sink").send(Input::Net(e));
@@ -418,6 +441,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let efd = efd.clone();
             Arc::new(move || efd.signal())
         };
+        if c.enroll_operation.is_some() {
+            return observe_enrollment(&c, dev);
+        }
         let parts = build(&c, dev, wake, &admission)?;
         crate::ublk::serve_node(&c, parts, efd, admission.nonce)
     }
@@ -428,7 +454,62 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         let dev = flaminio_store::FileDevice::open(&c.device)
             .map_err(|e| format!("open {}: {e}", c.device))?;
+        if c.enroll_operation.is_some() {
+            return observe_enrollment(&c, dev);
+        }
         serve_replicas(build(&c, dev, Arc::new(|| {}), &admission)?)
+    }
+}
+
+fn observe_enrollment<D: BlockDevice>(c: &NodeConfig, dev: D) -> Result<(), String> {
+    format_if_asked(&dev, &c.device, c.format, c.force)?;
+    let store = Store::open(dev, StoreConfig::default()).map_err(|e| format!("open store: {e}"))?;
+    let uuid = store.superblock().disk_uuid;
+    if uuid.is_nil() {
+        return Err("opened store has a nil disk UUID".into());
+    }
+    let operation = c.enroll_operation.expect("checked");
+    let mut challenge = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut challenge))
+        .map_err(|e| format!("enrollment challenge: {e}"))?;
+    if challenge == [0; 32] {
+        return Err("enrollment challenge is zero".into());
+    }
+    let read = |f: &str| {
+        std::fs::read_to_string(c.pki.join(f))
+            .map_err(|e| format!("{}: {e}", c.pki.join(f).display()))
+    };
+    let answer = flaminio_metaclient::call_blocking(
+        &flaminio_metaclient::Config {
+            endpoints: c.meta.clone(),
+            cert_pem: read("io.crt")?,
+            key_pem: read("io.key")?,
+            ca_pem: read("ca.crt")?,
+            timeout: Duration::from_secs(3),
+        },
+        flaminio_metaclient::Call::ObserveEnrollmentStore(
+            flaminio_metaclient::pb::ObserveEnrollmentStoreRequest {
+                operation: operation.to_vec(),
+                node: c.node.clone(),
+                store_uuid: uuid.to_string(),
+                challenge: challenge.to_vec(),
+            },
+        ),
+    )
+    .map_err(|e| format!("observe enrollment: {e}"))?;
+    match answer {
+        flaminio_metaclient::Answer::ObserveEnrollmentStore(r) => {
+            eprintln!(
+                "flaminio-io: enrollment observation recorded for store {uuid} revision {}",
+                r.revision
+            );
+            Ok(())
+        }
+        flaminio_metaclient::Answer::Failed { code, message } => {
+            Err(format!("observe enrollment refused: {code:?}: {message}"))
+        }
+        _ => Err("observe enrollment returned an unexpected answer".into()),
     }
 }
 
@@ -479,7 +560,7 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_decode, parse};
+    use super::*;
 
     fn args(extra: &[&str]) -> Vec<String> {
         let mut a = vec![
@@ -534,6 +615,65 @@ mod tests {
         }
         for limit in ["0", "17", "18446744073709551616"] {
             assert!(parse(&args(&["--max-volumes", limit])).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a metadata service that is enrolling: make meta-interop"]
+    fn enrollment_observes_the_opened_store() {
+        let meta = std::env::var("FLAMINIO_ENROLL_INTEROP").expect("make meta-interop");
+        let certs = PathBuf::from(std::env::var("FLAMINIO_META_INTEROP_DIR").unwrap());
+        let dir = certs.join("enroll");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (from, to) in [
+            ("fl-a.crt", "io.crt"),
+            ("fl-a.key", "io.key"),
+            ("ca/ca.crt", "ca.crt"),
+        ] {
+            std::fs::copy(certs.join(from), dir.join(to)).unwrap();
+        }
+        let disk = dir.join("disk");
+        std::fs::File::create(&disk)
+            .and_then(|f| f.set_len(256 << 20))
+            .unwrap();
+        let observe = |node: &str, operation: &str, format: bool| {
+            let mut c = parse(&args(&["--enroll-operation", operation])).unwrap();
+            c.node = node.into();
+            c.meta = vec![meta.clone()];
+            c.pki = dir.clone();
+            c.device = disk.to_str().unwrap().into();
+            c.format = format;
+            let dev = flaminio_store::FileDevice::open(&disk).unwrap();
+            observe_enrollment(&c, dev)
+        };
+        let on_disk = || {
+            let dev = flaminio_store::FileDevice::open(&disk).unwrap();
+            let store = Store::open(dev, StoreConfig::default()).unwrap();
+            store.superblock().disk_uuid.to_string()
+        };
+        let recorded = || std::fs::read_to_string(certs.join("observed.uuid")).ok();
+        let operation = "05050505-0505-0505-0505-050505050505";
+
+        // Nothing is reported for a disk that holds no store.
+        let e = observe("fl-a", operation, false).unwrap_err();
+        assert!(e.contains("open store"), "{e}");
+        assert_eq!(recorded(), None);
+        observe("fl-a", operation, true).unwrap();
+        let uuid = on_disk();
+        assert_eq!(recorded(), Some(uuid.clone()));
+        // Again, without formatting: the same store.
+        std::fs::remove_file(certs.join("observed.uuid")).unwrap();
+        observe("fl-a", operation, false).unwrap();
+        assert_eq!((recorded(), on_disk()), (Some(uuid.clone()), uuid));
+        // Another node's name, or another operation, is refused and changes nothing.
+        std::fs::remove_file(certs.join("observed.uuid")).unwrap();
+        for (node, operation) in [
+            ("fl-b", operation),
+            ("fl-a", "06060606-0606-0606-0606-060606060606"),
+        ] {
+            let e = observe(node, operation, false).unwrap_err();
+            assert!(e.contains("refused"), "{e}");
+            assert_eq!(recorded(), None);
         }
     }
 

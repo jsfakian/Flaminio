@@ -13,8 +13,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extent::{Extent, ExtentSet};
-use crate::msg::{FromReplica, Request, Response, ToReplica};
-use crate::types::{Block, ChunkIdx, Epoch, Value, Version, VolumeId};
+use crate::meta::MAX_INITIAL_PER_REQUEST;
+use crate::msg::{
+    FromReplica, HelloIdentity, ReplicaGrantProof, Request, Response, SessionAssignment, ToReplica,
+};
+use crate::types::{
+    Block, BootstrapId, ChunkIdx, Epoch, OperationId, Role, SessionRef, StoreGeneration, StoreId,
+    Value, Version, VolumeId,
+};
 
 /// A durable MAX fence belongs to permanent replica deletion. No session, including one
 /// at MAX or for a newer incarnation of the name, may adopt the chunks behind it.
@@ -192,6 +198,9 @@ struct CoreVol {
     arena: RecordArena,
     records: usize,
     record_chunks: BTreeSet<ChunkIdx>,
+    /// Immutable grants of the current identity session. Empty means the legacy Hello path.
+    allowed: BTreeMap<ChunkIdx, SessionAssignment>,
+    identity: Option<SessionRef>,
     #[cfg(test)]
     work: std::cell::Cell<UncertaintyWork>,
 }
@@ -382,6 +391,20 @@ pub struct Bugs {
     pub bypass_uncertainty_budget: bool,
     /// Trust write/prune/Settle versions from a different epoch than their session.
     pub accept_foreign_epoch: bool,
+    /// Publish Ready before the matching fence is durable.
+    pub ready_before_fence: bool,
+    /// Accept a grant whose token epoch or first_epoch is stale.
+    pub bootstrap_old_token: bool,
+    /// Create or BeginResync without a matching granted role/operation.
+    pub begin_without_grant: bool,
+    /// Publish success from a cancelled or superseded BootstrapId.
+    pub accept_cancelled_grant: bool,
+    /// Clean up before a legacy session too, as if first epoch 0 told an earlier volume's copies.
+    pub legacy_zero_epoch_cleanup: bool,
+    /// Treat a different store UUID on the same node as the earned member.
+    pub identity_alias: bool,
+    /// Admit client read/write/repair while initial copies are still pending.
+    pub admit_pending_io: bool,
 }
 
 /// The protocol rules of a replica node.
@@ -500,6 +523,8 @@ impl ReplicaCore {
     pub fn invalidate_clock(&mut self) {
         for v in self.vols.values_mut() {
             v.session = None;
+            v.allowed.clear();
+            v.identity = None;
         }
     }
 
@@ -507,6 +532,8 @@ impl ReplicaCore {
     pub fn restart(&mut self) {
         for v in self.vols.values_mut() {
             v.session = None;
+            v.allowed.clear();
+            v.identity = None;
             v.filters.clear();
             while let Some(&chunk) = v.record_chunks.first() {
                 v.clear_records(chunk);
@@ -540,6 +567,50 @@ impl ReplicaCore {
         self.vols.get(&vol).map_or(0, |v| v.fenced)
     }
 
+    /// Records a durable identity fence. Bootstrap raises the store first; the core
+    /// must observe that epoch before Ready so later requests can stale a deposed target.
+    pub fn raise_fence(&mut self, vol: VolumeId, epoch: Epoch) {
+        let v = self.vols.entry(vol).or_default();
+        v.fenced = v.fenced.max(epoch);
+    }
+
+    /// Installs the immutable grants of a Ready identity session. Later Hellos replace them.
+    pub fn install_session(
+        &mut self,
+        vol: VolumeId,
+        session: SessionRef,
+        allowed: BTreeMap<ChunkIdx, SessionAssignment>,
+    ) {
+        let v = self.vols.entry(vol).or_default();
+        v.session = Some((session.epoch, session.session));
+        v.identity = Some(session);
+        v.allowed = allowed;
+        v.filters.clear();
+    }
+
+    pub fn session_identity(&self, vol: VolumeId) -> Option<SessionRef> {
+        self.vols.get(&vol).and_then(|v| v.identity)
+    }
+
+    /// Drops a Ready identity session that admission refused after install.
+    pub fn drop_session(&mut self, vol: VolumeId) {
+        if let Some(v) = self.vols.get_mut(&vol) {
+            v.session = None;
+            v.allowed.clear();
+            v.identity = None;
+        }
+    }
+
+    pub fn allowed(&self, vol: VolumeId, chunk: ChunkIdx) -> Option<SessionAssignment> {
+        self.vols
+            .get(&vol)
+            .and_then(|v| v.allowed.get(&chunk).copied())
+    }
+
+    fn identity_session(&self, vol: VolumeId) -> bool {
+        self.vols.get(&vol).is_some_and(|v| v.identity.is_some())
+    }
+
     /// Decides what to do with one request. Requests must be handled in the order they arrive
     /// on their connection, and their actions carried out in that order.
     pub fn handle<P: Clone>(&mut self, m: &ToReplica<P>) -> Action<P> {
@@ -553,11 +624,24 @@ impl ReplicaCore {
             self.bugs.bypass_uncertainty_budget,
             self.bugs.accept_foreign_epoch,
         );
+        let identity = self.identity_session(m.vol);
+        #[cfg(test)]
+        let begin_without_grant = self.bugs.begin_without_grant;
+        #[cfg(not(test))]
+        let begin_without_grant = false;
+        #[cfg(test)]
+        let admit_pending = self.bugs.admit_pending_io;
+        #[cfg(not(test))]
+        let admit_pending = false;
         let v = self.vols.entry(m.vol).or_default();
         if m.epoch < v.fenced {
             return Action::Reply(Response::Stale { fenced: v.fenced });
         }
         if let Request::Hello { .. } = m.body {
+            if identity {
+                // Identity Hellos go through Bootstrap. A raw Hello never fences or grants.
+                return Action::Drop;
+            }
             v.fenced = m.epoch;
             if v.session.is_none_or(|s| s < (m.epoch, m.session)) {
                 v.session = Some((m.epoch, m.session));
@@ -574,6 +658,46 @@ impl ReplicaCore {
         let current = current || (self.bugs.any_session && m.epoch == v.fenced);
         if !current {
             return Action::Drop;
+        }
+        if identity {
+            let chunk = match &m.body {
+                Request::Hello { .. } | Request::Heartbeat => None,
+                Request::Write { chunk, .. }
+                | Request::Read { chunk, .. }
+                | Request::BeginResync { chunk }
+                | Request::Settle { chunk, .. }
+                | Request::Copy { chunk, .. }
+                | Request::Digest { chunk, .. }
+                | Request::Mapped { chunk, .. }
+                | Request::Discard { chunk, .. } => Some(*chunk),
+            };
+            if let Some(chunk) = chunk {
+                let row = v.allowed.get(&chunk);
+                let role = row.map(|row| row.role);
+                let pending =
+                    row.is_some_and(|row| row.pending_initial_count > 0) && !admit_pending;
+                // Read as authority stays MEMBER-only. REJOIN and destinations still answer
+                // Digest/Mapped of their own bytes and take live writes during ordinary resync.
+                let own_state = role.is_some_and(|role| {
+                    role == Role::Member || role == Role::Rejoin || role.destination()
+                });
+                let allowed = match &m.body {
+                    Request::Read { .. } => role == Some(Role::Member) && !pending,
+                    Request::Digest { .. } | Request::Mapped { .. } => own_state,
+                    Request::Write { .. } | Request::Settle { .. } => own_state && !pending,
+                    Request::BeginResync { .. } => {
+                        role.is_some_and(|role| role == Role::Rejoin || role.destination())
+                            || begin_without_grant
+                    }
+                    Request::Copy { .. } | Request::Discard { .. } => {
+                        own_state || begin_without_grant
+                    }
+                    Request::Hello { .. } | Request::Heartbeat => true,
+                };
+                if !allowed {
+                    return Action::Drop;
+                }
+            }
         }
         let in_range = |chunk: &ChunkIdx, ext: &Extent| {
             v.chunks
@@ -654,6 +778,16 @@ impl ReplicaCore {
                 v.filters.insert(*chunk, ExtentSet::new());
                 Action::Reply(Response::Ok)
             }
+            // MEMBER/REJOIN never recreate a missing chunk. Destinations create only through
+            // Bootstrap; a later BeginResync on an absent destination chunk is a protocol error
+            // unless the grant check above was bypassed by the mutant.
+            Request::BeginResync { chunk } if identity => {
+                if begin_without_grant {
+                    Action::CreateChunk { chunk: *chunk }
+                } else {
+                    Action::Drop
+                }
+            }
             // The target resyncs only replicas that the metadata service places here.
             Request::BeginResync { chunk } => Action::CreateChunk { chunk: *chunk },
             Request::Copy { chunk, ext, data } if in_range(chunk, ext) => {
@@ -678,6 +812,659 @@ impl ReplicaCore {
             // error by the target. Dropping it makes the target's request time out.
             _ => Action::Drop,
         }
+    }
+}
+
+/// Bootstrap states for remote and synthetic local Hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapState {
+    Absent,
+    Authorizing,
+    Cleaning,
+    Fencing,
+    Creating,
+    ConfirmingInitial,
+    Ready,
+    Cancelled,
+}
+
+/// Store and metadata actions emitted by [`Bootstrap`]. Each carries the attempt identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapAction {
+    OpenGrant {
+        id: BootstrapId,
+        session: SessionRef,
+        hello: HelloIdentity,
+    },
+    ReadGrantPage {
+        id: BootstrapId,
+        grant: [u8; 32],
+        cursor: u32,
+    },
+    FinishGrant {
+        id: BootstrapId,
+        grant: [u8; 32],
+        digest: [u8; 32],
+    },
+    DeleteEarlierIncarnation {
+        id: BootstrapId,
+        session: SessionRef,
+        action: u64,
+        first_epoch: Epoch,
+    },
+    PersistFence {
+        id: BootstrapId,
+        session: SessionRef,
+        action: u64,
+        first_epoch: Epoch,
+        epoch: Epoch,
+    },
+    CreateAuthorizedChunk {
+        id: BootstrapId,
+        session: SessionRef,
+        action: u64,
+        chunk: ChunkIdx,
+        role: Role,
+        operation: OperationId,
+    },
+    CompleteInitialReplicas {
+        id: BootstrapId,
+        session: SessionRef,
+        action: u64,
+        grant: [u8; 32],
+        operation: OperationId,
+        rows: Vec<(ChunkIdx, u64)>,
+    },
+    FencedIdentity {
+        id: BootstrapId,
+        session: SessionRef,
+        allowed: Vec<SessionAssignment>,
+    },
+    CancelGrant {
+        id: BootstrapId,
+        grant: [u8; 32],
+    },
+    Refused {
+        id: BootstrapId,
+        reason: &'static str,
+    },
+}
+
+/// One grant page delivered to [`Bootstrap::grant_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantPage {
+    pub grant: [u8; 32],
+    pub cursor: u32,
+    pub rows: Vec<SessionAssignment>,
+    pub next: u32,
+    pub complete: bool,
+    pub digest: [u8; 32],
+}
+
+/// Sans-I/O Hello authorization, cleanup, fence and create machine.
+#[derive(Debug, Clone)]
+pub struct Bootstrap {
+    state: BootstrapState,
+    id: Option<BootstrapId>,
+    session: Option<SessionRef>,
+    hello: Option<HelloIdentity>,
+    grant: [u8; 32],
+    digest: [u8; 32],
+    cursor: u32,
+    rows: Vec<SessionAssignment>,
+    last_page: Option<(u32, Vec<SessionAssignment>, u32, bool)>,
+    next_action: u64,
+    pending_action: Option<u64>,
+    created: BTreeSet<ChunkIdx>,
+    /// INITIAL rows already sent for completion, in the order of `rows`.
+    completing: usize,
+    durable_fence: Epoch,
+    opened_store: StoreId,
+    opened_generation: StoreGeneration,
+    held: BTreeSet<ChunkIdx>,
+    #[cfg(test)]
+    pub bugs: Bugs,
+}
+
+impl Default for Bootstrap {
+    fn default() -> Self {
+        Self::new([0; 16], 0)
+    }
+}
+
+impl Bootstrap {
+    pub fn new(opened_store: StoreId, opened_generation: StoreGeneration) -> Self {
+        Self {
+            state: BootstrapState::Absent,
+            id: None,
+            session: None,
+            hello: None,
+            grant: [0; 32],
+            digest: [0; 32],
+            cursor: 0,
+            rows: Vec::new(),
+            last_page: None,
+            next_action: 1,
+            pending_action: None,
+            created: BTreeSet::new(),
+            completing: 0,
+            durable_fence: 0,
+            opened_store,
+            opened_generation,
+            held: BTreeSet::new(),
+            #[cfg(test)]
+            bugs: Bugs::default(),
+        }
+    }
+
+    pub fn state(&self) -> BootstrapState {
+        self.state
+    }
+
+    pub fn session(&self) -> Option<SessionRef> {
+        self.session
+    }
+
+    pub fn durable_fence(&self) -> Epoch {
+        self.durable_fence
+    }
+
+    pub fn set_opened(&mut self, store: StoreId, generation: StoreGeneration) {
+        self.opened_store = store;
+        self.opened_generation = generation;
+    }
+
+    pub fn set_held(&mut self, held: BTreeSet<ChunkIdx>) {
+        self.held = held;
+    }
+
+    pub fn set_durable_fence(&mut self, epoch: Epoch) {
+        self.durable_fence = self.durable_fence.max(epoch);
+    }
+
+    fn action_id(&mut self) -> u64 {
+        let id = self.next_action;
+        self.next_action = self.next_action.saturating_add(1);
+        self.pending_action = Some(id);
+        id
+    }
+
+    fn refuse(&mut self, id: BootstrapId, reason: &'static str) -> Vec<BootstrapAction> {
+        self.state = BootstrapState::Cancelled;
+        vec![BootstrapAction::Refused { id, reason }]
+    }
+
+    fn matching(&self, id: BootstrapId) -> bool {
+        self.id == Some(id)
+            && !matches!(
+                self.state,
+                BootstrapState::Absent | BootstrapState::Cancelled
+            )
+    }
+
+    /// Validates identity and starts authorization. Never activates on TLS/token alone.
+    pub fn hello_accepted(&mut self, hello: HelloIdentity) -> Vec<BootstrapAction> {
+        let id = hello.id;
+        if hello.expected.store == [0; 16]
+            || hello.generation == 0
+            || hello.epoch == 0
+            || hello.session == 0
+            || hello.chunks.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return self.refuse(id, "identity");
+        }
+        if !hello.profile.supported() {
+            return self.refuse(id, "unsupported_profile");
+        }
+        if hello.profile.legacy() {
+            if hello.first_epoch != 0 || hello.legacy_incarnation == [0; 16] {
+                return self.refuse(id, "legacy_incarnation");
+            }
+        } else if hello.first_epoch == 0 || hello.legacy_incarnation != [0; 16] {
+            return self.refuse(id, "first_epoch");
+        }
+        #[cfg(test)]
+        let alias = self.bugs.identity_alias;
+        #[cfg(not(test))]
+        let alias = false;
+        if (hello.expected.store != self.opened_store || hello.generation != self.opened_generation)
+            && !alias
+        {
+            return self.refuse(id, "store");
+        }
+        #[cfg(test)]
+        let old_token = self.bugs.bootstrap_old_token;
+        #[cfg(not(test))]
+        let old_token = false;
+        if !old_token
+            && (hello.token_epoch != hello.epoch || hello.token_first_epoch != hello.first_epoch)
+        {
+            return self.refuse(id, "token");
+        }
+        if self.durable_fence > hello.epoch {
+            return self.refuse(id, "stale");
+        }
+        if let (Some(current), Some(session)) = (self.id, self.session)
+            && current != id
+            && (session.epoch, session.session) >= (hello.epoch, hello.session)
+            && !matches!(
+                self.state,
+                BootstrapState::Cancelled | BootstrapState::Absent
+            )
+        {
+            return self.refuse(id, "superseded");
+        }
+        let mut out = Vec::new();
+        if self.id.is_some() && self.id != Some(id) {
+            out.extend(self.cancel(self.id.expect("current attempt"), "superseded"));
+        }
+        let session = SessionRef {
+            store: hello.expected.store,
+            store_generation: hello.generation,
+            first_epoch: hello.first_epoch,
+            legacy_incarnation: hello.legacy_incarnation,
+            epoch: hello.epoch,
+            session: hello.session,
+            bootstrap: id,
+        };
+        self.state = BootstrapState::Authorizing;
+        self.id = Some(id);
+        self.session = Some(session);
+        self.hello = Some(hello.clone());
+        self.grant = [0; 32];
+        self.digest = [0; 32];
+        self.cursor = 0;
+        self.rows.clear();
+        self.last_page = None;
+        self.created.clear();
+        self.completing = 0;
+        self.pending_action = None;
+        out.push(BootstrapAction::OpenGrant { id, session, hello });
+        out
+    }
+
+    pub fn grant_opened(
+        &mut self,
+        id: BootstrapId,
+        grant: [u8; 32],
+        digest: [u8; 32],
+        cursor: u32,
+    ) -> Vec<BootstrapAction> {
+        if !self.matching(id) || self.state != BootstrapState::Authorizing {
+            return self.late(id);
+        }
+        if grant == [0; 32] {
+            return self.refuse(id, "grant");
+        }
+        self.grant = grant;
+        self.digest = digest;
+        self.cursor = cursor;
+        vec![BootstrapAction::ReadGrantPage { id, grant, cursor }]
+    }
+
+    pub fn grant_page(&mut self, id: BootstrapId, page: GrantPage) -> Vec<BootstrapAction> {
+        let GrantPage {
+            grant,
+            cursor,
+            rows,
+            next,
+            complete,
+            digest,
+        } = page;
+        if !self.matching(id) || self.state != BootstrapState::Authorizing {
+            return self.late(id);
+        }
+        if grant != self.grant || digest != self.digest {
+            return self.refuse(id, "grant_mismatch");
+        }
+        if let Some((prev, cached, cached_next, cached_complete)) = &self.last_page
+            && *prev == cursor
+        {
+            if cached != &rows || *cached_next != next || *cached_complete != complete {
+                return self.refuse(id, "page_mismatch");
+            }
+            return if *cached_complete {
+                vec![BootstrapAction::FinishGrant {
+                    id,
+                    grant,
+                    digest: self.digest,
+                }]
+            } else {
+                vec![BootstrapAction::ReadGrantPage {
+                    id,
+                    grant,
+                    cursor: *cached_next,
+                }]
+            };
+        }
+        if cursor != self.cursor {
+            return self.refuse(id, "cursor");
+        }
+        let Some(hello) = &self.hello else {
+            return self.refuse(id, "hello");
+        };
+        for row in &rows {
+            if !hello.chunks.contains(&row.chunk)
+                || row.role == Role::Unspecified
+                || row.ref_ != hello.expected
+                || self.rows.iter().any(|seen| seen.chunk == row.chunk)
+            {
+                return self.refuse(id, "row");
+            }
+            if matches!(row.role, Role::Member | Role::Rejoin) && row.operation != [0; 16] {
+                return self.refuse(id, "operation");
+            }
+            if row.role.creates_empty() && row.operation == [0; 16] {
+                return self.refuse(id, "operation");
+            }
+            if hello.profile.legacy() && row.role == Role::Initial {
+                return self.refuse(id, "legacy_initial");
+            }
+            self.rows.push(*row);
+        }
+        self.last_page = Some((cursor, rows, next, complete));
+        self.cursor = next;
+        if complete {
+            vec![BootstrapAction::FinishGrant {
+                id,
+                grant,
+                digest: self.digest,
+            }]
+        } else {
+            vec![BootstrapAction::ReadGrantPage {
+                id,
+                grant,
+                cursor: next,
+            }]
+        }
+    }
+
+    pub fn grant_finished(
+        &mut self,
+        id: BootstrapId,
+        proof: ReplicaGrantProof,
+        local_fence: Epoch,
+    ) -> Vec<BootstrapAction> {
+        #[cfg(test)]
+        let cancelled_ok = self.bugs.accept_cancelled_grant;
+        #[cfg(not(test))]
+        let cancelled_ok = false;
+        if (!self.matching(id) || self.state != BootstrapState::Authorizing) && !cancelled_ok {
+            return self.late(id);
+        }
+        let Some(hello) = self.hello.clone() else {
+            return self.refuse(id, "hello");
+        };
+        let Some(session) = self.session else {
+            return self.refuse(id, "session");
+        };
+        if proof.grant != self.grant
+            || proof.request_digest != self.digest
+            || proof.store_generation != hello.generation
+            || proof.profile != hello.profile
+            || proof.legacy_incarnation != hello.legacy_incarnation
+            || proof.floor_epoch != hello.epoch
+        {
+            return self.refuse(id, "proof");
+        }
+        if self.rows.len() != hello.chunks.len()
+            || hello
+                .chunks
+                .iter()
+                .any(|chunk| !self.rows.iter().any(|row| row.chunk == *chunk))
+        {
+            return self.refuse(id, "incomplete");
+        }
+        if local_fence > hello.epoch || self.durable_fence > hello.epoch {
+            return self.refuse(id, "fence");
+        }
+        self.durable_fence = self.durable_fence.max(local_fence);
+        #[cfg(test)]
+        if self.bugs.ready_before_fence {
+            self.state = BootstrapState::Ready;
+            return vec![BootstrapAction::FencedIdentity {
+                id,
+                session,
+                allowed: self.rows.clone(),
+            }];
+        }
+        #[cfg(test)]
+        let clean_up = self.bugs.legacy_zero_epoch_cleanup;
+        #[cfg(not(test))]
+        let clean_up = false;
+        if hello.profile.legacy() && !clean_up {
+            self.state = BootstrapState::Fencing;
+            let action = self.action_id();
+            return vec![BootstrapAction::PersistFence {
+                id,
+                session,
+                action,
+                first_epoch: hello.first_epoch,
+                epoch: hello.epoch,
+            }];
+        }
+        self.state = BootstrapState::Cleaning;
+        let action = self.action_id();
+        vec![BootstrapAction::DeleteEarlierIncarnation {
+            id,
+            session,
+            action,
+            first_epoch: hello.first_epoch,
+        }]
+    }
+
+    pub fn cleanup_done(&mut self, id: BootstrapId, action: u64, ok: bool) -> Vec<BootstrapAction> {
+        if !self.matching(id) || self.state != BootstrapState::Cleaning {
+            return self.late(id);
+        }
+        if self.pending_action != Some(action) {
+            return self.late(id);
+        }
+        if !ok {
+            return self.refuse(id, "cleanup");
+        }
+        let Some(hello) = self.hello.clone() else {
+            return self.refuse(id, "hello");
+        };
+        let Some(session) = self.session else {
+            return self.refuse(id, "session");
+        };
+        self.state = BootstrapState::Fencing;
+        let action = self.action_id();
+        vec![BootstrapAction::PersistFence {
+            id,
+            session,
+            action,
+            first_epoch: hello.first_epoch,
+            epoch: hello.epoch,
+        }]
+    }
+
+    pub fn fence_durable(
+        &mut self,
+        id: BootstrapId,
+        action: u64,
+        epoch: Epoch,
+        session: SessionRef,
+    ) -> Vec<BootstrapAction> {
+        #[cfg(test)]
+        let ready_early = self.bugs.ready_before_fence;
+        #[cfg(not(test))]
+        let ready_early = false;
+        if !self.matching(id) || (self.state != BootstrapState::Fencing && !ready_early) {
+            return self.late(id);
+        }
+        if self.pending_action != Some(action) && !ready_early {
+            return self.late(id);
+        }
+        if self.session != Some(session) || epoch != session.epoch {
+            return self.refuse(id, "fence_identity");
+        }
+        self.durable_fence = self.durable_fence.max(epoch);
+        self.state = BootstrapState::Creating;
+        self.emit_creates(id)
+    }
+
+    fn emit_creates(&mut self, id: BootstrapId) -> Vec<BootstrapAction> {
+        let Some(session) = self.session else {
+            return self.refuse(id, "session");
+        };
+        for row in &self.rows {
+            if matches!(row.role, Role::Member | Role::Rejoin) && !self.held.contains(&row.chunk) {
+                return self.refuse(id, "missing_member");
+            }
+        }
+        if let Some(row) = self
+            .rows
+            .iter()
+            .find(|row| row.role.creates_empty() && !self.held.contains(&row.chunk))
+            .copied()
+        {
+            let action = self.action_id();
+            return vec![BootstrapAction::CreateAuthorizedChunk {
+                id,
+                session,
+                action,
+                chunk: row.chunk,
+                role: row.role,
+                operation: row.operation,
+            }];
+        }
+        self.after_creates(id)
+    }
+
+    pub fn chunk_durable(
+        &mut self,
+        id: BootstrapId,
+        action: u64,
+        chunk: ChunkIdx,
+        role: Role,
+        operation: OperationId,
+        session: SessionRef,
+    ) -> Vec<BootstrapAction> {
+        if !self.matching(id) || self.state != BootstrapState::Creating {
+            return self.late(id);
+        }
+        if self.pending_action != Some(action) || self.session != Some(session) {
+            return self.late(id);
+        }
+        let Some(row) = self.rows.iter().find(|row| row.chunk == chunk) else {
+            return self.refuse(id, "ungranted_create");
+        };
+        if row.role != role || row.operation != operation {
+            return self.refuse(id, "create_role");
+        }
+        self.held.insert(chunk);
+        self.created.insert(chunk);
+        self.emit_creates(id)
+    }
+
+    fn after_creates(&mut self, id: BootstrapId) -> Vec<BootstrapAction> {
+        let Some(session) = self.session else {
+            return self.refuse(id, "session");
+        };
+        if let Some(action) = self.complete_initial(id, session) {
+            self.state = BootstrapState::ConfirmingInitial;
+            return vec![action];
+        }
+        self.state = BootstrapState::Ready;
+        vec![BootstrapAction::FencedIdentity {
+            id,
+            session,
+            allowed: self.rows.clone(),
+        }]
+    }
+
+    /// The next batch of INITIAL rows to complete, none when all were sent.
+    fn complete_initial(
+        &mut self,
+        id: BootstrapId,
+        session: SessionRef,
+    ) -> Option<BootstrapAction> {
+        let batch: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.role == Role::Initial)
+            .skip(self.completing)
+            .take(MAX_INITIAL_PER_REQUEST)
+            .copied()
+            .collect();
+        let operation = batch.first()?.operation;
+        self.completing += batch.len();
+        Some(BootstrapAction::CompleteInitialReplicas {
+            id,
+            session,
+            action: self.action_id(),
+            grant: self.grant,
+            operation,
+            rows: batch
+                .iter()
+                .map(|row| (row.chunk, row.chunk_version))
+                .collect(),
+        })
+    }
+
+    pub fn initial_completed(
+        &mut self,
+        id: BootstrapId,
+        action: u64,
+        ok: bool,
+    ) -> Vec<BootstrapAction> {
+        if !self.matching(id) || self.state != BootstrapState::ConfirmingInitial {
+            return self.late(id);
+        }
+        if self.pending_action != Some(action) {
+            return self.late(id);
+        }
+        if !ok {
+            return self.refuse(id, "initial_complete");
+        }
+        if let Some(session) = self.session
+            && let Some(action) = self.complete_initial(id, session)
+        {
+            return vec![action];
+        }
+        // INITIAL never becomes MEMBER in place. A new Hello must acquire earned membership.
+        self.state = BootstrapState::Cancelled;
+        vec![BootstrapAction::Refused {
+            id,
+            reason: "initial_complete_reopen",
+        }]
+    }
+
+    pub fn cancel(&mut self, id: BootstrapId, _reason: &'static str) -> Vec<BootstrapAction> {
+        if self.id != Some(id) {
+            return Vec::new();
+        }
+        let grant = self.grant;
+        self.state = BootstrapState::Cancelled;
+        self.pending_action = None;
+        self.rows.clear();
+        if grant == [0; 32] {
+            Vec::new()
+        } else {
+            vec![BootstrapAction::CancelGrant { id, grant }]
+        }
+    }
+
+    fn late(&mut self, id: BootstrapId) -> Vec<BootstrapAction> {
+        #[cfg(test)]
+        if self.bugs.accept_cancelled_grant
+            && let Some(session) = self.session
+        {
+            self.state = BootstrapState::Ready;
+            return vec![BootstrapAction::FencedIdentity {
+                id,
+                session,
+                allowed: self.rows.clone(),
+            }];
+        }
+        let _ = id;
+        Vec::new()
+    }
+
+    pub fn allowed(&self) -> &[SessionAssignment] {
+        &self.rows
     }
 }
 
@@ -1854,6 +2641,288 @@ mod tests {
                 report,
                 "a new session/fence is not write-completion evidence"
             );
+        }
+    }
+
+    fn identity_hello() -> crate::msg::HelloIdentity {
+        crate::msg::HelloIdentity {
+            id: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+            peer: crate::types::ReplicaRef::new(0, [1; 16]),
+            expected: crate::types::ReplicaRef::new(1, [2; 16]),
+            generation: 1,
+            first_epoch: 1,
+            epoch: 4,
+            session: 1,
+            profile: crate::types::Profile::Ordinary,
+            legacy_incarnation: [0; 16],
+            chunks: vec![0],
+            token_epoch: 4,
+            token_first_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn grant_finished_refuses_a_mismatched_floor_epoch() {
+        let mut boot = Bootstrap::new([2; 16], 1);
+        let hello = identity_hello();
+        let actions = boot.hello_accepted(hello.clone());
+        let BootstrapAction::OpenGrant { .. } = actions[0] else {
+            panic!("{actions:?}");
+        };
+        let grant = [3; 32];
+        let digest = [4; 32];
+        let _ = boot.grant_opened(hello.id, grant, digest, 0);
+        let _ = boot.grant_page(
+            hello.id,
+            GrantPage {
+                grant,
+                cursor: 0,
+                rows: vec![crate::msg::SessionAssignment {
+                    chunk: 0,
+                    role: crate::types::Role::Member,
+                    ref_: hello.expected,
+                    operation: [0; 16],
+                    chunk_version: 1,
+                    snapshot_generation: 0,
+                    root_set_digest: [0; 32],
+                    pending_initial_count: 0,
+                }],
+                next: 1,
+                complete: true,
+                digest,
+            },
+        );
+        let refused = boot.grant_finished(
+            hello.id,
+            crate::msg::ReplicaGrantProof {
+                grant,
+                request_digest: digest,
+                floor_epoch: hello.epoch + 1,
+                store_generation: 1,
+                snapshot_revision: 1,
+                replica_gate: 1,
+                profile: hello.profile,
+                legacy_incarnation: [0; 16],
+            },
+            0,
+        );
+        assert!(refused.iter().any(|a| matches!(
+            a,
+            BootstrapAction::Refused {
+                reason: "proof",
+                ..
+            }
+        )));
+    }
+
+    /// Initial copies are completed in requests the service accepts, and the session is refused
+    /// for a new Hello only after the last one.
+    #[test]
+    fn initial_copies_are_completed_in_batches() {
+        const CHUNKS: u32 = 70;
+        for fail_at in [None, Some(1)] {
+            let mut boot = Bootstrap::new([2; 16], 1);
+            let mut hello = identity_hello();
+            hello.chunks = (0..CHUNKS).collect();
+            boot.hello_accepted(hello.clone());
+            let (grant, digest) = ([3; 32], [4; 32]);
+            boot.grant_opened(hello.id, grant, digest, 0);
+            let rows = (0..CHUNKS)
+                .map(|chunk| crate::msg::SessionAssignment {
+                    chunk,
+                    role: crate::types::Role::Initial,
+                    ref_: hello.expected,
+                    operation: [7; 16],
+                    chunk_version: u64::from(chunk) + 1,
+                    snapshot_generation: 0,
+                    root_set_digest: [0; 32],
+                    pending_initial_count: 1,
+                })
+                .collect();
+            boot.grant_page(
+                hello.id,
+                GrantPage {
+                    grant,
+                    cursor: 0,
+                    rows,
+                    next: CHUNKS,
+                    complete: true,
+                    digest,
+                },
+            );
+            let mut actions = boot.grant_finished(
+                hello.id,
+                crate::msg::ReplicaGrantProof {
+                    grant,
+                    request_digest: digest,
+                    floor_epoch: hello.epoch,
+                    store_generation: 1,
+                    snapshot_revision: 1,
+                    replica_gate: 1,
+                    profile: hello.profile,
+                    legacy_incarnation: [0; 16],
+                },
+                0,
+            );
+            let mut batches = Vec::new();
+            let refused = loop {
+                assert_eq!(actions.len(), 1, "{actions:?}");
+                actions = match actions.pop().unwrap() {
+                    BootstrapAction::DeleteEarlierIncarnation { id, action, .. } => {
+                        boot.cleanup_done(id, action, true)
+                    }
+                    BootstrapAction::PersistFence {
+                        id,
+                        action,
+                        epoch,
+                        session,
+                        ..
+                    } => boot.fence_durable(id, action, epoch, session),
+                    BootstrapAction::CreateAuthorizedChunk {
+                        id,
+                        session,
+                        action,
+                        chunk,
+                        role,
+                        operation,
+                    } => {
+                        assert!(batches.is_empty(), "completed before every copy exists");
+                        boot.chunk_durable(id, action, chunk, role, operation, session)
+                    }
+                    BootstrapAction::CompleteInitialReplicas {
+                        id, action, rows, ..
+                    } => {
+                        let ok = fail_at != Some(batches.len());
+                        batches.push(rows);
+                        boot.initial_completed(id, action, ok)
+                    }
+                    BootstrapAction::Refused { reason, .. } => break reason,
+                    other => panic!("{other:?}"),
+                };
+            };
+            let all: Vec<_> = (0..CHUNKS).map(|c| (c, u64::from(c) + 1)).collect();
+            if fail_at.is_some() {
+                assert_eq!(refused, "initial_complete");
+                assert_eq!(batches.concat(), all[..64]);
+            } else {
+                assert_eq!(refused, "initial_complete_reopen");
+                assert_eq!(batches.concat(), all);
+            }
+            assert!(batches.iter().all(|b| b.len() <= MAX_INITIAL_PER_REQUEST));
+        }
+    }
+
+    #[test]
+    fn grant_page_retry_must_match_next_and_complete() {
+        let mut boot = Bootstrap::new([2; 16], 1);
+        let hello = identity_hello();
+        let _ = boot.hello_accepted(hello.clone());
+        let grant = [3; 32];
+        let digest = [4; 32];
+        let _ = boot.grant_opened(hello.id, grant, digest, 0);
+        let row = crate::msg::SessionAssignment {
+            chunk: 0,
+            role: crate::types::Role::Member,
+            ref_: hello.expected,
+            operation: [0; 16],
+            chunk_version: 1,
+            snapshot_generation: 0,
+            root_set_digest: [0; 32],
+            pending_initial_count: 0,
+        };
+        let _ = boot.grant_page(
+            hello.id,
+            GrantPage {
+                grant,
+                cursor: 0,
+                rows: vec![row],
+                next: 1,
+                complete: false,
+                digest,
+            },
+        );
+        let refused = boot.grant_page(
+            hello.id,
+            GrantPage {
+                grant,
+                cursor: 0,
+                rows: vec![row],
+                next: 1,
+                complete: true,
+                digest,
+            },
+        );
+        assert!(refused.iter().any(|a| matches!(
+            a,
+            BootstrapAction::Refused {
+                reason: "page_mismatch",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn pending_initial_refuses_member_read_and_write() {
+        let mut core = ReplicaCore::default();
+        core.add_chunk(1, 0, 8).unwrap();
+        let session = crate::types::SessionRef {
+            store: [2; 16],
+            store_generation: 1,
+            first_epoch: 1,
+            legacy_incarnation: [0; 16],
+            epoch: 4,
+            session: 1,
+            bootstrap: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+        };
+        core.raise_fence(1, 4);
+        core.install_session(
+            1,
+            session,
+            [(
+                0,
+                crate::msg::SessionAssignment {
+                    chunk: 0,
+                    role: crate::types::Role::Member,
+                    ref_: crate::types::ReplicaRef::new(1, [2; 16]),
+                    operation: [0; 16],
+                    chunk_version: 1,
+                    snapshot_generation: 0,
+                    root_set_digest: [0; 32],
+                    pending_initial_count: 1,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let requests = || {
+            let ext = Extent::new(0, 1);
+            let version = Version { epoch: 4, seq: 1 };
+            [
+                Request::Read { chunk: 0, ext },
+                Request::Write {
+                    chunk: 0,
+                    ext,
+                    data: vec![1],
+                    version,
+                    prune: None,
+                },
+            ]
+        };
+        for request in requests() {
+            assert!(matches!(core.handle(&msg(4, 1, request)), Action::Drop));
+        }
+        // The barrier is what refused them: without it both are served.
+        core.bugs.admit_pending_io = true;
+        for request in requests() {
+            assert!(!matches!(core.handle(&msg(4, 1, request)), Action::Drop));
         }
     }
 }

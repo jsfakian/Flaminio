@@ -74,18 +74,50 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 		// it is the target.
 		r := req.(*metav1.AttachRequest)
 		allowed = admin || (r.GetOnlyIfTarget() && id.Node == r.GetNode() && id.Component == "agent")
+	case "AttachIdentityVolume":
+		r := req.(*metav1.AttachIdentityVolumeRequest)
+		allowed = admin || (r.GetOnlyIfTarget() && id.Node == r.GetNode() && id.Component == "agent")
 	case "RegisterNode":
 		allowed = admin || isNode(req.(*metav1.RegisterNodeRequest).GetNode().GetId())
 	case "NodeHeartbeat":
-		allowed = admin || isNode(req.(*metav1.NodeHeartbeatRequest).GetNode())
+		r := req.(*metav1.NodeHeartbeatRequest)
+		allowed = admin || (id.Component == "io" && id.Node != "" && id.Node == r.GetNode())
 	case "ListTombstones":
-		allowed = admin || (id.Component == "agent" && id.Node == req.(*metav1.ListTombstonesRequest).GetNode())
+		r := req.(*metav1.ListTombstonesRequest)
+		node := r.GetNode()
+		if r.GetRef() != nil {
+			node = r.GetRef().GetNode()
+		}
+		allowed = admin || (id.Component == "io" && id.Node == node)
 	case "ConfirmDeletion":
-		allowed = admin || (id.Component == "agent" && id.Node == req.(*metav1.ConfirmDeletionRequest).GetNode())
-	case "GetVolume", "ListNodes", "ListVolumes":
+		r := req.(*metav1.ConfirmDeletionRequest)
+		node := r.GetNode()
+		if r.GetRef() != nil {
+			node = r.GetRef().GetNode()
+		}
+		allowed = admin || (id.Component == "io" && id.Node == node)
+	case "ListReleases":
+		allowed = admin || (id.Node != "" && id.Component == "io" && id.Node == req.(*metav1.ListReleasesRequest).GetRef().GetNode())
+	case "ConfirmRelease":
+		allowed = id.Node != "" && id.Component == "io" && id.Node == req.(*metav1.ConfirmReleaseRequest).GetRef().GetNode()
+	case "GetVolume", "ListNodes", "ListVolumes", "ReadIdentityVolumePage":
 		allowed = true
-	case "ChangeIsr":
+	case "ChangeIsr", "ReplaceReplicaStore":
 		allowed = id.Node != "" && id.Component == "io"
+	case "CompleteInitialReplicas", "OpenReplicaGrant", "ReadReplicaGrantPage", "FinishReplicaGrant", "CancelReplicaGrant", "ObserveEnrollmentStore":
+		allowed = id.Node != "" && id.Component == "io"
+		if method == "OpenReplicaGrant" {
+			allowed = allowed && id.Node == req.(*metav1.OpenReplicaGrantRequest).GetNode()
+		}
+		if method == "CompleteInitialReplicas" {
+			ref := req.(*metav1.CompleteInitialReplicasRequest).GetRef()
+			allowed = allowed && ref != nil && id.Node == ref.GetNode()
+		}
+		if method == "ObserveEnrollmentStore" {
+			allowed = allowed && id.Node == req.(*metav1.ObserveEnrollmentStoreRequest).GetNode()
+		}
+	case "BeginStoreEnrollment", "InventoryStores", "EnrollStores", "GetEnrollmentItem", "CorrectStoreEnrollment", "VerifyStoreEnrollment", "ActivateStoreIdentity", "GetStoreEnrollment":
+		allowed = admin
 	}
 	if !allowed {
 		return nil, status.Errorf(codes.PermissionDenied, "%s may not call %s", id, method)

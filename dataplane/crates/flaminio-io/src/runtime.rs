@@ -268,6 +268,7 @@ impl Runtime {
             || !entry.live.load(Ordering::SeqCst)
             || !proof.matches_target(volume, &entry.proof.claims().node, entry.proof.claims().epoch)
             || proof.claims().first_epoch != entry.proof.claims().first_epoch
+            || proof.claims().legacy_incarnation != entry.proof.claims().legacy_incarnation
             // Reserved recovery can reissue credentials for this same operation lifetime.
             || (authority.operation().is_none() && entry.proof.capability() != proof.capability())
         {
@@ -307,11 +308,17 @@ impl Runtime {
         let claims = proof.claims();
         if claims.volume != volume
             || claims.node != self.node_name
-            || claims.first_epoch == 0
             || !authority.matches_proof(&proof)
+            || (claims.first_epoch == 0 && claims.legacy_incarnation == [0; 16])
+            || (claims.first_epoch != 0 && claims.legacy_incarnation != [0; 16])
         {
             return Err(format!(
                 "{volume}: handoff volume, node or FirstEpoch mismatch"
+            ));
+        }
+        if authority.purpose() == Purpose::Initialization && claims.first_epoch == 0 {
+            return Err(format!(
+                "{volume}: FirstEpoch 0 cannot start a fresh filesystem initialization"
             ));
         }
         let mut registry = self.registry.lock().expect("registry");
@@ -506,8 +513,27 @@ impl Runtime {
                 "error: {volume}: private initialization requires exact operation status"
             );
         }
+        if entry.proof.claims().first_epoch == 0 {
+            return format!("error: {volume}: FirstEpoch 0 requires device-info-v2");
+        }
         let data = entry.data.lock().expect("entry");
         match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    pub(crate) fn device_info_v2(&self, volume: &str) -> String {
+        let r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume) else {
+            return "ok none".into();
+        };
+        if entry.authority.purpose() == Purpose::Initialization {
+            return format!(
+                "error: {volume}: private initialization requires exact operation status"
+            );
+        }
+        let data = entry.data.lock().expect("entry");
+        match self.identity_fields_v2(entry, &data) {
             Ok(fields) => format!("ok {fields}"),
             Err(error) => format!("error: {error}"),
         }
@@ -532,12 +558,40 @@ impl Runtime {
         if entry.authority.operation() != Some(operation) || entry.authority.purpose() != purpose {
             return format!("error: {volume}: stale attachment operation or purpose");
         }
+        if purpose == Purpose::Normal && entry.proof.claims().first_epoch == 0 {
+            return format!("error: {volume}: FirstEpoch 0 requires attachment-status-v2");
+        }
         let data = entry.data.lock().expect("entry");
         let epoch = entry.proof.claims().epoch;
         if data.state == State::Starting {
             return format!("ok starting {operation} {epoch}");
         }
         match self.identity_fields(entry, &data) {
+            Ok(fields) => format!("ok bound {operation} {epoch} {fields}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    pub(crate) fn operation_status_v2(&self, volume: &str, operation: &str) -> String {
+        if !crate::epochs::valid_volume(volume)
+            || !flaminio_repl::initialization::valid_operation(operation)
+        {
+            return "error: invalid attachment operation".into();
+        }
+        let r = self.registry.lock().expect("registry");
+        let Some(entry) = r.entries.get(volume) else {
+            return "ok none".into();
+        };
+        if entry.authority.operation() != Some(operation)
+            || entry.authority.purpose() != Purpose::Normal
+        {
+            return format!("error: {volume}: stale attachment operation or purpose");
+        }
+        let data = entry.data.lock().expect("entry");
+        let epoch = entry.proof.claims().epoch;
+        if data.state == State::Starting {
+            return format!("ok starting {operation} {epoch}");
+        }
+        match self.identity_fields_v2(entry, &data) {
             Ok(fields) => format!("ok bound {operation} {epoch} {fields}"),
             Err(error) => format!("error: {error}"),
         }
@@ -560,11 +614,71 @@ impl Runtime {
         }
         Ok(fields)
     }
+    fn identity_fields_v2(&self, entry: &Entry, data: &EntryData) -> Result<String, String> {
+        let claims = entry.proof.claims();
+        let lid = if claims.first_epoch == 0 {
+            if claims.legacy_incarnation == [0; 16] {
+                return Err(format!(
+                    "{}: FirstEpoch 0 requires a nonzero LID",
+                    entry.volume
+                ));
+            }
+            flaminio_io::text::format_lid(claims.legacy_incarnation)
+        } else {
+            "-".into()
+        };
+        let mut fields = format!(
+            "{} {} {} {} {} {} {}",
+            entry.volume,
+            data.state.name(),
+            self.boot,
+            self.instance,
+            entry.generation,
+            claims.first_epoch,
+            lid,
+        );
+        if data.state != State::Starting {
+            let (Some(id), Some(held)) = (data.id, data.held.as_ref()) else {
+                return Err(format!("{}: device identity unavailable", entry.volume));
+            };
+            fields.push_str(&format!(" /dev/ublkb{id} {} {}", held.rdev, held.diskseq));
+        }
+        Ok(fields)
+    }
     /// Capture and compare under registry -> entry; the waiter holds this Arc, never a later V.
     pub(crate) fn detach(&self, volume: &str, identity: Option<&Identity>) -> String {
         self.detach_within(volume, identity, Duration::from_secs(30))
     }
+    pub(crate) fn detach_v2(
+        &self,
+        volume: &str,
+        identity: &flaminio_io::text::IdentityV2,
+    ) -> String {
+        let v1 = Identity {
+            boot: identity.boot.clone(),
+            instance: identity.instance,
+            generation: identity.generation,
+            first_epoch: identity.first_epoch,
+            rdev: identity.rdev,
+            diskseq: identity.diskseq,
+        };
+        self.detach_within_lid(
+            volume,
+            Some(&v1),
+            Some(identity.lid),
+            Duration::from_secs(30),
+        )
+    }
     fn detach_within(&self, volume: &str, identity: Option<&Identity>, within: Duration) -> String {
+        self.detach_within_lid(volume, identity, None, within)
+    }
+    fn detach_within_lid(
+        &self,
+        volume: &str,
+        identity: Option<&Identity>,
+        lid: Option<Option<[u8; 16]>>,
+        within: Duration,
+    ) -> String {
         let (entry, already_stopped, held) = {
             let mut r = self.registry.lock().expect("registry");
             let Some(entry) = r.entries.get(volume).cloned() else {
@@ -575,6 +689,23 @@ impl Runtime {
                 };
             };
             let mut data = entry.data.lock().expect("entry");
+            if identity.is_some()
+                && entry.proof.claims().first_epoch == 0
+                && identity.is_some_and(|id| id.first_epoch != 0)
+            {
+                return format!("error: {volume}: FirstEpoch 0 requires detach-device-v2");
+            }
+            if let Some(expected_lid) = lid {
+                let claims = entry.proof.claims();
+                let lid_ok = if claims.first_epoch == 0 {
+                    expected_lid == Some(claims.legacy_incarnation)
+                } else {
+                    expected_lid.is_none()
+                };
+                if identity.is_some_and(|id| claims.first_epoch != id.first_epoch) || !lid_ok {
+                    return format!("error: {volume}: identity: stale attachment");
+                }
+            }
             if let Some(expected) = identity
                 && !identity_matches(expected, self, &entry, &data)
             {
@@ -875,6 +1006,7 @@ fn identity_matches(
         && identity.instance == runtime.instance
         && identity.generation == entry.generation
         && identity.first_epoch == entry.proof.claims().first_epoch
+        && (identity.first_epoch != 0 || entry.proof.claims().legacy_incarnation != [0; 16])
         && data
             .held
             .as_ref()
@@ -1270,7 +1402,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Fixture, NONCE, proof};
+    use crate::test_support::{Fixture, NONCE, proof, proof_fe0};
 
     fn runtime() -> Arc<Runtime> {
         runtime_with_inputs().0
@@ -2246,6 +2378,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         }));
         fixture.engine.handle(Input::Attach {
             volume: "v".into(),
@@ -2310,7 +2443,7 @@ mod tests {
             core.handle(Input::Net(NetEvent::Reply {
                 key: 1,
                 frame: Frame::Data {
-                    req: 6,
+                    req: 7,
                     data: vec![0x77; 4096],
                 },
             }));
@@ -3169,6 +3302,7 @@ mod tests {
         };
         assert_eq!(command("status"), "ok none");
         assert_eq!(command("device-info v"), "ok none");
+        assert_eq!(command("device-info-v2 v"), "ok none");
         let mut r = runtime.reserve("v", proof("v", 5, &NONCE)).unwrap();
         r.begun = true;
         for state in [State::Starting, State::Running, State::Stopping] {
@@ -3183,6 +3317,10 @@ mod tests {
             assert!(command("status v").starts_with(&format!("ok v {}", state.name())));
             assert!(command("device-info v").starts_with(&format!(
                 "ok v {} 01234567-89ab-cdef-0123-456789abcdef 7 1 1",
+                state.name()
+            )));
+            assert!(command("device-info-v2 v").starts_with(&format!(
+                "ok v {} 01234567-89ab-cdef-0123-456789abcdef 7 1 1 -",
                 state.name()
             )));
             assert_eq!(command("list"), format!("ok limit 8 v {}", state.name()));
@@ -3276,6 +3414,7 @@ mod tests {
                 isr: vec!["fl-a".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }));
         f.engine.handle(Input::Attach {
             volume: "v".into(),
@@ -3608,6 +3747,7 @@ mod tests {
                 isr: vec!["fl-b".into()],
                 ..Default::default()
             }],
+            ..Default::default()
         }));
         f.engine.handle(Input::Attach {
             volume: "v".into(),
@@ -3649,8 +3789,9 @@ mod tests {
     #[test]
     fn deletion_turns_preserve_two_targets_io_heartbeats_and_renewed_leases() {
         use flaminio_metaclient::Call;
-        use flaminio_net::{frame::Frame, session::Accepted, token::Claims};
+        use flaminio_net::{session::AcceptedIdentity, token::IdentityClaims};
         use flaminio_node::{engine::Io, net::NetEvent};
+        use flaminio_repl::types::Profile;
         const CHUNKS: usize = 1025;
         // Five actual bounded deletion turns, on a sparse memory store with enough slots.
         // Logical elapsed time exceeds the original lease. No physical timing is claimed.
@@ -3680,27 +3821,56 @@ mod tests {
         f.engine.handle(Input::Net(NetEvent::Opened {
             conn: 500,
             replies,
-            accepted: Box::new(Accepted {
+            accepted: Box::new(AcceptedIdentity {
                 peer_node: "fl-b".into(),
                 req: 1,
                 epoch: 5,
                 session: 1,
-                claims: Claims {
+                first_epoch: 1,
+                profile: Profile::Ordinary,
+                mode: 0,
+                claims: IdentityClaims {
                     volume: "x".into(),
                     epoch: 5,
                     node: "fl-b".into(),
                     issued_at: 0,
                     first_epoch: 1,
+                    legacy_incarnation: [0; 16],
+                    version: 2,
                 },
                 size: (CHUNKS as u64) << 20,
                 chunk_size: 1 << 20,
                 chunks: (0..CHUNKS as u32).collect(),
+                receiver_node: "fl-a".into(),
+                store: f.engine.service().store_id(),
+                store_generation: 1,
+                volume: "x".into(),
+                token: Vec::new(),
             }),
         }));
-        assert!(matches!(
-            peer.try_recv(),
-            Ok(flaminio_node::replica::Reply::Send(Frame::Fenced { .. }))
-        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(i) = f.rx.try_recv() {
+                f.engine.handle(i);
+            }
+            let held = f
+                .engine
+                .service()
+                .store()
+                .chunks()
+                .iter()
+                .filter(|c| c.key.volume == flaminio_node::volume_uuid("x"))
+                .count();
+            if held == CHUNKS {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "identity Hello did not materialize volume x"
+            );
+            f.engine.turn();
+        }
+        let _ = peer.try_recv();
         let (reply, answer) = mpsc::channel();
         f.engine.handle(Input::DeleteReplicas {
             volume: "x".into(),
@@ -3813,5 +3983,201 @@ mod tests {
         assert_eq!(answer.try_recv().unwrap().unwrap(), CHUNKS);
         assert_eq!(f.engine.attachment_generation("v"), Some(1));
         assert_eq!(f.engine.attachment_generation("w"), Some(2));
+    }
+
+    /// A volume of first epoch 0 is named by its incarnation: the commands without one refuse.
+    #[test]
+    fn first_epoch_zero_needs_the_versioned_commands() {
+        const OP: &str = "00112233-4455-4677-8899-aabbccddeeff";
+        const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        const LID: &str = "01010101-0101-0101-0101-010101010101";
+        let runtime = runtime();
+        let authority = AttachmentAuthority::Operation(OP.into());
+        let proof = proof_fe0("v", 5, [1; 16], &NONCE);
+        let mut r = runtime.reserve_authorized("v", proof, authority).unwrap();
+        r.begun = true;
+        let v1 = |v2: &str| format!("error: v: FirstEpoch 0 requires {v2}");
+        let status = |op| runtime.operation_status("v", op, Purpose::Normal);
+        assert_eq!(status(OP), v1("attachment-status-v2"));
+        assert_eq!(runtime.device_info("v"), v1("device-info-v2"));
+        assert_eq!(
+            runtime.device_info_v2("v"),
+            format!("ok v starting {BOOT} 7 1 0 {LID}")
+        );
+        assert_eq!(
+            runtime.operation_status_v2("v", OP),
+            format!("ok starting {OP} 5")
+        );
+        {
+            let mut data = r.entry.data.lock().unwrap();
+            data.state = State::Running;
+            data.id = Some(83);
+            data.held = Some(held(83));
+        }
+        let fields = format!("v running {BOOT} 7 1 0 {LID} /dev/ublkb83 259:83 12");
+        assert_eq!(runtime.device_info_v2("v"), format!("ok {fields}"));
+        assert_eq!(
+            runtime.operation_status_v2("v", OP),
+            format!("ok bound {OP} 5 {fields}")
+        );
+        assert_eq!(
+            runtime.operation_status_v2("v", "ff112233-4455-4677-8899-aabbccddeeff"),
+            "error: v: stale attachment operation or purpose"
+        );
+        let positive = Identity::parse(&[BOOT, "7", "1", "1", "259:83", "12"]).unwrap();
+        assert_eq!(runtime.detach("v", Some(&positive)), v1("detach-device-v2"));
+        let detach = |words: [&str; 7]| {
+            let identity = flaminio_io::text::IdentityV2::parse(&words).unwrap();
+            runtime.detach_v2("v", &identity)
+        };
+        let exact = [BOOT, "7", "1", "0", LID, "259:83", "12"];
+        let other_lid = LID.replacen("01", "02", 1);
+        for (field, value) in [
+            (0, "11234567-89ab-cdef-0123-456789abcdef"),
+            (1, "8"),
+            (2, "2"),
+            (4, other_lid.as_str()),
+            (5, "259:84"),
+            (6, "13"),
+        ] {
+            let mut stale = exact;
+            stale[field] = value;
+            assert_eq!(detach(stale), "error: v: identity: stale attachment");
+        }
+        let mut positive = exact;
+        (positive[3], positive[4]) = ("1", "-");
+        assert!(detach(positive).starts_with("error: v: "));
+        r.entry.data.lock().unwrap().stopped = true;
+        assert_eq!(detach(exact), "ok detached");
+    }
+
+    /// The CSI driver's side of this exchange is TestFirstEpochZeroExchange, over the same file.
+    #[test]
+    fn first_epoch_zero_exchange_matches_the_csi_driver() {
+        let x: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../control/csi/testdata/first-epoch-zero-control.json"
+        ))
+        .unwrap();
+        let runtime = runtime();
+        let (ctl, _requests) = mpsc::channel();
+        let clock = crate::control::ClockControl {
+            domain: runtime.clock.clone(),
+            nonce: NONCE,
+            key: crate::test_support::token_key(),
+        };
+        let check = |step: &str| {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            writeln!(client, "{}", x[step]["command"].as_str().unwrap()).unwrap();
+            crate::control::serve(server, &ctl, &runtime, &clock);
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            assert_eq!(
+                answer.trim_end_matches('\n'),
+                x[step]["answer"].as_str().unwrap(),
+                "{step}"
+            );
+        };
+        let operation = x["operation"].as_str().unwrap();
+        let authority = AttachmentAuthority::Operation(operation.into());
+        let proof = proof_fe0("v", x["epoch"].as_u64().unwrap(), [1; 16], &NONCE);
+        let mut r = runtime.reserve_authorized("v", proof, authority).unwrap();
+        r.begun = true;
+        for step in ["device_info", "status_v1", "status_starting"] {
+            check(step);
+        }
+        {
+            let mut data = r.entry.data.lock().unwrap();
+            data.state = State::Running;
+            data.id = Some(83);
+            data.held = Some(held(83));
+        }
+        for step in ["device_info", "status_v1", "status_bound", "detach_stale"] {
+            check(step);
+        }
+        assert!(!r.entry.data.lock().unwrap().detach);
+        r.entry.data.lock().unwrap().stopped = true;
+        check("detach");
+    }
+
+    #[test]
+    fn delayed_old_lid_detach_does_not_stop_the_replacement() {
+        let runtime = runtime();
+        let old = proof_fe0("v", 5, [1; 16], &NONCE);
+        let mut reservation = runtime.reserve("v", old).unwrap();
+        reservation.begun = true;
+        let entry = reservation.entry.clone();
+        {
+            let mut data = entry.data.lock().unwrap();
+            data.id = Some(83);
+            data.state = State::Running;
+            data.held = Some(HeldDevice {
+                _file: std::fs::File::open("/dev/null").unwrap(),
+                rdev: Rdev {
+                    major: 259,
+                    minor: 83,
+                },
+                diskseq: 12,
+            });
+        }
+        drop(reservation);
+        {
+            let mut registry = runtime.registry.lock().unwrap();
+            registry.entries.remove("v");
+        }
+        let new = proof_fe0("v", 6, [2; 16], &NONCE);
+        let mut replacement = runtime.reserve("v", new).unwrap();
+        replacement.begun = true;
+        {
+            let mut data = replacement.entry.data.lock().unwrap();
+            data.id = Some(84);
+            data.state = State::Running;
+            data.held = Some(HeldDevice {
+                _file: std::fs::File::open("/dev/null").unwrap(),
+                rdev: Rdev {
+                    major: 259,
+                    minor: 84,
+                },
+                diskseq: 13,
+            });
+        }
+        let stale = flaminio_io::text::IdentityV2 {
+            boot: runtime.boot.clone(),
+            instance: runtime.instance,
+            generation: entry.generation,
+            first_epoch: 0,
+            lid: Some([1; 16]),
+            rdev: Rdev {
+                major: 259,
+                minor: 83,
+            },
+            diskseq: 12,
+        };
+        assert_eq!(
+            runtime.detach_v2("v", &stale),
+            "error: v: identity: stale attachment"
+        );
+        assert!(!replacement.entry.data.lock().unwrap().detach);
+        let current = flaminio_io::text::IdentityV2 {
+            boot: runtime.boot.clone(),
+            instance: runtime.instance,
+            generation: replacement.entry.generation,
+            first_epoch: 0,
+            lid: Some([2; 16]),
+            rdev: Rdev {
+                major: 259,
+                minor: 84,
+            },
+            diskseq: 13,
+        };
+        {
+            let mut data = replacement.entry.data.lock().unwrap();
+            data.state = State::Stopping;
+            data.stopped = true;
+        }
+        assert_eq!(runtime.detach_v2("v", &current), "ok detached");
     }
 }

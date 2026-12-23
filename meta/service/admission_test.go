@@ -69,7 +69,7 @@ func volumeOnNodes(t *testing.T, s *Service, id string) []string {
 	}
 	var nodes []string
 	for _, ch := range g.GetVolume().GetChunks() {
-		for _, n := range ch.GetReplicas() {
+		for _, n := range chunkNodes(ch) {
 			if !slices.Contains(nodes, n) {
 				nodes = append(nodes, n)
 			}
@@ -122,10 +122,7 @@ func plantCreatingHeader(t *testing.T, store kv.KV, id string, gen int64, sizeCh
 	}
 	for i := 0; i < sizeChunks; i++ {
 		ch := domain.Chunk{Replicas: slices.Clone(replicas), ISR: slices.Clone(replicas), ISRVer: 1}
-		pb, _ := encodeRecord(ch)
-		if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: createPlanKey(op, uint32(i)), Value: pb}}); err != nil || !ok {
-			t.Fatal(err)
-		}
+		writePlanChunk(t, store, op, uint32(i), ch)
 	}
 	h := domain.Header{
 		ID: id, SizeBytes: cs.SizeBytes, ChunkBytes: cs.ChunkBytes,
@@ -133,10 +130,7 @@ func plantCreatingHeader(t *testing.T, store kv.KV, id string, gen int64, sizeCh
 		Creating: true, CreateOperation: op, CreateSpec: &cs,
 		AdmissionGeneration: gen,
 	}
-	hb, _ := encodeRecord(h)
-	if _, ok, err := store.TxnRev(ctx, []kv.Cmp{{Key: volumeKey(id), Rev: 0}}, []kv.Op{{Key: volumeKey(id), Value: hb}}); err != nil || !ok {
-		t.Fatalf("header: %v %v", ok, err)
-	}
+	writeCreatingHeader(t, store, h)
 }
 
 // S1/S5: audit F03 — create after a concurrent drain mark at the load-scan boundary must not
@@ -145,7 +139,7 @@ func TestAdmissionCreateDoesNotPlaceOnConcurrentDrain(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		k := &interleaveKV{KV: store, prefix: prefix + "chunks/"}
-		s := New(k, Options{})
+		s := newTestService(t, k, Options{})
 		addNodes(t, s, "a", "b")
 		hook := func() {
 			if _, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true}); err != nil {
@@ -172,7 +166,7 @@ func TestAdmissionDrainBeforeClaim(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		k := &interleaveKV{KV: store, prefix: prefix + "chunks/"}
-		s := New(k, Options{})
+		s := newTestService(t, k, Options{})
 		addNodes(t, s, "a", "b")
 		hook := func() {
 			if _, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true}); err != nil {
@@ -198,7 +192,7 @@ func TestAdmissionDrainAfterClaim(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		k := &interleaveKV{KV: store, txnKey: volumeKey("after")}
-		s := New(k, Options{})
+		s := newTestService(t, k, Options{})
 		addNodes(t, s, "a", "b")
 		var drainGen uint64
 		hook := func() {
@@ -231,7 +225,7 @@ func TestAdmissionRegistrationRacesClaim(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		k := &interleaveKV{KV: store, prefix: prefix + "chunks/"}
-		s := New(k, Options{})
+		s := newTestService(t, k, Options{})
 		addNodes(t, s, "a", "b")
 		hook := func() {
 			if err := register(ctx, s, "a", "a:7410", map[string]string{"zone": "z1"}); err != nil {
@@ -253,7 +247,7 @@ func TestAdmissionRegistrationRacesClaim(t *testing.T) {
 func TestAdmissionMoveRefusesDrainingDestination(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		if _, err := create(s, "mv", 1, 2, 1); err != nil {
 			t.Fatal(err)
@@ -262,7 +256,7 @@ func TestAdmissionMoveRefusesDrainingDestination(t *testing.T) {
 		if err != nil || mark.GetGeneration() == 0 {
 			t.Fatalf("mark: %v %+v", err, mark)
 		}
-		if _, err := s.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "mv", Chunk: 0, From: "a", To: "c"}); code(err) != codes.FailedPrecondition {
+		if _, err := moveChunk(ctx, s, "mv", 0, "a", "c"); code(err) != codes.FailedPrecondition {
 			t.Fatalf("move to draining: %v", err)
 		}
 		// Undrain then re-drain: a stale gate compare must not commit.
@@ -270,14 +264,14 @@ func TestAdmissionMoveRefusesDrainingDestination(t *testing.T) {
 			t.Fatal(err)
 		}
 		k := &interleaveKV{KV: store, key: placementGateKey}
-		s2 := New(k, Options{})
+		s2 := newTestService(t, k, Options{})
 		hook := func() {
 			if _, err := s2.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "c", Draining: true}); err != nil {
 				t.Error(err)
 			}
 		}
 		k.hook.Store(&hook)
-		r, err := s2.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "mv", Chunk: 0, From: "b", To: "c"})
+		r, err := moveChunk(ctx, s2, "mv", 0, "b", "c")
 		if err == nil && r.GetApplied() {
 			t.Fatal("move applied across concurrent re-drain")
 		}
@@ -285,7 +279,7 @@ func TestAdmissionMoveRefusesDrainingDestination(t *testing.T) {
 			t.Fatalf("unexpected move error: %v", err)
 		}
 		g, _ := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "mv"})
-		if ch := g.GetVolume().GetChunks()[0]; ch.GetMovingTo() == "c" {
+		if ch := g.GetVolume().GetChunks()[0]; ch.GetMovingToRef().GetNode() == "c" {
 			t.Fatalf("forbidden move recorded: %+v", ch)
 		}
 	})
@@ -297,7 +291,7 @@ func TestAdmissionMultiBatchReservationAndBounds(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
 		bounds := &txnBoundsKV{KV: store}
-		s := New(bounds, Options{})
+		s := newTestService(t, bounds, Options{})
 		addNodes(t, s, "a", "b")
 		// 40 chunks → more than one copy batch (createBatchSize=32).
 		v, err := create(s, "batch", 40, 2, 1)
@@ -344,7 +338,7 @@ func TestAdmissionMultiBatchReservationAndBounds(t *testing.T) {
 func TestAdmissionCheckDrainDuringPublicationPhases(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		// Plant an older creating reservation on b (unrelated node) with gen below a future D.
 		gate, err := s.ensurePlacementGate(ctx)
@@ -392,7 +386,7 @@ func TestAdmissionCheckDrainDuringPublicationPhases(t *testing.T) {
 func TestAdmissionHiddenClaimDeleteAndRecreate(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		gate, err := s.ensurePlacementGate(ctx)
 		if err != nil {
@@ -423,7 +417,7 @@ func TestAdmissionHiddenClaimDeleteAndRecreate(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, n := range []string{"a", "b"} {
-			if _, err := s.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{Volume: "hid", Node: n}); err != nil {
+			if err := confirmNodeTombstone(t, s, n, "hid"); err != nil {
 				// Tombstone may already be gone if unpublished rollback skipped it.
 				if code(err) != codes.NotFound && code(err) != codes.OK {
 					// ConfirmDeletion returns OK even when nothing left; ignore NotFound from Get.
@@ -445,7 +439,7 @@ func TestAdmissionHiddenClaimDeleteAndRecreate(t *testing.T) {
 func TestCheckDrainInventoryAndValidation(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		if _, err := create(s, "v", 1, 2, 1); err != nil {
 			t.Fatal(err)
@@ -465,7 +459,7 @@ func TestCheckDrainInventoryAndValidation(t *testing.T) {
 		if _, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "d", Draining: false}); err != nil {
 			t.Fatal(err)
 		}
-		mv, err := s.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "v", Chunk: 0, From: "a", To: "c"})
+		mv, err := moveChunk(ctx, s, "v", 0, "a", "c")
 		if err != nil || !mv.GetApplied() {
 			t.Fatalf("move: %v %v", mv, err)
 		}
@@ -495,7 +489,7 @@ func TestCheckDrainInventoryAndValidation(t *testing.T) {
 
 		// Undrain during final compare invalidates D.
 		k := &interleaveKV{KV: store, key: drainKey("b")}
-		s2 := New(k, Options{})
+		s2 := newTestService(t, k, Options{})
 		// Need replicas off b or accept incomplete; mark b with no placement via fresh node.
 		addNodes(t, s2, "e")
 		markE, err := s2.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "e", Draining: true})
@@ -527,7 +521,7 @@ func TestCheckDrainInventoryAndValidation(t *testing.T) {
 func TestCheckDrainAfterChangeIsrCompletesMove(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		if _, err := create(s, "v", 1, 2, 1); err != nil {
 			t.Fatal(err)
@@ -536,7 +530,7 @@ func TestCheckDrainAfterChangeIsrCompletesMove(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.MoveReplica(ctx, &metav1.MoveReplicaRequest{Volume: "v", Chunk: 0, From: "b", To: "c"}); err != nil {
+		if _, err := moveChunk(ctx, s, "v", 0, "b", "c"); err != nil {
 			t.Fatal(err)
 		}
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "c", Draining: true})
@@ -545,11 +539,11 @@ func TestCheckDrainAfterChangeIsrCompletesMove(t *testing.T) {
 		}
 		g, _ := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: "v"})
 		c0 := g.GetVolume().GetChunks()[0]
-		rep := append(slices.Clone(c0.GetReplicas()), "c")
+		rep := append(slices.Clone(chunkNodes(c0)), "c")
 		for i, step := range []*metav1.IsrChange{
-			{Chunk: 0, ExpectedVer: c0.GetIsrVer(), NewIsr: c0.GetIsr(), ChangeReplicas: true, NewReplicas: rep},
-			{Chunk: 0, ExpectedVer: c0.GetIsrVer() + 1, NewIsr: append(slices.Clone(c0.GetIsr()), "c")},
-			{Chunk: 0, ExpectedVer: c0.GetIsrVer() + 2, NewIsr: []string{"a", "c"}, ChangeReplicas: true, NewReplicas: []string{"a", "c"}},
+			{Chunk: 0, ExpectedVer: c0.GetIsrVer(), NewIsrRefs: c0.GetIsrRefs(), ChangeReplicas: true, NewReplicaRefs: refsOfNodes(rep...), ExpectedMoveOperation: c0.GetMoveOperation()},
+			{Chunk: 0, ExpectedVer: c0.GetIsrVer() + 1, NewIsrRefs: refsOfNodes(append(slices.Clone(chunkISR(c0)), "c")...), ExpectedMoveOperation: c0.GetMoveOperation()},
+			{Chunk: 0, ExpectedVer: c0.GetIsrVer() + 2, NewIsrRefs: refsOfNodes("a", "c"), ChangeReplicas: true, NewReplicaRefs: refsOfNodes("a", "c"), ExpectedMoveOperation: c0.GetMoveOperation()},
 		} {
 			r, err := s.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: "v", Epoch: att.GetVolume().GetEpoch(), Changes: []*metav1.IsrChange{step}})
 			if err != nil || !r.GetApplied() {
@@ -585,14 +579,12 @@ func TestAdmissionLegacyGateAndGenerationZero(t *testing.T) {
 			t.Fatalf("legacy D: %v %v", de, err)
 		}
 		d := de.Rev
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		// Register ensures gate init; unchanged registration must still initialize.
-		if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:7410"}}); err != nil {
+		if err := registerStore(ctx, s, "a", "a:7410", nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a"}); err != nil {
-			t.Fatal(err)
-		}
+		heartbeatStore(t, s, "a")
 		addNodes(t, s, "b", "c")
 		ge, gok, err := store.Get(ctx, placementGateKey)
 		if err != nil || !gok || ge.Rev <= d {
@@ -665,7 +657,7 @@ func TestAdmissionScheduleReplay(t *testing.T) {
 		sched := sched
 		t.Run(sched.Name, func(t *testing.T) {
 			backends(t, func(t *testing.T, store kv.KV) {
-				s := New(store, Options{})
+				s := newTestService(t, store, Options{})
 				ctx := context.Background()
 				drainGen := map[string]uint64{}
 				creators := map[string]*admissionScheduleActor{}
@@ -768,7 +760,7 @@ func TestAdmissionScheduleReplay(t *testing.T) {
 							t.Fatalf("finalization changed incarnation/admission: %+v", h)
 						}
 					case "restart":
-						s = New(store, Options{})
+						s = newTestService(t, store, Options{})
 						for id, a := range creators {
 							if a.result != nil {
 								continue
@@ -805,12 +797,15 @@ func TestAdmissionScheduleReplay(t *testing.T) {
 							t.Fatal(err)
 						}
 					case "move", "plan_move":
+						earnInitialChunks(t, s, step.Volume)
 						v, err := s.GetVolume(ctx, &metav1.GetVolumeRequest{Id: step.Volume})
 						if err != nil {
 							t.Fatal(err)
 						}
-						req := &metav1.MoveReplicaRequest{Volume: step.Volume, Chunk: step.Chunk, From: v.Volume.Chunks[step.Chunk].Replicas[0], To: step.To}
-						a := startAdmissionActor(t, store, step.Volume, "move", func(ctx context.Context, svc *Service) (any, error) { return svc.MoveReplica(ctx, req) })
+						from := chunkNodes(v.Volume.Chunks[step.Chunk])[0]
+						a := startAdmissionActor(t, store, step.Volume, "move", func(ctx context.Context, svc *Service) (any, error) {
+							return moveChunk(ctx, svc, step.Volume, step.Chunk, from, step.To)
+						})
 						moves[step.Volume] = a
 						moveDestinations[step.Volume] = step.To
 						a.requirePhase(t, "move")
@@ -835,7 +830,7 @@ func TestAdmissionScheduleReplay(t *testing.T) {
 								t.Fatal(err)
 							}
 							c := v.Volume.Chunks[step.Chunk]
-							if c.GetMovingTo() != moveDestinations[step.Volume] {
+							if c.GetMovingToRef().GetNode() != moveDestinations[step.Volume] {
 								t.Fatalf("successful admission did not retain its incoming move: %+v", c)
 							}
 						}
@@ -1028,7 +1023,7 @@ func startAdmissionActor(t *testing.T, store kv.KV, volume, mode string, run fun
 		cancel: cancel, done: make(chan admissionScheduleResult, 1),
 	}
 	go func() {
-		value, err := run(ctx, New(a.kv, Options{}))
+		value, err := run(ctx, newTestService(t, a.kv, Options{}))
 		a.done <- admissionScheduleResult{value: value, err: err}
 	}()
 	t.Cleanup(func() { a.stop(t) })
@@ -1054,30 +1049,34 @@ func (a *admissionScheduleActor) requirePhase(t *testing.T, want string) {
 		t.Fatalf("expected real %s storage operation, actor=%+v", want, a)
 	}
 	if want == "claim" {
-		if len(a.pause.cmps) != 4 || len(a.pause.ops) != 2 {
+		if len(a.pause.cmps) != 6 || len(a.pause.ops) != 3 {
 			t.Fatalf("claim lost #76 root fence or constant bounds: %+v", a.pause)
 		}
-		var gate, root, header, tombstone bool
+		var gate, root, header, tombstone, replicaGate, mode bool
 		for _, c := range a.pause.cmps {
 			gate = gate || c.Key == placementGateKey && c.Rev > 0
 			root = root || strings.HasPrefix(c.Key, prefix+"create-roots/") && c.Rev > 0
 			header = header || c.Key == volumeKey(a.kv.volume) && c.Rev == 0
 			tombstone = tombstone || c.Key == tombstoneKey(a.kv.volume) && c.Rev == 0
+			replicaGate = replicaGate || c.Key == replicaGateKey(a.kv.volume)
+			mode = mode || c.Key == identityModeKey() && c.Rev > 0
 		}
-		if !gate || !root || !header || !tombstone {
+		if !gate || !root || !header || !tombstone || !replicaGate || !mode {
 			t.Fatalf("claim omitted an admission/incarnation comparison: %+v", a.pause.cmps)
 		}
 	}
 	if want == "batch" || want == "publish" || want == "clean" {
-		if len(a.pause.cmps) != 2 || len(a.pause.ops) > createBatchSize+1 {
+		if len(a.pause.cmps) != 4 || len(a.pause.ops) > createBatchSize+2 {
 			t.Fatalf("publication lost bounded root/claim comparisons: %+v", a.pause)
 		}
-		var root, header bool
+		var root, header, replicaGate, mode bool
 		for _, c := range a.pause.cmps {
 			root = root || strings.HasPrefix(c.Key, prefix+"create-roots/") && c.Rev > 0
 			header = header || c.Key == volumeKey(a.kv.volume) && c.Rev > 0
+			replicaGate = replicaGate || c.Key == replicaGateKey(a.kv.volume) && c.Rev > 0
+			mode = mode || c.Key == identityModeKey() && c.Rev > 0
 		}
-		if !root || !header {
+		if !root || !header || !replicaGate || !mode {
 			t.Fatalf("publication omitted root or original claim: %+v", a.pause.cmps)
 		}
 	}
@@ -1117,7 +1116,7 @@ func (a *admissionScheduleActor) stop(t *testing.T) {
 func TestCheckDrainRefusesStaleGenerationAfterUnmark(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a")
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})
 		if err != nil {
@@ -1157,20 +1156,28 @@ func TestAdmissionClaimComparesGate(t *testing.T) {
 		bounds := &txnBoundsKV{KV: store}
 		var sawGate atomic.Bool
 		fn := func(cmps []kv.Cmp, ops []kv.Op) {
+			claim := false
+			gate := false
 			for _, c := range cmps {
 				if c.Key == placementGateKey {
-					sawGate.Store(true)
-					if len(cmps) > 4 {
-						t.Errorf("claim compares %d > 4", len(cmps))
-					}
-					if len(ops) > 2 {
-						t.Errorf("claim ops %d > 2", len(ops))
-					}
+					gate = true
+				}
+				if c.Key == volumeKey("cmp") && c.Rev == 0 {
+					claim = true
+				}
+			}
+			if claim && gate {
+				sawGate.Store(true)
+				if len(cmps) > 6 {
+					t.Errorf("claim compares %d > 6", len(cmps))
+				}
+				if len(ops) > 3 {
+					t.Errorf("claim ops %d > 3", len(ops))
 				}
 			}
 		}
 		bounds.onTxn.Store(&fn)
-		s := New(bounds, Options{})
+		s := newTestService(t, bounds, Options{})
 		addNodes(t, s, "a", "b")
 		if _, err := create(s, "cmp", 1, 2, 1); err != nil {
 			t.Fatal(err)
@@ -1185,7 +1192,7 @@ func TestAdmissionClaimComparesGate(t *testing.T) {
 func TestCheckDrainListFailure(t *testing.T) {
 	inner := kv.NewMem(nil)
 	fail := &failListKV{KV: inner, prefix: prefix + "volumes/"}
-	s := New(fail, Options{})
+	s := newTestService(t, fail, Options{})
 	addNodes(t, s, "a")
 	mark, err := s.DrainNode(context.Background(), &metav1.DrainNodeRequest{Node: "a", Draining: true})
 	if err != nil {
@@ -1214,7 +1221,7 @@ func (f *failListKV) List(ctx context.Context, prefix string) ([]kv.Entry, error
 func TestCheckDrainRejectsAmbiguousNestedMove(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})
 		if err != nil {
@@ -1231,7 +1238,7 @@ func TestCheckDrainRejectsAmbiguousNestedMove(t *testing.T) {
 func TestCheckDrainRejectsStructFieldAliases(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})
 		if err != nil {
@@ -1257,8 +1264,8 @@ func TestCheckDrainRejectsStructFieldAliases(t *testing.T) {
 		// Unknown user maps have case-sensitive keys; their names do not address struct fields.
 		writeTestOps(t, store, kv.Op{Key: volumeKey("raw"), Value: []byte(`{"id":"raw","size_bytes":4096,"chunk_bytes":4096,"replicas":1,"min_isr":1,"epoch":7,"identity":{"Team":"red","team":"blue","To":"a","to":"b"}}`)})
 		got, err := s.CheckDrain(ctx, &metav1.CheckDrainRequest{Node: "a", Generation: mark.GetGeneration()})
-		if err != nil || !got.GetComplete() {
-			t.Fatalf("case-sensitive user map must remain valid: got=%+v err=%v", got, err)
+		if code(err) != codes.FailedPrecondition || got != nil {
+			t.Fatalf("leftover legacy inventory after activation: got=%+v err=%v", got, err)
 		}
 	})
 }
@@ -1268,7 +1275,7 @@ func TestCheckDrainRejectsStructFieldAliases(t *testing.T) {
 func TestCheckDrainRawInventorySchema(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})
 		if err != nil {
@@ -1357,19 +1364,17 @@ func TestCheckDrainRawInventorySchema(t *testing.T) {
 		// Valid old geometries are still inventory, even when current admission refuses them.
 		// One orphan chunk counts in both replica and incoming columns.
 		validHeader.SizeBytes, validHeader.ChunkBytes, validHeader.Deleting = 4096, 4096, true
-		hb, _ = json.Marshal(validHeader)
-		writeTestOps(t, store,
-			kv.Op{Key: volumeKey("raw"), Value: hb},
-			kv.Op{Key: chunkKey("orphan", 0), Value: []byte(`{"replicas":["a","b"],"isr":["b"],"isr_ver":0,"moving":{"from":"b","to":"a"}}`)},
-		)
+		validHeader.FirstEpoch, validHeader.Epoch = 7, 7
+		writeTestHeader(t, store, validHeader)
+		writeTestChunk(t, store, "orphan", 0, domain.Chunk{Replicas: []string{"a", "b"}, ISR: []string{"b"}, ISRVer: 0, Moving: &domain.Move{From: "b", To: "a"}})
 		got, err := s.CheckDrain(ctx, &metav1.CheckDrainRequest{Node: "a", Generation: mark.GetGeneration()})
 		if err != nil || got.GetComplete() || got.GetPlacementChunks() != 1 || got.GetIncomingMoves() != 1 {
-			t.Fatalf("valid legacy/deleting/orphan inventory: got=%+v err=%v", got, err)
+			t.Fatalf("valid deleting/orphan inventory: got=%+v err=%v", got, err)
 		}
-		// A hidden deleting legacy claim remains a reservation until durably fenced.
-		validHeader.Creating, validHeader.Epoch = true, 0
-		hb, _ = json.Marshal(validHeader)
-		writeTestOps(t, store, kv.Op{Key: volumeKey("raw"), Value: hb}, kv.Op{Key: chunkKey("orphan", 0), Delete: true})
+		// A hidden deleting claim remains a reservation until durably fenced.
+		validHeader.Creating, validHeader.Epoch, validHeader.FirstEpoch, validHeader.Deleting = true, 0, 0, true
+		writeCreatingHeader(t, store, validHeader)
+		writeTestOps(t, store, kv.Op{Key: chunkKey("orphan", 0), Delete: true})
 		got, err = s.CheckDrain(ctx, &metav1.CheckDrainRequest{Node: "a", Generation: mark.GetGeneration()})
 		if err != nil || got.GetComplete() || got.GetPendingCreations() != 1 {
 			t.Fatalf("hidden deleting reservation: got=%+v err=%v", got, err)
@@ -1379,7 +1384,11 @@ func TestCheckDrainRawInventorySchema(t *testing.T) {
 
 func TestCheckDrainRejectsInvalidArgumentsWithoutMutation(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
+		before, err := store.List(context.Background(), prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, r := range []*metav1.CheckDrainRequest{
 			{Node: "../a", Generation: 1}, {Node: "a"}, {Node: "a", Generation: math.MaxInt64 + 1},
 		} {
@@ -1388,7 +1397,7 @@ func TestCheckDrainRejectsInvalidArgumentsWithoutMutation(t *testing.T) {
 			}
 		}
 		entries, err := store.List(context.Background(), prefix)
-		if err != nil || len(entries) != 0 {
+		if err != nil || !slices.EqualFunc(before, entries, func(a, b kv.Entry) bool { return a.Key == b.Key && a.Rev == b.Rev && bytes.Equal(a.Value, b.Value) }) {
 			t.Fatalf("invalid check mutated metadata: %v %v", entries, err)
 		}
 	})
@@ -1435,7 +1444,7 @@ func TestAdmissionLostRepliesRecoverOriginalGeneration(t *testing.T) {
 			backends(t, func(t *testing.T, store kv.KV) {
 				ctx := context.Background()
 				loss := &admissionReplyLossKV{KV: store, key: volumeKey("lost"), creating: phase == "claim"}
-				s := New(loss, Options{})
+				s := newTestService(t, loss, Options{})
 				addNodes(t, s, "a", "b")
 				loss.loseReply.Store(true)
 				req := &metav1.CreateVolumeRequest{Id: "lost", SizeBytes: 40 * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1, UseProfile: metav1.UseProfile_USE_PROFILE_EXT4}
@@ -1461,7 +1470,7 @@ func TestAdmissionLostRepliesRecoverOriginalGeneration(t *testing.T) {
 				if err != nil || before.GetComplete() || phase == "claim" && before.GetPendingCreations() != 1 || phase == "finalize" && before.GetPlacementChunks() != 40 {
 					t.Fatalf("uncertain admission disappeared: %+v %v", before, err)
 				}
-				restarted := New(store, Options{})
+				restarted := newTestService(t, store, Options{})
 				if err := restarted.RunCreateRecovery(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -1479,7 +1488,7 @@ func TestAdmissionLostRepliesRecoverOriginalGeneration(t *testing.T) {
 					t.Fatal("create recovery reset or changed permanent authority")
 				}
 				for _, ch := range got.GetVolume().GetChunks() {
-					if !slices.Equal(ch.GetReplicas(), []string{"a", "b"}) {
+					if !slices.Equal(chunkNodes(ch), []string{"a", "b"}) {
 						t.Fatalf("post-mark recovery replanned original replicas: %+v", ch)
 					}
 				}
@@ -1502,7 +1511,7 @@ func TestAdmissionLegacyInitializationSurvivesLostReplyAndNoOps(t *testing.T) {
 				d, _, _ := store.Get(ctx, drainKey("a"))
 				loss := &admissionReplyLossKV{KV: store, key: placementGateKey}
 				loss.loseReply.Store(true)
-				s := New(loss, Options{})
+				s := newTestService(t, loss, Options{})
 				if entry == "register" {
 					if err := register(ctx, s, "a", "a:7410", nil); err != nil {
 						t.Fatal(err)
@@ -1514,8 +1523,8 @@ func TestAdmissionLegacyInitializationSurvivesLostReplyAndNoOps(t *testing.T) {
 				if err != nil || !ok || g.Rev <= d.Rev || loss.loseReply.Load() {
 					t.Fatalf("lost gate initialization: G=%+v D=%+v injected=%v err=%v", g, d, !loss.loseReply.Load(), err)
 				}
-				s = New(store, Options{})
-				if err := register(ctx, s, "a", "a:7410", nil); err != nil {
+				s = newTestService(t, store, Options{})
+				if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:7410"}}); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a"}); err != nil {
@@ -1535,13 +1544,12 @@ func TestAdmissionLegacyInitializationSurvivesLostReplyAndNoOps(t *testing.T) {
 func TestAdmissionMoveNoOpStillRejectsDrainingDestination(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		if _, err := create(s, "noop", 1, 2, 1); err != nil {
 			t.Fatal(err)
 		}
-		req := &metav1.MoveReplicaRequest{Volume: "noop", From: "a", To: "c"}
-		if got, err := s.MoveReplica(ctx, req); err != nil || !got.GetApplied() {
+		if got, err := moveChunk(ctx, s, "noop", 0, "a", "c"); err != nil || !got.GetApplied() {
 			t.Fatalf("initial move: %+v %v", got, err)
 		}
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "c", Draining: true})
@@ -1549,7 +1557,7 @@ func TestAdmissionMoveNoOpStillRejectsDrainingDestination(t *testing.T) {
 			t.Fatal(err)
 		}
 		before, _, _ := store.Get(ctx, chunkKey("noop", 0))
-		if got, err := s.MoveReplica(ctx, req); code(err) != codes.FailedPrecondition || got != nil {
+		if got, err := moveChunk(ctx, s, "noop", 0, "a", "c"); code(err) != codes.FailedPrecondition || got != nil {
 			t.Fatalf("draining destination accepted as a no-op: %+v %v", got, err)
 		}
 		after, _, _ := store.Get(ctx, chunkKey("noop", 0))
@@ -1566,7 +1574,7 @@ func TestAdmissionMoveNoOpStillRejectsDrainingDestination(t *testing.T) {
 func TestAdmissionConcurrentReservationsRemainAccounted(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b", "c")
 		var actors []*admissionScheduleActor
 		var requests []*metav1.CreateVolumeRequest
@@ -1646,7 +1654,7 @@ func (k *admissionCheckErrorKV) Txn(ctx context.Context, cmps []kv.Cmp, ops []kv
 func TestCheckDrainStorageErrorsNeverCertifyEmpty(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a")
 		mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})
 		if err != nil {
@@ -1654,7 +1662,7 @@ func TestCheckDrainStorageErrorsNeverCertifyEmpty(t *testing.T) {
 		}
 		for _, phase := range []string{"marker", "headers", "chunks", "validation"} {
 			t.Run(phase, func(t *testing.T) {
-				failing := New(&admissionCheckErrorKV{KV: store, phase: phase}, Options{})
+				failing := newTestService(t, &admissionCheckErrorKV{KV: store, phase: phase}, Options{})
 				got, err := failing.CheckDrain(ctx, &metav1.CheckDrainRequest{Node: "a", Generation: mark.GetGeneration()})
 				if code(err) != codes.DeadlineExceeded || got != nil {
 					t.Fatalf("storage failure became successful empty completion: %+v %v", got, err)
@@ -1667,7 +1675,7 @@ func TestCheckDrainStorageErrorsNeverCertifyEmpty(t *testing.T) {
 func TestAdmissionWitnessChangeForcesFreshPlan(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		s := New(store, Options{})
+		s := newTestService(t, store, Options{})
 		addNodes(t, s, "a", "b")
 		req := &metav1.CreateVolumeRequest{Id: "witness-race", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1, PreferNode: "a"}
 		a := startAdmissionActor(t, store, req.Id, "create", func(ctx context.Context, svc *Service) (any, error) { return svc.CreateVolume(ctx, req) })
@@ -1702,15 +1710,19 @@ func TestAdmissionWitnessChangeForcesFreshPlan(t *testing.T) {
 func TestCheckCreateVolumeDoesNotInitializeAbsentPlacementGate(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := context.Background()
-		h := domain.Header{ID: "legacy", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinISR: 1, Epoch: 7}
-		hb, _ := json.Marshal(h)
-		cb, _ := json.Marshal(domain.Chunk{Replicas: []string{"a"}, ISR: []string{"a"}})
-		writeTestOps(t, store, kv.Op{Key: volumeKey(h.ID), Value: hb}, kv.Op{Key: chunkKey(h.ID, 0), Value: cb})
+		s := newTestService(t, store, Options{})
+		addNodes(t, s, "a")
+		if _, err := create(s, "legacy", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		h := header(t, store, "legacy")
+		h.CreateSpec, h.CreateOperation = nil, ""
+		writeTestHeader(t, store, h)
+		writeTestOps(t, store, kv.Op{Key: placementGateKey, Delete: true})
 		before, err := store.List(ctx, prefix)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := New(store, Options{})
 		got, err := s.CheckCreateVolume(ctx, &metav1.CheckCreateVolumeRequest{Desired: &metav1.CreateVolumeRequest{Id: h.ID, SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1}, RequiredBytes: mib})
 		if err != nil || !got.GetLegacyIdentity() {
 			t.Fatalf("legacy compatibility without gate: %+v %v", got, err)

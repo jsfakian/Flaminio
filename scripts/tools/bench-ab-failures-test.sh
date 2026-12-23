@@ -16,6 +16,8 @@ source "${FL15_AB_SOURCE:-$root/scripts/lab-bench-ab.sh}"
 extract() {
     awk -v f="$1() {" 'index($0,f)==1 {on=1} on {print; if ($0=="}" || (index($0,f)==1 && /}$/)) on=0}' "$lab_source"
 }
+export chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
+ensure_identity_active() { :; }
 for f in valid_id node_device cmd_node cmd_vol wait_isr_full delete_volume write_reset write_whole write_volume attach_wbench write_integrity write_restore; do
     # shellcheck source=/dev/null
     source <(extract "$f")

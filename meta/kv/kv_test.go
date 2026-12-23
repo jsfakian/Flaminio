@@ -302,3 +302,65 @@ func TestReadSnapshotsAreAtomic(t *testing.T) {
 		}
 	})
 }
+
+// Both backends take a transaction at the budgets of #90 and refuse one entry more; the byte caps
+// are checked before the store sees the transaction (docs/issues/90/budgets.md).
+func TestTxnBudget(t *testing.T) {
+	entries := func(space string, n int) ([]kv.Cmp, []kv.Op) {
+		var cmps []kv.Cmp
+		var ops []kv.Op
+		for i := range n {
+			key := fmt.Sprintf("/budget/%s/%03d", space, i)
+			cmps, ops = append(cmps, kv.Cmp{Key: key}), append(ops, kv.Op{Key: key, Value: []byte("v")})
+		}
+		return cmps, ops
+	}
+	sized := func(key string, bytes int) ([]kv.Cmp, []kv.Op) {
+		cmps, ops := []kv.Cmp{{Key: key}}, []kv.Op{{Key: key}}
+		ops[0].Value = make([]byte, bytes-kv.TxnBytes(cmps, ops))
+		return cmps, ops
+	}
+	backends(t, func(t *testing.T, s kv.KV) {
+		ctx := context.Background()
+		absent := func(key string) {
+			t.Helper()
+			if _, ok, err := s.Get(ctx, key); ok || err != nil {
+				t.Fatalf("a refused transaction wrote %s: %v", key, err)
+			}
+		}
+		cmps, ops := entries("fits", kv.MaxTxnOps)
+		if err := kv.CheckTxnBudget(cmps, ops, kv.IdentityTxnMaxBytes); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := s.Txn(ctx, cmps, ops); err != nil || !ok {
+			t.Fatalf("%d compares and writes: %v %v", kv.MaxTxnOps, ok, err)
+		}
+		cmps, ops = entries("over", kv.MaxTxnOps+1)
+		for name, txn := range map[string]struct {
+			cmps []kv.Cmp
+			ops  []kv.Op
+		}{"compares": {cmps, ops[:1]}, "writes": {cmps[:1], ops}} {
+			if err := kv.CheckTxnBudget(txn.cmps, txn.ops, 0); err == nil {
+				t.Fatalf("one of the %s too many passed the budget", name)
+			}
+			if ok, err := s.Txn(ctx, txn.cmps, txn.ops); err == nil || ok {
+				t.Fatalf("one of the %s too many: %v %v", name, ok, err)
+			}
+			absent(ops[0].Key)
+		}
+		for _, max := range []int{kv.IdentityTxnMaxBytes, kv.CleanupTxnMaxBytes} {
+			key := fmt.Sprintf("/budget/bytes/%d", max)
+			cmps, ops := sized(key, max)
+			if err := kv.CheckTxnBudget(cmps, ops, max); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := s.Txn(ctx, cmps, ops); err != nil || !ok {
+				t.Fatalf("%d bytes: %v %v", max, ok, err)
+			}
+			cmps, ops = sized(key, max+1)
+			if err := kv.CheckTxnBudget(cmps, ops, max); err == nil {
+				t.Fatalf("%d bytes passed a budget of %d", max+1, max)
+			}
+		}
+	})
+}

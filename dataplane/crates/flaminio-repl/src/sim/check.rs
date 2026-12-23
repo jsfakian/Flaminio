@@ -10,7 +10,292 @@ use crate::extent::Extent;
 use crate::msg::{Request, Response, ToReplica};
 use crate::replica::{Action, ReplicaCore, UNCERTAINTY_BUDGET};
 use crate::target::FencedAuthority;
-use crate::types::{Block, ChunkIdx, Epoch, Value, Version, VolumeId};
+use crate::types::{
+    Block, BootstrapId, ChunkIdx, Epoch, Profile, Role, StoreGeneration, StoreId, Value, Version,
+    VolumeId,
+};
+
+/// Independent identity observations. Checkers consume this history, never core flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityObs {
+    /// A replica began to bootstrap a Hello for store `expected`, on the store it has open.
+    HelloAccepted {
+        expected: StoreId,
+        opened: StoreId,
+    },
+    Registered {
+        node: u32,
+        uuid: StoreId,
+        generation: StoreGeneration,
+    },
+    DurableChunk {
+        node: u32,
+        uuid: StoreId,
+        chunk: ChunkIdx,
+    },
+    DurableFence {
+        node: u32,
+        uuid: StoreId,
+        epoch: Epoch,
+    },
+    GrantChecked {
+        node: u32,
+        uuid: StoreId,
+        epoch: Epoch,
+        first_epoch: Epoch,
+        role: Role,
+    },
+    PendingConsumed {
+        node: u32,
+        uuid: StoreId,
+        chunk: ChunkIdx,
+    },
+    Ready {
+        id: BootstrapId,
+        node: u32,
+        uuid: StoreId,
+        fence: Epoch,
+    },
+    Join {
+        node: u32,
+        uuid: StoreId,
+        complete: bool,
+        frontier_match: bool,
+    },
+    ProfileRefused {
+        profile: Profile,
+    },
+    ProfileAccepted {
+        profile: Profile,
+    },
+    Lost {
+        node: u32,
+        old: StoreId,
+        new: StoreId,
+    },
+    Cancelled {
+        id: BootstrapId,
+    },
+}
+
+fn durable_chunk(history: &[IdentityObs], node: u32, uuid: StoreId, chunk: ChunkIdx) -> bool {
+    history.iter().any(|obs| {
+        matches!(
+            obs,
+            IdentityObs::DurableChunk {
+                node: n,
+                uuid: u,
+                chunk: c
+            } if *n == node && *u == uuid && *c == chunk
+        )
+    })
+}
+
+fn durable_fence(history: &[IdentityObs], node: u32, uuid: StoreId) -> Epoch {
+    history
+        .iter()
+        .filter_map(|obs| match obs {
+            IdentityObs::DurableFence {
+                node: n,
+                uuid: u,
+                epoch,
+            } if *n == node && *u == uuid => Some(*epoch),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Each consumed pending ref has independently observed durable chunk and floor.
+pub fn initial_durable_before_earned(history: &[IdentityObs]) -> Result<(), String> {
+    for obs in history {
+        if let IdentityObs::PendingConsumed { node, uuid, chunk } = obs
+            && (!durable_chunk(history, *node, *uuid, *chunk)
+                || durable_fence(history, *node, *uuid) == 0)
+        {
+            return Err(
+                "initial_durable_before_earned: consumed pending without durable chunk and floor"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// INITIAL is issued only while the exact pending bit exists: a later MEMBER grant after
+/// consume is required, and a blank Ready after erasing an earned chunk is refused.
+pub fn initial_consumed_never_reissued(history: &[IdentityObs]) -> Result<(), String> {
+    let mut consumed = Vec::new();
+    for obs in history {
+        match obs {
+            IdentityObs::PendingConsumed { node, uuid, chunk } => {
+                consumed.push((*node, *uuid, *chunk));
+            }
+            IdentityObs::GrantChecked {
+                node,
+                uuid,
+                role: Role::Initial,
+                ..
+            } if consumed.iter().any(|(n, u, _)| n == node && u == uuid) => {
+                return Err(
+                    "initial_consumed_never_reissued: INITIAL reissued after consume".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A replica serves only Hellos that name the store it has open: the same node with another store
+/// is another replica.
+pub fn hello_names_opened_store(history: &[IdentityObs]) -> Result<(), String> {
+    for obs in history {
+        if let IdentityObs::HelloAccepted { expected, opened } = obs
+            && expected != opened
+        {
+            return Err("hello_names_opened_store: a Hello for another store was accepted".into());
+        }
+    }
+    Ok(())
+}
+
+/// Every cleanup/create/fence has a complete grant current at its Check point.
+pub fn bootstrap_current_authority(history: &[IdentityObs]) -> Result<(), String> {
+    for (index, obs) in history.iter().enumerate() {
+        if let IdentityObs::DurableFence { node, uuid, epoch } = obs {
+            let granted = history[..index].iter().any(|other| {
+                matches!(
+                    other,
+                    IdentityObs::GrantChecked {
+                        node: n,
+                        uuid: u,
+                        epoch: e,
+                        ..
+                    } if n == node && u == uuid && e == epoch
+                )
+            });
+            if !granted && *epoch > 0 {
+                return Err("bootstrap_current_authority: fence without a current grant".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ready/Fenced implies matching durable floor and completed action.
+pub fn fence_before_ready(history: &[IdentityObs]) -> Result<(), String> {
+    for obs in history {
+        if let IdentityObs::Ready {
+            node, uuid, fence, ..
+        } = obs
+            && durable_fence(history, *node, *uuid) < *fence
+        {
+            return Err("fence_before_ready: Ready without matching durable floor".into());
+        }
+        if let IdentityObs::Ready { fence, .. } = obs
+            && *fence == 0
+        {
+            return Err("fence_before_ready: Ready with empty floor".into());
+        }
+    }
+    Ok(())
+}
+
+/// Creation/reconstruction matches the exact granted operation and role.
+pub fn grant_role_before_create(history: &[IdentityObs]) -> Result<(), String> {
+    for (index, obs) in history.iter().enumerate() {
+        if let IdentityObs::DurableChunk { node, uuid, .. } = obs {
+            let granted = history[..index].iter().rev().find_map(|other| match other {
+                IdentityObs::GrantChecked {
+                    node: n,
+                    uuid: u,
+                    role,
+                    ..
+                } if n == node && u == uuid => Some(*role),
+                _ => None,
+            });
+            let granted = granted.is_some_and(|role| {
+                matches!(role, Role::Initial | Role::MoveDest | Role::ReplacementDest)
+            });
+            if !granted {
+                return Err(
+                    "grant_role_before_create: chunk created without a create role grant".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cancelled/superseded BootstrapId never publishes success.
+pub fn callbacks_cannot_resurrect(history: &[IdentityObs]) -> Result<(), String> {
+    let mut cancelled = Vec::new();
+    for obs in history {
+        match obs {
+            IdentityObs::Cancelled { id } => cancelled.push(*id),
+            IdentityObs::Ready { id, .. } if cancelled.contains(id) => {
+                return Err(
+                    "callbacks_cannot_resurrect: cancelled BootstrapId published Ready".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Replacement/join is bound to current epoch/version/operation/newRef.
+pub fn replacement_current_version(history: &[IdentityObs]) -> Result<(), String> {
+    for obs in history {
+        if let IdentityObs::Join {
+            complete: true,
+            frontier_match: false,
+            ..
+        } = obs
+        {
+            return Err("replacement_current_version: join on a stale frontier".into());
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot stages verified before join. Unsupported profiles refuse instead.
+pub fn history_before_join(history: &[IdentityObs]) -> Result<(), String> {
+    unsupported_profile_refused(history, Profile::Snapshot)
+}
+
+/// Committed and pinned roots exist on the joiner. Unsupported profiles refuse.
+pub fn roots_receipts_before_join(history: &[IdentityObs]) -> Result<(), String> {
+    unsupported_profile_refused(history, Profile::Roots)
+}
+
+fn unsupported_profile_refused(history: &[IdentityObs], profile: Profile) -> Result<(), String> {
+    if history
+        .iter()
+        .any(|obs| matches!(obs, IdentityObs::ProfileAccepted { profile: p } if *p == profile))
+    {
+        return Err(format!(
+            "unsupported_profile_refused: {profile:?} was accepted"
+        ));
+    }
+    Ok(())
+}
+
+/// Runs every ordinary identity assertion.
+pub fn check_identity(history: &[IdentityObs]) -> Result<(), String> {
+    initial_durable_before_earned(history)?;
+    initial_consumed_never_reissued(history)?;
+    hello_names_opened_store(history)?;
+    bootstrap_current_authority(history)?;
+    fence_before_ready(history)?;
+    grant_role_before_create(history)?;
+    callbacks_cannot_resurrect(history)?;
+    replacement_current_version(history)?;
+    history_before_join(history)?;
+    roots_receipts_before_join(history)?;
+    Ok(())
+}
 
 /// Independent reference state for bounded simulator inputs. Every admitted attempt keeps
 /// its exact extent/version, including duplicate and unanswered writes. There is deliberately

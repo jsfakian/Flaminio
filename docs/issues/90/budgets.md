@@ -218,7 +218,7 @@ permanent; it never grants cleanup/source authority and never deletes store-life
 
 | Operation | Comparisons | Maximum writes / bound |
 |---|---|---|
-| ConfirmRelease b | header+b chunks+ledger+node+gate+mode = b+5 | b chunks+header+ledger+gate <=b+3; b<=115 |
+| ConfirmRelease b | header+b chunks+store lifetime+gate+mode = b+4 | b chunks+gate =b+1; b<=64 as built |
 | Tombstone mark | header+root absent+gate+mode =4 (plus existing tenant/reference protection keys) | header+root+gate =3 (plus existing protection writes) |
 | Tombstone build one chunk, t<=7 refs | header+root+source chunk+t rows+t indexes+gate+mode =5+2t<=19 | root+t rows+t indexes+gate =2+2t<=16; <=64KiB |
 | Tombstone publish | header+root+gate+mode =4 | header deleted+root+gate =3 |

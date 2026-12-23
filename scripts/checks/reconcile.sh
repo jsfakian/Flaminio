@@ -21,14 +21,15 @@ FIRST_CHUNK=${FIRST_CHUNK:-0}
 [[ $FIRST_CHUNK =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "FIRST_CHUNK must be a chunk number: '$FIRST_CHUNK'"
 
 info=$(metactl "$VM_A" "$VM_A" get "$VOL")
-mapfile -t replicas < <(jq -r '[.volume.chunks[].replicas[]] | unique | .[]' <<<"$info")
+chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
+mapfile -t replicas < <(jq -r "[.volume.chunks[] | $chunk_replica_nodes | .[]] | unique | .[]" <<<"$info")
 chunks=$(jq '.volume.chunks | length' <<<"$info")
 chunk_bytes=$(jq -r '.volume.chunkBytes' <<<"$info")
 ((FIRST_CHUNK < chunks)) || die "FIRST_CHUNK $FIRST_CHUNK: $VOL has $chunks chunks"
 [[ " ${replicas[*]} " == *" $NODE "* ]] || die "$NODE holds no replica of $VOL: no read would be local"
 # The chunks after the first with a replica on NODE, for the misaligned read's probe.
 local_chunks=$(jq -r --arg n "$NODE" \
-    '[.volume.chunks | to_entries[] | select(.key >= 1 and (.value.replicas | index($n))) | .key] | join(" ")' \
+    "[.volume.chunks | to_entries[] | select(.key >= 1 and (.value | $chunk_replica_nodes | index(\$n))) | .key] | join(\" \")" \
     <<<"$info")
 log "$VOL: $chunks chunks on ${replicas[*]}; restarting every replica, then attaching on $NODE"
 for vm in $(vms_of overlay); do

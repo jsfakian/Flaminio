@@ -89,3 +89,455 @@ Full real reviewer artifacts: audit `review-inputs/90-r3-code.json`, audit `revi
 Resolution: The required fresh review scopes returned zero comments including Nits. No approval is inferred. Historical approvals remain separate; subsequent revisions unapproved. No runtime/dependency/lab changes.
 
 Status: clear.
+
+## Implementation review
+
+Issue base: `43c0d99bf27d8277b2ace39b627287d51a5e2f26`.
+Implementation and tests landed through `641542af5ea7d49f2613af8acb58b92784e1f238`.
+
+### Code/security round 1 — reviewed `641542af5ea7d49f2613af8acb58b92784e1f238`
+
+Four parts, code and security each. Built-in review skills were unavailable; reviewers
+inspected the frozen diffs directly. Round is **not clear**.
+
+| Part | Code | Security |
+|---|---|---|
+| metadata (`api/proto`, `api/testdata`, `meta/`, `pkg/captoken/`) | 2 High, 8 Medium, 4 Low | 2 High, 3 Medium, 2 Low |
+| replication core (`flaminio-repl/`, `dataplane/fuzz/`) | 2 High, 4 Medium, 3 Low | 2 High, 2 Medium, 2 Low |
+| data plane (`flaminio-net/`, `flaminio-node/`, `flaminio-io/`, `flaminio-metaclient/`, `flaminio-disktool/`) | 3 High, 10 Medium, 3 Low | 4 High, 4 Medium, 2 Low |
+| CSI, agent, scripts, docs | 1 High, 5 Medium, 4 Low | 2 Medium, 3 Low |
+
+Merged Low-or-worse findings (overlaps collapsed):
+
+**Metadata**
+- **R1-M-H1 High:** heartbeat `PutTTL` after a compare-only txn can restore `alive` after a UUID change.
+- **R1-M-H2 High:** grant records are mutated without the table lock.
+- **R1-M-H3 High:** chunk quarantine-to-exact correction is a no-op; Attach can issue a token for empty refs.
+- **R1-M-M1 Medium:** `RegisterNode` still mutates while ENROLLING.
+- **R1-M-M2 Medium:** Mem `BeginSnapshot` clones before the 64MiB cap.
+- **R1-M-M3 Medium:** new RPC auth matrix and proto caller comments are incomplete.
+- **R1-M-M4 Medium:** tombstone build charges every header fence holder on every chunk.
+- **R1-M-M5 Medium:** ConfirmDeletion lost-reply retry returns Aborted.
+- **R1-M-M6 Medium:** `GetEnrollmentItem` never returns the stored binding.
+- **R1-M-M7 Medium:** inventory does not freeze `store-lifetime` records.
+- **R1-M-M8 Medium:** CheckDrain is unavailable before activation.
+- **R1-M-M9 Medium:** identity-v4 fixture is only the four literal frames.
+- **R1-M-L1 Low:** ObserveEnrollmentStore skips insecure-mode and own-node re-check.
+- **R1-M-L2 Low:** `Sign` accepts an all-zero FLCTv3 LID.
+- **R1-M-L3 Low:** creating-volume missing-chunk tombstone step omits the replica gate.
+- **R1-M-L4 Low:** post-publish chunk drop is unbounded and ungated.
+- **R1-M-L5 Low:** ListTombstones 32KiB accounting can skip an unreturned row.
+- **R1-M-L6 Low:** identity `volumeResponse` falls back to legacy protobuf.
+
+**Replication core**
+- **R1-R-H1 High:** `join_stale_frontier` has no caught-mutant test.
+- **R1-R-H2 High:** `identity_alias` test forges the counterexample.
+- **R1-R-H3 High:** client I/O is admitted while initial copies are still pending.
+- **R1-R-M1 Medium:** several named identity checkers do not observe their rules.
+- **R1-R-M2 Medium:** `finish_grant` picks a volume by epoch, not volume id.
+- **R1-R-M3 Medium:** `GrantFinished` does not check `proof.floor_epoch`.
+- **R1-R-M4 Medium:** grant-before-create witness does not run post-move `BeginResync`.
+- **R1-R-M5 Medium:** `bootstrap_current_authority` accepts a fence with no grant at that epoch.
+- **R1-R-L1 Low:** v4 fuzz ignores `encode_checked` failure.
+- **R1-R-L2 Low:** identity simulator cannot delay cleanup/fence/create callbacks independently.
+- **R1-R-L3 Low:** `witness_bootstrap_authority` records a fence that never happened.
+- **R1-R-L4 Low:** duplicate grant-page retry does not require an identical page.
+
+**Data plane**
+- **R1-D-H1 High:** remote Hello always sends profile 0, so proven FE0 replicas cannot open.
+- **R1-D-H2 High:** Ready sessions keep the pending admission slot until disconnect.
+- **R1-D-H3 High:** metaclient is one serial worker; a stalled bootstrap RPC blocks control.
+- **R1-D-H4 High:** one authenticated peer can fill the pre-Hello pool.
+- **R1-D-M1 Medium:** one metadata RPC can exceed 6s and try every endpoint.
+- **R1-D-M2 Medium:** cancel before Open returns never cancels the metadata grant.
+- **R1-D-M3 Medium:** failed Hellos leak `HelloAttempt` state.
+- **R1-D-M4 Medium:** admission failure after Ready leaves an installed replica session.
+- **R1-D-M5 Medium:** TLS/Hello share one 8s timer; 5s/3s deadlines are not separate.
+- **R1-D-M6 Medium:** grant pages and authorization storage are uncapped / uncharged before Open.
+- **R1-D-M7 Medium:** a grant row with no replica ref is treated as this store.
+- **R1-D-M8 Medium:** named adapter tests for FE0 Hello, flood, stalled metadata, replacement, and FE0 detach/LID are missing.
+- **R1-D-L1 Low:** synthetic local Hello never takes a pending slot.
+- **R1-D-L2 Low:** `detach-device-v2` checks LID, then drops the lock before v1 detach.
+- **R1-D-L3 Low:** test helper `ReplicaService::hello` rewrites `first_epoch` 0 to 1.
+- **R1-D-L4 Low:** legacy `verify()` now accepts FLCTv3.
+
+**CSI, agent, scripts, docs**
+- **R1-C-H1 High:** `make meta-smoke` activates identity, then registers nodes with no store UUID.
+- **R1-C-M1 Medium:** CSI FE0/LID/v2/paged local-target rules have almost no tests.
+- **R1-C-M2 Medium:** FE0 skips the CSI incarnation profile cache.
+- **R1-C-M3 Medium:** paged CSI attach reassembles with discovery paging, not the attach summary.
+- **R1-C-M4 Medium:** volume deletion still waits on the CSI sweep.
+- **R1-C-M5 Medium:** empty-cluster identity activation has no script test.
+- **R1-C-M6 Medium:** paged GetVolume assembly is unbounded and can hang.
+- **R1-C-L1 Low:** empty-inventory check omits identity prefixes.
+- **R1-C-L2 Low:** `vol-confirm` still treats CSI and the agent as sweepers.
+- **R1-C-L3 Low:** CSI tombstone helpers remain; tests still use an insecure client.
+- **R1-C-L4 Low:** agent device-path checks are untested.
+- **R1-C-L5 Low:** `device-info-v2` decoder has no fuzz target.
+- **R1-C-L6 Low:** paged assembly accepts a 16-byte zero LID.
+
+Status: needs_fix.
+
+Resolution: every finding above has a fix in the round 1 fix commit, with regression tests in
+`review_r1_test.go`, `identity_r1*_test.go`, `host_path_test.go`, `device_info_v2_fuzz_test.go`,
+`tests/budget.rs`, `identity-activation-test.sh` and the crates' own test modules. None is
+declared closed here: round 2 dispositions them against the fix.
+
+Found while running the gates, also fixed and in round 2's scope (reasons in `decisions.md`):
+the metadata client never reached a third endpoint after two dead ones; idle metadata workers
+did not recheck admission; `make contracts` had a quoting error and pre-identity interop
+fixtures; `make hygiene` failed on code that identity left unused.
+
+### Round 2
+
+Reviewed `641542a..0c02b54` except generated files: code correctness (medium) and security.
+Status: needs_fix. Round 1 findings not named here were confirmed fixed. Those left open:
+
+- **R1-R-H1, R1-R-H2 High:** the `join_stale_frontier` and `identity_alias` mutants were caught by
+  their witnesses, not by the production rule. Fixed: one path for clean and mutant runs; the
+  checkers see what the target proposed, the store that answered and the Hello accepted.
+- **R1-C-H1 High:** `meta-smoke` waited through `bash -c` for a shell function. Fixed:
+  `store_registered`, with script tests.
+- **R1-M-H3 High, R1-M-M7 Medium:** R2-M-1 to R2-M-3 and R2-M-5.
+- **R1-R-H3, R1-R-M1 Medium, R1-R-L2 Low:** no test of the target's pending-copy barrier; late
+  callbacks never delivered. Fixed with target tests and `witness_late_callbacks`.
+- **R1-M-M9 Medium:** the wire fixture held four frames. Fixed: every profile and mode, maximal and
+  refused frames, FLCT v1 to v3, checked by Go and Rust (`decisions.md` for what stays out).
+- **R1-D-L1 Low:** R2-D-1.
+
+New findings, each fixed in the round 2 fix commit with a regression test unless noted:
+
+- **R2-M-1 High:** quarantining a chunk rewrote its header from the stored one, losing the
+  conversion and fence holders.
+- **R2-M-2 High:** quarantining an item again overwrote its saved source.
+- **R2-M-3 High:** correcting a chunk left its volume quarantined, and verification accepted it.
+- **R2-M-4 Medium:** verification bounded conversion records at 2048 bytes, their writer at 8192.
+- **R2-M-5 Medium:** an existing store-lifetime record made enrollment impossible to finish.
+- **R2-M-6 Low:** an ambiguous commit revoked a lease its key may use. No test: it needs an etcd
+  error after a commit.
+- **R2-M-7 Low:** sources of kinds never rebuilt from them were saved. No test.
+- **R2-M-8 Low:** a fence holder was charged bytes.
+- **R2-D-1 High:** a replaced or detached local Hello leaked an active-session slot; 16 stopped
+  the node's local sessions.
+- **R2-D-2 Medium:** a late refresh replaced newer exact refs.
+- **R2-D-3 Low:** an older Hello finishing last replaced a newer session. No test of its own.
+- **R2-C-1 Medium:** one quarantined volume stopped every drain.
+- **R2-C-2 Medium:** `meta-smoke` no longer registered the witness. Lab only, not run.
+- **R2-C-3 Medium:** `docs/lab.md` was stale.
+
+Nits: the busy-answer lock and the `confirm.sh` wording are fixed. `FinishReplicaGrant` holding the
+grant lock across one etcd check, and workers left polling when a later one cannot start, stay.
+
+### Round 3
+
+Reviewed `0c02b54..0a26bfa` except the generated fixture: code correctness (medium) and security.
+Status: needs_fix. Round 2 findings not named here were confirmed fixed. Each finding is fixed in
+the round 3 fix commit, with a test that fails without the fix:
+
+- **R3-M-1 Medium (rest of R2-M-3):** nothing tested that whole verification checks quarantines.
+- **R3-M-2 Low (rest of R2-M-6):** a commit whose reply was lost, then a failed retry, still
+  revoked the lease of the key it wrote. A new lease is now never revoked; unused, it expires.
+- **R3-D-1 Low (rest of R2-D-2):** a refresh sent before a replacement was applied undid it, since a
+  replacement keeps the row's version. The answer to such a refresh is dropped.
+- **R3-D-2 Low (R2-D-3 and the local-session guards):** untested. The new test also showed that a
+  local session stayed open in the store when its target went away during the next Hello: every
+  place that replaces a local session now closes it.
+
+Nits: the misplaced comment and the drain documentation are fixed. An ISR change built from a row
+of another version waits for the next refresh instead of being refused at once: safe, kept.
+
+### Round 4
+
+Reviewed `0a26bfa..d6a1b8e`: code correctness (medium) and security. Status: needs_fix. R3-M-1,
+R3-M-2 and R3-D-2 were confirmed fixed. Each finding is fixed in the round 4 fix commit, with a
+test that fails without the fix:
+
+- **R4-D-1 Low (rest of R3-D-1):** a refused ISR change answered with rows read before a replacement
+  could still undo it. A move or replacement ends only with an ISR change, which raises the row's
+  version, so a row of the same version without the move held is older and is ignored.
+- **R4-D-2 Low:** dropping refresh answers after each replacement could hold off every refresh
+  during a run of them. The rule above makes that unnecessary: no answer is dropped.
+- **R4-D-3 Low:** four of the places that close a local session had no test.
+
+Nit kept: a new lease whose transaction loses its compare on the first attempt also waits to expire.
+
+### Round 5
+
+Reviewed `d6a1b8e..c9848f0`: security clear; code correctness (medium) needs_fix. R4-D-1 and
+R4-D-3 were confirmed fixed, R4-D-2 in code only:
+
+- **R5-D-1 Low:** nothing tested that a refresh in flight survives a replacement, though round 4
+  says so. Fixed with a test (rest: R6-D-1).
+
+Nit fixed: the rule of R4-D-1 is tested for ordinary moves too.
+
+### Round 6
+
+An extra round the user approved after the loop's limit. Reviewed `c9848f0..81bebe1` (tests and
+report only), code correctness and security together: needs_fix, no production or security problem.
+The round 5 Nit was confirmed fixed, R5-D-1 partly:
+
+- **R6-D-1 Low (rest of R5-D-1):** the test did not check that the pages a paged refresh has already
+  collected survive a replacement. Fixed as the reviewer proposed and tried; not reviewed again.
+
+### Round 7
+
+The one round the user asked for after the conformance check. Reviewed `81bebe1..b217f72`, code
+correctness (medium) and security: both needs_fix. R6-D-1 was confirmed fixed. Neither found a way
+to delete a copy in use, to bypass authorization, or for an empty store to become a member.
+
+- **R7-S-1 Medium, R7-C-2 High (one cause):** a chunk whose ISR names a lost store and cannot shrink
+  had every Hello to the node's new store refused, so none of the node's other chunks of the volume
+  was restored. Fixed: the chunk is withheld whether or not its ISR names the store, and the target
+  treats the node as failed for that chunk only. The simulator now checks progress chunk by chunk;
+  before, one stuck chunk ended the check for its whole run.
+- **R7-C-1 High:** a refused replacement was sent again at once, for ever, ahead of every later
+  chunk. Fixed: it waits for the next refresh, and a chunk with full release slots is not asked for.
+- **Found by the stricter check:** the join of a store lost since its resync, on a chunk that is
+  also moving, never ended, and its reads and writes hung. Fixed: the target makes the change
+  without that store.
+- **R7-S-2, R7-S-3 Low, R7-C-3 Medium:** protocol, decisions and contracts described withholding and
+  the release confirmation wrongly. Corrected to the code.
+- **R7-C-4 Medium:** nothing tested that a session being set up keeps a released copy. Test added; it
+  fails without the guard.
+- **R7-C-5 Low:** `stores` stopped at a large volume that changed while it was read. It starts that
+  volume again, up to 5 times, then reports it and goes on.
+- **Nits R7-S-4, R7-C-N1:** fixed.
+
+New simulator mutants: `catches_new_store_stands_for_lost`, `catches_refused_first`,
+`catches_keep_lost_joiner`. The fixes of this round have not been reviewed.
+
+### Round 8
+
+Reviewed `b217f72..acaf47e`: the round 7 fixes, and the tests the conformance check asked for. Code
+review: needs_fix (2 Medium, 3 Low, 1 Nit). Security review: needs_fix (2 Medium, 1 Low). All fixed:
+
+- **R8-C-1 (Medium)** an unreachable member that failed first could leave the ISR before one whose
+  store is lost, and with it the only copy. `member_failed` now removes the lost store in its
+  place, and an ISR of lost stores alone is never asked for. Scenario
+  `loss_beside_an_unreachable_member`, bug `remove_lost_like_others`.
+- **R8-S-1 (Medium)** a chunk with initial copies pending had the service refuse the ISR changes of
+  every chunk in its request. The target leaves it out. Scenario `failure_beside_missing_copies`,
+  bug `admit_pending_io`.
+- **R8-S-2 (Medium), R8-S-3 (Low)** an old store put back during its replacement stopped the chunk's
+  ISR changes, or could stand for the new one. It is withheld. Scenario `old_store_returns`, bug
+  `old_store_stands`.
+- **R8-C-2 (Medium)** guards without a test. Each guard of a lost store was removed in turn, in a
+  copy: 13 mutations, each now fails a test.
+- **R8-C-3 (Low)** `Settle` went to a joiner whose store was lost. **R8-C-4 (Low)**
+  `flaminio-meta stores` did not start again when the first page was refused. **R8-C-5 (Low)**
+  refused chunks of low index could take every turn. **R8-C-6 (Nit)** budgets.md's ConfirmRelease
+  row.
+
+Not changed: a refused ISR change is made again without a pause (R8-S-1's last suggestion). Its
+answer carries the current rows, so the next request differs, and the one known refusal that
+repeats is no longer sent.
+
+### Round 9
+
+Reviewed `acaf47e..7963ee6`: the round 8 fixes and three new tests. Code review: needs_fix (1 High).
+Security review: needs_fix (2 Medium, 1 Low, 1 Nit). All fixed:
+
+- **R9-C-1 (High), R9-S-1 (Medium), one cause:** a takeover's removals stood when the fenced member
+  lost its store before they committed. The only copies could leave the ISR, or an empty ISR was asked
+  for without end, which held up the volume's other changes. They are now decided anew at each pass.
+  Scenario `loss_after_a_takeover_removal`, bug `keep_takeover_removals`.
+- **R9-S-2 (Medium)** taking back a removal already asked made its member readable while the request
+  could still commit: a deposed target could serve a stale read. Reads now wait for a newer ISR version,
+  as for a move's source. The simulator checks every read of a current target against the service's
+  ISR. Scenario `delayed_removal_commits`, bug `read_after_asked_removal`.
+- **R9-S-3 (Low)** a member away could be kept in place of one with an open session.
+- **R9-S-4 (Nit)** `meta-interop.sh`'s ports are below the ephemeral range, and a fixture that does not
+  start shows its log.
+
+The first version of the fix left a removal whose answer was lost unknown to the target (cluster
+simulator, seed 18204): it now asks until it learns the outcome. 40,000 seeds pass.
+
+The reviewer's six sequences were run again on the fixed code.
+
+### Round 10
+
+Reviewed `7963ee6..ce06785`: the round 9 fixes and the lab's LAB-1 fix. Code review: 1 Low, 3 Nits.
+Security review: needs_fix (2 Medium). Round 9's fixes were found complete. All fixed:
+
+- **S10-1 (Medium), C10-3:** any `Fenced` reply renewed the bound on a changed grant's retries, even one
+  the target then ignored. A faulty replica could stay in the ISR and block writes without end. Only a
+  session that opens ends the count now.
+- **S10-2 (Medium)** a refusal for a completed initial copy was retried without a bound: same effect. One
+  count covers both reasons.
+- **C10-1 (Low)** the reason a remote replica sends was not tested:
+  `a_replica_names_a_changed_grant_in_its_refusal`.
+- **C10-2, C10-4 (Nits)** a local refusal after the request timeout no longer skips the reconnect delay;
+  the protocol document names every refusal that is not left to the timeout.
+
+Three injected bugs (count ended by any reply, no reason sent, no bound) each fail a test.
+
+### Round 11
+
+Reviewed `ce06785..2c6f33c`, without the dependency updates merged from `main`. Code review: needs_fix
+(1 High, 1 Low). Security review: S10-1 and S10-2 are closed; 1 Low, 1 Nit.
+
+- **C11-1 (High, since the first implementation), fixed:** a node sent all its initial copies in one
+  request, and the service refuses more than 32. A new volume of more than 32 chunks (over 8 GiB at the
+  default chunk size) never opened. The lab's volumes were smaller. They now go in batches; the model
+  enforces the same limit. Tests `initial_copies_are_completed_in_batches`,
+  `a_new_volume_of_many_chunks_opens` (two nodes, 130 chunks) and
+  `an_overtaken_completion_is_asked_for_again_at_once`.
+- **C11-2 (Low), fixed:** test `a_refusal_after_the_timeout_opens_no_session`.
+- **S11-1 (Low, older), accepted:** see [decisions](decisions.md). **S11-2 (Nit), fixed:** wording.
+
+Three injected bugs (no batches, no retry of an overtaken completion, no check that the session still
+waits) each fail a test.
+
+### Round 12
+
+Reviewed `2c6f33c..b0f856c`. The code reviewer also compared every request's size with the service's
+limits. Code review: 2 Medium, 2 Low, all older than the delta. Security review: nothing new; 1 older
+Low, 1 Nit. All fixed:
+
+- **C12-1 (Medium)** the service kept the grant of every opened session for 30 s, and holds 128 for the
+  whole cluster: a failover of many volumes would have been refused for that long. The node gives the
+  grant back once the session is open.
+- **C12-2 (Medium)** a grant page was read one record at a time under the lock of all grants. By the
+  reviewer's estimate, sessions of a volume of a few thousand chunks would never open within the request
+  timeout. It is now a few range reads, outside that lock.
+- **S12-1 (Low)** the target asked members to settle chunks whose first copies were still pending. They
+  drop that request, so a late refresh failed a healthy member of a new volume.
+- **C12-3, C12-4 (Low), S12-2 (Nit)** the engine tests' model pages grants as the service does, the
+  many-chunk test has 1000 chunks and requires both copies in the ISR, and a refused completion is
+  tested to change nothing.
+
+Tests: `a_chunk_with_initial_copies_pending_is_not_settled`, `a_refused_completion_changes_no_chunk`,
+`TestGrantChunksAreReadInWindows`, `TestAGrantPageReadBlocksNoOtherGrant`. Three injected bugs (settle
+while pending, a completion that is not atomic, a grant kept) each fail a test. The time to open a large
+volume against etcd over a network has not been measured.
+
+### Round 13
+
+Reviewed `b0f856c..5b29d22`. Security review: clear; S13-1 (Nit: page reads in progress are not counted
+against the grant limits, which gives a caller nothing `GetVolume` does not) is left. Code review:
+1 Medium, 2 Nits, fixed:
+
+- **C13-1 (Medium)** a page was read as a range only where the node holds at least half of the volume's
+  chunks: with four nodes or more it was still one request per chunk. It is now read in windows of 256
+  chunks, whatever the node holds.
+- **C13-2, C13-3 (Nits)** the bound of one range read, and a test that failed outside its goroutine.
+
+### Round 14
+
+Reviewed `5b29d22..1416048`, correctness and security together: clear, 2 Nits, fixed: a stray key in a
+volume's chunks now refuses the page instead of reading it again until the call's deadline, and the lock
+test reports the bug instead of hanging. **State: clear.**
+
+Later, the review of #84 found that `flaminio-meta tombstones` no longer named the pending nodes, as
+the service now answers for one store at a time: `make vol-delete` waited for nothing and said that no
+tombstone was left. The command now names the nodes that list each tombstone (`TestTombstones`).
+
+## Lab run
+
+2026-12-23, on `rhythm` and `rhythm-backup` (qualified physical clock), at `9c815e4`. A temporary
+etcd and metadata service on fl-a (one member each) kept the shared database out of it. Devices:
+a 40 GiB image on `rhythm`, `/dev/ssd/flaminio-data` on `rhythm-backup`, both formatted for the run.
+
+| Check | Result |
+|---|---|
+| Upgrade: 2 GiB written by the previous release (`43c0d99`'s service and daemon), then enrolled with profiles 0 and 3 | 11 items bound and verified; activated. Create and attach refused before activation, and so was an activation with a wrong digest. Nodes started early registered by themselves after it |
+| First-epoch-0 volume through the service, daemon, CSI node code and `ublk` | Old data intact; three rounds of stage, publish, write, read, unpublish, unstage; no device left |
+| Lost disk: `/dev/ssd/flaminio-data` erased with writes before, during and after the outage | A blank disk is refused without `--format`; the new store registers as generation 2; 40 chunks rebuilt under load |
+| Each rebuilt disk read alone, the other node stopped | Every byte of both volumes as written |
+| Deletion of both volumes | Confirmed by both nodes within 15 s; 0 clusters used after a restart |
+
+Limits of the run: the first-epoch-0 volume was made by removing its first epoch (and the fields
+newer than it) from the record after the previous release had written the data; the disks do not hold
+that number. The CSI node code ran as a test process with canned Kubernetes API answers, not as a pod.
+No node was powered off, and the metadata service had one instance.
+
+**Found and fixed: LAB-1 (Medium), slow rebuild with redundancy lost again and again.** A role change
+opens a new session, and the next chunk's replacement often changed the membership while that session's
+grant was read. The refusal then waited 3 s for the request timeout, which failed the healthy node: all
+chunks rebuilt so far left the ISR and rejoined. Data stayed correct. The Hello is now sent again at once
+(`grant_changed`); tests `a_changed_grant_is_asked_for_again_at_once` and
+`a_remote_changed_grant_does_not_wait_for_the_timeout`. With the fix the other disk was replaced the same
+way: 7 such refusals, no timeout after any of them, no rebuilt chunk dropped, 111 s against about 165 s.
+The fix was reviewed in round 10.
+
+**Open:** with both volumes rebuilding at once under writes over 1 GbE, the copy of one timed out 4 times
+before its first chunk joined, then went on. Copies in flight are bounded for each volume, not for each
+link (§7, "Bulk work is bounded"), which would explain it; not confirmed. Released copies on a store that
+is gone stay listed, as decided (#13).
+
+## Conformance
+
+Checked `43c0d99..0c19b27`: **FAIL**. The lab campaign has not run. Blocking:
+
+- **B1:** a completed move adds its source to `released_refs`, which nothing ever removes from, and
+  which holds two. A chunk cannot move back to such a store, and its third move cannot finish.
+- **B2:** a pending deletion converted from the old format is quarantined but still listed, so the
+  node deletes its replicas and can never confirm.
+- **B3:** `IdentityTarget`, `IdentityMetadata` and `CompletionFrontier` are used by the simulator
+  only, so its replacement, source, ack and frontier mutants do not check the production rules.
+- **B4:** the planned legacy-cleanup and garbage-collection mutants do not exist.
+- **B5:** the paged read and attach, replacement reconstruction and the tables below lack tests.
+
+| Rule / commitment | Verdict | Evidence |
+|---|---|---|
+| S1 Record identity | PASS | `meta/service/register.go`, `engine.rs` registration; `identity_service_test.go:59` (both backends: A→B→A, label CAS, delayed heartbeat), `TestIdentityLifetimeSurvivesHeartbeatExpiryAndReregister`. ForgetNode deferred (decisions.md) |
+| S2 Exact session identity | FAIL (test) | Built: Hello binding `engine.rs:4506-4525`, grant `grant.go:120-240`; tests `identity_remote_tls_hello_refuses_wrong_uuid_and_old_token_before_mutation`, `fast_read_admission_and_completion_check_store_identity`. Old ack/lease non-transfer is tested only on the sim-only model (B3) |
+| S3 Authorized durable bootstrap | FAIL (partial test) | Built: `replica.rs` Bootstrap, `replica/mod.rs:481`, `grant.go`; tests `initial_hello_creates_then_member_reopen_and_fence_survives_restart`, `member_hello_never_recreates_a_missing_chunk`, `replica_grant_test.go:72`. Missing: etcd compaction, gate/mode change across pages, chunk-set substitution, 32-row accept and b+4/b+1 bounds, completion epoch/version races, expired grant, takeover and partial-creation restart, metadata-outage behaviour |
+| S4 Treat loss honestly | FAIL (test) | Built: registration never rewrites refs; grant refuses a mismatched ref. No adapter or engine test found where a member's UUID changes and the ISR shrinks or waits; old-ref credit is model-only (B3) |
+| S5 Replacement admission | FAIL | `isr_identity.go:277`, `identity_records.go` CheckReplace, `engine.rs:4727`; `identity_service_test.go:198` covers admission refusals only. B1, B3, B5 |
+| S6 Lost source and fencing | FAIL (test) | Built: CheckReplace needs a surviving ISR; MEMBER never creates. All-ISR-lost is tested only by `catches_promote_blank_source` on the model |
+| S7 Format, cleanup, contracts | FAIL | Native exact-ref cleanup tested (`identity_service_test.go:59`). B1, B2. Status shows refs and node store UUID only: a quarantined volume returns "volume is quarantined" (`service.go:309`), and no output shows observed/earned mismatch or blocked chunks. No budget+1 cleanup fixtures |
+| S8 Legacy activation | FAIL | Phases, quarantine, correction, FE0: `store_enrollment_test.go:139,254,341,459`. B2. No tests for tombstone projection, paged-legacy path, 16/+1 or 120/+1, lost replies per phase, activation races, CLI `enroll-store`, daemon Observe |
+| S9 Executable proof and scope | FAIL | B3, B4. Physical qualification: lab, pending |
+| Identity/registration design | PASS | As S1 |
+| Consumable INITIAL | PASS | `grant.go:440`; `catches_earn_before_initial_durable`, `catches_reissue_consumed_initial`, `replica_grant_test.go:170-210` |
+| Pinned KV snapshot | FAIL (partial) | `meta/kv/snapshot.go:80-90` clones the whole database per handle; core-design requires one image shared per revision. With the 64 MiB cap this limits concurrent grants as the database grows |
+| Wire v4 profile | PASS | `frame.rs:32`, `api/testdata/replica-identity-v4.json`; `identity_v4_shared_*`, `TestReplicaIdentityV4Fixture` |
+| Resource caps and metaclient | FAIL (partial) | Caps `session.rs:252-263,750-753`, `metaclient/src/lib.rs`; `tests/budget.rs`. Queues are FIFO: no round-robin by volume/peer |
+| B90 and transaction table | FAIL (test) | B90 caps: `initialization_geometry_test.go:18-32`. Most boundary fixtures in budgets.md "Planned both-backend boundary tests" are absent |
+| Paged legacy read/attach | FAIL (test) | `meta/service/paged.go`; B5 |
+| Cleanup schema3 | FAIL | `cleanup_identity.go`; B1, B2 |
+| FE0/LID local target and CSI | FAIL (partial test) | `runtime.rs:525-700`, `text.rs:214-260`, CSI `owners.go`; `delayed_old_lid_detach_does_not_stop_the_replacement`, `identity_r1*_test.go`. No parser or daemon tests for `device-info-v2` / `attachment-status-v2`, the 1024/+1 line cap or v1 FE0 refusal; no Go-Rust-CSI FE0 acceptance test |
+| Go/Rust interop for grants and replacement | FAIL (test) | `meta-interop` and `interop.rs` call no grant, initial completion, replacement or cleanup RPC (only the static wire fixture) |
+| NOSPACE delete-only exception | FAIL (test) | Existing #76 tests still pass the path (`create_test.go:523`, `create_nospace_etcd_test.go:19`); the #90 model check and mutant are missing (B4) |
+| Docs | FAIL (partial) | Protocol §§1/3/6/7/9, architecture §10.1, README, lab guide, follow-ups, Makefile help updated. See below |
+| Lab campaign | Pending | Not run; not counted as a failure |
+
+### Re-run after round 7
+
+Checked `0c19b27..c5f4c14`: **FAIL, tests only**; no missing or wrong production behaviour found.
+B1, B2, B3 and B4 are closed, B5 partly. S1 to S7 and S9 pass, as do every design row not named
+here. The lab campaign is pending. The fixes of round 7 have not been reviewed. Still open:
+
+- **Paged read and attach (and S8):** no engine test covers the data plane's paged attach and refresh
+  (`apply_page`), and no service test sends a target nonce to `AttachIdentityVolume`.
+- **B90 and transaction table:** no test of the transaction budget (120 compares or writes, bytes) at
+  its limit and one over, of the 1.5 MiB legacy source bound, or of the tombstone root and index caps.
+- **Bootstrap tests named in core-design.md:** 32 completion rows accepted, completion racing an epoch
+  or version change, an expired grant, a metadata outage during bootstrap.
+- **FE0/LID:** the CSI side of `attachment-status-v2`, and a Go-Rust-CSI first-epoch-0 acceptance test.
+
+Untested where the verdict is PASS: the replica-side `admit_pending_io` mutant is set by no test; no
+mutant trips `no_authoritative_source_no_success` or the simulator's `pending_initial_blocks_io`; the
+full copy of a move's destination has a unit test only; no concurrent activation race; the daemon's
+`observe_enrollment`. `flaminio-meta stores` does not show a quarantined pending deletion.
+
+### Re-run after round 8
+
+Checked `c5f4c14..dde0dec`: **PASS**. S1 to S9 and every design row pass; rows the delta does not
+touch are carried from the earlier check. The rows left open before are closed. The full
+first-epoch-0 run through service, daemon and CSI is deferred to the lab, and the lab campaign is
+pending. The fixes of round 8 were checked for conformance only: no code or security review of them.
+
+Documentation drift it named (contracts.md's ConfirmRelease comparisons, the first-epoch-0 run
+missing from the design's lab section, the retry decision) is corrected. Added since:
+`enrollment_observes_the_opened_store` (`make meta-interop`), `TestRacingActivations`, and a version 3
+token body shared by the Go and Rust tests; each fails when its code is broken. A move destination's full copy has a unit test only, and `flaminio-meta stores`
+does not show a quarantined pending deletion.
+
+### Re-run after round 12
+
+Checked `dde0dec..5b29d22`: **PASS**. S1 to S9 and every design row the delta touches pass; the lab
+campaign has run. No contract drift. Limits of the lab evidence: it ran at `9c815e4`, and only the LAB-1
+fix was run there again. Batched completion and the fixes of rounds 10 to 13 have not run in the lab.

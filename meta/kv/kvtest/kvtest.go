@@ -18,7 +18,15 @@ import (
 // Etcd runs a single-member etcd in a temporary directory for the test, and returns a KV on it.
 func Etcd(t *testing.T) *kv.Etcd {
 	t.Helper()
-	_, c := startEtcd(t)
+	_, c := startEtcd(t, 0)
+	return kv.NewEtcd(c)
+}
+
+// EtcdMaxRequest is Etcd with another limit on a request's bytes, for a test that seeds a value
+// etcd's own limit of 1.5 MiB leaves no room for.
+func EtcdMaxRequest(t *testing.T, bytes uint) *kv.Etcd {
+	t.Helper()
+	_, c := startEtcd(t, bytes)
 	return kv.NewEtcd(c)
 }
 
@@ -32,7 +40,7 @@ type Cluster struct {
 // Start runs a single-member etcd and returns the cluster handle.
 func Start(t *testing.T) *Cluster {
 	t.Helper()
-	e, c := startEtcd(t)
+	e, c := startEtcd(t, 0)
 	return &Cluster{KV: kv.NewEtcd(c), Client: c, Embed: e}
 }
 
@@ -56,10 +64,13 @@ func (cl *Cluster) ActivateNoSpace(t *testing.T) {
 	}
 }
 
-func startEtcd(t *testing.T) (*embed.Etcd, *clientv3.Client) {
+func startEtcd(t *testing.T, maxRequest uint) (*embed.Etcd, *clientv3.Client) {
 	t.Helper()
 	cfg := embed.NewConfig()
 	cfg.Dir = t.TempDir()
+	if maxRequest != 0 {
+		cfg.MaxRequestBytes = maxRequest
+	}
 	cfg.ZapLoggerBuilder = embed.NewZapLoggerBuilder(zap.NewNop())
 	client, _ := url.Parse("http://127.0.0.1:0")
 	peer, _ := url.Parse("http://127.0.0.1:0")

@@ -4,6 +4,8 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -102,13 +104,46 @@ func run() error {
 	defer store.Close()
 	ctx := context.Background()
 	ids := []string{}
-	put := func(k string, v any) error {
-		b, e := json.Marshal(v)
-		if e != nil {
-			return e
-		}
-		_, e = store.Txn(ctx, nil, []kv.Op{{Key: k, Value: b}})
+	put := func(k string, v []byte) error {
+		_, e := store.Txn(ctx, nil, []kv.Op{{Key: k, Value: v}})
 		return e
+	}
+	mode, e := domain.EncodeIdentityMode(domain.IdentityMode{Schema: domain.ModeSchema, Mode: domain.ModeActive, Generation: 1})
+	if e != nil {
+		return e
+	}
+	if e = put(domain.IdentityModeKey(), mode); e != nil {
+		return e
+	}
+	gate, e := domain.EncodeReplicaGate(domain.InitialGate())
+	if e != nil {
+		return e
+	}
+	// native_handoff_tests.rs formats each node's store with the same UUID.
+	storeUUID := func(id string) string {
+		sum := sha256.Sum256([]byte("flaminio-test-store:" + id))
+		h := hex.EncodeToString(sum[:16])
+		return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+	}
+	plant := func(id string, h domain.Header, member string) error {
+		hb, err := domain.EncodeIdentityHeader(domain.IdentityHeader{Header: h, IdentitySchema: domain.IdentitySchema})
+		if err != nil {
+			return err
+		}
+		if err := put("/flaminio/v1/volumes/"+id, hb); err != nil {
+			return err
+		}
+		if err := put(domain.ReplicaGateKey(id), gate); err != nil {
+			return err
+		}
+		ref := domain.ReplicaRef{Node: member, DeviceUUID: storeUUID(member)}
+		// Not created yet: the engine under test starts on an empty store, and an earned copy
+		// missing from its store is refused, never recreated.
+		cb, err := domain.EncodeIdentityChunk(domain.IdentityChunk{IdentitySchema: domain.IdentitySchema, ReplicaRefs: []domain.ReplicaRef{ref}, ISRRefs: []domain.ReplicaRef{ref}, InitialPendingRefs: []domain.ReplicaRef{ref}, InitialOperation: h.CreateOperation})
+		if err != nil {
+			return err
+		}
+		return put("/flaminio/v1/chunks/"+id+"/00000000", cb)
 	}
 	for i, s := range fixture.Schedules {
 		id := "clock-" + s.Name
@@ -124,10 +159,7 @@ func run() error {
 		spec := domain.Spec{ID: id, SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinISR: 1}
 		identity := domain.CreateSpecFrom(spec)
 		h := domain.Header{ID: id, SizeBytes: spec.SizeBytes, ChunkBytes: spec.ChunkBytes, Replicas: 1, MinISR: 1, Epoch: s.InitialEpoch, FirstEpoch: s.FirstEpoch, Target: target, CreateOperation: fmt.Sprintf("%032x", i+1), CreateSpec: &identity}
-		if e = put("/flaminio/v1/volumes/"+id, h); e != nil {
-			return e
-		}
-		if e = put("/flaminio/v1/chunks/"+id+"/00000000", domain.Chunk{Replicas: []string{member}, ISR: []string{member}}); e != nil {
+		if e = plant(id, h, member); e != nil {
 			return e
 		}
 	}
@@ -142,11 +174,8 @@ func run() error {
 			return e
 		}
 		h := domain.Header{ID: id, SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinISR: 1, Epoch: 10, FirstEpoch: 1, Target: "fl-a", CreateOperation: fmt.Sprintf("%032x", 1000+i), CreateSpec: &spec, Use: &u}
-		if e = put("/flaminio/v1/volumes/"+id, h); e != nil {
-			return e
-		}
 		// No local replica on the initializing node: nonce checks cannot hide behind its fence.
-		if e = put("/flaminio/v1/chunks/"+id+"/00000000", domain.Chunk{Replicas: []string{"fl-b"}, ISR: []string{"fl-b"}}); e != nil {
+		if e = plant(id, h, "fl-b"); e != nil {
 			return e
 		}
 	}
