@@ -251,15 +251,16 @@ func TestUnusablePairKeepsTheOld(t *testing.T) {
 	good := func() made { return fresh(t, ca, ioID) }
 	inter := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Cert.Raw})
 	for name, bad := range map[string]func() made{
-		"mismatch":        func() made { a, b := good(), good(); return made{a.cert, b.key, nil} },
-		"no certificate":  func() made { m := good(); m.cert = nil; return m },
-		"no key":          func() made { m := good(); m.key = nil; return m },
-		"certificate cut": func() made { m := good(); m.cert = m.cert[:len(m.cert)/2]; return m },
-		"key cut":         func() made { m := good(); m.key = m.key[:len(m.key)/2]; return m },
-		"chain cut":       func() made { m := good(); m.cert = append(m.cert, inter[:len(inter)/2]...); return m },
-		"empty":           func() made { return made{[]byte{}, []byte{}, nil} },
-		"not valid yet":   func() made { return newPair(t, ca, now.Add(time.Minute), now.Add(time.Hour), ioID) },
-		"expired":         func() made { return newPair(t, ca, now.Add(-time.Hour), now.Add(-time.Second), ioID) },
+		"mismatch":                func() made { a, b := good(), good(); return made{a.cert, b.key, nil} },
+		"no certificate":          func() made { m := good(); m.cert = nil; return m },
+		"no key":                  func() made { m := good(); m.key = nil; return m },
+		"certificate cut":         func() made { m := good(); m.cert = m.cert[:len(m.cert)/2]; return m },
+		"key cut":                 func() made { m := good(); m.key = m.key[:len(m.key)/2]; return m },
+		"chain cut":               func() made { m := good(); m.cert = append(m.cert, inter[:len(inter)/2]...); return m },
+		"chain cut in its marker": func() made { m := good(); m.cert = append(m.cert, "-----BEG"...); return m },
+		"empty":                   func() made { return made{[]byte{}, []byte{}, nil} },
+		"not valid yet":           func() made { return newPair(t, ca, now.Add(time.Minute), now.Add(time.Hour), ioID) },
+		"expired":                 func() made { return newPair(t, ca, now.Add(-time.Hour), now.Add(-time.Second), ioID) },
 		"another identity": func() made {
 			return fresh(t, ca, NodeID("lab", "fl-c", "io"))
 		},
@@ -383,7 +384,14 @@ func TestStartWithoutPair(t *testing.T) {
 		"no key":         func(t *testing.T, f Files) { put(t, f.Key, nil) },
 		"no CA":          func(t *testing.T, f Files) { put(t, f.CA, nil) },
 		"empty CA":       func(t *testing.T, f Files) { put(t, f.CA, []byte{}) },
-		"mismatch":       func(t *testing.T, f Files) { put(t, f.Key, fresh(t, ca, ioID).key) },
+		"chain cut": func(t *testing.T, f Files) {
+			b, err := os.ReadFile(f.Cert)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(t, f.Cert, append(b, ca.CertPEM()[:100]...))
+		},
+		"mismatch": func(t *testing.T, f Files) { put(t, f.Key, fresh(t, ca, ioID).key) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := installed(t, ca, fresh(t, ca, ioID))
@@ -486,6 +494,12 @@ func TestVerifyMeta(t *testing.T) {
 	if cp.TrustDomain() != "lab" || cp.files.TrustDomain() != "lab" {
 		t.Fatalf("trust domains %q and %q", cp.TrustDomain(), cp.files.TrustDomain())
 	}
+	// A command takes the certificate that Files.ClientConfig takes, text after it included.
+	noted := fresh(t, ca, ioID)
+	noted.cert = append(noted.cert, "a note\n"...)
+	if td := installed(t, ca, noted).TrustDomain(); td != "lab" {
+		t.Fatalf("trust domain %q", td)
+	}
 	cfg := cp.ClientConfig()
 	cfg.VerifyConnection = VerifyMeta(cp.TrustDomain())
 	for _, c := range []struct {
@@ -533,6 +547,21 @@ func TestVerifyMeta(t *testing.T) {
 		none.VerifyConnection = VerifyMeta(p.TrustDomain())
 		wantRefused(t, "a client with no trust domain", listen(t, watch(t, installed(t, ca, fresh(t, ca, metaID))).ServerConfig()), none, "trust domain")
 	}
+}
+
+// Text before and between the certificates of a chain, and blank lines after it, are no cut.
+func TestChainWithText(t *testing.T) {
+	ca := newTestCA(t)
+	f := installed(t, ca, fresh(t, ca, ioID))
+	p := watch(t, f)
+	next := fresh(t, ca, ioID)
+	next.cert = slices.Concat([]byte("the leaf\n"), next.cert, []byte("its issuer\n"), ca.CertPEM(), []byte("\n \n"))
+	f.install(t, next)
+	p.Reload(time.Now())
+	if got := p.current.Load(); got.Leaf.SerialNumber.Cmp(next.serial) != 0 || len(got.Certificate) != 2 {
+		t.Fatal("refused a whole chain")
+	}
+	watch(t, f)
 }
 
 // logLines captures what slog says; its function returns the lines since its last call.
@@ -664,6 +693,24 @@ func TestRotationLogs(t *testing.T) {
 	want("renewed", "certificate picked up")
 	reload(at(31, 0), 2)
 	want("expired again", "certificate expired")
+
+	// A clock set back from far ahead does not silence what is due later.
+	reload(at(20, 0), 2)
+	want("the clock set back")
+	reload(at(27, 1), 2)
+	want("under a third left again", "certificate expires soon")
+	reload(at(30, 1), 2)
+	want("the clock ahead, not past the expiry", "certificate expires soon")
+	reload(at(28, 1), 2)
+	want("set back within the last third")
+	reload(at(29, 1), 2)
+	want("the next twelfth", "certificate expires soon")
+	reload(at(20, 0), 2)
+	want("set back again")
+	reload(at(27, 1), 2)
+	want("and under a third left", "certificate expires soon")
+	reload(at(31, 0), 2)
+	want("expired once more", "certificate expired")
 
 	// A process that starts with an expired pair says so.
 	watch(t, installed(t, ca, newPair(t, ca, now.Add(-time.Hour), now.Add(-time.Minute), ioID)))

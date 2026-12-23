@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/url"
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -658,5 +661,91 @@ func TestClientChecksMeta(t *testing.T) {
 	f = newFixture(t)
 	if out, _, err := f.run(f.as("ops", pki.AdminID(td, "ops")), "nodes"); err != nil || !strings.Contains(out, "fl-a") {
 		t.Fatalf("the metadata service: %q %v", out, err)
+	}
+}
+
+// TestServeAcrossRenewal: what serve gives its listener and its etcd client presents the pairs
+// renewed since (docs/issues/16 S1). The bubble's clock passes the watchers' interval.
+func TestServeAcrossRenewal(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ca, err := pki.NewCA("test", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issue := func(name string, usage pki.Usage) pki.Files {
+			return writeIdentity(t, ca, dir, name, pki.NodeID(td, "fl-w", name), usage)
+		}
+		serial := func(f pki.Files) string {
+			pair, err := tls.LoadX509KeyPair(f.Cert, f.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pair.Leaf.SerialNumber.String()
+		}
+		metaFiles, etcdFiles := issue("meta", pki.Server), issue("meta-etcd", pki.Client)
+		peerServer, err := issue("etcd", pki.Server).ServerConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerClient, err := issue("io", pki.Client).ClientConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerClient.ServerName = "127.0.0.1"
+		server, etcd, err := watchTLS(t.Context(), metaFiles, etcdFiles, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		etcd.ServerName = "127.0.0.1"
+		// shown is the serials that a server and a client show each other.
+		shown := func(server, client *tls.Config) (srv, cli string) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			s, c := tls.Server(a, server), tls.Client(b, client)
+			done := make(chan error, 1)
+			go func() { done <- s.Handshake() }()
+			if err := errors.Join(c.Handshake(), <-done); err != nil {
+				t.Fatal(err)
+			}
+			return c.ConnectionState().PeerCertificates[0].SerialNumber.String(), s.ConnectionState().PeerCertificates[0].SerialNumber.String()
+		}
+		check := func(when string) {
+			t.Helper()
+			if got, _ := shown(server, peerClient); got != serial(metaFiles) {
+				t.Fatalf("%s: the listener shows %s, not %s", when, got, serial(metaFiles))
+			}
+			if _, got := shown(peerServer, etcd); got != serial(etcdFiles) {
+				t.Fatalf("%s: the etcd client shows %s, not %s", when, got, serial(etcdFiles))
+			}
+		}
+		check("at the start")
+		issue("meta", pki.Server)
+		issue("meta-etcd", pki.Client)
+		time.Sleep(pki.ReloadInterval)
+		synctest.Wait()
+		check("renewed")
+	})
+}
+
+// A stop that arrives before the server serves is a clean one; a server that stops for another
+// reason is an error.
+func TestStopBeforeServing(t *testing.T) {
+	for _, asked := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := grpc.NewServer()
+		srv.Stop()
+		if asked {
+			cancel()
+		}
+		if err := serveUntil(ctx, srv, lis); (err == nil) != asked {
+			t.Fatalf("asked to stop %v: %v", asked, err)
+		}
 	}
 }

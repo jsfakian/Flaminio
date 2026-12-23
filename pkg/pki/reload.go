@@ -36,7 +36,7 @@ type Pair struct {
 	inUse    contents   // current's
 	last     contents   // the previous read's
 	logged   refusal    // the last one logged since a read refused nothing
-	warnings int        // how many twelfths of current's life its warnings have covered
+	warnings int        // the warnings due so far in current's life, all logged
 	expired  bool       // current's expiry is logged
 }
 
@@ -49,9 +49,8 @@ type refusal struct {
 	reason   string
 }
 
-// readPair reads the certificate and the key, which must match. A chain cut short after its
-// leaf still loads: whole is false.
-func (f Files) readPair() (pair tls.Certificate, c contents, whole bool, err error) {
+// readPair reads the certificate and the key, which must be whole and match.
+func (f Files) readPair() (pair tls.Certificate, c contents, err error) {
 	cert, certErr := os.ReadFile(f.Cert)
 	if certErr == nil {
 		c.cert = sha256.Sum256(cert)
@@ -61,25 +60,33 @@ func (f Files) readPair() (pair tls.Certificate, c contents, whole bool, err err
 		c.key = sha256.Sum256(key)
 	}
 	if err := cmp.Or(certErr, keyErr); err != nil {
-		return pair, c, false, err
+		return pair, c, err
 	}
 	if pair, err = tls.X509KeyPair(cert, key); err != nil {
-		return pair, c, false, err
+		return pair, c, err
 	}
 	if pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0]); err != nil {
-		return pair, c, false, err
+		return pair, c, err
 	}
-	blocks := 0
-	for b, rest := pem.Decode(cert); b != nil; b, rest = pem.Decode(rest) {
+	// X509KeyPair ignores what follows the last whole block, such as a certificate cut short.
+	// Text before a block is allowed.
+	blocks, b, rest := 0, (*pem.Block)(nil), cert
+	for {
+		if b, rest = pem.Decode(rest); b == nil {
+			break
+		}
 		blocks++
 	}
-	return pair, c, blocks == bytes.Count(cert, []byte("-----BEGIN ")), nil
+	if blocks != bytes.Count(cert, []byte("-----BEGIN ")) || len(bytes.TrimSpace(rest)) != 0 {
+		return pair, c, fmt.Errorf("%s is cut short", f.Cert)
+	}
+	return pair, c, nil
 }
 
 // Watch loads the pair and the CA bundle, and then reads the pair's files every ReloadInterval
 // until ctx ends. use names the pair in the logs.
 func (f Files) Watch(ctx context.Context, use string) (*Pair, error) {
-	loaded, c, _, err := f.readPair()
+	loaded, c, err := f.readPair()
 	if err != nil {
 		return nil, err
 	}
@@ -112,12 +119,9 @@ func (f Files) Watch(ctx context.Context, use string) (*Pair, error) {
 func (p *Pair) Reload(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	next, c, whole, err := p.files.readPair()
+	next, c, err := p.files.readPair()
 	again := c == p.last
 	p.last = c
-	if err == nil && !whole {
-		err = fmt.Errorf("%s is cut short", p.files.Cert)
-	}
 	switch {
 	case c == p.inUse:
 		p.logged = refusal{}
@@ -155,22 +159,27 @@ func (p *Pair) refuse(c contents, reason string) {
 }
 
 // checkLife warns when less than a third of the life of the pair in use is left, again every
-// twelfth of the life, and says once that it has expired.
+// twelfth of the life, and says once that it has expired. A clock set back makes what it had
+// logged too early due again.
 func (p *Pair) checkLife(now time.Time) {
 	leaf := p.current.Load().Leaf
 	life, left := leaf.NotAfter.Sub(leaf.NotBefore), leaf.NotAfter.Sub(now)
-	switch {
-	case left <= 0:
+	if left <= 0 {
 		if !p.expired {
 			p.expired = true
 			slog.Error("certificate expired", p.attrs()...)
 		}
-	case left < life/3:
-		if n := 1 + int((life/3-left)/(life/12)); n > p.warnings {
-			p.warnings = n
-			slog.Warn("certificate expires soon", p.attrs()...)
-		}
+		return
 	}
+	p.expired = false
+	due := 0
+	if left < life/3 {
+		due = 1 + int((life/3-left)/(life/12))
+	}
+	if due > p.warnings {
+		slog.Warn("certificate expires soon", p.attrs()...)
+	}
+	p.warnings = due
 }
 
 func (p *Pair) attrs() []any {
@@ -200,7 +209,7 @@ func (p *Pair) TrustDomain() string { return p.domain }
 
 // TrustDomain is the trust domain of the certificate's identity, or "" if it has none.
 func (f Files) TrustDomain() string {
-	pair, _, _, err := f.readPair()
+	pair, err := tls.LoadX509KeyPair(f.Cert, f.Key) // as ClientConfig loads it
 	if err != nil {
 		return ""
 	}

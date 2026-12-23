@@ -394,3 +394,7 @@ unchanged. Where the design's mechanics name code that changed since, these win 
     drain is started again. `docs/lab.md` says so.
 11. **ADR 0013** is set to Accepted when the pull request is prepared, as 0014 was. Issue #16 stays open: its
     step 1 waits for the operator's CA, and the lab check is owed.
+12. **Accepted risk (code review R1-C7):** a renewed pair with the right identity but without the usage its process
+    needs (`--client` only for `io`, say) is picked up, and its handshakes then fail at the peers. S4's list of
+    unusable pairs does not have it; it can only make handshakes fail, never succeed (the invariant), and the next
+    good pair ends it (S5).

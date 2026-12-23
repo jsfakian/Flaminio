@@ -133,22 +133,16 @@ func serve(args []string) error {
 		if *trustDomain == "" || *tokenKey == "" {
 			return fmt.Errorf("--trust-domain and --token-key are required (or --insecure)")
 		}
-		pair, err := tlsFiles.Watch(ctx, "meta")
-		if err != nil {
-			return fmt.Errorf("server TLS: %w", err)
-		}
-		if *storeKind == "etcd" {
-			etcdPair, err := etcdFiles.Watch(ctx, "etcd-client")
-			if err != nil {
-				return fmt.Errorf("etcd TLS: %w", err)
-			}
-			etcdCfg.TLS = etcdPair.ClientConfig()
+		var scfg *tls.Config
+		var err error
+		if scfg, etcdCfg.TLS, err = watchTLS(ctx, tlsFiles, etcdFiles, *storeKind == "etcd"); err != nil {
+			return err
 		}
 		if opts.TokenKey, err = loadEd25519(*tokenKey); err != nil {
 			return fmt.Errorf("token key: %w", err)
 		}
 		opts.TrustDomain = *trustDomain
-		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(pair.ServerConfig())))
+		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(scfg)))
 	}
 
 	var store kv.KV
@@ -177,13 +171,39 @@ func serve(args []string) error {
 	}()
 	srv := grpc.NewServer(append(serverOpts, grpc.UnaryInterceptor(svc.Authorize))...)
 	metav1.RegisterMetadataServiceServer(srv, svc)
+	slog.Info("flaminio-meta serving", "listen", lis.Addr().String(), "etcd", *endpoints,
+		"tls", !*insecureMode, "trust_domain", *trustDomain)
+	return serveUntil(ctx, srv, lis)
+}
+
+// watchTLS is the configurations of the service's listener and, if withEtcd, of its etcd client,
+// each presenting its files' current pair until ctx ends.
+func watchTLS(ctx context.Context, serverFiles, etcdFiles pki.Files, withEtcd bool) (server, etcd *tls.Config, err error) {
+	pair, err := serverFiles.Watch(ctx, "meta")
+	if err != nil {
+		return nil, nil, fmt.Errorf("server TLS: %w", err)
+	}
+	if withEtcd {
+		etcdPair, err := etcdFiles.Watch(ctx, "etcd-client")
+		if err != nil {
+			return nil, nil, fmt.Errorf("etcd TLS: %w", err)
+		}
+		etcd = etcdPair.ClientConfig()
+	}
+	return pair.ServerConfig(), etcd, nil
+}
+
+// serveUntil serves on lis until ctx ends, which is a clean stop even before it has begun.
+func serveUntil(ctx context.Context, srv *grpc.Server, lis net.Listener) error {
 	go func() {
 		<-ctx.Done()
 		srv.GracefulStop()
 	}()
-	slog.Info("flaminio-meta serving", "listen", lis.Addr().String(), "etcd", *endpoints,
-		"tls", !*insecureMode, "trust_domain", *trustDomain)
-	return srv.Serve(lis)
+	err := srv.Serve(lis)
+	if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 func loadEd25519(path string) (ed25519.PrivateKey, error) {
