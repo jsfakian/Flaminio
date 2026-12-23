@@ -366,6 +366,9 @@ func (c *Controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "no volume id")
 	}
+	if !domain.ValidID(req.GetVolumeId()) { // no such volume can exist
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
 	node := req.GetNodeId()
 	if node == "" { // unpublish from whichever node it is
 		v, err := c.Meta.GetVolumePastOlder(ctx, req.GetVolumeId())

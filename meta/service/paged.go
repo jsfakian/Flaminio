@@ -200,7 +200,11 @@ func (s *Service) AttachIdentityVolume(ctx context.Context, r *metav1.AttachIden
 			}
 			return &metav1.AttachIdentityVolumeResponse{Header: identityVolumePB(ih, nil), HeaderRevision: revision, ReplicaGateRevision: newGateRev}, nil
 		}
-		p, err := domain.PlanOrdinaryUse(snapshot, snapshot, r.GetNode(), profile)
+		plan := domain.PlanOrdinaryUse
+		if r.GetOnlyIfTarget() {
+			plan = domain.PlanRestartUse
+		}
+		p, err := plan(snapshot, snapshot, r.GetNode(), profile)
 		if err != nil {
 			return nil, errStatus(err)
 		}

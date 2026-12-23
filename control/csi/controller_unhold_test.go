@@ -45,6 +45,11 @@ func TestControllerUnpublishUnholds(t *testing.T) {
 	wantCode(t, "no node, never published", unpublishWith(c, "pvc", ""), codes.OK)
 	want("never published", "", false)
 
+	// No such volume can exist, so there is nothing to retry for.
+	for _, node := range []string{"", "a"} {
+		wantCode(t, "invalid volume id", unpublishWith(c, "a/b", node), codes.OK)
+	}
+
 	publish("a")
 	e := want("published", "a", true)
 	wantCode(t, "late, for another node", unpublishWith(c, "pvc", "b"), codes.OK)
@@ -201,6 +206,7 @@ func TestControllerMovesPastAnOlderInstance(t *testing.T) {
 func TestMetaOnlyOlderInstances(t *testing.T) {
 	ctx := context.Background()
 	const message = "the metadata service is older than this driver"
+	const damaged = "the volume's record is damaged, or " + message + ": volume header: bad"
 	lacks := status.Error(codes.Unimplemented, "unknown method")
 	damage := status.Error(codes.DataLoss, "volume header: bad")
 	down := status.Error(codes.Unavailable, "refused")
@@ -216,8 +222,8 @@ func TestMetaOnlyOlderInstances(t *testing.T) {
 		{"both answer without held", [2]error{unheld, unheld}, codes.Unavailable, message, true},
 		{"one lacks the call, one is down", [2]error{lacks, down}, codes.Unavailable, message, false},
 		{"both report damage", [2]error{damage, damage}, codes.DataLoss, "volume header: bad", false},
-		{"one reports damage, one lacks the call", [2]error{damage, lacks}, codes.Unavailable, message + ": volume header: bad", false},
-		{"one reports damage, one is down", [2]error{damage, down}, codes.Unavailable, message + ": volume header: bad", false},
+		{"one reports damage, one lacks the call", [2]error{damage, lacks}, codes.Unavailable, damaged, false},
+		{"one reports damage, one is down", [2]error{damage, down}, codes.Unavailable, damaged, false},
 		{"both down", [2]error{down, down}, codes.Unavailable, "refused", false},
 	} {
 		m := &Meta{}

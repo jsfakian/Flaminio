@@ -1249,6 +1249,16 @@ func TestOwnedStageAfterUnhold(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if !republish && !block && round == 0 {
+					// No client holds it, so a late stage must not claim its first format.
+					wantCode(t, "first stage without a publish", h.stage(v), codes.FailedPrecondition)
+					if r, err := h.meta.GetVolume(h.ctx, v.id); err != nil || r.GetHeld() || h.kernel.formats != 0 {
+						t.Fatalf("after a refused stage: held %v, %d formats, %v", r.GetHeld(), h.kernel.formats, err)
+					}
+					if _, err := publishWith(h.ctrl, v.id, "a", v.capability()); err != nil {
+						t.Fatal(err)
+					}
+				}
 				wantCode(t, "stage", h.stage(v), codes.OK)
 				r, err := h.meta.GetVolume(h.ctx, v.id)
 				rec, _ := h.owner(v.stage)

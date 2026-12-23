@@ -2,7 +2,11 @@ package service
 
 import (
 	"context"
+	"reflect"
 	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
@@ -83,14 +87,69 @@ func TestClientAttachesClearTheMark(t *testing.T) {
 			})
 		}
 	}
+}
+
+// What a client attach settles for good, only a held volume lets the target's own node settle: a
+// drain makes nodes the target of volumes that no client gave them.
+func TestUnheldTargetSettlesNoUse(t *testing.T) {
+	ctx := context.Background()
+	refused := func(t *testing.T, s *Service, before domain.IdentityHeader, err error) {
+		t.Helper()
+		after, _, rerr := s.readIdentityHeader(ctx, before.ID)
+		if rerr != nil || status.Code(err) != codes.FailedPrecondition || !reflect.DeepEqual(after, before) {
+			t.Fatalf("%v; %+v, was %+v, %v", err, after, before, rerr)
+		}
+	}
 	for _, hold := range []string{domain.HoldUnheld, domain.HoldMaintenance} {
-		t.Run("ReserveInitialization over "+hold, func(t *testing.T) {
+		t.Run(hold, func(t *testing.T) {
 			backends(t, func(t *testing.T, store kv.KV) {
 				s, r := initializationFixture(t, store)
-				checkClears(t, s, markHeader(t, s, r.Volume, hold), func(s *Service, _ domain.IdentityHeader) error {
-					_, err := s.ReserveInitialization(ctx, r)
-					return err
-				})
+				before := markHeader(t, s, r.Volume, hold)
+				_, err := s.ReserveInitialization(ctx, r)
+				refused(t, s, before, err)
+				// The publish holds the volume again, and its reservation goes through.
+				p, err := s.PrepareVolumeUse(ctx, &metav1.PrepareVolumeUseRequest{Volume: r.Volume, Node: r.Node,
+					FirstEpoch: r.FirstEpoch, Profile: metav1.UseProfile_USE_PROFILE_EXT4})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.ExpectedEpoch = p.GetVolume().GetEpoch()
+				if _, err := s.ReserveInitialization(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			})
+			backends(t, func(t *testing.T, store kv.KV) {
+				s, _ := keyedService(t, store)
+				addNodes(t, s, "a", "b")
+				if _, err := create(s, "v", 1, 2, 1); err != nil {
+					t.Fatal(err)
+				}
+				// Maintained before any client attach: its use is still unknown.
+				if _, err := s.AttachMaintenance(ctx, &metav1.AttachMaintenanceRequest{Volume: "v", Node: "a"}); err != nil {
+					t.Fatal(err)
+				}
+				before := markHeader(t, s, "v", hold)
+				restart := &metav1.AttachRequest{Volume: "v", Node: "a", OnlyIfTarget: true, UseProfile: metav1.UseProfile_USE_PROFILE_EXT4}
+				_, err := s.Attach(ctx, restart)
+				refused(t, s, before, err)
+				// A client attach by an administrator settles it.
+				if _, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "v", Node: "a"}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			backends(t, func(t *testing.T, store kv.KV) {
+				s, _ := keyedService(t, store)
+				addNodes(t, s, "a", "b")
+				legacy := testStoreUUID("incarnation")
+				pagedVolume(t, s, "p", legacy)
+				if _, err := s.AttachMaintenance(ctx, &metav1.AttachMaintenanceRequest{Volume: "p", Node: "a"}); err != nil {
+					t.Fatal(err)
+				}
+				before := markHeader(t, s, "p", hold)
+				_, err := s.AttachIdentityVolume(identityIO("a"), &metav1.AttachIdentityVolumeRequest{
+					Volume: "p", Node: "a", AcceptedIdentityProfile: "identity-v4", LegacyIncarnation: uuidBytes(legacy),
+					UseProfile: metav1.UseProfile_USE_PROFILE_EXT4, OnlyIfTarget: true})
+				refused(t, s, before, err)
 			})
 		})
 	}

@@ -114,7 +114,11 @@ func (s *Service) attachIdentity(ctx context.Context, r *metav1.AttachRequest) (
 			}
 			return &metav1.AttachResponse{Volume: identityVolumePB(ih, chunks)}, nil
 		}
-		p, err := domain.PlanOrdinaryUse(snapshot, snapshot, r.GetNode(), profile)
+		plan := domain.PlanOrdinaryUse
+		if r.GetOnlyIfTarget() {
+			plan = domain.PlanRestartUse
+		}
+		p, err := plan(snapshot, snapshot, r.GetNode(), profile)
 		if err != nil {
 			return nil, errStatus(err)
 		}

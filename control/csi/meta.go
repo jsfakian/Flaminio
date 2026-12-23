@@ -117,7 +117,7 @@ func metaCallPast[T any](ctx context.Context, m *Meta, older func(T, error) bool
 	case lost == len(m.clients):
 		return none, damage
 	case damage != nil:
-		return none, status.Errorf(codes.Unavailable, "the metadata service is older than this driver: %s", status.Convert(damage).Message())
+		return none, status.Errorf(codes.Unavailable, "the volume's record is damaged, or the metadata service is older than this driver: %s", status.Convert(damage).Message())
 	}
 	return none, status.Error(codes.Unavailable, "the metadata service is older than this driver")
 }

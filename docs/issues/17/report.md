@@ -1162,3 +1162,13 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation, 2026-12-23
+
+Built in the units of [units.md](units.md). Reviews are of these parts, each covered once and then by its deltas:
+
+| Part | Paths | First pass |
+|---|---|---|
+| Go | `api/proto`, `meta`, `control` | `main`..`cabd0b18` |
+| Rust | `dataplane` | after unit 6 |
+| Lab and documents | `scripts`, `Makefile`, `docs` | after unit 8 |

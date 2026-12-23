@@ -312,6 +312,15 @@ func PlanOrdinaryUse(current, expected UseSnapshot, node string, profile UseProf
 	return p, nil
 }
 
+// PlanRestartUse is PlanOrdinaryUse for the target's own node. It does not seal Unknown, which is
+// for good, unless a client holds the volume (docs/issues/17).
+func PlanRestartUse(current, expected UseSnapshot, node string, profile UseProfile) (UsePlan, error) {
+	if !current.held() && current.authority().State == UseUnknown {
+		return UsePlan{}, fmt.Errorf("%w: no client holds the volume, and its use is not settled", ErrUseConflict)
+	}
+	return PlanOrdinaryUse(current, expected, node, profile)
+}
+
 // PlanPrepareUse reserves a FreshFs target under a new epoch without a public token.
 // Every admitted same-target retry on a held volume preserves its epoch, including ordinary modes; Unknown
 // may still need a sealing CAS. Another target cannot transfer Reserved or Started work.
@@ -407,6 +416,11 @@ func PlanReserveInitialization(current, expected UseSnapshot, r InitializationIn
 	}
 	if u.State != UseFreshFs {
 		return UsePlan{}, fmt.Errorf("%w: initialization already reserved or unavailable", ErrUseConflict)
+	}
+	// A reservation is for good. A node that is the target without a client, for maintenance or
+	// after one, takes none (docs/issues/17): Prepare holds the volume first.
+	if !p.After.held() {
+		return UsePlan{}, fmt.Errorf("%w: no client holds the volume", ErrUseConflict)
 	}
 	if err := p.advance(r.Node); err != nil {
 		return UsePlan{}, err

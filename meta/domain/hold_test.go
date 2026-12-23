@@ -149,7 +149,8 @@ func TestIdentityHeaderHold(t *testing.T) {
 }
 
 // The use plans that attach follow the table's client rows. PlanReserveInitialization is Attach by
-// the target, PlanPrepareUse is Publish, PlanOrdinaryUse is Attach.
+// the target, PlanPrepareUse is Publish, PlanOrdinaryUse is Attach and PlanRestartUse is Restart by
+// the target. What cannot be undone, a reservation or the sealing of a use, needs a held volume.
 func TestUsePlansFollowTheTable(t *testing.T) {
 	reserve := func(a, b UseSnapshot, node string, _ UseProfile) (UsePlan, error) {
 		r := initializationInput(a)
@@ -160,10 +161,13 @@ func TestUsePlansFollowTheTable(t *testing.T) {
 		name, op string
 		states   []UseState
 		plan     func(a, b UseSnapshot, node string, profile UseProfile) (UsePlan, error)
+		// Refused in this state unless held.
+		held map[UseState]bool
 	}{
-		{"ordinary", "attach", []UseState{UseUnknown, UseSealedRaw, UseReadyFs}, PlanOrdinaryUse},
-		{"prepare", "publish", []UseState{UseUnknown, UseSealedRaw, UseFreshFs, UseReadyFs}, PlanPrepareUse},
-		{"reserve", "restart", []UseState{UseFreshFs}, reserve},
+		{"ordinary", "attach", []UseState{UseUnknown, UseSealedRaw, UseReadyFs}, PlanOrdinaryUse, nil},
+		{"restart", "attach", []UseState{UseUnknown, UseSealedRaw, UseReadyFs}, PlanRestartUse, map[UseState]bool{UseUnknown: true}},
+		{"prepare", "publish", []UseState{UseUnknown, UseSealedRaw, UseFreshFs, UseReadyFs}, PlanPrepareUse, nil},
+		{"reserve", "restart", []UseState{UseFreshFs}, reserve, map[UseState]bool{UseFreshFs: true}},
 	} {
 		for _, state := range x.states {
 			for _, hold := range []string{"", HoldUnheld, HoldMaintenance, "a-later-mark"} {
@@ -172,6 +176,7 @@ func TestUsePlansFollowTheTable(t *testing.T) {
 					s.Hold = hold
 					want := Header{Epoch: s.Epoch, Target: s.Target, Hold: hold}
 					ok, _ := applyTransition(&want, x.op, node, 0)
+					ok = ok && (s.held() || !x.held[state])
 					p, err := x.plan(s, s, node, s.CreateProfile)
 					if (err == nil) != ok {
 						t.Errorf("%s, state %d, hold %q, %s: %v, want applied %v", x.name, state, hold, node, err, ok)

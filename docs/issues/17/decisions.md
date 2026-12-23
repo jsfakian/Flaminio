@@ -864,6 +864,25 @@ design's mechanics name code that changed since, these win over its text:
    - Left: when someone else asks the same node again after its end, this drain may count it as started. It then shows
      no progress, and asks elsewhere once the node is lost.
 
+21. **What cannot be undone needs a held volume** (review G1-S1, Medium). A drain makes nodes the target of volumes
+   no client gave them, so a node's agent could have reserved the first format of such a volume, or sealed its
+   unknown use, for good. `ReserveInitialization`, and an `only_if_target` attach of a volume of unknown use, are now
+   refused unless the volume is held. A publish holds it first, so no client loses anything. This narrows item 8 and
+   S4's restart in those two cases only; S5's client attaches by an administrator are as before.
+22. **An unpublish of an id no volume can have succeeds** (G1-S2): there is nothing to retry for.
+
+23. **The node** (unit 6).
+   - Maintenance entries are a map of their own beside the devices', so every device command passes over them without
+     a check. Its fields are private to `runtime::maintenance`, whose `reserve_maintenance` alone inserts.
+   - S12 is inside the one client reservation that every attach command uses: the wait and the reserve are in one hold
+     of the lock. A maintenance start that takes the place meanwhile is ended too, within the same limit.
+   - There is no startup `--attach`: #79 refuses the flag. `startup_attempt` is not built.
+   - The wait counts against the attach's own limit, which stays below the plugin's.
+   - The engine's outputs are routed in its order, so an end frees its place before the next start is tried.
+   - Under a clock quarantine `maintenance end` answers that there is no target: the engine has ended them all.
+   - A start waits on the main thread for the metadata service, at most 30 s, as an attach does, and attaches queue
+     behind it.
+
 An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
 from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
 a conflict with a rule S1 to S20 stops the unit instead.
