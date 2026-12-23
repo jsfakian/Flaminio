@@ -757,3 +757,31 @@ approval, and is not approved itself. No change narrows the intent.
     registry shows the winner's device entry `starting`, so the winner has reserved; in both
     orders. Round 20 replaced "the fake metadata client has received the winner's held
     request": that client is only in the engine-side tests, not in this node test.
+
+## Settled before implementation, 2026-12-23
+
+The plan predates #15's shipped code, #78, #90 and #18. Its rules (S1 to S20) stand unchanged. Where the
+design's mechanics name code that changed since, these win over its text:
+
+1. **Two attach paths, one table.** #90 has `Attach` (`meta/service/attach_identity.go`) and, for paged legacy
+   volumes, `AttachIdentityVolume` (`paged.go`). Both follow the design's transition table, `unless_target` and
+   `only_if_target` included, so a volume of either kind can be held, unheld and maintained.
+2. **An epoch change keeps #90's conditions.** Every transition that takes an epoch (`AttachMaintenance`,
+   `StartMaintenance`) bumps the replica gate and compares the header, the gate, the identity mode and the
+   tombstone, as a client attach does. `UnholdVolume` and `EndMaintenance` change the header only, and compare
+   it and the mode.
+3. **The token.** `StartMaintenance` signs what `Attach` signs today: the first epoch, the legacy incarnation
+   when there is one, and the data plane's target nonce, which the request therefore carries. It never seals or
+   changes a volume's use profile, and is refused where an ordinary attach would be.
+4. **The registry is `flaminio-io/src/runtime.rs`,** which #15 shipped as a module of its own, with `Node`. The
+   design's `mod registry` in `ublk.rs` is not made; its rule stays: one method inserts a maintenance entry
+   and queues its attach in one hold of the lock, and no other module can insert one.
+5. **#18's drain and #78's check are in.** `choose`, `BlockedError`, blocked chunks and `CheckDrain` stay as
+   they are; the `Drainer` is built around them, as #18's decisions (R1-C4) say. `Unattached` goes.
+6. **Field and tag numbers** are checked against today's `meta.proto` before use: `held = 16` and
+   `maintenance = 17` are still free in `Volume`. The model's vectors that #90 added
+   (`isr-identity-vectors.jsonl`) carry the mark too, since the service now runs the identity model.
+
+An older data plane or metadata service than #90 cannot run beside this one, so S19's mixed versions are those
+from #90 on. Anything else an implementer finds that the plan does not settle is added here, with its reason;
+a conflict with a rule S1 to S20 stops the unit instead.
