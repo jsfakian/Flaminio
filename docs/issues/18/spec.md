@@ -4,6 +4,10 @@ Both steps of the issue ([intent](intent.md)). Settled choices and accepted risk
 (after approval). How: design (after approval). Rules marked (Q*n*) follow the recommendation of
 an open question.
 
+**Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled at implementation, 2026-12-23", differs, it
+wins over this text: the rollback rule covers any volume this version created, not only `rack` and `zone`
+ones, and a missing node record needs no second read (S8).
+
 ## Terms
 
 - **Header:** the metadata service's record of a volume, in etcd. Not the on-disk format.

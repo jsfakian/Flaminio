@@ -105,7 +105,8 @@ each a chunk size and a slot; each of #13's `h.Fenced`, one slot.
 - **Drain:** in `stepVolume`, a `MoveReplica` error with `RESOURCE_EXHAUSTED` or
   `FAILED_PRECONDITION` drops the destination from the step's candidates (shared by pointer with
   later volumes) and picks again. Built with #18, for a `FAILED_PRECONDITION` whose message starts with
-  `domain.DestinationRefusal`: this issue's refusals of a destination must start so. None left: today's message plus `with room); last refusal: %s`.
+  `domain.DestinationRefusal`: this issue's refusals of a destination must start so. None left: the
+  chunk is blocked, with the last refusal as its reason.
   #13's drain already skips released destinations.
 
 ## Initialization (S6)

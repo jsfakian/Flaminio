@@ -4,6 +4,11 @@ How the [spec](spec.md)'s rules are built. Settled choices: decisions (after app
 Approved 2026-11-13; changed after approval by plan review round 1 (decisions.md); not
 implemented when approved; built 2026-12-23 ([report](report.md)).
 
+**Built 2026-12-23.** Where [decisions.md](decisions.md), "Settled at implementation, 2026-12-23", differs, it
+wins over this text: the rollback rule covers any volume this version created, not only `rack` and `zone`
+ones; a move compares at most 10 keys; the creation's suffix is added in `PlaceRefs`; "the first"
+staying replica is the first by node id.
+
 The facts it starts from:
 - **The header:** `Header` has no level or policy (`meta/domain/domain.go:37`); `NewVolume` copies
   neither from the `Spec` (`:199`). The header is JSON at `volumes/<id>`, written whole from the

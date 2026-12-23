@@ -332,6 +332,8 @@ rule of the spec contradicts #90's.
   (`domain.DestinationRefusal`) or its code is `ResourceExhausted`; any other failed precondition blocks
   the volume's chunk alone (S14, amended). Without it, one damaged volume took every destination away from
   the volumes listed after it. #72 must begin its refusals of a destination that way.
+- **Labels keep no length limit** (review round 1, a Nit, left): a long one lengthens the drain's messages.
+  A limit belongs to `RegisterNode`, for every use of labels.
 - **`BlockedError` is checked before `CheckDrain`,** as designed, so the last progress line of a
   blocked drain does not count pending creations or incoming moves.
 - **The drain's new tests are in `control/drain/placement_test.go`,** beside `drain_test.go`.

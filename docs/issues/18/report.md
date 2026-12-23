@@ -330,3 +330,8 @@ other refusal of a destination (S1), and #72's plan names the rule (S2).
 Correctness: 2 Medium, fixed, without a change of runtime code: #72's contract, #18's design and the proto
 comment state the wording that the drain depends on (C1); the capacity refusal and the changed store's
 refusal have tests that fail without the rule (C2). **State: clear.**
+
+### Conformance and local checks, 2026-12-23
+
+Conformance: **PASS** for S1 to S16 at `4cb9bb9`; its document points are fixed. Run and passing: `make lint
+test race contracts hygiene sim`. Still owed: `make domain-drain-test` and `make drain-test` on lab nodes.

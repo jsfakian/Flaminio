@@ -1119,7 +1119,8 @@ Standard objects (`StorageClass`, `PVC`, `VolumeSnapshotClass`) remain the tenan
   service, with nothing lost. An instance from before store identities (docs/issues/90), which is
   not supported once they are active, would instead drop the level and policy of every volume
   attached meanwhile, silently and for good: they then read as `node`, `strict`, and only creating
-  the volume again restores them. To list the `rack` and `zone` volumes, with no creation running
+  the volume again restores them. To list the `rack` and `zone` volumes that would lose it (an
+  empty list does not make a rollback safe), with no creation running
   (add the connection flags; `metactl` in the lab):
   `for v in $(flaminio-meta volumes | jq -r '.ids[]?'); do flaminio-meta get "$v" | jq -r '.volume | select(.failureDomain == "rack" or .failureDomain == "zone") | .id'; done`
 - **Versioning.** The on-disk format uses compat/ro-compat/incompat feature flags. The
