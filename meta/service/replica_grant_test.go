@@ -554,6 +554,16 @@ func TestGrantChunksAreReadInWindows(t *testing.T) {
 			}
 		}
 		store.EndSnapshot(ctx, snap.Handle)
+		if ok, err := store.Txn(ctx, nil, []kv.Op{{Key: chunkKey("v", 4) + "x", Value: []byte("stray")}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		stray, err := store.BeginSnapshot(ctx, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.grantChunks(ctx, stray, "v", []uint32{5}); err == nil {
+			t.Error("read past a stray key")
+		}
 		if _, err := s.grantChunks(ctx, snap, "v", []uint32{0}); err == nil {
 			t.Error("read a snapshot that ended")
 		}
@@ -565,13 +575,13 @@ func TestAGrantPageReadBlocksNoOtherGrant(t *testing.T) {
 	reads := &readsKV{KV: kv.NewMem(nil), entered: make(chan struct{}), release: make(chan struct{})}
 	s, token, vol, _ := grantFixture(t, reads)
 	slow := openGrant(t, s, token, vol, "a", []uint32{0})
+	free := openGrant(t, s, token, vol, "b", []uint32{0})
 	page := make(chan error, 1)
 	go func() {
 		_, err := s.ReadReplicaGrantPage(identityIO("a"), &metav1.ReadReplicaGrantPageRequest{Grant: slow.Grant})
 		page <- err
 	}()
 	<-reads.entered
-	free := openGrant(t, s, token, vol, "b", []uint32{0})
 	other := make(chan error, 1)
 	go func() {
 		_, err := s.ReadReplicaGrantPage(identityIO("b"), &metav1.ReadReplicaGrantPageRequest{Grant: free.Grant})

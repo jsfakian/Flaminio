@@ -423,6 +423,12 @@ against the grant limits, which gives a caller nothing `GetVolume` does not) is 
   chunks, whatever the node holds.
 - **C13-2, C13-3 (Nits)** the bound of one range read, and a test that failed outside its goroutine.
 
+### Round 14
+
+Reviewed `5b29d22..1416048`, correctness and security together: clear, 2 Nits, fixed: a stray key in a
+volume's chunks now refuses the page instead of reading it again until the call's deadline, and the lock
+test reports the bug instead of hanging. **State: clear.**
+
 ## Lab run
 
 2026-12-23, on `rhythm` and `rhythm-backup` (qualified physical clock), at `9c815e4`. A temporary

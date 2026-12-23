@@ -371,6 +371,7 @@ func (s *Service) grantChunks(ctx context.Context, snap kv.Snapshot, volume stri
 		for _, e := range page {
 			read[e.Key] = e
 		}
+		left := len(want)
 		// Every chunk up to the last record read is settled: read, or absent.
 		for len(want) > 0 && (complete || len(page) > 0 && chunkKey(volume, want[0]) <= page[len(page)-1].Key) {
 			if e, ok := read[chunkKey(volume, want[0])]; ok {
@@ -378,8 +379,8 @@ func (s *Service) grantChunks(ctx context.Context, snap kv.Snapshot, volume stri
 			}
 			want = want[1:]
 		}
-		if len(page) == 0 && !complete {
-			return nil, fmt.Errorf("empty snapshot page of volume %q", volume)
+		if len(want) == left {
+			return nil, fmt.Errorf("volume %q has a key that names no chunk", volume)
 		}
 	}
 	return out, nil
