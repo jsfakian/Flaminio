@@ -624,3 +624,6 @@ mark, compared through the placement gate; a node's store UUID and generation.
     running; for one that is not, neither the move nor a maintenance attach is asked, as approved. The tests are
     `a_move_off_a_down_member_at_the_minimum_completes_a_waiting_write` and
     `a_new_target_below_the_minimum_moves_nothing_off_a_down_member`.
+15. **An ownership is taken only when its key is absent,** never from another live owner: the key expires within its TTL. An attempt
+    on a key that exists could also renew this instance's own old lease and keep its lost ownership alive.
+16. **A reason is required** for Fail, Admit and Forget through `SetNodeState`: an empty one is refused.

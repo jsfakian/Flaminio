@@ -44,7 +44,8 @@ type Cmp struct {
 }
 
 // Op writes or deletes one key. TTL > 0 writes a key that disappears ttl after
-// this put, in the same compared transaction (docs/issues/90 heartbeat).
+// this put, in the same compared transaction (docs/issues/90 heartbeat). A transaction may
+// carry one such put.
 type Op struct {
 	Key    string
 	Value  []byte
@@ -91,6 +92,9 @@ var ErrOversized = errors.New("value exceeds bound")
 // ErrWorkBudget is returned when a context’s work budget is exhausted.
 var ErrWorkBudget = errors.New("work budget exhausted")
 
+// ErrLost is returned by Renew when the key is no longer the entry it was asked to keep.
+var ErrLost = errors.New("key lost")
+
 // KV is the storage interface. Its revisions only grow, across restarts too: a volume's first
 // epoch is the revision of the claim that created it, above every epoch an earlier volume of its
 // name reached, only while they do (docs/issues/30).
@@ -120,6 +124,11 @@ type KV interface {
 	TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (rev int64, ok bool, err error)
 	// PutTTL writes a key that disappears ttl after its last PutTTL.
 	PutTTL(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	// Renew makes the key that this KV wrote with a TTL at rev last that TTL from now. If the key is
+	// gone or was written since, it returns ErrLost; on any other error the key may not have been
+	// renewed. It writes nothing: the key keeps its revision, and one that is gone stays gone
+	// (docs/issues/45).
+	Renew(ctx context.Context, key string, rev int64) error
 	// BeginSnapshot linearizably selects one current revision after expiring TTL keys.
 	BeginSnapshot(ctx context.Context, ttl time.Duration) (Snapshot, error)
 	// GetAt returns key at the snapshot revision. A raw revision or unknown handle fails.
@@ -193,6 +202,25 @@ func checkScanLimit(limit int) error {
 		return fmt.Errorf("scan limit %d: want %d..%d", limit, ScanKeysMinLimit, ScanKeysMaxLimit)
 	}
 	return nil
+}
+
+// checkTxn refuses a transaction over MaxTxnOps, or with more than one TTL put: Etcd keeps one
+// lease a transaction. It returns the TTL put, if any.
+func checkTxn(cmps []Cmp, ops []Op) (*Op, error) {
+	if len(cmps) > MaxTxnOps || len(ops) > MaxTxnOps {
+		return nil, fmt.Errorf("transaction too large: %d compares, %d ops", len(cmps), len(ops))
+	}
+	var put *Op
+	for i, o := range ops {
+		if o.Delete || o.TTL <= 0 {
+			continue
+		}
+		if put != nil {
+			return nil, fmt.Errorf("transaction with two TTL puts: %q and %q", put.Key, o.Key)
+		}
+		put = &ops[i]
+	}
+	return put, nil
 }
 
 // TxnBytes is a conservative encoded size of one transaction: keys, values and compare

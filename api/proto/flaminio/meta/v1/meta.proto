@@ -65,6 +65,13 @@ service MetadataService {
   // tombstone that names them), then takes its stores out of every release, fence-holder list and
   // tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
   rpc ForgetNode(ForgetNodeRequest) returns (ForgetNodeResponse);
+  // Declares a node failed, admits a failed one again, or forgets a failed one. A stale
+  // expected_state_revision is refused with ABORTED. Caller: an administrator.
+  rpc SetNodeState(SetNodeStateRequest) returns (SetNodeStateResponse);
+  // Sets how long a node may be missing before it is failed, and whether the service fails nodes
+  // and rebuilds their replicas by itself. A stale expected_revision is refused with ABORTED.
+  // Caller: an administrator.
+  rpc SetRebuildPolicy(SetRebuildPolicyRequest) returns (SetRebuildPolicyResponse);
   // Computes nodes' capacity ledgers from the metadata's records (docs/issues/72, S6): for a cluster
   // older than the ledger, and after an older metadata instance ran. Caller: an administrator.
   rpc InitCapacity(InitCapacityRequest) returns (InitCapacityResponse);
@@ -189,12 +196,32 @@ message Node {
   bool alive = 4;
   // New volumes are not placed on a draining node.
   bool draining = 5;
+  // Where the node's replicas should be, never which data is good (docs/issues/45). The state
+  // fields are the service's: ignored in a RegisterNode request. Unspecified for a witness.
+  NodeState state = 6;
+  // When the node entered the state, by the service's clock. 0: no state recorded.
+  int64 state_since_unix_ms = 7;
+  string state_reason = 8;
+  // Identity that recorded the state.
+  string state_actor = 9;
+  // Modification revision of the state's record. 0: none, so the node is active.
+  uint64 state_revision = 10;
   // Canonical lowercase UUID of the opened store. Empty if the node has no verified store.
   string store_uuid = 20;
   // Service-owned store lifetime generation. Callers never supply a nonzero value.
   uint64 store_generation = 21;
   // Set by ListNodes; ignored in a RegisterNode request.
   NodeCapacity capacity = 72;
+}
+
+enum NodeState {
+  NODE_STATE_UNSPECIFIED = 0;
+  NODE_STATE_ACTIVE = 1;
+  // Its liveness record lapsed.
+  NODE_STATE_MISSING = 2;
+  // Missing longer than the policy's wait, or declared by an administrator. Takes no new replica;
+  // only an administrator makes it active again.
+  NODE_STATE_FAILED = 3;
 }
 
 // A node store's capacity and use, sent with the node's heartbeat by its data plane.
@@ -301,6 +328,51 @@ message ListNodesRequest {}
 
 message ListNodesResponse {
   repeated Node nodes = 1;
+  // The rebuild policy, as in SetRebuildPolicyResponse. Revision 0: never set, so the defaults.
+  uint32 wait_seconds = 2;
+  uint64 policy_revision = 3;
+  bool enabled = 4;
+}
+
+enum NodeStateAction {
+  // Refused with INVALID_ARGUMENT.
+  NODE_STATE_ACTION_UNSPECIFIED = 0;
+  NODE_STATE_ACTION_FAIL = 1;
+  // Failed to active, or to missing if the node is not alive.
+  NODE_STATE_ACTION_ADMIT = 2;
+  // As ForgetNode. The node must be failed and not alive.
+  NODE_STATE_ACTION_FORGET = 3;
+}
+
+message SetNodeStateRequest {
+  string node = 1;
+  NodeStateAction action = 2;
+  // Node.state_revision as read. 0: no state recorded.
+  uint64 expected_state_revision = 3;
+  // At most 256 bytes.
+  string reason = 4;
+}
+
+message SetNodeStateResponse {
+  Node node = 1;
+  // Set for FORGET only.
+  ForgetNodeResponse forgotten = 2;
+}
+
+message SetRebuildPolicyRequest {
+  // ListNodesResponse.policy_revision as read. 0: never set.
+  uint64 expected_revision = 1;
+  // 1 to 86400.
+  uint32 wait_seconds = 2;
+  // Gates only what the service does by itself: failing a missing node, and the rebuild's moves
+  // and maintenance attaches.
+  bool enabled = 3;
+}
+
+message SetRebuildPolicyResponse {
+  uint64 revision = 1;
+  uint32 wait_seconds = 2;
+  bool enabled = 3;
 }
 
 message ChunkMeta {
