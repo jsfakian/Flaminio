@@ -479,10 +479,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         if let Some(reason) = self.unsupported.get(&uuid) {
             return Err(format!("volume unsupported on this node: {reason}"));
         }
-        if let Some(v) = self.vols.get(&uuid)
-            && (first_epoch == 0 || self.core.fenced(v.id) >= first_epoch)
-            && (v.chunk_size != chunk_size || v.size != size)
-        {
+        if let Some(v) = self.other_geometry(uuid, first_epoch, size, chunk_size) {
             return Err(format!(
                 "volume exists here with {} bytes in {}-byte chunks",
                 v.size, v.chunk_size
@@ -530,6 +527,29 @@ impl<D: BlockDevice> ReplicaService<D> {
         Ok(self.drive_store(id, actions))
     }
 
+    /// The volume, if chunks of it are here in another geometry. Only they bind it: neither the
+    /// token nor the grant says that a Hello's is right.
+    fn other_geometry(
+        &self,
+        uuid: Uuid,
+        first_epoch: u64,
+        size: u64,
+        chunk_size: u64,
+    ) -> Option<&Vol> {
+        self.vols.get(&uuid).filter(|v| {
+            !v.chunks.is_empty()
+                && (first_epoch == 0 || self.core.fenced(v.id) >= first_epoch)
+                && (v.chunk_size != chunk_size || v.size != size)
+        })
+    }
+
+    /// An accepted Hello gives a volume with no chunk here its geometry.
+    fn set_geometry(&mut self, uuid: Uuid, size: u64, chunk_size: u64) {
+        if let Some(v) = self.vols.get_mut(&uuid).filter(|v| v.chunks.is_empty()) {
+            (v.size, v.chunk_size) = (size, chunk_size);
+        }
+    }
+
     /// Applies metadata grant answers and returns the next bootstrap actions.
     pub fn grant_opened(
         &mut self,
@@ -558,13 +578,26 @@ impl<D: BlockDevice> ReplicaService<D> {
         id: BootstrapId,
         proof: ReplicaGrantProof,
     ) -> Vec<BootstrapAction> {
-        let Some(volume) = self.attempts.get(&id).map(|attempt| attempt.volume.clone()) else {
+        let Some(a) = self.attempts.get(&id) else {
             return Vec::new();
         };
-        let fence = self.volume_fence(&volume);
+        let (uuid, size, chunk_size) = (a.uuid, a.size, a.chunk_size);
+        // A volume with no chunk here has its fence in memory only.
+        let fence = (self.volume_fence(&a.volume)).max(self.core.fenced(a.vol));
+        // Another Hello may have created chunks since this one began.
+        let other = self.other_geometry(uuid, a.hello.first_epoch, size, chunk_size);
+        let refused = other.is_some();
         let Some(attempt) = self.attempts.get_mut(&id) else {
             return Vec::new();
         };
+        if refused {
+            let mut actions = attempt.boot.cancel(id, "geometry");
+            actions.push(BootstrapAction::Refused {
+                id,
+                reason: "geometry",
+            });
+            return actions;
+        }
         let actions = attempt.boot.grant_finished(id, proof, fence);
         self.drive_store(id, actions)
     }
@@ -724,6 +757,8 @@ impl<D: BlockDevice> ReplicaService<D> {
                         self.core.set_chunk_blocks(vol, blocks);
                         let map = allowed.iter().map(|row| (row.chunk, *row)).collect();
                         self.core.install_session(vol, session, map);
+                        let (uuid, size) = (attempt.uuid, attempt.size);
+                        self.set_geometry(uuid, size, attempt.chunk_size);
                     }
                     pending.push(BootstrapAction::FencedIdentity {
                         id,
@@ -742,7 +777,6 @@ impl<D: BlockDevice> ReplicaService<D> {
             return Err("attempt".into());
         };
         let uuid = attempt.uuid;
-        let volume = attempt.volume.clone();
         if first_epoch == 0 {
             return Ok(());
         }
@@ -768,7 +802,6 @@ impl<D: BlockDevice> ReplicaService<D> {
             attempt
                 .boot
                 .set_held(held_of(&self.store, uuid, &self.vols));
-            let _ = volume;
         }
         Ok(())
     }
@@ -817,6 +850,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         self.core
             .add_chunk(vol, chunk, blocks)
             .map_err(|error| format!("add chunk to replica core: {error:?}"))?;
+        self.set_geometry(uuid, size, chunk_size);
         self.vols
             .entry(uuid)
             .or_insert(Vol {

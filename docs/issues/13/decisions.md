@@ -831,3 +831,7 @@ VMs cannot run the data plane (#83).
     - No command frees such an id.
 26. **A deletion goes on when a node is forgotten during it:** only the build of the tombstone is tried again, against the
     header it had marked, so it can never delete a new volume of the same name.
+27. **Only chunks held here bind a volume's size and chunk size** (R1-T1): they come from the peer and nothing checks
+    them, so a node that holds nothing takes those of the session it accepts, and checks again when the grant arrives.
+28. **A late grant is checked against the fence in memory too** (R1-T2), not only against that of the chunks on disk.
+29. **A volume whose lookup answered nobody, or failed, is not read again for 500 ms** (R1-T3); one that is gone, for 3 s.

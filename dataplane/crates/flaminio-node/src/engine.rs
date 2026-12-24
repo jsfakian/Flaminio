@@ -815,6 +815,8 @@ struct TargetRt {
     deposed_reported: bool,
     /// The metadata service has no such volume any more.
     gone: bool,
+    /// When a suspicion of each kind was last logged, by node.
+    suspected: BTreeMap<(NodeId, &'static str), Instant>,
 }
 
 impl TargetRt {
@@ -914,6 +916,16 @@ impl TargetRt {
     fn exact(&mut self, r: &pb::ReplicaRef) -> Option<CoreRef> {
         let store = crate::replica::parse_uuid(&r.device_uuid)?;
         Some(CoreRef::new(self.node_id(&r.node), store))
+    }
+
+    /// Whether to log a suspicion of `node`: a peer can raise one with each session or answer.
+    fn log_suspect(&mut self, now: Instant, node: NodeId, reason: &'static str) -> bool {
+        let last = self.suspected.get(&(node, reason));
+        if last.is_some_and(|&at| now.saturating_duration_since(at) < SUSPECT_LOG_EVERY) {
+            return false;
+        }
+        self.suspected.insert((node, reason), now);
+        true
     }
 
     /// A `NotHeld` of node `from`. Its sender is the store of the session: the frame names none.
@@ -1142,6 +1154,9 @@ fn apply_page(
 const MAX_RELEASED_REFS: usize = 2;
 /// Nor more fenced copies of a volume (`MaxFenceHolders`, there too).
 const MAX_FENCED_REFS: usize = 16;
+
+/// How often a target logs the same suspicion of a node, whatever the chunk.
+const SUSPECT_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// Bounds what a row of a page takes in memory, where an empty reference is far larger than in the
 /// page. The lists that [`valid_chunk_membership`] does not count are no longer than the service
@@ -4409,6 +4424,7 @@ impl<D: BlockDevice> Engine<D> {
             reads: BTreeMap::new(),
             deposed_reported: false,
             gone: false,
+            suspected: BTreeMap::new(),
         };
         if identity {
             let rows = v.chunks.iter().map(|c| rt.row(c)).collect();
@@ -4525,8 +4541,12 @@ impl<D: BlockDevice> Engine<D> {
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
-        let mut adopted = false;
         for e in rt.sm.take_events() {
+            if let Event::Suspect { node, reason, .. } = e
+                && !rt.log_suspect(now, node, reason)
+            {
+                continue;
+            }
             let name = |node: NodeId| rt.nodes.get(node as usize).map_or("?", String::as_str);
             match e {
                 Event::SessionFailed { node, reason } => {
@@ -4541,11 +4561,6 @@ impl<D: BlockDevice> Engine<D> {
                     chunk,
                     record,
                 } => {
-                    rt.members.adopt(chunk, &record);
-                    if let Some(row) = rt.members.rows().get(chunk as usize) {
-                        rt.view.chunks[chunk as usize] = row.view();
-                    }
-                    adopted = true;
                     (self.log)(&format!(
                         "flaminio-node: {volume}: chunk {chunk}: {} no longer holds it: adopted \
                          the committed record at version {}",
@@ -4553,10 +4568,17 @@ impl<D: BlockDevice> Engine<D> {
                         record.isr_ver
                     ));
                 }
+                Event::Suspect {
+                    node,
+                    chunk,
+                    reason,
+                } => {
+                    (self.log)(&format!(
+                        "flaminio-node: {volume}: chunk {chunk}: {}: {reason}",
+                        name(node)
+                    ));
+                }
             }
-        }
-        if adopted {
-            self.close_stale_role_sessions(now, volume);
         }
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
@@ -6875,6 +6897,7 @@ mod metadata_tests {
                     reads: BTreeMap::new(),
                     deposed_reported: false,
                     gone: false,
+                    suspected: BTreeMap::new(),
                     members: Membership::default(),
                     identity: false,
                     replace_busy: false,
@@ -9003,8 +9026,16 @@ mod metadata_tests {
     #[test]
     fn a_read_of_a_deleted_chunk_is_answered_with_its_record() {
         type Then = fn(&mut Fixture);
-        let cases: [(&str, bool, Then); 4] = [
+        let cases: [(&str, bool, Then); 5] = [
             ("nothing since", true, |_| {}),
+            ("a volume in pages", true, |f| {
+                let id = waiting(f, |w| matches!(w, MetaWait::Lookup)).expect("no read");
+                let refused = Answer::Failed {
+                    code: flaminio_metaclient::Code::FailedPrecondition,
+                    message: "paged volume requires pages".into(),
+                };
+                f.answer(id, refused);
+            }),
             ("a later session", false, |f| {
                 hold_w(f, 2, 7);
             }),
@@ -9073,12 +9104,27 @@ mod metadata_tests {
                 ..Default::default()
             };
             let id = waiting(&f, |w| matches!(w, MetaWait::Lookup)).expect("no read");
-            f.answer(
-                id,
-                Answer::GetVolume(pb::GetVolumeResponse {
+            let answer = match calls.lock().unwrap().last() {
+                Some(Call::ReadIdentityVolumePage(_)) => {
+                    let rows = (0..).zip(volume.chunks.clone());
+                    Answer::ReadIdentityVolumePage(pb::ReadIdentityVolumePageResponse {
+                        chunks: rows
+                            .map(|(index, row)| pb::IndexedChunk {
+                                index,
+                                chunk: Some(row),
+                            })
+                            .collect(),
+                        header: Some(volume),
+                        next_chunk: 4,
+                        complete: true,
+                        ..Default::default()
+                    })
+                }
+                _ => Answer::GetVolume(pb::GetVolumeResponse {
                     volume: Some(volume),
                 }),
-            );
+            };
+            f.answer(id, answer);
             f.engine.flush();
             let got: Vec<_> = std::iter::from_fn(|| replies.try_recv().ok())
                 .filter_map(|r| match r {
@@ -9090,6 +9136,59 @@ mod metadata_tests {
             assert_eq!(got, want, "{name}");
             assert!(!f.engine.lookups.ready(), "{name}");
         }
+    }
+
+    /// The engine wakes for a read to start, forgets old ones, and all of them at a fault.
+    #[test]
+    fn lookups_follow_the_engines_turns() {
+        let mut f = Fixture::new(1);
+        let session = hold_w(&mut f, 1, 7);
+        f.engine.turn();
+        let life = VolumeLife {
+            name: "w".into(),
+            first_epoch: 1,
+            legacy_incarnation: [0; 16],
+        };
+        let waiter = || Waiter {
+            route: LocalFrom::Conn(90),
+            lookup: Lookup {
+                session,
+                req: 5,
+                chunk: 1,
+            },
+        };
+        let old = Instant::now() - Duration::from_secs(10);
+        let own = RecordRef {
+            node: "fl-a".into(),
+            store: [81; 16],
+        };
+        f.engine.lookups.ask(old, life.clone(), waiter());
+        assert!(f.engine.next_wakeup() <= Instant::now());
+        f.engine.lookups.start().unwrap();
+        let gone = Answer::GetVolume(pb::GetVolumeResponse { volume: None });
+        f.engine.lookups.answered(old, &own, gone);
+        assert!(!f.engine.lookups.is_empty());
+        f.engine.turn();
+        assert!(f.engine.lookups.is_empty(), "an old read is kept");
+        f.engine.lookups.ask(Instant::now(), life, waiter());
+        f.clock.fail_after(0);
+        f.engine.turn();
+        assert!(!f.engine.clock.status().is_healthy());
+        assert!(f.engine.lookups.is_empty(), "kept through a fault");
+    }
+
+    /// A peer that does the same again and again gets a line a minute, one kind apart from another.
+    #[test]
+    fn a_suspicion_is_not_logged_again_at_once() {
+        let mut f = Fixture::new(1);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        let now = Instant::now();
+        let soon = now + SUSPECT_LOG_EVERY - Duration::from_millis(1);
+        assert!(rt.log_suspect(now, 1, "one"));
+        assert!(!rt.log_suspect(soon, 1, "one"));
+        assert!(rt.log_suspect(soon, 1, "other") && rt.log_suspect(soon, 2, "one"));
+        assert!(rt.log_suspect(now + SUSPECT_LOG_EVERY, 1, "one"));
+        assert_eq!(rt.suspected.len(), 3);
     }
 
     /// The sender of a `NotHeld` is the store of its session, whatever the record says, and the

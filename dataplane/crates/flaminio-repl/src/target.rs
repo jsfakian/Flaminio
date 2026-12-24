@@ -147,6 +147,10 @@ pub struct Bugs {
     pub not_held_any_sender: bool,
     /// Adopt a proposal that leaves other members out too.
     pub not_held_other_leavers: bool,
+    /// Read again from the members that open changes leave out, once a drop is adopted.
+    pub not_held_unblocks_reads: bool,
+    /// Take an adopted drop for committed, and do not send it again.
+    pub not_held_is_final: bool,
 }
 
 /// What the target counted, for the simulator's reports (docs/issues/11).
@@ -210,14 +214,32 @@ pub enum Event {
     SessionFailed { node: NodeId, reason: &'static str },
     /// A member is back in the ISR of every chunk it holds.
     ResyncSummary(ResyncSummary),
-    /// `node` no longer holds the chunk, and the record it answered with is a change of this
-    /// target that was committed. The caller takes it over
-    /// ([`crate::replacement::Membership::adopt`]) before it names another change.
+    /// `node` says that it no longer holds the chunk, and answered with a change that this target
+    /// sent and that nothing settled yet: the target goes on without `node`. The caller has
+    /// nothing to do. Its rows stay as the metadata service last gave them, and the target sends
+    /// the change again until a view settles it.
     Adopted {
         node: NodeId,
         chunk: ChunkIdx,
         record: ChunkRecord,
     },
+    /// `node` did something with the chunk that a sound member does not do, or only once it was
+    /// dropped. For the log.
+    Suspect {
+        node: NodeId,
+        chunk: ChunkIdx,
+        reason: &'static str,
+    },
+}
+
+/// A drop taken from its member's word ([`Event::Adopted`]), which no view showed yet.
+#[derive(Debug)]
+struct Unconfirmed {
+    node: NodeId,
+    /// The drop, as it was sent.
+    change: IsrChange,
+    /// The request that carried it again.
+    req: Option<u64>,
 }
 
 /// Most distinct open proposals kept for a chunk.
@@ -450,6 +472,9 @@ struct Chunk {
     pending_initial: u32,
     /// Oldest first, all distinct.
     open: Vec<OpenProposal>,
+    /// The drop that made this version, while only the dropped member vouches for it. No other
+    /// change of the chunk is sent before it is settled.
+    unconfirmed: Option<Unconfirmed>,
     /// The last ones closed at this version, for an injected bug and the forging node.
     #[cfg(test)]
     closed: VecDeque<Proposal>,
@@ -495,6 +520,7 @@ impl Chunk {
             || self.joining.is_some()
             || self.add_replica.is_some()
             || self.drop_replica.is_some()
+            || self.unconfirmed.is_some()
     }
 }
 
@@ -747,6 +773,7 @@ impl<P: Clone + Debug> Target<P> {
                 local_gen: 0,
                 pending_initial: 0,
                 open: Vec::new(),
+                unconfirmed: None,
                 #[cfg(test)]
                 closed: VecDeque::new(),
             })
@@ -1487,8 +1514,19 @@ impl<P: Clone + Debug> Target<P> {
             self.refresh_inflight = None;
         } else if self.meta_inflight.is_some_and(|(r, _)| r == req) {
             self.meta_inflight = None;
-            for c in &mut self.chunks {
+            let applied = matches!(reply, MetaReply::Applied { .. });
+            for (i, c) in self.chunks.iter_mut().enumerate() {
                 c.close_proposals(|o| o.req == req);
+                // Had the drop been committed before, this one would have been refused.
+                if let Some(u) = c.unconfirmed.as_ref().filter(|u| u.req == Some(req))
+                    && applied
+                {
+                    self.events.push(Event::Suspect {
+                        node: u.node,
+                        chunk: i as ChunkIdx,
+                        reason: "it said that it was dropped before it was",
+                    });
+                }
             }
         } else {
             return;
@@ -1862,6 +1900,10 @@ impl<P: Clone + Debug> Target<P> {
     /// a proposal of ours still open is that proposal, committed. It is adopted only if it does no
     /// more than drop the sender: a node that lies can then have only itself dropped, and no other
     /// member's confirmation is asked for less.
+    ///
+    /// The sender may quote the drop before it is committed. The target cannot tell, and goes on
+    /// without it either way, but sends the drop again until a view settles it: applied or
+    /// refused, the answer shows the chunk at the adopted version.
     fn on_not_held(
         &mut self,
         now: Time,
@@ -1891,7 +1933,34 @@ impl<P: Clone + Debug> Target<P> {
             moving: (self.chunks[i].moving).filter(|(source, _)| replicas.contains(source)),
             replicas,
         };
+        let change = IsrChange {
+            chunk,
+            expected_ver: self.chunks[i].isr_ver,
+            new_isr: committed.isr.clone(),
+            new_replicas: Some(committed.replicas.clone()),
+        };
+        let c = &self.chunks[i];
+        let mut blocked = c.read_blocked.clone();
+        blocked.remove(&from);
+        let joiners = committed.isr.difference(&c.isr);
+        blocked.extend(joiners.map(|&n| (n, c.isr_ver)));
         self.apply_chunk(now, i, &committed);
+        // Another drop of the sender may be the one committed, and a member that one of them
+        // leaves out may be out of the service's ISR: no reads from it before a view tells.
+        #[cfg(test)]
+        if self.bugs.not_held_unblocks_reads {
+            blocked.clear();
+        }
+        self.chunks[i].read_blocked = blocked;
+        #[cfg(test)]
+        let settled = self.bugs.not_held_is_final;
+        #[cfg(not(test))]
+        let settled = false;
+        self.chunks[i].unconfirmed = (!settled).then_some(Unconfirmed {
+            node: from,
+            change,
+            req: None,
+        });
         self.fail_request(kind);
         self.after_view(now);
         self.events.push(Event::Adopted {
@@ -2117,6 +2186,7 @@ impl<P: Clone + Debug> Target<P> {
     fn on_fenced(&mut self, now: Time, from: NodeId, uncertain: &[(ChunkIdx, Vec<Extent>)]) {
         let lost: Vec<bool> = (0..self.chunks.len()).map(|i| self.lost(i, from)).collect();
         let mut rows = uncertain.iter().peekable();
+        let mut lacking = None;
         for (i, c) in self.chunks.iter_mut().enumerate() {
             #[cfg(test)]
             {
@@ -2144,6 +2214,9 @@ impl<P: Clone + Debug> Target<P> {
                 .fence_without_a_row
                 .then_some(const { &Vec::new() }));
             let Some(exts) = exts.filter(|_| placed && !lost[i]) else {
+                if exts.is_none() && c.isr.contains(&from) && !lost[i] {
+                    lacking.get_or_insert(i as ChunkIdx);
+                }
                 continue;
             };
             c.fenced.insert(from);
@@ -2157,6 +2230,14 @@ impl<P: Clone + Debug> Target<P> {
                     c.uncertain.insert(*x);
                 }
             }
+        }
+        // One for the reply: it may lack thousands.
+        if let Some(chunk) = lacking {
+            self.events.push(Event::Suspect {
+                node: from,
+                chunk,
+                reason: "it is in the ISR as last seen, and does not hold it (the first such chunk)",
+            });
         }
     }
 
@@ -3422,6 +3503,15 @@ impl<P: Clone + Debug> Target<P> {
             .filter(|(i, c)| ready(*i, c))
             .take(batch_limit)
             .map(|(i, c)| {
+                if let Some(u) = &c.unconfirmed {
+                    let mut change = u.change.clone();
+                    // A joiner lost since could not be named.
+                    let left = || change.new_isr.iter().copied().filter(|&n| !self.lost(i, n));
+                    if left().count() >= min {
+                        change.new_isr = left().collect();
+                    }
+                    return change;
+                }
                 let mut new_isr: BTreeSet<NodeId> =
                     c.isr.difference(&c.removing).copied().collect();
                 // A joiner lost since its resync is left out. The request that named it may still
@@ -3484,6 +3574,11 @@ impl<P: Clone + Debug> Target<P> {
         self.next_meta_chunk = (changes.last().expect("nonempty batch").chunk as usize + 1) % count;
         let req = self.next_req;
         self.next_req += 1;
+        for change in &changes {
+            if let Some(u) = &mut self.chunks[change.chunk as usize].unconfirmed {
+                u.req = Some(req);
+            }
+        }
         self.meta_inflight = Some((req, now));
         self.out.push(Output::Meta {
             req,
@@ -3495,7 +3590,6 @@ impl<P: Clone + Debug> Target<P> {
         });
     }
 
-    /// Adopts the metadata service's view of our own epoch: our changes that were applied.
     /// The oldest write still in flight on chunk `i`: everything below it has completed.
     fn settled_below(&self, i: usize) -> Version {
         let seq = self
@@ -3538,7 +3632,25 @@ impl<P: Clone + Debug> Target<P> {
         }
     }
 
+    /// Adopts the metadata service's view of our own epoch: our changes that were applied.
     fn apply_view(&mut self, now: Time, view: &VolumeMeta) {
+        // Another change of ours, sent earlier, was committed in place of the drop that a member
+        // quoted: that member is in the ISR for good, and may lack writes acknowledged since.
+        // Only a new epoch sorts that out.
+        let mut chunks = (0..).zip(self.chunks.iter().zip(&view.chunks));
+        let refuted = chunks.find_map(|(chunk, (c, m))| {
+            let u = c.unconfirmed.as_ref()?;
+            (m.isr_ver >= c.isr_ver && m.replicas.contains(&u.node)).then_some((chunk, u.node))
+        });
+        if let Some((chunk, node)) = refuted {
+            self.events.push(Event::Suspect {
+                node,
+                chunk,
+                reason: "it said that it was dropped and never was: the target ends",
+            });
+            self.depose();
+            return;
+        }
         for (i, m) in view.chunks.iter().enumerate() {
             self.apply_chunk(now, i, m);
         }
@@ -3552,7 +3664,9 @@ impl<P: Clone + Debug> Target<P> {
         if m.isr_ver >= c.isr_ver {
             c.moving = m.moving;
         }
-        if m.isr_ver <= c.isr_ver {
+        // The view that settles an adopted drop may differ from it: a joiner lost since.
+        let settles = m.isr_ver >= c.isr_ver && c.unconfirmed.take().is_some();
+        if m.isr_ver <= c.isr_ver && !settles {
             return;
         }
         c.open.clear();
@@ -4169,6 +4283,18 @@ mod tests {
             assert_eq!(c.first_fence.is_some(), held, "chunk {i}");
         }
         assert_eq!(after.chunks[2].uncertain, vec![Extent::new(0, 1)]);
+        let events = target.take_events();
+        assert!(
+            matches!(
+                events[..],
+                [Event::Suspect {
+                    node: 1,
+                    chunk: 1,
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -7619,7 +7745,7 @@ mod tests {
         events
             .filter_map(|e| match e {
                 Event::ResyncSummary(s) => Some(s),
-                Event::SessionFailed { .. } | Event::Adopted { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -8052,87 +8178,103 @@ mod tests {
         }
     }
 
-    /// A target on node 1 whose chunk 0 moves from node 2 to node 3, its drop of node 2 sent and
-    /// not answered, with a write of the chunk in flight. Node 2 holds chunk 1 too.
+    /// A target on node 1, driven by hand, whose chunks 0 and 1 are on node 2 too. `new`: chunk 0
+    /// moves from node 2 to node 3, its drop of node 2 sent and not answered, with a write of the
+    /// chunk in flight.
     struct Dropping {
         t: Target<Vec<Value>>,
         members: crate::replacement::Membership,
         now: Time,
-        /// The drop's request.
+        /// The last request for an ISR change, and what it asks.
         req: u64,
-        /// The write's to node 2.
-        write: ToReplica<Vec<Value>>,
+        asked: Vec<IsrChange>,
+        /// Requests that match are not answered.
+        hold: HoldFrom,
+        held: Vec<(NodeId, ToReplica<Vec<Value>>)>,
+        done: Vec<(u64, OpResult<Vec<Value>>)>,
+        /// The sources of a resync hold data in every block, or in none.
+        mapped: bool,
     }
+
+    type HoldFrom = fn(NodeId, &ToReplica<Vec<Value>>) -> bool;
 
     fn store_of(n: NodeId) -> ReplicaRef {
         ReplicaRef::new(n, [n as u8; 16])
     }
 
+    fn row_of(replicas: &[NodeId], isr: &[NodeId]) -> crate::replacement::Row {
+        crate::replacement::Row {
+            replicas: replicas.iter().map(|&n| store_of(n)).collect(),
+            isr: isr.iter().map(|&n| store_of(n)).collect(),
+            ..Default::default()
+        }
+    }
+
     impl Dropping {
         fn new() -> Self {
-            use crate::replacement::{Membership, Move, Row};
-            let row = |nodes: &[NodeId], moving| Row {
-                replicas: nodes.iter().map(|&n| store_of(n)).collect(),
-                isr: nodes.iter().map(|&n| store_of(n)).collect(),
-                moving,
-                ..Row::default()
-            };
-            let moving = Move {
+            let mut row = row_of(&[1, 2, 3, 4], &[1, 2, 3, 4]);
+            row.moving = Some(crate::replacement::Move {
                 from: store_of(2),
                 to: store_of(3),
                 operation: [7; 16],
                 replacement: false,
+            });
+            let hold = |n, m: &_| n == 2 && is_write(m);
+            let mut d = Self::placed(row, &[], true, hold);
+            d.collect();
+            assert!(d.req > 0, "no drop: {}", d.t.describe());
+            d.submit(1, true);
+            d
+        }
+
+        /// Chunk 0's row, and the blocks of it that every member reports as uncertain.
+        fn placed(
+            row: crate::replacement::Row,
+            uncertain: &[Extent],
+            mapped: bool,
+            hold: HoldFrom,
+        ) -> Self {
+            let rows = vec![row, row_of(&[2, 3], &[2, 3])];
+            let members = crate::replacement::Membership::new(rows);
+            let t = Target::new(TARGET, VOL, &view_of(&members), Timing::default(), 1, 7);
+            let mut d = Self {
+                t,
+                members,
+                now: 10,
+                req: 0,
+                asked: Vec::new(),
+                hold,
+                held: Vec::new(),
+                done: Vec::new(),
+                mapped,
             };
-            let members =
-                Membership::new(vec![row(&[1, 2, 3, 4], Some(moving)), row(&[1, 2], None)]);
-            let view = VolumeMeta {
-                epoch: 3,
-                target: Some(TARGET),
-                hold: Hold::Unmarked,
-                min_isr: 1,
-                blocks_per_chunk: BLOCKS,
-                chunks: members.rows().iter().map(Row::view).collect(),
-            };
-            let mut t = Target::new(TARGET, VOL, &view, Timing::default(), 1, 7);
-            for out in t.take_output() {
+            for out in d.t.take_output() {
                 let Output::Send { to, msg } = out else {
                     continue;
                 };
                 let Request::Hello { chunks } = &msg.body else {
                     panic!("{msg:?}");
                 };
-                let uncertain = chunks.iter().map(|&c| (c, vec![])).collect();
-                answer_opening(&mut t, to, &msg, Response::Fenced { uncertain });
+                let of = |c| if c == 0 { uncertain.to_vec() } else { vec![] };
+                let uncertain = chunks.iter().map(|&c| (c, of(c))).collect();
+                answer_opening(&mut d.t, to, &msg, Response::Fenced { uncertain });
             }
-            let mut d = Self {
-                t,
-                members,
-                now: 10,
-                req: 0,
-                write: ToReplica {
-                    vol: VOL,
-                    epoch: 3,
-                    session: 0,
-                    req: 0,
-                    body: Request::Heartbeat,
-                },
-            };
-            d.collect();
-            assert!(d.req > 0, "no drop: {}", d.t.describe());
-            d.t.submit(
-                d.now,
-                1,
-                Op::Write {
-                    chunk: 0,
-                    ext: Extent::new(0, 1),
-                    data: vec![5],
-                },
-            );
-            d.collect();
             d
         }
 
-        /// Sends the changes the target decided on, and answers all but node 2 on chunk 0.
+        /// A write or a read of the first block of chunk 0.
+        fn submit(&mut self, id: u64, write: bool) {
+            let (chunk, ext) = (0, Extent::new(0, 1));
+            let data = vec![5];
+            let op = match write {
+                true => Op::Write { chunk, ext, data },
+                false => Op::Read { chunk, ext },
+            };
+            self.t.submit(self.now, id, op);
+            self.collect();
+        }
+
+        /// Sends the changes the target decided on, and answers what is not held.
         fn collect(&mut self) {
             loop {
                 let out = self.t.take_output();
@@ -8147,18 +8289,33 @@ mod tests {
                         } => {
                             let named =
                                 (self.members).name_changes(&changes, |n| Some(store_of(n).store));
+                            assert_eq!(named.len(), changes.len(), "{changes:?}");
                             self.t.proposed(req, self.members.proposals(3, &named));
-                            self.req = req;
+                            (self.req, self.asked) = (req, changes);
                         }
-                        Output::Send { to: 2, msg }
-                            if matches!(msg.body, Request::Write { chunk: 0, .. }) =>
-                        {
-                            self.write = msg;
+                        Output::Send { to, msg } if (self.hold)(to, &msg) => {
+                            self.held.push((to, msg));
                         }
-                        Output::Send { to, msg } if !matches!(msg.body, Request::Hello { .. }) => {
-                            self.reply(to, &msg, Response::Ok);
+                        Output::Send { to, msg } => {
+                            let body = match &msg.body {
+                                Request::Hello { .. } => continue,
+                                Request::Read { ext, .. } => {
+                                    Response::Data(vec![5; ext.len as usize])
+                                }
+                                Request::Mapped { ext, .. } if self.mapped => {
+                                    Response::Mapped(vec![*ext])
+                                }
+                                Request::Mapped { .. } => Response::Mapped(vec![]),
+                                // No two nodes agree.
+                                Request::Digest { ext, .. } => {
+                                    Response::Digests(vec![Some(to); ext.len as usize])
+                                }
+                                _ => Response::Ok,
+                            };
+                            self.reply(to, &msg, body);
                         }
-                        _ => {}
+                        Output::Done { op, result } => self.done.push((op, result)),
+                        Output::Meta { .. } => {}
                     }
                 }
             }
@@ -8175,50 +8332,81 @@ mod tests {
             self.t.on_reply(self.now, from, &reply);
         }
 
-        /// The record that the drop makes.
-        fn dropped(&self) -> ChunkRecord {
-            let left: BTreeSet<_> = [1, 3, 4].map(store_of).into();
+        /// The record that the drop of node `n` from chunk 0 makes.
+        fn without(&self, n: NodeId) -> ChunkRecord {
+            let row = &self.members.rows()[0];
+            let left = |refs: &[ReplicaRef]| refs.iter().copied().filter(|r| r.node != n).collect();
             ChunkRecord {
                 epoch: 3,
-                isr_ver: 1,
-                replicas: left.clone(),
-                isr: left,
+                isr_ver: row.version + 1,
+                replicas: left(&row.replicas),
+                isr: left(&row.isr),
             }
         }
 
-        /// Node 2 answers the write.
+        fn dropped(&self) -> ChunkRecord {
+            self.without(2)
+        }
+
+        /// The metadata service makes the record, and the target's driver learns of it.
+        fn commit(&mut self, record: &ChunkRecord) {
+            let row = crate::replacement::Row {
+                replicas: record.replicas.iter().copied().collect(),
+                isr: record.isr.iter().copied().collect(),
+                version: record.isr_ver,
+                ..Default::default()
+            };
+            assert_eq!(self.members.merge(0, row), None);
+        }
+
+        /// The service answers request `req`, with the rows as the driver has them.
+        fn answer(&mut self, req: u64, applied: bool) {
+            let (vol, view) = (VOL, view_of(&self.members));
+            let reply = match applied {
+                true => MetaReply::Applied { vol, view },
+                false => MetaReply::Rejected { vol, view },
+            };
+            self.t.on_meta(self.now, req, &reply);
+        }
+
+        /// The pending request for a change times out, and is sent again.
+        fn time_out(&mut self) {
+            let old = self.req;
+            self.now += Timing::default().meta_timeout;
+            self.t.tick(self.now);
+            self.collect();
+            assert!(self.req > old, "not sent again");
+        }
+
+        /// Node 2 answers the first request held from it.
         fn not_held(&mut self, sender: ReplicaRef, record: Option<ChunkRecord>) -> Vec<Event> {
-            let write = self.write.clone();
+            let first = self.held.iter().position(|(n, _)| *n == 2);
+            let (_, m) = self.held.remove(first.expect("a request to node 2"));
             let body = Response::NotHeld {
                 chunk: 0,
                 sender,
                 record,
             };
-            self.reply(2, &write, body);
-            self.t.take_events()
+            self.reply(2, &m, body);
+            let mut events = self.t.take_events();
+            events.retain(|e| !matches!(e, Event::ResyncSummary(_)));
+            events
         }
 
-        fn assert_adopted(mut self, why: &str) {
+        fn assert_adopted(&mut self, why: &str) {
             let (session, record) = (self.t.session_of(2), self.dropped());
             let events = self.not_held(store_of(2), Some(record.clone()));
             let adopted = Event::Adopted {
                 node: 2,
                 chunk: 0,
-                record: record.clone(),
+                record,
             };
             assert_eq!(events, [adopted], "{why}");
             assert_eq!(self.t.session_of(2), session, "{why}: the session stays");
             assert_eq!(self.t.chunks[0].replicas, [1, 3, 4], "{why}");
             assert_eq!(self.t.chunks[0].moving, None, "{why}");
-            let done = Output::Done {
-                op: 1,
-                result: OpResult::Written,
-            };
-            assert!(self.t.take_output().contains(&done), "{why}: the write");
-            self.members.adopt(0, &record);
-            let row = &self.members.rows()[0];
-            assert_eq!((row.version, row.moving, row.released), (1, None, 1));
-            assert_eq!(row.view().replicas, [1, 3, 4]);
+            self.collect();
+            assert_eq!(self.done, [(1, OpResult::Written)], "{why}");
         }
 
         fn assert_refused(mut self, sender: ReplicaRef, record: Option<ChunkRecord>, why: &str) {
@@ -8230,18 +8418,31 @@ mod tests {
             assert_eq!(self.t.chunks[0].replicas, [1, 2, 3, 4], "{why}");
         }
 
-        /// Another change of chunk 0, sent as request `req`: it leaves out `out` too.
-        fn propose(&mut self, req: u64, out: &[NodeId]) {
-            let mut record = self.dropped();
+        /// Another change of chunk 0, sent as request `req`: it drops `dropped`, and leaves out
+        /// `out` too.
+        fn propose(&mut self, req: u64, dropped: NodeId, out: &[NodeId]) {
+            let mut record = self.without(dropped);
             record.isr.retain(|r| !out.contains(&r.node));
-            let leaves = out.iter().chain(&[2]).map(|&n| store_of(n)).collect();
+            let leaves = out.iter().copied().chain([dropped]).map(store_of);
+            let isr = &self.members.rows()[0].isr;
             let proposal = Proposal {
                 chunk: 0,
                 record,
-                drops: [store_of(2)].into(),
-                leaves,
+                drops: [store_of(dropped)].into(),
+                leaves: leaves.filter(|r| isr.contains(r)).collect(),
             };
             self.t.proposed(req, vec![proposal]);
+        }
+    }
+
+    fn view_of(members: &crate::replacement::Membership) -> VolumeMeta {
+        VolumeMeta {
+            epoch: 3,
+            target: Some(TARGET),
+            hold: Hold::Unmarked,
+            min_isr: 1,
+            blocks_per_chunk: BLOCKS,
+            chunks: members.rows().iter().map(|r| r.view()).collect(),
         }
     }
 
@@ -8269,28 +8470,22 @@ mod tests {
         }
         // It would shrink the ISR by a member that did not answer.
         let mut d = Dropping::new();
-        d.propose(90, &[4]);
+        d.propose(90, 2, &[4]);
         let (open, _) = d.t.known_proposals(0);
         let both = open[1].record.clone();
         d.assert_refused(store_of(2), Some(both), "another member");
+        // Node 2 answers in the name of node 3, whose drop is open.
+        let mut d = Dropping::new();
+        d.propose(90, 3, &[]);
+        let other = d.without(3);
+        d.assert_refused(store_of(3), Some(other), "another node");
     }
 
     #[test]
     fn a_proposal_closes_once_it_is_answered_given_up_or_pushed_out() {
-        let answer = |d: &mut Dropping, req| {
-            let view = VolumeMeta {
-                epoch: 3,
-                target: Some(TARGET),
-                hold: Hold::Unmarked,
-                min_isr: 1,
-                blocks_per_chunk: BLOCKS,
-                chunks: d.members.rows().iter().map(|r| r.view()).collect(),
-            };
-            d.t.on_meta(d.now, req, &MetaReply::Rejected { vol: VOL, view });
-        };
         let mut d = Dropping::new();
         let (req, record) = (d.req, d.dropped());
-        answer(&mut d, req);
+        d.answer(req, false);
         d.assert_refused(store_of(2), Some(record.clone()), "refused by the service");
 
         let mut d = Dropping::new();
@@ -8300,22 +8495,24 @@ mod tests {
         // An answer to a request that timed out is not one to its successor.
         let mut d = Dropping::new();
         let old = d.req;
-        d.now += Timing::default().meta_timeout;
-        d.t.tick(d.now);
-        d.collect();
-        assert!(d.req > old, "not sent again");
-        answer(&mut d, old);
+        d.time_out();
+        d.answer(old, false);
         d.assert_adopted("sent again");
+        // The answer to the successor closes the drop that both carried.
+        let mut d = Dropping::new();
+        d.time_out();
+        d.answer(d.req, false);
+        d.assert_refused(store_of(2), Some(record.clone()), "refused when sent again");
 
         // Three others beside it, the same ones again, then a fourth.
         let mut d = Dropping::new();
         for req in 90..96 {
-            d.propose(req, [&[1], &[3], &[4]][req as usize % 3]);
+            d.propose(req, 2, [&[1], &[3], &[4]][req as usize % 3]);
         }
         d.assert_adopted("the first of four");
         let mut d = Dropping::new();
         for (req, out) in (90..).zip([&[1][..], &[3], &[4], &[3, 4]]) {
-            d.propose(req, out);
+            d.propose(req, 2, out);
         }
         d.assert_refused(store_of(2), Some(record), "the first of five");
     }
@@ -8324,18 +8521,205 @@ mod tests {
     fn a_not_held_after_the_view_learned_of_the_drop_keeps_the_session() {
         let mut d = Dropping::new();
         let (session, record) = (d.t.session_of(2), d.dropped());
-        d.members.adopt(0, &record);
-        let view = VolumeMeta {
-            epoch: 3,
-            target: Some(TARGET),
-            hold: Hold::Unmarked,
-            min_isr: 1,
-            blocks_per_chunk: BLOCKS,
-            chunks: d.members.rows().iter().map(|r| r.view()).collect(),
-        };
-        d.t.on_meta(d.now, d.req, &MetaReply::Applied { vol: VOL, view });
+        d.commit(&record);
+        d.answer(d.req, true);
         assert!(d.t.known_proposals(0).0.is_empty());
         assert_eq!(d.not_held(store_of(2), Some(record)), []);
         assert_eq!(d.t.session_of(2), session);
+    }
+
+    /// Every other kind of request gets its slot and its lock back and is tried on another
+    /// member, or its round starts again, whether the view learned of the drop first or the
+    /// target adopts it.
+    #[test]
+    fn work_that_is_answered_not_held_goes_on_without_the_sender() {
+        struct Case {
+            what: &'static str,
+            isr: &'static [NodeId],
+            uncertain: &'static [Extent],
+            mapped: bool,
+            hold: HoldFrom,
+            /// Once everything else is answered.
+            ends: fn(&Dropping) -> bool,
+        }
+        const BLOCK: &[Extent] = &[Extent { start: 0, len: 1 }];
+        let joins = |d: &Dropping| d.t.chunks[0].joining == Some(4);
+        let left_alone = |d: &Dropping| {
+            let c = &d.t.chunks[0];
+            c.resync.is_none() && c.joining.is_none()
+        };
+        let cases = [
+            Case {
+                what: "a client read",
+                isr: &[2, 3, 4],
+                uncertain: &[],
+                mapped: true,
+                hold: |n, m| n == 2 && is_read(m),
+                ends: |d| d.done == [(1, OpResult::Read(vec![5]))],
+            },
+            Case {
+                what: "a reconciliation digest",
+                isr: &[2, 3, 4],
+                uncertain: BLOCK,
+                mapped: true,
+                hold: |n, m| n == 2 && is_digest(m),
+                ends: |d| d.t.chunks[0].phase == Phase::Ready,
+            },
+            Case {
+                what: "a mapped probe",
+                isr: &[2, 3],
+                uncertain: &[],
+                mapped: true,
+                hold: |n, m| n == 2 && is_mapped(m),
+                ends: joins,
+            },
+            Case {
+                what: "a resync digest",
+                isr: &[2, 3],
+                uncertain: &[],
+                mapped: true,
+                hold: |n, m| n == 2 && is_digest(m),
+                ends: joins,
+            },
+            Case {
+                what: "a copy",
+                isr: &[3, 4],
+                uncertain: &[],
+                mapped: true,
+                hold: |n, m| n == 2 && is_copy(m),
+                ends: left_alone,
+            },
+            Case {
+                what: "a discard",
+                isr: &[3, 4],
+                uncertain: &[],
+                mapped: false,
+                hold: |n, m| n == 2 && is_discard(m),
+                ends: left_alone,
+            },
+        ];
+        for (case, adopt) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
+            let why = format!("{}, adopted: {adopt}", case.what);
+            let row = row_of(&[2, 3, 4], case.isr);
+            let mut d = Dropping::placed(row, case.uncertain, case.mapped, case.hold);
+            d.collect();
+            if d.held.is_empty() {
+                d.submit(1, false);
+            }
+            let (session, record) = (d.t.session_of(2), d.dropped());
+            assert!(session.is_some(), "{why}");
+            if adopt {
+                d.propose(90, 2, &[]);
+            } else {
+                d.commit(&record);
+                d.t.apply_view(d.now, &view_of(&d.members));
+            }
+            let events = d.not_held(store_of(2), Some(record));
+            let adopted = matches!(events[..], [Event::Adopted { .. }]);
+            assert!(adopted == adopt && events.len() < 2, "{why}: {events:?}");
+            assert_eq!(d.t.session_of(2), session, "{why}");
+            while d.held.iter().any(|(n, _)| *n == 2) {
+                assert_eq!(d.not_held(store_of(2), None), [], "{why}");
+            }
+            d.hold = |_, _| false;
+            d.collect();
+            assert!((case.ends)(&d), "{why}: {}", d.t.describe());
+            assert_eq!(d.t.bulk, 0, "{why}");
+            assert!(d.t.reads.is_empty() && d.t.digests.is_empty(), "{why}");
+            assert_eq!(d.t.chunks[0].locks, ExtentSet::new(), "{why}");
+        }
+    }
+
+    /// The work of a digest that another member's failure retired is queued already.
+    #[test]
+    fn a_not_held_for_a_retired_digest_keeps_the_session() {
+        let row = row_of(&[2, 3], &[2, 3]);
+        let mut d = Dropping::placed(row, &[Extent::new(0, 1)], true, |_, m| is_digest(m));
+        d.collect();
+        assert_eq!(d.held.len(), 2);
+        d.t.fail_peer(d.now, 3);
+        assert!(d.t.digests.is_empty());
+        let session = d.t.session_of(2);
+        assert_eq!(d.not_held(store_of(2), None), []);
+        assert!(session.is_some());
+        assert_eq!(d.t.session_of(2), session);
+    }
+
+    /// Node 2 quotes the drop before it is committed: the target goes on without it, and has the
+    /// drop made before anything else (docs/issues/13, S18).
+    #[test]
+    fn an_adopted_drop_is_sent_until_a_view_settles_it() {
+        let ask = |d: &Dropping| {
+            let [change] = &d.asked[..] else {
+                panic!("{:?}", d.asked);
+            };
+            let replicas = change.new_replicas.clone();
+            (change.expected_ver, replicas, change.new_isr.clone())
+        };
+        let drop = (0, Some(vec![1, 3, 4]), BTreeSet::from([1, 3, 4]));
+        let mut d = Dropping::new();
+        d.assert_adopted("early");
+        // Another member fails meanwhile, and a read from before the drop arrives.
+        d.t.fail_peer(d.now, 4);
+        d.t.apply_view(d.now, &view_of(&d.members));
+        assert_eq!(d.t.chunks[0].replicas, [1, 3, 4], "node 2 is not back");
+        d.time_out();
+        assert_eq!(ask(&d), drop);
+        d.t.take_events();
+        d.commit(&d.dropped());
+        d.answer(d.req, true);
+        let events = d.t.take_events();
+        let lied = |e: &Event| {
+            matches!(
+                e,
+                Event::Suspect {
+                    node: 2,
+                    chunk: 0,
+                    ..
+                }
+            )
+        };
+        assert_eq!(events.iter().filter(|e| lied(e)).count(), 1, "{events:?}");
+        d.collect();
+        assert_eq!(ask(&d), (1, None, BTreeSet::from([1, 3])));
+
+        // It was committed: a refresh or a refusal tells, and nobody is suspected.
+        for refused in [false, true] {
+            let mut d = Dropping::new();
+            d.assert_adopted("in time");
+            d.time_out();
+            assert_eq!(ask(&d), drop);
+            d.commit(&d.dropped());
+            match refused {
+                true => d.answer(d.req, false),
+                false => d.t.apply_view(d.now, &view_of(&d.members)),
+            }
+            assert!(d.t.chunks[0].unconfirmed.is_none());
+            assert!(!d.t.take_events().iter().any(lied));
+        }
+
+        // A joiner or member whose store was lost since cannot be named.
+        let mut d = Dropping::new();
+        d.assert_adopted("then a loss");
+        d.t.withhold(4, [0].into());
+        d.time_out();
+        assert_eq!(ask(&d).2, BTreeSet::from([1, 3]));
+        let mut record = d.dropped();
+        record.isr.remove(&store_of(4));
+        d.commit(&record);
+        d.answer(d.req, true);
+        assert_eq!(d.t.chunks[0].isr, BTreeSet::from([1, 3]));
+
+        // An earlier request of ours was committed in its place: node 2 is still a member.
+        let mut d = Dropping::new();
+        let mut record = d.dropped();
+        record.replicas.insert(store_of(2));
+        record.isr = [1, 2, 3].map(store_of).into();
+        d.assert_adopted("then refuted");
+        d.time_out();
+        d.commit(&record);
+        d.answer(d.req, false);
+        assert!(d.t.is_deposed());
+        assert!(d.t.take_events().iter().any(lied));
     }
 }

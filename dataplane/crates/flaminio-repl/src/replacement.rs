@@ -340,24 +340,6 @@ impl Membership {
         changes.iter().filter_map(proposal).collect()
     }
 
-    /// The target adopted a committed record that a replica answered with
-    /// ([`crate::target::Event::Adopted`]).
-    pub fn adopt(&mut self, chunk: ChunkIdx, record: &ChunkRecord) {
-        let Some(row) = self.rows.get_mut(chunk as usize) else {
-            return;
-        };
-        if record.isr_ver <= row.version {
-            return;
-        }
-        row.replicas = record.replicas.iter().copied().collect();
-        row.isr = record.isr.iter().copied().collect();
-        row.version = record.isr_ver;
-        if row.moving.is_some_and(|m| !row.replicas.contains(&m.from)) {
-            row.moving = None;
-            row.released += 1;
-        }
-    }
-
     /// The metadata service did not apply the last request for these chunks. Leaves them out of
     /// [`Membership::next_step`], so that one chunk that cannot be replaced neither holds up the
     /// others nor has the target ask without a pause.

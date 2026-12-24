@@ -20,6 +20,8 @@ pub const LOOKUP_WAITERS_MAX: usize = 4096;
 pub const LOOKUP_WAITERS_PER_VOLUME: usize = 256;
 /// How long a read answers later requests: the ones that a target sends again as it reconnects.
 pub const LOOKUP_CACHE_FOR: Duration = Duration::from_secs(3);
+/// How long a volume is not read again after a read that answered none of its requests.
+const LOOKUP_PAUSE: Duration = Duration::from_millis(500);
 
 /// One life of a volume: a name used again is another volume.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,20 +63,32 @@ struct Record {
 
 struct Volume<R> {
     waiters: Vec<Waiter<R>>,
-    /// The service had no such volume then.
-    gone: Option<Instant>,
+    /// No request waits for another read before this: the last one answered none.
+    paused: Option<Instant>,
     records: BTreeMap<u32, (Instant, Record)>,
     /// The service gives it in pages only.
     paged: bool,
+    /// Of such a volume, the row after the last ones read: the next window's waiters are first
+    /// looked for from here on, so that none waits for good.
+    next: u32,
+}
+
+impl<R> Volume<R> {
+    /// The chunk whose window is read next.
+    fn wanted(&self) -> Option<u32> {
+        let chunks = || self.waiters.iter().map(|w| w.lookup.chunk);
+        (chunks().filter(|&c| c >= self.next).min()).or_else(|| chunks().min())
+    }
 }
 
 impl<R> Default for Volume<R> {
     fn default() -> Self {
         Self {
             waiters: Vec::new(),
-            gone: None,
+            paused: None,
             records: BTreeMap::new(),
             paged: false,
+            next: 0,
         }
     }
 }
@@ -153,14 +167,14 @@ impl<R> Lookups<R> {
     pub fn ask(&mut self, now: Instant, life: VolumeLife, waiter: Waiter<R>) {
         let reading = self.in_flight.as_ref().is_some_and(|f| f.life == life);
         let volume = self.volumes.entry(life.clone()).or_default();
-        if volume.gone.is_some_and(|at| fresh(at, now)) {
-            return;
-        }
         if let Some((at, record)) = volume.records.get(&waiter.lookup.chunk)
             && fresh(*at, now)
         {
             let frame = not_held(&waiter.lookup, record.clone());
             self.due.push((waiter, frame));
+            return;
+        }
+        if volume.paused.is_some_and(|until| now < until) {
             return;
         }
         if self.waiting >= LOOKUP_WAITERS_MAX || volume.waiters.len() >= LOOKUP_WAITERS_PER_VOLUME {
@@ -219,13 +233,16 @@ impl<R> Lookups<R> {
                 return Some(call);
             }
             Answer::ReadIdentityVolumePage(r) => {
-                let Some(header) = r.header.filter(|h| life.is(h)) else {
-                    // Another volume of the name, or a wrong answer.
-                    self.end(life);
+                // Else a wrong answer, or another volume of the name.
+                let other = r.header.as_ref().is_some_and(|h| !life.is(h));
+                let Some(header) = r.header.filter(|_| !other) else {
+                    if other {
+                        volume.paused = Some(now + LOOKUP_CACHE_FOR);
+                    }
+                    self.end(now, life);
                     return None;
                 };
-                let wanted = volume.waiters.iter().map(|w| w.lookup.chunk).min();
-                if let Some(wanted) = wanted
+                if let Some(wanted) = volume.wanted()
                     && first == 0
                     && wanted > 0
                     && wanted >= r.next_chunk
@@ -250,10 +267,11 @@ impl<R> Lookups<R> {
                     && (first..).zip(&r.chunks).all(|(i, row)| row.index == i);
                 let rows: Option<Vec<_>> = r.chunks.into_iter().map(|row| row.chunk).collect();
                 let Some(rows) = rows.filter(|rows| contiguous && !rows.is_empty()) else {
-                    self.end(life);
+                    self.end(now, life);
                     return None;
                 };
                 more = !r.complete;
+                volume.next = first.saturating_add(rows.len() as u32);
                 (header, rows)
             }
             Answer::GetVolume(_)
@@ -261,21 +279,31 @@ impl<R> Lookups<R> {
                 code: Code::NotFound,
                 ..
             } => {
-                volume.gone = Some(now);
-                self.end(life);
+                volume.paused = Some(now + LOOKUP_CACHE_FOR);
+                self.end(now, life);
+                return None;
+            }
+            // The volume of that life is gone. Changed revisions are `Aborted` too.
+            Answer::Failed {
+                code: Code::Aborted,
+                message,
+            } if message.contains("incarnation changed") => {
+                volume.paused = Some(now + LOOKUP_CACHE_FOR);
+                self.end(now, life);
                 return None;
             }
             _ => {
-                self.end(life);
+                self.end(now, life);
                 return None;
             }
         };
         if !life.is(&header) {
-            volume.gone = Some(now);
-            self.end(life);
+            volume.paused = Some(now + LOOKUP_CACHE_FOR);
+            self.end(now, life);
             return None;
         }
         volume.records.retain(|_, (at, _)| fresh(*at, now));
+        let answered = self.due.len();
         for waiter in std::mem::take(&mut volume.waiters) {
             let chunk = waiter.lookup.chunk;
             let row = (chunk.checked_sub(first)).and_then(|i| rows.get(i as usize));
@@ -294,6 +322,8 @@ impl<R> Lookups<R> {
             }
             self.due.push((waiter, frame));
         }
+        // Else a peer that asks again at once keeps a read in flight all the time.
+        volume.paused = (self.due.len() == answered).then_some(now + LOOKUP_PAUSE);
         if !volume.waiters.is_empty() {
             self.turn.push_back(life);
         }
@@ -301,28 +331,35 @@ impl<R> Lookups<R> {
     }
 
     /// The volume's read gave no records: its waiters get no answer.
-    fn end(&mut self, life: VolumeLife) {
+    fn end(&mut self, now: Instant, life: VolumeLife) {
         if let Some(volume) = self.volumes.get_mut(&life) {
             self.waiting -= volume.waiters.len();
             volume.waiters.clear();
             volume.records.clear();
+            let paused = volume.paused.filter(|until| now + LOOKUP_PAUSE < *until);
+            volume.paused = paused.or(Some(now + LOOKUP_PAUSE));
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.volumes.is_empty()
     }
 
     /// Forgets the volumes that nothing waits for and whose last read is too old to answer.
     pub fn prune(&mut self, now: Instant) {
         self.volumes.retain(|_, volume| {
             !volume.waiters.is_empty()
-                || volume.gone.is_some_and(|at| fresh(at, now))
+                || volume.paused.is_some_and(|until| now < until)
                 || volume.records.values().any(|(at, _)| fresh(*at, now))
         });
     }
 }
 
-/// The first page of a volume, with all its rows if one of them is asked for.
+/// The first page of a volume, with all its rows if one of them is wanted next.
 fn first_page<R>(life: &VolumeLife, volume: &Volume<R>) -> Call {
     let mut request = page_request(&life.name, life.first_epoch, &life.lid(), 0, 0, 0);
-    if (volume.waiters.iter()).all(|w| w.lookup.chunk as usize >= PAGE_ROWS) {
+    if (volume.wanted()).is_some_and(|chunk| chunk as usize >= PAGE_ROWS) {
         request.limit = 1;
     }
     Call::ReadIdentityVolumePage(request)
@@ -502,6 +539,31 @@ mod tests {
         assert_eq!(read_name(l.start()), "v");
     }
 
+    /// A peer that asks again and again for what gets no answer keeps no read in flight.
+    #[test]
+    fn a_read_that_answers_nothing_pauses_its_volume() {
+        for (answer, chunk) in [
+            (whole("v", 4), 1),
+            (failed(Code::Unavailable, "down"), 0),
+            (Answer::ListNodes(Default::default()), 0),
+        ] {
+            let (mut l, now) = (Test::default(), Instant::now());
+            ask(&mut l, now, "v", chunk, 1);
+            l.start().unwrap();
+            l.answered(now, &own(), answer);
+            ask(&mut l, now, "v", chunk, 2);
+            assert!(l.start().is_none(), "read again at once");
+            l.prune(now);
+            ask(&mut l, now, "v", chunk, 3);
+            assert!(l.start().is_none(), "forgot the pause");
+            ask(&mut l, now, "w", 0, 4);
+            assert_eq!(read_name(l.start()), "w");
+            l.answered(now, &own(), whole("w", 1));
+            ask(&mut l, now + LOOKUP_PAUSE, "v", chunk, 5);
+            assert_eq!(read_name(l.start()), "v");
+        }
+    }
+
     #[test]
     fn volumes_are_read_in_turn() {
         let (mut l, now) = (Test::default(), Instant::now());
@@ -571,6 +633,7 @@ mod tests {
             l.start().unwrap();
             assert!(l.answered(now, &own(), answer).is_none());
             assert_eq!((due(&mut l), l.waiting), (vec![], 0));
+            let now = now + LOOKUP_PAUSE;
             ask(&mut l, now, "v", 0, 3);
             assert_eq!(due(&mut l), []);
             assert_eq!(read_name(l.start()), "v");
@@ -636,6 +699,8 @@ mod tests {
         }
         ask(&mut l, now, "waiting", 0, 4);
         l.prune(now);
+        assert_eq!(l.volumes.len(), 4);
+        l.prune(now + LOOKUP_PAUSE);
         assert_eq!(l.volumes.len(), 3, "a failed read left something");
         l.prune(now + LOOKUP_CACHE_FOR);
         assert_eq!(l.volumes.len(), 1);
@@ -720,19 +785,50 @@ mod tests {
         assert_eq!(read_name(l.start()), "w");
         l.answered(now, &own(), whole("w", 1));
         due(&mut l);
+        // A lower chunk asked for again and again does not keep the others waiting.
         ask(&mut l, now, "v", 4, 6);
-        let (answer, first, limit) = page(l.start(), 600);
-        assert_eq!((first, limit), (0, 128));
-        assert!(l.answered(now, &own(), answer).is_none());
-        assert_eq!(due(&mut l), [(6, 4)]);
-        let (answer, ..) = page(l.start(), 600);
+        let (answer, _, limit) = page(l.start(), 600);
+        assert_eq!(limit, 1);
         let call = l.answered(now, &own(), answer);
         let (answer, first, _) = page(call, 600);
         assert_eq!(first, 500);
         l.answered(now, &own(), answer);
         // Chunk 700 is none of the volume's.
-        assert_eq!((due(&mut l), l.waiting), (vec![(1, 500)], 0));
+        assert_eq!((due(&mut l), l.waiting), (vec![(1, 500)], 1));
+        let (answer, first, limit) = page(l.start(), 600);
+        assert_eq!((first, limit), (0, 128));
+        assert!(l.answered(now, &own(), answer).is_none());
+        assert_eq!((due(&mut l), l.waiting), (vec![(6, 4)], 0));
         assert!(!l.ready());
+    }
+
+    /// Only a volume that is gone, not one whose rows changed, is left alone for 3 s.
+    #[test]
+    fn a_volume_in_pages_whose_life_ended_is_gone() {
+        let other = pb::ReadIdentityVolumePageResponse {
+            header: Some(pb::Volume {
+                first_epoch: 9,
+                ..header("v")
+            }),
+            ..Default::default()
+        };
+        for (answer, gone) in [
+            (Answer::ReadIdentityVolumePage(other), true),
+            (failed(Code::Aborted, "incarnation changed"), true),
+            (failed(Code::Aborted, "page predicates changed"), false),
+        ] {
+            let (mut l, now) = (Test::default(), Instant::now());
+            ask(&mut l, now, "v", 0, 1);
+            l.start().unwrap();
+            let paged = failed(Code::FailedPrecondition, "paged volume");
+            assert!(l.answered(now, &own(), paged).is_some());
+            assert!(l.answered(now, &own(), answer).is_none());
+            assert_eq!(l.waiting, 0);
+            ask(&mut l, now + LOOKUP_PAUSE, "v", 0, 2);
+            assert_eq!(l.ready(), !gone);
+            ask(&mut l, now + LOOKUP_CACHE_FOR, "v", 0, 3);
+            assert!(l.ready());
+        }
     }
 
     #[test]

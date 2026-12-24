@@ -106,8 +106,16 @@ struct Model {
     /// The next change that drops this store commits, its answer is lost, and its target reaches
     /// the service no more.
     cut_after_drop: Option<ReplicaRef>,
+    /// The next change that drops this store never gets to the service, nor does anything of its
+    /// target after it, and the store's node deletes its copy of chunk 0 all the same.
+    lose_drop: Option<ReplicaRef>,
+    faulty: Option<ReplicaRef>,
     /// This node reaches the service no more.
     cut_off: Option<String>,
+    /// This node's reads of the volume get no answer.
+    unread: Option<String>,
+    /// Its next one gets none.
+    unread_once: Option<String>,
     /// Another listing of the releases follows each at once, as after a page.
     sweeping: bool,
     listings: u64,
@@ -130,15 +138,33 @@ struct FakeMeta {
 impl MetaPort for FakeMeta {
     fn call(&self, id: u64, call: Call) {
         let mut m = self.model.lock().unwrap();
-        if m.cut_off.as_ref() == Some(&self.node) {
+        let read = matches!(call, Call::GetVolume(_));
+        if read && m.unread_once.as_ref() == Some(&self.node) {
+            m.unread_once = None;
             return;
+        }
+        if m.cut_off.as_ref() == Some(&self.node) || read && m.unread.as_ref() == Some(&self.node) {
+            return;
+        }
+        if let (Call::ChangeIsr(r), Some(store)) = (&call, m.lose_drop) {
+            let named = |refs: &[pb::ReplicaRef]| refs.iter().any(|r| exact_ref(r) == store);
+            if (r.changes.iter()).any(|c| c.change_replicas && !named(&c.new_replica_refs)) {
+                m.faulty = m.lose_drop.take();
+                m.cut_off = Some(self.node.clone());
+                return;
+            }
         }
         if let Some(mut answer) = exact_call(&mut m, &call) {
             if let (Call::ChangeIsr(_), Some(store)) = (&call, m.cut_after_drop) {
                 let v = m.exact.as_ref().unwrap().volume(EXACT).unwrap();
                 if v.chunks.iter().any(|c| c.released.contains(&store)) {
                     m.cut_after_drop = None;
-                    m.cut_off = Some(self.node.clone());
+                    // A node cut off deletes nothing: of its own drop it misses only the answer
+                    // and one refresh, and with a long `meta_timeout` asks for neither again.
+                    match store == ON[0] {
+                        true => m.unread_once = Some(self.node.clone()),
+                        false => m.cut_off = Some(self.node.clone()),
+                    }
                     return;
                 }
             }
@@ -4638,7 +4664,9 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
                 epoch: v.epoch,
                 chunks: (0..)
                     .zip(&v.chunks)
-                    .filter(|(_, c)| c.released.contains(&store))
+                    .filter(|(i, c)| {
+                        c.released.contains(&store) || *i == 0 && m.faulty == Some(store)
+                    })
                     .map(|(chunk, c)| pb::ChunkRelease {
                         chunk,
                         revision: c.revision as i64,
@@ -5557,6 +5585,11 @@ fn exact_volume(m: &Model) -> flaminio_repl::meta::IdentityVolume {
 
 impl ThreeNodes {
     fn new(name: &str, seed: u8, chunks: usize) -> Self {
+        Self::timed(name, seed, chunks, short())
+    }
+
+    /// With the timing of fl-a.
+    fn timed(name: &str, seed: u8, chunks: usize, timing: Timing) -> Self {
         let dir = std::env::temp_dir().join(format!("flaminio-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ids = identities(&dir);
@@ -5568,7 +5601,17 @@ impl ThreeNodes {
             ..Default::default()
         }));
         let start = |name: &str| start_node(name, &ids[name], key.clone(), model.clone());
-        let (a, b, c) = (start("fl-a"), start("fl-b"), start("fl-c"));
+        let a = start_node_timed(
+            TcpListener::bind((LOCALHOST, 0)).unwrap(),
+            [1; 16],
+            "fl-a",
+            &ids["fl-a"],
+            key.clone(),
+            model.clone(),
+            store(),
+            timing,
+        );
+        let (b, c) = (start("fl-b"), start("fl-c"));
         wait_model(&model, "three registered nodes", |m| m.nodes.len() == 3);
         {
             let mut m = model.lock().unwrap();
@@ -5840,10 +5883,6 @@ fn writes_go_on(n: &ThreeNodes) {
         },
     );
     assert_eq!(n.logged(ADOPTED), 1, "{:?}", n.log.borrow());
-    // A new session names what the adopted record leaves to fl-b.
-    wait_model(&n.model, "a session for chunk 1", |m| {
-        m.opened["fl-b"].last().unwrap() == &[1]
-    });
     n.a.io(
         4,
         Io::Write {
@@ -5866,10 +5905,192 @@ fn writes_go_on(n: &ThreeNodes) {
     assert_eq!(copies(n.b()), [(1, 2)], "the chunk was created again");
 }
 
+/// Once the service confirms the drop, a new session names what is left to fl-b.
+fn confirmed(n: &ThreeNodes) {
+    let named = |m: &Model| m.opened["fl-b"].last().cloned();
+    assert_eq!(named(&n.model.lock().unwrap()), Some(vec![0, 1]));
+    let version = exact_volume(&n.model.lock().unwrap()).chunks[0].isr_ver;
+    {
+        // The answer to the drop sent again settles it, not a refresh.
+        let mut m = n.model.lock().unwrap();
+        (m.unread, m.cut_off) = (m.cut_off.take(), None);
+    }
+    wait_model(&n.model, "a session for chunk 1", |m| {
+        named(m) == Some(vec![1])
+    });
+    let data = pattern(6, 4096);
+    let write = Io::Write {
+        offset: CHUNK,
+        data: data.clone().into(),
+    };
+    n.a.io(6, write);
+    assert_eq!(n.b().inspect(CHUNK, 4096), data);
+    let record = exact_volume(&n.model.lock().unwrap()).chunks[0].clone();
+    assert_eq!(record.isr_ver, version, "the drop was applied twice");
+    assert_eq!(n.logged(TOO_EARLY), 0);
+}
+
+const TOO_EARLY: &str = "v: chunk 0: fl-b: it said that it was dropped before it was";
+
+/// fl-b deletes its copy and quotes its drop, which never got to the service. fl-a goes on
+/// without it, has the drop made when it reaches the service again, and the chunk can still
+/// change: it moves back.
+#[test]
+fn a_drop_quoted_too_early_is_made_when_sent_again() {
+    let n = ThreeNodes::new("too-early", 81, 2);
+    {
+        let mut m = n.model.lock().unwrap();
+        m.lose_drop = Some(ON[1]);
+        let forge: Forge = |c, _| {
+            if c.replica_refs.iter().any(|r| r.node == "fl-b") {
+                c.isr_ver += 1;
+                c.replica_refs = [ON[0], ON[2]].map(exact_pb).into();
+                c.isr_refs = c.replica_refs.clone();
+                (c.moving_from_ref, c.moving_to_ref) = (None, None);
+                c.move_operation.clear();
+                c.move_kind = 0;
+            }
+        };
+        m.forged = Some(("fl-b".into(), forge));
+    }
+    n.move_chunk_0();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while copies(n.b()) != [(1, 2)] {
+        assert!(Instant::now() < deadline, "fl-b kept its copy");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let data = pattern(3, 4096);
+    let write = Io::Write {
+        offset: 0,
+        data: data.clone().into(),
+    };
+    n.a.io(1, write);
+    assert_eq!(n.logged(ADOPTED), 1, "{:?}", n.log.borrow());
+    let before = exact_volume(&n.model.lock().unwrap()).chunks[0].clone();
+    assert!(before.isr_refs.contains(&ON[1]), "the service has the drop");
+
+    {
+        let mut m = n.model.lock().unwrap();
+        (m.cut_off, m.faulty, m.forged) = (None, None, None);
+    }
+    n.wait_deleted();
+    let after = exact_volume(&n.model.lock().unwrap()).chunks[0].clone();
+    assert_eq!(after.isr_ver, before.isr_ver + 1);
+    let mut m = n.model.lock().unwrap();
+    let exact = m.exact.as_mut().unwrap();
+    exact.begin_move(EXACT, 0, ON[2], ON[1], [9; 16]).unwrap();
+    drop(m);
+    wait_model(&n.model, "the move back", |m| {
+        let c = &exact_volume(m).chunks[0];
+        c.replica_refs == [ON[0], ON[1]] && c.isr_refs == c.replica_refs
+    });
+    assert_eq!(n.logged(TOO_EARLY), 1, "{:?}", n.log.borrow());
+    assert_eq!(n.b().inspect(0, 4096), data);
+    n.end();
+}
+
 #[test]
 fn a_cut_off_proposer_adopts_its_change_from_the_deleted_copys_node() {
     let n = ThreeNodes::cut_off_proposer("cut-off", 78);
     writes_go_on(&n);
+    confirmed(&n);
+    n.end();
+}
+
+/// Neither a refresh nor a timeout helps the target.
+fn patient() -> Timing {
+    let hour = 3_600_000_000;
+    Timing {
+        meta_timeout: hour,
+        request_timeout: hour,
+        ..short()
+    }
+}
+
+/// The same of the target's own copy, whose replica answers a write on the session that it has.
+#[test]
+fn a_target_adopts_the_drop_of_its_own_copy() {
+    let n = ThreeNodes::timed("own-copy", 82, 2, patient());
+    {
+        let mut m = n.model.lock().unwrap();
+        m.cut_after_drop = Some(ON[0]);
+        let exact = m.exact.as_mut().unwrap();
+        exact.begin_move(EXACT, 0, ON[0], ON[2], [8; 16]).unwrap();
+    }
+    wait_model(&n.model, "the deletion of fl-a's copy", |m| {
+        let c = &exact_volume(m).chunks[0];
+        !c.replica_refs.contains(&ON[0]) && c.released.is_empty()
+    });
+    wait_model(&n.model, "a refresh without an answer", |m| {
+        m.cut_after_drop.is_none() && m.unread_once.is_none()
+    });
+    assert_eq!(copies(&n.a), [(1, 2)]);
+    let sessions = || n.model.lock().unwrap().opened["fl-a"].len();
+    let before = sessions();
+    let data = pattern(1, 4096);
+    let write = Io::Write {
+        offset: 0,
+        data: data.clone().into(),
+    };
+    n.a.io(1, write);
+    let adopted = "v: chunk 0: fl-a no longer holds it: adopted the committed record";
+    assert_eq!(n.logged(adopted), 1, "{:?}", n.log.borrow());
+    assert_eq!(sessions(), before, "saved by a new session");
+    let read = Io::Read {
+        offset: 0,
+        len: 4096,
+    };
+    assert_eq!(n.a.io(2, read), Some(data.clone()));
+    assert_eq!(n.b().inspect(0, 4096), data);
+    n.end();
+}
+
+/// A direct read of the target's own copy, deleted under it: the replica's answer is no change of
+/// the target's, so the session fails at once, and the read goes to another member.
+#[test]
+fn a_direct_read_of_a_deleted_copy_goes_to_another_member() {
+    let n = ThreeNodes::timed("direct-read", 83, 2, patient());
+    let data = pattern(1, 4096);
+    let write = Io::Write {
+        offset: 0,
+        data: data.clone().into(),
+    };
+    n.a.io(1, write);
+    n.model.lock().unwrap().unread_once = Some("fl-a".into());
+    wait_model(&n.model, "a refresh without an answer", |m| {
+        m.unread_once.is_none()
+    });
+    {
+        let mut m = n.model.lock().unwrap();
+        let forge: Forge = |c, _| {
+            c.isr_ver += 1;
+            c.replica_refs = [ON[1], ON[2]].map(exact_pb).into();
+            c.isr_refs = c.replica_refs.clone();
+        };
+        (m.faulty, m.forged) = (Some(ON[0]), Some(("fl-a".into(), forge)));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while copies(&n.a) != [(1, 2)] {
+        assert!(Instant::now() < deadline, "fl-a kept its copy");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let io = Io::ReadDirect {
+        offset: 0,
+        len: 4096,
+    };
+    let read = Input::Io {
+        generation: 1,
+        volume: "v".into(),
+        op: 2,
+        io,
+    };
+    n.a.inputs.send(read).unwrap();
+    n.a.wait("the direct read", |o| {
+        assert!(!matches!(o, Output::LocalRead(_)), "read a deleted copy");
+        matches!(o, Output::Done { op: 2, result, .. } if result.is_ok())
+    });
+    let adopted = n.logged("adopted the committed record");
+    assert_eq!(adopted, 0, "{:?}", n.log.borrow());
     n.end();
 }
 
@@ -5879,6 +6100,7 @@ fn a_reconnect_that_names_a_deleted_chunk_opens_its_session() {
     let mut n = ThreeNodes::cut_off_proposer("cut-off-restart", 79);
     n.restart_b();
     writes_go_on(&n);
+    confirmed(&n);
     n.end();
 }
 
@@ -5891,7 +6113,12 @@ fn a_record_that_the_target_did_not_propose_is_not_adopted() {
         |c, _| c.isr_ver += 1,
         |_, epoch| *epoch += 1,
         |c, _| c.replica_refs[1].device_uuid = Uuid([9; 16]).to_string(),
-        |c, _| c.replica_refs[1].node = "fl-z".into(),
+        |c, _| {
+            for refs in [&mut c.replica_refs, &mut c.isr_refs] {
+                let moved = refs.iter_mut().find(|r| r.node == "fl-c");
+                moved.unwrap().node = "fl-z".into();
+            }
+        },
     ];
     // fl-b opens a grant for each session that fl-a asks for once one has failed.
     let sessions = || n.model.lock().unwrap().opened["fl-b"].len();

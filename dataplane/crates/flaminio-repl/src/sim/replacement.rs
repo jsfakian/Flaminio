@@ -149,7 +149,17 @@ struct Forger {
     node: NodeId,
     /// How many requests in a hundred it answers so.
     pct: u64,
+    quotes: Quotes,
     rng: Rng,
+}
+
+/// Whether the forging node quotes an open drop of itself, which its target adopts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quotes {
+    Never,
+    /// Beside its other records.
+    Too,
+    Only,
 }
 
 /// A metadata call of a target.
@@ -168,6 +178,8 @@ enum Answer {
         req: Option<u64>,
         epoch: Epoch,
         rows: Vec<(ChunkIdx, Row)>,
+        /// The request's changes were made.
+        applied: bool,
     },
     /// The stores the nodes last registered.
     Nodes(BTreeMap<NodeId, (StoreId, StoreGeneration)>),
@@ -248,6 +260,10 @@ pub struct Report {
     pub not_held: u32,
     pub adopted: u32,
     pub forged: u32,
+    /// Drops adopted before they were committed, on the forging node's word.
+    pub early: u32,
+    /// Those that never were, so that their target ended.
+    pub refuted: u32,
 }
 
 pub struct World {
@@ -281,8 +297,20 @@ pub struct World {
     answer_lost: fn(&Call) -> bool,
     /// How many calls in a hundred are lost during chaos, and how many answers.
     call_loss: u64,
+    /// How many targets in a hundred the service leaves without an answer for some seconds, once
+    /// it made a drop of theirs.
+    drop_silence: u64,
+    silent: BTreeMap<u64, Time>,
     /// Every record that a target's change made, with the last epoch it was made at.
     committed: BTreeMap<(ChunkIdx, u64, BTreeSet<ReplicaRef>, BTreeSet<ReplicaRef>), Epoch>,
+    /// The open drops of itself that the forging node quoted.
+    quoted: Vec<(ChunkIdx, ChunkRecord)>,
+    /// Those that a target adopted before they were committed, the last one of each chunk.
+    early: BTreeMap<ChunkIdx, ChunkRecord>,
+    /// Chunks taken over by a new epoch while such a drop was not committed. The forging node is
+    /// still in the ISR then, without what was written since, and may be read: the risk accepted
+    /// in S18. Their contents are not checked.
+    betrayed: BTreeSet<ChunkIdx>,
     /// Nodes gone for good.
     forgotten: BTreeSet<NodeId>,
     /// Nodes that nothing reaches.
@@ -361,7 +389,12 @@ impl World {
             unanswered: |_| false,
             answer_lost: |_| false,
             call_loss: 3,
+            drop_silence: 0,
+            silent: BTreeMap::new(),
             committed: BTreeMap::new(),
+            quoted: Vec::new(),
+            early: BTreeMap::new(),
+            betrayed: BTreeSet::new(),
             forgotten: BTreeSet::new(),
             cut: BTreeSet::new(),
             released_before: BTreeSet::new(),
@@ -415,6 +448,9 @@ impl World {
 
     /// The first block of the range that `r`'s store holds an outdated copy of.
     fn outdated(&self, r: ReplicaRef, chunk: ChunkIdx, ext: Extent) -> Option<Block> {
+        if self.betrayed.contains(&chunk) {
+            return None;
+        }
         let replica = &self.nodes[r.node as usize].replica;
         ext.blocks()
             .find(|&b| self.stale(chunk, b, replica.block(VOL, chunk, b).unwrap_or(0)))
@@ -467,8 +503,11 @@ impl World {
             return;
         }
         let members: Vec<_> = c.isr_refs.clone();
+        let early = self.early(chunk).cloned();
         for r in members {
+            // Only the node that lied may lack the write.
             if self.current(r)
+                && early.as_ref().is_none_or(|e| e.isr.contains(&r))
                 && let Some(b) = self.outdated(r, chunk, ext)
             {
                 self.fail(format!(
@@ -476,6 +515,15 @@ impl World {
                 ));
             }
         }
+    }
+
+    /// The drop of the chunk that its target adopted and the service has not made, if any: not
+    /// yet, or never, as it made another change of that version.
+    fn early(&self, chunk: ChunkIdx) -> Option<&ChunkRecord> {
+        let c = &self.chunks()[chunk as usize];
+        self.early.get(&chunk).filter(|e| {
+            c.isr_ver < e.isr_ver || c.isr_ver == e.isr_ver && all(&c.replica_refs) != e.replicas
+        })
     }
 
     fn has_source(&self, chunk: ChunkIdx) -> bool {
@@ -502,8 +550,17 @@ impl World {
     /// is gone deletes nothing, so each lost store keeps its release; and a move or replacement
     /// whose destination is lost cannot end. No such chunk holds up another.
     fn stuck(&self) -> BTreeSet<ChunkIdx> {
+        // A move cannot drop its source while too few other replicas have their store, and no lost
+        // store is replaced before the move ends.
+        let held_up = |c: &crate::meta::IdentityChunk| {
+            let mut left = all(&c.replica_refs);
+            left.extend(c.moving_to);
+            left.retain(|r| self.current(*r) && Some(*r) != c.moving_from);
+            c.moving_to.is_some() && !c.replacement && left.len() < self.min_isr
+        };
         let stuck = |c: &crate::meta::IdentityChunk| {
-            c.isr_refs.iter().filter(|r| self.current(**r)).count() < self.min_isr
+            held_up(c)
+                || c.isr_refs.iter().filter(|r| self.current(**r)).count() < self.min_isr
                 || c.moving_to.is_some_and(|to| !self.current(to))
                 || c.released.iter().filter(|r| !self.current(**r)).count() >= MAX_RELEASED
         };
@@ -547,6 +604,9 @@ impl World {
     // --- Targets ---
 
     fn attach(&mut self, node: NodeId) {
+        let left = (0..CHUNKS).filter(|&c| self.early(c).is_some());
+        self.betrayed.extend(left.collect::<Vec<_>>());
+        self.early.clear();
         let v = self.meta.attach(VOL, node).expect("attach");
         // The node's data plane has one target of the volume.
         self.end_targets(|rt| rt.node == node);
@@ -588,25 +648,41 @@ impl World {
 
     /// Carries out what the target asks for, then advances a replacement: the engine's `drain`.
     fn drain(&mut self, id: u64) {
-        let mut adopted = false;
         while let Some(rt) = self.targets.get_mut(&id) {
             let out = rt.sm.take_output();
             let mut events = rt.sm.take_events();
             let all = events.len();
             events.retain(|e| !matches!(e, target::Event::ResyncSummary(_)));
             self.summaries += all - events.len();
-            // Before any output: the changes among them are named after the record adopted.
             for e in &events {
-                let target::Event::Adopted { chunk, record, .. } = e else {
-                    continue;
+                let (chunk, record) = match e {
+                    target::Event::Adopted { chunk, record, .. } => (chunk, record),
+                    target::Event::Suspect {
+                        node,
+                        chunk,
+                        reason,
+                    } => {
+                        let lied = self.quoted.iter().any(|(c, _)| c == chunk);
+                        self.report.refuted += u32::from(reason.ends_with("the target ends"));
+                        if reason.starts_with("it said") && !lied {
+                            let why = format!("node {node} is suspected of chunk {chunk}");
+                            self.failure.get_or_insert(why);
+                        }
+                        continue;
+                    }
+                    _ => continue,
                 };
-                adopted = true;
                 self.report.adopted += 1;
-                rt.members.adopt(*chunk, record);
                 let ChunkRecord { isr_ver, .. } = *record;
                 let key = (*chunk, isr_ver, record.replicas.clone(), record.isr.clone());
                 // Made at a later epoch, by a target that deposed this one.
-                if self.committed.get(&key).is_none_or(|&at| at < rt.epoch) {
+                if self.committed.get(&key).is_some_and(|&at| at >= rt.epoch) {
+                    continue;
+                }
+                if self.quoted.contains(&(*chunk, record.clone())) {
+                    self.report.early += 1;
+                    self.early.insert(*chunk, record.clone());
+                } else {
                     self.failure.get_or_insert(format!(
                         "adopted a record never committed: chunk {chunk} version {isr_ver} at epoch {}",
                         rt.epoch
@@ -630,11 +706,6 @@ impl World {
             for o in out {
                 self.output(id, o);
             }
-        }
-        if adopted {
-            // As after any view: the roles changed.
-            self.renew_sessions(id, BTreeSet::new());
-            return;
         }
         let Some(rt) = self.targets.get_mut(&id) else {
             return;
@@ -763,7 +834,7 @@ impl World {
         let Some(rt) = self.targets.get_mut(&id) else {
             return;
         };
-        let (req, epoch, rows) = match answer {
+        let (req, epoch, rows, applied) = match answer {
             Answer::Nodes(observed) => {
                 rt.observed = observed;
                 self.renew_sessions(id, BTreeSet::new());
@@ -777,7 +848,12 @@ impl World {
                 self.drain(id);
                 return;
             }
-            Answer::Rows { req, epoch, rows } => (req, epoch, rows),
+            Answer::Rows {
+                req,
+                epoch,
+                rows,
+                applied,
+            } => (req, epoch, rows, applied),
         };
         match req {
             Some(req) if !rt.sm.accepts_meta_reply(req) => return,
@@ -802,7 +878,10 @@ impl World {
         if let Some(req) = req {
             let mut view = view(rt.epoch, rt.node, self.min_isr, &rt.members);
             view.epoch = epoch;
-            let reply = MetaReply::Applied { vol: VOL, view };
+            let reply = match applied {
+                true => MetaReply::Applied { vol: VOL, view },
+                false => MetaReply::Rejected { vol: VOL, view },
+            };
             rt.sm.on_meta(now, req, &reply);
         }
         // Grants are immutable: a session whose pending count or roles changed starts again.
@@ -841,7 +920,8 @@ impl World {
     // --- The metadata service ---
 
     fn serve(&mut self, target: u64, epoch: Epoch, call: Call) {
-        if (self.unanswered)(&call) || self.chaos && self.rng.pct(self.call_loss) {
+        let silent = self.chaos && self.silent.get(&target).is_some_and(|&end| self.now < end);
+        if (self.unanswered)(&call) || silent || self.chaos && self.rng.pct(self.call_loss) {
             let req = match call {
                 // The target's own timeout covers its requests.
                 Call::Get { .. } | Call::Nodes | Call::Change { .. } => return,
@@ -851,7 +931,7 @@ impl World {
             self.at(TIMING.meta_timeout, Ev::Answered { target, answer });
             return;
         }
-        let lost = (self.answer_lost)(&call);
+        let mut lost = (self.answer_lost)(&call);
         let before: Vec<_> = self.chunks().to_vec();
         let (req, named, changed) = match &call {
             Call::Nodes => {
@@ -863,6 +943,14 @@ impl World {
             Call::Get { req } => (Some(*req), (0..CHUNKS).collect(), None),
             Call::Change { req, changes } => {
                 let ok = self.commit(epoch, changes);
+                let drops = ok && changes.iter().any(|c| c.replicas.is_some());
+                if self.chaos && self.drop_silence > 0 && drops {
+                    // The source has the time to delete its copy.
+                    if self.relay_rng.pct(self.drop_silence) {
+                        self.silent.insert(target, self.now + 3 * SEC);
+                        lost = true;
+                    }
+                }
                 (
                     Some(*req),
                     changes.iter().map(|c| c.chunk).collect(),
@@ -882,7 +970,7 @@ impl World {
                 (None, chunks, None)
             }
         };
-        for change in changed.into_iter().flatten() {
+        for change in changed.iter().copied().flatten() {
             let old = &before[change.chunk as usize];
             self.check_change(change, &old.row());
         }
@@ -908,6 +996,7 @@ impl World {
         let answer = Answer::Rows {
             req,
             epoch: v.epoch,
+            applied: changed.is_some() || matches!(call, Call::Get { .. }),
             rows: named
                 .into_iter()
                 .map(|c: ChunkIdx| (c, v.chunks[c as usize].row()))
@@ -1029,7 +1118,8 @@ impl World {
     }
 
     /// What the forging node answers this request with, if it forges: a record that no change
-    /// made, or that its target may not take from it. Never one that the target must adopt.
+    /// made, or that its target may not take from it, or the open drop of itself, which its
+    /// target adopts whether it is committed or not.
     fn forge(
         &mut self,
         target: u64,
@@ -1089,12 +1179,26 @@ impl World {
                 .map(|p| p.record.clone())
                 .collect(),
         );
+        let own = open.iter().filter(only_me).map(|p| p.record.clone());
+        match forger.quotes {
+            Quotes::Never => {}
+            Quotes::Too => kinds.push(own.clone().collect()),
+            Quotes::Only => kinds = vec![own.clone().collect()],
+        }
         kinds.retain(|records| !records.is_empty());
+        if kinds.is_empty() {
+            return None;
+        }
         let kind = forger.rng.range(0, kinds.len() as u64 - 1) as usize;
         let i = forger.rng.range(0, kinds[kind].len() as u64 - 1) as usize;
         let record = kinds[kind].swap_remove(i);
-        let honest = open.iter().filter(only_me).any(|p| p.record == record);
-        (!honest).then_some((chunk, record))
+        if own.clone().any(|r| r == record) {
+            if forger.quotes == Quotes::Never {
+                return None;
+            }
+            self.quoted.push((chunk, record.clone()));
+        }
+        Some((chunk, record))
     }
 
     /// Opens an identity session: every step is durable or answered at once here; the identity
@@ -1579,7 +1683,7 @@ impl World {
             for b in 0..BLOCKS {
                 let of = |r: &ReplicaRef| self.nodes[r.node as usize].replica.block(VOL, chunk, b);
                 let values: BTreeSet<_> = c.isr_refs.iter().map(of).collect();
-                if values.len() != 1 {
+                if values.len() != 1 && !self.betrayed.contains(&chunk) {
                     return bad(&format!("block {b} differs between replicas: {values:?}"));
                 }
             }
@@ -1588,7 +1692,7 @@ impl World {
     }
 
     fn check_history(&self) -> Result<(), String> {
-        for chunk in 0..CHUNKS {
+        for chunk in (0..CHUNKS).filter(|c| !self.betrayed.contains(c)) {
             for b in 0..BLOCKS {
                 let ops: Vec<COp> = self
                     .history
@@ -1673,8 +1777,14 @@ pub fn run_forged(seed: u64, bugs: Bugs) -> Result<Report, String> {
     let mut w = World::new(seed, bugs);
     let mut rng = Rng::new(seed ^ 0xF0_26E5);
     let node = rng.range(0, w.nodes.len() as u64 - 1) as NodeId;
-    w.forger = Some(Forger { node, pct: 10, rng });
+    w.forger = Some(Forger {
+        node,
+        pct: 10,
+        quotes: Quotes::Too,
+        rng,
+    });
     w.call_loss = 30;
+    w.drop_silence = 20;
     w.run()
 }
 
@@ -2074,6 +2184,7 @@ fn forged_during_a_drop(seed: u64, bugs: Bugs, also: NodeId) -> Result<Report, S
     w.forger = Some(Forger {
         node: HOLDER,
         pct: 100,
+        quotes: Quotes::Never,
         rng: Rng::new(seed),
     });
     w.cut.insert(also);
@@ -2095,6 +2206,49 @@ pub fn forged_beside_another_failure(seed: u64, bugs: Bugs) -> Result<Report, St
 /// The move's destination fails: the target gives the drop up.
 pub fn forged_after_a_drop_given_up(seed: u64, bugs: Bugs) -> Result<Report, String> {
     forged_during_a_drop(seed, bugs, SPARE)
+}
+
+/// The source of a move says that it was dropped before the service hears of its drop. The target
+/// goes on without it, and once the service answers the chunk's ISR can still change.
+pub fn quoted_before_the_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    w.unanswered = drops_holder;
+    let (from, to) = (
+        w.nodes[HOLDER as usize].me(HOLDER),
+        w.nodes[SPARE as usize].me(SPARE),
+    );
+    let operation = w.operation();
+    (w.meta.begin_move(VOL, 0, from, to, operation)).map_err(|e| format!("move: {e}"))?;
+    let asked = |ev: &Ev| matches!(ev, Ev::Call { call, .. } if drops_holder(call));
+    w.wait("the drop's request", |w| w.queue.values().any(asked))?;
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    w.forger = Some(Forger {
+        node: HOLDER,
+        pct: 100,
+        quotes: Quotes::Only,
+        rng: Rng::new(seed),
+    });
+    let id = *w.targets.keys().next_back().expect("a target");
+    let first = w.history.len();
+    w.submit(id, 0, Extent::new(0, BLOCKS), true);
+    w.run_until(w.now + SEC)?;
+    if w.report.early != 1 || !w.in_isr(0, from) {
+        return Err("the drop was not adopted early".into());
+    }
+    w.unanswered = |_| false;
+    // Another member fails: writes wait until it is out of the ISR.
+    let away = w.nodes[2].me(2);
+    w.cut.insert(2);
+    w.break_links(2);
+    w.submit(id, 0, Extent::new(0, BLOCKS), true);
+    w.run_until(w.now + 4 * SEC)?;
+    let written = w.history[first..].iter().all(|h| h.ret.is_some());
+    if !w.targets.contains_key(&id) || !written || w.in_isr(0, away) || w.in_isr(0, from) {
+        return Err("the ISR did not change any more".into());
+    }
+    w.forger = None;
+    w.cut.clear();
+    w.run()
 }
 
 /// A node is gone for good, with a copy to delete and a replica, and is forgotten. Its replica
@@ -2218,7 +2372,7 @@ mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 20] = [
+    const SCRIPTED: [Run; 21] = [
         first_copies_missing,
         failure_beside_missing_copies,
         loss_beside_an_unreachable_member,
@@ -2238,6 +2392,7 @@ mod tests {
         and_after_the_source_restarts,
         forged_beside_another_failure,
         forged_after_a_drop_given_up,
+        quoted_before_the_drop,
         forgotten_node,
     ];
 
@@ -2300,12 +2455,14 @@ mod tests {
             total.not_held += r.not_held;
             total.adopted += r.adopted;
             total.forged += r.forged;
+            total.early += r.early;
+            total.refuted += r.refuted;
         }
         total
     }
 
     #[test]
-    fn a_forging_node_gets_nothing_adopted() {
+    fn a_forging_node_gets_only_itself_dropped() {
         let total = forged_seeds(0..100);
         assert!(
             total.forged > 1000 && total.not_held > 0 && total.adopted > 0,
@@ -2317,14 +2474,23 @@ mod tests {
     #[ignore = "run by `make sim`"]
     fn many_forged_seeds() {
         let total = forged_seeds(100..4_000);
-        assert!(total.not_held > 100 && total.adopted > 100, "{total:?}");
+        // Some hundreds of each, and some tens of early ones.
+        assert!(
+            total.not_held > 500 && total.adopted > 100 && total.early > 5,
+            "{total:?}"
+        );
     }
 
     /// The wide run of `make sim`, in parts that run at the same time.
     fn many_seeds(part: u64) {
+        let mut total = Report::default();
         for seed in (0..12_000).filter(|seed| seed % 4 == part) {
-            run_seed(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let r = run_seed(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            total.not_held += r.not_held;
+            total.adopted += r.adopted;
         }
+        // Without a forging node too, some target learns of its drop from the source.
+        assert!(total.not_held > 0 && total.adopted > 0, "{total:?}");
     }
 
     macro_rules! many_seeds {
@@ -2419,6 +2585,10 @@ mod tests {
         catches_not_held_keep_closed: target.not_held_keep_closed, forged_after_a_drop_given_up,
             "never committed";
         catches_not_held_any_sender: target.not_held_any_sender, run_forged, "never committed";
+        catches_not_held_unblocks_reads: target.not_held_unblocks_reads,
+            |seed, bugs| run_forged(1_240 + seed, bugs), "out of the ISR";
+        catches_not_held_is_final: target.not_held_is_final, quoted_before_the_drop,
+            "did not change any more";
         catches_not_held_other_leavers: target.not_held_other_leavers,
             forged_beside_another_failure,
             "never committed";

@@ -131,6 +131,7 @@ fn main() {
             let forgets = seed % 4 == 0 && forgotten.is_empty();
             if forgets && (step >= 10 && !c.released.is_empty() || step == 40) {
                 let node = c.released.first().map_or(0, |r| r.node);
+                // As `domain.Forget` reports it: whether a release went. The node is marked anyway.
                 let took = m.forget(node) > 0;
                 writeln!(
                     out,
