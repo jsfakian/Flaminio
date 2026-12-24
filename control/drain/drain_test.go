@@ -78,7 +78,7 @@ func addNode(t *testing.T, c metav1.MetadataServiceClient, id string, labels map
 	if _, err := c.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: n}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id}); err != nil {
+	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, Capacity: &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 1 << 20}}); err != nil {
 		t.Fatal(err)
 	}
 }

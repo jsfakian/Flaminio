@@ -1120,16 +1120,23 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 		if !nok {
 			return nil, errStatus(fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, ref.Node))
 		}
+		var ledgerCmp []kv.Cmp
+		var ledgerOp []kv.Op
+		if c := row.Charge(); c != (domain.Charge{}) {
+			if ledgerCmp, ledgerOp, err = s.releaseCharge(ctx, ref.Node, c); err != nil {
+				return nil, errStatus(err)
+			}
+		}
 		ok, err := s.kv.Txn(ctx,
-			[]kv.Cmp{
+			append([]kv.Cmp{
 				{Key: re.Key, Rev: re.Rev},
 				{Key: rowKey, Rev: rowE.Rev},
 				{Key: nodeKey(ref.Node), Rev: ne.Rev},
 				{Key: storeLifetimeKey(ref.Node), Rev: lifeRev},
 				{Key: replicaGateKey(r.GetVolume()), Rev: grev},
 				{Key: identityModeKey(), Rev: modeRev},
-			},
-			[]kv.Op{{Key: re.Key, Value: rb}, {Key: rowKey, Value: rowB}, gop},
+			}, ledgerCmp...),
+			append([]kv.Op{{Key: re.Key, Value: rb}, {Key: rowKey, Value: rowB}, gop}, ledgerOp...),
 		)
 		if err != nil {
 			return nil, errStatus(err)

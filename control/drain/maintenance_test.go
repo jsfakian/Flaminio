@@ -250,7 +250,7 @@ func TestDrainWithoutAnEligibleNode(t *testing.T) {
 	if steps != 3 || status.Code(err) != codes.Canceled && !errors.Is(err, context.Canceled) {
 		t.Fatalf("run ended after %d steps: %v", steps, err)
 	}
-	if _, err := l.c.NodeHeartbeat(context.Background(), &metav1.NodeHeartbeatRequest{Node: "d"}); err != nil {
+	if _, err := l.c.NodeHeartbeat(context.Background(), &metav1.NodeHeartbeatRequest{Node: "d", Capacity: &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 1 << 20}}); err != nil {
 		t.Fatal(err)
 	}
 	l.step(0, []string{"v1 d"}, "v1: maintenance on d")
@@ -443,7 +443,7 @@ func TestDrainReplacesANodeThatNeverStarts(t *testing.T) {
 		l.kill("d")
 		l.step(l.d.Stall, nil, "v: maintenance on a, no progress for 5m0s")
 		// Its time starts again.
-		if _, err := l.c.NodeHeartbeat(context.Background(), &metav1.NodeHeartbeatRequest{Node: "c"}); err != nil {
+		if _, err := l.c.NodeHeartbeat(context.Background(), &metav1.NodeHeartbeatRequest{Node: "c", Capacity: &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 1 << 20}}); err != nil {
 			t.Fatal(err)
 		}
 		l.step(l.d.Stall-1, nil, "v: maintenance on a, no progress for 9m59s")

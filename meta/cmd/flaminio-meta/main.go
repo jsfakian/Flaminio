@@ -3,7 +3,7 @@
 //	flaminio-meta serve --listen :7400 --etcd http://10.0.0.1:2379,...
 //	flaminio-meta [--server host:7400] nodes
 //	flaminio-meta [--server host:7400] register <node> <address> [label=value...]
-//	flaminio-meta [--server host:7400] heartbeat <node>
+//	flaminio-meta [--server host:7400] heartbeat <node> [<data-bytes> <slots>]
 //	flaminio-meta [--server host:7400] create <volume> <size> [replicas] [min-isr] [chunk] [prefer-node] [failure-domain] [policy]
 //	flaminio-meta [--server host:7400] get <volume>
 //	flaminio-meta [--server host:7400] [--target-nonce HEX] attach <volume> <node> [unless-target|only-if-target]
@@ -18,6 +18,7 @@
 //	flaminio-meta [--server host:7400] undrain <node>
 //	flaminio-meta [--server host:7400] forget <node>     (a node gone for good, for good)
 //	flaminio-meta [--server host:7400] releases <node>     (copies its present store has yet to delete)
+//	flaminio-meta [--server host:7400] capacity-init [--all]     (nodes' ledgers, from the records)
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
 //	flaminio-meta [--server host:7400] enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
 //
@@ -86,6 +87,9 @@ func main() {
 	}
 	if err := client(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "flaminio-meta:", err)
+		if errors.Is(err, errCapacityUnfinished) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }
@@ -255,7 +259,7 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|releases|tombstones|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|releases|capacity-init|tombstones|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   unhold: records that the client's attach on <node> has ended, so that a drain may move the volume:
@@ -276,6 +280,12 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   {} if there are none. "leftOut" names the volumes with a copy there that it cannot speak for: being
   created or deleted, quarantined, or with a record that cannot be read; one whose records do not say which
   stores hold a copy is named for every node. Format no store while one is named.
+  heartbeat: with a capacity, the node's report, which the service takes from the node's own data
+  plane certificate only: for tests.
+  capacity-init: computes what each node has promised from the metadata's records, for the nodes that
+  have no ledger, or an unfinished one; --all: for every node. After an upgrade, once every metadata
+  instance is new, and again with --all. Until a node has a ledger it takes no new copy. Exits 2,
+  with a line for each, if a node needs another run.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -443,7 +453,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 	defer conn.Close()
 	c := metav1.NewMetadataServiceClient(conn)
 	timeout := 30 * time.Second
-	if args[0] == "drain" || args[0] == "forget" || args[0] == "releases" { // the last two read every volume's chunks
+	if args[0] == "drain" || args[0] == "forget" || args[0] == "releases" || args[0] == "capacity-init" { // the last three read every volume's chunks
 		timeout = 30 * time.Minute
 		if args[0] == "drain" && len(args) > 2 {
 			if timeout, err = time.ParseDuration(args[2]); err != nil {
@@ -461,6 +471,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	var out proto.Message
+	var unfinished error // after the answer is printed
 	switch args[0] {
 	case "nodes":
 		out, err = c.ListNodes(ctx, &metav1.ListNodesRequest{})
@@ -474,9 +485,27 @@ func client(args []string, stdout, stderr io.Writer) error {
 			out, err = c.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: args[1], Address: args[2], Labels: labels}})
 		}
 	case "heartbeat":
-		if err = need(1); err == nil {
-			out, err = c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: args[1]})
+		if err = need(1); err != nil {
+			break
 		}
+		r := &metav1.NodeHeartbeatRequest{Node: args[1]}
+		if len(args) > 2 {
+			if len(args) != 4 {
+				err = errors.New("heartbeat takes a node, or a node, its data bytes and its slots")
+				break
+			}
+			r.Capacity = &metav1.CapacityReport{}
+			if r.Capacity.DataBytes, err = parseSize(args[2]); err != nil {
+				break
+			}
+			if r.Capacity.Slots, err = strconv.ParseUint(args[3], 10, 64); err != nil {
+				break
+			}
+			if r.StoreUuid, r.StoreGeneration, err = nodeStore(ctx, c, args[1]); err != nil {
+				break
+			}
+		}
+		out, err = c.NodeHeartbeat(ctx, r)
 	case "create":
 		if err = need(2); err != nil {
 			break
@@ -564,6 +593,15 @@ func client(args []string, stdout, stderr io.Writer) error {
 		if err = need(1); err == nil {
 			out, err = listReleases(ctx, c, args[1])
 		}
+	case "capacity-init":
+		if len(args) > 2 || len(args) == 2 && args[1] != "--all" {
+			err = errors.New("capacity-init takes no argument but --all")
+			break
+		}
+		var r *metav1.InitCapacityResponse
+		if r, err = c.InitCapacity(ctx, &metav1.InitCapacityRequest{All: len(args) == 2}); err == nil {
+			out, unfinished = r, reportUnfinished(stderr, r)
+		}
 	case "tombstones":
 		// One node's, or every registered node's, each tombstone once, pending for the nodes
 		// among them that list it: the service answers for one store at a time.
@@ -622,5 +660,31 @@ func client(args []string, stdout, stderr io.Writer) error {
 		b, _ = json.MarshalIndent(pretty, "", "  ")
 	}
 	fmt.Fprintln(stdout, string(b))
-	return nil
+	return unfinished
+}
+
+// errCapacityUnfinished makes the command exit 2.
+var errCapacityUnfinished = errors.New("capacity-init is not finished for every node")
+
+// reportUnfinished tells what to do for each node whose ledger is not what the records say.
+func reportUnfinished(w io.Writer, r *metav1.InitCapacityResponse) error {
+	var err error
+	for _, n := range r.GetNodes() {
+		what := ""
+		switch by := n.GetBlockedBy(); {
+		case by == "" && !n.GetMarked():
+			continue
+		case by == "":
+			what = "still marked: run it again"
+		case n.GetMarked() && n.GetHadLedger():
+			what = fmt.Sprintf("blocked by %s: raced a release: run it again", by)
+		case n.GetMarked():
+			what = fmt.Sprintf("blocked by %s: wait for its confirmations or repair it, then run it again", by)
+		default:
+			what = fmt.Sprintf("blocked by %s: kept its earlier ledger; run it again with --all once %s clears", by, by)
+		}
+		fmt.Fprintf(w, "capacity-init: %s %s\n", n.GetNode(), what)
+		err = errCapacityUnfinished
+	}
+	return err
 }

@@ -185,14 +185,15 @@ store UUID and generation; the drain takes a refused destination out of its cand
    published (no grant is given for one), so nothing has to be confirmed. A claim is **live** while the header is at the
    claim's own revision, which one transaction wrote; any other claim is **left over**, and is settled in a transaction of its
    own: header compared as read, claim deleted, each node's ledger by the release rule. Done after the rollback, by the recovery
-   pass, and before an admission of the same name, which compares the claim key's absence.
+   pass, and before an admission of the same name, which compares the claim key's absence. A claim whose revision is the
+   published volume's first epoch was left by an older instance that finished the create: it is removed, and releases nothing.
 7. **S4: `ConfirmDeletion` releases what the store's row holds.** The tombstone gets no `charges`, and an older instance
    cannot drop them. **A damaged volume's rows** hold one byte a chunk, its chunk size being unknown: below the
    smallest chunk size, so they are recognized, release nothing, and block their node in S6.
 8. **S11: `ConfirmRelease` takes 64 chunks (#90)** and compares the ledger too: 69 compares. No node becomes a fence holder any
    more (#13, item 5), so it releases n chunk sizes and n slots, and no slot is kept.
 9. **S6: the snapshot is read in pages** (`BeginSnapshot`, `ListPage`) at one revision, not as one list of all metadata; #90
-   asked for bounded reads. A snapshot lives 30 s: one that ends fails the call (`UNAVAILABLE`), its nodes left marked. The
+   asked for bounded reads. A snapshot lives 30 s: one that ends fails the call (`ABORTED`), its nodes left marked. The
    recorded charge is: each published volume, one being deleted included until its tombstone is published; each pending row of
    a published tombstone; **every claim, a left-over one too,** because its settlement will subtract it. A volume being
    created without a claim (by an older instance) counts by its stored plan. The transactions compare the identity mode: 119

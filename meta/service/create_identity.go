@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 )
@@ -102,8 +104,18 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 		return nil, 0, err
 	}
 	var candidates []domain.ObservedStore
+	var taking, unreported, unledgered []*metav1.Node
 	for _, n := range nodes {
 		if _, witness := n.GetLabels()[WitnessLabel]; n.GetAlive() && !witness && !n.GetDraining() {
+			switch {
+			case n.GetCapacity().GetReport() == nil:
+				unreported = append(unreported, n)
+				continue
+			case !n.GetCapacity().GetLedger():
+				unledgered = append(unledgered, n)
+				continue
+			}
+			taking = append(taking, n)
 			candidates = append(candidates, domain.ObservedStore{
 				NodeLoad:   domain.LoadFromLabels(n.GetId(), load[n.GetId()], n.GetLabels()),
 				UUID:       n.GetStoreUuid(),
@@ -116,12 +128,26 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
 	}
-	room := map[string]uint64{} // the next commit takes it from the ledgers
-	for _, c := range candidates {
-		room[c.ID] = math.MaxUint64
-	}
+	room, full, left := creationRoom(taking, unreported, unledgered, spec.ChunkBytes)
 	placed, err := domain.PlaceRefs(candidates, room, count, int(spec.Replicas), spec.PreferNode, spec.Domain, spec.Policy)
-	return placed, gateRev, err
+	switch {
+	case errors.Is(err, domain.ErrCapacity):
+		return nil, 0, fmt.Errorf("%w%s%s", err, full, left)
+	case errors.Is(err, domain.ErrPlacement):
+		return nil, 0, fmt.Errorf("%w%s", err, left)
+	case err != nil:
+		return nil, 0, err
+	}
+	used := map[string]struct{}{}
+	for _, refs := range placed {
+		for _, r := range refs {
+			used[r.Node] = struct{}{}
+		}
+	}
+	if len(used) > domain.MaxPlacementNodes {
+		return nil, 0, status.Errorf(codes.FailedPrecondition, "placement uses %d nodes, at most %d", len(used), domain.MaxPlacementNodes)
+	}
+	return placed, gateRev, nil
 }
 
 func (s *Service) createIdentityAttempt(ctx context.Context, spec domain.Spec, cs domain.CreateSpec) (*domain.Volume, error) {
@@ -179,7 +205,11 @@ func (s *Service) createIdentityAttempt(ctx context.Context, spec domain.Spec, c
 	if err != nil {
 		return nil, err
 	}
-	claim, err := s.admitIdentityCreate(ctx, op, root, rootRev, gateRev, ih)
+	charged, err := domain.BuildCapacityClaim(chunks, spec.ChunkBytes)
+	if err != nil {
+		return nil, err
+	}
+	claim, err := s.admitIdentityCreate(ctx, op, root, rootRev, gateRev, ih, charged)
 	if err != nil {
 		return nil, err
 	}
@@ -240,14 +270,35 @@ func (s *Service) stageIdentityPlans(ctx context.Context, op string, root create
 	return root, rootRev, nil
 }
 
-func (s *Service) admitIdentityCreate(ctx context.Context, op string, root createRoot, rootRev, gateRev int64, ih domain.IdentityHeader) (int64, error) {
+// admitIdentityCreate claims the volume's id and the room of its copies. The plan was stored in many
+// steps, so ledgers have often moved since: as long as the nodes still have the room, it is charged to
+// them as they are now, without a new plan.
+func (s *Service) admitIdentityCreate(ctx context.Context, op string, root createRoot, rootRev, gateRev int64, ih domain.IdentityHeader, charged domain.CapacityClaim) (int64, error) {
+	for attempt := range retries {
+		if attempt > 0 {
+			if err := backoff(ctx, attempt); err != nil {
+				return 0, err
+			}
+		}
+		claim, ledgerMoved, err := s.tryAdmitIdentityCreate(ctx, op, root, rootRev, gateRev, ih, charged)
+		if err != nil || !ledgerMoved {
+			return claim, err
+		}
+	}
+	return 0, status.Error(codes.Aborted, "too much contention")
+}
+
+func (s *Service) tryAdmitIdentityCreate(ctx context.Context, op string, root createRoot, rootRev, gateRev int64, ih domain.IdentityHeader, charged domain.CapacityClaim) (claim int64, ledgerMoved bool, err error) {
+	if _, err := s.settleClaim(ctx, root.Volume); err != nil {
+		return 0, false, err
+	}
 	_, modeRev, err := s.requireActive(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	g, grev, err := s.ensureGate(ctx, root.Volume)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	ih.CreateOperation = op
 	spec := root.Spec
@@ -259,17 +310,17 @@ func (s *Service) admitIdentityCreate(ctx context.Context, op string, root creat
 	ih.AdmissionGeneration = gateRev
 	hb, err := domain.EncodeIdentityHeader(ih)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	next := root
 	next.State = rootCleaning
 	rb, err := encodeRecord(next)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	gop, err := bumpGateOp(root.Volume, g)
 	if err != nil {
-		return 0, errStatus(err)
+		return 0, false, errStatus(err)
 	}
 	cmps := []kv.Cmp{
 		{Key: createRootKey(op), Rev: rootRev},
@@ -284,17 +335,29 @@ func (s *Service) admitIdentityCreate(ctx context.Context, op string, root creat
 		{Key: createRootKey(op), Value: rb},
 		gop,
 	}
+	ledgerCmps, ledgerOps, room, err := s.chargeCreation(ctx, root.Volume, charged, root.Spec.ChunkBytes)
+	if err != nil {
+		return 0, false, err
+	}
+	if !room {
+		return 0, false, errGateConflict
+	}
+	placed := cmps
+	cmps, ops = slices.Concat(cmps, ledgerCmps), append(ops, ledgerOps...)
 	if err := kv.CheckTxnBudget(cmps, ops, kv.IdentityTxnMaxBytes); err != nil {
-		return 0, status.Error(codes.ResourceExhausted, err.Error())
+		return 0, false, status.Error(codes.ResourceExhausted, err.Error())
 	}
 	claim, ok, err := s.kv.TxnRev(ctx, cmps, ops)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	if !ok {
-		return 0, errGateConflict
+	if ok {
+		return claim, false, nil
 	}
-	return claim, nil
+	if same, err := s.kv.Check(ctx, placed); err != nil || same {
+		return 0, same, err
+	}
+	return 0, false, errGateConflict
 }
 
 func (s *Service) checkIdentityHelperHeader(ctx context.Context, volume, op string, claim int64) error {
@@ -495,7 +558,17 @@ func (s *Service) finalizeIdentityCreate(ctx context.Context, op string, root cr
 	if err != nil {
 		return root, rootRev, err
 	}
-	ok, err = s.kv.Txn(ctx, cmps, []kv.Op{{Key: volumeKey(root.Volume), Value: hb}, {Key: createRootKey(op), Value: rb}, gop})
+	ops := []kv.Op{{Key: volumeKey(root.Volume), Value: hb}, {Key: createRootKey(op), Value: rb}, gop}
+	// The chunks hold the charge from here on. An older instance's claim has no such key.
+	key := domain.CapacityClaimKey(root.Volume)
+	records, err := s.kv.ReadSet(ctx, []string{key})
+	if err != nil {
+		return root, rootRev, err
+	}
+	if records[0].Found && records[0].Entry.Rev == claim {
+		cmps, ops = append(cmps, kv.Cmp{Key: key, Rev: claim}), append(ops, kv.Op{Key: key, Delete: true})
+	}
+	ok, err = s.kv.Txn(ctx, cmps, ops)
 	if err != nil {
 		return root, rootRev, err
 	}

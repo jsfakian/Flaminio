@@ -182,6 +182,7 @@ func loseStore(t *testing.T, s *Service) {
 	if _, err := s.RegisterNode(identityIO("b"), &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "b", Address: "b:7410", StoreUuid: altUUID("b")}}); err != nil {
 		t.Fatal(err)
 	}
+	heartbeatStore(t, s, "b")
 }
 
 // S19: after the mark, each call that would bring the node back, or that the node itself makes, is
@@ -667,6 +668,7 @@ func TestOldTombstonesWithCopiesNotLocated(t *testing.T) {
 		activateIdentityStore(t, e.store)
 		s, _ := keyedService(t, e.store)
 		addNodes(t, s, "a", "b")
+		initCapacity(t, s, true)
 		return s, func(id string) {
 			root, _ := tombstoneState(t, s, id)
 			root.Quarantine = ""

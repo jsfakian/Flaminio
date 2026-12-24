@@ -48,6 +48,23 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 		if err != nil {
 			return nil, errStatus(err)
 		}
+		// A new node starts with a ledger of nothing; one registered before ledgers has none until
+		// InitCapacity.
+		var newLedger []kv.Cmp
+		var newLedgerOps []kv.Op
+		if !ok {
+			ledgers, err := s.readLedgers(ctx, []string{n.GetId()})
+			if err != nil {
+				return nil, errStatus(err)
+			}
+			if l := ledgers[n.GetId()]; l.rev == 0 {
+				b, err := domain.EncodeLedger(domain.Ledger{})
+				if err != nil {
+					return nil, errStatus(err)
+				}
+				newLedger, newLedgerOps = []kv.Cmp{{Key: l.key}}, []kv.Op{{Key: l.key, Value: b}}
+			}
+		}
 		var rec nodeRecord
 		corrupt := ok && json.Unmarshal(e.Value, &rec) != nil
 		if corrupt {
@@ -86,8 +103,8 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 				continue
 			}
 			applied, err := s.kv.Txn(ctx,
-				[]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}},
-				[]kv.Op{{Key: key, Value: b}, bumpPlacementGateOp()},
+				append([]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}}, newLedger...),
+				append([]kv.Op{{Key: key, Value: b}, bumpPlacementGateOp()}, newLedgerOps...),
 			)
 			if err != nil {
 				return nil, errStatus(err)
@@ -135,7 +152,7 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 		if changed {
 			ops = append(ops, kv.Op{Key: aliveKey(n.GetId()), Delete: true})
 		}
-		applied, err := s.kv.Txn(ctx, cmps, ops)
+		applied, err := s.kv.Txn(ctx, append(cmps, newLedger...), append(ops, newLedgerOps...))
 		if err != nil {
 			return nil, errStatus(err)
 		}
@@ -158,6 +175,9 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 	admin := authenticated && caller.Admin != ""
 	if authenticated && caller.Component == "agent" {
 		return nil, status.Error(codes.PermissionDenied, "agents may not heartbeat")
+	}
+	if r.GetCapacity() != nil && admin {
+		return nil, status.Error(codes.PermissionDenied, "only the node's data plane reports its capacity")
 	}
 	markRev, err := s.refuseForgotten(ctx, r.GetNode())
 	if err != nil {
@@ -187,9 +207,13 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 			return nil, status.Error(codes.FailedPrecondition, "heartbeat store identity does not match")
 		}
 	}
+	alive, err := s.aliveValue(r.GetNode(), r.GetCapacity(), life)
+	if err != nil {
+		return nil, errStatus(err)
+	}
 	applied, err := s.kv.Txn(ctx,
 		[]kv.Cmp{{Key: nodeKey(r.GetNode()), Rev: ne.Rev}, {Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}},
-		[]kv.Op{{Key: aliveKey(r.GetNode()), Value: []byte("1"), TTL: s.opts.TTL}},
+		[]kv.Op{{Key: aliveKey(r.GetNode()), Value: alive, TTL: s.opts.TTL}},
 	)
 	if err != nil {
 		return nil, errStatus(err)

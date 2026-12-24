@@ -794,7 +794,7 @@ func (x *InitCapacityResponse) GetClaims() []string {
 type NodeCharge struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Node  string                 `protobuf:"bytes,1,opt,name=node,proto3" json:"node,omitempty"`
-	// This call wrote the ledger.
+	// This call wrote the recorded charge as the ledger.
 	Initialized bool `protobuf:"varint,2,opt,name=initialized,proto3" json:"initialized,omitempty"`
 	// A readable ledger, or a mark's kept value, existed before the call: the previous figures.
 	HadLedger     bool   `protobuf:"varint,3,opt,name=had_ledger,json=hadLedger,proto3" json:"had_ledger,omitempty"`

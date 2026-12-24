@@ -236,7 +236,7 @@ message InitCapacityResponse {
 
 message NodeCharge {
   string node = 1;
-  // This call wrote the ledger.
+  // This call wrote the recorded charge as the ledger.
   bool initialized = 2;
   // A readable ledger, or a mark's kept value, existed before the call: the previous figures.
   bool had_ledger = 3;

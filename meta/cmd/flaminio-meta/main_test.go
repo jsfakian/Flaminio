@@ -94,7 +94,7 @@ func newFixtureAs(t *testing.T, serverID string) *fixture {
 		if n == "fl-s" {
 			continue
 		}
-		if _, err := f.svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n}); err != nil {
+		if _, err := f.svc.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: n, Capacity: &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 1 << 20}}); err != nil {
 			t.Fatal(err)
 		}
 	}
