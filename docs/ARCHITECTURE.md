@@ -572,6 +572,13 @@ The ISR is tracked **per chunk** and versioned (`isr_ver`).
   deletion records the exact stores to clean; each node's data plane lists its own, deletes the copies and
   confirms, and only then can the chunk return to that store, or the volume's id be used again. For a node gone
   for good an administrator forgets it (docs/issues/13).
+- **A node keeps no fence for a volume of which it deleted the last copy.** An older target is refused there all
+  the same: a session opens only with a grant from the metadata service, which gives none for an older epoch, and
+  with no metadata service no session opens.
+- **A target that missed the commit of its own drop learns of it from the replica** whose copy is gone, which
+  answers with the chunk's record. The target adopts only a change it proposed itself, that drops only that
+  replica, and provisionally: it sends the drop again until the metadata service settles it
+  ([replication-protocol.md](replication-protocol.md) §3).
 
 ### 8.5 Leases: who may serve I/O
 

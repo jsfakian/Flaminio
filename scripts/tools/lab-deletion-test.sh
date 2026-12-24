@@ -574,6 +574,82 @@ called "metactl unhold vol1 fl-a"
 called "metactl unhold vol1 fl-b" no
 run "release_lab_volume, a failed unhold" 0 'echo x >"$w/unhold-err"; release_lab_volume'
 
+# --- drain-test and resync.sh: the node that the chunks left deletes its copies (docs/issues/13) ---
+for f in copies_on_disk no_releases left_nothing_on cmd_drain_test chunks_on; do
+    # shellcheck source=/dev/null
+    source <(extract "$f")
+done
+# $w/copies/VM: what node.sh copies prints there, one line a call, the last one repeated.
+# $w/leaves NODE: a drain leaves a release on NODE; it goes when NODE's copies are listed empty, unless
+# $w/unconfirmed; with $w/lies, at any listing.
+eval "deletion_$(declare -f run_on_vm)"
+run_on_vm() {
+    local f=$w/copies/$1
+    [[ ${2##*/} == node.sh && $3 == copies ]] || { deletion_run_on_vm "$@"; return; }
+    [[ $4 == "$VOL" ]] || return 9
+    rec "copies $1 $(head -1 "$f")"
+    head -1 "$f"
+    [[ ($(head -1 "$f") != ok && ! -e $w/lies) || -e $w/unconfirmed ]] || jq -c 'del(.volume.chunks[].releasedRefs)' "$w/meta/$VOL" >"$w/x"
+    [[ ! -s $w/x ]] || mv "$w/x" "$w/meta/$VOL"
+    (($(wc -l <"$f") == 1)) || { tail -n +2 "$f" >"$f.next" && mv "$f.next" "$f"; }
+}
+eval "deletion_$(declare -f metactl)"
+metactl() {
+    deletion_metactl "$@" || return
+    case "$3 ${4:-}" in
+        "drain fl-b") record vol1 '["fl-a","fl-c"]'; released vol1 fl-b ;;
+        "drain fl-c") record vol1 '["fl-a","fl-b"]'; released vol1 fl-c ;;
+        "move "*) record vol1 '["fl-b"]'; released vol1 fl-a ;;
+    esac
+}
+ensure_nodes() { :; }
+wait_isr_full() { :; }
+node_device() { echo /dev/ublkb1; }
+write_load() { rec "write_load $1"; }
+lab_of_drains() { # FL-B'S LISTS FL-C'S LISTS
+    mkdir "$w/copies"
+    printf "%b\n" "$1" >"$w/copies/fl-b"
+    printf "%b\n" "$2" >"$w/copies/fl-c"
+    record vol1 '["fl-a","fl-b"]'
+    eval 'cmd_vol() { rec "cmd_vol $*"; }'
+}
+export held="ok h:0:5"
+run "drain-test" 0 'lab_of_drains "$held\n$held\nok" "$held\nok"; cmd_drain_test'
+[[ $(grep -nE "^copies fl-b ok$" "$w/calls" | cut -d: -f1) -lt $(grep -n "^cmd_node down" "$w/calls" | head -1 | cut -d: -f1) ]] ||
+    fail "fl-b was stopped before it had deleted its copies"
+called "^copies fl-c ok$"
+run "drain-test, fl-b keeps its copies" 1 'lab_of_drains "$held" "ok"; cmd_drain_test'
+said "timed out after 120s waiting for fl-b to delete its copies of vol1"
+called "cmd_node down" no
+run "drain-test, fl-b deletes and never confirms" 1 'touch "$w/unconfirmed"; lab_of_drains "$held\nok" "ok"; cmd_drain_test'
+said "timed out after 120s waiting for fl-b to delete its copies of vol1"
+run "drain-test, fl-b confirms and keeps its copies" 1 'touch "$w/lies"; lab_of_drains "$held" "ok"; cmd_drain_test'
+said "timed out after 120s waiting for fl-b to delete its copies of vol1"
+run "drain-test, fl-c keeps its copies" 1 'lab_of_drains "$held\nok" "$held"; cmd_drain_test'
+said "timed out after 120s waiting for fl-c to delete its copies of vol1"
+run "drain-test, fl-b's copies are not listed" 1 'lab_of_drains "ok" "ok"; cmd_drain_test'
+said "fl-b lists no copy of vol1"
+called "metactl drain" no
+run "drain-test, a copy of an earlier move" 1 'lab_of_drains "$held" "ok"; released vol1 fl-c; cmd_drain_test'
+said "timed out after 120s waiting for earlier moves' copies of vol1"
+called "metactl drain" no
+moves=$(sed -n '/^\[\[ -n $(copies_on_disk/,/^log "reading back/p' "$SCRIPTS/checks/resync.sh")
+[[ $moves == *"metactl"*" move "* ]] || { what="resync.sh" && fail "its moves are not found"; }
+rx() { echo 0; }
+lab_of_moves() { # FL-A'S LISTS
+    mkdir "$w/copies"
+    printf "%b\n" "$1" >"$w/copies/fl-a"
+    record vol1 '["fl-a"]'
+}
+export TO=fl-b CHUNKS=1
+run "resync.sh" 0 'FROM=fl-a; lab_of_moves "$held\n$held\nok"; eval "$moves"'
+called "^copies fl-a ok$"
+run "resync.sh, the source keeps its copies" 1 'FROM=fl-a; lab_of_moves "$held"; eval "$moves"'
+said "timed out after 120s waiting for fl-a to delete its copies of vol1"
+run "resync.sh, the source's copies are not listed" 1 'FROM=fl-a; lab_of_moves ok; eval "$moves"'
+said "fl-a lists no copy of vol1"
+called "metactl move" no
+
 # --- resync.sh's cleanup: a volume that stays is told ---
 for f in swept cleanup; do
     # shellcheck source=/dev/null

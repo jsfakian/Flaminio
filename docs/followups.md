@@ -352,8 +352,9 @@ socket (`node.sh delete`).
 1. **Done (#90, [docs/issues/13](issues/13/decisions.md)): each node's data plane deletes them.** A drop records the
    store it released; the node lists its releases every 30 s, deletes the copies and confirms. `flaminio-meta forget`
    clears the releases and tombstones of a node gone for good.
-2. **Left: [`scripts/checks/releases.sh`](lab.md#copies-that-moves-and-deletions-leave-13),** which has not run yet.
-   *Done when* it passes, and draining a node leaves no chunk replicas of the drained volumes on its disk.
+2. **Left: the lab runs** of [`scripts/checks/releases.sh`](lab.md#copies-that-moves-and-deletions-leave-13), and of the
+   checks that `make drain-test` and `scripts/checks/resync.sh` make since: the node left keeps no copy.
+   *Done when* they pass, and draining a node leaves no chunk replicas of the drained volumes on its disk.
 3. **Later** (docs/issues/13, decisions):
    - a move to a forgotten or lost destination cannot be cancelled, and a move and a replacement of one
      chunk can wait for each other for ever (#134);
@@ -363,7 +364,11 @@ socket (`node.sh delete`).
    - a volume's deletion does not cancel a session whose grant has just finished, which may leave a chunk that no
      record names. `node.sh copies` lists it;
    - copies that no record names are deleted [by hand](lab.md#deleting-volumes-and-the-copies-they-leave), and only by
-     the volume's name: fl-c held about 136 on 2026-11-02.
+     the volume's name: fl-c held about 136 on 2026-11-02;
+   - each listing of a node's releases reads every chunk record, every 30 s a node: an index of releases by node;
+   - `delete VOLUME` on the control socket needs no token: root on a node can delete the copies of any volume there;
+   - when the metadata service is slow, `ChangeIsr` requests sent again take places in the data plane's queue of calls
+     to it. The queue is bounded since the plan was written: once it is full, further calls are refused, others' too.
 
 ## 14. Tombstones on nodes outside Kubernetes
 

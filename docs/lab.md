@@ -597,6 +597,11 @@ recovery or explicitly fenced deletion resolves it.
    from fl-c's replicas alone.
 3. Everything restarts, and fl-c is drained back into fl-b, so vol1 is back on fl-a and fl-b.
 
+After each drain, within 120 s, the drained node must list no copy of vol1 (`node.sh copies`), and no copy of it
+may wait for its deletion (#13). This check has not run yet. It stops before the first drain if an earlier move's
+copy of vol1 is still waiting after 120 s. One of a store formatted since never goes: run the test on another volume
+then (`VOL=vol2`, created first); deleting vol1 would leave its id taken.
+
 **`make domain-drain-test`** (as `drain-test`, it needs nodes that can attach a volume, and
 `make data-node-up`; it stops if any volume exists): with fl-c in a zone of its own, a
 `zone`/`strict` volume on fl-a and fl-b moves to fl-c when fl-b is drained, and back. With fl-c in
@@ -714,7 +719,12 @@ that; the deletion also starts the data plane of fl-a or fl-c if it has stopped 
    A volume in use needs nothing: its next unpublish or `vol detach` unholds it. Nor does one that was
    never attached.
 
-*Going back*, the other way round:
+With #13, a deletion whose copies are not all known keeps its id taken. During the upgrade an older metadata instance
+still frees such an id unchecked; after going back, it refuses those deletions whole, so their copies and ids stay
+until the newer version is back.
+
+*Going back*, the other way round, and not at all once a node was forgotten
+([A node gone for good](#deleting-volumes-and-the-copies-they-leave)):
 1. stop the drains, and start none;
 2. the CSI driver and `lab.sh`, which unhold, and the data planes;
 3. the metadata service, last, and **only once no volume is marked** not held or under maintenance: an older
@@ -746,7 +756,7 @@ running data node, fl-c included, lists the tombstones of its store, deletes tho
 confirmation removes the tombstone; until then the volume's id cannot be created again. If it is not known what the
 deletion had to delete, the id may stay taken ([follow-ups](followups.md) §13). A move, a drain or a
 replacement leaves a *release* in the chunk's record in the same way: the node that lost the chunk looks for those
-every 30 s. A node leaves a volume alone while it is attached there. Both need the identity mode `ACTIVE`.
+every 30 s. A node does not delete a deleted volume's copies while the volume is attached there. Both need the identity mode `ACTIVE`.
 Nobody confirms by hand.
 
 `make vol-delete`, and the write campaign's deletions (wbench at every reset, vol1 at its start):
@@ -770,7 +780,10 @@ start fl-c, but still waits for it if it has copies.
 
 `flaminio-meta tombstones [node]` lists the tombstones pending for one node, or for every registered node, by the
 store that each has now. One that waits for a store since formatted or lost is not listed, and its id stays taken.
-The metadata service logs every confirmation.
+The metadata service logs every confirmation, with the node, the caller and its certificate: `deletion confirmed`,
+and `release confirmed` with the number of chunks. `flaminio-meta releases NODE` lists the chunks moved off a node
+whose copies its present store still has to delete, `{}` if there are none; volumes being created or deleted, or
+quarantined, are left out. A move that is refused says why in `reason`, for example `node fl-b releases chunk 3`.
 
 **What a node has on its disk:** `node.sh copies [VOLUME]` prints one line, `ok HASH:INDEX:FENCE ...`, a chunk copy
 each, and changes nothing. `HASH` stands for the volume; to see which are a volume's, name it:
@@ -786,6 +799,9 @@ released from it may not move. An administrator then forgets it (docs/issues/13)
 flaminio-meta forget NODE                 # there is no way back
 ```
 
+- *Only once every metadata instance runs the version that has `forget`,* and with no rollback to an older one
+  afterwards: an older instance ignores the mark, so it would let the node register, be undrained and be given
+  chunks again, and a drop would leave a release for it that nobody clears.
 - *Only for a node that never comes back,* with its disk. For one that may, wait: its sweep does the rest.
 - *For good:* the id is never used again, and nothing is placed on it or moved to it. Its releases and tombstones are
   cleared.
@@ -810,18 +826,18 @@ Copies whose volume's name is not known can only go with the store, formatted as
 drain ends before the node has deleted the copies it leaves, and a formatted store never confirms them: the chunks'
 places, and later the volumes' ids, would stay taken, and only `forget` would free them. So:
 1. `metactl drain NODE`;
-2. with the node's data plane running, wait until neither of these prints anything about it:
+2. with the node's data plane running, wait until the first prints `{}` and the second no `volume`:
 
    ```bash
-   store=$(metactl nodes | jq -r '.nodes[]? | select(.id == "NODE") | .storeUuid // ""')
-   [[ -n $store ]] || echo "NODE's store is not known: stop here"
-   [[ -n $store ]] && for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r --arg n NODE --arg s "$store" '.volume | select(any(.chunks[]; any(.releasedRefs[]?; .node == $n and .deviceUuid == $s))) | .id'; done
-   metactl tombstones NODE | jq -r '.tombstones[]?.volume'
+   metactl releases NODE
+   metactl tombstones NODE
    ```
-   These ask for the store that the node has now. A `releasedRefs` entry of the node with another `deviceUuid` waits
-   for a store that is gone already: waiting does not help, and formatting again harms nothing. Only `forget`
-   clears it, which retires the node's id. Deleting its volume does not: the volume's id then stays taken. The same holds
-   for a node whose disk is lost before this step;
+
+   Both ask for the store that the node has now, and `releases` fails if none is known: stop there then. A
+   `releasedRefs` entry of the node with another `deviceUuid` (`metactl get`) waits for a store that is gone already:
+   waiting does not help, and formatting again harms nothing. Only `forget` clears it, which retires the node's id.
+   Deleting its volume does not: the volume's id then stays taken. The same holds for a node whose disk is lost before
+   this step;
 3. stop the node, start it with `FORMAT=1`, then `metactl undrain NODE`.
 
 ### Partition test (step 5)
@@ -1315,7 +1331,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make bench-pod` | lab | 10 min | reads from a pod with a Flaminio volume against the raw disk |
 | `make bench-reads` | lab | 15 min per run | `VOL` (vol1) against raw by the [performance plan](performance-plan.md)'s rules: raw reads where the volume's data is on the disk, found by tracing a read of it (bpftrace); ends with fio's check of every block. `MODE=zero-copy\|verify`, `QUEUES`, `POLL_US`, `NUMJOBS` |
 | `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
-| `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
+| `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone; the drained node keeps no copy (this last check has not run yet) (needs `make data-node-up`) |
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
 | `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |

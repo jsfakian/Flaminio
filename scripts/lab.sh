@@ -2199,10 +2199,32 @@ chunks_on() {
     metactl "$VM_A" "$VM_A" get "$VOL" | jq --arg n "$1" "[.volume.chunks[] | select($chunk_replica_nodes | index(\$n))] | length"
 }
 
+# The copies of the test volume on NODE, as its own data plane lists them: "HASH:INDEX:FENCE ...", or nothing.
+copies_on_disk() {
+    local out
+    out=$(run_on_vm "$1" "$SCRIPTS/guest/node.sh" copies "$VOL") || return
+    [[ $out == ok || $out == "ok "* ]] || return 1
+    out=${out#ok}
+    echo "${out# }"
+}
+
+# no_releases: no copy of the test volume waits for its deletion, on any node. Not by jq's status: for an
+# empty answer, some versions give 0.
+no_releases() {
+    [[ $(metactl "$VM_A" "$VM_A" get "$VOL" | jq '[.volume.chunks[].releasedRefs[]?] == []') == true ]]
+}
+
+# left_nothing_on NODE: NODE has deleted its copies of the test volume, and confirmed it (docs/issues/13).
+left_nothing_on() {
+    local out
+    out=$(copies_on_disk "$1") && [[ -z $out ]] && no_releases
+}
+
 # Step 6: fio writes and verifies on the target (fl-a) while every replica on fl-b moves to
 # fl-c. Then fl-c alone must serve every byte: fl-a's and fl-b's nodes stop, the volume fails
 # over to fl-c, and fio verifies there. Finally the replicas move back (fl-c drained to fl-b),
-# which restores the usual layout and drains a second time.
+# which restores the usual layout and drains a second time. After each drain, the drained node deletes
+# its copies.
 cmd_drain_test() {
     valid_id "$VOL" || die "invalid volume id"
     local load_pid rc=0 start dev
@@ -2212,6 +2234,8 @@ cmd_drain_test() {
     log "waiting for full ISRs before the drain"
     wait_isr_full
     log "$VOL: $(chunks_on "$VM_B") chunks on $VM_B, $(chunks_on "$VM_C") on $VM_C"
+    wait_for "earlier moves' copies of $VOL to be deleted" 120 no_releases
+    [[ -n $(copies_on_disk "$VM_B") ]] || die "$VM_B lists no copy of $VOL: an empty list after the drain would show nothing"
 
     log "verified write load on $VM_A; draining $VM_B into $VM_C meanwhile"
     dev=$(node_device "$VM_A" "$VOL")
@@ -2226,6 +2250,7 @@ cmd_drain_test() {
     [[ $(chunks_on "$VM_B") == 0 ]] || die "$VM_B still holds replicas of $VOL"
     wait_isr_full 300
     cmd_vol show
+    wait_for "$VM_B to delete its copies of $VOL" 120 left_nothing_on "$VM_B"
 
     log "nothing may depend on $VM_B now: stopping it and $VM_A, failing over to $VM_C"
     cmd_node down b
@@ -2249,7 +2274,8 @@ cmd_drain_test() {
     metactl "$VM_A" "$VM_A" undrain "$VM_C" >/dev/null
     wait_isr_full 300
     cmd_vol show
-    log "OK: drained under a verified write load, $VM_C alone served every byte, and the replicas moved back"
+    wait_for "$VM_C to delete its copies of $VOL" 120 left_nothing_on "$VM_C"
+    log "OK: drained under a verified write load, $VM_C alone served every byte, the replicas moved back, and no drained node kept a copy"
 }
 
 # Sets fl-c's zone ("" for none), keeping its address and its other labels.
