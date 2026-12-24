@@ -1148,39 +1148,69 @@ func (s *Service) unlocatedCopies(ctx context.Context, root domain.TombstoneRoot
 	if root.Quarantine != "" || root.IdentityState == domain.IdentityStateQuarantined && root.RefCount == 0 {
 		return true, nil
 	}
-	quarantined, err := s.kv.List(ctx, prefix+"store-quarantine/")
+	for after := ""; ; {
+		page, err := s.kv.ScanKeys(ctx, prefix+"store-quarantine/", after, kv.ScanKeysMaxLimit)
+		if err != nil {
+			return false, err
+		}
+		var keys []string
+		for _, kr := range page.Entries {
+			keys = append(keys, kr.Key)
+		}
+		if len(keys) > 0 {
+			records, err := s.kv.ReadSet(ctx, keys)
+			if err != nil {
+				return false, err
+			}
+			for _, rec := range records {
+				if !rec.Found {
+					continue
+				}
+				if unlocated, err := s.unlocatedByRecord(ctx, root, rec.Entry); err != nil || unlocated {
+					return unlocated, err
+				}
+			}
+		}
+		if page.Done || len(keys) == 0 {
+			return false, nil
+		}
+		after = keys[len(keys)-1]
+	}
+}
+
+// unlocatedByRecord reports whether a quarantine record of enrollment says that a chunk of the
+// tombstone's volume has copies on stores not known.
+func (s *Service) unlocatedByRecord(ctx context.Context, root domain.TombstoneRoot, e kv.Entry) (bool, error) {
+	var q struct {
+		SourceKey      string `json:"source_key"`
+		SourceRevision uint64 `json:"source_revision"`
+	}
+	if err := json.Unmarshal(e.Value, &q); err != nil {
+		return false, status.Error(codes.DataLoss, "quarantine record")
+	}
+	if !strings.HasPrefix(q.SourceKey, chunkPrefix(root.Volume)) {
+		return false, nil
+	}
+	// A first epoch is the revision of the claim that created the volume, and its chunks are written
+	// after it: this chunk was an earlier volume's of the same name.
+	if root.FirstEpoch > q.SourceRevision {
+		return false, nil
+	}
+	op, hash, _ := strings.Cut(strings.TrimPrefix(e.Key, prefix+"store-quarantine/"), "/")
+	ce, ok, err := s.kv.GetBounded(ctx, conversionKey(op, hash), maxConversionRecordBytes)
 	if err != nil {
 		return false, err
 	}
-	for _, e := range quarantined {
-		var q struct {
-			SourceKey string `json:"source_key"`
-		}
-		if err := json.Unmarshal(e.Value, &q); err != nil {
-			return false, status.Error(codes.DataLoss, "quarantine record")
-		}
-		if !strings.HasPrefix(q.SourceKey, chunkPrefix(root.Volume)) {
-			continue
-		}
-		op, hash, _ := strings.Cut(strings.TrimPrefix(e.Key, prefix+"store-quarantine/"), "/")
-		ce, ok, err := s.kv.GetBounded(ctx, conversionKey(op, hash), maxConversionRecordBytes)
-		if err != nil {
-			return false, err
-		}
-		var conv conversionRecord
-		if ok && json.Unmarshal(ce.Value, &conv) == nil && conv.Resolution == "EXACT" {
-			continue // corrected since
-		}
-		src, ok, err := s.kv.GetBounded(ctx, quarantineSrcKey(op, hash), domain.MaxIdentityChunkBytes)
-		if err != nil {
-			return false, err
-		}
-		if c, err := domain.DecodeIdentityChunk(src.Value, 5); ok && err == nil && len(c.ReplicaRefs) > 0 {
-			continue // quarantined with its stores known
-		}
-		return true, nil
+	var conv conversionRecord
+	if ok && json.Unmarshal(ce.Value, &conv) == nil && conv.Resolution == "EXACT" {
+		return false, nil // corrected since
 	}
-	return false, nil
+	src, ok, err := s.kv.GetBounded(ctx, quarantineSrcKey(op, hash), domain.MaxIdentityChunkBytes)
+	if err != nil {
+		return false, err
+	}
+	c, err := domain.DecodeIdentityChunk(src.Value, 5)
+	return !ok || err != nil || len(c.ReplicaRefs) == 0, nil // else quarantined with its stores known
 }
 
 // reclaimIdentityTombstone removes a drained tombstone, which frees its volume's id, unless copies

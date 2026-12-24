@@ -826,8 +826,15 @@ VMs cannot run the data plane (#83).
     upgrade, enrollment's own records decide.
     - A damaged volume whose last chunk records are missing cannot be told apart, since the count was in its header: its
       last confirmation frees the id, as before.
-    - A damaged volume whose stores are all on forgotten nodes, with nothing confirmed, keeps its id; so does an id
-      quarantined at enrollment, freed before the upgrade, and deleted again after it was created again.
+    - Those records count only for a volume that is not newer than they are: one whose first epoch is above the
+      record's revision was created after it. A first epoch of 0 always counts. After etcd is restored without
+      `--bump-revision`, an id may be kept needlessly; copying the keys to a new cluster is not supported (#30, R3).
+    - Kept, though perhaps nothing is left: a damaged volume whose stores are all on forgotten nodes, with nothing
+      confirmed, or whose name has an enrollment record that was not corrected; a volume whose header was quarantined
+      at enrollment and whose stores are all forgotten.
+    - Freed, as before: a damaged volume's tombstone from before the upgrade, with a gap that enrollment did not record.
+    - During a rolling upgrade, an old instance still frees unmarked ids unchecked. After a rollback it refuses
+      `unlocated` tombstones whole: their copies and ids stay until the new version is back.
     - No command frees such an id.
 26. **A deletion goes on when a node is forgotten during it:** only the build of the tombstone is tried again, against the
     header it had marked, so it can never delete a new volume of the same name.

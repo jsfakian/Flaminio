@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -682,8 +683,24 @@ func TestOldTombstonesWithCopiesNotLocated(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	free := func(t *testing.T, s *Service, id string) {
+		t.Helper()
+		remove(t, s, id)
+		for _, n := range []string{"a", "b"} {
+			if tombstoned(t, s, n, id) {
+				confirmListed(t, s, n, id)
+			}
+		}
+		if root, _ := tombstoneState(t, s, id); root != nil {
+			t.Fatalf("kept: %+v", root)
+		}
+	}
 	t.Run("none located", func(t *testing.T) {
 		s, unmark := setUp(t, 0)
+		// The records before the volume's fill a page.
+		for i := range kv.ScanKeysMaxLimit + 1 {
+			writeTestOps(t, s.kv, kv.Op{Key: quarantineKey("00", fmt.Sprintf("%04d", i)), Value: []byte(`{"source_key":"` + volumeKey("x") + `"}`)})
+		}
 		remove(t, s, "v")
 		unmark("v")
 		logged := captureLog(t)
@@ -710,6 +727,7 @@ func TestOldTombstonesWithCopiesNotLocated(t *testing.T) {
 	})
 	t.Run("another volume's chunk", func(t *testing.T) {
 		s, _ := setUp(t, 0)
+		writeTestOps(t, s.kv, kv.Op{Key: quarantineKey("0f", "0e"), Value: []byte(`{"source_key":"` + chunkKey("w2", 0) + `","source_revision":18446744073709551615}`)})
 		if _, err := create(s, "w", 1, 1, 1); err != nil {
 			t.Fatal(err)
 		}
@@ -751,16 +769,73 @@ func TestOldTombstonesWithCopiesNotLocated(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeTestOps(t, s.kv,
-			kv.Op{Key: quarantineKey("0f", "0e"), Value: []byte(`{"source_key":"` + chunkKey("w", 0) + `"}`)},
+			kv.Op{Key: quarantineKey("0f", "0e"), Value: []byte(`{"source_key":"` + chunkKey("w", 0) + `","source_revision":18446744073709551615}`)},
 			kv.Op{Key: quarantineSrcKey("0f", "0e"), Value: src.Value})
-		remove(t, s, "w")
-		for _, n := range []string{"a", "b"} {
-			if tombstoned(t, s, n, "w") {
-				confirmListed(t, s, n, "w")
+		free(t, s, "w")
+	})
+	// The records of a chunk stay when its volume is gone: they say nothing of a later volume of its
+	// name.
+	t.Run("an orphan chunk's name", func(t *testing.T) {
+		e := beginEnrollment(t, func(_ *Service, store kv.KV) {
+			writeTestOps(t, store, kv.Op{Key: chunkKey("o", 0), Value: []byte(`{"replicas":["a"],"isr":["a"],"isr_ver":1}`)})
+		})
+		e.enroll(t, "needs review", kindChunk)
+		if q, err := e.store.List(ctx, prefix+"store-quarantine/"); err != nil || len(q) != 1 {
+			t.Fatalf("%d quarantine records: %v", len(q), err)
+		}
+		activateIdentityStore(t, e.store)
+		s, _ := keyedService(t, e.store)
+		addNodes(t, s, "a", "b")
+		if _, err := create(s, "o", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		free(t, s, "o")
+	})
+	t.Run("freed before, and created again", func(t *testing.T) {
+		s, _ := setUp(t, 0)
+		remove(t, s, "v")
+		writeTestOps(t, s.kv, kv.Op{Key: tombstoneKey("v"), Delete: true})
+		if _, err := create(s, "v", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		free(t, s, "v")
+	})
+}
+
+// A deletion whose volume another one finished deleting, and whose name was taken again since, does
+// not go on to the new volume.
+func TestDeleteVolumeLeavesANewVolumeOfItsName(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		ctx := context.Background()
+		s := releaseFixture(t, store)
+		keys := []string{volumeKey("v"), chunkKey("v", 0)}
+		var created []kv.ReadResult
+		hook := func() {
+			deleteOnlyFrom(t, s, "a", "b")
+			if _, err := create(s, "v", 1, 1, 1); err != nil {
+				t.Error(err)
+			}
+			var err error
+			if created, err = store.ReadSet(ctx, keys); err != nil {
+				t.Error(err)
 			}
 		}
-		if root, _ := tombstoneState(t, s, "w"); root != nil {
-			t.Fatalf("kept: %+v", root)
+		store.txnKey = tombstoneKey("v") // written with the header's mark, before the build
+		store.hook.Store(&hook)
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); code(err) != codes.Aborted || created == nil {
+			t.Fatalf("deletion: %v", err)
+		}
+		now, err := store.ReadSet(ctx, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range keys {
+			if !created[i].Found || !now[i].Found || now[i].Entry.Rev != created[i].Entry.Rev {
+				t.Fatalf("%s of the new volume changed", keys[i])
+			}
+		}
+		if root, _ := tombstoneState(t, s, "v"); root != nil {
+			t.Fatalf("tombstone of the new volume: %+v", root)
 		}
 	})
 }
