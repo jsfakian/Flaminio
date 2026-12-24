@@ -189,6 +189,7 @@ part_guest() {
 #   other-binary=N, day=N   the binaries, the day change at their Nth reading
 #   fail=PATTERN        the first call that matches fails; fail-all=PATTERN: each one
 #   int=PATTERN         a Ctrl-C arrives during the first such call
+#   int-again=PATTERN   and another, during the first such call
 #   line=SED, lines=N   changes the summary, writes it N times; again: once more, later
 #   rx=N, tx=N          what fl-b receives and sends, in bytes
 #   watch               lost: no second line; clock: it goes back
@@ -206,11 +207,14 @@ shift
 cmd=$*
 cd "$STATE" || exit 9
 knob() { [[ -e $1 ]]; }
+interrupt() { kill -INT "$(<pid)" || touch unsent; }
 # act CALL: records it, and fails as the case says.
 act() {
     echo "$*" >>calls
     if knob then && [[ $* =~ $(head -1 then) ]]; then mv then then.done; eval "$(tail -1 then.done)"; fi
-    if knob int && [[ $* =~ $(<int) ]]; then rm int; ! knob reader || kill -PIPE "$(<reader)"; kill -INT "$(<pid)"; exit 130; fi
+    if knob int && [[ $* =~ $(<int) ]]; then rm int; ! knob reader || kill -PIPE "$(<reader)"; interrupt; exit 130; fi
+    # The restore ignores it, and so do its commands.
+    if knob int-again && [[ $* =~ $(<int-again) ]]; then rm int-again; interrupt; fi
     if knob fail && [[ $* =~ $(<fail) ]]; then rm fail; echo "failed: $*" >&2; exit 1; fi
     if knob fail-all && [[ $* =~ $(<fail-all) ]]; then echo "failed: $*" >&2; exit 1; fi
 }
@@ -404,7 +408,8 @@ date() {
     echo x >>"$STATE/days"
     if [[ -e $STATE/day && $(wc -l <"$STATE/days") -ge $(<"$STATE/day") ]]; then echo 2027-01-02; else echo 2027-01-01; fi
 }
-[[ $0 != */checks/dirty-resync.sh ]] || echo $$ >"$STATE/pid"
+# The first bash to read this is the check's own ($0 is not its name yet).
+[[ -e $STATE/pid ]] || echo $$ >"$STATE/pid"
 ENV
 
 nodes='{"nodes":[{"id":"fl-a","alive":true},{"id":"fl-b","alive":true},{"id":"fl-c"},{"id":"rhythm","alive":true,"draining":true},{"id":"fl-w","alive":true,"labels":{"flaminio.io/witness":""}}]}'
@@ -435,6 +440,7 @@ check() {
     else
         "${run[@]}" >"$s/out" 2>"$s/err" || rc=$?
     fi
+    [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again ]] || fail "a Ctrl-C did not arrive"
     [[ $rc =~ ^($want)$ ]] || fail "exit $rc, want $want: $(tail -3 "$s/err")"
 }
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -3 "$s/err")"; }
@@ -464,6 +470,17 @@ failure() { # WHAT MESSAGE KNOB...
     unsaid "OK:"
     restored
 }
+
+# The same for a Ctrl-C, which the check itself ends on: 130 would be bash's own end.
+ctrl_c() { # WHAT KNOB...
+    check "$1" 1 "${@:2}"
+    said "restored: both data planes run"
+    unsaid "OK:"
+    restored
+}
+
+# It is not begun again by another signal.
+once() { [[ $(grep -c "restoring after a failure" "$s/err") == 1 ]] || fail "the restore began more than once"; }
 
 part_refusals() {
     # Refusals, S12.
@@ -638,15 +655,22 @@ part_restoring() {
     # A step that fails, and a Ctrl-C in it: all is put back.
     for step in "attach fl-a" "data fl-a write base" "down fl-b" "up fl-b" "down fl-a" "serve fl-b"; do
         failure "a failed '$step'" "restored: both data planes run" "fail=^$step"
-        failure "a Ctrl-C in '$step'" "restored: both data planes run" "int=^$step"
+        ctrl_c "a Ctrl-C in '$step'" "int=^$step"
     done
     failure "a deletion that fails once" "restored: both data planes run" "fail=^delete"
     failure "a deletion that fails once, after a failure" "restored: both data planes run" rx=1 "fail=^delete"
+    # A second Ctrl-C, during the restore, changes nothing: after a failure, and after a first one.
+    for step in "stop-io fl-a" "up fl-b" "delete"; do
+        failure "a failure, then a Ctrl-C in the restore's '$step'" "restored: both data planes run" "fail=^data fl-a write first" "int-again=^$step"
+        once
+        ctrl_c "a second Ctrl-C in the restore's '$step'" "int=^data fl-a write first" "int-again=^$step"
+        once
+    done
     # Its writes go on in fl-a: nothing is detached, started or deleted there before they are known to have ended.
-    failure "a write that does not stop at once" "restored: both data planes run" "int=^data fl-a write base" "fail=^stop-io fl-a"
+    ctrl_c "a write that does not stop at once" "int=^data fl-a write base" "fail=^stop-io fl-a"
     [[ $(grep -c "^stop-io fl-a" "$s/calls") == 2 ]] || fail "did not ask twice"
     for state in deactivating active ""; do
-        check "a write whose unit stays '$state'" "1|130" "int=^data fl-a write base" "stop-state.fl-a=$state"
+        check "a write whose unit stays '$state'" 1 "int=^data fl-a write base" "stop-state.fl-a=$state"
         v=$(cat "$s/last")
         said "not undone: stop the run's reads and writes on fl-a: scripts/lab.sh exec fl-a sudo systemctl stop flaminio-${v%-1}"
         said "not undone: only once its reads and writes have ended, detach $v, start the data planes and delete it, which is one command: VOL=$v make vol-delete"

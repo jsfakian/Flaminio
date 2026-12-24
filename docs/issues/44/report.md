@@ -288,3 +288,21 @@ No Critical or High; no way found for a run to pass falsely.
   check must be adapted before it can run. Four Nits.
 
 All fixed in the commit that follows, each behaviour with a test that fails without its fix.
+
+### Round 2, the fixes — e04d12ea and 89d07bb3 (code and security)
+
+Every fix of round 1 holds; each script fix was reverted in turn, and the test failed.
+- **R2-1 (Medium):** the offline test never delivered its Ctrl-C: the fake did not find the check's pid, so those cases
+  were ordinary failures. Real ones now, also a second one during the restore; a signal that does not arrive fails the
+  case. The check itself behaved correctly under them, unchanged.
+- **R2-2 (Nit):** `docs/lab.md` on what the cleanup holds back; corrected.
+
+### Conformance — 89d07bb3
+
+S1–S15 and the invariant: PASS. The simulator's 38 "caught at seed" lines are those of `main`. Corrected after it: the
+results' note on how to read the byte differences (the design's "Results"), which was missing; `docs/lab.md` on the
+cleanup's promises and on a change of day or binaries; the design's status line.
+
+**Owed:** the six runs of `scripts/checks/dirty-resync.sh`, with S14's figures and the result in follow-ups §3. Before
+them, the check must be adapted to nodes with an admitted clock (#83), and a chunk's join must stop restarting the
+member's other resyncs (follow-ups §3, item 6). Issue #44 stays open.
