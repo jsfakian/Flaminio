@@ -572,3 +572,11 @@ records.
 - **R3-B1 (Low):** an enrollment record without a revision, which only damage can leave, freed the id. It counts now.
 - **Nits:** a wrong sentence in item 25; and, on `main` too, the deletion of a damaged volume tried again could delete
   a new volume of its name. It stops now when the header is not the one it found.
+
+### Round 2, the core and the node — 68e9ab47 (code)
+
+Round 1's findings are closed. No Critical or High, and no bug beyond those of the security review of the same commit.
+- **R2-D1, D2 (Medium):** no test that an accepted session sets the shape of a volume with no chunk here, nor that the
+  reads other open drops block stay blocked after an adoption.
+- **R2-D3 (Low):** one injected bug was caught by a single seed. **R2-D4 (Nit):** the simulator excused a whole history
+  where only what follows the takeover is at risk.
