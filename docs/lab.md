@@ -134,7 +134,7 @@ All of it is idempotent, and everything Flaminio-specific is named or tagged `fl
 | `vm-create` | Volumes `fl-*-root.qcow2`, `fl-*-data.img`, `fl-*-seed.iso` and the cached `flaminio-resolute-base.qcow2` in the `default` pool. A DHCP reservation in the `default` network. The domain itself. `~/flaminio-lab/` | `make vm-destroy CONFIRM=yes` (keeps the base image) |
 | `net-setup` | `nat PREROUTING` DNAT rules with matching `FORWARD` accept rules, each restricted to the other server's address:<br>• rhythm-backup: TCP 7410 to fl-b (replication) and UDP 51822 to fl-b's WireGuard port<br>• rhythm: UDP 51821 and 51823 to fl-a and fl-w | `make net-teardown` |
 | `mesh-up` | In the VMs: `wireguard-tools`, `/etc/wireguard/wg0.{key,conf}`, `wg-quick@wg0` enabled | `make mesh-down` |
-| `pki-issue` | In the VMs: keys and certificates in `/etc/flaminio/pki` (root only). On the workstation: the two lab CAs and the token key in `.lab/pki` | Delete the directories |
+| `pki-issue` | In the VMs: keys and certificates in `/etc/flaminio/pki`, `/etc/flaminio/meta-pki` and `/etc/flaminio/agent-pki`, the lock `/etc/flaminio/.pki.lock`, the system group `flaminio-meta-pki`. On the workstation: the two lab CAs and the token key in `.lab/pki` | Delete the directories, the lock and the group |
 | `etcd-up` | In the VMs: etcd in `/usr/local/bin`, `flaminio-etcd.service`, data in `/var/lib/flaminio-etcd` | `make etcd-down`; `lab.sh etcd wipe cluster` with `CONFIRM=yes` deletes the data |
 | `meta-up` | In the VMs: `/usr/local/bin/flaminio-meta`, `flaminio-meta.service` | `make meta-down` |
 | `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io keyring and apt pin (its apt source only while the packages install), and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
@@ -172,8 +172,9 @@ rule, then adds them again. The rules are **not persistent**: after a server reb
 
   Each VM makes its own keys (ECDSA P-256) and sends only certificate requests. Identities are
   SPIFFE IDs in the trust domain `flaminio-lab` (for example
-  `spiffe://flaminio-lab/flaminio/node/fl-b/io`). Certificates last 30 days (`CERT_DAYS`); in a
-  cluster the operator will issue 24-hour certificates and rotate them. The lab administrator's
+  `spiffe://flaminio-lab/flaminio/node/fl-b/io`). Certificates last 30 days (`CERT_DAYS`, or
+  `CERT_LIFE`) and are [renewed](#certificates-and-their-renewal-16) without a restart; in a
+  cluster the operator will issue 24-hour ones. The lab administrator's
   key is on fl-a. `.lab/pki` also holds the Ed25519 key that signs capability tokens.
 - **etcd** 3.7.2: the official release, checked against its published SHA-256 sums. It runs as
   one member per VM, on the overlay address only, with TLS 1.3 and client certificates
@@ -181,8 +182,9 @@ rule, then adds them again. The rules are **not persistent**: after a server reb
 - **flaminio-meta** runs on every VM against all three etcd members:
   - it requires mutual TLS and checks each method's caller rule (`meta.proto`);
   - `Attach` issues signed capability tokens;
-  - it is a sandboxed systemd service with a dynamic, unprivileged user, and gets its keys as
-    systemd credentials;
+  - it is a sandboxed systemd service with a dynamic, unprivileged user, and gets the token
+    key as a systemd credential. It reads its two pairs in `/etc/flaminio/meta-pki`, through the
+    group `flaminio-meta-pki`, so that it sees a renewal;
   - it is built on the workstation (`GOOS=linux`) and copied in by `make meta-up`;
   - a periodic create-recovery worker resumes interrupted volume creates and reclaims private
     plan keys with delete-only transactions (docs/issues/76, [ADR 0016](adr/0016-create-retains-immutable-admitted-plan.md)).
@@ -213,6 +215,107 @@ identity mode `ACTIVE` after enrollment; that activation has not been run in the
    - a node identity creating a volume;
    - etcd without a client certificate;
    - etcd with a node's workload certificate.
+
+### Certificates and their renewal (#16)
+
+A certificate is rotated by replacing its files. Every long-lived process reads its own pair every
+15 seconds, and presents the new one from its next handshake on; open connections stay open
+([ADR 0013](adr/0013-certificates-rotate-by-file-replacement.md)). etcd reads its files at each
+handshake. **Nothing has to be restarted.**
+
+```bash
+make pki-renew                              # renews the pairs with less than half their life left, on every VM
+make pki-renew CERT_LIFE=24h EVERY=1h       # again every hour, until interrupted: for lives of hours
+FORCE=1 make pki-renew VM=b                 # every pair of fl-b, whatever its age
+scripts/lab.sh pki renew rhythm             # a physical node: only when it is named
+make pki-issue                              # the pairs of fl-a, fl-b and fl-w but csi-controller, by hand; VM=c for fl-c
+```
+
+- **Where the files are,** on each node. `scripts/guest/pki.sh` holds the list. A key or directory
+  that exists keeps its owner, group and mode.
+
+  | Directory | Pairs | Read by |
+  |---|---|---|
+  | `/etc/flaminio/meta-pki` (group `flaminio-meta-pki`) | `meta`, `meta-etcd` | the metadata service |
+  | `/etc/flaminio/agent-pki` (root) | `agent` | the CSI node plugin, which mounts the directory; `node.sh attach` |
+  | `/etc/flaminio/pki` (root) | `etcd`, `io`, `admin`, `csi-controller`, and the CAs and the token key | etcd, `flaminio-io`, the administrator |
+
+  The CSI controller and the failover controller read theirs from the Secret
+  `flaminio-csi-controller-tls`, which the renewal updates from fl-w's `csi-controller` pair. The
+  kubelet takes about a minute to show it to the pods. `make pki-issue` does not issue that pair:
+  `make csi-deploy` does, once, when there is no such Secret; then `make pki-renew` renews it when it is
+  due, and `FORCE=1 make pki-renew VM=w` at any time, with fl-w's other pairs. In the demo the Secret is
+  left as it is: to renew it,
+  `scripts/lab.sh kubectl delete secret -n flaminio-system flaminio-csi-controller-tls`, then
+  `make csi-deploy`.
+- **A renewal** makes a new key on the node, which never leaves it, has it signed on the workstation,
+  and puts the two files in place by renames, under a lock. It restarts nothing and issues nothing that
+  is not there already. A VM it cannot reach does not stop the others: it ends with
+  `fl-b: unreachable; not renewed: ...` and exit 255, or 1 if anything else failed; the next run tries
+  again.
+- **The schedule** runs on the workstation, which holds the CAs (`.lab/pki`), and must stay on. Without
+  `EVERY` there is one pass. The default life of 30 days needs a pass every week or two.
+- **The physical nodes** are never in the default set: they also run production applications, and an
+  unattended loop does not touch them. Name them (`VM="rhythm rhythm-backup"`, or the command above):
+  their containers are then checked before and after, as for everything `phys-up` does. If one changed,
+  or they cannot be listed any more, the renewal ends with an error after the other machines of that
+  pass, also with `EVERY`: check that server before you start it again.
+- **`CERT_LIFE`** (`scripts/lab.conf`, or the environment; also for `make pki-issue`) is a duration of
+  10 minutes or more, such as `24h` or `30m`. Keep `EVERY` under a quarter of it. A command that runs
+  and exits reads its pair once: a `flaminio-meta drain` can run for 30 minutes, and with a life near
+  that a late reconnection of it can be refused. Start the drain again.
+- **What a process logs:** `certificate picked up` at its start and at each renewal, with the identity,
+  serial and expiry; `certificate refused`, with the reason, for files it cannot use (it keeps the pair it
+  has); `certificate expires soon`, from a third of the life left; `certificate expired`.
+  `sudo journalctl -u flaminio-node | grep certificate` on a VM; `kubectl logs -n flaminio-system <pod> |
+  grep certificate` for the pods (`make csi-logs` shows only their last lines).
+- **An expired certificate:** `make pki-renew`. An expired pair is due, and the process takes the new one
+  within 15 seconds, with no restart. Until then its open connections go on and its new ones are refused
+  (`certificate expired`, `CertificateExpired`, `expired certificate`).
+- **A new CA or token key** still needs a restart of everything.
+
+**`make rotation-test`** (not run yet; it needs what `node-fault` and `csi-test` need, with `vol1` and
+fl-c) issues certificates of 30 minutes, renews them for six hours under a pod that writes and verifies
+data, and runs `node-fault`, `partition-test`, `csi-test` and `meta-smoke` meanwhile. The pod is stopped
+for `node-fault` and `meta-smoke`, which restart the nodes, and verifies its data when it starts again. No
+service or pod may restart in the rest of each hour, and every process must pick up ten renewals.
+`EXPIRE=c` then lets fl-c's pairs expire: its sessions go on, new ones are refused after a partition, and
+one renewal brings it back. The week: `HOURS=168 CERT_LIFE=24h EVERY=1h make rotation-test`. It formats
+no disk, but `node-fault` and `meta-smoke` restart data planes, whose replicas reconcile. However it ends
+it issues 30-day certificates again and deletes what it made; its logs are in `.lab/rotation/`. Only a
+`csi-test` that failed leaves its namespaces, which the check names: delete them before the next run.
+
+#### Upgrading to renewable certificates, and going back
+
+Before #16, `meta`, `meta-etcd` and `agent` were in `/etc/flaminio/pki` too, and every process read its
+pair once. A pair still there is `due`, so any renewal moves it, and the old files go. What runs is not
+disturbed, but **an old metadata service or CSI node plugin that restarts between steps 1 and its own
+step does not start**: do the steps one after the other, and start no renewal loop before the last.
+The scripts of this version attach (`vol attach`) only on a node whose `agent` pair has moved.
+
+*Upgrading:*
+1. `make pki-issue`: the new layout on fl-a, fl-b and fl-w.
+2. `make meta-up`: the metadata service reads its pairs there. Without step 1 it stops before it changes
+   anything.
+3. The data planes. Delete the pods that use Flaminio volumes first, for a node does not stop while one is
+   mounted; then `make deploy` and `make node-up`. For fl-c, `make node-down VM=c` first, then
+   `make data-node-up`, which also moves its pairs: the agent reads the disk's metadata to claim it, and can
+   refuse a disk that a running node is changing (it never formats it). That command also restarts the
+   overlay's interface on every member, one after the other: a short interruption of their sessions.
+4. The physical nodes, if there are any: `make phys-up` again ([below](#physical-nodes-qualified-clock)), which
+   also moves their pairs.
+5. `make csi-deploy`: the node plugin mounts `/etc/flaminio/agent-pki`.
+
+From then on nothing restarts for a certificate.
+
+*Going back:*
+1. With this version: stop the renewal loop, and `FORCE=1 make pki-renew` with `CERT_LIFE` unset (and the
+   physical nodes by name). The older processes read their pair once, so it must last.
+2. With the older checkout: `make pki-issue`, and `make pki-issue VM=c`. It puts `meta`, `meta-etcd` and
+   `agent` in `/etc/flaminio/pki` again; the new directories stay, so what runs goes on.
+3. With the older checkout: `make meta-up`, then steps 3 to 5 above.
+4. On each node, `sudo rm -rf /etc/flaminio/meta-pki /etc/flaminio/agent-pki /etc/flaminio/.pki.lock`, once
+   nothing of this version runs there (`scripts/lab.sh exec b '...'`).
 
 ### Store identity enrollment and activation
 
@@ -271,7 +374,7 @@ These commands need identity mode `ACTIVE` and a host admitted for the physical 
 The lab VMs cannot run them against this revision.
 
 A node is `flaminio-io node` as the systemd unit `flaminio-node`:
-- it replicates on port 7411 of the overlay, over mutual TLS with the identities in
+- it replicates on port 7411 of the overlay, over mutual TLS with the node's `io` identity in
   `/etc/flaminio/pki`;
 - each volume target gets a distinct allocated `/dev/ublkbN`; legacy MVP startup paths refuse;
 - `vol attach` preflights the target's healthy challenge before detach/metadata effects, then
@@ -1080,7 +1183,7 @@ chains; flannel adds `FLANNEL-*` chains and the `cni0` and `flannel.1` links.
 | `phys-up` (rhythm-backup) | `mdadm`, `lvm2` if missing; `/dev/md/ssd` (RAID1 over the two SSDs, in `/etc/mdadm/mdadm.conf` and the initramfs); the PV and VG `ssd`; the LV `ssd/flaminio-data`, tagged `flaminio-lab-phys` (an LV of that name without the tag is adopted only if blank) | `phys-down` removes the LV only, and only with the tag. The array and VG stay (the user's decision of 2026-12-11); to remove them by hand: `sudo vgremove ssd && sudo pvremove /dev/md/ssd && sudo mdadm --stop /dev/md/ssd && sudo mdadm --zero-superblock DISK…`, the line out of `mdadm.conf`, `sudo update-initramfs -u` |
 | `phys-up` | containerd, runc and ctr in `/opt/flaminio-k8s`; `/etc/flaminio-containerd`; `flaminio-containerd.service`; `/var/lib/flaminio-containerd`, `/run/flaminio-containerd` | `phys-down` |
 | `phys-up` | the pkgs.k8s.io keyring and apt pin, the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni (as `k8s-up`); missing `curl gpg socat ethtool conntrack iptables`; `/etc/modules-load.d/flaminio-k8s.conf` (br_netfilter), `/etc/sysctl.d/90-flaminio-k8s.conf` (bridge-nf-call); `/etc/kubernetes` (and `flaminio-patches`), `/var/lib/kubelet`, `/etc/cni/net.d/10-flannel.conflist`, flannel's state in `/var/lib/cni`, `/opt/cni/bin/flannel`, `/etc/flaminio/kubelet-inventory.json`; `/var/lib/flaminio-lab/k8s` (the marker: which of these packages were not there before) | `phys-down` (only the packages the marker names; br_netfilter stays loaded until a reboot or `sudo modprobe -r br_netfilter`; the installed apt tools stay) |
-| `phys-up` | `/opt/flaminio/bin/flaminio-io`; `/etc/flaminio/pki`; `/etc/flaminio/clock-contract.json`; the `flaminio-node` unit (as `node-up`), `/var/lib/flaminio`; `wireguard-tools`, `/etc/wireguard/wg0.{key,conf}`, `wg-quick@wg0` | `phys-down` (`wireguard-tools` stays) |
+| `phys-up` | `/opt/flaminio/bin/flaminio-io`; `/etc/flaminio/pki`, `/etc/flaminio/agent-pki`, `/etc/flaminio/.pki.lock`; `/etc/flaminio/clock-contract.json`; the `flaminio-node` unit (as `node-up`), `/var/lib/flaminio`; `wireguard-tools`, `/etc/wireguard/wg0.{key,conf}`, `wg-quick@wg0` | `phys-down` (`wireguard-tools` stays) |
 | `phys-up` | on fl-w: the Nodes `rhythm`, `rhythm-backup`; on fl-a, fl-b, fl-c, fl-w: the overlay's two new peers | `phys-down` |
 | `phys-up` | the cluster's kube-proxy configuration (its ConfigMap, and a restart of the DaemonSet if it differed) | none needed: the lab's configuration from now on |
 | `phys-up` (rhythm) | the build image in Docker | `sudo docker image rm IMAGE` |
@@ -1121,6 +1224,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
+| `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
@@ -1197,5 +1301,6 @@ corrupt without a kernel bug.
 |---|---|
 | `bash >= 4.4 required` | `brew install bash`, and make sure `/opt/homebrew/bin` comes before `/bin` in `PATH` |
 | `make net-check` fails | `scripts/lab.sh net-setup` again. Then `ENV_VARS=… scripts/host/net-forward.sh status` on rhythm-backup, or simply look for `flaminio-lab` in `sudo iptables -S FORWARD` |
+| `certificate expired`, `CertificateExpired` or `expired certificate` in a log | `make pki-renew`, with `VM=<server>` for a physical node; the demo's Secret as above. Nothing to restart |
 | VM has no network | `make vm-console VM=a` (exit with `Ctrl-]`), and check `sudo ufw status` on the host |
 | VM unreachable after it was recreated | It got a new host key. `make vm-destroy` cleans `.lab/known_hosts`; otherwise run `ssh-keygen -R <ip> -f .lab/known_hosts` |

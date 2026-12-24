@@ -105,13 +105,12 @@ pub fn parse_id(id: &str) -> Result<Identity, IdError> {
     }
 }
 
-/// The identity in a certificate (DER): its single URI SAN.
-pub fn from_cert(der: &[u8]) -> Result<Identity, IdError> {
-    let (_, cert) = X509Certificate::from_der(der).map_err(|e| IdError::BadCert(e.to_string()))?;
-    let uris: Vec<&str> = match cert
+/// The URI SANs of a certificate.
+pub(crate) fn uri_sans<'a>(cert: &X509Certificate<'a>) -> Result<Vec<&'a str>, IdError> {
+    let san = cert
         .subject_alternative_name()
-        .map_err(|e| IdError::BadCert(e.to_string()))?
-    {
+        .map_err(|e| IdError::BadCert(e.to_string()))?;
+    Ok(match san {
         Some(san) => san
             .value
             .general_names
@@ -122,7 +121,13 @@ pub fn from_cert(der: &[u8]) -> Result<Identity, IdError> {
             })
             .collect(),
         None => Vec::new(),
-    };
+    })
+}
+
+/// The identity in a certificate (DER): its single URI SAN.
+pub fn from_cert(der: &[u8]) -> Result<Identity, IdError> {
+    let (_, cert) = X509Certificate::from_der(der).map_err(|e| IdError::BadCert(e.to_string()))?;
+    let uris = uri_sans(&cert)?;
     if uris.len() != 1 {
         return Err(IdError::UriCount(uris.len()));
     }

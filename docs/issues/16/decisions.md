@@ -356,3 +356,54 @@ Made after the approval of 2026-11-13, in round 8 of this batch's plan review of
   file, any read error (`connection reset` included) or the 5 s timeout ends it, and none of
   them is asserted; the assertions stay on `accept`'s error and the connector's error text.
   Design Tests.
+
+## Settled before implementation, 2026-12-23
+
+The plan predates #90, #79's physical nodes, #15's node runtime, #84, #18 and #17. Its rules (S1 to S15) stand
+unchanged. Where the design's mechanics name code that changed since, these win over its text:
+
+1. **Neither #12 nor #74 has landed.** `io` stays in `/etc/flaminio/pki`, root 0700, a first key root 0600.
+   Nothing is built for `io-pki`: no destination, no scan pattern, no test. #12, landing second, routes `io` there
+   and adds them. `pki.sh`'s list is one table, so that this is one line. An existing `pki` directory at 0750 and
+   an `io.key` at 0640 still keep their owner, group and mode through every `csr` and `install`, tested.
+2. **The replication protocol is chosen by ALPN (#90).** `Pair::server_config(alpn)` and
+   `Pair::client_config(alpn)` both take it; `flaminio-io` passes exactly `flaminio-repl/4` for replication, on
+   both sides, as `Files::identity_server_config` and `identity_client_config` do now, and `h2` for the metadata
+   client. The four `Files` configurations stay, with no resumption either.
+3. **The metadata client has several workers** (#90, #17), each with its own runtime and lazy channels. All share
+   the one `Arc<ClientConfig>`, so one pair and one watch serve them all. The bounds stay as they are: the connect
+   timeout, which now covers TCP, the TLS handshake and the identity check together; the call timeout; the RPC
+   budget; the decoding limits.
+4. **`flaminio-io`'s enrollment observation** (`observe_enrollment`) makes one call and exits: it uses a pair
+   without a watch, and the same `meta` identity check.
+5. **`confirm.sh` does not change:** it presents `io`, which does not move (item 1). What follows `agent` to
+   `/etc/flaminio/agent-pki` is `attach_target` in `scripts/guest/common.sh`, `csi deploy`'s check for the
+   agent's certificate, `deploy/csi/driver.yaml`, and the tests that name the path.
+6. **Physical nodes** (rhythm, rhythm-backup; #79) get `io` and `agent` from `phys_pki`, through the same `pki.sh`.
+   So `identities NODE` lists those two for them, and `pki renew NODE` renews a physical node **named on the
+   command line**. The default set stays S10's VMs: an unattended loop does not touch the servers, which also run
+   production applications. `docs/lab.md` says so. `phys-node.sh`'s removal also removes `agent-pki` and
+   `.pki.lock`, or its `rmdir /etc/flaminio` would leave them behind.
+7. **`metactl` and `drain-unattached.sh`** use `admin` and `io` only, which do not move.
+8. **The Secret** is written by one function, for the lab and for `csi deploy`'s demo path alike, server-side.
+   The renewal still leaves the demo's Secret alone.
+9. **Versions:** rustls 0.23.49, tonic 0.14.10. The two rustls texts the tests and the lab check match are checked
+   against 0.23.49.
+10. **Clients that run and exit** include `flaminio-meta drain`, which may run for 30 minutes and reads its pair
+    once (the spec's Terms). With a `CERT_LIFE` near that, a late reconnection of a drain can be refused, and the
+    drain is started again. `docs/lab.md` says so.
+11. **ADR 0013** is set to Accepted when the pull request is prepared, as 0014 was. Issue #16 stays open: its
+    step 1 waits for the operator's CA, and the lab check is owed.
+12. **Accepted risk (code review R1-C7):** a renewed pair with the right identity but without the usage its process
+    needs (`--client` only for `io`, say) is picked up, and its handshakes then fail at the peers. S4's list of
+    unusable pairs does not have it; it can only make handshakes fail, never succeed (the invariant), and the next
+    good pair ends it (S5).
+13. **A certificate file cut short after its leaf** (code review R1-C3, R1-C4) is refused by a reload, in Go and in
+    Rust: non-blank bytes after the last whole PEM block count as a cut. A start takes what it took before (S7, "no
+    new check"), and then logs `certificate refused`, `<cert> is cut short`, once. A block that is cut makes a
+    Rust process not start, as before; Go's `X509KeyPair` ignores it.
+14. **Small behaviour the reviews added:** `flaminio-meta`'s client refuses `--key` or `--ca` without `--cert`, which
+    used to mean plain text; a SIGTERM during `serve`'s setup is a clean stop; an IPv6 metadata endpoint works in the
+    data plane; the demo's controller key passes through a private temporary directory, and the old
+    `.lab/demo/csi-tls` is deleted. `pki.sh file` reads its content from stdin, ended by a `.end` line, because the
+    token key is among it; the lock is 0600 and waited for at most 60 s.

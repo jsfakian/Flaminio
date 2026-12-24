@@ -28,7 +28,9 @@
 // The server requires mutual TLS: --tls-cert/--tls-key are its certificate, --tls-ca verifies
 // callers, whose SPIFFE IDs must be in --trust-domain. --token-key signs capability tokens.
 // --etcd-cert/--etcd-key/--etcd-ca authenticate it to etcd. --insecure turns all of that off,
-// for development only. The client takes --cert, --key and --ca.
+// for development only. The server watches the files of both pairs: a renewed one is used from
+// the next handshake, with no restart. The client takes --cert, --key and --ca, and accepts only
+// a server with a node's metadata service identity, in the trust domain of its own certificate.
 //
 // confirm records that node holds no replica of volume any more, as node's own IO or an
 // administrator (the certificate, in --trust-domain); --replicas-deleted asserts it. Its only
@@ -112,6 +114,10 @@ func serve(args []string) error {
 	storeKind := fs.String("store", "etcd", "etcd, or memory (development and tests: nothing is kept; revisions start at the clock)")
 	_ = fs.Parse(args)
 
+	// Ends the watches of the certificates too, so its deferred stop runs last.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	opts := service.Options{TTL: *ttl}
 	var serverOpts []grpc.ServerOption
 	etcdCfg := clientv3.Config{
@@ -127,14 +133,10 @@ func serve(args []string) error {
 		if *trustDomain == "" || *tokenKey == "" {
 			return fmt.Errorf("--trust-domain and --token-key are required (or --insecure)")
 		}
-		scfg, err := tlsFiles.ServerConfig()
-		if err != nil {
-			return fmt.Errorf("server TLS: %w", err)
-		}
-		if *storeKind == "etcd" {
-			if etcdCfg.TLS, err = etcdFiles.ClientConfig(); err != nil {
-				return fmt.Errorf("etcd TLS: %w", err)
-			}
+		var scfg *tls.Config
+		var err error
+		if scfg, etcdCfg.TLS, err = watchTLS(ctx, tlsFiles, etcdFiles, *storeKind == "etcd"); err != nil {
+			return err
 		}
 		if opts.TokenKey, err = loadEd25519(*tokenKey); err != nil {
 			return fmt.Errorf("token key: %w", err)
@@ -162,8 +164,6 @@ func serve(args []string) error {
 		return err
 	}
 	svc := service.New(store, opts)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	svc.StartCreateRecovery(ctx)
 	defer func() {
 		svc.StopCreateRecovery()
@@ -171,13 +171,39 @@ func serve(args []string) error {
 	}()
 	srv := grpc.NewServer(append(serverOpts, grpc.UnaryInterceptor(svc.Authorize))...)
 	metav1.RegisterMetadataServiceServer(srv, svc)
+	slog.Info("flaminio-meta serving", "listen", lis.Addr().String(), "etcd", *endpoints,
+		"tls", !*insecureMode, "trust_domain", *trustDomain)
+	return serveUntil(ctx, srv, lis)
+}
+
+// watchTLS is the configurations of the service's listener and, if withEtcd, of its etcd client,
+// each presenting its files' current pair until ctx ends.
+func watchTLS(ctx context.Context, serverFiles, etcdFiles pki.Files, withEtcd bool) (server, etcd *tls.Config, err error) {
+	pair, err := serverFiles.Watch(ctx, "meta")
+	if err != nil {
+		return nil, nil, fmt.Errorf("server TLS: %w", err)
+	}
+	if withEtcd {
+		etcdPair, err := etcdFiles.Watch(ctx, "etcd-client")
+		if err != nil {
+			return nil, nil, fmt.Errorf("etcd TLS: %w", err)
+		}
+		etcd = etcdPair.ClientConfig()
+	}
+	return pair.ServerConfig(), etcd, nil
+}
+
+// serveUntil serves on lis until ctx ends, which is a clean stop even before it has begun.
+func serveUntil(ctx context.Context, srv *grpc.Server, lis net.Listener) error {
 	go func() {
 		<-ctx.Done()
 		srv.GracefulStop()
 	}()
-	slog.Info("flaminio-meta serving", "listen", lis.Addr().String(), "etcd", *endpoints,
-		"tls", !*insecureMode, "trust_domain", *trustDomain)
-	return srv.Serve(lis)
+	err := srv.Serve(lis)
+	if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 func loadEd25519(path string) (ed25519.PrivateKey, error) {
@@ -455,12 +481,16 @@ func client(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	if files.Cert == "" && (files.Key != "" || files.CA != "") {
+		return errors.New("--key and --ca need --cert: without it the connection is plain text")
+	}
 	creds := insecure.NewCredentials()
 	if files.Cert != "" {
 		cfg, err := files.ClientConfig()
 		if err != nil {
 			return err
 		}
+		cfg.VerifyConnection = pki.VerifyMeta(files.TrustDomain())
 		creds = credentials.NewTLS(cfg)
 	}
 	conn, err := grpc.NewClient(*server, grpc.WithTransportCredentials(creds),

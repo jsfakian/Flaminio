@@ -970,6 +970,15 @@ then depose it, and whose data it adopts.
   by an internal CA held by the operator; cert-manager or SPIRE can be plugged in instead. A node
   bootstraps by presenting a projected, audience-bound ServiceAccount token, which the CA
   validates through TokenReview (the same model as kubelet TLS bootstrap).
+- **Rotation.** A renewer (the lab's script, later the operator's CA, cert-manager or SPIRE)
+  replaces a pair's two files. Every process watches its own and presents the new pair from its next
+  handshake on, without a restart ([ADR 0013](adr/0013-certificates-rotate-by-file-replacement.md)).
+  No TLS session is resumed, so every handshake checks the certificates in use then. A metadata
+  client accepts a server only with a node's `meta` identity.
+- **A process outside Kubernetes** has no ServiceAccount token (not built yet). An administrator
+  issues a node's first pairs by hand; the node renews by presenting its current, valid
+  certificate; a node down for longer than a certificate's life is issued by hand again; the CA
+  stops renewing a removed node.
 - **mTLS on every link:** control gRPC, metadata Raft, and replication. The data path uses
   **kTLS** (kernel TLS 1.3, offloadable to NICs) to keep the CPU cost low.
 - **Capability tokens.** A replica accepts I/O for a chunk only from a session whose token (signed

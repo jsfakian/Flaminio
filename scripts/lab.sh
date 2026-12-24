@@ -570,32 +570,68 @@ metactl() {
 ca_tool() {
     local bin="$LOCAL_STATE_DIR/bin/flaminio-ca"
     if [[ ! -x $bin || -n $(find "$REPO_ROOT/control/cmd/flaminio-ca" "$REPO_ROOT/pkg/pki" -newer "$bin" -name '*.go' 2>/dev/null) ]]; then
-        (cd "$REPO_ROOT" && go build -o "$bin" ./control/cmd/flaminio-ca)
+        (cd "$REPO_ROOT" && go build -o "$bin" ./control/cmd/flaminio-ca) || return
     fi
     "$bin" "$@"
 }
 
-# Issues identity NAME on VM: the VM makes the key and a CSR, CA_DIR signs it.
+# Issues identity NAME on VM: the VM makes a new key and a CSR, CA_DIR signs it, and the VM puts
+# both in place together. Nothing is restarted: the processes watch their files (ADR 0013).
 #   issue VM NAME CA_DIR SPIFFE_ID FLAGS...   (FLAGS: --server, --client, --ip ...)
 issue() {
-    local vm=$1 name=$2 ca=$3 id=$4 csr cert
+    local vm=$1 name=$2 ca=$3 id=$4 csr cert run life=(--days "$CERT_DAYS")
     shift 4
-    csr=$(run_on_member "$vm" "$SCRIPTS/guest/pki.sh" csr "$name") || return
-    cert=$(ca_tool sign "$ca" --id "$id" --days "$CERT_DAYS" "$@" <<<"$csr") || return
-    ENV_VARS="CERT=$(base64 <<<"$cert" | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" install "$name" || return
+    # This run's own files there, whatever other run renews the same name.
+    run=$(date +%s)$$
+    [[ -z $CERT_LIFE ]] || life=(--life "$CERT_LIFE")
+    csr=$(ENV_VARS="RUN=$run" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" csr "$name") || return
+    cert=$(ca_tool sign "$ca" --id "$id" "${life[@]}" "$@" <<<"$csr") || return
+    ENV_VARS="RUN=$run CERT=$(base64 <<<"$cert" | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" install "$name" || return
     log "$vm: $name.crt for $id"
 }
 
+# put_file VM NAME FILE: one of the files that are not a pair. The token key is among them: its
+# content goes on stdin, so the script, which has no secret, is in the command line instead: in single
+# quotes, for the login shell of a server may be any (printf %q writes newlines as only bash reads them).
 put_file() {
-    local vm=$1 name=$2 file=$3 mode=${4:-644}
-    ENV_VARS="MODE=$mode DATA=$(base64 <"$file" | tr -d '\n')" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" file "$name"
+    local vm=$1 name=$2 file=$3 script
+    script=$(cat "$SCRIPTS/guest/common.sh" "$SCRIPTS/guest/pki.sh" | sed "s/'/'\\\\''/g") || return
+    { base64 <"$file" && echo .end; } | member_ssh "$vm" "bash -c '$script' pki.sh file $(printf %q "$name")"
 }
 
-# pki init|issue: the lab's two CAs and token key (on this workstation), and every identity of
-# every VM. The workload CA signs identities (meta, io, admin); the etcd CA signs only etcd
-# members and the metadata service's etcd clients.
+# The identities of a VM or a physical node, a line each: NAME CA ID FLAGS... (CA: a directory of
+# .lab/pki). The workload CA (flaminio) signs identities; the etcd CA signs only etcd members and
+# the metadata service's etcd clients. Where each lands is scripts/guest/pki.sh's table.
+identities() {
+    local vm=$1 ip node="spiffe://$TRUST_DOMAIN/flaminio/node/$1"
+    ip=$(member_wg "$vm") || return
+    if ! is_phys "$vm"; then
+        echo "etcd etcd $node/etcd --server --client --ip $ip"
+        echo "meta-etcd etcd $node/meta --client"
+        echo "meta flaminio $node/meta --server --ip $ip"
+    fi
+    echo "io flaminio $node/io --server --client --ip $ip"
+    # The node's agent (the CSI node plugin, for now): it restarts the targets the metadata
+    # service places on its node.
+    [[ $vm == "$VM_W" ]] || echo "agent flaminio $node/agent --client"
+    # The lab administrator works from fl-a, and from fl-w when fl-a is cut off.
+    [[ $vm != "$VM_A" && $vm != "$VM_W" ]] || echo "admin flaminio spiffe://$TRUST_DOMAIN/flaminio/admin/lab --client"
+    # `csi deploy` issues it, not `pki issue`.
+    [[ $vm != "$VM_W" ]] || echo "csi-controller flaminio spiffe://$TRUST_DOMAIN/flaminio/admin/csi-controller --client"
+}
+
+# issue_identity VM NAME: issues NAME as its line of `identities VM` says.
+issue_identity() {
+    local line words
+    line=$(identities "$1" | grep -- "^$2 ") || die "$1 has no identity '$2'"
+    read -r -a words <<<"$line"
+    issue "$1" "$2" "$LOCAL_STATE_DIR/pki/${words[1]}" "${words[@]:2}"
+}
+
+# pki init|issue [VM]|renew [VM...]: the lab's two CAs and token key (on this workstation), every
+# identity of every VM, and the renewal of those with less than half their life left.
 cmd_pki() {
-    local dir="$LOCAL_STATE_DIR/pki" vm ip
+    local dir="$LOCAL_STATE_DIR/pki" vm name names
     case "${1:-}" in
         init)
             [[ -f $dir/flaminio/ca.crt ]] || ca_tool init "$dir/flaminio" "Flaminio lab workload CA"
@@ -606,27 +642,132 @@ cmd_pki() {
         issue)
             [[ -f $dir/flaminio/ca.crt ]] || cmd_pki init
             for vm in $(vms_of "${2:-cluster}"); do
-                ip=$(vmvar "$vm" WG)
                 put_file "$vm" ca.crt "$dir/flaminio/ca.crt"
                 put_file "$vm" etcd-ca.crt "$dir/etcd/ca.crt"
-                put_file "$vm" token.key "$dir/token.key" 600
+                put_file "$vm" token.key "$dir/token.key"
                 put_file "$vm" token.pub "$dir/token.key.pub"
-                issue "$vm" etcd "$dir/etcd" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/etcd" --server --client --ip "$ip"
-                issue "$vm" meta-etcd "$dir/etcd" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/meta" --client
-                issue "$vm" meta "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/meta" --server --ip "$ip"
-                issue "$vm" io "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/io" --server --client --ip "$ip"
-                # The node's agent (the CSI node plugin, for now): it restarts the targets
-                # the metadata service places on its node.
-                [[ $vm == "$VM_W" ]] || issue "$vm" agent "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/agent" --client
-            done
-            # The lab administrator works from fl-a, and from fl-w when fl-a is cut off.
-            for vm in $(vms_of "${2:-cluster}"); do
-                [[ $vm == "$VM_A" || $vm == "$VM_W" ]] || continue
-                issue "$vm" admin "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/admin/lab" --client
+                names=$(identities "$vm" | awk '$1 != "csi-controller" { print $1 }')
+                for name in $names; do issue_identity "$vm" "$name"; done
             done
             ;;
-        *) die "usage: pki init|issue [VM]" ;;
+        renew) pki_renew "${@:2}" ;;
+        *) die "usage: pki init | issue [VM] | renew [VM...]" ;;
     esac
+}
+
+# renew_names VM NAME...: issues each, whatever fails, and prints those it could not. 255 if the
+# connection was lost, which ends it, else 1 if one failed.
+renew_names() {
+    local vm=$1 name rc worst=0
+    shift
+    while (($# > 0)); do
+        name=$1 rc=0
+        # A subshell: a die ends this identity only.
+        (issue_identity "$vm" "$name" </dev/null) >&2 || rc=$?
+        if ((rc == 255)); then
+            echo "$@"
+            return 255
+        fi
+        ((rc == 0)) || { echo "$name"; worst=1; }
+        shift
+    done
+    return "$worst"
+}
+
+# renew_vm VM: renews what is due there. What the VM prints is data: a name is issued only for a
+# line that is exactly "NAME due", with NAME one of its identities. Prints the names not renewed;
+# 255 if the VM cannot be reached, PHYS_CHANGED as phys_checked, else 1 if something failed.
+renew_vm() {
+    local vm=$1 names name out rc=0 force=0 due=() missed=() left
+    [[ ${FORCE:-0} != 1 ]] || force=1
+    names=$(identities "$vm" | cut -d' ' -f1) || return
+    # shellcheck disable=SC2086 # one word per name
+    out=$(ENV_VARS="FORCE=$force" run_on_member "$vm" "$SCRIPTS/guest/pki.sh" due $names </dev/null) || rc=$?
+    if ((rc != 0)); then
+        echo "$names"
+        ((rc == 255)) || rc=1
+        return "$rc"
+    fi
+    for name in $names; do
+        if grep -qxF -- "$name due" <<<"$out"; then
+            due+=("$name")
+        elif ! grep -qxE -- "$name (fresh|absent)" <<<"$out"; then
+            warn "$vm: no answer about $name"
+            missed+=("$name") rc=1
+        fi
+    done
+    if ((${#due[@]} > 0)); then
+        local renew=(renew_names "$vm" "${due[@]}") r=0
+        # On a server, between two snapshots of its containers, as all that changes it.
+        ! is_phys "$vm" || renew=(phys_checked "$vm" "the renewal" "${renew[@]}")
+        left=$("${renew[@]}") || r=$?
+        # Stopped before it could say which: every name. A changed container is found after them.
+        ((r == 0 || r == PHYS_CHANGED)) || [[ -n $left ]] || left=${due[*]}
+        # shellcheck disable=SC2206 # one word per name
+        missed+=($left)
+        ((r == 0 || rc == 1)) || rc=$r
+        ((rc == 0 || rc == 255)) || rc=1
+        ((r != PHYS_CHANGED)) || rc=$r
+    fi
+    if [[ $vm == "$VM_W" ]] && ((rc != 255)) && ! grep -qxF "csi-controller absent" <<<"$out"; then
+        local r=0
+        (renew_controller_secret) >&2 || r=$?
+        if ((r == 255 && rc == 0)); then rc=255; elif ((r != 0)); then rc=1; fi
+        ((r == 0)) || missed+=("csi-controller(Secret)")
+    fi
+    ((${#missed[@]} == 0)) || echo "${missed[@]}"
+    return "$rc"
+}
+
+# renew_pass VM...: each in turn, whatever happens to the others.
+renew_pass() {
+    local vm rc left lost=0 bad=0 changed=0 report=()
+    for vm; do
+        rc=0
+        left=$(renew_vm "$vm") || rc=$?
+        left=${left//$'\n'/ }
+        case $rc in
+            0) log "$vm: every pair there has half its life left, or is renewed" ;;
+            255) lost=1 report+=("$vm: unreachable; not renewed: $left") ;;
+            "$PHYS_CHANGED") changed=1 report+=("$vm: the server's containers changed during the renewal, or cannot be listed (above): check them now; not renewed: ${left:-none}") ;;
+            *) bad=1 report+=("$vm: failed: $left") ;;
+        esac
+    done
+    for left in "${report[@]}"; do warn "$left"; done
+    ((changed == 0)) || return "$PHYS_CHANGED"
+    ((bad == 0)) || return 1
+    ((lost == 0)) || return 255
+}
+
+# pki renew [VM...] (default: every VM; a physical node only if it is named): one pass, or with
+# EVERY=<n>s|m|h|d a pass that often, until interrupted. FORCE=1 renews every pair that is there.
+# It restarts nothing. Exits 255 if only unreachable VMs were left out, 1 on any other failure. A
+# server whose containers changed ends it after that pass, also with EVERY: the next pass would take
+# the change for the state to keep.
+pki_renew() {
+    local dir="$LOCAL_STATE_DIR/pki" vms=() arg names name rc every=0
+    if [[ -n ${EVERY:-} ]]; then
+        [[ $EVERY =~ ^([1-9][0-9]{0,5})([smhd])$ ]] || die "EVERY must be a number of s, m, h or d (1h), not '$EVERY'"
+        every=${BASH_REMATCH[1]}
+        case ${BASH_REMATCH[2]} in m) every=$((every * 60)) ;; h) every=$((every * 3600)) ;; d) every=$((every * 86400)) ;; esac
+    fi
+    (($# > 0)) || set -- overlay
+    for arg; do
+        if is_phys "$arg"; then names=$arg; else names=$(vms_of "$arg") || return; fi
+        # Each once a pass: a server whose containers changed is not worked on again.
+        for name in $names; do [[ " ${vms[*]} " == *" $name "* ]] || vms+=("$name"); done
+    done
+    # It never makes a CA: the old one signed what the peers trust.
+    [[ -f $dir/flaminio/ca.crt && -f $dir/etcd/ca.crt ]] || die "no lab CAs in $dir (make pki-issue)"
+    while true; do
+        rc=0
+        (renew_pass "${vms[@]}") || rc=$?
+        ((rc != PHYS_CHANGED)) || die "the renewal ends here: check that server before you start it again"
+        ((every > 0)) || return "$rc"
+        ((rc == 0)) || warn "this renewal failed (exit $rc)"
+        log "next renewal in $EVERY"
+        sleep "$every"
+    done
 }
 
 # Whether NODE's IO has registered the store it opened. An unanswered request is not a yes: jq -e
@@ -1037,11 +1178,50 @@ kubectl_apply() {
     fi
 }
 
-# Create a generic secret from files already on this workstation (demo) or on fl-w (lab).
-kubectl_create_tls_secret() {
-    local name=$1 ns=$2 crt=$3 key=$4 ca=$5
-    kubectl_lab create secret generic -n "$ns" "$name" \
-        --from-file=tls.crt="$crt" --from-file=tls.key="$key" --from-file=ca.crt="$ca"
+# The CSI controller's pair, from fl-w's files into its Secret, made or replaced in one update. The
+# key goes from its file to the API server on fl-w itself (the demo's API server is not there: its
+# key passes through this workstation). Server-side: a client-side apply would copy the key into
+# the last-applied-configuration annotation, which `kubectl describe` prints.
+csi_controller_secret() {
+    local crt=/etc/flaminio/pki/csi-controller.crt key=/etc/flaminio/pki/csi-controller.key ca=/etc/flaminio/pki/ca.crt
+    local make apply="apply --server-side --force-conflicts -f -"
+    make="create secret generic -n flaminio-system flaminio-csi-controller-tls --dry-run=client -o yaml"
+    # Earlier versions left the key there.
+    rm -rf "${LOCAL_STATE_DIR:?}/demo/csi-tls" || return
+    if demo_active; then
+        # A subshell: its directory, which only this user can read, goes however it ends.
+        (
+            d=$(mktemp -d) || exit
+            trap 'rm -rf "${d:?}"' EXIT
+            trap 'exit 1' HUP INT TERM
+            vssh "$VM_W" "sudo cat $crt" >"$d/tls.crt" || exit
+            vssh "$VM_W" "sudo cat $key" >"$d/tls.key" || exit
+            vssh "$VM_W" "sudo cat $ca" >"$d/ca.crt" || exit
+            # shellcheck disable=SC2086 # fixed words
+            kubectl_lab $make --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" |
+                kubectl_lab $apply >/dev/null || exit
+        ) || return
+    else
+        vssh "$VM_W" "$KUBECTL_W $make --from-file=tls.crt=$crt --from-file=tls.key=$key --from-file=ca.crt=$ca |
+            $KUBECTL_W $apply" >/dev/null || return
+    fi
+    log "controller identity in Secret flaminio-system/flaminio-csi-controller-tls"
+}
+
+# For the renewal: the Secret, if there is one, holds the pair on fl-w.
+renew_controller_secret() {
+    local there here
+    if demo_active; then
+        warn "the demo's Secret flaminio-csi-controller-tls is left as it is: to renew it, delete it and run make csi-deploy"
+        return 0
+    fi
+    # No Kubernetes on fl-w (any more): no Secret.
+    here=$(vssh "$VM_W" "if sudo test -f /etc/kubernetes/admin.conf; then sudo base64 /etc/flaminio/pki/csi-controller.crt; else echo none; fi" </dev/null) || return
+    here=${here//[[:space:]]/}
+    [[ $here != none ]] || return 0
+    there=$(kubectl_w get secret -n flaminio-system flaminio-csi-controller-tls --ignore-not-found -o 'jsonpath={.data.tls\.crt}' </dev/null) || return
+    [[ -n $there && $there != "$here" ]] || return 0
+    csi_controller_secret </dev/null
 }
 
 # containerd's client on a node, for images imported without a registry (namespace k8s.io,
@@ -1194,28 +1374,13 @@ cmd_csi() {
             # Identities: each data node's agent (node plugin), and the controller's, made on
             # fl-w and kept in a Secret (Kubernetes encrypts Secrets at rest).
             for vm in $(vms_of all) $(phys_joined); do
-                member_ssh "$vm" "sudo test -f /etc/flaminio/pki/agent.crt" </dev/null ||
-                    issue "$vm" agent "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$vm/agent" --client
+                member_ssh "$vm" "sudo test -f /etc/flaminio/agent-pki/agent.crt" </dev/null ||
+                    issue_identity "$vm" agent
             done
             kubectl_apply <"$REPO_ROOT/deploy/csi/rbac.yaml" >/dev/null
             if ! kubectl_lab get secret -n flaminio-system flaminio-csi-controller-tls >/dev/null 2>&1; then
-                issue "$VM_W" csi-controller "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/admin/csi-controller" --client
-                if demo_active; then
-                    mkdir -p "$LOCAL_STATE_DIR/demo/csi-tls"
-                    vssh "$VM_W" "sudo cat /etc/flaminio/pki/csi-controller.crt" >"$LOCAL_STATE_DIR/demo/csi-tls/tls.crt"
-                    vssh "$VM_W" "sudo cat /etc/flaminio/pki/csi-controller.key" >"$LOCAL_STATE_DIR/demo/csi-tls/tls.key"
-                    vssh "$VM_W" "sudo cat /etc/flaminio/pki/ca.crt" >"$LOCAL_STATE_DIR/demo/csi-tls/ca.crt"
-                    kubectl_create_tls_secret flaminio-csi-controller-tls flaminio-system \
-                        "$LOCAL_STATE_DIR/demo/csi-tls/tls.crt" \
-                        "$LOCAL_STATE_DIR/demo/csi-tls/tls.key" \
-                        "$LOCAL_STATE_DIR/demo/csi-tls/ca.crt" >/dev/null
-                else
-                    kubectl_create_tls_secret flaminio-csi-controller-tls flaminio-system \
-                        /etc/flaminio/pki/csi-controller.crt \
-                        /etc/flaminio/pki/csi-controller.key \
-                        /etc/flaminio/pki/ca.crt >/dev/null
-                fi
-                log "controller identity in Secret flaminio-system/flaminio-csi-controller-tls"
+                issue_identity "$VM_W" csi-controller
+                csi_controller_secret
             fi
             # The image goes straight into each node's containerd: no registry. Controllers run
             # on the witness (fl-w or the Mac demo CP); the node plugin on the data VMs.
@@ -1656,8 +1821,8 @@ phys_pki() {
     [[ -f $dir/flaminio/ca.crt && -f $dir/token.key.pub ]] || die "no lab CA or token key in $dir (make pki-issue)"
     put_file "$p" ca.crt "$dir/flaminio/ca.crt"
     put_file "$p" token.pub "$dir/token.key.pub"
-    issue "$p" io "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$p/io" --server --client --ip "$(physvar "$p" WG)"
-    issue "$p" agent "$dir/flaminio" "spiffe://$TRUST_DOMAIN/flaminio/node/$p/agent" --client
+    issue_identity "$p" io
+    issue_identity "$p" agent
 }
 
 # kubeadm join of NODE, as k8s up joins a VM: a bootstrap token made on fl-w, passed over stdin
@@ -3332,7 +3497,9 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   bench-reads  VOL against the raw disk where its data is: MODE=zero-copy|verify, NODE, REPS, RUNTIME, QUEUES, NUMJOBS
   bench-pod    reads from a pod with a Flaminio volume (NODE=fl-b, RUNTIME=30), against the raw disk
   partition    $VM_A (the target) cut off the overlay; $VM_B takes over; no stale reads, no lost writes
-  pki ACTION [VM]  identities: init (CAs and token key, here) | issue (keys made in the VMs)
+  pki ACTION [VM]  identities: init (CAs and token key, here) | issue (new keys, made in the VMs) |
+               renew [VM...] (the pairs with less than half their life left; default: every VM; FORCE=1 all;
+               EVERY=1h again and again; CERT_LIFE=24h their life; restarts nothing)
   ssh|console  interactive shell or serial console (default: a)
   exec VM CMD  run a command in a VM
 USAGE

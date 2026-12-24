@@ -31,12 +31,16 @@ type Meta struct {
 	preferred atomic.Int32
 }
 
-// DialMeta connects (lazily) to the given instances over mutual TLS, as the identity in files.
-func DialMeta(endpoints []string, files pki.Files) (*Meta, error) {
-	cfg, err := files.ClientConfig()
+// DialMeta connects (lazily) to the given instances over mutual TLS, as the identity in files,
+// which it watches for a renewed certificate until ctx ends. A server must have a metadata
+// service's identity in the same trust domain.
+func DialMeta(ctx context.Context, endpoints []string, files pki.Files) (*Meta, error) {
+	pair, err := files.Watch(ctx, "csi")
 	if err != nil {
 		return nil, err
 	}
+	cfg := pair.ClientConfig()
+	cfg.VerifyConnection = pki.VerifyMeta(pair.TrustDomain())
 	return dialMeta(endpoints, grpc.WithTransportCredentials(credentials.NewTLS(cfg)))
 }
 

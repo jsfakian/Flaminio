@@ -341,7 +341,9 @@ phys_guarded() {
 
 # phys_checked NODE WHAT CMD...: one command whose status matters, between two snapshots of NODE's
 # containers, as phys_guarded; also in a condition, for it does not rely on errexit. CMD's output
-# and status; dies when the guard refuses, or a container changed.
+# and status; dies when the guard refuses. When a container changed, or it cannot tell, it says so and
+# exits PHYS_CHANGED: who repeats it by itself would take the change for the state to keep.
+PHYS_CHANGED=90
 phys_checked() {
     local p=$1 what=$2 before after rc=0 d="$LOCAL_STATE_DIR/phys/$1"
     shift 2
@@ -352,11 +354,13 @@ phys_checked() {
     "$@" || rc=$?
     # Never 255, even if the connection went: a campaign resumes on 255 by itself, and its next
     # snapshot would take a restarted container for the state to keep.
-    after=$(phys_snapshot "$p") ||
-        die "$p: cannot list its Docker containers after $what (exit $rc; 255: the connection was lost): check them now, then run the command again"
+    after=$(phys_snapshot "$p") || {
+        (die "$p: cannot list its Docker containers after $what (exit $rc; 255: the connection was lost): check them now, then run the command again") || exit "$PHYS_CHANGED"
+    }
     printf '%s after %s\n%s\n' "$(date -u +%FT%TZ)" "$what" "$after" >>"$d/docker.log"
-    phys_guard_check "$before" "$after" >&2 ||
-        die "$p: a Docker container that ran before $what stopped or restarted (above): stopped here; check the server's services now ($d/docker.log)"
+    phys_guard_check "$before" "$after" >&2 || {
+        (die "$p: a Docker container that ran before $what stopped or restarted (above): stopped here; check the server's services now ($d/docker.log)") || exit "$PHYS_CHANGED"
+    }
     return "$rc"
 }
 

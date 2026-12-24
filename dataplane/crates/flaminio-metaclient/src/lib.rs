@@ -15,21 +15,31 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flaminio_net::tls::peer_identity;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tonic::codegen::http::Uri;
 use tonic::codegen::http::uri::PathAndQuery;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::codegen::{BoxFuture, Service, StdError};
+use tonic::transport::{Channel, Endpoint};
 
 /// Where the metadata service is, and how to authenticate to it.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// `ip:port` of each instance.
     pub endpoints: Vec<String>,
-    /// PEM certificate and key of this node's data plane, and the CA bundle.
-    pub cert_pem: String,
-    pub key_pem: String,
-    pub ca_pem: String,
+    /// Presents the certificate of this node's data plane, verifies the server against the CA
+    /// bundle, and offers ALPN `h2`.
+    pub tls: Arc<ClientConfig>,
+    /// The server must be some node's metadata service (`.../node/<n>/meta`) in it.
+    pub trust_domain: String,
     /// Deadline of one call on one endpoint.
     pub timeout: Duration,
 }
@@ -258,6 +268,58 @@ impl Drop for MetaClient {
     }
 }
 
+/// Opens the connections to one endpoint. tonic's own TLS fixes the client certificate at start
+/// and checks no identity of the server.
+#[derive(Clone)]
+struct Connector {
+    address: String,
+    name: ServerName<'static>,
+    tls: tokio_rustls::TlsConnector,
+    trust_domain: String,
+    timeout: Duration,
+}
+
+impl Connector {
+    /// TCP, the TLS handshake, and the check that the server is the metadata service.
+    async fn connect(&self) -> Result<TlsStream<TcpStream>, StdError> {
+        let tcp = TcpStream::connect(&self.address).await?;
+        tcp.set_nodelay(true)?;
+        let tls = self.tls.connect(self.name.clone(), tcp).await?;
+        let session = tls.get_ref().1;
+        if session.alpn_protocol() != Some(b"h2") {
+            return Err("the server did not negotiate HTTP/2".into());
+        }
+        let id = peer_identity(session.peer_certificates(), &self.trust_domain)?;
+        if id.node_with("meta").is_none() {
+            return Err(format!("{id} is not the metadata service").into());
+        }
+        Ok(tls)
+    }
+}
+
+impl Service<Uri> for Connector {
+    type Response = TokioIo<TlsStream<TcpStream>>;
+    type Error = StdError;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Uri) -> Self::Future {
+        let c = self.clone();
+        Box::pin(async move {
+            // Bounded here, not by `Endpoint::connect_timeout`: around a connector of ours that
+            // one fails a call with `Unknown`, which does not go on to the next endpoint. An
+            // error from here is `Unavailable`.
+            match tokio::time::timeout(c.timeout, c.connect()).await {
+                Ok(r) => r.map(TokioIo::new),
+                Err(_) => Err(format!("no connection within {:?}", c.timeout).into()),
+            }
+        })
+    }
+}
+
 const SERVICE: &str = "/flaminio.meta.v1.MetadataService/";
 
 impl MetaClient {
@@ -280,18 +342,22 @@ impl MetaClient {
         if cfg.endpoints.is_empty() {
             return Err(ClientError::NoEndpoints);
         }
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&cfg.ca_pem))
-            .identity(Identity::from_pem(&cfg.cert_pem, &cfg.key_pem));
         let mut endpoints = Vec::new();
         for e in &cfg.endpoints {
             let host = e.rsplit_once(':').map_or(e.as_str(), |(h, _)| h);
+            let host = host.trim_matches(['[', ']']); // of an IPv6 address
+            let bad = |why: String| ClientError::Endpoint(e.clone(), why);
             let ep = Endpoint::from_shared(format!("https://{e}"))
-                .and_then(|ep| ep.tls_config(tls.clone().domain_name(host)))
-                .map_err(|err| ClientError::Endpoint(e.clone(), err.to_string()))?
-                .timeout(cfg.timeout)
-                .connect_timeout(cfg.timeout);
-            endpoints.push(ep);
+                .map_err(|err| bad(err.to_string()))?
+                .timeout(cfg.timeout);
+            let connector = Connector {
+                address: e.clone(),
+                name: ServerName::try_from(host.to_string()).map_err(|err| bad(err.to_string()))?,
+                tls: cfg.tls.clone().into(),
+                trust_domain: cfg.trust_domain.clone(),
+                timeout: cfg.timeout,
+            };
+            endpoints.push((ep, connector));
         }
         let endpoints = Arc::new(endpoints);
         let control = Arc::new(ClassQueue::new(CONTROL_QUEUE));
@@ -323,7 +389,10 @@ impl MetaClient {
                         // Lazy connections belong to this worker's runtime, as the
                         // original single worker created them on its own runtime.
                         let chans: Vec<Channel> = rt.block_on(async {
-                            endpoints.iter().map(|e| e.connect_lazy()).collect()
+                            endpoints
+                                .iter()
+                                .map(|(e, c)| e.connect_with_connector_lazy(c.clone()))
+                                .collect()
                         });
                         loop {
                             loop {

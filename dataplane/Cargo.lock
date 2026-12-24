@@ -618,6 +618,7 @@ dependencies = [
  "io-uring",
  "libc",
  "libublk",
+ "rcgen",
  "ring",
  "serde",
  "serde_json",
@@ -628,14 +629,16 @@ dependencies = [
 name = "flaminio-metaclient"
 version = "0.1.0"
 dependencies = [
+ "flaminio-net",
  "flaminio-repl",
  "http",
+ "hyper-util",
  "prost",
  "rcgen",
  "ring",
- "rustls",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-prost",

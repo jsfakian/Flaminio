@@ -134,12 +134,12 @@ func newUblkRoot(t *testing.T, pods ...string) *ublkRoot {
 	store := rootWritableLoop(t, dir, "store", 1<<30)
 	r.startDaemon(dir, pkiDir, store.path, metaAddr)
 
-	agent, err := DialMeta([]string{metaAddr}, files["agent"])
+	agent, err := DialMeta(t.Context(), []string{metaAddr}, files["agent"])
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(agent.Close)
-	admin, err := DialMeta([]string{metaAddr}, files["admin"])
+	admin, err := DialMeta(t.Context(), []string{metaAddr}, files["admin"])
 	if err != nil {
 		t.Fatal(err)
 	}

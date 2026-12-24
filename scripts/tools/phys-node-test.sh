@@ -644,6 +644,8 @@ uninstall_case() {
     mkdir -p "$S/root/etc/kubernetes" "$S/root/var/lib/kubelet" "$S/root/etc/wireguard" "$S/root/var/lib/flaminio-lab"
     mkdir -p "$S/root/etc/cni/net.d" "$S/root/var/lib/cni/networks/cbr0" "$S/root/var/lib/cni/networks/other" "$S/root/var/lib/cni/results"
     mkdir -p "$S/root/opt/flaminio-k8s/bin" "$S/root/etc/flaminio-containerd" "$S/root/var/lib/flaminio-containerd/x"
+    mkdir -p "$S/root/etc/flaminio/pki" "$S/root/etc/flaminio/agent-pki"
+    : >"$S/root/etc/flaminio/.pki.lock"
     : >"$S/root/etc/cni/net.d/10-flannel.conflist"
     : >"$S/root/etc/cni/net.d/20-other.conflist"
     : >"$S/root/var/lib/cni/results/cbr0-abc-eth0"
@@ -677,6 +679,7 @@ grep -qE '^sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get pur
     ! -e $S/root/var/lib/cni/results/cbr0-abc-eth0 && -e $S/root/var/lib/cni/results/other-abc-eth0 ]] ||
     fail "the uninstall: /var/lib/cni not flannel's state alone"
 [[ ! -e $S/root/opt/flaminio-k8s && ! -e $S/root/var/lib/flaminio-containerd ]] || fail "the uninstall: the separate containerd stays"
+[[ ! -e $S/root/etc/flaminio ]] || fail "the uninstall: left in /etc/flaminio: $(ls -A "$S/root/etc/flaminio")"
 # Every recursive removal stays on its file system.
 grep -E '^rm -[a-z]*r' "$S/calls" | grep -v -- '--one-file-system' && fail "the uninstall: a recursive rm without --one-file-system (above)"
 # iptables: Kubernetes' and flannel's rules and chains only, waiting for the xtables lock.
@@ -1115,7 +1118,7 @@ labrun() {
         export LOCAL_STATE_DIR=$w/state
         # shellcheck source=../lib.sh
         source "$here/lib.sh"
-        for f in $(sed -n 's/^\(phys_[a-z_]*\)() {.*/\1/p' "$SCRIPTS/lab.sh") valid_id sha256; do
+        for f in $(sed -n 's/^\(phys_[a-z_]*\)() {.*/\1/p' "$SCRIPTS/lab.sh") valid_id sha256 identities issue_identity; do
             # shellcheck source=/dev/null
             source <(awk -v f="$f() {" '
                 index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
@@ -1177,7 +1180,7 @@ labrun() {
         cmd_mesh() { record "cmd_mesh $*"; }
         cmd_k8s() { record "cmd_k8s $*"; }
         put_file() { record "put_file $1 $2"; }
-        issue() { record "issue $1 $2"; }
+        issue() { record "issue $1 $2 ${*:4}"; }
         node_env() { echo "FORMAT=${FORMAT:-}"; }
         git() { record "git $*"; }
         tar() { cat >/dev/null; }

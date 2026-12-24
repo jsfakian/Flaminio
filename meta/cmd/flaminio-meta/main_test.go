@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/url"
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -78,9 +81,14 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T) *fixture {
+	return newFixtureAs(t, pki.NodeID(td, "fl-w", "meta"))
+}
+
+// newFixtureAs is newFixture, with another identity for the server.
+func newFixtureAs(t *testing.T, serverID string) *fixture {
 	store := kv.NewMem(nil)
 	activate(t, store)
-	f := serveFixture(t, store)
+	f := serveFixtureAs(t, store, serverID)
 	// Every node heartbeats before any create; fl-s is registered and stopped.
 	ctx := context.Background()
 	for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d", "fl-s"} {
@@ -110,13 +118,17 @@ func activate(t *testing.T, store kv.KV) {
 
 // serveFixture serves store, whatever its identity mode, with no nodes.
 func serveFixture(t *testing.T, store kv.KV) *fixture {
+	return serveFixtureAs(t, store, pki.NodeID(td, "fl-w", "meta"))
+}
+
+func serveFixtureAs(t *testing.T, store kv.KV, serverID string) *fixture {
 	t.Helper()
 	var err error
 	f := &fixture{t: t, dir: t.TempDir(), store: store, calls: map[string]int{}}
 	if f.ca, err = pki.NewCA("test", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	scfg, err := writeIdentity(t, f.ca, f.dir, "server", pki.NodeID(td, "fl-w", "meta"), pki.Server).ServerConfig()
+	scfg, err := writeIdentity(t, f.ca, f.dir, "server", serverID, pki.Server).ServerConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,6 +642,121 @@ func TestUnholdAndMaintain(t *testing.T) {
 		}
 		if !strings.Contains(usage, "|"+command+"|") {
 			t.Fatalf("the usage text does not name %s", command)
+		}
+	}
+}
+
+// S15 of docs/issues/16: a node's data plane, at the right address and signed by the same CA,
+// does not pass for the metadata service.
+func TestClientChecksMeta(t *testing.T) {
+	io := pki.NodeID(td, "fl-w", "io")
+	f := newFixtureAs(t, io)
+	_, _, err := f.run(f.as("ops", pki.AdminID(td, "ops")), "nodes")
+	if err == nil || !strings.Contains(err.Error(), io+" is not the metadata service") {
+		t.Fatalf("a data plane as the server: %v", err)
+	}
+	if n := f.total(); n != 0 {
+		t.Fatalf("%d calls reached a server that is not the metadata service", n)
+	}
+	f = newFixture(t)
+	if out, _, err := f.run(f.as("ops", pki.AdminID(td, "ops")), "nodes"); err != nil || !strings.Contains(out, "fl-a") {
+		t.Fatalf("the metadata service: %q %v", out, err)
+	}
+}
+
+// TestServeAcrossRenewal: what serve gives its listener and its etcd client presents the pairs
+// renewed since (docs/issues/16 S1). The bubble's clock passes the watchers' interval.
+func TestServeAcrossRenewal(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ca, err := pki.NewCA("test", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issue := func(name string, usage pki.Usage) pki.Files {
+			return writeIdentity(t, ca, dir, name, pki.NodeID(td, "fl-w", name), usage)
+		}
+		serial := func(f pki.Files) string {
+			pair, err := tls.LoadX509KeyPair(f.Cert, f.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pair.Leaf.SerialNumber.String()
+		}
+		metaFiles, etcdFiles := issue("meta", pki.Server), issue("meta-etcd", pki.Client)
+		peerServer, err := issue("etcd", pki.Server).ServerConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerClient, err := issue("io", pki.Client).ClientConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerClient.ServerName = "127.0.0.1"
+		server, etcd, err := watchTLS(t.Context(), metaFiles, etcdFiles, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		etcd.ServerName = "127.0.0.1"
+		// shown is the serials that a server and a client show each other.
+		shown := func(server, client *tls.Config) (srv, cli string) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			s, c := tls.Server(a, server), tls.Client(b, client)
+			done := make(chan error, 1)
+			go func() { done <- s.Handshake() }()
+			if err := errors.Join(c.Handshake(), <-done); err != nil {
+				t.Fatal(err)
+			}
+			return c.ConnectionState().PeerCertificates[0].SerialNumber.String(), s.ConnectionState().PeerCertificates[0].SerialNumber.String()
+		}
+		check := func(when string) {
+			t.Helper()
+			if got, _ := shown(server, peerClient); got != serial(metaFiles) {
+				t.Fatalf("%s: the listener shows %s, not %s", when, got, serial(metaFiles))
+			}
+			if _, got := shown(peerServer, etcd); got != serial(etcdFiles) {
+				t.Fatalf("%s: the etcd client shows %s, not %s", when, got, serial(etcdFiles))
+			}
+		}
+		check("at the start")
+		issue("meta", pki.Server)
+		issue("meta-etcd", pki.Client)
+		time.Sleep(pki.ReloadInterval)
+		synctest.Wait()
+		check("renewed")
+	})
+}
+
+// A stop that arrives before the server serves is a clean one; a server that stops for another
+// reason is an error.
+func TestStopBeforeServing(t *testing.T) {
+	for _, asked := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := grpc.NewServer()
+		srv.Stop()
+		if asked {
+			cancel()
+		}
+		if err := serveUntil(ctx, srv, lis); (err == nil) != asked {
+			t.Fatalf("asked to stop %v: %v", asked, err)
+		}
+	}
+}
+
+// Half a TLS configuration is refused, not answered with a plain-text connection.
+func TestClientNeedsItsCertificate(t *testing.T) {
+	for _, flag := range []string{"--ca", "--key"} {
+		var out bytes.Buffer
+		err := client([]string{"--server", "127.0.0.1:1", flag, "x", "nodes"}, &out, &out)
+		if err == nil || !strings.Contains(err.Error(), "need --cert") {
+			t.Fatalf("%s alone: %v", flag, err)
 		}
 	}
 }

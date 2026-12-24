@@ -82,14 +82,17 @@ func run(args []string) error {
 	if *metaAddrs == "" || files.Cert == "" || files.Key == "" || files.CA == "" {
 		return fmt.Errorf("--meta, --cert, --key and --ca are required")
 	}
-	meta, err := csi.DialMeta(strings.Split(*metaAddrs, ","), files)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	meta, err := csi.DialMeta(ctx, strings.Split(*metaAddrs, ","), files)
 	if err != nil {
 		return err
 	}
-	defer meta.Close()
+	defer func() {
+		stop() // what uses meta ends first
+		meta.Close()
+	}()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	switch mode {
 	case "controller":
 		return csi.Serve(ctx, *endpoint, csi.Identity{Controller: true}, &csi.Controller{Meta: meta}, nil)

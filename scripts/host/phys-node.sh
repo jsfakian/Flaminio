@@ -891,8 +891,8 @@ uninstall() {
     disk_remove
     # The data plane: its binary, its state (the store is gone), its identities and the clock
     # contract.
-    sudo rm -rf --one-file-system "$io_dir" "$R/var/lib/flaminio" "$R/etc/flaminio/pki"
-    sudo rm -f "$contract"
+    sudo rm -rf --one-file-system "$io_dir" "$R/var/lib/flaminio" "$R/etc/flaminio/pki" "$R/etc/flaminio/agent-pki"
+    sudo rm -f "$contract" "$R/etc/flaminio/.pki.lock"
     sudo rmdir "$R/etc/flaminio" 2>/dev/null || true
     sudo rm -f "$state/k8s"
     sudo rmdir "$state" 2>/dev/null || true

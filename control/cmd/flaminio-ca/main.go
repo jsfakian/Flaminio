@@ -2,8 +2,9 @@
 // development and the test lab. In a cluster the operator holds the CA (ARCHITECTURE §15.2).
 //
 //	flaminio-ca init <dir> <name>                     create <dir>/ca.crt and <dir>/ca.key
-//	flaminio-ca sign <dir> --id <spiffe-id> [--ip a,b] [--dns a,b] [--days n] [--server] [--client]
+//	flaminio-ca sign <dir> --id <spiffe-id> [--ip a,b] [--dns a,b] [--days n | --life 24h] [--server] [--client]
 //	                                                  sign the CSR on stdin; certificate on stdout
+//	                                                  (default 30 days; --life is 10m or more)
 //	flaminio-ca token-key <path>                      create an Ed25519 token-signing key and <path>.pub
 //
 // Private keys of the identities never pass through here: only certificate requests do.
@@ -27,8 +28,12 @@ import (
 	"github.com/flaminio/flaminio/pkg/pki"
 )
 
+// minLife is the shortest --life. NotBefore is 5 minutes back, so a certificate with a life of 5
+// minutes or less would be past half of its span, and due for renewal, as soon as it is issued.
+const minLife = 10 * time.Minute
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "flaminio-ca:", err)
 		os.Exit(1)
 	}
@@ -47,7 +52,7 @@ func writeNew(path string, b []byte, mode os.FileMode) error {
 	return f.Close()
 }
 
-func run(args []string) error {
+func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: flaminio-ca init|sign|token-key [args]")
 	}
@@ -83,10 +88,23 @@ func run(args []string) error {
 		ips := fs.String("ip", "", "comma-separated IP SANs")
 		dns := fs.String("dns", "", "comma-separated DNS SANs")
 		days := fs.Int("days", 30, "validity in days")
+		life := fs.Duration("life", 0, "validity as a duration, at least 10m, instead of --days")
 		server := fs.Bool("server", false, "server authentication")
 		client := fs.Bool("client", false, "client authentication")
 		if err := fs.Parse(args[2:]); err != nil {
 			return err
+		}
+		validity := time.Duration(*days) * 24 * time.Hour
+		given := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+		if given["life"] {
+			if given["days"] {
+				return errors.New("--life and --days exclude each other")
+			}
+			if *life < minLife {
+				return fmt.Errorf("--life %s: at least %s", *life, minLife)
+			}
+			validity = *life
 		}
 		if _, err := pki.ParseID(*id); err != nil {
 			return err
@@ -95,7 +113,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		r := pki.Request{ID: *id, Validity: time.Duration(*days) * 24 * time.Hour}
+		r := pki.Request{ID: *id, Validity: validity}
 		if *server {
 			r.Usage |= pki.Server
 		}
@@ -117,7 +135,7 @@ func run(args []string) error {
 				r.DNSNames = append(r.DNSNames, s)
 			}
 		}
-		csr, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+		csr, err := io.ReadAll(io.LimitReader(stdin, 64<<10))
 		if err != nil {
 			return err
 		}
@@ -125,7 +143,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		_, err = os.Stdout.Write(cert)
+		_, err = stdout.Write(cert)
 		return err
 
 	case "token-key":

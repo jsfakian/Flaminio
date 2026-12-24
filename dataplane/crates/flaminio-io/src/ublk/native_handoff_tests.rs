@@ -113,9 +113,8 @@ fn make_engine(
     let meta = MetaClient::spawn_guarded(
         Config {
             endpoints: vec![read("addr").trim().into()],
-            cert_pem: read(&format!("{node}.crt")),
-            key_pem: read(&format!("{node}.key")),
-            ca_pem: read("ca.crt"),
+            tls: files.pair().unwrap().client_config(&[b"h2"]).unwrap(),
+            trust_domain: "lab".into(),
             timeout: Duration::from_millis(500),
         },
         move |id, answer| {
@@ -1505,9 +1504,12 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
                     read("addr").trim().into(),
                     spare.local_addr().unwrap().to_string(),
                 ],
-                cert_pem: read("fl-a.crt"),
-                key_pem: read("fl-a.key"),
-                ca_pem: read("ca.crt"),
+                tls: files("fl-a")
+                    .pair()
+                    .unwrap()
+                    .client_config(&[b"h2"])
+                    .unwrap(),
+                trust_domain: "lab".into(),
                 timeout: Duration::from_millis(500),
             },
             move |id, answer| {

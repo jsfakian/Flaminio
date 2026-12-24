@@ -396,10 +396,19 @@ fn valid_move(ch: &pb::ChunkMeta, c: &pb::IsrChange) -> bool {
 }
 
 fn identities(dir: &Path) -> BTreeMap<&'static str, Files> {
+    issue(dir, &test_ca(dir))
+}
+
+fn test_ca(dir: &Path) -> (CertificateParams, KeyPair) {
     let mut ca = CertificateParams::new(vec![]).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
     std::fs::write(dir.join("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+    (ca, ca_key)
+}
+
+/// A new pair for each node, in its files.
+fn issue(dir: &Path, (ca, ca_key): &(CertificateParams, KeyPair)) -> BTreeMap<&'static str, Files> {
     ["fl-a", "fl-b", "fl-c"]
         .into_iter()
         .map(|name| {
@@ -417,9 +426,7 @@ fn identities(dir: &Path) -> BTreeMap<&'static str, Files> {
                 ExtendedKeyUsagePurpose::ClientAuth,
             ];
             let key = KeyPair::generate().unwrap();
-            let cert = p
-                .signed_by(&key, &Issuer::from_params(&ca, &ca_key))
-                .unwrap();
+            let cert = p.signed_by(&key, &Issuer::from_params(ca, ca_key)).unwrap();
             std::fs::write(dir.join(format!("{name}.crt")), cert.pem()).unwrap();
             std::fs::write(dir.join(format!("{name}.key")), key.serialize_pem()).unwrap();
             (
@@ -5163,4 +5170,134 @@ fn overlapping_queue_history_is_per_block_linearizable() {
     }
     drop((a, b));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A session opened before a renewal of both nodes goes on; the ones opened after it present the
+/// new certificates, each way.
+#[test]
+fn a_session_outlives_a_renewal() {
+    use flaminio_net::frame::{ALPN_V4, Frame};
+    use flaminio_net::session;
+    use futures_rustls::{TlsAcceptor, TlsConnector, rustls::pki_types::CertificateDer};
+    use smol::Async;
+    use std::net::TcpStream;
+
+    let dir = std::env::temp_dir().join(format!("flaminio-renewal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = test_ca(&dir);
+    let ids = issue(&dir, &ca);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[86; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let pairs = ["fl-a", "fl-b"].map(|node| ids[node].pair().unwrap());
+    let [a, b] = &pairs;
+    let spawn = |node: &str, pair: &Arc<flaminio_net::tls::Pair>, clock, listener| {
+        let (tx, events) = mpsc::channel();
+        let net = net::spawn(
+            NetConfig {
+                clock,
+                trust_domain: TD.into(),
+                local_node: node.into(),
+                opened_store: [1; 16],
+                store_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                server: Some(ServerSide {
+                    listener,
+                    tls: pair.server_config(&[ALPN_V4]).unwrap(),
+                    token_key: key.clone(),
+                }),
+                client: Some(pair.client_config(&[ALPN_V4]).unwrap()),
+            },
+            Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        );
+        (net.unwrap(), events)
+    };
+    let listen = || TcpListener::bind((LOCALHOST, 0)).unwrap();
+    let listener = listen();
+    let addr = listener.local_addr().unwrap();
+    let clock_a = clock();
+    let (_net_b, events) = spawn("fl-b", b, clock(), listener);
+    let (net_a, _events_a) = spawn("fl-a", a, clock_a.clone(), listen());
+
+    // fl-b's data plane, as a peer that connects sees it: its certificate and an open session.
+    let connector = TlsConnector::from(a.client_config(&[ALPN_V4]).unwrap());
+    let open = |volume: &str| {
+        let token = identity_token(&signer, volume, 4);
+        let hello = identity_hello(volume, token, [1; 16]);
+        let conn = smol::block_on(async {
+            let io = Async::<TcpStream>::connect(addr).await.unwrap();
+            session::connect_identity(io, &connector, LOCALHOST, TD, "fl-b", &hello, || true)
+                .await
+                .unwrap()
+        });
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            net::NetEvent::Opened { replies, .. } => (conn, replies),
+            _ => panic!("the session of {volume} was not opened"),
+        }
+    };
+    // fl-a's data plane, as a peer it connects to sees it: its certificate.
+    let fake = listen();
+    let fake_addr = fake.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(b.server_config(&[ALPN_V4]).unwrap());
+    let presented_by_a = |key: u64| -> CertificateDer<'static> {
+        net_a.send(net::NetCommand::Connect {
+            generation: clock_a.admit(clock_a.observer().sample().unwrap()).unwrap(),
+            key,
+            addr: fake_addr,
+            node: "fl-b".into(),
+            hello: Box::new(identity_hello("out", vec![], [1; 16])),
+        });
+        let (io, _) = fake.accept().unwrap();
+        let tls = smol::block_on(acceptor.accept(Async::new(io).unwrap())).unwrap();
+        tls.get_ref().1.peer_certificates().unwrap()[0].clone()
+    };
+    let read = |node: &str| {
+        use futures_rustls::rustls::pki_types::pem::PemObject;
+        CertificateDer::from_pem_file(&ids[node].cert).unwrap()
+    };
+
+    let (mut old, replies) = open("before");
+    let (first_a, first_b) = (read("fl-a"), read("fl-b"));
+    assert!(presented_by_a(1) == first_a);
+
+    issue(&dir, &ca);
+    for pair in &pairs {
+        let events = pair.reload(std::time::SystemTime::now());
+        assert!(
+            matches!(events.as_slice(), [flaminio_net::tls::Event::PickedUp(_)]),
+            "{events:?}"
+        );
+    }
+
+    // The open session goes on, both ways, and was not closed.
+    replies
+        .try_send(flaminio_node::replica::Reply::Send(Frame::FencedIdentity {
+            req: 1,
+            actual_device_uuid: [1; 16],
+            actual_store_generation: 1,
+            epoch: 4,
+            session: 1,
+            uncertain: vec![],
+        }))
+        .unwrap();
+    smol::block_on(async {
+        assert!(matches!(
+            old.recv().await.unwrap(),
+            Frame::FencedIdentity { .. }
+        ));
+        old.send(&Frame::Heartbeat { req: 2 }).await.unwrap();
+    });
+    match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+        net::NetEvent::Request { frame, .. } => assert_eq!(frame, Frame::Heartbeat { req: 2 }),
+        _ => panic!("the session did not go on"),
+    }
+
+    let (new, _replies) = open("after");
+    let tls = new.into_inner();
+    let presented_by_b = &tls.get_ref().1.peer_certificates().unwrap()[0];
+    assert!(*presented_by_b == read("fl-b") && *presented_by_b != first_b);
+    let renewed = presented_by_a(2);
+    assert!(renewed == read("fl-a") && renewed != first_a);
+    drop(replies);
+    let _ = std::fs::remove_dir_all(dir);
 }

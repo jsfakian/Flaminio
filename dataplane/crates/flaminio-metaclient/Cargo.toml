@@ -9,10 +9,13 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+flaminio-net = { path = "../flaminio-net" }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 prost = "0.14.4"
-tonic = { version = "0.14.6", default-features = false, features = ["transport", "tls-ring", "codegen"] }
+tonic = { version = "0.14.6", default-features = false, features = ["transport", "codegen"] }
 tonic-prost = "0.14.6"
-tokio = { version = "1.53", default-features = false, features = ["rt", "time"] }
+tokio = { version = "1.53", default-features = false, features = ["net", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -20,10 +23,10 @@ ring = "0.17.14"
 flaminio-repl = { path = "../flaminio-repl" }
 http = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tonic-prost = "0.14.6"
 tokio-stream = "0.1"
+tonic = { version = "0.14.6", default-features = false, features = ["tls-connect-info"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 
 [lints]

@@ -1,6 +1,6 @@
 # 0013. A certificate is rotated by replacing its files; every process watches its own
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-12
 
 ## Context

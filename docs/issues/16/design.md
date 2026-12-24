@@ -1,7 +1,7 @@
 # Issue #16: Short-lived certificates, rotated — design
 
 How the [spec](spec.md)'s rules are built. Settled choices: [decisions](decisions.md).
-Approved 2026-11-13; not implemented. Changed after approval in plan review round 1
+Approved 2026-11-13; implemented 2026-12-24 (decisions.md, Settled before implementation). Changed after approval in plan review round 1
 (2026-11-14): see decisions.md.
 Settled at approval, 2026-11-13: the spec's open questions 1 to 5, each with its recommendation (see decisions.md, Settled at approval).
 
