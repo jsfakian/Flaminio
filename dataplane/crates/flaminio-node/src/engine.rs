@@ -45,7 +45,7 @@ use flaminio_repl::meta::{
 use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
 use flaminio_repl::release::Listed;
 use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
-use flaminio_repl::target::{FastRead, Op, OpResult, Output as TOut, Target};
+use flaminio_repl::target::{Event, FastRead, Op, OpResult, Output as TOut, ResyncSummary, Target};
 use flaminio_repl::types::{Block, NodeId, ReplicaRef as CoreRef, Role, Timing};
 use flaminio_store::BlockDevice;
 use smol::channel;
@@ -1473,6 +1473,25 @@ enum LocalFrom {
     Conn(ConnId),
 }
 
+/// The log line of a member's resync summary (docs/issues/44, S4). `scripts/checks/dirty-resync.sh`
+/// reads it.
+pub fn resync_summary_line(volume: &str, member: &str, s: &ResyncSummary) -> String {
+    format!(
+        "flaminio-node: resync_summary volume={volume} member={member} epoch={} \
+         planned_blocks={} compared_blocks={} copied_blocks={} discarded_blocks={} \
+         joined_chunks={} dirty_chunks={} aborted_rounds={} elapsed_us={}",
+        s.epoch,
+        s.planned,
+        s.compared,
+        s.copied,
+        s.discarded,
+        s.joined_chunks,
+        s.dirty_chunks,
+        s.aborted_rounds,
+        s.elapsed_us
+    )
+}
+
 pub struct Engine<D: BlockDevice> {
     cfg: EngineConfig,
     service: ReplicaService<D>,
@@ -1525,6 +1544,8 @@ pub struct Engine<D: BlockDevice> {
     /// Large writes the frontend is copying in (zero copy) and has not handed over yet
     /// (docs/issues/10, S4).
     arrivals: BTreeMap<u64, Arc<AtomicUsize>>,
+    /// Where the resync summaries of every volume go ([`Self::set_log`]).
+    log: Box<dyn FnMut(&str) + Send>,
     /// The read-only frontends of each live attachment generation, by readonly device key, each
     /// with its own stop. Detaching the generation stops them all (issue #79, readonly block).
     readonly: BTreeMap<u64, BTreeMap<String, mpsc::Sender<()>>>,
@@ -1640,6 +1661,7 @@ impl<D: BlockDevice> Engine<D> {
             // Through the setter, below, so that the replica service and the store hold too.
             commit_target_bytes: 0,
             arrivals: BTreeMap::new(),
+            log: Box::new(|line| eprintln!("{line}")),
             readonly: BTreeMap::new(),
             cluster_size: 0,
             settling: false,
@@ -2744,6 +2766,11 @@ impl<D: BlockDevice> Engine<D> {
 
     pub fn remove_arrivals(&mut self, generation: u64) {
         self.arrivals.remove(&generation);
+    }
+
+    /// Sends the log lines of resync summaries ([`resync_summary_line`]) to `sink`, not stderr.
+    pub fn set_log(&mut self, sink: Box<dyn FnMut(&str) + Send>) {
+        self.log = sink;
     }
 
     /// Registers a read-only frontend of `volume`'s live attachment `generation` under `key`,
@@ -4367,9 +4394,16 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         for e in rt.sm.take_events() {
-            let flaminio_repl::target::Event::SessionFailed { node, reason } = e;
-            let name = rt.nodes.get(node as usize).map_or("?", String::as_str);
-            eprintln!("flaminio-node: {volume}: session to {name} failed: {reason}");
+            let name = |node: NodeId| rt.nodes.get(node as usize).map_or("?", String::as_str);
+            match e {
+                Event::SessionFailed { node, reason } => {
+                    let name = name(node);
+                    eprintln!("flaminio-node: {volume}: session to {name} failed: {reason}");
+                }
+                Event::ResyncSummary(s) => {
+                    (self.log)(&resync_summary_line(volume, name(s.node), &s));
+                }
+            }
         }
         let generation = rt.generation;
         let outs = rt.sm.take_output();

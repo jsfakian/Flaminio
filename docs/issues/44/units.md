@@ -6,5 +6,5 @@ brings its own tests.
 
 | Unit | What | Files | Rules | State |
 |---|---|---|---|---|
-| 1 | The observer, the summary event, the simulator's checks, the log line | `flaminio-repl`, `flaminio-node` | S1–S6 | open |
+| 1 | The observer, the summary event, the simulator's checks, the log line | `flaminio-repl`, `flaminio-node` | S1–S6 | done |
 | 2 | The lab check (written, not run), its offline test, documents | `scripts`, `Makefile`, `docs` | S7–S15 | open |

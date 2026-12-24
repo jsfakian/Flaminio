@@ -20,6 +20,8 @@
 //! - linearizability per block, with the epoch rule for unanswered writes;
 //! - identical replicas;
 //! - a full ISR everywhere.
+//!
+//! Throughout, it checks what each resync round counted ([`check::resync_round`]).
 
 pub mod check;
 pub mod create_recovery;
@@ -47,7 +49,7 @@ use crate::maintenance::{End, Maintainer, Output as Maintain};
 use crate::meta::{Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, Metadata, VolumeMeta};
 use crate::msg::{FromReplica, MAX_MAPPED_BLOCKS, Response, ToReplica};
 use crate::replica::Replica;
-use crate::target::{Op, OpResult, Output, Target};
+use crate::target::{Event, Op, OpResult, Output, Target};
 use crate::types::{Block, ChunkIdx, Epoch, NodeId, Time, Timing, Value, VolumeId};
 use holds::Holds;
 use lease_clock::Clock;
@@ -60,6 +62,16 @@ use check::{
 
 /// Payloads in the simulator: one value per block of the extent.
 pub type Data = Vec<Value>;
+
+/// A target's step as a hash: what it was and produced, and the target's protocol state after it.
+#[cfg(test)]
+fn step_hash(step: &impl std::fmt::Debug, t: &mut Target<Data>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    format!("{step:?}").hash(&mut h);
+    t.protocol_state().hash(&mut h);
+    h.finish()
+}
 
 /// SplitMix64: small, fast and good enough to drive a simulation.
 #[derive(Debug, Clone)]
@@ -256,6 +268,8 @@ pub struct Report {
     pub maintenance_starts: u64,
     /// Moves that a maintenance target completed.
     pub maintenance_moves: u64,
+    /// Members the targets reported back in every ISR after a resync (docs/issues/44).
+    pub resync_summaries: u64,
 }
 
 /// Deliberate faults for cluster runs and focused service models.
@@ -501,6 +515,9 @@ pub struct Sim {
     bugs: Bugs,
     #[cfg(test)]
     deferred_write_reply: Option<DeferredWriteReply>,
+    /// Hashes of what each target sent and of its protocol state after each step, if recorded.
+    #[cfg(test)]
+    steps: Option<Vec<u64>>,
 }
 
 impl Sim {
@@ -616,6 +633,8 @@ impl Sim {
             bugs: Bugs::default(),
             #[cfg(test)]
             deferred_write_reply: None,
+            #[cfg(test)]
+            steps: None,
         }
     }
 
@@ -651,6 +670,14 @@ impl Sim {
     pub fn run_with_history(mut self) -> (Result<Report, String>, String) {
         let r = self.run_mut();
         (r, format!("{:?}", self.history))
+    }
+
+    /// The run and its steps ([`Sim::steps`]), to compare runs.
+    #[cfg(test)]
+    pub fn run_with_steps(mut self) -> (Result<Report, String>, Vec<u64>) {
+        self.steps = Some(Vec::new());
+        let r = self.run_mut();
+        (r, self.steps.unwrap_or_default())
     }
 
     /// Adds the stats of node `node`'s target, before it is replaced or dropped.
@@ -1596,6 +1623,20 @@ impl Sim {
             return;
         };
         let out = t.take_output();
+        let mut events = t.take_events();
+        events.retain(|e| {
+            !matches!(e, Event::ResyncSummary(_)) || {
+                self.report.resync_summaries += 1;
+                false
+            }
+        });
+        #[cfg(test)]
+        if let Some(steps) = &mut self.steps {
+            steps.push(step_hash(&(self.now, node, &out, &events), t));
+        }
+        if let Some(error) = t.resync_rounds().find_map(|r| check::resync_round(r).err()) {
+            self.check_failure.get_or_insert(error);
+        }
         let epoch = t.epoch();
         let local = n.clock.local(self.now);
         let wake = t

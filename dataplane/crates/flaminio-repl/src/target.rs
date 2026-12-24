@@ -127,6 +127,9 @@ pub struct Bugs {
     pub transfer_old_ack_lease: bool,
     /// Admit client read/write/repair while initial copies are still pending.
     pub admit_pending_io: bool,
+    /// Not a bug: resync rounds are not counted, so that runs can be compared with counted ones
+    /// (docs/issues/44, S6).
+    pub no_observer: bool,
 }
 
 /// What the target counted, for the simulator's reports (docs/issues/11).
@@ -189,6 +192,142 @@ pub struct FastRead {
 pub enum Event {
     /// A session failed, and why.
     SessionFailed { node: NodeId, reason: &'static str },
+    /// A member is back in the ISR of every chunk it holds.
+    ResyncSummary(ResyncSummary),
+}
+
+/// What a member's resync rounds did since its last summary, in blocks (docs/issues/44).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResyncSummary {
+    pub node: NodeId,
+    /// The target's epoch.
+    pub epoch: Epoch,
+    /// The plans the rounds started from.
+    pub planned: u64,
+    /// Blocks whose digests both the source and the member gave.
+    pub compared: u64,
+    /// Blocks of the copies the member acknowledged.
+    pub copied: u64,
+    /// Blocks of the discards the member acknowledged.
+    pub discarded: u64,
+    pub joined_chunks: u64,
+    /// Of those, the ones whose last round started from this target's dirty set.
+    pub dirty_chunks: u64,
+    pub aborted_rounds: u64,
+    /// From the start of the first round to the view that brought the member back.
+    pub elapsed_us: u64,
+}
+
+/// What a round's plan comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResyncPlan {
+    /// This target's dirty set for the member.
+    Dirty,
+    /// The whole chunk.
+    Whole,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RoundCounts {
+    pub(crate) planned: u64,
+    pub(crate) compared: u64,
+    pub(crate) copied: u64,
+    pub(crate) discarded: u64,
+}
+
+/// A chunk's round, until its join commits or it is aborted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResyncRound {
+    member: NodeId,
+    round: u64,
+    plan: ResyncPlan,
+    started: Time,
+    pub(crate) counts: RoundCounts,
+    /// Once its join is proposed: the blocks it had left to copy or discard.
+    pub(crate) left: Option<u64>,
+}
+
+#[cfg(test)]
+impl ResyncRound {
+    pub(crate) fn with(counts: RoundCounts, left: Option<u64>) -> Self {
+        Self {
+            member: 0,
+            round: 0,
+            plan: ResyncPlan::Whole,
+            started: 0,
+            counts,
+            left,
+        }
+    }
+}
+
+/// A member's ended rounds since its last summary.
+#[derive(Debug)]
+struct ResyncTotals {
+    since: Time,
+    counts: RoundCounts,
+    /// The chunks that joined, and the plan of each one's last round.
+    joined: BTreeMap<ChunkIdx, ResyncPlan>,
+    aborted: u64,
+}
+
+/// Counts resync rounds. It only observes: nothing the target decides or sends reads it.
+#[derive(Debug, Default)]
+struct ResyncObserver {
+    /// One slot per chunk.
+    rounds: Vec<Option<ResyncRound>>,
+    members: BTreeMap<NodeId, ResyncTotals>,
+}
+
+impl ResyncObserver {
+    fn new(chunks: usize) -> Self {
+        Self {
+            rounds: vec![None; chunks],
+            members: BTreeMap::new(),
+        }
+    }
+
+    /// The counts of `chunk`'s round, if `round` is still the current one.
+    fn counts(&mut self, chunk: ChunkIdx, round: u64) -> Option<&mut RoundCounts> {
+        self.rounds
+            .get_mut(chunk as usize)?
+            .as_mut()
+            .filter(|r| r.round == round)
+            .map(|r| &mut r.counts)
+    }
+
+    /// Ends chunk `i`'s round, if `member` has one there: every way a round ends comes here. Its
+    /// counts go to the member's totals.
+    fn close(&mut self, i: usize, member: NodeId, joined: bool) {
+        let Some(r) = self
+            .rounds
+            .get_mut(i)
+            .and_then(|r| r.take_if(|r| r.member == member))
+        else {
+            return;
+        };
+        let t = self.members.entry(member).or_insert(ResyncTotals {
+            since: r.started,
+            counts: RoundCounts::default(),
+            joined: BTreeMap::new(),
+            aborted: 0,
+        });
+        // Rounds of several chunks overlap: the first to end need not be the first that started.
+        t.since = t.since.min(r.started);
+        t.counts.planned += r.counts.planned;
+        t.counts.compared += r.counts.compared;
+        t.counts.copied += r.counts.copied;
+        t.counts.discarded += r.counts.discarded;
+        let chunk = i as ChunkIdx;
+        if joined {
+            t.joined.insert(chunk, r.plan);
+        } else {
+            t.aborted += 1;
+            if let Some(plan) = t.joined.get_mut(&chunk) {
+                *plan = r.plan;
+            }
+        }
+    }
 }
 
 /// How much of the target's state an event may have changed.
@@ -487,6 +626,7 @@ pub struct Target<P> {
     deposed: bool,
     out: Vec<Output<P>>,
     events: Vec<Event>,
+    observer: ResyncObserver,
     /// Chunks fenced in the current progress pass, and their digests, for
     /// [`Target::queue_newly_fenced`].
     newly_fenced: Vec<(usize, Vec<Extent>)>,
@@ -582,6 +722,7 @@ impl<P: Clone + Debug> Target<P> {
             deposed: false,
             out: Vec::new(),
             events: Vec::new(),
+            observer: ResyncObserver::new(chunks_len),
             newly_fenced: Vec::new(),
             unready: chunks_len,
             last_waited: false,
@@ -1134,12 +1275,18 @@ impl<P: Clone + Debug> Target<P> {
                 self.release_bulk();
                 if let Some(r) = self.resync_mut(chunk, round) {
                     r.todo.remove(&ext);
+                    if let Some(n) = self.observer.counts(chunk, round) {
+                        n.copied += u64::from(ext.len);
+                    }
                 }
             }
             (ReqKind::Discard { chunk, round, ext }, Response::Ok) => {
                 self.release_bulk();
                 if let Some(r) = self.resync_mut(chunk, round) {
                     r.discard.remove(&ext);
+                    if let Some(n) = self.observer.counts(chunk, round) {
+                        n.discarded += u64::from(ext.len);
+                    }
                 }
             }
             _ => {
@@ -1308,6 +1455,10 @@ impl<P: Clone + Debug> Target<P> {
         self.meta_inflight = None;
         self.refresh_inflight = None;
         self.bulk = 0;
+        // What its resyncs did goes with the target, a summary not taken yet included.
+        self.observer = ResyncObserver::default();
+        self.events
+            .retain(|e| !matches!(e, Event::ResyncSummary(_)));
         // A deposed target starts nothing: no lock is held for it, and fast reads are refused.
         self.newly_fenced.clear();
         self.last_waited = false;
@@ -1486,6 +1637,7 @@ impl<P: Clone + Debug> Target<P> {
         if c.resync.as_ref().is_some_and(|r| r.member == n) {
             c.resync = None;
         }
+        self.observer.close(chunk as usize, n, false);
         for w in self.writes.values_mut().filter(|w| w.chunk == chunk) {
             w.acked.remove(&n);
             w.sent.remove(&n);
@@ -1632,9 +1784,11 @@ impl<P: Clone + Debug> Target<P> {
 
     fn abort_resync(&mut self, i: usize) {
         let c = &mut self.chunks[i];
-        if let Some(r) = c.resync.take()
-            && let Some(d) = c.dirty.get_mut(&r.member)
-        {
+        let Some(r) = c.resync.take() else {
+            return;
+        };
+        self.observer.close(i, r.member, false);
+        if let Some(d) = c.dirty.get_mut(&r.member) {
             d.extend(&r.live);
             d.extend(&r.todo);
             d.extend(&r.force_copy);
@@ -2009,6 +2163,9 @@ impl<P: Clone + Debug> Target<P> {
                 r.todo.remove(&d.ext);
                 for &ext in &pieces {
                     r.todo.insert(ext);
+                }
+                if let Some(n) = self.observer.counts(d.chunk, round) {
+                    n.compared += u64::from(d.ext.len);
                 }
             }
             for ext in pieces.into_iter().rev() {
@@ -2860,6 +3017,10 @@ impl<P: Clone + Debug> Target<P> {
                 && r.unacked.is_empty()
                 && !unacked
             {
+                let left = r.todo.blocks() + r.discard.blocks();
+                if let Some(Some(o)) = self.observer.rounds.get_mut(i) {
+                    o.left = Some(left);
+                }
                 let c = &mut self.chunks[i];
                 c.resync = None;
                 c.joining = Some(member);
@@ -2886,10 +3047,14 @@ impl<P: Clone + Debug> Target<P> {
         let session = self.session_of(member).expect("open");
         let round = self.next_round;
         self.next_round += 1;
-        let todo = match c.dirty.get(&member) {
-            Some(d) => d.clone(),
-            None => ExtentSet::of(Extent::new(0, self.blocks_per_chunk)),
+        let (plan, todo) = match c.dirty.get(&member) {
+            Some(d) => (ResyncPlan::Dirty, d.clone()),
+            None => (
+                ResyncPlan::Whole,
+                ExtentSet::of(Extent::new(0, self.blocks_per_chunk)),
+            ),
         };
+        self.observe_round(now, i, member, round, plan, todo.blocks());
         // Ask the source what holds data; copy only that, discard the rest (follow-ups §3).
         // A chunk larger than one probe is asked in pieces.
         let probes = ExtentSet::of(Extent::new(0, self.blocks_per_chunk)).pieces(self.max_mapped);
@@ -2934,6 +3099,67 @@ impl<P: Clone + Debug> Target<P> {
         }
         // The BeginResync Ack replays writes still in flight into the member's new filter.
         // Ordered source requests alone do not prove that an earlier write was admitted.
+    }
+
+    /// Starts counting chunk `i`'s round, planned over `planned` blocks.
+    fn observe_round(
+        &mut self,
+        now: Time,
+        i: usize,
+        member: NodeId,
+        round: u64,
+        plan: ResyncPlan,
+        planned: u64,
+    ) {
+        #[cfg(test)]
+        if self.bugs.no_observer {
+            return;
+        }
+        if let Some(slot) = self.observer.rounds.get_mut(i) {
+            *slot = Some(ResyncRound {
+                member,
+                round,
+                plan,
+                started: now,
+                counts: RoundCounts {
+                    planned,
+                    ..RoundCounts::default()
+                },
+                left: None,
+            });
+        }
+    }
+
+    /// After a view: reports the totals of each member that is in the ISR of every chunk it
+    /// holds, and drops those of one that holds none.
+    fn summarize_resyncs(&mut self, now: Time) {
+        let (chunks, events, epoch) = (&self.chunks, &mut self.events, self.epoch);
+        self.observer.members.retain(|&node, t| {
+            let mut held = chunks
+                .iter()
+                .filter(|c| c.replicas.contains(&node))
+                .peekable();
+            if held.peek().is_none() {
+                return false;
+            }
+            if !held.all(|c| c.isr.contains(&node)) {
+                return true;
+            }
+            let dirty = t.joined.values().filter(|&&p| p == ResyncPlan::Dirty);
+            events.push(Event::ResyncSummary(ResyncSummary {
+                node,
+                epoch,
+                planned: t.counts.planned,
+                compared: t.counts.compared,
+                copied: t.counts.copied,
+                discarded: t.counts.discarded,
+                joined_chunks: t.joined.len() as u64,
+                dirty_chunks: dirty.count() as u64,
+                aborted_rounds: t.aborted,
+                elapsed_us: now.saturating_sub(t.since),
+            }));
+            false
+        });
     }
 
     /// Proposes the pending ISR changes, one request at a time.
@@ -3156,6 +3382,7 @@ impl<P: Clone + Debug> Target<P> {
             if let Some(j) = gone.filter(|j| !m.isr.contains(j)) {
                 c.joining = None;
                 c.dirty.remove(&j);
+                self.observer.close(i, j, false);
             }
             let mut joined = None;
             if let Some(j) = c.joining
@@ -3164,6 +3391,7 @@ impl<P: Clone + Debug> Target<P> {
                 c.joining = None;
                 c.dirty.remove(&j);
                 joined = Some(j);
+                self.observer.close(i, j, true);
             }
             if c.isr.contains(&self.node) && !m.isr.contains(&self.node) {
                 c.local_gen += 1;
@@ -3209,6 +3437,7 @@ impl<P: Clone + Debug> Target<P> {
         for seq in seqs {
             self.check_write(seq);
         }
+        self.summarize_resyncs(now);
     }
 
     /// A move's step committed: chunk `i`'s replica set is now `replicas`.
@@ -3244,6 +3473,7 @@ impl<P: Clone + Debug> Target<P> {
             if c.resync.as_ref().is_some_and(|x| x.member == *r) {
                 c.resync = None;
             }
+            self.observer.close(i, *r, false);
         }
         c.replicas = replicas.to_vec();
         c.add_replica = None;
@@ -3272,6 +3502,11 @@ impl<P: Clone + Debug> Target<P> {
         let s = self.peers.get(&from)?.session.as_ref()?;
         (s.id == session && matches!(s.inflight.get(&req)?.1, ReqKind::Hello))
             .then_some(s.hello_chunks.as_slice())
+    }
+
+    /// The rounds being counted, for the simulator's checks.
+    pub(crate) fn resync_rounds(&self) -> impl Iterator<Item = &ResyncRound> {
+        self.observer.rounds.iter().flatten()
     }
 
     pub(crate) fn fenced_authority(&self, from: NodeId) -> Option<FencedAuthority> {
@@ -3319,9 +3554,48 @@ impl<P: Clone + Debug> Target<P> {
         self.check_accounting();
     }
 
+    /// The whole state but the resync observer's, as text, to compare runs.
+    pub(crate) fn protocol_state(&mut self) -> String {
+        let observer = std::mem::take(&mut self.observer);
+        let off = std::mem::take(&mut self.bugs.no_observer);
+        let state = format!("{self:?}");
+        self.observer = observer;
+        self.bugs.no_observer = off;
+        state
+    }
+
+    /// Checks that each round, and only a round, is being counted (docs/issues/44).
+    fn check_observer(&self) {
+        if self.deposed {
+            let pending = |e| matches!(e, &Event::ResyncSummary(_));
+            assert!(
+                self.observer.rounds.is_empty()
+                    && self.observer.members.is_empty()
+                    && !self.events.iter().any(pending),
+                "a deposed target still counts resyncs"
+            );
+            return;
+        }
+        if self.bugs.no_observer {
+            return;
+        }
+        for (i, (c, o)) in self.chunks.iter().zip(&self.observer.rounds).enumerate() {
+            let want = match (&c.resync, c.joining) {
+                (Some(r), _) => Some((r.member, Some(r.round))),
+                (None, Some(j)) if c.replicas.contains(&j) => Some((j, None)),
+                _ => None,
+            };
+            let got = o
+                .as_ref()
+                .map(|o| (o.member, o.left.is_none().then_some(o.round)));
+            assert_eq!(got, want, "chunk {i}'s round: {}", self.describe());
+        }
+    }
+
     /// Checks that the slots, the requests in flight and the locks agree with the work in
     /// flight (docs/issues/11). Run after every `pub` call that changes state.
     pub fn check_accounting(&self) {
+        self.check_observer();
         let requests = || {
             self.peers.iter().flat_map(|(&n, p)| {
                 p.session
@@ -3427,6 +3701,7 @@ mod tests {
 
     const VOL: VolumeId = 1;
     const MS: Time = 1_000;
+    const SEC: Time = 1_000 * MS;
     const TARGET: NodeId = 1;
     /// Blocks per chunk.
     const BLOCKS: Block = 4;
@@ -6177,6 +6452,7 @@ mod tests {
             b.hold_meta_if = None;
             b.release_meta();
             b.until("replacement snapshot joined", |b| b.isr().contains(&4));
+            assert_eq!(summary(&mut b, 4)[4..], [1, 0, 1], "one aborted round");
             assert_eq!(b.replicas[&4].block(VOL, 0, 0), Some(7));
         }
     }
@@ -7129,5 +7405,423 @@ mod tests {
         });
         let chunks: Vec<_> = changes.expect("a change").iter().map(|c| c.chunk).collect();
         assert_eq!(chunks, [1]);
+    }
+
+    fn summaries(b: &mut Bench) -> Vec<ResyncSummary> {
+        let events = b.t.take_events().into_iter();
+        events
+            .filter_map(|e| match e {
+                Event::ResyncSummary(s) => Some(s),
+                Event::SessionFailed { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The figures of the only summary so far, which must be `node`'s: planned, compared, copied
+    /// and discarded blocks, joined and dirty chunks, aborted rounds.
+    fn summary(b: &mut Bench, node: NodeId) -> [u64; 7] {
+        let got = summaries(b);
+        let [s] = &got[..] else {
+            panic!("not one summary: {got:?}");
+        };
+        assert_eq!((s.node, s.epoch), (node, b.t.epoch()));
+        [
+            s.planned,
+            s.compared,
+            s.copied,
+            s.discarded,
+            s.joined_chunks,
+            s.dirty_chunks,
+            s.aborted_rounds,
+        ]
+    }
+
+    /// Stops node 2 until every chunk's ISR is without it.
+    fn stop_node_2(b: &mut Bench) {
+        b.down.insert(2);
+        b.until("node 2 out of every ISR", |b| {
+            b.t.chunks.iter().all(|c| !c.isr.contains(&2))
+        });
+    }
+
+    fn in_every_isr(b: &Bench, node: NodeId) -> bool {
+        b.t.chunks.iter().all(|c| c.isr.contains(&node))
+    }
+
+    /// Node 2 out of the ISR of chunk 0, whose blocks 0 and 1 differ there, and a new target.
+    /// Its replies that match `hold` are held; each copy is one block.
+    fn copying_to_node_2(hold: Pred) -> Bench {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.write(0, 1);
+        b.write(1, 1);
+        b.out_of_isr(0, 2);
+        b.diverge(1, 0, 0, 7);
+        b.diverge(1, 0, 1, 8);
+        b.max_io = 1;
+        b.hold.insert(2, hold);
+        b.restart(1);
+        b
+    }
+
+    fn totals_of(b: &Bench, node: NodeId) -> (RoundCounts, usize, u64) {
+        let t = &b.t.observer.members[&node];
+        (t.counts, t.joined.len(), t.aborted)
+    }
+
+    /// S1 to S3: the plan is what was written meanwhile, and only what differs is copied. The time
+    /// is the target's, from the round's start to the view.
+    #[test]
+    fn a_member_of_this_target_is_summarized_with_a_dirty_plan() {
+        let mut b = Bench::new(&[1, 2], 1);
+        for (block, v) in [(0, 1), (1, 1), (2, 5)] {
+            b.write(block, v);
+        }
+        stop_node_2(&mut b);
+        b.write(1, 2);
+        b.write(2, 5);
+        b.hold.insert(2, is_copy);
+        b.down.clear();
+        b.until("a copy", |b| !b.held.is_empty());
+        let started = b.t.observer.rounds[0].as_ref().unwrap().started;
+        assert_eq!(started, b.now);
+        b.advance(30 * MS);
+        assert_eq!(summaries(&mut b), []);
+        b.hold.clear();
+        b.deliver(0);
+        assert!(b.isr().contains(&2));
+        assert_eq!(
+            summaries(&mut b),
+            [ResyncSummary {
+                node: 2,
+                epoch: b.t.epoch(),
+                planned: 2,
+                compared: 2,
+                copied: 1,
+                discarded: 0,
+                joined_chunks: 1,
+                dirty_chunks: 1,
+                aborted_rounds: 0,
+                elapsed_us: 30 * MS,
+            }]
+        );
+        // The totals start again: a second absence, without a write, has a plan with no block.
+        stop_node_2(&mut b);
+        b.advance(SEC);
+        b.down.clear();
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        assert_eq!(summary(&mut b, 2), [0, 0, 0, 0, 1, 1, 0]);
+        b.advance(5 * SEC);
+        assert_eq!(summaries(&mut b), []);
+    }
+
+    /// S1: a target that knows nothing of the member plans the whole chunk, compares what the
+    /// source maps and discards the rest.
+    #[test]
+    fn a_new_target_is_summarized_with_a_whole_plan() {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.write(0, 1);
+        b.write(2, 1);
+        b.out_of_isr(0, 2);
+        b.diverge(1, 0, 2, 7);
+        b.restart(1);
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        assert_eq!(summary(&mut b, 2), [4, 2, 1, 2, 1, 0, 0]);
+    }
+
+    /// S1, S2: of the aborted round, what was acknowledged counts, once; the next round's work
+    /// adds to it.
+    #[test]
+    fn an_aborted_round_counts_what_was_acknowledged() {
+        let mut b = copying_to_node_2(is_copy);
+        assert_eq!(b.held.len(), 2);
+        let (_, _, first) = b.held[0].clone();
+        let (_, _, second) = b.held[1].clone();
+        b.deliver(0);
+        b.t.on_reply(b.now, 2, &first);
+        b.deliver_wrong(0);
+        assert!(b.t.chunks[0].resync.is_none(), "the round is aborted");
+        // Too late: its session is gone.
+        b.t.on_reply(b.now, 2, &second);
+        let counts = RoundCounts {
+            planned: 4,
+            compared: 2,
+            copied: 1,
+            discarded: 2,
+        };
+        assert_eq!(totals_of(&b, 2), (counts, 0, 1));
+        assert_eq!(summaries(&mut b), []);
+        b.hold.clear();
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        // The member had done the second copy, though it was not heard.
+        assert_eq!(summary(&mut b, 2), [8, 4, 1, 4, 1, 0, 1]);
+    }
+
+    /// Settled 2: a comparison that a failed source session sends back counts once, when both
+    /// digests are in.
+    #[test]
+    fn a_comparison_asked_twice_counts_once() {
+        // With a minimum of 2, node 1 stays a source when its session fails.
+        let mut b = Bench::with_chunks(&[&[1, 3, 4]], 2);
+        b.out_of_isr(0, 4);
+        b.diverge(1, 0, 0, 7);
+        b.diverge(3, 0, 0, 7);
+        b.hold.insert(TARGET, is_mapped);
+        b.restart(3);
+        b.until("the reconciliation done", |b| !b.held.is_empty());
+        b.hold.insert(TARGET, is_digest);
+        b.deliver_from(TARGET);
+        let compared = |b: &Bench| b.t.observer.rounds[0].as_ref().unwrap().counts.compared;
+        assert_eq!(compared(&b), 0, "one digest of two");
+        let round = b.t.chunks[0].resync.as_ref().unwrap().round;
+        b.hold.insert(4, is_copy);
+        let i = b.held_from(TARGET, is_digest);
+        b.deliver_wrong(i);
+        assert_eq!(b.t.chunks[0].resync.as_ref().unwrap().round, round);
+        assert_eq!(compared(&b), 1);
+        b.hold.clear();
+        b.deliver(0);
+        b.until("node 4 back", |b| b.isr().contains(&4));
+        let s = summaries(&mut b);
+        let s = s.iter().find(|s| s.node == 4).unwrap();
+        assert_eq!((s.compared, s.copied, s.aborted_rounds), (1, 1, 0));
+    }
+
+    /// S1: a copy counts whole, though the member's filter kept a live write from it.
+    #[test]
+    fn a_copy_over_a_live_write_counts_whole() {
+        let mut b = copying_to_node_2(is_digest);
+        b.t.max_io = 4;
+        b.write(0, 42);
+        b.hold.insert(1, is_read);
+        b.deliver(0);
+        // The copy's data is from before this write, which the member has already.
+        b.write(1, 43);
+        b.hold.clear();
+        b.deliver_from(1);
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        assert_eq!(b.replicas[&2].block(VOL, 0, 1), Some(43));
+        assert_eq!(summary(&mut b, 2), [4, 2, 2, 2, 1, 0, 0]);
+    }
+
+    /// S3: one summary, once the last chunk's join commits; none while it is proposed.
+    #[test]
+    fn a_member_is_summarized_after_its_last_join() {
+        let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+        stop_node_2(&mut b);
+        b.write_at(0, 0, 1);
+        b.write_at(1, 0, 2);
+        b.write_at(1, 1, 2);
+        b.hold.insert(
+            2,
+            |m| matches!(m.body, Request::Copy { chunk, .. } if chunk == 1),
+        );
+        b.down.clear();
+        b.until("chunk 0 joined", |b| b.t.chunks[0].isr.contains(&2));
+        assert_eq!(summaries(&mut b), []);
+        b.hold.clear();
+        b.hold_meta_if = Some(holds_isr_change);
+        b.deliver(0);
+        assert_eq!(b.t.chunks[1].joining, Some(2));
+        b.advance(10 * MS);
+        assert_eq!(summaries(&mut b), [], "the join is only proposed");
+        b.hold_meta_if = None;
+        b.release_meta();
+        assert!(in_every_isr(&b, 2));
+        assert_eq!(summary(&mut b, 2), [3, 3, 3, 0, 2, 2, 0]);
+        assert!(b.t.observer.members.is_empty());
+    }
+
+    /// S3: the time runs from the first round to start, though a later one ends before it.
+    #[test]
+    fn the_time_runs_from_the_first_round_to_start() {
+        let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+        b.out_of_isr(0, 2);
+        b.diverge(1, 0, 0, 7);
+        b.hold.insert(2, is_copy);
+        b.restart(1);
+        let first = b.t.observer.rounds[0].as_ref().unwrap().started;
+        b.advance(20 * MS);
+        b.out_of_isr(1, 2);
+        let view = b.meta.volume(VOL).unwrap().clone();
+        b.t.apply_view(b.now, &view);
+        b.advance(20 * MS);
+        assert!(b.t.chunks[1].isr.contains(&2));
+        assert!(b.t.observer.members[&2].since > first);
+        b.hold.clear();
+        b.deliver(0);
+        assert!(in_every_isr(&b, 2));
+        assert_eq!(summaries(&mut b)[0].elapsed_us, b.now - first);
+    }
+
+    /// S2: a chunk that joins twice before the summary counts once, by its last round's plan.
+    #[test]
+    fn a_chunk_that_joins_twice_counts_once_by_its_last_plan() {
+        let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+        b.write_at(1, 0, 2);
+        b.out_of_isr(0, 2);
+        b.out_of_isr(1, 2);
+        b.hold.insert(2, is_digest);
+        b.restart(1);
+        b.until("chunk 0 joined", |b| b.t.chunks[0].isr.contains(&2));
+        stop_node_2(&mut b);
+        b.held.clear();
+        b.hold.clear();
+        b.down.clear();
+        b.until("node 2 back", |b| in_every_isr(b, 2));
+        assert_eq!(summary(&mut b, 2)[4..], [2, 1, 1]);
+    }
+
+    /// S3: a move's destination is a member like any other. Its source, out of the ISR, is no
+    /// longer waited for once the move removes it.
+    #[test]
+    fn a_move_summarizes_its_destination_and_its_source() {
+        let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+        b.write_at(0, 0, 1);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        stop_node_2(&mut b);
+        b.write_at(1, 0, 1);
+        b.hold.insert(3, is_copy);
+        b.request_move(2, 3);
+        b.until("a copy to node 3", |b| !b.held.is_empty());
+        b.down.clear();
+        b.until("node 2 in chunk 1's ISR", |b| {
+            b.t.chunks[1].isr.contains(&2)
+        });
+        assert!(b.t.chunks[0].replicas.contains(&2));
+        b.advance(10 * MS);
+        assert_eq!(summaries(&mut b), []);
+        b.hold.clear();
+        b.deliver(0);
+        b.until("the move done", |b| b.t.chunks[0].replicas == [1, 3]);
+        let got = summaries(&mut b);
+        let figures: Vec<_> = got
+            .iter()
+            .map(|s| (s.node, s.planned, s.copied, s.joined_chunks, s.dirty_chunks))
+            .collect();
+        assert_eq!(figures, [(3, 4, 1, 1, 0), (2, 1, 1, 1, 1)]);
+    }
+
+    /// S3: a member that holds nothing after a view gets no summary, and counts from zero when it
+    /// is back.
+    #[test]
+    fn a_member_that_holds_nothing_loses_its_totals() {
+        let mut b = copying_to_node_2(is_copy);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        b.down.insert(2);
+        b.until("the round aborted", |b| {
+            b.t.observer.members.contains_key(&2)
+        });
+        b.held.clear();
+        b.hold.clear();
+        b.request_move(2, 3);
+        b.until("the move done", |b| b.t.chunks[0].replicas == [1, 3]);
+        assert!(b.t.observer.members.is_empty());
+        assert_eq!(summary(&mut b, 3)[4..], [1, 0, 0]);
+        b.replicas.get_mut(&2).unwrap().remove_chunk(VOL, 0);
+        b.down.clear();
+        b.advance(SEC);
+        b.request_move(3, 2);
+        let back = b.now;
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        let s = summaries(&mut b).remove(0);
+        assert_eq!((s.node, s.planned, s.aborted_rounds), (2, 4, 0));
+        assert!(s.elapsed_us <= b.now - back);
+    }
+
+    /// Settled 1: a member's new store ends its round, running or finished, as aborted, once.
+    #[test]
+    fn a_replaced_store_aborts_its_round_once() {
+        let mut b = copying_to_node_2(is_copy);
+        b.t.require_full_copy(0, 2);
+        b.t.require_full_copy(0, 2);
+        assert_eq!(totals_of(&b, 2).2, 1);
+        b.held.clear();
+        b.hold.clear();
+        b.hold_meta_if = Some(holds_isr_change);
+        b.until("the join proposed", |b| b.t.chunks[0].joining == Some(2));
+        assert_eq!(totals_of(&b, 2).2, 1, "a finished round is still open");
+        b.t.require_full_copy(0, 2);
+        b.t.require_full_copy(0, 2);
+        assert_eq!((totals_of(&b, 2).1, totals_of(&b, 2).2), (0, 2));
+        // The proposal is lost.
+        b.held_meta.clear();
+        b.hold_meta_if = None;
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        assert_eq!(summary(&mut b, 2)[4..], [1, 0, 2]);
+    }
+
+    /// Settled 1: a finished round whose join a view undoes, its store being lost, is aborted.
+    #[test]
+    fn a_join_that_a_view_undoes_is_an_aborted_round() {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.out_of_isr(0, 2);
+        b.hold_meta_if = Some(holds_isr_change);
+        b.restart(1);
+        b.until("the join proposed", |b| !b.held_meta.is_empty());
+        b.held_meta.clear();
+        b.hold_meta_if = None;
+        b.t.withhold(2, [0].into());
+        b.until("the join undone", |b| b.t.chunks[0].joining.is_none());
+        assert_eq!((totals_of(&b, 2).1, totals_of(&b, 2).2), (0, 1));
+        b.t.withhold(2, BTreeSet::new());
+        b.until("node 2 back", |b| b.isr().contains(&2));
+        assert_eq!(summary(&mut b, 2)[4..], [1, 0, 1]);
+    }
+
+    /// A view that removes the member's replica ends its round there as aborted, running or
+    /// finished.
+    #[test]
+    fn a_removed_replica_aborts_its_round() {
+        for finished in [false, true] {
+            let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+            b.deposed_ok = true;
+            b.write_at(0, 0, 1);
+            b.out_of_isr(0, 2);
+            b.out_of_isr(1, 2);
+            if !finished {
+                b.hold.insert(2, is_digest);
+            }
+            b.hold_meta_if = Some(holds_isr_change);
+            b.restart(1);
+            b.until("the round under way", |b| {
+                (b.t.chunks[0].joining == Some(2)) == finished && b.t.observer.rounds[0].is_some()
+            });
+            let mut view = b.meta.volume(VOL).unwrap().clone();
+            view.chunks[0].replicas = vec![1];
+            view.chunks[0].isr_ver += 1;
+            b.t.apply_view(b.now, &view);
+            assert_eq!((totals_of(&b, 2).1, totals_of(&b, 2).2), (0, 1));
+            assert_eq!(b.t.observer.rounds[0], None);
+        }
+    }
+
+    /// S5: a target that is deposed reports nothing, not even a summary not taken yet, and the
+    /// next one counts from its own start.
+    #[test]
+    fn a_deposed_target_reports_no_summary() {
+        // While a round copies, once its join is proposed, and once the summary is queued.
+        for stage in 0..3 {
+            let mut b = copying_to_node_2(is_copy);
+            if stage > 0 {
+                b.hold.clear();
+                b.hold_meta_if = (stage == 1).then_some(holds_isr_change);
+                b.deliver(0);
+                b.deliver(0);
+                assert_eq!(b.isr().contains(&2), stage == 2);
+            }
+            let queued = |e: &Event| matches!(e, Event::ResyncSummary(_));
+            assert_eq!(b.t.events.iter().any(queued), stage == 2);
+            b.t.depose_checked();
+            assert_eq!(b.t.take_events(), []);
+            b.hold.clear();
+            b.hold_meta_if = None;
+            b.restart(1);
+            b.until("node 2 in the ISR", |b| b.isr().contains(&2));
+            if stage == 2 {
+                assert_eq!(summaries(&mut b), []);
+            } else {
+                assert_eq!(summary(&mut b, 2), [4, 2, 0, 2, 1, 0, 0]);
+            }
+        }
     }
 }

@@ -9,11 +9,23 @@ use std::collections::{BTreeMap, HashSet};
 use crate::extent::Extent;
 use crate::msg::{Request, Response, ToReplica};
 use crate::replica::{Action, ReplicaCore, UNCERTAINTY_BUDGET};
-use crate::target::FencedAuthority;
+use crate::target::{FencedAuthority, ResyncRound};
 use crate::types::{
     Block, BootstrapId, ChunkIdx, Epoch, Profile, Role, StoreGeneration, StoreId, Value, Version,
     VolumeId,
 };
+
+/// A resync round copies only blocks it compared, and nothing is left to copy or discard once
+/// its join is proposed (docs/issues/44).
+pub(crate) fn resync_round(r: &ResyncRound) -> Result<(), String> {
+    if r.counts.copied > r.counts.compared {
+        return Err(format!("resync copied more than it compared: {r:?}"));
+    }
+    if r.left.is_some_and(|left| left > 0) {
+        return Err(format!("resync joins with work left: {r:?}"));
+    }
+    Ok(())
+}
 
 /// Independent identity observations. Checkers consume this history, never core flags.
 #[derive(Debug, Clone, PartialEq, Eq)]

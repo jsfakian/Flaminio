@@ -116,3 +116,14 @@ mechanics name code that changed since, these win over its text:
    and fl-b as S12 fixes, tested offline, and refuses there with that reason, before it changes anything. Its run,
    and with it S14's results and the follow-ups' figures, is owed; the documents say so and give no figure.
 10. **`Makefile` and tests** follow today's `lint` list; code lines named in the design are found by symbol.
+11. **Found while building: a join restarts the member's other rounds** (since #90, commit 74410eea). A session's
+    grant is fixed when it opens. When a chunk's join commits, the member's role on that chunk changes from rejoin
+    to member, `Engine::close_stale_role_sessions` ends the session and says Hello again, and every other round on
+    that member is aborted and planned again. No data is at risk; the work is repeated. In an engine test of 16
+    chunks (8 written, three runs): 33 to 45 aborted rounds, about 10,000 to 12,000 blocks planned for about 1,840
+    written, and at most 1,504 copied.
+    - S11 fails a run that counts an aborted round, and a same-target run whose *planned* exceeds W. **Both stay as
+      approved,** so the check is expected to fail until this is fixed: it reports a real cost, which it exists to
+      find. Relaxing it would hide that cost, and is for the approver to decide.
+    - The fix changes the engine or the protocol, which S6 rules out here. It needs an issue of its own
+      (follow-ups §3). Measuring before it is fixed would charge its cost to both runs.
