@@ -652,9 +652,9 @@ run "resync.sh, the source keeps its copies" 1 'FROM=fl-a; lab_of_moves "$held";
 said "timed out after 120s waiting for fl-a to delete its copies of vol1"
 run "resync.sh, the source's copies are not listed" 1 'FROM=fl-a; lab_of_moves ok; eval "$moves"'
 said "fl-a lists no copy of vol1"
+called "metactl move" no
 run "resync.sh, the source cannot list its copies" 1 'FROM=fl-a; lab_of_moves ok; : >"$w/copies/fl-a"; eval "$moves"'
 said "fl-a cannot list its copies of vol1"
-called "metactl move" no
 called "metactl move" no
 
 # --- resync.sh's cleanup: a volume that stays is told ---

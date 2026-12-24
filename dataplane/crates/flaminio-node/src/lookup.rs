@@ -308,7 +308,7 @@ impl<R> Lookups<R> {
         // that asks for one chunk after the other has not each of them read for it.
         let asked = volume.waiters.iter().map(|w| w.lookup.chunk);
         let asked = asked.filter(|&c| c >= first).min().unwrap_or(first);
-        // Older rows are dropped to make room for newer ones, or a peer that goes on past it gets no saving.
+        // Older rows give way to newer ones, or a peer that goes on past the room gets no saving.
         let new = rows.len() - (asked - first).min(rows.len() as u32) as usize;
         if volume.records.len() + new > LOOKUP_WAITERS_PER_VOLUME {
             volume.records.clear();

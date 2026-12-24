@@ -834,8 +834,9 @@ places, and later the volumes' ids, would stay taken, and only `forget` would fr
    ```
 
    `releases` also names, in `leftOut`, the volumes with a copy there that it cannot speak for: being created or
-   deleted, quarantined, or with a record that cannot be read. Finish or repeat what is under way (`make vol-delete`), and
-   format nothing while one is named. A volume from before store identity can also name the node in `fencedRefs`
+   deleted, quarantined, or with a record that cannot be read. A volume whose records do not say which stores hold a
+   copy is named for every node. Format nothing while one is named. A create under way ends by itself; only for a volume
+   whose deletion was cut short, delete it again: `VOL=<its id> make vol-delete` (without `VOL` it deletes `vol1`). A volume from before store identity can also name the node in `fencedRefs`
    (`metactl get`): only its deletion, or `forget`, ends that.
 
    Both ask for the store that the node has now, and `releases` fails if none is known: stop there then. A

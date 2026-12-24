@@ -2592,7 +2592,8 @@ type ListReleasesResponse struct {
 	// Empty when the sweep is complete. A page may list nothing and still continue.
 	NextCursor string `protobuf:"bytes,2,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
 	// For administrators: volumes with a copy on the store, placed or released, that the listing cannot
-	// speak for: being created or deleted, quarantined, or with a record that cannot be read.
+	// speak for: being created or deleted, quarantined, or with a record that cannot be read. One
+	// whose records do not say which stores hold a copy is named for every store.
 	LeftOut       []string `protobuf:"bytes,3,rep,name=left_out,json=leftOut,proto3" json:"left_out,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -867,6 +867,7 @@ VMs cannot run the data plane (#83).
 32. **Releases are swept every 30 s, not 5 s** (S6 and the design): #90 built it so, and it stays; a release only holds
     space and one of the chunk's two places. Tombstones are swept every 5 s.
 33. **`releases` names what it cannot speak for** (`left_out`, administrators only; round 4, R4-1): volumes with a copy on
-    the store that are being created or deleted, quarantined, or damaged. Empty lists then mean that nothing is owed, and
+    the store that are being created or deleted, quarantined, or damaged, and, for every store, those whose records do
+    not say which stores hold a copy. Empty lists then mean that nothing is owed, and
     the store may be formatted. A damaged volume's header no longer fails the listing: it held up the node's sweep of
     every other volume (#90).

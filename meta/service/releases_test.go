@@ -1,13 +1,16 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"math/big"
 	"net"
 	"slices"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -302,6 +305,7 @@ func TestListReleasesPages(t *testing.T) {
 func TestListReleasesNamesWhatItLeavesOut(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		s := releaseFixture(t, store)
+		refsD := testIdentityRefs([]string{"d"})
 		list := func(ctx context.Context, node string) *metav1.ListReleasesResponse {
 			t.Helper()
 			r, err := s.ListReleases(ctx, &metav1.ListReleasesRequest{Ref: refsOfNodes(node)[0], ObservedStoreGeneration: 1})
@@ -340,8 +344,12 @@ func TestListReleasesNamesWhatItLeavesOut(t *testing.T) {
 					t.Fatalf("%s, on %s: %v", what, node, r)
 				}
 			}
+			logged := captureLog(t)
 			if r := releaseList(t, s, "b", ""); len(r.Volumes) != 0 || len(r.LeftOut) != 0 {
 				t.Fatalf("%s, for the node: %v", what, r)
+			}
+			if n := len(logged()); (n == 1) != (what == "damaged") {
+				t.Fatalf("%s: %d log lines", what, n)
 			}
 			if r := list(admin, "e"); len(r.LeftOut) != 0 {
 				t.Fatalf("%s, on a node without a copy: %v", what, r)
@@ -356,7 +364,69 @@ func TestListReleasesNamesWhatItLeavesOut(t *testing.T) {
 		if r := list(admin, "b"); len(r.Volumes) != 0 || !slices.Equal(r.LeftOut, []string{"v"}) {
 			t.Fatalf("a damaged chunk record: %v", r)
 		}
+		writeTestOps(t, store, kv.Op{Key: chunkKey("v", 0), Value: chunk.Value})
+
+		// A volume that never moved: its copies are placed ones only.
+		if _, err := create(s, "p", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		earnInitialChunks(t, s, "p")
+		editChunk(t, s, "p", 0, func(c *domain.IdentityChunk) { c.ReplicaRefs, c.ISRRefs = refsD, refsD })
+		if r := list(admin, "d"); len(r.LeftOut) != 0 {
+			t.Fatalf("a placed copy: %v", r)
+		}
+		placed, _, err := store.Get(context.Background(), chunkKey("p", 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, _, err := store.Get(context.Background(), volumeKey("p"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for what, damage := range map[string]kv.Op{
+			"header":          {Key: volumeKey("p"), Value: []byte("not json")},
+			"chunk cut short": {Key: chunkKey("p", 0), Value: placed.Value[:10]},
+			"chunk":           {Key: chunkKey("p", 0), Value: bytes.Replace(placed.Value, []byte(`"isr_refs"`), []byte(`"isr_refz"`), 1)},
+		} {
+			writeTestOps(t, store, damage)
+			if r := list(admin, "d"); !slices.Equal(r.LeftOut, []string{"p"}) {
+				t.Fatalf("a placed copy, damaged %s: %v", what, r)
+			}
+			writeTestOps(t, store, kv.Op{Key: volumeKey("p"), Value: header.Value}, kv.Op{Key: chunkKey("p", 0), Value: placed.Value})
+		}
+		// Enrollment could not tell its stores: any may hold a copy.
+		unlocate(t, s, "p", 0)
+		if r := list(admin, "e"); !slices.Equal(r.LeftOut, []string{"p"}) {
+			t.Fatalf("copies not located: %v", r)
+		}
+		if r := releaseList(t, s, "e", ""); len(r.LeftOut) != 0 {
+			t.Fatalf("copies not located, for the node: %v", r)
+		}
 	})
+}
+
+// failingHeader fails the reads of one volume's header.
+type failingHeader struct {
+	kv.KV
+	id string
+}
+
+func (f failingHeader) GetBounded(ctx context.Context, key string, maxBytes int) (kv.Entry, bool, error) {
+	if key == volumeKey(f.id) {
+		return kv.Entry{}, false, errors.New("no leader")
+	}
+	return f.KV.GetBounded(ctx, key, maxBytes)
+}
+
+// A store that does not answer is no damaged volume: the page fails, and the node asks again.
+func TestListReleasesFailsWithTheStore(t *testing.T) {
+	s := releaseFixture(t, kv.NewMem(time.Now))
+	carryOut(t, s, "v", "b", "c")
+	s.kv = failingHeader{s.kv, "v"}
+	_, err := s.ListReleases(identityIO("b"), &metav1.ListReleasesRequest{Ref: refsOfNodes("b")[0], ObservedStoreGeneration: 1})
+	if code(err) != codes.Unavailable {
+		t.Fatal(err)
+	}
 }
 
 // A deletion pending from before enrollment, whose volume incarnation nothing records, is

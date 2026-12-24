@@ -71,9 +71,17 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 	}
 	for _, rec := range records {
 		id, index, ok := parseChunkKey(rec.Entry.Key)
+		if !rec.Found || !ok {
+			continue
+		}
+		// Any store may hold what a record without its replicas, or an unreadable one, is about.
+		if admin && (unlocatedChunk(rec.Entry.Value) || !json.Valid(rec.Entry.Value)) {
+			leaveOut(id)
+			continue
+		}
 		// Most chunks release nothing: look for the store before decoding.
 		released := bytes.Contains(rec.Entry.Value, []byte(`"released_refs"`))
-		if !rec.Found || !ok || !released && !admin || !bytes.Contains(rec.Entry.Value, []byte(ref.DeviceUUID)) {
+		if !released && !admin || !bytes.Contains(rec.Entry.Value, []byte(ref.DeviceUUID)) {
 			continue
 		}
 		if id != volume {
@@ -91,16 +99,15 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 				if !h.Creating && !h.Deleting && h.IdentityState != domain.IdentityStateQuarantined {
 					header = &h
 				}
-			case codes.NotFound, codes.FailedPrecondition, codes.DataLoss:
+			case codes.DataLoss:
+				slog.Warn("a damaged volume's released copies stay", "volume", id, "err", err)
+			case codes.NotFound, codes.FailedPrecondition:
 			default:
 				return nil, errStatus(err)
 			}
 		}
 		if header == nil {
 			leaveOut(id)
-			continue
-		}
-		if !released {
 			continue
 		}
 		c, err := domain.DecodeIdentityChunk(rec.Entry.Value, header.Replicas)

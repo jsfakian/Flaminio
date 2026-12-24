@@ -619,3 +619,11 @@ No Critical, High or Medium.
   volume. `releases` names such volumes now. Its test found that one damaged header failed the listing for all volumes, so
   that the node deleted no released copy: fixed.
 - **Three Nits,** fixed: a comment, two checks that took a failed command for an empty list, a long line.
+
+### Round 5, the listing of releases — e887a45d (code and security)
+
+No Critical or High.
+- **R5-1 (Medium):** no test of a volume with placed copies only. **R5-2 (Medium), R5-3 (Low):** a chunk whose stores
+  enrollment could not tell, or a damaged one that was never moved, was not named.
+- **R5-4 (Low):** the guide's `make vol-delete` without a name would have deleted `vol1`.
+- **R5-5 to R5-7 (Low):** a displaced assertion; a damaged header is logged now; no test that a failing etcd fails the page.

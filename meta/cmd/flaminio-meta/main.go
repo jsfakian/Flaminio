@@ -274,7 +274,8 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   (docs/issues/13).
   releases: the chunks moved off <node> whose copies its present store has yet to delete, by volume;
   {} if there are none. "leftOut" names the volumes with a copy there that it cannot speak for: being
-  created or deleted, quarantined, or with a record that cannot be read. Format no store with either.
+  created or deleted, quarantined, or with a record that cannot be read; one whose records do not say which
+  stores hold a copy is named for every node. Format no store while one is named.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
