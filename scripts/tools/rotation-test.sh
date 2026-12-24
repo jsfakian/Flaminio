@@ -199,7 +199,9 @@ kubectl_w() {
             local node=fl-w name=
             [[ ! -e $STATE/hostile-node ]] || node=$(cat "$STATE/hostile-node")
             [[ ! -e $STATE/hostile-name ]] || name=$(cat "$STATE/hostile-name")
-            jq -cn --arg node "$node" --arg name "$name" --argjson pending "$([[ -e $STATE/pending ]] && echo '[["flaminio-failover", null]]' || echo '[]')" '{items: [$pending[], ["flaminio-csi-node", "fl-a"], ["flaminio-csi-node", "fl-b"], ["flaminio-csi-node", "rhythm"], ["flaminio-csi-controller", $node, $name], ["flaminio-failover", "fl-w"]
+            local failover='"fl-w"' extra=""
+            [[ ! -e $STATE/failover-pending ]] || failover=null extra=', ["flaminio-csi-controller", "fl-w", "-2"]'
+            jq -cn --arg node "$node" --arg name "$name" --argjson pending "$([[ -e $STATE/pending ]] && echo '[["flaminio-failover", null]]' || echo '[]')" '{items: [$pending[], ["flaminio-csi-node", "fl-a"], ["flaminio-csi-node", "fl-b"], ["flaminio-csi-node", "rhythm"], ["flaminio-csi-controller", $node, $name], ["flaminio-failover", '"$failover]$extra"'
                 | {metadata: {namespace: "flaminio-system", name: "\(.[0])-\(.[1])\(.[2] // "")", uid: "u", labels: {app: .[0]}}, spec: {nodeName: .[1]}, status: {containerStatuses: [{restartCount: 0}]}}]}'
             ;;
         "get pods "*) echo "{\"items\":[$([[ ! -e $STATE/pod ]] || kubectl_w get pod)]}" ;;
@@ -423,6 +425,9 @@ by_hand
 check "a pod on no Node yet" 0 pending
 restored
 check "no Node for the controller's only pod" 1 hostile-node=
+uncalled " 30m$"
+said "pods missing in flaminio-system"
+check "no Node for the failover controller, beside two CSI controllers" 1 failover-pending
 uncalled " 30m$"
 said "pods missing in flaminio-system"
 check "csi-test dies" 1 csi-dies

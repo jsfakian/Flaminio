@@ -267,7 +267,8 @@ make pki-issue                              # the pairs of fl-a, fl-b and fl-w b
 - **What a process logs:** `certificate picked up` at its start and at each renewal, with the identity,
   serial and expiry; `certificate refused`, with the reason, for files it cannot use (it keeps the pair it
   has); `certificate expires soon`, from a third of the life left; `certificate expired`.
-  `sudo journalctl -u flaminio-node | grep certificate` on a VM; `make csi-logs` for the pods.
+  `sudo journalctl -u flaminio-node | grep certificate` on a VM; `kubectl logs -n flaminio-system <pod> |
+  grep certificate` for the pods (`make csi-logs` shows only their last lines).
 - **An expired certificate:** `make pki-renew`. An expired pair is due, and the process takes the new one
   within 15 seconds, with no restart. Until then its open connections go on and its new ones are refused
   (`certificate expired`, `CertificateExpired`, `expired certificate`).
@@ -1300,6 +1301,6 @@ corrupt without a kernel bug.
 |---|---|
 | `bash >= 4.4 required` | `brew install bash`, and make sure `/opt/homebrew/bin` comes before `/bin` in `PATH` |
 | `make net-check` fails | `scripts/lab.sh net-setup` again. Then `ENV_VARS=… scripts/host/net-forward.sh status` on rhythm-backup, or simply look for `flaminio-lab` in `sudo iptables -S FORWARD` |
-| `certificate expired`, `CertificateExpired` or `expired certificate` in a log | `make pki-renew`; nothing to restart |
+| `certificate expired`, `CertificateExpired` or `expired certificate` in a log | `make pki-renew`, with `VM=<server>` for a physical node; the demo's Secret as above. Nothing to restart |
 | VM has no network | `make vm-console VM=a` (exit with `Ctrl-]`), and check `sudo ufw status` on the host |
 | VM unreachable after it was recreated | It got a new host key. `make vm-destroy` cleans `.lab/known_hosts`; otherwise run `ssh-keygen -R <ip> -f .lab/known_hosts` |

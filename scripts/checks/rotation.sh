@@ -57,7 +57,7 @@ is_member() { local vm; for vm in $members; do [[ $1 != "$vm" ]] || return 0; do
 # the pair, on VM, under /etc/flaminio. The physical nodes, which this renewal leaves alone, are left out.
 # What Kubernetes answers goes into commands on other machines: only a valid name on a known Node does.
 processes() {
-    local vm pods app name node
+    local vm pods app name node row
     for vm in "$VM_A" "$VM_B" "$VM_W"; do
         echo "unit $vm flaminio-meta use=meta $vm meta-pki/meta"
         echo "unit $vm flaminio-meta use=etcd-client $vm meta-pki/meta-etcd"
@@ -81,7 +81,10 @@ processes() {
         esac >>"$logs/pods"
     done <<<"$pods"
     # One node plugin on each data VM, and both controllers: else something is not checked.
-    [[ $(wc -l <"$logs/pods") -ge 4 ]] || { echo "pods missing in flaminio-system" >&2; return 1; }
+    for row in "$VM_A [^ ]*/flaminio-csi use=csi $VM_A agent-pki/agent" "$VM_B [^ ]*/flaminio-csi use=csi $VM_B agent-pki/agent" \
+        "[^ ]* [^ ]*/flaminio-csi use=csi $VM_W pki/csi-controller" "[^ ]* [^ ]*/failover use=csi $VM_W pki/csi-controller"; do
+        grep -qx "pod $row" "$logs/pods" || { echo "pods missing in flaminio-system" >&2; return 1; }
+    done
     cat "$logs/pods"
 }
 

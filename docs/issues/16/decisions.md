@@ -402,3 +402,8 @@ unchanged. Where the design's mechanics name code that changed since, these win 
     Rust: non-blank bytes after the last whole PEM block count as a cut. A start takes what it took before (S7, "no
     new check"), and then logs `certificate refused`, `<cert> is cut short`, once. A block that is cut makes a
     Rust process not start, as before; Go's `X509KeyPair` ignores it.
+14. **Small behaviour the reviews added:** `flaminio-meta`'s client refuses `--key` or `--ca` without `--cert`, which
+    used to mean plain text; a SIGTERM during `serve`'s setup is a clean stop; an IPv6 metadata endpoint works in the
+    data plane; the demo's controller key passes through a private temporary directory, and the old
+    `.lab/demo/csi-tls` is deleted. `pki.sh file` reads its content from stdin, ended by a `.end` line, because the
+    token key is among it; the lock is 0600 and waited for at most 60 s.

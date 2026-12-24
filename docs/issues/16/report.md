@@ -472,3 +472,24 @@ R1-D1 to R1-D6 fixed.
   test. Two Nits: the Makefile's help, the message for an empty file.
 
 All fixed in the commit that follows, each with a test that fails without its fix.
+
+### Round 3, scripts — 7ae027dd (code and security)
+
+Every finding of round 2 fixed. Nothing Low or worse.
+- **R3-1 (Nit):** the lab check counted pods in total, so a second controller could hide a missing failover pod.
+  Fixed: one row is required for each.
+
+Status: clear.
+
+### Conformance — 7ae027dd
+
+PASS for S1 to S15 and the invariant. Two imprecise sentences in `docs/lab.md` corrected.
+
+Owed, on the lab: `make rotation-test` (many rotations; `EXPIRE=c`; the week). Until it runs, these rest on review and
+on offline tests: etcd's pick-up, the metadata service's group under `DynamicUser`, the node plugin's directory mount,
+the Secret's projection, and S3 and S5 under load. Issue #16 stays open for that and for its step 1 (#43).
+
+### Checks
+
+On 3cd3e666, the final Go and Rust code: `make test`, `contracts`, `sanitize QUICK=1`, `race`, `hygiene`, `sim`, all
+passed. `make lint` passed on the commit that is pushed.
