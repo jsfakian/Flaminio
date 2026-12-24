@@ -457,3 +457,18 @@ No Critical, High or Medium. No way found for a rotation to make a handshake suc
 
 All of R1-S1 to R1-S4 and R1-D1 to R1-D6 are fixed in the commit that follows, each with a test that fails without
 its fix.
+
+### Round 2, scripts and what changed since round 1 — 8cc673aa (security)
+
+R1-S1 to R1-S5 closed; each fix was undone, and its test failed.
+- **R2-S1 (Low):** a server named twice was worked on again after its container guard had tripped.
+- **R2-S2, R2-S3, R2-S4 (Nits):** `put_file`'s end marker was in the base64 alphabet; two checks had no test.
+
+### Round 2, scripts — 8cc673aa (code)
+
+R1-D1 to R1-D6 fixed.
+- **R2-D1 (Low):** a pod not yet scheduled failed the lab check. **R2-D2 (Low):** `put_file` needed bash as the
+  login shell. **R2-D3, R2-D4 (Low):** the bound on `HOURS` and the restore's wait for the metadata service had no
+  test. Two Nits: the Makefile's help, the message for an empty file.
+
+All fixed in the commit that follows, each with a test that fails without its fix.

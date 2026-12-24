@@ -591,11 +591,12 @@ issue() {
 }
 
 # put_file VM NAME FILE: one of the files that are not a pair. The token key is among them: its
-# content goes on stdin, so the script, which has no secret, is in the command line instead.
+# content goes on stdin, so the script, which has no secret, is in the command line instead: in single
+# quotes, for the login shell of a server may be any (printf %q writes newlines as only bash reads them).
 put_file() {
     local vm=$1 name=$2 file=$3 script
-    script=$(cat "$SCRIPTS/guest/common.sh" "$SCRIPTS/guest/pki.sh") || return
-    { base64 <"$file" && echo end; } | member_ssh "$vm" "bash -c $(printf %q "$script") pki.sh file $(printf %q "$name")"
+    script=$(cat "$SCRIPTS/guest/common.sh" "$SCRIPTS/guest/pki.sh" | sed "s/'/'\\\\''/g") || return
+    { base64 <"$file" && echo .end; } | member_ssh "$vm" "bash -c '$script' pki.sh file $(printf %q "$name")"
 }
 
 # The identities of a VM or a physical node, a line each: NAME CA ID FLAGS... (CA: a directory of
@@ -744,7 +745,7 @@ renew_pass() {
 # server whose containers changed ends it after that pass, also with EVERY: the next pass would take
 # the change for the state to keep.
 pki_renew() {
-    local dir="$LOCAL_STATE_DIR/pki" vms=() arg names rc every=0
+    local dir="$LOCAL_STATE_DIR/pki" vms=() arg names name rc every=0
     if [[ -n ${EVERY:-} ]]; then
         [[ $EVERY =~ ^([1-9][0-9]{0,5})([smhd])$ ]] || die "EVERY must be a number of s, m, h or d (1h), not '$EVERY'"
         every=${BASH_REMATCH[1]}
@@ -753,8 +754,8 @@ pki_renew() {
     (($# > 0)) || set -- overlay
     for arg; do
         if is_phys "$arg"; then names=$arg; else names=$(vms_of "$arg") || return; fi
-        # shellcheck disable=SC2206 # one word per VM
-        vms+=($names)
+        # Each once a pass: a server whose containers changed is not worked on again.
+        for name in $names; do [[ " ${vms[*]} " == *" $name "* ]] || vms+=("$name"); done
     done
     # It never makes a CA: the old one signed what the peers trust.
     [[ -f $dir/flaminio/ca.crt && -f $dir/etcd/ca.crt ]] || die "no lab CAs in $dir (make pki-issue)"

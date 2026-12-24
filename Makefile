@@ -371,7 +371,7 @@ cluster-up: ## fl-w, overlay, identities, etcd and the metadata service on a, b 
 	$(LAB) etcd up
 	$(LAB) meta up
 
-pki-issue: ## (Re)issue every VM's certificates, with new keys made in the VMs (CAs in .lab/pki; CERT_LIFE=24h instead of 30 days); no restart needed
+pki-issue: ## (Re)issue the certificates of fl-a, fl-b and fl-w (VM=c: of fl-c) but the CSI controller's (make csi-deploy, pki-renew), with new keys made in the VMs (CAs in .lab/pki; CERT_LIFE=24h instead of 30 days); no restart needed
 	CERT_LIFE='$(CERT_LIFE)' $(LAB) pki issue $(if $(filter-out all,$(VM)),$(VM),cluster)
 
 pki-renew: ## Renew the certificates with less than half their life left, on every VM (VM="a rhythm": on these; EVERY=1h: again and again; CERT_LIFE=24h; FORCE=1: all); restarts nothing

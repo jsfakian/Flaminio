@@ -39,6 +39,9 @@ cp "$scripts/lab.conf" "$scripts/lib.sh" "$t/repo/scripts/"
 #   listener-once   the same, the first time only
 #   meta-smoke-dies meta-smoke ends with etcd stopped on fl-w and fl-b, and fl-b's metadata service given up
 #   csi-dies        csi-test ends without deleting its namespace
+#   slow-meta       N: once the check has failed, the metadata service answers after N tries; before, no node starts
+#   clock           what a VM says that its time is
+#   pending         a pod of the failover controller is on no Node yet
 #   hostile-name, hostile-node   what Kubernetes says of the controller's pod
 #   no-expiry, no-refusal, meta-answers   fl-c's node never expires, its new sessions are not refused,
 #                   the metadata service answers its expired pair; meta-down: it does not answer at all
@@ -183,7 +186,7 @@ vssh() {
         "systemctl is-active --quiet flaminio-etcd") [[ ! -e $STATE/stopped.$vm.etcd ]] ;;
         *"systemctl reset-failed flaminio-meta"*"systemctl start flaminio-meta") rec "start $vm meta"; rm -f "$STATE/stopped.$vm.meta" ;;
         "systemctl show "*) for v in flaminio-etcd flaminio-meta flaminio-node; do echo "Id=$v ActiveEnterTimestamp=$(cat "$STATE/started/$vm.$v" 2>/dev/null | tr -d '\n')"; done ;;
-        "date +%s") cat "$STATE/now" ;;
+        "date +%s") if [[ -e $STATE/clock ]]; then cat "$STATE/clock"; else cat "$STATE/now"; fi ;;
         *"install -m 755"*) cat >/dev/null; rec "client on $vm" ;;
         "kubectl apply "*) cat >"$STATE/manifest"; rec "apply"; touch "$STATE/namespace" "$STATE/pod" "$STATE/volumes/pvc-1" ;;
         *"systemctl restart flaminio-meta"*) rec "restart $vm meta"; rm -f "$STATE/deaf/$vm.meta-pki"* ;;
@@ -196,7 +199,7 @@ kubectl_w() {
             local node=fl-w name=
             [[ ! -e $STATE/hostile-node ]] || node=$(cat "$STATE/hostile-node")
             [[ ! -e $STATE/hostile-name ]] || name=$(cat "$STATE/hostile-name")
-            jq -cn --arg node "$node" --arg name "$name" '{items: [["flaminio-csi-node", "fl-a"], ["flaminio-csi-node", "fl-b"], ["flaminio-csi-node", "rhythm"], ["flaminio-csi-controller", $node, $name], ["flaminio-failover", "fl-w"]
+            jq -cn --arg node "$node" --arg name "$name" --argjson pending "$([[ -e $STATE/pending ]] && echo '[["flaminio-failover", null]]' || echo '[]')" '{items: [$pending[], ["flaminio-csi-node", "fl-a"], ["flaminio-csi-node", "fl-b"], ["flaminio-csi-node", "rhythm"], ["flaminio-csi-controller", $node, $name], ["flaminio-failover", "fl-w"]
                 | {metadata: {namespace: "flaminio-system", name: "\(.[0])-\(.[1])\(.[2] // "")", uid: "u", labels: {app: .[0]}}, spec: {nodeName: .[1]}, status: {containerStatuses: [{restartCount: 0}]}}]}'
             ;;
         "get pods "*) echo "{\"items\":[$([[ ! -e $STATE/pod ]] || kubectl_w get pod)]}" ;;
@@ -245,7 +248,7 @@ metactl() {
         return
     fi
     case $1 in
-        nodes) ;;
+        nodes) if slow; then echo $(($(cat "$STATE/slow-meta") - 1)) >"$STATE/slow-meta"; return 1; fi ;;
         get)
             if [[ $2 == vol1 ]]; then [[ -e $STATE/volume ]]; return; fi
             echo '{"volume":{"held":false,"chunks":[{"replicaRefs":[{"node":"fl-a"},{"node":"fl-b"},{"node":"fl-c"}]}]}}'
@@ -265,7 +268,8 @@ cmd_pki() {
 issue_identity() { rec "issue $2 ${CERT_LIFE:-30d}"; put fl-w pki/csi-controller; }
 csi_controller_secret() { rec secret; }
 cmd_etcd() { rec "etcd $*"; rm "$STATE/stopped.$2.etcd"; }
-ensure_nodes() { rec "ensure_nodes FORMAT=$FORMAT"; quorum || die "no quorum"; }
+slow() { [[ -e $STATE/failed && $(cat "$STATE/slow-meta" 2>/dev/null || echo 0) != 0 ]]; }
+ensure_nodes() { rec "ensure_nodes FORMAT=$FORMAT"; quorum && ! slow || die "the metadata service does not answer"; }
 ensure_node_c() { rec "ensure_node_c FORMAT=$FORMAT"; }
 cmd_node() { rec "node $*"; restarted "$2" flaminio-node; }
 cmd_vol() { rec "vol $* $VOL"; }
@@ -363,6 +367,7 @@ life=9m every=1m check "a life under 10 minutes" 1; refused "10m or more"
 life=1d check "a life in days" 1; refused "CERT_LIFE must be"
 every=10m check "a renewal too rare" 1; refused "too rare"
 life=24h every=1h check "too few renewals" 1; refused "too few for ten"
+hours=7 life=50m every=12m check "time for eleven renewals, not twelve" 1; refused "too few for ten"
 hours=168 life=24h every=1h check "the week, but no volume" 1 -volume; refused "no volume vol1"
 expire=b check "EXPIRE of another VM" 1; refused "EXPIRE must be c"
 check "no fl-c" 1 -lab/fl-c; refused "no fl-c"
@@ -409,6 +414,17 @@ in_order "^warned$" "^heal fl-a$" "^heal fl-c$" "^issue fl-a 30d$" "^issue csi-c
 check "meta-smoke dies with two etcd members stopped" 1 meta-smoke-dies
 in_order "^warned$" "^issue fl-c 30d$" "^etcd up fl-b$" "^etcd up fl-w$" "^start fl-b meta$" "^ensure_nodes" "^delete namespace"
 by_hand
+check "a metadata service that answers after a while" 1 fails-csi slow-meta=3
+by_hand
+expire=c check "a VM whose time is a command" 1 "clock=1;id"
+said "does not tell its time"
+uncalled "^cut"
+by_hand
+check "a pod on no Node yet" 0 pending
+restored
+check "no Node for the controller's only pod" 1 hostile-node=
+uncalled " 30m$"
+said "pods missing in flaminio-system"
 check "csi-test dies" 1 csi-dies
 said "csi-test left the namespace flaminio-test: delete it before the next rotation-test"
 unsaid "namespace flaminio-test-block:"

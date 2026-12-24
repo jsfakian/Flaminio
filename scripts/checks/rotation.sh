@@ -68,7 +68,8 @@ processes() {
     : >"$logs/pods"
     while IFS=$'\t' read -r app name node; do
         case $app in flaminio-csi-node | flaminio-csi-controller | flaminio-failover) ;; *) continue ;; esac
-        ! is_phys "$node" || continue
+        # One on no Node yet runs nothing: whether enough do is seen below.
+        if [[ -z $node ]] || is_phys "$node"; then continue; fi
         if ! valid_id "$name" || ! is_member "$node"; then
             printf 'refused: the pod %q on the Node %q\n' "$name" "$node" >&2
             return 1

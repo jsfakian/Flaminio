@@ -2,7 +2,7 @@
 # This node's keys and certificates, under /etc/flaminio (docs/issues/16). Usage:
 #   pki.sh csr NAME       RUN: a new key (ECDSA P-256) in NAME.key.RUN.new; prints a CSR for it
 #   pki.sh install NAME   RUN, CERT (base64 PEM): puts that key and its certificate in place
-#   pki.sh file NAME      replaces a file that is not a pair; its base64 on stdin, then a line "end"
+#   pki.sh file NAME      replaces a file that is not a pair; its base64 on stdin, then a line ".end"
 #   pki.sh due NAME...    a line each, "NAME due|fresh|absent"; FORCE=1: every pair there is due
 # Private keys are made here and never leave the node. A pair's two files are replaced by renames
 # under one lock, so a process that watches them (ADR 0013) never reads half a file. It restarts
@@ -216,10 +216,12 @@ case $action in
         ;;
     file)
         rest=$(row file "$name") || die "unknown file '$name'"
-        # On stdin, for a command line can be read by others; the last line tells it from one cut short.
+        # On stdin, for a command line can be read by others; the last line, which is not base64, tells
+        # it from one cut short.
         data=$(cat)
-        [[ $data == *$'\nend' ]] || die "$name was cut short on its way: nothing changed"
-        data=${data%$'\nend'}
+        [[ $data != .end ]] || die "$name is empty: nothing changed"
+        [[ $data == *$'\n.end' ]] || die "$name was cut short on its way: nothing changed"
+        data=${data%$'\n.end'}
         printf '%s' "$data" | base64 -d >/dev/null || die "$name is not base64"
         read -r file_mode rest <<<"$rest"
         for dir in $rest; do

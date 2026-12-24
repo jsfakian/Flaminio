@@ -81,7 +81,7 @@ pki() {
         bash "$t/script" "$@" 2>"$s/err" <"${input:-/dev/null}") || rc=$?
     [[ ! -e $s/open-lock ]] || fail "the lock was taken while another user could open it"
 }
-content() { base64; echo end; } # what \`file\` reads
+content() { base64; echo .end; } # what \`file\` reads
 ok() { ((rc == 0)) || fail "exit $rc: $(tail -2 "$s/err")"; }
 refused() { # MESSAGE
     ((rc != 0)) || fail "exit 0, want a refusal"
@@ -260,7 +260,7 @@ input=$s/input pki -- file token.key
 ok
 [[ $(<"$r/pki/token.key") == secret-token && $(mode "$r/pki/token.key") == 600 ]] || fail "token.key"
 ! grep -qE "$(echo secret-token | b64)|secret-token" "$s/argv" || fail "the token key is in a command line, which sudo logs"
-echo "%%%" >"$s/input"; echo end >>"$s/input"
+echo "%%%" >"$s/input"; echo .end >>"$s/input"
 input=$s/input pki -- file ca.crt
 refused "not base64"
 for cut in 0 4 65; do # nothing, a part that is valid base64, a whole line
@@ -268,6 +268,14 @@ for cut in 0 4 65; do # nothing, a part that is valid base64, a whole line
     input=$s/input pki -- file ca.crt
     refused "cut short"
 done
+# Cut inside the last line; and after three letters of a line that begins as a word would.
+head -c -2 "$t/ca.input" >"$s/input"
+input=$s/input pki -- file ca.crt
+refused "cut short"
+{ printf '%057d' 0; echo endless0 | base64 -d; } | content | head -c 80 >"$s/input"
+[[ $(tail -1 "$s/input") == end ]] || fail "setup: $(tail -1 "$s/input")"
+input=$s/input pki -- file ca.crt
+refused "cut short"
 cmp -s "$r/pki/ca.crt" "$t/ca.crt" || fail "ca.crt changed"
 none_new
 
@@ -373,14 +381,18 @@ for f in issue put_file identities issue_identity cmd_pki renew_names renew_vm r
 done
 export KUBECTL_W="sudo kubectl"
 
-# put_file, by the real transport: a fake ssh runs the command that it is given, as sshd does.
-stub ssh 'PATH='"$t/bin:$real"' exec bash -c "${@: -1}"'
+# put_file, by the real transport: a fake ssh runs the command that it is given, as sshd does, with a
+# login shell that need not be bash.
+stub ssh 'PATH='"$t/bin:$real"' exec sh -c "${@: -1}"'
 chmod +x "$t/bin/ssh"
 put_real() ( # VM NAME FILE
     # shellcheck disable=SC2317 # called by lib.sh
     on_host() { [[ -e $s/on-host ]]; }
     # shellcheck disable=SC2030 # for what it runs
     export PATH=$t/bin:$real HOME=$t/home STATE=$s FLAMINIO_SCRIPT_TEST=1 PKI_ROOT=$r
+    # breaks: the file cannot be read to its end.
+    # shellcheck disable=SC2317 # called by put_file
+    base64() { if [[ -e $s/breaks ]]; then head -c 9 | command base64; return 1; else command base64 "$@"; fi; }
     put_file "$@" 2>"$s/err"
 )
 printf 'secret\\token 100%%s\n\n' >"$t/token.key"
@@ -394,6 +406,18 @@ for vm in "$VM_A" "$PHYS_A" on-host; do
     [[ -e $s/on-host ]] || grep -q "pki.sh file token.key" "$s/argv" || fail "ssh was not used"
     ! grep -qF -e "$(b64 <"$t/token.key" | cut -c1-16)" -e 'secret' "$s/argv" || fail "the key is in a command line"
 done
+fresh "a file that is read in part"
+touch "$s/breaks"
+rc=0
+put_real "$VM_A" token.key "$t/token.key" </dev/null || rc=$?
+refused "token.key was cut short"
+[[ ! -e $r/pki/token.key ]] || fail "it was installed"
+fresh "an empty file"
+rc=0
+put_real "$VM_A" token.key /dev/null </dev/null || rc=$?
+refused "token.key is empty: nothing changed"
+[[ ! -e $r/pki/token.key ]] || fail "it was installed"
+
 # The fake lab, in the case's directory $w: due.VM what pki.sh due prints there (default: all fresh),
 # down.VM ssh fails, drops.VM.NAME it fails at that install, sign-fails.NAME, secret the tls.crt in the
 # Secret, file the one on fl-w, no-k8s, api-down. Every call goes to $w/calls.
@@ -410,7 +434,7 @@ run_on_member() {
     esac
 }
 member_ssh() {
-    [[ $2 == "bash -c "*" pki.sh file "* && $(tail -1) == end ]] || return 1
+    [[ $2 == "bash -c "*" pki.sh file "* && $(tail -1) == .end ]] || return 1
     rec "$1 pki.sh file ${2##* }"
 }
 ca_tool() {
@@ -526,15 +550,18 @@ if [[ $* == *" apply "* ]]; then cat; exit; fi
 for a; do
     [[ $a != --from-file=* ]] || { f=${a#*=*=}; ls -ld "$f" "${f%/*}" >>"$w/ls"; echo "${a%%/*}$(<"$f")" >>"$w/calls"; }
 done
-[[ ! -e $w/killed ]] || { kill -TERM "$PPID" $(ps -o ppid= -p "$PPID"); sleep 1; }
+[[ ! -e $w/killed ]] || kill -TERM "$(<"$w/shell")"
 SH
 chmod +x "$t/kubectl/kubectl"
 demo_key="mkdir tmp; mkdir -p $LOCAL_STATE_DIR/demo/csi-tls; echo old >$LOCAL_STATE_DIR/demo/csi-tls/tls.key; chmod 0644 $LOCAL_STATE_DIR/demo/csi-tls/tls.key"
+# Notes the shell that has the directory, for the signal: it is the one that sets the traps.
+# shellcheck disable=SC2064,SC2317 # its arguments are quoted already; called by csi_controller_secret
+trap_noted() { echo "$BASHPID" >"$w/shell"; builtin trap "$@"; }
 for how in "" no-ca killed; do
     want=0
     [[ -z $how ]] || want=1
     lab "the demo's Secret, made ($how)" "$want" "$demo_key; [[ -z '$how' ]] || touch '$how'" \
-        'umask 000; export w TMPDIR=$w/tmp PATH=$t/kubectl:$PATH; csi_controller_secret'
+        'trap() { trap_noted "$@"; }; umask 000; export w TMPDIR=$w/tmp PATH=$t/kubectl:$PATH; csi_controller_secret'
     [[ -z $(ls -A "$w/tmp") ]] || fail "it stays: $(ls "$w/tmp"/*)"
     [[ ! -e $LOCAL_STATE_DIR/demo/csi-tls/tls.key ]] || fail "the old key stays"
     [[ $how == no-ca ]] || called '^--from-file=tls.key=content of csi-controller.key$'
@@ -558,6 +585,8 @@ for every in "" 2m; do
         uncalled "^sleep"
     done
 done
+lab "a server named twice" 1 "$due_phys; touch restarts.rhythm" "cmd_pki renew rhythm b rhythm fl-b"
+installed "rhythm io;rhythm agent;fl-b io;"
 lab "a container that restarts, and a signature that fails" 1 "$due_phys; touch restarts.rhythm sign-fails.io" "EVERY=2m cmd_pki renew rhythm"
 said "check them now; not renewed: io"
 lab "a container that does not run before" 1 "$due_phys; touch stopped.rhythm" "cmd_pki renew rhythm"
