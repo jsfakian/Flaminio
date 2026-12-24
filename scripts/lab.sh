@@ -1085,7 +1085,8 @@ cmd_partition() {
 
     # Whatever happens from here, fl-a ends up connected and the probes stopped: also when a Ctrl-C has
     # ended the `tee` this writes to, and a message fails.
-    trap 'trap "" HUP INT TERM PIPE; set +e; warn "healing $VM_A after a failure"
+    exec 3>&2 # a signal finds the output of the command it met, which may be discarded
+    trap 'trap "" HUP INT TERM PIPE; set +e; exec 2>&3; warn "healing $VM_A after a failure"
           run_on_vm "$VM_A" "$SCRIPTS/guest/partition.sh" off >/dev/null 2>&1;
           probe "$VM_A" stop reader; probe "$VM_A" stop writer' EXIT
     t_cut=$(run_on_vm "$VM_A" "$SCRIPTS/guest/partition.sh" on)
@@ -2294,7 +2295,8 @@ cmd_domain_drain_test() {
     [[ -z $out ]] || die "volumes exist ($out): their replicas on $VM_B would move too. Delete them first (make vol-delete)"
 
     # Whatever happens from here, the nodes are undrained and fl-c has no zone, as before.
-    trap 'trap "" HUP INT TERM PIPE; set +e
+    exec 3>&2 # as in cmd_partition
+    trap 'trap "" HUP INT TERM PIPE; set +e; exec 2>&3
           warn "restoring $VM_B and $VM_C after a failure; delete the volumes dz18s and dz18b by hand";
           metactl "$VM_A" "$VM_A" undrain "$VM_B" >/dev/null || warn "undrain $VM_B by hand"
           metactl "$VM_A" "$VM_A" undrain "$VM_C" >/dev/null || warn "undrain $VM_C by hand"
@@ -2451,7 +2453,8 @@ cmd_chaos() {
     valid_id "$VOL" || die "invalid volume id"
     local rounds=${ROUNDS:-4} target=$VM_A other=$VM_B r load_pid rc start faults t0 summary=() dev
     ensure_nodes
-    trap 'trap "" HUP INT TERM PIPE; set +e; warn "chaos run interrupted: healing"
+    exec 3>&2 # as in cmd_partition
+    trap 'trap "" HUP INT TERM PIPE; set +e; exec 2>&3; warn "chaos run interrupted: healing"
           for v in $(vms_of all); do
             run_on_vm "$v" "$SCRIPTS/guest/partition.sh" off >/dev/null 2>&1
             run_on_vm "$v" "$SCRIPTS/guest/chaos.sh" slow off >/dev/null 2>&1; done' EXIT

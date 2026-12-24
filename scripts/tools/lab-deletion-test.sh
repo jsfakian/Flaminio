@@ -614,19 +614,19 @@ run_on_vm() { rec "$1 ${2##*/} ${*:3}"; }
 probe() { rec "probe $*"; }
 metactl() { rec "metactl ${*:3}"; }
 zone_of_c() { rec "zone '$1'"; }
-exec > >(exec true) 2>&1
-wait $! # nothing reads the output from here on
 STUBS
+lost='exec > >(exec true) 2>&1; wait $!' # nothing reads the output from there on
 puts_back() { # FUNCTION END RC CALLS: ended by END, it exits RC
     local rc=0 did
     rm -f "$t/$1.calls"
     {
         cat "$t/trap-stubs"
-        extract "$1" | awk "/^    trap '/ { on = 1 } on { print } on && /' EXIT\$/ { exit }"
+        echo "$lost"
+        extract "$1" | awk "/^    (exec 3|trap ')/ { on = 1 } on { print } on && /' EXIT\$/ { exit }"
         echo "$2"
     } >"$t/$1.sh"
     # timeout also undoes an ignored SIGINT, which would end nothing.
-    SCRIPTS=$SCRIPTS calls=$t/$1.calls timeout 20 bash "$t/$1.sh" || rc=$?
+    SCRIPTS=$SCRIPTS calls=$t/$1.calls timeout 20 env --default-signal=PIPE bash "$t/$1.sh" 2>"$t/$1.err" || rc=$?
     did=$(tr '\n' ';' <"$t/$1.calls")
     [[ $rc == "$3" && $did == "$4" ]] || {
         echo "FAIL: $1, ended by $2: exit $rc, want $3; put back: $did"
@@ -638,6 +638,14 @@ for end in "exit 1:1" 'kill -INT $$:130'; do
     puts_back cmd_partition "${end%:*}" "${end#*:}" "fl-a partition.sh off;probe fl-a stop reader;probe fl-a stop writer;"
     puts_back cmd_domain_drain_test "${end%:*}" "${end#*:}" "metactl undrain fl-b;metactl undrain fl-c;zone '';"
     puts_back cmd_chaos "${end%:*}" "${end#*:}" "fl-a partition.sh off;fl-a chaos.sh slow off;fl-b partition.sh off;fl-b chaos.sh slow off;"
+done
+# A Ctrl-C during a command whose output is discarded: what is left to do by hand is still said.
+lost="" puts_back cmd_domain_drain_test 'quiet() { kill -INT $$; sleep 1; }; quiet >/dev/null 2>&1' 130 "metactl undrain fl-b;metactl undrain fl-c;zone '';"
+for what in "undrain fl-b by hand" "undrain fl-c by hand" "clear the zone of fl-c by hand"; do
+    grep -q "$what" "$t/cmd_domain_drain_test.err" || {
+        echo "FAIL: cmd_domain_drain_test does not say '$what'"
+        failed=1
+    }
 done
 
 ((failed == 0)) || exit 1

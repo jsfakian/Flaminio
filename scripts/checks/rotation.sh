@@ -368,7 +368,8 @@ restore() {
     set +e
     # Not the terminal, whose loss would make each step fail that logs something; nor the output of the
     # command that a signal met, which wait_for discards.
-    exec >>"$logs/restore.log" 2>&1 || exec >/dev/null 2>&1
+    # Nor a log that cannot be written, on a full disk.
+    if { echo "restoring" >>"$logs/restore.log"; } 2>/dev/null; then exec >>"$logs/restore.log" 2>&1; else exec >/dev/null 2>&1; fi
     tell "restoring after a failure: this may take some minutes (its steps: $logs/restore.log)"
     stop_renewing
     for vm in "$VM_A" "$VM_C"; do try "$vm may still be cut off the overlay: scripts/guest/partition.sh off" heal "$vm"; done

@@ -170,7 +170,8 @@ restore() {
     trap '' HUP INT TERM PIPE
     set +e
     # Not the terminal, whose loss would make each step fail that logs something.
-    exec >>"$logs/restore.log" 2>&1 || exec >/dev/null 2>&1
+    # Nor a log that cannot be written, on a full disk.
+    if { echo "restoring" >>"$logs/restore.log"; } 2>/dev/null; then exec >>"$logs/restore.log" 2>&1; else exec >/dev/null 2>&1; fi
     tell "restoring after a failure: this may take some minutes (its steps: $logs/restore.log)"
     stop_drain
     rc=$?
@@ -211,7 +212,7 @@ restore() {
         try "a maintenance target still runs" wait_for "the maintenance targets to end" 120 no_maintenance
     fi
     for v in "${made[@]}"; do
-        RERUN="VOL=$v make vol-delete" try "$v is not deleted" delete_volume "$v"
+        RERUN="VOL=$v make vol-delete" try "$v is not deleted. If only $VM_C is pending for it (metactl tombstones): scripts/lab.sh vol-confirm $v $VM_C" delete_volume "$v"
         rc=$?
         ((rc == 0)) || left+=("$v")
     done
@@ -220,7 +221,7 @@ restore() {
 }
 
 # A signal that comes just as the check fails, before `restore` ignores it, would otherwise end the
-# restore with an `exit`.
+# restore with an `exit`. No test hits that moment.
 interrupted() {
     trap '' HUP INT TERM PIPE
     restore

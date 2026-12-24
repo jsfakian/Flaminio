@@ -238,7 +238,8 @@ restore() {
     set +e
     [[ -n $creating$ours ]] || return
     # Not the terminal, whose loss would make each step fail that logs something.
-    exec >>"$logs/restore.log" 2>&1 || exec >/dev/null 2>&1
+    # Nor a log that cannot be written, on a full disk.
+    if { echo "restoring" >>"$logs/restore.log"; } 2>/dev/null; then exec >>"$logs/restore.log" 2>&1; else exec >/dev/null 2>&1; fi
     [[ -z $creating ]] || tell "the create of $creating did not answer: it may exist. This run deletes nothing it is not sure to have made; if it exists: VOL=$creating make vol-delete"
     [[ -n $ours ]] || return
     tell "restoring after a failure: this may take some minutes (its steps: $logs/restore.log)"

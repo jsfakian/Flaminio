@@ -52,6 +52,7 @@ cp "$scripts/lab.conf" "$scripts/lib.sh" "$t/repo/scripts/"
 #                   does not fail: only the signal can end the check
 #   int-again=PATTERN  another, during the first such call of the restore
 #   piped           the check's output goes to a process that the first Ctrl-C ends too
+#   full                from that Ctrl-C on, restore.log cannot be written
 cat >"$t/repo/scripts/lab.sh" <<'LAB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -59,15 +60,20 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # The check sources this: $$ is then the check's own pid.
 [[ $1 != help ]] || echo $$ >"$STATE/pid"
 interrupt() { kill -INT "$(<"$STATE/pid")" || touch "$STATE/unsent"; }
+# The end of what reads the check's output. Not by PIPE, which some callers (CI) have all ignore.
+lose_output() {
+    kill -KILL "$(<"$STATE/reader")"
+    # Until its end of the pipe is closed.
+    for _ in {1..500}; do kill -0 "$(<"$STATE/reader")" 2>/dev/null || return 0; command sleep 0.01; done
+    touch "$STATE/unsent"
+}
 rec() {
     echo "$*" >>"$STATE/calls"
     if [[ -e $STATE/int && $* =~ $(<"$STATE/int") ]]; then
         rm "$STATE/int"
-        if [[ -e $STATE/reader ]]; then
-            kill -PIPE "$(<"$STATE/reader")"
-            # Until its end of the pipe is closed.
-            for _ in {1..500}; do kill -0 "$(<"$STATE/reader")" 2>/dev/null || break; command sleep 0.01; done
-        fi
+        [[ ! -e $STATE/reader ]] || lose_output
+        # shellcheck disable=SC2154 # logs: the check's own
+        [[ ! -e $STATE/full ]] || ln -s /dev/full "$logs/restore.log"
         interrupt
     elif [[ -e $STATE/int-again && ! -e $STATE/int && $* =~ $(<"$STATE/int-again") ]]; then
         rm "$STATE/int-again"
@@ -338,7 +344,8 @@ check() {
     (
         # What the caller has set changes nothing. timeout also undoes that a job in the background ignores
         # SIGINT, which bash could not trap then.
-        run=(env STATE="$s" LOCAL_STATE_DIR="$s/lab" FORMAT=1 AS=admin DEVICE=/dev/x HOURS="${hours-6}" CERT_LIFE="${life-30m}"
+        # So does env an ignored SIGPIPE, as CI may have it.
+        run=(env --default-signal=PIPE STATE="$s" LOCAL_STATE_DIR="$s/lab" FORMAT=1 AS=admin DEVICE=/dev/x HOURS="${hours-6}" CERT_LIFE="${life-30m}"
             EVERY="${every-2m}" EXPIRE="${expire-}" timeout 100 "$t/repo/scripts/checks/rotation.sh")
         if [[ -e $s/piped ]]; then
             "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
@@ -352,6 +359,8 @@ check() {
         fi
         rc=0
         wait $! || rc=$?
+        # Not to be read: it has no end.
+        [[ ! -e $s/full ]] || rm "$s"/lab/*/*/restore.log
         echo "$rc" >"$s/rc"
     ) &
 }
@@ -545,6 +554,9 @@ check "a Ctrl-C with the output lost, and a VM where no pair can be issued" 1 pi
 logged "not every certificate of fl-a is issued again: run FORCE=1 make pki-renew VM=fl-a"
 in_order "^warned$" "^issue fl-a 30d$" "^issue fl-b 30d$" "^issue fl-c 30d$" "^delete namespace"
 once
+check "a Ctrl-C, and a log that cannot be written" 1 full "int=^apply"
+said "restoring after a failure"
+restored
 }
 width=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 cases

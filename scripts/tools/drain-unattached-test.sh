@@ -47,6 +47,8 @@ ln -s "$scripts/guest" "$t/repo/scripts/guest"
 #                       does not fail: only the signal can end the check
 #   int-again=PATTERN   and another, during the first such call of the restore
 #   piped               the check's output goes to a process that the first Ctrl-C ends too
+#   gone=PATTERN        with piped: that process ends during the first such call
+#   full                from that Ctrl-C on, restore.log cannot be written
 cat >"$t/repo/scripts/lab.sh" <<'LAB'
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [[ $1 == help ]] || exit 9
@@ -55,16 +57,24 @@ chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[]
 # The check sources this: $$ is the check's own pid.
 echo $$ >"$STATE/pid"
 interrupt() { kill -INT "$(<"$STATE/pid")" || touch "$STATE/unsent"; }
+# The end of what reads the check's output. Not by PIPE, which some callers (CI) have all ignore.
+lose_output() {
+    kill -KILL "$(<"$STATE/reader")"
+    # Until its end of the pipe is closed.
+    for _ in {1..500}; do kill -0 "$(<"$STATE/reader")" 2>/dev/null || return 0; command sleep 0.01; done
+    touch "$STATE/unsent"
+}
 rec() {
     echo "$*" >>"$STATE/calls"
     if [[ -e $STATE/int && $* =~ $(<"$STATE/int") ]]; then
         rm "$STATE/int"
-        if [[ -e $STATE/reader ]]; then
-            kill -PIPE "$(<"$STATE/reader")"
-            # Until its end of the pipe is closed.
-            for _ in {1..500}; do kill -0 "$(<"$STATE/reader")" 2>/dev/null || break; command sleep 0.01; done
-        fi
+        [[ ! -e $STATE/reader ]] || lose_output
+        # shellcheck disable=SC2154 # logs: the check's own
+        [[ ! -e $STATE/full ]] || ln -s /dev/full "$logs/restore.log"
         interrupt
+    elif [[ -e $STATE/gone && $* =~ $(<"$STATE/gone") ]]; then
+        rm "$STATE/gone"
+        lose_output
     elif [[ -e $STATE/int-again && ! -e $STATE/int && $* =~ $(<"$STATE/int-again") ]]; then
         rm "$STATE/int-again"
         interrupt
@@ -257,7 +267,8 @@ check() {
     for knob; do if [[ $knob == *=* ]]; then echo "${knob#*=}" >"$s/${knob%%=*}"; else touch "$s/$knob"; fi; done
     rc=0
     # timeout also undoes an ignored SIGINT, which bash could not trap.
-    local run=(env "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 "SIZE=${size-1G}"
+    # So does env an ignored SIGPIPE, as CI may have it.
+    local run=(env --default-signal=PIPE "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 "SIZE=${size-1G}"
         timeout 60 "$t/repo/scripts/checks/drain-unattached.sh")
     if [[ -e $s/piped ]]; then
         "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
@@ -265,8 +276,10 @@ check() {
     else
         "${run[@]}" >"$s/out" 2>"$s/err" || rc=$?
     fi
-    [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again ]] || fail "a Ctrl-C did not arrive"
-    [[ $rc == "$want" ]] || fail "exit $rc, want $want: $(tail -2 "$s/err")"
+    [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again && ! -e $s/gone ]] || fail "a Ctrl-C did not arrive"
+    # Not to be read: it has no end.
+    [[ ! -e $s/full ]] || rm "$s"/lab/*/*/restore.log
+    [[ $rc =~ ^($want)$ ]] || fail "exit $rc, want $want: $(tail -2 "$s/err")"
 }
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -2 "$s/err")"; }
 unsaid() { ! grep -qsF -- "$1" "$s/err" "$s"/lab/*/*/restore.log || fail "said '$1': $(grep -hsm1 -F -- "$1" "$s/err" "$s"/lab/*/*/restore.log)"; }
@@ -454,6 +467,14 @@ check "a Ctrl-C with the output lost, and a volume that cannot be deleted" 1 pip
 logged "delete by hand: du17-"
 called "^delete_volume du17-[0-9]+-2$"
 [[ $(grep -E "^metactl (un)?drain fl-c" "$s/calls" | tail -1) == "metactl undrain fl-c" ]] || fail "fl-c is left draining"
+
+check "a Ctrl-C, and a log that cannot be written" 1 full "int=^kill"
+said "restoring after a failure"
+unsaid "not every node is alive"
+restored
+# Bash's own end: by PIPE, or by the failed write where the caller ignores that.
+check "a run that passes, with its output lost at the last line" "141|1" piped "gone=^delete_volume du17-[0-9]+-5$"
+[[ -z $(find "$s/lab" -name restore.log) ]] || fail "it restored after it had passed"
 
 ((failed == 0)) || exit 1
 echo "drain-unattached-test: ok"
