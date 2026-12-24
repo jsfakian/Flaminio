@@ -43,12 +43,33 @@ ln -s "$scripts/guest" "$t/repo/scripts/guest"
 #   no-pinned           the pod does not become Ready on one given node
 #   fail-namespace      the first deletion of the namespace times out
 #   old-epoch           no target after the crash
+#   int=PATTERN         a Ctrl-C (SIGINT, to the check itself) arrives during the first such call, which
+#                       does not fail: only the signal can end the check
+#   int-again=PATTERN   and another, during the first such call of the restore
+#   piped               the check's output goes to a process that the first Ctrl-C ends too
 cat >"$t/repo/scripts/lab.sh" <<'LAB'
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [[ $1 == help ]] || exit 9
 echo "usage"
 chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replicaRefs[].node] else (.replicas // []) end'
-rec() { echo "$*" >>"$STATE/calls"; }
+# The check sources this: $$ is the check's own pid.
+echo $$ >"$STATE/pid"
+interrupt() { kill -INT "$(<"$STATE/pid")" || touch "$STATE/unsent"; }
+rec() {
+    echo "$*" >>"$STATE/calls"
+    if [[ -e $STATE/int && $* =~ $(<"$STATE/int") ]]; then
+        rm "$STATE/int"
+        if [[ -e $STATE/reader ]]; then
+            kill -PIPE "$(<"$STATE/reader")"
+            # Until its end of the pipe is closed.
+            for _ in {1..500}; do kill -0 "$(<"$STATE/reader")" 2>/dev/null || break; command sleep 0.01; done
+        fi
+        interrupt
+    elif [[ -e $STATE/int-again && ! -e $STATE/int && $* =~ $(<"$STATE/int-again") ]]; then
+        rm "$STATE/int-again"
+        interrupt
+    fi
+}
 valid_id() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]]; }
 # Time passes faster here.
 sleep() { command sleep 0.02; SECONDS=$((SECONDS + $1)); }
@@ -235,12 +256,23 @@ check() {
     echo 2 >"$s/limit"
     for knob; do if [[ $knob == *=* ]]; then echo "${knob#*=}" >"$s/${knob%%=*}"; else touch "$s/$knob"; fi; done
     rc=0
-    PATH=$t/bin:$PATH STATE=$s LOCAL_STATE_DIR=$s/lab FORMAT=1 SIZE="${size-1G}" timeout 60 "$t/repo/scripts/checks/drain-unattached.sh" \
-        >"$s/out" 2>"$s/err" || rc=$?
+    # timeout also undoes an ignored SIGINT, which bash could not trap.
+    local run=(env "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 "SIZE=${size-1G}"
+        timeout 60 "$t/repo/scripts/checks/drain-unattached.sh")
+    if [[ -e $s/piped ]]; then
+        "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
+        rc=${PIPESTATUS[0]}
+    else
+        "${run[@]}" >"$s/out" 2>"$s/err" || rc=$?
+    fi
+    [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again ]] || fail "a Ctrl-C did not arrive"
     [[ $rc == "$want" ]] || fail "exit $rc, want $want: $(tail -2 "$s/err")"
 }
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -2 "$s/err")"; }
-unsaid() { ! grep -qF -- "$1" "$s/err" || fail "said '$1': $(grep -m1 -F -- "$1" "$s/err")"; }
+unsaid() { ! grep -qsF -- "$1" "$s/err" "$s"/lab/*/*/restore.log || fail "said '$1': $(grep -hsm1 -F -- "$1" "$s/err" "$s"/lab/*/*/restore.log)"; }
+logged() { grep -qF -- "$1" "$s"/lab/*/*/restore.log || fail "restore.log does not say '$1'"; }
+# The restore ran, and was not begun again by another signal.
+once() { [[ $(grep -c "restoring after a failure" "$s"/lab/*/*/restore.log) == 1 ]] || fail "not one restore"; }
 called() { grep -qE -- "$1" "$s/calls" || fail "no call '$1'"; }
 uncalled() { ! grep -qE -- "$1" "$s/calls" || fail "a call '$1': $(grep -m1 -E -- "$1" "$s/calls")"; }
 # in_order CALL...: the last call of the first, then one of each other after it.
@@ -375,7 +407,8 @@ in_order "^scale --replicas=0$" "^ensure_nodes" "^patch .*fl-a.*fl-b" "^delete p
 uncalled "^vol .* pvc-1$"
 restored
 check "the same, and a pod that does not start again" 1 csi fail-drain.3 stall no-restart
-said "timed out after 300s waiting for the pod to hold pvc-1"
+said "the pod does not hold pvc-1"
+logged "timed out after 300s waiting for the pod to hold pvc-1"
 in_order "^patch .*fl-a.*fl-b" "^metactl drain fl-c 2m$" "^metactl undrain fl-c$"
 in_order "^patch .*fl-a.*fl-b" "^metactl drain fl-c 2m$" "^delete namespace"
 said "scripts/lab.sh vol-confirm pvc-1 fl-c"
@@ -400,6 +433,27 @@ restored
 check "a pod step that fails, its volume staying on fl-c" 1 csi stay
 said "scripts/lab.sh vol-confirm pvc-1 fl-c"
 called "^delete namespace"
+
+# A Ctrl-C: it restores once, whatever the check was doing, also when another comes during the restore.
+check "a Ctrl-C in what wait_for runs, whose output it discards" 1 "int=^released"
+said "restoring after a failure"
+once
+restored
+check "a Ctrl-C while a drain runs, then another in the restore" 1 "int=^kill" "int-again=^ensure_nodes"
+in_order "^kill" "^stop flaminio-du17-[0-9]+-drain-2$" "^ensure_nodes" "^metactl undrain"
+once
+restored
+check "a failure, then a Ctrl-C in the restore" 1 fail-load "int-again=^delete_volume"
+once
+restored
+# It also ends the `tee` that the check writes to.
+check "a Ctrl-C with the output lost" 1 piped "int=^kill"
+once
+restored
+check "a Ctrl-C with the output lost, and a volume that cannot be deleted" 1 piped "int=^load fl-a" fail-delete=1
+logged "delete by hand: du17-"
+called "^delete_volume du17-[0-9]+-2$"
+[[ $(grep -E "^metactl (un)?drain fl-c" "$s/calls" | tail -1) == "metactl undrain fl-c" ]] || fail "fl-c is left draining"
 
 ((failed == 0)) || exit 1
 echo "drain-unattached-test: ok"

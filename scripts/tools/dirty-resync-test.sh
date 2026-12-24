@@ -569,6 +569,7 @@ part_six_runs() {
     grep -q 'sources deployed in the VMs were those of commit `1\{40\}`' "$s/out" || fail "the results do not name the commit"
     grep -q "built from those sources was not checked" "$s/out" || fail "the results claim more of the binaries than is known"
     grep -q "resolution is the polling's, 0.5 s" "$s/out" || fail "the results do not give the wall time's resolution"
+    grep -q "digests' cost is the difference in bytes sent" "$s/out" || fail "the results do not say where the digests' cost is"
     [[ $(grep -c "wall time, " "$s/out") == 2 ]] || fail "the wall times are subtracted"
 
     # The figures by themselves: median, spread, and what is unstable.

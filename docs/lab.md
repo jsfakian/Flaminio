@@ -282,8 +282,10 @@ service or pod may restart in the rest of each hour, and every process must pick
 `EXPIRE=c` then lets fl-c's pairs expire: its sessions go on, new ones are refused after a partition, and
 one renewal brings it back. The week: `HOURS=168 CERT_LIFE=24h EVERY=1h make rotation-test`. It formats
 no disk, but `node-fault` and `meta-smoke` restart data planes, whose replicas reconcile. However it ends
-it issues 30-day certificates again and deletes what it made; its logs are in `.lab/rotation/`. Only a
-`csi-test` that failed leaves its namespaces, which the check names: delete them before the next run.
+it issues 30-day certificates again and deletes what it made; its logs are in
+`.lab/rotation/<run>/`. What it cannot restore after a failure it names on the terminal and in
+`restore.log` there, which also has the restore's steps. Only a `csi-test` that failed leaves its
+namespaces, which the check names: delete them before the next run.
 
 #### Upgrading to renewable certificates, and going back
 
@@ -620,8 +622,9 @@ it ends, it stops its drain, undrains fl-b and fl-c, starts the nodes again and 
 made, `du17-…`, its pod's namespace and volume, and only those. After a failure it first moves their
 replicas off fl-c while a client holds them, so that no maintenance target is needed: its own volumes
 attached on fl-a, the pod's by the pod, started again if it was stopped. What it cannot restore it
-names, with the `vol-confirm` command if the pod's volume stays pending for fl-c. The drains' progress
-is in `.lab/drain-unattached/`.
+names, with the `vol-confirm` command if the pod's volume stays pending for fl-c, on the terminal and
+in `restore.log`, which also has the restore's steps. That file and the drains' progress are in
+`.lab/drain-unattached/<run>/`.
 
 A drained node's chunks stay on its disk until replica garbage collection exists
 ([follow-ups](followups.md) item 8).

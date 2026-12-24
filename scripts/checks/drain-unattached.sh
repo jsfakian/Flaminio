@@ -142,6 +142,13 @@ stop_drain() {
         vssh "$VM_A" "sudo systemctl stop $drain_unit.service 2>/dev/null; ! systemctl is-active --quiet $drain_unit.service"
 }
 
+# tell MESSAGE: to restore.log, and to the terminal if that is still there. A step may call it: no failed
+# write ends it.
+tell() {
+    warn "$*" || true
+    { warn "$*"; } 2>&3 || true
+}
+
 # try WARNING CMD...: CMD in a shell of its own, so that its failure stops nothing else, and WARNING
 # then. Read its status after it: in a condition, bash would ignore errexit in CMD.
 try() {
@@ -149,7 +156,7 @@ try() {
     shift
     (set -e; "$@")
     rc=$?
-    ((rc == 0)) || warn "$what"
+    ((rc == 0)) || tell "$what"
     return "$rc"
 }
 
@@ -159,12 +166,15 @@ try() {
 # Whatever fails, each deletion is still tried.
 restore() {
     local v vm rc attach=() left=()
-    trap '' HUP INT TERM
+    # A Ctrl-C also ends the `tee` this check may write to: PIPE, too.
+    trap '' HUP INT TERM PIPE
     set +e
-    warn "restoring after a failure: this may take some minutes (logs: $logs)"
+    # Not the terminal, whose loss would make each step fail that logs something.
+    exec >>"$logs/restore.log" 2>&1 || exec >/dev/null 2>&1
+    tell "restoring after a failure: this may take some minutes (its steps: $logs/restore.log)"
     stop_drain
     rc=$?
-    ((rc == 0)) || warn "a drain of $VM_B may still run on $VM_A, for at most $drain_limit: sudo systemctl stop $drain_unit"
+    ((rc == 0)) || tell "a drain of $VM_B may still run on $VM_A, for at most $drain_limit: sudo systemctl stop $drain_unit"
     try "start the nodes of $VM_A and $VM_B by hand (make node-up)" ensure_nodes
     try "start $VM_C's node by hand" ensure_node_c
     try "not every node is alive" wait_for "the three nodes to be alive" 60 all_alive
@@ -195,7 +205,7 @@ restore() {
         try "the pod's volume $pod_volume is not gone. Once it is deleted (kubectl get pv), and if only $VM_C is pending for it: scripts/lab.sh vol-confirm $pod_volume $VM_C" \
             wait_for "the pod's volume $pod_volume to be deleted" 180 gone "$pod_volume"
     elif ((pod == 1)); then
-        warn "the pod's volume, if it had one, is not known. Volumes now: $(admin volumes | jq -r '[.ids[]?] | join(" ")')"
+        tell "the pod's volume, if it had one, is not known. Volumes now: $(admin volumes | jq -r '[.ids[]?] | join(" ")')"
     fi
     if ((${#made[@]} > 0)); then
         try "a maintenance target still runs" wait_for "the maintenance targets to end" 120 no_maintenance
@@ -206,7 +216,16 @@ restore() {
         ((rc == 0)) || left+=("$v")
     done
     for vm in "$VM_B" "$VM_C"; do try "undrain $vm by hand" admin undrain "$vm" >/dev/null; done
-    ((${#left[@]} == 0)) || warn "delete by hand: ${left[*]} (VOL=<volume> make vol-delete)"
+    ((${#left[@]} == 0)) || tell "delete by hand: ${left[*]} (VOL=<volume> make vol-delete)"
+}
+
+# A signal that comes just as the check fails, before `restore` ignores it, would otherwise end the
+# restore with an `exit`.
+interrupted() {
+    trap '' HUP INT TERM PIPE
+    restore
+    trap - EXIT
+    exit 1
 }
 
 # --- Steps ---
@@ -447,7 +466,8 @@ else
 fi
 mkdir -p "$logs"
 
-trap 'exit 1' HUP INT TERM
+exec 3>&2
+trap interrupted HUP INT TERM PIPE
 trap restore EXIT
 ensure_nodes
 ensure_node_c
@@ -461,7 +481,7 @@ drain_pair
 drain_through_crash
 ((csi == 0)) || pod_under_maintenance
 drain_attached
-trap - EXIT
+trap - EXIT HUP INT TERM PIPE
 skipped=""
 ((csi == 1)) || skipped=". SKIPPED: the pod on a volume under maintenance (no CSI driver)"
 log "OK: drains moved volumes that no client holds, through a crash, and drain-test passed$skipped"
