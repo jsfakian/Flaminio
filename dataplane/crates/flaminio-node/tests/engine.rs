@@ -33,6 +33,9 @@ use rcgen::{
 };
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
+#[path = "engine/scrub.rs"]
+mod scrub;
+
 const NONCE: [u8; 32] = [83; 32];
 struct TestClock(Instant);
 impl flaminio_node::clock::ElapsedClock for TestClock {
@@ -126,6 +129,8 @@ struct Model {
     /// Grants opened, with the chunks of each, and refused, by node.
     opened: BTreeMap<String, Vec<Vec<u32>>>,
     refused: BTreeMap<String, u32>,
+    /// Every call made, by node.
+    calls: Vec<(String, Call)>,
 }
 
 type Forge = fn(&mut pb::ChunkMeta, &mut u64);
@@ -140,6 +145,7 @@ struct FakeMeta {
 impl MetaPort for FakeMeta {
     fn call(&self, id: u64, call: Call) {
         let mut m = self.model.lock().unwrap();
+        m.calls.push((self.node.clone(), call.clone()));
         let read = matches!(call, Call::GetVolume(_));
         if read && m.unread_once.as_ref() == Some(&self.node) {
             m.unread_once = None;
@@ -769,6 +775,32 @@ fn start_node_timed(
     store: Store<MemDevice>,
     timing: Timing,
 ) -> Node {
+    start_node_with(
+        listener,
+        opened_store,
+        name,
+        files,
+        token_key,
+        model,
+        store,
+        timing,
+        |_| {},
+    )
+}
+
+/// Starts a node whose engine `setup` had before its thread started.
+#[allow(clippy::too_many_arguments)]
+fn start_node_with(
+    listener: TcpListener,
+    opened_store: [u8; 16],
+    name: &str,
+    files: &Files,
+    token_key: TokenKey,
+    model: Arc<Mutex<Model>>,
+    store: Store<MemDevice>,
+    timing: Timing,
+    setup: impl FnOnce(&mut Engine<MemDevice>),
+) -> Node {
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel::<Input>();
     let sink_tx = Mutex::new(tx.clone());
@@ -802,6 +834,7 @@ fn start_node_timed(
     engine.set_log(Box::new(move |line| {
         let _ = log_tx.send(line.to_string());
     }));
+    setup(&mut engine);
     let (otx, orx) = mpsc::channel();
     let mark_tx = tx.clone();
     let worker = thread::spawn(move || {

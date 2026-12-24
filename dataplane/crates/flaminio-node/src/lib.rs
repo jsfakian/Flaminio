@@ -7,6 +7,7 @@
 //!
 //! - [`engine`] is the thread that owns both: the replica service and the volume targets,
 //!   which run the verified state machine of `flaminio_repl::target`.
+//! - [`scrub`] drives the pass that checks the disk's stored blocks.
 //!
 //! The engine is single-threaded by design, like the core it runs: one thread owns the store
 //! and every protocol state machine, and network threads hand it decoded frames.
@@ -16,6 +17,7 @@ pub mod engine;
 mod lookup;
 pub mod net;
 pub mod replica;
+pub mod scrub;
 
 use flaminio_format::Uuid;
 
