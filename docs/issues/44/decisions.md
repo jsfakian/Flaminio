@@ -127,3 +127,10 @@ mechanics name code that changed since, these win over its text:
       find. Relaxing it would hide that cost, and is for the approver to decide.
     - The fix changes the engine or the protocol, which S6 rules out here. It needs an issue of its own
       (follow-ups §3). Measuring before it is fixed would charge its cost to both runs.
+12. **The check as written** (`scripts/checks/dirty-resync.sh`), where the design's text differs:
+    - it sources `lab.sh help`, as `drain-unattached.sh` does, for the lab's own functions (item 8);
+    - its data is an AES-CTR stream from a seed of the run, made again for the comparison, in place of payload files
+      and hash manifests; the reads and writes run as a named systemd unit that the cleanup stops first;
+    - it fails on more than S11 lists: fewer blocks copied, or fewer bytes received, than W, and a second summary
+      during the comparison through T. It also refuses binaries that are not this commit's;
+    - its results stay in `.lab/dirty-resync/<run>/`; `docs/lab.md` says where to copy them.

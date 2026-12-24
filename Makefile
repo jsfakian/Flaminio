@@ -119,6 +119,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/lab-deletion-test.sh
 	@bash scripts/tools/block-contracts-test.sh
 	@bash scripts/tools/drain-unattached-test.sh
+	@bash scripts/tools/dirty-resync-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh

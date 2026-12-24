@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # A phase-1 node in a lab VM: flaminio-io node as the systemd service "flaminio-node".
-# Usage: node.sh clock-check | challenge | up | down | status | attach | device | volume-status | maintenance | logs | detach | delete
+# Usage: node.sh clock-check | challenge | up | down | status | list | attach | device | volume-status | maintenance | logs | detach | delete
 #   up      NODE, LISTEN, META, TRUST_DOMAIN; CLOCK_CONTRACT selects the operator file;
 #           FORMAT=1 reformats the data disk; DEVICE overrides the disk the agent claimed;
 #           ZERO_COPY=1 serves local reads
 #           without copies (and without checksum verification)
 #   attach  VOLUME, NODE, META: obtain a process-bound handoff as this node's agent;
 #           through its control socket (no restart); prints the allocated device path
+#   list    prints the control socket's line of the volumes attached here
 #   maintenance  prints the control socket's line of the maintenance targets here (docs/issues/17)
 #   detach  VOLUME; prints one line: "detached" or "not attached" (exit 0), "not running" (exit 3)
 #   delete  VOLUME; prints one line: "deleted <n>" (exit 0), "not running" (exit 3)
@@ -174,8 +175,9 @@ case "${1:-status}" in
     attach) attach ;;
     device) device ;;
     volume-status) volume_id; running; control "status $VOLUME" ;;
+    list) running; control list ;;
     maintenance) running; control maintenance ;;
     detach) detach ;;
     delete) delete ;;
-    *) die "usage: node.sh clock-check|challenge|up|down|status|attach|device|volume-status|maintenance|logs|detach|delete" ;;
+    *) die "usage: node.sh clock-check|challenge|up|down|status|list|attach|device|volume-status|maintenance|logs|detach|delete" ;;
 esac

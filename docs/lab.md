@@ -626,6 +626,50 @@ is in `.lab/drain-unattached/`.
 A drained node's chunks stay on its disk until replica garbage collection exists
 ([follow-ups](followups.md) item 8).
 
+#### Dirty-region resync (#44)
+
+`scripts/checks/dirty-resync.sh` measures what a resync moves when a replica node comes back. **It has
+not run, and no result exists: the measurement is owed.** It is written for fl-a and fl-b, which cannot
+run the data plane since #83; there it refuses with that reason, before it changes anything.
+
+It makes six runs, alternating between two kinds, each on a volume of its own (16 GiB in 64 chunks, RF 2,
+attached on fl-a, replicas on fl-a and fl-b):
+1. 64 MiB are written at the start of every chunk (4 GiB), and every ISR is full;
+2. fl-b's data plane is stopped, and every ISR is fl-a alone;
+3. 128 MiB of random data are written in half of the chunks: half over that data, half where nothing was.
+   In a *replaced* run the volume is detached and attached again halfway, so that the target that resyncs
+   fl-b does not have the dirty set of the one before; in a *same* run one target serves throughout;
+4. fl-b's data plane starts, and the check waits until every ISR is full, at most 300 s;
+5. the whole volume is compared through fl-a. Then fl-a's data plane is stopped, the volume attached on
+   fl-b, and compared again: only fl-b's own copy can answer.
+
+*It reports,* for each run and as median and spread of the three of a kind (over 10% is marked unstable):
+the bytes fl-b received and sent on the overlay in step 4; the target's own figures for the resync, from the
+line `resync_summary` of fl-a's node log (planned, compared, copied and discarded blocks, chunks joined and
+how many from a dirty set, aborted rounds, time); and the wall time, which includes the node's start and
+the polling. Then the differences between the two kinds, in total and per GiB that fl-b held.
+
+*A run fails* when a comparison fails; when the log has no summary, more than one, or one of another epoch; when
+a round was aborted; when other than the 128 MiB were copied; when a *same* run did not resync from the dirty set
+alone, or a *replaced* run did from any; when fl-b received more than 160 MiB (the 128 and an allowance of 32), or
+less than 128; or when a counter or the clock went back. **Expect it to fail for now:** a chunk that joins
+restarts fl-b's other resyncs, and the target counts those as aborted ([follow-ups](followups.md) §3, item 6).
+
+*It needs,* and refuses with nothing changed otherwise:
+- fl-a and fl-b with admitted clocks, their data planes running with no volume attached, on the binaries on their
+  disks, deployed from this checkout's commit (`make deploy`, `make node-up`), with no uncommitted change in
+  `dataplane/`;
+- the store identity mode `ACTIVE`: in it, the nodes confirm the deletions themselves;
+- no other node that would take a replica (drain it or stop it), and no volume with a replica on fl-a or
+  fl-b attached on fl-c or a physical node.
+
+Run it alone: it stops and starts both data planes, with the settings that `make node-up` would use, so
+give it the same variables if the nodes run with others. It formats nothing. However it ends, it starts
+the nodes it stopped and deletes its volume, `dirty-resync-…`, and only that; it never confirms a
+deletion. What it cannot undo it names, with the command. The logs, the raw figures (`run-N.json`) and
+`summary.md` are in `.lab/dirty-resync/<run>/`. To keep the results, copy `summary.md` to
+`docs/benchmarks/<date>-dirty-resync.md` and the rest to `docs/benchmarks/data/<date>-dirty-resync/`.
+
 #### Upgrading, and going back (docs/issues/17)
 
 *Upgrading*, each step once the whole of the one before is done:
@@ -1224,6 +1268,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone (needs `make data-node-up`) |
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
+| `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
