@@ -553,6 +553,29 @@ func TestInterruptedCreateKeepsItsCharge(t *testing.T) {
 		confirmListed(t, s, "b", "v")
 		gone(t, s, "confirmed")
 	})
+	// The older instance also began the deletion, and stopped.
+	t.Run("finished and marked by an older instance", func(t *testing.T) {
+		s := older(t)
+		e, _, _ := s.kv.Get(ctx, volumeKey("v"))
+		h, err := domain.DecodeIdentityHeader(e.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Deleting = true
+		b, err := domain.EncodeIdentityHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, s.kv, kv.Op{Key: e.Key, Value: b})
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+			t.Fatal(err)
+		}
+		recover(t, s)
+		wantLedgers(t, s, "nothing confirmed", "a 2/2, b 2/2")
+		confirmListed(t, s, "a", "v")
+		confirmListed(t, s, "b", "v")
+		gone(t, s, "confirmed")
+	})
 	t.Run("finished by an older instance, then damaged", func(t *testing.T) {
 		s := older(t)
 		writeTestOps(t, s.kv, kv.Op{Key: volumeKey("v"), Value: []byte("not json")})
@@ -644,6 +667,7 @@ func TestLedgerChangesUnderAnOperation(t *testing.T) {
 		name, node string
 		prepare    func(t *testing.T, s *Service) (run func() error)
 		want       string
+		skip       int // reads of the ledger before the one that counts
 	}{
 		{"move", "c", func(t *testing.T, s *Service) func() error {
 			return func() error {
@@ -653,7 +677,7 @@ func TestLedgerChangesUnderAnOperation(t *testing.T) {
 				}
 				return err
 			}
-		}, "2/2"},
+		}, "2/2", 0},
 		{"replacement", "b", func(t *testing.T, s *Service) func() error {
 			loseStore(t, s)
 			r := requestReplacement(t, s)
@@ -664,26 +688,48 @@ func TestLedgerChangesUnderAnOperation(t *testing.T) {
 				}
 				return err
 			}
-		}, "3/3"},
+		}, "3/3", 0},
 		{"release", "b", func(t *testing.T, s *Service) func() error {
 			carryOut(t, s, "v", "b", "c")
 			v := releaseList(t, s, "b", "").Volumes[0]
 			return func() error { return confirmRelease(s, "b", v) }
-		}, "1/1"},
+		}, "1/1", 0},
 		{"deletion", "b", func(t *testing.T, s *Service) func() error {
 			if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
 				t.Fatal(err)
 			}
 			return func() error { confirmListed(t, s, "b", "v"); return nil }
-		}, "1/1"},
+		}, "1/1", 0},
+		{"settlement of a claim", "c", func(t *testing.T, s *Service) func() error {
+			interruptedCreate(t, s, "w", 1, 1)
+			inner := s.kv
+			s.kv = &deleteOnlyKV{KV: inner}
+			if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "w"}); err != nil {
+				t.Fatal(err)
+			}
+			s.kv = inner
+			wantLedgers(t, s, "a claim left over", "c 1/1")
+			return func() error { _, err := s.settleClaim(ctx, "w", false); return err }
+		}, "1/1", 0},
+		// Its volume damaged, the node gets back what the mark kept.
+		{"mark", "b", func(t *testing.T, s *Service) func() error {
+			writeTestOps(t, s.kv, kv.Op{Key: volumeKey("v"), Value: []byte("not json")})
+			return func() error { initCapacity(t, s, true); return nil }
+		}, "2/2", 1},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			interleaveStores(t, func(t *testing.T, store *interleaveKV) {
 				s := releaseFixture(t, store)
 				run := x.prepare(t, s)
 				store.key = capacityKey(x.node)
-				raced := false
-				hook := func() {
+				raced, skip := false, x.skip
+				var hook func()
+				hook = func() {
+					if skip > 0 {
+						skip--
+						store.hook.Store(&hook)
+						return
+					}
 					raced = true
 					e, _, _ := store.KV.Get(ctx, capacityKey(x.node))
 					l, err := domain.DecodeLedger(e.Value)
@@ -1135,6 +1181,25 @@ func TestInitBlocked(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A record with an absurd charge blocks its node, and no other.
+func TestInitAbsurdCharge(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store) // v: a, b
+		huge := domain.Charge{Bytes: math.MaxUint64, Slots: 1}
+		b, err := domain.EncodeCapacityClaim(domain.CapacityClaim{Schema: domain.ClaimSchema, Charges: map[string]domain.Charge{"a": huge},
+			RefCharges: map[string]map[string]domain.Charge{"a": {testStoreUUID("a"): huge}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, store, kv.Op{Key: domain.CapacityClaimKey("x"), Value: b})
+		r := initCapacity(t, s, true)
+		if a, b := rowOf(t, r, "a"), rowOf(t, r, "b"); a.BlockedBy == "" || a.Initialized || !b.Initialized {
+			t.Fatalf("%v", r)
+		}
+		wantLedgers(t, s, "a keeps its own", "a 1/1, b 1/1")
+	})
 }
 
 // S6: more nodes than one transaction marks, and marks that never commit.

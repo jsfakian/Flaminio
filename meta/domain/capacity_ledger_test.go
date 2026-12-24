@@ -120,12 +120,13 @@ func TestChargeSub(t *testing.T) {
 	}
 }
 
-func TestVolumeCharges(t *testing.T) {
+// What a ledger counts of a chunk.
+func TestCopyRefsByNode(t *testing.T) {
 	ref := func(node string, store byte) ReplicaRef {
 		return ReplicaRef{Node: node, DeviceUUID: "00000000-0000-4000-8000-0000000000" + strings.Repeat(string(store), 2)}
 	}
 	a, b, c, a2 := ref("a", '1'), ref("b", '2'), ref("c", '3'), ref("a", '4')
-	charges := map[string]Charge{}
+	copies := map[string]int{}
 	for _, ch := range []IdentityChunk{
 		{ReplicaRefs: []ReplicaRef{a, b}},
 		// Its move to c is pending, and an earlier store of a still holds a copy.
@@ -133,19 +134,14 @@ func TestVolumeCharges(t *testing.T) {
 		// The destination is a replica already: one copy.
 		{ReplicaRefs: []ReplicaRef{a, b, c}, MovingFromRef: &b, MovingToRef: &c},
 	} {
-		if err := AddVolumeCharges(charges, ch, 10); err != nil {
-			t.Fatal(err)
+		for _, r := range CopyRefs(ch, nil) {
+			copies[r.Node]++
 		}
 	}
-	if err := AddFenceCharges(charges, []ReplicaRef{c}); err != nil {
-		t.Fatal(err)
+	if copies["a"] != 4 || copies["b"] != 3 || copies["c"] != 2 {
+		t.Error(copies)
 	}
-	for node, want := range map[string]Charge{"a": {40, 4}, "b": {30, 3}, "c": {20, 3}} {
-		if charges[node] != want {
-			t.Errorf("%s: %v, want %v", node, charges[node], want)
-		}
-	}
-	if err := AddVolumeCharges(map[string]Charge{"a": {Bytes: math.MaxUint64}}, IdentityChunk{ReplicaRefs: []ReplicaRef{a}}, 1); !errors.Is(err, ErrOverflow) {
+	if _, err := (Charge{Bytes: math.MaxUint64}).Add(Charge{Bytes: 1}); !errors.Is(err, ErrOverflow) {
 		t.Error(err)
 	}
 }

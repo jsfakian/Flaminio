@@ -95,6 +95,10 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 				return nil, errStatus(err)
 			}
 		}
+		// Also if an older instance, which settles no claim, began this deletion.
+		if _, err := s.settleClaim(ctx, r.GetId(), false); err != nil {
+			return nil, errStatus(err)
+		}
 		if h.Deleting {
 			if _, rok, rerr := s.kv.GetBounded(ctx, domain.TombstoneRootKey(r.GetId()), domain.MaxTombstoneRootBytes); rerr != nil {
 				return nil, errStatus(rerr)
@@ -122,9 +126,6 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 			}
 		}
 		if !h.Deleting {
-			if _, err := s.settleClaim(ctx, r.GetId(), false); err != nil {
-				return nil, errStatus(err)
-			}
 			h.Deleting = true
 			b, err := domain.EncodeIdentityHeader(h)
 			if err != nil {

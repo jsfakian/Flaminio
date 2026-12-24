@@ -265,30 +265,6 @@ func (a AliveReport) Reports() bool {
 		a.UsedBytes <= a.DataBytes && a.QuarantinedBytes <= a.DataBytes-a.UsedBytes
 }
 
-// AddVolumeCharges adds a chunk's copies to each node's charge.
-func AddVolumeCharges(charges map[string]Charge, ch IdentityChunk, chunkBytes uint64) error {
-	for _, ref := range CopyRefs(ch, nil) {
-		sum, err := addCharge(charges[ref.Node], Charge{Bytes: chunkBytes, Slots: 1})
-		if err != nil {
-			return err
-		}
-		charges[ref.Node] = sum
-	}
-	return nil
-}
-
-// AddFenceCharges adds a slot for each of a volume's fence holders.
-func AddFenceCharges(charges map[string]Charge, holders []ReplicaRef) error {
-	for _, ref := range holders {
-		sum, err := addCharge(charges[ref.Node], Charge{Slots: 1})
-		if err != nil {
-			return err
-		}
-		charges[ref.Node] = sum
-	}
-	return nil
-}
-
 func (a AliveReport) Validate() error {
 	if a.Schema != AliveSchema || !ValidStoreUUID(a.StoreUUID) || a.StoreGeneration == 0 {
 		return fmt.Errorf("%w: alive report identity", ErrInvalid)

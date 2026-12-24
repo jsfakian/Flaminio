@@ -31,10 +31,11 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 19 | Capacity that placement knows | Built, first step: a ledger of what each node has promised, charged by creates, moves and replacements and refused beyond the watermarks. `make capacity-check` has not run yet. Open: alerts and metrics, stopping writes before a store is full, rebalancing, growth ([#70](https://github.com/jsfakian/Flaminio/issues/70)). Limits below | A run on hosts that can attach a volume | [#72](https://github.com/jsfakian/Flaminio/issues/72) |
 
 **Limits of the capacity ledger (#72):**
-- A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed: they stay charged until their
-  volumes are deleted. So a node whose ledger is above about half its budget cannot rebuild on a new disk in place
+- A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
+  volumes are deleted: they stay charged until the node is forgotten, and each lost disk adds to them. Open: a way for an
+  administrator to retire a lost store, which would also free the ids of the deleted volumes. Until then, a node whose ledger is above about half its budget cannot rebuild on a new disk in place
   (`ReplaceReplicaStore` answers `RESOURCE_EXHAUSTED`, and the target asks again every 2 s): drain it instead.
-- A copy deleted by hand gives nothing back until its volume is deleted. A node that was forgotten keeps its charges,
+- A copy deleted by hand gives nothing back until its volume is deleted and the node confirms that. A node that was forgotten keeps its charges,
   which no longer matter.
 - An interrupted creation keeps its charge until it is finished or deleted (`flaminio-meta delete`); `capacity-init` lists
   them in `claims`.

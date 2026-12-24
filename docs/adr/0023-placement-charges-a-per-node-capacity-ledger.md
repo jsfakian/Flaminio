@@ -18,15 +18,15 @@ Placement counted replicas, not bytes, and no record held what a node had promis
   later placement path, too (#45, #51, #70).
 - **A charge leaves only with the node's confirmation** that the copies are deleted (`ConfirmDeletion`, `ConfirmRelease`), in the same
   transaction. The one exception is a create that was never published: no store can hold a copy of it, so its rollback
-  is followed by a transaction that removes the claim and releases its charge. A volume's deletion settles a claim that is left before
-  anything else.
+  is followed by a transaction that removes the claim and releases its charge. The deletion of a published volume settles a claim that is left
+  before it removes the header.
 - **Admission** needs both the ledger and the use that the store reports to fit, with the new copies, a share of the store: 80% for
   creates, 95% for moves and replacements. The report comes with the data plane's heartbeat, from the node's own
   identity only, and expires with it. A node without a report or a readable ledger takes no copy.
 - **Initialization** (`InitCapacity`) marks the ledgers, computes them from the records at one revision, and writes each only
   if its mark is untouched. A release always rewrites a mark, so none is lost.
-- **Charging too much is the safe side:** where a record does not parse, nothing is released, and the nodes it names
-  keep their earlier ledgers.
+- **Charging too much is the safe side:** where a volume's, a chunk's or a tombstone's record does not parse, nothing is released, and the
+  nodes that its chunks or rows name keep their earlier ledgers.
 - **No lock or lease.** A conflict is a failed compare, read again and retried. The I/O path is not touched.
 
 ## Alternatives
@@ -40,7 +40,8 @@ Placement counted replicas, not bytes, and no record held what a node had promis
 ## Consequences
 
 - A create may place on at most 110 nodes, for the size of its transaction.
-- The copies of a lost disk stay charged until their volumes are deleted. A node whose ledger is above about half its budget
+- The copies of a lost disk stay charged until the node is forgotten, even once their volumes are deleted: only the lost store
+  could confirm them, and nothing else may release them. A way for an administrator to retire a lost store is open. A node whose ledger is above about half its budget
   cannot rebuild in place on a new disk.
 - Older metadata instances charge nothing: after an upgrade, `flaminio-meta capacity-init --all` runs once every instance is new.
 - The watermarks are fixed in this step.

@@ -177,6 +177,13 @@ func (r *recorded) add(node, volume string, c domain.Charge) {
 	r.charges[node] = sum
 }
 
+// addCopies counts a chunk's copies.
+func (r *recorded) addCopies(volume string, c domain.IdentityChunk, chunkBytes uint64) {
+	for _, ref := range domain.CopyRefs(c, nil) {
+		r.add(ref.Node, volume, domain.Charge{Bytes: chunkBytes, Slots: 1})
+	}
+}
+
 func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 	snap, err := s.kv.BeginSnapshot(ctx, kv.SnapshotMaxTTL)
 	if err != nil {
@@ -226,7 +233,9 @@ func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 		volumes[id] = nil
 		if h, identity, err := decodeStoredHeader(id, e.Value); err == nil && identity {
 			volumes[id] = &h
-			return domain.AddFenceCharges(r.charges, h.FencedRefs)
+			for _, ref := range h.FencedRefs {
+				r.add(ref.Node, id, domain.Charge{Slots: 1})
+			}
 		}
 		return nil
 	}); err != nil {
@@ -282,7 +291,8 @@ func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 			}
 			return nil
 		}
-		return domain.AddVolumeCharges(r.charges, c, h.ChunkBytes)
+		r.addCopies(id, c, h.ChunkBytes)
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -298,7 +308,8 @@ func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 				blockNamed(id, e.Value)
 				return nil
 			}
-			return domain.AddVolumeCharges(r.charges, c, h.ChunkBytes)
+			r.addCopies(id, c, h.ChunkBytes)
+			return nil
 		}); err != nil {
 			return nil, err
 		}
