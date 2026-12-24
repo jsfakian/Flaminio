@@ -637,6 +637,17 @@ func TestCapacityInit(t *testing.T) {
 	if _, _, err := f.run(f.as("io", pki.NodeID(td, "fl-a", "io")), "capacity-init"); err == nil {
 		t.Fatal("a node computed the ledgers")
 	}
+	// A node's own report, and where it shows.
+	if _, _, err := f.run(admin, "heartbeat", "fl-a", "100G", "3200"); err == nil {
+		t.Fatal("an administrator reported a capacity")
+	}
+	if _, _, err := f.run(f.as("io", pki.NodeID(td, "fl-a", "io")), "heartbeat", "fl-a", "100G", "3200"); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := f.run(admin, "nodes")
+	if err != nil || !strings.Contains(strings.Join(strings.Fields(out), ""), `"report":{"dataBytes":"107374182400","slots":"3200"}`) {
+		t.Fatalf("nodes: %s %v", out, err)
+	}
 	if !strings.Contains(usage, "|capacity-init|") || !strings.Contains(usage, "  capacity-init: ") {
 		t.Fatal("the usage text does not name capacity-init")
 	}

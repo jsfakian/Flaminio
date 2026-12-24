@@ -578,3 +578,13 @@ No Critical or High.
 ### Round 3 — 1d0c9fae (code and security)
 
 Nothing Medium or worse. **R3-S1 (Low):** `capacity-init` blamed a healthy volume for another's absurd charge. Two Nits. All fixed.
+
+### Round 4 — 6917e047 (code and security)
+
+Nothing, Nits included. **The review loop is clear.**
+
+### Conformance, first run — 6917e047: FAIL
+
+The code does what the decisions say. Missing in the texts: that a refusal names at most eight nodes, that the lab check attaches a volume, `README.md`, and
+most of the intent's open list in `docs/followups.md`. Eight cases of the test plan had no test. All written; the new tests passed without a
+change to the code.

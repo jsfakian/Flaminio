@@ -214,3 +214,10 @@ errors' texts, the upgrade order. Growth stays #70's.
 **For the tenancy plan (#90):** a create's admission compares seven records and a ledger for each node, one of the seven the
 claim's absence, which `docs/issues/90/budgets.md` does not count. Its four more compares would make 121 at 110 nodes, above 120: with tenancy
 the limit is 109 nodes, or one compare less.
+
+**Differences found by the conformance check:**
+- **S5, refusals:** the text gives the figures of at most eight nodes, the fullest first, and counts the others: it travels in a header of
+  bounded size, and 500 nodes would not fit. The same for the nodes without a report or a ledger.
+- **Lab check:** not metadata only. A chunk moves only once its first copy exists, so the check attaches its one-chunk volume on fl-b once,
+  and needs hosts that can attach (#83). It still writes no data.
+- **The claim's charges in #76's recoverable creation,** open in the intent, are built: the claim is made with the admission of the stored plan.

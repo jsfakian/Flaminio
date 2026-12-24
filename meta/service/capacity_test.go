@@ -913,6 +913,124 @@ func TestReleaseRuleByLedgerState(t *testing.T) {
 	}
 }
 
+// Each confirmation releases once, a whole batch at a time, and forgetting a node releases nothing.
+func TestConfirmationsReleaseOnce(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s := releaseFixture(t, store) // v: a, b
+		if _, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "big", SizeBytes: 64 * mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1, PreferNode: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		earnInitialChunks(t, s, "big")
+		for i := range uint32(64) {
+			editChunk(t, s, "big", i, func(c *domain.IdentityChunk) { c.ReleasedRefs = testIdentityRefs([]string{"b"}) })
+		}
+		initCapacity(t, s, true)
+		wantLedgers(t, s, "64 copies left on b", "a 65/65, b 65/65")
+		v := releaseList(t, s, "b", "").Volumes[0]
+		if len(v.Chunks) != 64 {
+			t.Fatalf("%d chunks", len(v.Chunks))
+		}
+		if err := confirmRelease(s, "b", v); err != nil {
+			t.Fatal(err)
+		}
+		wantLedgers(t, s, "a full batch", "a 65/65, b 1/1")
+		audit(t, s, "a full batch")
+
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+			t.Fatal(err)
+		}
+		tb := tombstoneList(t, s, "b").Tombstones[0]
+		r := &metav1.ConfirmDeletionRequest{Volume: "v", Node: "b", Ref: tb.Ref, FirstEpoch: tb.FirstEpoch, ObservedStoreGeneration: 1,
+			ExpectedRootRevision: tb.RootRevision, ExpectedRefRevision: tb.RefRevision, DeletionOperation: tb.DeletionOperation}
+		if _, err := s.ConfirmDeletion(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = s.ConfirmDeletion(ctx, r) // its answer was lost
+		wantLedgers(t, s, "a deletion confirmed twice", "a 65/65, b 0/0")
+
+		forget(t, s, "a")
+		wantLedgers(t, s, "forgotten", "a 65/65")
+	})
+}
+
+// The slot of a fence holder goes with its volume's deletion.
+func TestDeletionReleasesAFenceHolder(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := everything(t, store)
+		e, _, _ := store.Get(context.Background(), capacityKey("e"))
+		before, err := domain.DecodeLedger(e.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "fenced"}); err != nil {
+			t.Fatal(err)
+		}
+		audit(t, s, "deleted")
+		confirmListed(t, s, "e", "fenced")
+		audit(t, s, "confirmed")
+		e, _, _ = store.Get(context.Background(), capacityKey("e"))
+		after, err := domain.DecodeLedger(e.Value)
+		if err != nil || after.Slots >= before.Slots {
+			t.Fatalf("%+v, then %+v (%v)", before, after, err)
+		}
+	})
+}
+
+// A release that read no ledger, beside a mark written meanwhile, still leaves its trace on the mark.
+func TestReleaseBesideANewMark(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		s := releaseFixture(t, store)
+		carryOut(t, s, "v", "b", "c")
+		v := releaseList(t, s, "b", "").Volumes[0]
+		writeTestOps(t, store.KV, kv.Op{Key: capacityKey("b"), Delete: true})
+		var mark kv.Entry
+		hook := func() {
+			writeTestOps(t, store.KV, kv.Op{Key: capacityKey("b"), Value: []byte(`{"schema":1,"init":true}`)})
+			mark, _, _ = store.KV.Get(context.Background(), capacityKey("b"))
+		}
+		store.key = capacityKey("b")
+		store.hook.Store(&hook)
+		if err := confirmRelease(s, "b", v); err != nil && code(err) != codes.Aborted {
+			t.Fatal(err)
+		} else if err != nil {
+			if err := confirmRelease(s, "b", v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if e, _, _ := store.KV.Get(context.Background(), capacityKey("b")); mark.Rev == 0 || e.Rev == mark.Rev {
+			t.Fatalf("the mark is untouched: %+v, %+v", mark, e)
+		}
+	})
+}
+
+// A blocked node's earlier ledger is not restored over a release.
+func TestBlockedInitRacingRelease(t *testing.T) {
+	inner := kv.NewMem(nil)
+	s := releaseFixture(t, inner)
+	carryOut(t, s, "v", "b", "c")
+	if _, err := s.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{Id: "bad", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1, PreferNode: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestOps(t, inner, kv.Op{Key: volumeKey("bad"), Value: []byte("not json")})
+	s.kv = &snapshotHookKV{KV: inner, hook: func() {
+		other, _ := keyedService(t, inner)
+		if err := confirmRelease(other, "b", releaseList(t, other, "b", "").Volumes[0]); err != nil {
+			t.Error(err)
+		}
+	}}
+	r := rowOf(t, initCapacity(t, s, true), "b")
+	s.kv = inner
+	if !r.Marked || r.BlockedBy != "bad" || !r.HadLedger || r.Initialized {
+		t.Fatalf("%v", r)
+	}
+	wantLedgers(t, s, "raced", "b marked, kept 1/1")
+	if r := rowOf(t, initCapacity(t, s, false), "b"); r.Marked || r.BlockedBy != "bad" {
+		t.Fatalf("again: %v", r)
+	}
+	wantLedgers(t, s, "again", "b 1/1")
+}
+
 func rowOf(t *testing.T, r *metav1.InitCapacityResponse, node string) *metav1.NodeCharge {
 	t.Helper()
 	for _, n := range r.Nodes {

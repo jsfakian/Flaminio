@@ -174,7 +174,9 @@ publish it anywhere.
   and the fail-closed admission policy `deploy/csi/admission.yaml`. Upgrading an existing
   installation is quiesced: drain volumes, upgrade the metadata service and nodes, then the
   driver. A volume detached before the upgrade that records holds needs one `flaminio-meta unhold`
-  ([order, and going back](docs/lab.md#upgrading-and-going-back-docsissues17)). See the [#79 upgrade notes](docs/upgrade/79-csi-mount-ownership.md) and
+  ([order, and going back](docs/lab.md#upgrading-and-going-back-docsissues17)). Once every metadata
+  instance and node is new, `flaminio-meta capacity-init --all` computes what each node has promised:
+  until then nodes take no new replica ([capacity](docs/lab.md#capacity-72); `make capacity-check`). See the [#79 upgrade notes](docs/upgrade/79-csi-mount-ownership.md) and
   [ADR 0021](docs/adr/0021-csi-mount-ownership-is-durable-and-kernel-corroborated.md).
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
   - Meets the baseline: Ubuntu 24.04 (6.8), Ubuntu 22.04 with the HWE kernel, RHEL / Rocky /
