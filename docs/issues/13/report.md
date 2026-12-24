@@ -523,3 +523,10 @@ No Critical, High or Medium.
 - **R1-T2 (Low, reachable before, easier now):** a grant answered late passed a newer fence held only in memory. An older
   target could get a session, or leave a stray copy; its reads and writes were refused as stale.
 - **R1-T3 (Nit):** lookups are bounded in number, not in rate.
+
+### Found on the way
+
+With more than the usual calls lost, some simulated runs never settle, also without this change (09331e63: 2, 8 and 10
+of 8000 seeds at 30, 50 and 60 % loss; none at the usual 3 %). A chunk that is moving, with its ISR at the minimum, whose
+other replicas lose their stores, waits for ever: the replacement waits for the move, and the move cannot drop its source.
+The traced runs were with this change's code. `stuck()` in the simulator leaves out this state only. It has its own issue.

@@ -689,3 +689,26 @@ func TestGrantRowForAChunkNotHeld(t *testing.T) {
 		}
 	})
 }
+
+// A forgotten node's replicas stay members until they are moved off it: its grants are still served,
+// and its completions counted (docs/issues/13, S19).
+func TestGrantsOfAForgottenNode(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s, _ := keyedService(t, store)
+		addNodes(t, s, "a", "b")
+		if _, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "g", SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1}); err != nil {
+			t.Fatal(err)
+		}
+		att, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "g", Node: "a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		forget(t, s, "b")
+		r := completion(t, s, "b", att.Volume, att.Token) // opens, reads and finishes a grant
+		done, err := s.CompleteInitialReplicas(identityIO("b"), r)
+		if err != nil || len(done.Results) != 1 || done.Results[0].Result != metav1.InitialResultCode_INITIAL_RESULT_CODE_APPLIED {
+			t.Fatalf("completion: %v %v", done, err)
+		}
+	})
+}

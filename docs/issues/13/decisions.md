@@ -809,3 +809,25 @@ VMs cannot run the data plane (#83).
     target learns it from its next view. Only a target cut off for that long waits, as today.
 22. **Follow-up, there before this issue:** a volume's deletion does not cancel a `Hello` whose grant has just finished,
     which may leave a chunk that no record names. `copies` lists it.
+23. **A record adopted from a `NotHeld` is provisional until the metadata service shows it** (security review, R1-S2). A
+    member can quote its own drop before it commits, and the target would then ask for changes at a version that the
+    service never reaches. So the target sends the adopted drop again, at the version it was decided for, before any
+    other change of the chunk; the dropped member is not taken back meanwhile. The engine's rows and view stay as the
+    service last gave them. After an honest answer this costs one refused `ChangeIsr`.
+    - Applied: the member had quoted it too early. A log line names it.
+    - Another change of the target's had committed at that version: the member is still in the ISR and may lack writes, so
+      the target is deposed with a reason, and the volume attaches again.
+    - Reads from a member that another open drop names wait until a view settles the adoption.
+    - The accepted risk of S18 stays: a new epoch before the early drop commits may count that member's copy.
+24. **A `Fenced` reply that leaves out a chunk** its sender should hold is logged, once a reply (R1-S3).
+25. **An id is freed only when what its deletion had to delete is known** (security review, R1-S1). A tombstone is marked
+    `unlocated` when a chunk's stores are not known, or a damaged volume's chunk records have a gap or are all missing.
+    Known stores still delete their copies; the id stays taken, and the log says so. For a tombstone from before the
+    upgrade, enrollment's own records decide.
+    - A damaged volume whose last chunk records are missing cannot be told apart, since the count was in its header: its
+      last confirmation frees the id, as before.
+    - A damaged volume whose stores are all on forgotten nodes, with nothing confirmed, keeps its id; so does an id
+      quarantined at enrollment, freed before the upgrade, and deleted again after it was created again.
+    - No command frees such an id.
+26. **A deletion goes on when a node is forgotten during it:** only the build of the tombstone is tried again, against the
+    header it had marked, so it can never delete a new volume of the same name.

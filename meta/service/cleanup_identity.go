@@ -7,8 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -149,7 +152,16 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 			e.Rev = marked
 			h.Deleting = true
 		}
-		if err := s.buildIdentityTombstone(ctx, h, e.Rev); err != nil {
+		// A build that lost a race, to a ForgetNode say, goes on from its cursor. It keeps to the header
+		// it marked: this loop could find a new volume of the same name.
+		err = s.buildIdentityTombstone(ctx, h, e.Rev)
+		for attempt := 1; attempt < retries && status.Code(err) == codes.Aborted; attempt++ {
+			if err := backoff(ctx, attempt); err != nil {
+				return nil, errStatus(err)
+			}
+			err = s.buildIdentityTombstone(ctx, h, e.Rev)
+		}
+		if err != nil {
 			return nil, errStatus(err)
 		}
 		return &metav1.DeleteVolumeResponse{}, nil
@@ -253,6 +265,9 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 		c, err := domain.DecodeIdentityChunk(ce.Value, h.Replicas)
 		if err != nil {
 			return status.Error(codes.DataLoss, err.Error())
+		}
+		if unlocatedChunk(ce.Value) {
+			root.Quarantine = domain.TombstoneQuarantineUnlocated
 		}
 		refs := withoutNodes(domain.CopyRefs(c, nil), forgotten)
 		charge, err := domain.ChunkCharge(h.ChunkBytes, 1, 1)
@@ -475,7 +490,8 @@ func (s *Service) publishIdentityTombstone(ctx context.Context, h domain.Identit
 }
 
 // endPublishedDeletion drops the chunk records of a published tombstone's volume, then the tombstone
-// itself if no store has a copy to delete: every one that had is on a forgotten node.
+// itself if no store has a copy to delete: every one that had is on a forgotten node, or
+// reclaimIdentityTombstone keeps it.
 func (s *Service) endPublishedDeletion(ctx context.Context, id string, root domain.TombstoneRoot) error {
 	if err := s.dropDeletedChunks(ctx, id); err != nil {
 		return err
@@ -605,6 +621,15 @@ func (s *Service) deleteDamagedIdentityVolume(ctx context.Context, id string, he
 	forgotten, markRev, err := s.readForgotten(ctx)
 	if err != nil {
 		return err
+	}
+	// The header's chunk count is lost: that no record is missing shows only up to the last one found.
+	if len(entries) == 0 {
+		root.Quarantine = domain.TombstoneQuarantineUnlocated
+	}
+	for i, ce := range entries {
+		if ce.Key != chunkKey(id, uint32(i)) || unlocatedChunk(ce.Value) {
+			root.Quarantine = domain.TombstoneQuarantineUnlocated
+		}
 	}
 	for i, ce := range entries {
 		if uint64(i) < root.SourceCursor {
@@ -1116,6 +1141,50 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 	return nil, status.Error(codes.Aborted, "too much contention")
 }
 
+// unlocatedCopies reports whether copies of a tombstone's volume may be on stores it does not name.
+// The builders mark such a root. One written before they did is known by what enrollment recorded of
+// the volume's chunks, or, for a damaged volume, by having no row: whether it had any is not known.
+func (s *Service) unlocatedCopies(ctx context.Context, root domain.TombstoneRoot) (bool, error) {
+	if root.Quarantine != "" || root.IdentityState == domain.IdentityStateQuarantined && root.RefCount == 0 {
+		return true, nil
+	}
+	quarantined, err := s.kv.List(ctx, prefix+"store-quarantine/")
+	if err != nil {
+		return false, err
+	}
+	for _, e := range quarantined {
+		var q struct {
+			SourceKey string `json:"source_key"`
+		}
+		if err := json.Unmarshal(e.Value, &q); err != nil {
+			return false, status.Error(codes.DataLoss, "quarantine record")
+		}
+		if !strings.HasPrefix(q.SourceKey, chunkPrefix(root.Volume)) {
+			continue
+		}
+		op, hash, _ := strings.Cut(strings.TrimPrefix(e.Key, prefix+"store-quarantine/"), "/")
+		ce, ok, err := s.kv.GetBounded(ctx, conversionKey(op, hash), maxConversionRecordBytes)
+		if err != nil {
+			return false, err
+		}
+		var conv conversionRecord
+		if ok && json.Unmarshal(ce.Value, &conv) == nil && conv.Resolution == "EXACT" {
+			continue // corrected since
+		}
+		src, ok, err := s.kv.GetBounded(ctx, quarantineSrcKey(op, hash), domain.MaxIdentityChunkBytes)
+		if err != nil {
+			return false, err
+		}
+		if c, err := domain.DecodeIdentityChunk(src.Value, 5); ok && err == nil && len(c.ReplicaRefs) > 0 {
+			continue // quarantined with its stores known
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// reclaimIdentityTombstone removes a drained tombstone, which frees its volume's id, unless copies
+// of the volume may be left on stores that it does not name.
 func (s *Service) reclaimIdentityTombstone(ctx context.Context, id string) error {
 	for step := 0; step < 4096; step++ {
 		if step > 0 {
@@ -1137,6 +1206,16 @@ func (s *Service) reclaimIdentityTombstone(ctx context.Context, id string) error
 		}
 		if root.Phase != domain.TombstoneDrained && root.Phase != domain.TombstoneReclaiming {
 			return nil
+		}
+		if root.Phase == domain.TombstoneDrained {
+			unlocated, err := s.unlocatedCopies(ctx, root)
+			if err != nil {
+				return err
+			}
+			if unlocated {
+				slog.Warn("tombstone kept, and its volume's id: stores that it does not name may have copies", "volume", id)
+				return nil
+			}
 		}
 		root.Phase = domain.TombstoneReclaiming
 		page, err := s.kv.ScanKeys(ctx, prefix+"tombstone-refs/"+id+"/"+root.DeletionOperation+"/", "", 32)

@@ -278,9 +278,10 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   that no client holds is moved by a maintenance target, which the drain asks for.
   forget: only for a node gone for good, and for good: there is no way back, and the id is never used
   again (a machine that returns registers under a new one). No move, placement or registration to it
-  any more; its releases and tombstones are cleared. Its replicas stay until drained. Prints what it
-  cleared, and in "pending" the volumes being created: run it again once they are. After an error,
-  run it again too (docs/issues/13).
+  any more; its releases and tombstones are cleared. Its replicas stay until drained; a move already
+  going to it can neither finish nor be cancelled. Prints what it cleared, and in "pending" the
+  volumes being created: run it again once they are. After an error, run it again too
+  (docs/issues/13).
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -507,9 +508,9 @@ func client(args []string, stdout, stderr io.Writer) error {
 	defer conn.Close()
 	c := metav1.NewMetadataServiceClient(conn)
 	timeout := 30 * time.Second
-	if args[0] == "drain" {
+	if args[0] == "drain" || args[0] == "forget" { // forget reads every volume's chunks
 		timeout = 30 * time.Minute
-		if len(args) > 2 {
+		if args[0] == "drain" && len(args) > 2 {
 			if timeout, err = time.ParseDuration(args[2]); err != nil {
 				return err
 			}

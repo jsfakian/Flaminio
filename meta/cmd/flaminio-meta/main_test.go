@@ -78,6 +78,7 @@ type fixture struct {
 	mu         sync.Mutex
 	calls      map[string]int
 	lastCreate *metav1.CreateVolumeRequest
+	timeLeft   time.Duration // until the last call's deadline
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -137,6 +138,9 @@ func serveFixtureAs(t *testing.T, store kv.KV, serverID string) *fixture {
 		f.mu.Lock()
 		if r, ok := req.(*metav1.CreateVolumeRequest); ok {
 			f.lastCreate = proto.Clone(r).(*metav1.CreateVolumeRequest)
+		}
+		if d, ok := ctx.Deadline(); ok {
+			f.timeLeft = time.Until(d)
 		}
 		f.calls[info.FullMethod[strings.LastIndex(info.FullMethod, "/")+1:]]++
 		f.mu.Unlock()
@@ -669,6 +673,9 @@ func TestForget(t *testing.T) {
 	if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.Tombstones != 1 {
 		t.Fatalf("forget: %q, %v", out, err)
 	}
+	if f.timeLeft < 29*time.Minute { // it reads the chunks of every volume
+		t.Fatalf("forget has %v", f.timeLeft)
+	}
 	if out, _, err = f.run(admin, "forget", "fl-a"); err != nil || strings.TrimSpace(out) != "{}" {
 		t.Fatalf("forget again: %q, %v", out, err)
 	}
@@ -677,6 +684,9 @@ func TestForget(t *testing.T) {
 	}
 	if !strings.Contains(usage, "|forget|") || !strings.Contains(usage, "gone for good, and for good") {
 		t.Fatal("the usage text does not say that forget is for good, for a node gone for good")
+	}
+	if !strings.Contains(usage, "can neither finish nor be cancelled") {
+		t.Fatal("the usage text does not say what becomes of a move to the node")
 	}
 }
 

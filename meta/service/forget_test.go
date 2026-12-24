@@ -553,6 +553,277 @@ func TestForgetNodeLeavesAQuarantinedTombstone(t *testing.T) {
 	}
 }
 
+// unlocate rewrites a chunk as enrollment leaves one whose stores it could not tell.
+func unlocate(t *testing.T, s *Service, volume string, i uint32) {
+	t.Helper()
+	editChunk(t, s, volume, i, func(c *domain.IdentityChunk) {
+		*c = domain.IdentityChunk{IdentitySchema: domain.IdentitySchema, IdentityState: domain.IdentityStateQuarantined,
+			ReplicaRefs: []domain.ReplicaRef{}, ISRRefs: []domain.ReplicaRef{}, ISRVer: c.ISRVer}
+	})
+}
+
+// keptTombstone fails unless the volume's tombstone is there with no store pending, and its id stays
+// taken: after a deletion asked again and a node forgotten too.
+func keptTombstone(t *testing.T, s *Service, volume, node string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, after := range []string{"the deletion", "a deletion asked again", "a node forgotten"} {
+		switch after {
+		case "a deletion asked again":
+			if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: volume}); code(err) != codes.NotFound {
+				t.Fatalf("%s: deleted again: %v", volume, err)
+			}
+		case "a node forgotten":
+			forget(t, s, node)
+		}
+		if root, _ := tombstoneState(t, s, volume); root == nil || root.PendingCount != 0 || root.Phase != domain.TombstoneDrained {
+			t.Fatalf("%s, after %s: %+v", volume, after, root)
+		}
+		if _, err := create(s, volume, 1, 1, 1); err == nil {
+			t.Fatalf("%s, after %s: its id is free", volume, after)
+		}
+	}
+}
+
+// A volume with a chunk whose stores are not known keeps its id once deleted, whatever is confirmed
+// or forgotten: a copy may be left. The stores that are known still delete theirs.
+func TestDeleteVolumeWithCopiesNotLocated(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		damage := func(id string) {
+			writeTestOps(t, store, kv.Op{Key: volumeKey(id), Value: []byte("not json")})
+		}
+		drop := func(id string, i uint32) {
+			writeTestOps(t, store, kv.Op{Key: chunkKey(id, i), Delete: true})
+		}
+		for _, x := range []struct {
+			id      string
+			prepare func(id string)
+			rows    []string
+			finish  func(id string)
+		}{
+			{"none", func(id string) { unlocate(t, s, id, 0); unlocate(t, s, id, 1) }, nil, nil},
+			{"mixed", func(id string) { unlocate(t, s, id, 0) }, []string{"c"}, func(id string) { confirmListed(t, s, "c", id) }},
+			{"damaged", func(id string) { unlocate(t, s, id, 1); damage(id) }, []string{"c"}, func(id string) { confirmListed(t, s, "c", id) }},
+			{"damaged-gap", func(id string) { drop(id, 0); damage(id) }, []string{"c"}, func(id string) { confirmListed(t, s, "c", id) }},
+			{"damaged-empty", func(id string) { drop(id, 0); drop(id, 1); damage(id) }, nil, nil},
+			// The last known store is on a node forgotten.
+			{"mixed-forgotten", func(id string) { unlocate(t, s, id, 0) }, []string{"c"}, func(string) { forget(t, s, "c") }},
+		} {
+			if _, err := create(s, x.id, 2, 1, 1); err != nil {
+				t.Fatal(err)
+			}
+			for i := range uint32(2) {
+				editChunk(t, s, x.id, i, func(c *domain.IdentityChunk) {
+					c.ReplicaRefs, c.ISRRefs = testIdentityRefs([]string{"c"}), testIdentityRefs([]string{"c"})
+				})
+			}
+			x.prepare(x.id)
+			if _, err := s.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: x.id}); err != nil {
+				t.Fatal(x.id, err)
+			}
+			root, rows := tombstoneState(t, s, x.id)
+			if root == nil || root.Quarantine != domain.TombstoneQuarantineUnlocated || !slices.Equal(rows, x.rows) {
+				t.Fatalf("%s: %+v, rows of %v", x.id, root, rows)
+			}
+			if x.finish != nil {
+				x.finish(x.id)
+			}
+			keptTombstone(t, s, x.id, "e")
+		}
+	})
+}
+
+// Tombstones written before the builders marked them. Enrollment's records tell which volume had a
+// chunk whose stores were not known; a damaged volume's with no row is kept too.
+func TestOldTombstonesWithCopiesNotLocated(t *testing.T) {
+	ctx := context.Background()
+	setUp := func(t *testing.T, correct int) (*Service, func(id string)) {
+		e := beginEnrollment(t, func(_ *Service, store kv.KV) {
+			seedLegacyVolume(t, store, "v", "a", 1)
+			h, _, err := store.Get(ctx, volumeKey("v"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, _, err := store.Get(ctx, chunkKey("v", 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw map[string]any
+			if err := json.Unmarshal(h.Value, &raw); err != nil {
+				t.Fatal(err)
+			}
+			raw["size_bytes"] = 2 * mib
+			b, _ := json.Marshal(raw)
+			writeTestOps(t, store, kv.Op{Key: volumeKey("v"), Value: b}, kv.Op{Key: chunkKey("v", 1), Value: c.Value})
+		})
+		e.enroll(t, "needs review", kindChunk)
+		items := e.items
+		for i := range correct {
+			e.items = items[slices.IndexFunc(items, func(it *metav1.InventoryItem) bool { return it.Kind == uint32(kindChunk) })+i:]
+			e.correct(t, kindChunk, true, "")
+		}
+		activateIdentityStore(t, e.store)
+		s, _ := keyedService(t, e.store)
+		addNodes(t, s, "a", "b")
+		return s, func(id string) {
+			root, _ := tombstoneState(t, s, id)
+			root.Quarantine = ""
+			b, err := domain.EncodeTombstoneRoot(*root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestOps(t, e.store, kv.Op{Key: tombstoneKey(id), Value: b})
+		}
+	}
+	remove := func(t *testing.T, s *Service, id string) {
+		t.Helper()
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("none located", func(t *testing.T) {
+		s, unmark := setUp(t, 0)
+		remove(t, s, "v")
+		unmark("v")
+		logged := captureLog(t)
+		keptTombstone(t, s, "v", "b")
+		if !slices.ContainsFunc(logged(), func(r map[string]any) bool {
+			return r["volume"] == "v" && strings.HasPrefix(r["msg"].(string), "tombstone kept")
+		}) {
+			t.Fatal("not logged")
+		}
+	})
+	t.Run("one located, confirmed", func(t *testing.T) {
+		s, unmark := setUp(t, 1)
+		remove(t, s, "v")
+		unmark("v")
+		confirmListed(t, s, "a", "v")
+		keptTombstone(t, s, "v", "b")
+	})
+	t.Run("one located, forgotten", func(t *testing.T) {
+		s, unmark := setUp(t, 1)
+		remove(t, s, "v")
+		unmark("v")
+		forget(t, s, "a")
+		keptTombstone(t, s, "v", "b")
+	})
+	t.Run("another volume's chunk", func(t *testing.T) {
+		s, _ := setUp(t, 0)
+		if _, err := create(s, "w", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		remove(t, s, "w")
+		forget(t, s, "a")
+		forget(t, s, "b")
+		if root, _ := tombstoneState(t, s, "w"); root != nil {
+			t.Fatalf("kept: %+v", root)
+		}
+	})
+	t.Run("all corrected", func(t *testing.T) {
+		s, _ := setUp(t, 2)
+		remove(t, s, "v")
+		if root, rows := tombstoneState(t, s, "v"); root == nil || root.Quarantine != "" || len(rows) != 1 {
+			t.Fatalf("%+v, rows of %v", root, rows)
+		}
+		forget(t, s, "a")
+		if root, _ := tombstoneState(t, s, "v"); root != nil {
+			t.Fatalf("kept: %+v", root)
+		}
+	})
+	t.Run("damaged", func(t *testing.T) {
+		s, unmark := setUp(t, 2)
+		if _, err := create(s, "w", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, s.kv, kv.Op{Key: volumeKey("w"), Value: []byte("not json")}, kv.Op{Key: chunkKey("w", 0), Delete: true})
+		remove(t, s, "w")
+		unmark("w")
+		keptTombstone(t, s, "w", "b")
+	})
+	t.Run("quarantined with its stores known", func(t *testing.T) {
+		s, _ := setUp(t, 2)
+		if _, err := create(s, "w", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		src, _, err := s.kv.Get(ctx, chunkKey("w", 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, s.kv,
+			kv.Op{Key: quarantineKey("0f", "0e"), Value: []byte(`{"source_key":"` + chunkKey("w", 0) + `"}`)},
+			kv.Op{Key: quarantineSrcKey("0f", "0e"), Value: src.Value})
+		remove(t, s, "w")
+		for _, n := range []string{"a", "b"} {
+			if tombstoned(t, s, n, "w") {
+				confirmListed(t, s, n, "w")
+			}
+		}
+		if root, _ := tombstoneState(t, s, "w"); root != nil {
+			t.Fatalf("kept: %+v", root)
+		}
+	})
+}
+
+// A volume being deleted keeps its header and chunks as they are: its tombstone leaves the node out.
+func TestForgetNodeLeavesADeletingVolume(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s := releaseFixture(t, store)
+		refs := testIdentityRefs([]string{"d"})
+		editChunk(t, s, "v", 0, func(c *domain.IdentityChunk) { c.ReleasedRefs = refs })
+		h := headerOf(t, s, "v")
+		h.FencedRefs, h.Deleting = refs, true
+		b, err := domain.EncodeIdentityHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, store, kv.Op{Key: volumeKey("v"), Value: b})
+		keys := []string{volumeKey("v"), chunkKey("v", 0)}
+		before, err := store.ReadSet(ctx, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := forget(t, s, "d"); r.Releases != 0 || r.FenceHolds != 0 {
+			t.Fatalf("cleared: %v", r)
+		}
+		after, err := store.ReadSet(ctx, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range keys {
+			if !after[i].Found || after[i].Entry.Rev != before[i].Entry.Rev {
+				t.Fatalf("%s was written", keys[i])
+			}
+		}
+	})
+}
+
+// A deletion that stopped once its tombstone was published leaves the chunk records: the run that
+// removes the tombstone removes them too.
+func TestForgetNodeDropsTheChunksOfAPublishedDeletion(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s := releaseFixture(t, store)
+		chunk, _, err := store.Get(ctx, chunkKey("v", 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, store, kv.Op{Key: chunk.Key, Value: chunk.Value})
+		confirmListed(t, s, "a", "v")
+		forget(t, s, "b")
+		if root, _ := tombstoneState(t, s, "v"); root != nil {
+			t.Fatalf("tombstone: %+v", root)
+		}
+		if left, err := store.List(ctx, chunkPrefix("v")); err != nil || len(left) != 0 {
+			t.Fatalf("chunk records left: %d %v", len(left), err)
+		}
+	})
+}
+
 // Each call that read the mark before it was written, and commits after: refused, or without effect
 // for the node.
 func TestForgetRaces(t *testing.T) {
@@ -653,9 +924,6 @@ func TestForgetRaces(t *testing.T) {
 		// The node holds a replica only, so forgetting it writes nothing of the volume.
 		"a deletion": func(t *testing.T, s *Service, store *interleaveKV) {
 			forgetAfter(t, s, store, forgottenKey, "b")
-			if _, err := s.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); code(err) != codes.Aborted {
-				t.Fatal(err)
-			}
 			deleteOnlyFrom(t, s, "a")
 		},
 		"a deletion, at a fence holder": func(t *testing.T, s *Service, store *interleaveKV) {
@@ -666,10 +934,54 @@ func TestForgetRaces(t *testing.T) {
 			forgetD := store.hook.Load()
 			marked := func() { store.hook.Store(forgetD) }
 			store.hook.Store(&marked)
-			if _, err := s.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); code(err) != codes.Aborted {
+			deleteOnlyFrom(t, s, "a", "b")
+		},
+		// The deletion counts the holders by its cursor: taking out one that it passed would have it
+		// skip the next.
+		"a deletion, past a fence holder": func(t *testing.T, s *Service, store *interleaveKV) {
+			fence(t, s, "v", testIdentityRefs([]string{"c", "d", "e"})...)
+			// The root is written with the header's mark, with the chunk, then with c.
+			store.txnKey = tombstoneKey("v")
+			got := forgetAfter(t, s, store, "", "c")
+			next := store.hook.Load()
+			for range 2 {
+				after := next
+				skip := func() { store.hook.Store(after) }
+				next = &skip
+			}
+			store.hook.Store(next)
+			deleteOnlyFrom(t, s, "a", "b", "d", "e")
+			if got.Tombstones != 1 || got.FenceHolds != 0 {
+				t.Fatalf("cleared: %v", got)
+			}
+		},
+		// An unhold writes the header, not the gate.
+		"an unhold": func(t *testing.T, s *Service, store *interleaveKV) {
+			ctx := context.Background()
+			fence(t, s, "v", testIdentityRefs([]string{"d"})...)
+			before, _, _, err := s.readGate(ctx, "v")
+			if err != nil {
 				t.Fatal(err)
 			}
-			deleteOnlyFrom(t, s, "a", "b")
+			unhold := func() {
+				if r, err := s.UnholdVolume(ctx, &metav1.UnholdVolumeRequest{Volume: "v", Node: "a"}); err != nil || !r.Applied {
+					t.Error(r, err)
+				}
+			}
+			store.key = volumeKey("v")
+			store.hook.Store(&unhold)
+			if r := forget(t, s, "d"); r.FenceHolds != 1 || store.hook.Load() != nil {
+				t.Fatalf("cleared: %v", r)
+			}
+			if h := headerOf(t, s, "v"); len(h.FencedRefs) != 0 {
+				t.Fatalf("fence holders: %v", h.FencedRefs)
+			}
+			if after, _, _, err := s.readGate(ctx, "v"); err != nil || after.Generation <= before.Generation {
+				t.Fatalf("gate: %+v, was %+v: %v", after, before, err)
+			}
+			if r, err := s.UnholdVolume(ctx, &metav1.UnholdVolumeRequest{Volume: "v", Node: "a"}); err != nil || r.Applied {
+				t.Fatalf("the unhold was undone: %v %v", r, err)
+			}
 		},
 		"a deletion with a damaged header": func(t *testing.T, s *Service, store *interleaveKV) {
 			writeTestOps(t, s.kv, kv.Op{Key: volumeKey("v"), Value: []byte("not json")})
@@ -715,15 +1027,10 @@ func TestForgetNodeDuringATombstonesBuilding(t *testing.T) {
 	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
 		s := moveFixture(t, store)
 		got := forgetAfter(t, s, store, chunkKey("v", 1), "b")
-		if _, err := s.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); code(err) != codes.Aborted {
-			t.Fatal(err)
-		}
-		root, rows := tombstoneState(t, s, "v")
-		if got.Tombstones != 1 || root == nil || root.Phase != domain.TombstoneBuilding || root.SourceCursor != 1 ||
-			root.RefCount != 1 || root.PendingCount != 1 || !slices.Equal(rows, []string{"a"}) {
-			t.Fatalf("%v: %+v, rows of %v", got, root, rows)
-		}
 		deleteOnlyFrom(t, s, "a")
+		if got.Tombstones != 1 {
+			t.Fatalf("cleared: %v", got)
+		}
 	})
 }
 

@@ -366,8 +366,8 @@ func (s *Service) clearVolumeFenceHolds(ctx context.Context, node, volume string
 }
 
 // clearTombstones takes the node's stores off every tombstone, one being built too, then removes
-// those that no store is pending on, also those that an earlier run left so. It returns the number
-// of tombstones that named the node.
+// those that no store is pending on, also those that an earlier run left so, with the chunk records
+// that an interrupted deletion left. It returns the number of tombstones that named the node.
 func (s *Service) clearTombstones(ctx context.Context, node string) (uint32, error) {
 	cleared := map[string]bool{}
 	for after := ""; ; {
@@ -402,7 +402,7 @@ func (s *Service) clearTombstones(ctx context.Context, node string) (uint32, err
 		if err != nil || root.PendingCount != 0 || !domain.TombstoneCleanupAuthority(root) {
 			continue
 		}
-		if err := s.reclaimIdentityTombstone(ctx, root.Volume); err != nil {
+		if err := s.endPublishedDeletion(ctx, root.Volume, root); err != nil {
 			return 0, err
 		}
 	}
@@ -441,7 +441,7 @@ func (s *Service) clearTombstoneRef(ctx context.Context, ref domain.ReplicaRef, 
 		if err != nil {
 			return false, status.Error(codes.DataLoss, err.Error())
 		}
-		if root.Quarantine != "" {
+		if root.Quarantine == domain.TombstoneQuarantineEnrollment {
 			slog.Warn("forgetting a node: tombstone quarantined at enrollment, left", "node", ref.Node, "volume", volume)
 			return false, nil
 		}
