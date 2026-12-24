@@ -6050,6 +6050,67 @@ fn a_drop_quoted_too_early_is_made_when_sent_again() {
     n.end();
 }
 
+/// Docs/issues/45, S13 and S14: fl-b stops, leaves the ISRs and is declared failed. A move off it
+/// completes without it. Back, and still failed, its session opens: it is resynced where the
+/// records place it, and dropped there by the next move. It deletes both copies.
+#[test]
+fn a_failed_node_that_returns_is_resynced_then_dropped() {
+    use flaminio_repl::node_state::{NodeState, NodeTransition};
+    let mut n = ThreeNodes::new("failed-node", 82, 2);
+    let write = |n: &ThreeNodes, op: u64, chunk: u64| {
+        let offset = chunk * CHUNK;
+        let data = pattern(op as u8, 4096).into();
+        n.a.io(op, Io::Write { offset, data });
+    };
+    let address = n.model.lock().unwrap().nodes["fl-b"].clone();
+    let store = n.b.take().unwrap().stop();
+    write(&n, 1, 0);
+    write(&n, 2, 1);
+    {
+        let mut m = n.model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        let status = exact.node_transition(1, NodeTransition::Fail).unwrap();
+        assert_eq!(status.state, NodeState::Failed);
+    }
+    n.move_chunk_0();
+    wait_model(&n.model, "the move off the stopped node", |m| {
+        let c = &exact_volume(m).chunks[0];
+        c.replica_refs == [ON[0], ON[2]] && c.isr_refs == c.replica_refs
+    });
+    assert_eq!(n.c.inspect(0, 4096), pattern(1, 4096));
+    let volume = exact_volume(&n.model.lock().unwrap());
+    assert_eq!(volume.chunks[1].isr_refs, [ON[0]]);
+
+    n.b = Some(start_node_at(
+        TcpListener::bind(&address).unwrap(),
+        [1; 16],
+        "fl-b",
+        &n.ids["fl-b"],
+        n.key.clone(),
+        n.model.clone(),
+        store,
+    ));
+    wait_model(&n.model, "fl-b back in chunk 1's ISR", |m| {
+        exact_volume(m).chunks[1].isr_refs == [ON[0], ON[1]]
+    });
+    assert_eq!(n.b().inspect(CHUNK, 4096), pattern(2, 4096));
+    {
+        let mut m = n.model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        assert_eq!(exact.node_status(1).state, NodeState::Failed);
+        exact.begin_move(EXACT, 1, ON[1], ON[2], [9; 16]).unwrap();
+    }
+    wait_model(&n.model, "both copies dropped and deleted", |m| {
+        exact_volume(m).chunks.iter().all(|c| {
+            c.isr_refs == [ON[0], ON[2]] && c.replica_refs == c.isr_refs && c.released.is_empty()
+        })
+    });
+    assert_eq!(copies(n.b()), []);
+    write(&n, 3, 1);
+    assert_eq!(n.c.inspect(CHUNK, 4096), pattern(3, 4096));
+    n.end();
+}
+
 #[test]
 fn a_cut_off_proposer_adopts_its_change_from_the_deleted_copys_node() {
     let n = ThreeNodes::cut_off_proposer("cut-off", 78);

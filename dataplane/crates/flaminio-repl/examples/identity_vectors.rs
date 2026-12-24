@@ -6,6 +6,10 @@
 //! with the role each store is granted on it. The Go metadata service replays them
 //! (`meta/service`). A store is `n<node>/<number>`.
 //!
+//! The nodes' states (docs/issues/45) have rows of their own: a `node_*` transition or a
+//! `forget_refused`, with the node's records after it in `status`. The runs from [`STATES`] on go
+//! through them; an earlier run only declares a node failed before it forgets it.
+//!
 //! `cargo run -p flaminio-repl --example identity_vectors > ../meta/testdata/isr-identity-vectors.jsonl`
 
 #[path = "support/transitions.rs"]
@@ -15,11 +19,14 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use flaminio_repl::meta::{IdentityMetadata, ReplaceRequest};
+use flaminio_repl::node_state::{NodeState, NodeTransition};
 use flaminio_repl::replacement::Change;
 use flaminio_repl::sim::Rng;
 use flaminio_repl::types::{NodeId, Profile, ReplicaRef, Role, VolumeId};
 
 const VOL: VolumeId = 1;
+/// The first run with node states.
+const STATES: u64 = 300;
 
 fn store(node: NodeId, number: u8) -> ReplicaRef {
     let mut id = [0; 16];
@@ -83,9 +90,51 @@ fn after(m: &IdentityMetadata) -> String {
     )
 }
 
+/// A row about a node's state, which leaves the chunk as it was.
+fn state_row(m: &IdentityMetadata, op: &str, node: NodeId, applied: bool) -> String {
+    let status = m.node_status(node);
+    let state = match status.state {
+        NodeState::Active => "active",
+        NodeState::Missing => "missing",
+        NodeState::Failed => "failed",
+    };
+    format!(
+        "{{\"op\":\"{op}\",\"node\":\"n{node}\",\"applied\":{applied},\"status\":{{\"state\":\"{state}\",\"alive\":{}}},\"after\":{}}}",
+        status.alive,
+        after(m)
+    )
+}
+
+fn node_transition(m: &mut IdentityMetadata, node: NodeId, t: NodeTransition) -> String {
+    let op = match t {
+        NodeTransition::Heartbeat => "node_heartbeat",
+        NodeTransition::Lapse => "node_lapse",
+        NodeTransition::Missing => "node_missing",
+        NodeTransition::Timeout => "node_timeout",
+        NodeTransition::Fail => "node_fail",
+        NodeTransition::Admit => "node_admit",
+    };
+    let applied = m.node_transition(node, t).is_ok();
+    state_row(m, op, node, applied)
+}
+
+/// The row, and whether the node was forgotten.
+fn forget(m: &mut IdentityMetadata, node: NodeId) -> (String, bool) {
+    let Ok(taken) = m.forget(node) else {
+        return (state_row(m, "forget_refused", node, false), false);
+    };
+    // As `domain.Forget` reports it: whether a release went. The node is marked anyway.
+    let row = format!(
+        "{{\"op\":\"forget\",\"node\":\"n{node}\",\"applied\":{},\"after\":{}}}",
+        taken > 0,
+        after(m)
+    );
+    (row, true)
+}
+
 fn main() {
     let mut out = String::new();
-    for seed in 0..300 {
+    for seed in 0..STATES + 100 {
         let mut r = Rng::new(seed);
         let n = r.range(3, 5) as NodeId;
         let rf = r.range(1, 3) as usize;
@@ -128,18 +177,38 @@ fn main() {
             let c = m.volume(VOL).unwrap().chunks[0].clone();
             // One run in four forgets a node, once: one that has a copy to delete, if there is any
             // for a while.
-            let forgets = seed % 4 == 0 && forgotten.is_empty();
+            let forgets = seed < STATES && seed % 4 == 0 && forgotten.is_empty();
             if forgets && (step >= 10 && !c.released.is_empty() || step == 40) {
                 let node = c.released.first().map_or(0, |r| r.node);
-                // As `domain.Forget` reports it: whether a release went. The node is marked anyway.
-                let took = m.forget(node) > 0;
-                writeln!(
-                    out,
-                    "{{\"op\":\"forget\",\"node\":\"n{node}\",\"applied\":{took},\"after\":{}}}",
-                    after(&m)
-                )
-                .unwrap();
+                let failed = node_transition(&mut m, node, NodeTransition::Fail);
+                writeln!(out, "{failed}\n{}", forget(&mut m, node).0).unwrap();
                 forgotten.push(node);
+                continue;
+            }
+            if seed >= STATES && r.pct(50) {
+                let node = r.range(0, u64::from(n) - 1) as NodeId;
+                let status = m.node_status(node);
+                let t = match r.range(0, 149) {
+                    // The next step of a node that stays away.
+                    100.. if status.alive => NodeTransition::Lapse,
+                    100.. if status.state == NodeState::Active => NodeTransition::Missing,
+                    100.. => NodeTransition::Timeout,
+                    0..20 => NodeTransition::Heartbeat,
+                    20..40 => NodeTransition::Lapse,
+                    40..60 => NodeTransition::Missing,
+                    60..72 => NodeTransition::Timeout,
+                    72..82 => NodeTransition::Fail,
+                    82..95 => NodeTransition::Admit,
+                    _ => {
+                        let (row, done) = forget(&mut m, node);
+                        writeln!(out, "{row}").unwrap();
+                        if done {
+                            forgotten.push(node);
+                        }
+                        continue;
+                    }
+                };
+                writeln!(out, "{}", node_transition(&mut m, node, t)).unwrap();
                 continue;
             }
             let any = |r: &mut Rng, stores: &[u8]| {

@@ -5681,6 +5681,44 @@ mod tests {
         assert_eq!(b.t.chunks[0].dirty.get(&3), None, "no partial copy");
     }
 
+    /// Docs/issues/45, S13: node 2 is down and in an ISR at its minimum, and a write waits for it.
+    /// The replay of the write to node 3 (#86) lets it join, so the move and the write complete.
+    #[test]
+    fn a_move_off_a_down_member_at_the_minimum_completes_a_waiting_write() {
+        let mut b = Bench::new(&[1, 2], 2);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        b.down.insert(2);
+        let op = b.write_at(0, 0, 42);
+        b.advance(SEC);
+        assert_eq!((b.isr(), b.done.get(&op)), ([1, 2].into(), None));
+        b.request_move(2, 3);
+        b.until("the move done", |b| b.t.chunks[0].replicas == [1, 3]);
+        assert_eq!(b.isr(), [1, 3].into());
+        assert_eq!(b.done.get(&op), Some(&OpResult::Written));
+        assert_eq!(b.replicas[&3].block(VOL, 0, 0), Some(42));
+    }
+
+    /// Docs/issues/45, S13, today's limit: a new target stays in fencing while fewer members than
+    /// the minimum answer. A move off the one that is down, and a write, wait for its return.
+    #[test]
+    fn a_new_target_below_the_minimum_moves_nothing_off_a_down_member() {
+        let mut b = Bench::new(&[1, 2], 2);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        b.down.insert(2);
+        b.restart(TARGET);
+        let op = b.write_at(0, 0, 42);
+        b.request_move(2, 3);
+        for _ in 0..1000 {
+            b.advance(10 * MS);
+            assert!(!b.serves(0));
+            assert_eq!((b.isr(), b.done.get(&op)), ([1, 2].into(), None));
+        }
+        b.down.clear();
+        b.until("the move done", |b| b.t.chunks[0].replicas == [1, 3]);
+        assert_eq!(b.isr(), [1, 3].into());
+        assert_eq!(b.done.get(&op), Some(&OpResult::Written));
+    }
+
     /// S11: node 2's replica acknowledges a write that waits on node 1, a move drops it, and
     /// node 2 comes back as a new replica. Its old acknowledgement cannot replace the fresh
     /// replay's acknowledgement, even once the write has completed on the ISR.

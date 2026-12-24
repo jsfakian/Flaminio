@@ -617,3 +617,10 @@ mark, compared through the placement gate; a node's store UUID and generation.
 12. **The Rust model** is `IdentityMetadata` (the metadata of the data plane since #90) and its vectors are `identity_vectors`; the
     chaos goes into the simulators that run on it.
 13. **The ADR** is 0024.
+14. **A chunk at its ISR minimum (S13, S15, Q6)** is no longer stuck while a target runs: since #86 a write that waits is
+    replayed to the joiner, so a move off a member that is down completes, and the write with it. What remains is the
+    second case of S15: with fewer ISR members than the minimum on alive nodes, a new target stays in fencing. So
+    `isr_minimum` is reported in that case only. For a volume that is held the move is asked all the same, since its target may be
+    running; for one that is not, neither the move nor a maintenance attach is asked, as approved. The tests are
+    `a_move_off_a_down_member_at_the_minimum_completes_a_waiting_write` and
+    `a_new_target_below_the_minimum_moves_nothing_off_a_down_member`.

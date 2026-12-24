@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::msg::{HelloIdentity, ReplicaGrantProof, SessionAssignment};
+use crate::node_state::{NodeState, NodeStatus, NodeTransition};
 use crate::replacement::{Change, Move, Row};
 use crate::types::{
     Block, ChunkIdx, Epoch, NodeId, OperationId, Profile, ReplicaRef, Role, StoreGeneration,
@@ -558,6 +559,8 @@ pub struct IdentityMetadata {
     revision: u64,
     /// Nodes gone for good. Never shrinks.
     forgotten: BTreeSet<NodeId>,
+    /// Those of the nodes that a transition named. The others are active, and not alive.
+    states: BTreeMap<NodeId, NodeStatus>,
     #[cfg(test)]
     pub bugs: IdentityBugs,
 }
@@ -584,6 +587,8 @@ pub struct IdentityBugs {
     pub move_while_released: bool,
     /// Forget a node's releases without marking the node forgotten.
     pub forget_without_mark: bool,
+    /// Take a node that fails out of its chunks' ISRs.
+    pub fail_removes_isr: bool,
 }
 
 impl IdentityMetadata {
@@ -612,6 +617,43 @@ impl IdentityMetadata {
         Ok(entry.generation)
     }
 
+    pub fn node_status(&self, node: NodeId) -> NodeStatus {
+        self.states.get(&node).copied().unwrap_or_default()
+    }
+
+    /// Applies one row of the table (docs/issues/45). It touches no volume and no chunk.
+    pub fn node_transition(
+        &mut self,
+        node: NodeId,
+        t: NodeTransition,
+    ) -> Result<NodeStatus, &'static str> {
+        if !self.lifetimes.contains_key(&node) {
+            return Err("node");
+        }
+        let mut status = self.node_status(node);
+        if !status.apply(t, self.forgotten.contains(&node)) {
+            return Err("refused");
+        }
+        #[cfg(test)]
+        if self.bugs.fail_removes_isr && matches!(t, NodeTransition::Timeout | NodeTransition::Fail)
+        {
+            for c in self.volumes.values_mut().flat_map(|v| &mut v.chunks) {
+                if c.isr_refs.iter().any(|r| r.node == node) {
+                    c.isr_refs.retain(|r| r.node != node);
+                    c.isr_ver += 1;
+                    c.revision += 1;
+                }
+            }
+        }
+        self.states.insert(node, status);
+        self.revision = self.revision.saturating_add(1);
+        Ok(status)
+    }
+
+    fn failed(&self, node: NodeId) -> bool {
+        self.node_status(node).state == NodeState::Failed
+    }
+
     pub fn lifetime(&self, node: NodeId) -> Option<StoreLifetime> {
         self.lifetimes.get(&node).copied()
     }
@@ -638,6 +680,9 @@ impl IdentityMetadata {
         }
         if profile.legacy() && first_epoch != 0 {
             return Err("legacy");
+        }
+        if placement.iter().flatten().any(|r| self.failed(r.node)) {
+            return Err("failed");
         }
         let chunks = placement
             .into_iter()
@@ -1001,8 +1046,18 @@ impl IdentityMetadata {
 
     /// Forgets a node gone for good (docs/issues/13, S19): marks it first, so that no move or
     /// replacement goes to it and no drop releases it again, then takes its stores out of every
-    /// release. Returns how many it took out.
-    pub fn forget(&mut self, node: NodeId) -> usize {
+    /// release. Returns how many it took out. Only a node that is failed and not alive is marked;
+    /// one marked before may be forgotten again, whatever its state, to finish what stopped halfway.
+    pub fn forget(&mut self, node: NodeId) -> Result<usize, &'static str> {
+        if !self.forgotten.contains(&node) {
+            let status = self.node_status(node);
+            if status.state != NodeState::Failed {
+                return Err("not failed");
+            }
+            if status.alive {
+                return Err("alive");
+            }
+        }
         #[cfg(test)]
         let mark = !self.bugs.forget_without_mark;
         #[cfg(not(test))]
@@ -1023,7 +1078,7 @@ impl IdentityMetadata {
             }
         }
         self.revision = self.revision.saturating_add(1);
-        taken
+        Ok(taken)
     }
 
     pub fn replace_store(&mut self, req: ReplaceRequest) -> Result<(), &'static str> {
@@ -1104,6 +1159,9 @@ impl IdentityMetadata {
         let ignore_releases = false;
         if self.forgotten.contains(&to.node) {
             return Err("forgotten");
+        }
+        if self.failed(to.node) {
+            return Err("failed");
         }
         let v = self.volumes.get_mut(&vol).ok_or("volume")?;
         let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
@@ -1511,5 +1569,112 @@ mod tests {
         let proof = meta.finish_grant(record.grant).unwrap();
         assert_eq!(proof.floor_epoch, hello.epoch);
         assert_eq!(meta.grant(record.grant).unwrap().vol, 1);
+    }
+
+    /// Node 0's store, and what its session at the volume's epoch is granted.
+    fn session_of_node_0(meta: &mut IdentityMetadata) -> (Vec<SessionAssignment>, Epoch) {
+        let r = meta.observed(0).unwrap();
+        let epoch = meta.volume(1).unwrap().epoch;
+        let hello = HelloIdentity {
+            id: crate::types::BootstrapId {
+                process_generation: 1,
+                connection_id: 1,
+                attempt: 1,
+            },
+            peer: r,
+            expected: r,
+            generation: 1,
+            first_epoch: 1,
+            epoch,
+            session: 1,
+            profile: Profile::Ordinary,
+            legacy_incarnation: [0; 16],
+            chunks: vec![0],
+            token_epoch: epoch,
+            token_first_epoch: 1,
+        };
+        let record = meta.open_grant_for(1, &hello).unwrap();
+        let proof = meta.finish_grant(record.grant).unwrap();
+        (record.rows, proof.floor_epoch)
+    }
+
+    fn three_nodes() -> (IdentityMetadata, [ReplicaRef; 3]) {
+        let mut m = IdentityMetadata::default();
+        let refs = [0, 1, 2].map(|n| ReplicaRef::new(n, [n as u8 + 1; 16]));
+        for r in refs {
+            m.register_store(r.node, r.store).unwrap();
+        }
+        let placement = vec![vec![refs[0], refs[1]]];
+        m.create_volume(1, 1, 1, Profile::Ordinary, placement, [7; 16])
+            .unwrap();
+        for r in &refs[..2] {
+            let ver = m.volume(1).unwrap().chunks[0].isr_ver;
+            m.complete_initial(1, *r, [7; 16], &[(0, ver)], true)
+                .unwrap();
+        }
+        m.attach(1, 1).unwrap();
+        (m, refs)
+    }
+
+    /// S14: a node's session opens, and gets the same, whatever its state. No transition touches
+    /// the volume.
+    #[test]
+    fn a_state_changes_no_record_and_no_session() {
+        use NodeTransition::{Admit, Fail, Heartbeat, Lapse, Missing, Timeout};
+        let (mut m, _) = three_nodes();
+        let volume = m.volume(1).unwrap().clone();
+        let granted = session_of_node_0(&mut m);
+        assert_eq!(granted.0[0].role, Role::Member);
+        let mut seen = Vec::new();
+        for t in [
+            Heartbeat, Lapse, Missing, Heartbeat, Lapse, Missing, Timeout, Heartbeat, Admit, Fail,
+            Lapse, Admit, Fail,
+        ] {
+            seen.push(m.node_transition(0, t).unwrap().state);
+            assert_eq!(m.volume(1), Some(&volume), "{t:?}");
+            assert_eq!(session_of_node_0(&mut m), granted, "{t:?}");
+        }
+        use NodeState as S;
+        #[rustfmt::skip]
+        assert_eq!(seen, [
+            S::Active, S::Active, S::Missing, S::Active, S::Active, S::Missing, S::Failed,
+            S::Failed, S::Active, S::Failed, S::Failed, S::Missing, S::Failed,
+        ]);
+        assert_eq!(m.node_transition(9, Fail), Err("node"));
+    }
+
+    #[test]
+    fn a_failed_node_takes_no_new_replica() {
+        let (mut m, [a, b, c]) = three_nodes();
+        m.node_transition(2, NodeTransition::Fail).unwrap();
+        assert_eq!(m.begin_move(1, 0, a, c, [8; 16]), Err("failed"));
+        let create = |m: &mut IdentityMetadata| {
+            m.create_volume(2, 1, 1, Profile::Ordinary, vec![vec![a, c]], [9; 16])
+        };
+        assert_eq!(create(&mut m), Err("failed"));
+        // Missing is no reason to refuse.
+        m.node_transition(2, NodeTransition::Admit).unwrap();
+        assert_eq!(m.node_status(2).state, NodeState::Missing);
+        create(&mut m).unwrap();
+        m.node_transition(1, NodeTransition::Fail).unwrap();
+        m.begin_move(1, 0, b, c, [8; 16]).unwrap();
+    }
+
+    /// S4, S6: only a node that is failed and not alive is forgotten, then never admitted.
+    #[test]
+    fn a_node_is_forgotten_only_failed_and_not_alive() {
+        let (mut m, _) = three_nodes();
+        m.node_transition(0, NodeTransition::Heartbeat).unwrap();
+        assert_eq!(m.forget(0), Err("not failed"));
+        m.node_transition(0, NodeTransition::Fail).unwrap();
+        assert_eq!(m.forget(0), Err("alive"));
+        m.node_transition(0, NodeTransition::Lapse).unwrap();
+        assert_eq!(m.forget(0), Ok(0));
+        let admitted = m.node_transition(0, NodeTransition::Admit);
+        assert_eq!(admitted, Err("refused"));
+        // Again, though it is alive now.
+        m.node_transition(0, NodeTransition::Heartbeat).unwrap();
+        assert_eq!(m.node_status(0).state, NodeState::Failed);
+        assert_eq!(m.forget(0), Ok(0));
     }
 }
