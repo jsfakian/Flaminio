@@ -165,8 +165,9 @@ new target copies them all.
 5. **What a target that did not see the writes costs** ([issue #44](https://github.com/jsfakian/Flaminio/issues/44)):
    a target that ran while a member was away resyncs it from its dirty set; one that replaced it compares every
    chunk whole. The target logs what each resync did (`resync_summary`), and
-   [`scripts/checks/dirty-resync.sh`](lab.md#dirty-region-resync-44) measures both. **Owed: its run,** which
-   needs nodes with an admitted clock (#83); there is no figure yet. Whether to build a record of the dirty blocks that
+   [`scripts/checks/dirty-resync.sh`](lab.md#dirty-region-resync-44) measures both. **Owed: its run;** there is no
+   figure yet. The check is written for fl-a and fl-b, VMs whose clock #83 does not admit: before it can run, it must be
+   adapted to the physical nodes, or the VMs qualified. Whether to build a record of the dirty blocks that
    outlives the target is decided from it, by the budget in [the decisions](issues/44/decisions.md).
 6. **Open: a chunk's join restarts the member's other resyncs.** Since #90 a session's grant is fixed when it
    opens. A committed join changes the member's role on that chunk, so the target opens a new session, which aborts

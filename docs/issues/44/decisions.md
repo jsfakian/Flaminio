@@ -132,5 +132,6 @@ mechanics name code that changed since, these win over its text:
     - its data is an AES-CTR stream from a seed of the run, made again for the comparison, in place of payload files
       and hash manifests; the reads and writes run as a named systemd unit that the cleanup stops first;
     - it fails on more than S11 lists: fewer blocks copied, or fewer bytes received, than W, and a second summary
-      during the comparison through T. It also refuses binaries that are not this commit's;
+      during the comparison through T. It also refuses deployed sources that are not this
+      commit's, and a running binary that is not the one on disk, whose hash it records;
     - its results stay in `.lab/dirty-resync/<run>/`; `docs/lab.md` says where to copy them.

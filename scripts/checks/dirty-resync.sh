@@ -96,7 +96,8 @@ refuse_unless_ready() {
     local vm rc out nodes v
     for vm in "$target" "$member"; do
         rc=0
-        out=$(run_on_vm "$vm" "$SCRIPTS/guest/node.sh" clock-check 2>&1) || rc=$?
+        # With the clock contract that the node is started with.
+        out=$(ENV_VARS=$(node_env "$vm") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" clock-check 2>&1) || rc=$?
         ((rc != 255)) || die "$vm cannot be reached: this run changed nothing"
         [[ $rc == 0 || $out != *"clock profile refused"* ]] ||
             die "$vm: its clock is not admitted, so it cannot run the data plane (#83; the lab's VMs never can): this run changed nothing"
@@ -137,7 +138,8 @@ refuse_unless_ready() {
     same_conditions
 }
 
-# The commit the VMs' data plane was deployed from: this checkout's, if it is clean and theirs is the same.
+# The commit of the data plane's sources in the VMs: this checkout's, if it is clean and theirs are the same.
+# What was built from them is not known: a build may have failed. The results give the binaries' hashes.
 deployed_commit() {
     local vm out
     commit=$(git -C "$REPO_ROOT" rev-parse HEAD) || commit=""
@@ -147,7 +149,7 @@ deployed_commit() {
     out=$(cd "$REPO_ROOT" && git ls-files -z dataplane | xargs -0 sha256sum) || die "cannot hash dataplane/"
     for vm in "$target" "$member"; do
         vssh "$vm" 'cd ~/flaminio && sha256sum --check --quiet --strict - >&2' <<<"$out" ||
-            die "$vm: its data plane is not built from this checkout's commit (make deploy, then make node-up)"
+            die "$vm: the data plane's sources there are not those of this checkout's commit (make deploy, then make node-up)"
     done
 }
 
@@ -164,9 +166,14 @@ try() {
     return "$rc"
 }
 
-# A write whose ssh is gone would go on, to whatever volume gets the device's name next.
+# A write whose ssh is gone would go on, to whatever volume gets the device's name next. Only the unit's
+# state tells that none does: the stop also fails for a unit that is not there, whose state is inactive.
 # shellcheck disable=SC2317 # through try
-stop_io() { vssh "$1" "sudo systemctl stop $unit.service 2>/dev/null; ! systemctl is-active --quiet $unit.service"; }
+stop_io() {
+    local state
+    state=$(vssh "$1" "sudo systemctl stop $unit.service 2>/dev/null; systemctl show -p ActiveState --value $unit.service")
+    [[ $state == inactive || $state == failed ]]
+}
 
 # A node that runs is left alone.
 # shellcheck disable=SC2317 # through try
@@ -178,53 +185,80 @@ start_node() {
 }
 
 # With lab.sh's own deletion, but on fl-a and fl-b alone, where the volume's replicas were seen to be:
-# it would start fl-c's node too, if that is stopped. If another node got replicas, it says so.
-# shellcheck disable=SC2317 # through try; data_vms and phys_members from delete_volume
+# it would start fl-c's node too, if that is stopped. Exits ELSEWHERE if another node still has replicas:
+# delete_volume, which was not told of that node, would say that they are deleted and may be confirmed.
+ELSEWHERE=4
+# shellcheck disable=SC2317 # through try; the functions in it from delete_volume
 delete_ours() {
     data_vms() { vms_of all; }
     phys_members() { :; }
+    die() {
+        [[ $* != "$ours is pending for "* ]] || exit "$ELSEWHERE"
+        warn "$*"
+        exit 1
+    }
     RERUN="VOL=$ours make vol-delete" delete_volume "$ours"
 }
 
 # Ends the run: its volume detached and unheld, both data planes running, the volume and its replicas
-# deleted. Needs errexit off; fails if anything is left to do, in `left`.
+# deleted. What is left to do is in `left`. While the run may still write in a VM, the volume stays attached
+# there, and is not deleted. Needs errexit off, and never in a condition: errexit would be off in its steps.
 put_back() {
-    local vm
+    local vm rc quiet=()
     left=()
-    for vm in "$target" "$member"; do try "stop the run's reads and writes on $vm: scripts/lab.sh exec $vm sudo systemctl stop $unit" stop_io "$vm"; done
-    for vm in "$target" "$member"; do try "start the data plane of $vm: scripts/lab.sh node up $vm" start_node "$vm"; done
-    for vm in "$target" "$member"; do try "detach $ours from $vm: VOL=$ours scripts/lab.sh vol detach $vm" cmd_vol detach "$vm"; done
+    for vm in "$target" "$member"; do
+        try "stop the run's reads and writes on $vm: scripts/lab.sh exec $vm sudo systemctl stop $unit" stop_io "$vm"
+        rc=$?
+        ((rc != 0)) || quiet+=("$vm")
+    done
+    for vm in "${quiet[@]}"; do try "start the data plane of $vm: scripts/lab.sh node up $vm" start_node "$vm"; done
+    for vm in "${quiet[@]}"; do try "detach $ours from $vm: VOL=$ours scripts/lab.sh vol detach $vm" cmd_vol detach "$vm"; done
+    if ((${#quiet[@]} < 2)); then
+        left+=("only once its reads and writes have ended, detach $ours, start the data planes and delete it, which is one command: VOL=$ours make vol-delete")
+        return
+    fi
     try "delete $ours: VOL=$ours make vol-delete" delete_ours
-    ((${#left[@]} == 0)) || return 1
-    ours=""
+    rc=$?
+    ((rc != ELSEWHERE)) ||
+        left[-1]="$ours is deleted, but NOT its replicas on another node than $target and $member, which this check leaves alone. Do not confirm them yet: VOL=$ours make vol-delete deletes them, and then names the command that confirms it"
+    ((${#left[@]} > 0)) || ours=""
+}
+
+# tell MESSAGE: to restore.log, and to the terminal if that is still there.
+tell() {
+    warn "$*"
+    { warn "$*"; } 2>&3 || true
 }
 
 # On a failure only.
 restore() {
     local what
-    trap '' HUP INT TERM
-    # A signal is handled with the output of the command it met, which wait_for discards.
-    exec 2>&3
+    # A Ctrl-C also ends the `tee` this check may write to: PIPE, too.
+    trap '' HUP INT TERM PIPE
     set +e
-    [[ -z $creating ]] || warn "the create of $creating did not answer: it may exist. This run deletes nothing it is not sure to have made; if it exists: VOL=$creating make vol-delete"
+    [[ -n $creating$ours ]] || return
+    # Not the terminal, whose loss would make each step fail that logs something.
+    exec >>"$logs/restore.log" 2>&1 || exec >/dev/null 2>&1
+    [[ -z $creating ]] || tell "the create of $creating did not answer: it may exist. This run deletes nothing it is not sure to have made; if it exists: VOL=$creating make vol-delete"
     [[ -n $ours ]] || return
-    warn "restoring after a failure: this may take some minutes (logs: $logs)"
+    tell "restoring after a failure: this may take some minutes (its steps: $logs/restore.log)"
     # Again if something is left: a step that the failure cut off may still have been going on in its VM.
-    put_back || {
+    put_back
+    if ((${#left[@]} > 0)); then
         sleep 60
         put_back
-    }
+    fi
     if ((${#left[@]} == 0)); then
-        warn "restored: both data planes run, and the run's volume is deleted"
+        tell "restored: both data planes run, and the run's volume is deleted"
     else
-        for what in "${left[@]}"; do warn "not undone: $what"; done
+        for what in "${left[@]}"; do tell "not undone: $what"; done
     fi
 }
 
 # A signal that comes just as the check fails, before `restore` ignores it, would otherwise end the
 # restore with an `exit`.
 interrupted() {
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM PIPE
     restore
     trap - EXIT
     exit 1
@@ -265,7 +299,7 @@ attach_on() {
 
 # data NODE write PART | verify: scripts/guest/dirty-resync.sh, on the volume's device there.
 data() {
-    ENV_VARS=$(guest_env "DEV=$dev" "SEED=$seed" "UNIT=$unit") run_on_vm "$1" "$SCRIPTS/guest/dirty-resync.sh" "${@:2}"
+    ENV_VARS=$(guest_env "VOLUME=$VOL" "DEV=$dev" "SEED=$seed" "UNIT=$unit") run_on_vm "$1" "$SCRIPTS/guest/dirty-resync.sh" "${@:2}"
 }
 
 # stop_node NODE: its data plane, unless a volume that is not this run's was attached there meanwhile.
@@ -295,11 +329,14 @@ measure() {
         run_on_vm "$target" "$SCRIPTS/guest/dirty-resync.sh" watch "$VOL" "$(vmvar "$target" WG):$META_PORT" "$target" "$member"
     )
     IFS= read -r -u "$watcher" t0 || die "invalid run: the watch of the ISRs did not start: $(tail -1 "$logs/run-$n.watch")"
+    echo "clock_start_ns $t0" >"$logs/run-$n.counters"
     before=$(counters) || die "invalid run: cannot read the counters of $member"
+    echo "before_rx_tx $before" >>"$logs/run-$n.counters"
     cmd_node up "$member"
     IFS= read -r -u "$watcher" t1 ||
         die "invalid run: the watch of the ISRs ended before it saw them full (its limit is 300 s): $(tail -1 "$logs/run-$n.watch")"
     after=$(counters) || die "invalid run: cannot read the counters of $member"
+    printf '%s\n' "after_rx_tx $after" "clock_end_ns $t1" >>"$logs/run-$n.counters"
     exec {watcher}<&-
     if ! [[ $t0 =~ ^[1-9][0-9]{18}$ && $t1 =~ ^[1-9][0-9]{18}$ ]] || ((t1 <= t0)); then
         die "invalid run: the clock of $target gave '$t0', then '$t1'"
@@ -356,7 +393,7 @@ judge() {
 
 # one_run same|replaced
 one_run() {
-    local rc
+    local again
     mode=$1 n=$((n + 1)) epoch="" VOL=$run-$n
     refuse_unless_ready
     [[ -n $commit ]] || deployed_commit
@@ -387,8 +424,10 @@ one_run() {
 
     log "comparing the volume through $target"
     data "$target" verify
-    [[ $(summaries) == "$line" ]] || die "$member was resynced again after the run's own resync"
-    [[ $(admin get "$VOL" | jq -r '.volume.epoch') == "$epoch" ]] || die "$VOL has another target than the one measured"
+    again=$(summaries)
+    [[ $again == "$line" ]] || die "$member was resynced again after the run's own resync"
+    again=$(admin get "$VOL" | jq -r '.volume.epoch // ""') || die "cannot read the epoch of $VOL after the comparison"
+    [[ $again == "$epoch" ]] || die "$VOL has another target than the one measured"
     cmd_vol detach "$target"
     stop_node "$target"
     target_down || die "the data plane of $target still runs: $member's own copy could not be checked"
@@ -401,9 +440,8 @@ one_run() {
 
     set +e
     put_back
-    rc=$?
     set -e
-    ((rc == 0)) || die "run $n passed, but its volume is not gone"
+    ((${#left[@]} == 0)) || die "run $n passed, but its volume is not gone"
     cat "$logs/run-$n.json" >>"$logs/passed.jsonl"
 }
 
@@ -433,7 +471,7 @@ summarize() {
 
 (($# == 0)) || die "usage: scripts/checks/dirty-resync.sh"
 exec 3>&2 </dev/null
-trap interrupted HUP INT TERM
+trap interrupted HUP INT TERM PIPE
 trap restore EXIT
 for _ in 1 2 3; do
     one_run same
@@ -442,10 +480,12 @@ done
 same_conditions
 {
     printf '%s\n' "# Dirty-region resync, $day" "" \
-        "Six runs of \`scripts/checks/dirty-resync.sh\` ($run), data plane of commit \`$commit\`. Volume: 16 GiB in 64 chunks, RF 2;" \
+        "Six runs of \`scripts/checks/dirty-resync.sh\` ($run). Volume: 16 GiB in 64 chunks, RF 2;" \
         "4 GiB written before $member went away, and 128 MiB (32768 blocks) while it was. A figure for any other size is an" \
-        "extrapolation. The wall times are listed, not compared: their resolution is coarser than the digest work." "" \
-        "Binaries (SHA-256):" ""
+        "extrapolation. The wall times are listed, not compared: they include the start of $member's data plane, and their" \
+        "resolution is the polling's, 0.5 s and the time of one query, coarser than the digest work." "" \
+        "The data plane's sources deployed in the VMs were those of commit \`$commit\`. The binaries were the ones on the VMs'" \
+        "disks, the same in every run, with these SHA-256 hashes; that they were built from those sources was not checked:" ""
     while read -r line; do echo "- \`$line\`"; done <<<"$binaries"
     echo
     summarize "$logs/passed.jsonl"

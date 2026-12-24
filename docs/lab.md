@@ -630,7 +630,8 @@ A drained node's chunks stay on its disk until replica garbage collection exists
 
 `scripts/checks/dirty-resync.sh` measures what a resync moves when a replica node comes back. **It has
 not run, and no result exists: the measurement is owed.** It is written for fl-a and fl-b, which cannot
-run the data plane since #83; there it refuses with that reason, before it changes anything.
+run the data plane since #83; there it refuses with that reason, before it changes anything. Before it can run,
+either the check is adapted to the [physical nodes](#physical-nodes-qualified-clock), or the VMs are qualified.
 
 It makes six runs, alternating between two kinds, each on a volume of its own (16 GiB in 64 chunks, RF 2,
 attached on fl-a, replicas on fl-a and fl-b):
@@ -646,19 +647,21 @@ attached on fl-a, replicas on fl-a and fl-b):
 *It reports,* for each run and as median and spread of the three of a kind (over 10% is marked unstable):
 the bytes fl-b received and sent on the overlay in step 4; the target's own figures for the resync, from the
 line `resync_summary` of fl-a's node log (planned, compared, copied and discarded blocks, chunks joined and
-how many from a dirty set, aborted rounds, time); and the wall time, which includes the node's start and
-the polling. Then the differences between the two kinds, in total and per GiB that fl-b held.
+how many from a dirty set, aborted rounds, time); and the wall time, which includes the node's start, and
+whose resolution is the polling's (0.5 s and the time of one query). Then the differences between the two kinds, in total and per GiB that fl-b held.
 
-*A run fails* when a comparison fails; when the log has no summary, more than one, or one of another epoch; when
-a round was aborted; when other than the 128 MiB were copied; when a *same* run did not resync from the dirty set
-alone, or a *replaced* run did from any; when fl-b received more than 160 MiB (the 128 and an allowance of 32), or
+*A run fails* when a comparison fails; when the ISRs are not full 300 s after step 4 began, or the watch on them is lost;
+when the log has no summary, more than one, or one of another epoch; when
+a round was aborted, or fewer than 64 chunks joined; when other than the 128 MiB were copied; when a *same* run
+did not resync from the dirty set alone, or planned more than 128 MiB, or a *replaced* run used any dirty set; when fl-b received more than 160 MiB (the 128 and an allowance of 32), or
 less than 128; or when a counter or the clock went back. **Expect it to fail for now:** a chunk that joins
 restarts fl-b's other resyncs, and the target counts those as aborted ([follow-ups](followups.md) §3, item 6).
 
 *It needs,* and refuses with nothing changed otherwise:
 - fl-a and fl-b with admitted clocks, their data planes running with no volume attached, on the binaries on their
-  disks, deployed from this checkout's commit (`make deploy`, `make node-up`), with no uncommitted change in
-  `dataplane/`;
+  disks (`make node-up`). The sources deployed there must be those of this checkout's commit (`make deploy`), with no
+  uncommitted change in `dataplane/`. That the binaries were built from them is not checked, as after a
+  failed build: the results name that commit for the sources, and the binaries by their hashes;
 - the store identity mode `ACTIVE`: in it, the nodes confirm the deletions themselves;
 - no other node that would take a replica (drain it or stop it), and no volume with a replica on fl-a or
   fl-b attached on fl-c or a physical node.
@@ -666,8 +669,9 @@ restarts fl-b's other resyncs, and the target counts those as aborted ([follow-u
 Run it alone: it stops and starts both data planes, with the settings that `make node-up` would use, so
 give it the same variables if the nodes run with others. It formats nothing. However it ends, it starts
 the nodes it stopped and deletes its volume, `dirty-resync-…`, and only that; it never confirms a
-deletion. What it cannot undo it names, with the command. The logs, the raw figures (`run-N.json`) and
-`summary.md` are in `.lab/dirty-resync/<run>/`. To keep the results, copy `summary.md` to
+deletion. What it cannot undo it names, with the command, on the terminal and in `restore.log`. While it cannot
+stop its own writes in a VM it neither detaches nor deletes the volume. The logs, the figures (`run-N.json`), the raw
+counters (`run-N.counters`) and `summary.md` are in `.lab/dirty-resync/<run>/`. To keep the results, copy `summary.md` to
 `docs/benchmarks/<date>-dirty-resync.md` and the rest to `docs/benchmarks/data/<date>-dirty-resync/`.
 
 #### Upgrading, and going back (docs/issues/17)
