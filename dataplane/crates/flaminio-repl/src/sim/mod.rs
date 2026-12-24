@@ -21,7 +21,7 @@
 //! - identical replicas;
 //! - a full ISR everywhere.
 //!
-//! Throughout, it checks what each resync round counted ([`check::resync_round`]).
+//! Throughout, it checks what each resync round counted (`check::resync_round`).
 
 pub mod check;
 pub mod create_recovery;
