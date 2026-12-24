@@ -721,6 +721,14 @@ stateDiagram-v2
     Failed --> Released: replace / remove
 ```
 
+**What exists today:** a disk has no state of its own. Each node serves one store, and the metadata
+service records a state for the **node** (docs/issues/45,
+[ADR 0024](adr/0024-node-failure-requests-ordinary-moves-by-an-outage-aware-wait.md)): `active`,
+`missing` (its heartbeat lapsed) and `failed` (missing for longer than the wait, or declared by an
+administrator). A failed node stays failed until an administrator admits it. Draining is a mark beside
+the state, and so is *forgotten*, for a node gone for good. The diagram's other states, and its
+transition from I/O errors to `Failed`, are not built.
+
 A disk is the UUID in the opened superblock, plus the metadata service's lifetime generation
 for that node. Format writes a new UUID. The node reports that opened UUID; an agent may merge
 labels and cannot supply the generation. Registration never rebinds earned membership.
@@ -775,6 +783,10 @@ A surprise failure is handled as a drain with the source gone: `Missing` → (af
 `replicaReplenishmentWait`, default 10 min) `Failed` → rebuild the lost replicas from the
 survivors. If the disk returns before the timeout with the same superblock UUID, only the stale
 chunks are resynced.
+
+Built so far, for whole nodes: the wait, the states and the requests, as ordinary moves that each
+volume's target carries out ([lab guide](lab.md#node-states-and-the-automatic-rebuild-45)). It is off by
+default. Many-to-many copying and the rebuild reserve (§9) are not built.
 
 ## 11. Failure handling and recovery
 

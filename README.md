@@ -179,6 +179,10 @@ publish it anywhere.
 - After an upgrade, once every metadata instance and node is new, `flaminio-meta capacity-init --all`
   computes what each node has promised: until then nodes take no new replica
   ([capacity](docs/lab.md#capacity-72); `make capacity-check`).
+- The replicas of a node that stays away are replaced automatically only after
+  `flaminio-meta rebuild-policy 600 on`. It is off by default: turn it on once every metadata instance
+  is new ([node states](docs/lab.md#node-states-and-the-automatic-rebuild-45); `make rebuild-test`, not
+  run yet).
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
   - Meets the baseline: Ubuntu 24.04 (6.8), Ubuntu 22.04 with the HWE kernel, RHEL / Rocky /
     Alma 10 (6.12), Debian 13 (6.12)

@@ -122,6 +122,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/dirty-resync-test.sh
 	@bash scripts/tools/releases-test.sh
 	@bash scripts/tools/capacity-test.sh
+	@bash scripts/tools/rebuild-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -340,6 +341,10 @@ drain-unattached: ## Drains of fl-b move volumes that no client holds, through a
 .PHONY: capacity-check
 capacity-check: ## Creates and a move charge the nodes' capacity ledgers and stop at the watermark; deletions give it back (volumes of its own, no data)
 	scripts/checks/capacity.sh
+
+.PHONY: rebuild-test
+rebuild-test: ## Automatic rebuild: fl-b stopped, then declared failed, under verified writes; each node alone then serves every byte (no other volume may exist)
+	$(LAB) rebuild-test
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

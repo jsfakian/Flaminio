@@ -21,6 +21,7 @@ its consequences. An ADR's status is one of **Proposed**, **Accepted**, **Supers
 | [0021](0021-csi-mount-ownership-is-durable-and-kernel-corroborated.md) | CSI mount ownership is durable and corroborated by the kernel | Superseded by 0022 |
 | [0022](0022-read-only-raw-block-publications-use-a-second-read-only-ublk-device.md) | Read-only raw-block publications use a second read-only ublk device | Accepted |
 | [0023](0023-placement-charges-a-per-node-capacity-ledger.md) | Placement charges a per-node capacity ledger in its own transaction | Accepted |
+| [0024](0024-node-failure-requests-ordinary-moves-by-an-outage-aware-wait.md) | Node failure requests ordinary moves, after a wait that outages do not count in | Accepted |
 
 The 2026-11-12 review found that ADR 0005's immediate-read rule predates the stricter,
 implemented takeover protocol. Proposed ADR 0007 records the correction; do not use the old

@@ -29,6 +29,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab now runs it through kubeadm with the install the plan requires, not yet run there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 18 | CSI mount ownership checks not yet run | The admission policy on a real API server, `make csi-mount-test` in the shipped image, and a deployment on qualified nodes | Before release of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 19 | Capacity that placement knows | Built, first step: a ledger of what each node has promised, charged by creates, moves and replacements and refused beyond the watermarks. `make capacity-check` has not run yet. Open: a policy for each device class, with overcommit and the 90% watermark for moves by choice; an error for writes, and what a target does, when space runs out; a reserve for the largest failure domain ([#45](https://github.com/jsfakian/Flaminio/issues/45)); rebalancing; locality; alerts and metrics; several disks per node; measured operating limits; growth ([#70](https://github.com/jsfakian/Flaminio/issues/70)); retiring a lost store. Limits below | A run on hosts that can attach a volume | [#72](https://github.com/jsfakian/Flaminio/issues/72) |
+| 20 | Replacing the replicas of a failed node | Built, first step: node states, a wait that the service's outages do not count in, and moves that the metadata service requests; off by default. `make rebuild-test` has not run yet | A run on hosts that can attach a volume, then the open steps in §20 | [#45](https://github.com/jsfakian/Flaminio/issues/45) |
 
 **Limits of the capacity ledger (#72):**
 - A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
@@ -96,7 +97,7 @@ lost again cannot be cancelled (§13). Lab
 checks passed on the two physical servers, disk replacement under load included
 ([report](issues/90/report.md)). With two volumes rebuilding at once under writes over 1 GbE, one
 copy timed out 4 times before it went on: copies in flight are bounded for each volume, not for
-each link. #61 cloud policy and #45 recovery stages are not
+each link. #61 cloud policy and the later steps of #45 (§20) are not
 part of this issue. The issue-local ADR stays Proposed.
 
 ## 1. Read performance
@@ -485,3 +486,28 @@ refuses.
 physical servers, qualified for both `physical-boottime-v1` and `kubernetes-v1.35.0`, after
 `make phys-up` ([report](issues/79/report.md#lab); lab guide,
 [Physical nodes](lab.md#physical-nodes-qualified-clock)).
+
+## 20. Replacing the replicas of a failed node
+
+A node that stays away is failed after a wait, and the metadata service requests a move for each of its
+replicas ([lab guide](lab.md#node-states-and-the-automatic-rebuild-45),
+[ADR 0024](adr/0024-node-failure-requests-ordinary-moves-by-an-outage-aware-wait.md)).
+
+**Steps:**
+1. **Done (docs/issues/45): node states, the wait, and the requests as ordinary moves.**
+2. **Left: the lab run** of `make rebuild-test`, which has not run. *Done when* it passes, and the time
+   from failed to re-protected and the rate are recorded in `docs/benchmarks/`, beside the rate of the
+   link. Until then nothing is known of ARCHITECTURE §16.2's target.
+3. **Open in #45:**
+   - many-to-many copying: today a volume's one target reads and sends every copy of that volume;
+   - a bound on the moves asked at once, and a priority of the copies below the clients' I/O. All moves
+     are asked together, as in a drain;
+   - a reserve of space for the largest failure domain: without it, a rebuild can find no room.
+4. **Withdrawing a move whose destination is gone for good.** No command does it, and forgetting the
+   destination does not either. The chunk waits for ever, and if no client holds the volume, so do its
+   other chunks, until the volume is attached. A move and a replacement of one chunk that wait for each
+   other are [#134](https://github.com/jsfakian/Flaminio/issues/134).
+5. **Periodic compaction of the lab's etcd.** Heartbeats write a revision for each node every 3 s, and
+   the rebuild's clock at most one every 5 s while a node is missing. `scripts/guest/etcd.sh` sets no
+   `--auto-compaction-*`, so the history only grows.
+6. **A held volume whose target's node is lost** waits for a failover: the rebuild deposes no target.
