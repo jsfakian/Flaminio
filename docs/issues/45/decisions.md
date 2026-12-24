@@ -570,3 +570,50 @@ Reviewed commit bac60f2; findings of plan-reviewer (design-code and design-secur
   still at the first tick after the answer, adding exactly its own interval.
 - **Round 11's entry reworded** (R13-N1, Nit): the parenthetical inside the delay's terms is now a
   sentence of its own, "Round 12 added the tick after the success to this delay".
+
+## Settled before implementation (2026-12-24)
+
+The plan was approved before #90, #17, #18, #78, #13 and #72 were built. Fitted to the code as it is now; where this
+section and the design differ, this section wins. The intent and the spec's rules do not change.
+
+**What exists already:** `kv.Op.TTL` in both stores; `ScanKeys` (a page of keys and revisions, no values); the heartbeat
+refused to agents, its report taken from `io` only, and written in one transaction; `domain.DestinationRefusal`, the prefix
+by which a drain takes a destination out of a pass; `Drainer` with #18's `choose` and #17's maintenance asks; the forgotten
+mark, compared through the placement gate; a node's store UUID and generation.
+
+**What changes:**
+
+1. **`ListRevs` is not added.** The probe reads `alive/` with `ScanKeys`, page after page. The pages are not one snapshot, and need
+   not be: only the newest revision that rose counts.
+2. **The lease of a transactional TTL put stays as built:** renewed before the transaction, or granted. What is added is the
+   lease rule: the registration holds the lease and the revision, and only a newer commit replaces it (`TxnRev` and `PutTTL`).
+   A refused transaction does not revoke a lease it granted, against the design: an earlier attempt may have committed with
+   its answer lost, and revoking would delete the key it wrote. The unused lease expires. A transaction with two TTL
+   puts is refused, since only one lease is kept. An acquisition that committed but whose answer was lost has no
+   registration, so `Renew` gives `ErrLost` and the key expires: it fails closed.
+3. **The heartbeat** adds a compare of `node-state/<id>` to its transaction, and a write of it only when it changes: at the first
+   heartbeat ever, and from Missing to Active. A state that cannot be read leaves the heartbeat working (liveness is
+   not policy) and is left as it is; it refuses placement on the node and every transition except an administrator's Fail.
+4. **Refusals of a failed destination** use the existing prefix: `destination "b" has failed`, not `node failed: `. The drain
+   already treats that prefix as the design asks. `ErrNodeFailed` is not added.
+5. **Forgetting.** `ForgetNode` requires Failed and not alive only to write the mark. A node that already has the mark can be forgotten
+   again, whatever its state: that finishes a run that stopped halfway, also one begun before this version.
+   An administrator may Fail a forgotten node, so that the rebuild takes the replicas off one forgotten before this version.
+6. **Identity mode.** A transition, the policy and every write of the observer need the mode ACTIVE and compare it, as
+   registration does. Outside ACTIVE the observer does nothing.
+7. **Replacing a store (`ReplaceReplicaStore`, new since the plan) does not look at the state.** It places nothing: the node keeps
+   the place the records give it (S14). Q1's disk identity has since been built (#90), so a failed node may come back
+   with a new disk; the docs say so instead of forbidding to format it. A chunk whose move and replacement wait for each other is
+   #134, not solved here.
+8. **Refused proposals** are classified as the drain does it now, by the prefixes: a collision blocks the chunk; `destination …` or
+   `RESOURCE_EXHAUSTED` takes the destination out of the pass; any other `FAILED_PRECONDITION` concerns the volume and blocks
+   the chunk with its message (the design took the destination out: no other destination would do). Both blocks start the back-off.
+9. **Shared code.** The rebuild uses the drain's choice, maintenance sighting and proposal, moved to one place both packages use,
+   not copied. The drain's behaviour changes only by S7.
+10. **The rebuild's calls** go to the service's own methods, in the process, through an adapter with the fixed actor
+    `rebuild/<instance>`; each ask compares the ownership's revision: `AttachMaintenance` as designed, and `MoveReplica`
+    too, which costs nothing more and leaves no ask of a former owner to argue about.
+11. **Stopping.** `StartRebuild` and `StopRebuild` beside `StartCreateRecovery`: both goroutines are joined before the store closes.
+12. **The Rust model** is `IdentityMetadata` (the metadata of the data plane since #90) and its vectors are `identity_vectors`; the
+    chaos goes into the simulators that run on it.
+13. **The ADR** is 0024.
