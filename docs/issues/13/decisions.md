@@ -749,8 +749,15 @@ what is built here.
    rule is `flaminio_repl::release::may_delete`: a session that started after the listing, or a higher fence, keeps the
    copy. It has no age limit (#90, "A release needs no age limit and no fence holder"); the simulator has the sweep.
 4. **S14: no `--delete-released`.** The option protected against metadata instances that drop `released`. Releases exist
-   only in identity mode `ACTIVE`, which an old instance or node cannot serve. The same holds for `forgotten`.
+   only in identity mode `ACTIVE`, which an instance without them cannot serve. **Not so for `forgotten`:** an instance of
+   #90 serves `ACTIVE` and ignores the mark. So no node is forgotten until every metadata instance is new, and none goes
+   back after it (docs/lab.md), as the design's S14 says.
    **S16: done:** `Progress.Held`, the drain's reasons.
+
+   **Corrected after the conformance check:** items 1 to 4 called these done, though a part was missing. They are built
+   here as designed: the reason of a refused move (S2), the log line of a confirmed release (S3), one sweep call at a time
+   (S6), the drain's count of releases (S16), `flaminio-meta releases NODE`, and the checks in `make drain-test` and
+   `scripts/checks/resync.sh`.
 
 **What changes:**
 
