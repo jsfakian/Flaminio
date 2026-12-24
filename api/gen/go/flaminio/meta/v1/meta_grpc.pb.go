@@ -43,6 +43,7 @@ const (
 	MetadataService_ListReleases_FullMethodName            = "/flaminio.meta.v1.MetadataService/ListReleases"
 	MetadataService_ConfirmRelease_FullMethodName          = "/flaminio.meta.v1.MetadataService/ConfirmRelease"
 	MetadataService_ForgetNode_FullMethodName              = "/flaminio.meta.v1.MetadataService/ForgetNode"
+	MetadataService_InitCapacity_FullMethodName            = "/flaminio.meta.v1.MetadataService/InitCapacity"
 	MetadataService_Attach_FullMethodName                  = "/flaminio.meta.v1.MetadataService/Attach"
 	MetadataService_PrepareVolumeUse_FullMethodName        = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
 	MetadataService_ReserveInitialization_FullMethodName   = "/flaminio.meta.v1.MetadataService/ReserveInitialization"
@@ -130,6 +131,9 @@ type MetadataServiceClient interface {
 	// tombstone that names them), then takes its stores out of every release, fence-holder list and
 	// tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
 	ForgetNode(ctx context.Context, in *ForgetNodeRequest, opts ...grpc.CallOption) (*ForgetNodeResponse, error)
+	// Computes nodes' capacity ledgers from the metadata's records (docs/issues/72, S6): for a cluster
+	// older than the ledger, and after an older metadata instance ran. Caller: an administrator.
+	InitCapacity(ctx context.Context, in *InitCapacityRequest, opts ...grpc.CallOption) (*InitCapacityResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
@@ -385,6 +389,16 @@ func (c *metadataServiceClient) ForgetNode(ctx context.Context, in *ForgetNodeRe
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ForgetNodeResponse)
 	err := c.cc.Invoke(ctx, MetadataService_ForgetNode_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) InitCapacity(ctx context.Context, in *InitCapacityRequest, opts ...grpc.CallOption) (*InitCapacityResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InitCapacityResponse)
+	err := c.cc.Invoke(ctx, MetadataService_InitCapacity_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -746,6 +760,9 @@ type MetadataServiceServer interface {
 	// tombstone that names them), then takes its stores out of every release, fence-holder list and
 	// tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
 	ForgetNode(context.Context, *ForgetNodeRequest) (*ForgetNodeResponse, error)
+	// Computes nodes' capacity ledgers from the metadata's records (docs/issues/72, S6): for a cluster
+	// older than the ledger, and after an older metadata instance ran. Caller: an administrator.
+	InitCapacity(context.Context, *InitCapacityRequest) (*InitCapacityResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
@@ -901,6 +918,9 @@ func (UnimplementedMetadataServiceServer) ConfirmRelease(context.Context, *Confi
 }
 func (UnimplementedMetadataServiceServer) ForgetNode(context.Context, *ForgetNodeRequest) (*ForgetNodeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForgetNode not implemented")
+}
+func (UnimplementedMetadataServiceServer) InitCapacity(context.Context, *InitCapacityRequest) (*InitCapacityResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method InitCapacity not implemented")
 }
 func (UnimplementedMetadataServiceServer) Attach(context.Context, *AttachRequest) (*AttachResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Attach not implemented")
@@ -1279,6 +1299,24 @@ func _MetadataService_ForgetNode_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MetadataServiceServer).ForgetNode(ctx, req.(*ForgetNodeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_InitCapacity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InitCapacityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).InitCapacity(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_InitCapacity_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).InitCapacity(ctx, req.(*InitCapacityRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1889,6 +1927,10 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForgetNode",
 			Handler:    _MetadataService_ForgetNode_Handler,
+		},
+		{
+			MethodName: "InitCapacity",
+			Handler:    _MetadataService_InitCapacity_Handler,
 		},
 		{
 			MethodName: "Attach",

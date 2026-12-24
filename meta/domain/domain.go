@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"sort"
@@ -123,6 +124,8 @@ var (
 	ErrExists   = errors.New("already exists")
 	// ErrPlacement means there are not enough live nodes for the requested replicas.
 	ErrPlacement = errors.New("not enough nodes for placement")
+	// ErrCapacity means the nodes exist but have no room left.
+	ErrCapacity = errors.New("not enough capacity")
 	// ErrCollision starts the message of a move refused by its volume's failure domain, followed by
 	// ": ". The drain tells that refusal from the other failed preconditions by it (docs/issues/18).
 	ErrCollision = errors.New("failure domain collision")
@@ -627,7 +630,11 @@ func resolveDomain(nodes []NodeLoad, replicas int, want FailureDomain, policy Pl
 // its first replica there. Under PolicyBestEffort, a short topology falls back rack→node or
 // zone→rack→node. Under PolicyStrict at rack or zone, two replicas or more never use a node
 // without that label (docs/issues/18, S5).
-func Place(nodes []NodeLoad, n int, replicas int, prefer string, domain FailureDomain, policy PlacementPolicy) ([][]string, error) {
+//
+// room is how many copies each node may take; a node not in it takes none. One without room still
+// counts as a domain, so a full zone refuses the volume and bestEffort does not fall back. prefer is
+// ignored unless it has room for every chunk (docs/issues/72, S5).
+func Place(nodes []NodeLoad, room map[string]uint64, n int, replicas int, prefer string, domain FailureDomain, policy PlacementPolicy) ([][]string, error) {
 	if len(nodes) < replicas {
 		return nil, fmt.Errorf("%w: %d live nodes, %d replicas", ErrPlacement, len(nodes), replicas)
 	}
@@ -636,7 +643,7 @@ func Place(nodes []NodeLoad, n int, replicas int, prefer string, domain FailureD
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(nodes, func(x NodeLoad) bool { return x.ID == prefer }) {
+	if !slices.ContainsFunc(nodes, func(x NodeLoad) bool { return x.ID == prefer }) || room[prefer] < uint64(n) {
 		prefer = ""
 	}
 	byID := map[string]int{}
@@ -644,22 +651,36 @@ func Place(nodes []NodeLoad, n int, replicas int, prefer string, domain FailureD
 		byID[x.ID] = i
 	}
 	load := slices.Clone(nodes)
+	left := map[string]uint64{}
+	for _, x := range nodes {
+		left[x.ID] = room[x.ID]
+	}
 	out := make([][]string, 0, n)
 	for range n {
-		p, err := placeChunk(load, replicas, prefer, level)
+		p, err := placeChunk(load, left, replicas, prefer, level)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 		for _, id := range p {
 			load[byID[id]].Replicas++
+			left[id]--
 		}
 	}
 	return out, nil
 }
 
-// placeChunk chooses replicas distinct nodes whose domains at level do not collide.
-func placeChunk(nodes []NodeLoad, replicas int, prefer string, level FailureDomain) ([]string, error) {
+// Unlimited gives every node room without end.
+func Unlimited(nodes []NodeLoad) map[string]uint64 {
+	room := map[string]uint64{}
+	for _, n := range nodes {
+		room[n.ID] = math.MaxUint64
+	}
+	return room
+}
+
+// placeChunk chooses replicas distinct nodes with room left whose domains at level do not collide.
+func placeChunk(nodes []NodeLoad, left map[string]uint64, replicas int, prefer string, level FailureDomain) ([]string, error) {
 	order := make([]int, len(nodes))
 	for i := range order {
 		order[i] = i
@@ -675,6 +696,7 @@ func placeChunk(nodes []NodeLoad, replicas int, prefer string, level FailureDoma
 		return nodes[i].ID < nodes[j].ID
 	})
 	used := map[string]struct{}{}
+	full := false
 	p := make([]string, 0, replicas)
 	for _, i := range order {
 		if len(p) == replicas {
@@ -684,8 +706,15 @@ func placeChunk(nodes []NodeLoad, replicas int, prefer string, level FailureDoma
 		if _, ok := used[d]; ok {
 			continue
 		}
+		if left[nodes[i].ID] == 0 {
+			full = true
+			continue
+		}
 		used[d] = struct{}{}
 		p = append(p, nodes[i].ID)
+	}
+	if len(p) < replicas && full {
+		return nil, fmt.Errorf("%w: %d replicas across %s domains", ErrCapacity, replicas, level)
 	}
 	if len(p) < replicas {
 		return nil, fmt.Errorf("%w: could not spread %d replicas across %s domains", ErrPlacement, replicas, level)

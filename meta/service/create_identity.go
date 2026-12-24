@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -115,7 +116,11 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
 	}
-	placed, err := domain.PlaceRefs(candidates, count, int(spec.Replicas), spec.PreferNode, spec.Domain, spec.Policy)
+	room := map[string]uint64{} // the next commit takes it from the ledgers
+	for _, c := range candidates {
+		room[c.ID] = math.MaxUint64
+	}
+	placed, err := domain.PlaceRefs(candidates, room, count, int(spec.Replicas), spec.PreferNode, spec.Domain, spec.Policy)
 	return placed, gateRev, err
 }
 

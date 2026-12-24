@@ -205,7 +205,7 @@ func TestCreateSpecIdentity(t *testing.T) {
 
 func TestPlaceSpreadsLoad(t *testing.T) {
 	nodes := []NodeLoad{{ID: "a"}, {ID: "b"}, {ID: "c", Replicas: 5}, {ID: "d"}}
-	p, err := Place(nodes, 6, 2, "", DomainNode, PolicyStrict)
+	p, err := Place(nodes, Unlimited(nodes), 6, 2, "", DomainNode, PolicyStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,14 +222,14 @@ func TestPlaceSpreadsLoad(t *testing.T) {
 	if count["a"] != 4 || count["b"] != 4 || count["d"] != 4 || count["c"] != 0 {
 		t.Fatalf("unbalanced: %v", count)
 	}
-	if _, err := Place(nodes[:1], 1, 2, "", DomainNode, PolicyStrict); err == nil {
+	if _, err := Place(nodes[:1], Unlimited(nodes[:1]), 1, 2, "", DomainNode, PolicyStrict); err == nil {
 		t.Fatal("placed 2 replicas on 1 node")
 	}
 }
 
 func TestPlacePreferredNode(t *testing.T) {
 	nodes := []NodeLoad{{ID: "a", Replicas: 10}, {ID: "b"}, {ID: "c"}}
-	p, err := Place(nodes, 4, 2, "a", DomainNode, PolicyStrict)
+	p, err := Place(nodes, Unlimited(nodes), 4, 2, "a", DomainNode, PolicyStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestPlacePreferredNode(t *testing.T) {
 		t.Fatalf("the other replicas do not spread: %v", p)
 	}
 	// An ineligible preference (not among the nodes) is ignored.
-	if p, err := Place(nodes, 1, 2, "w", DomainNode, PolicyStrict); err != nil || p[0][0] == "w" {
+	if p, err := Place(nodes, Unlimited(nodes), 1, 2, "w", DomainNode, PolicyStrict); err != nil || p[0][0] == "w" {
 		t.Fatalf("%v %v", p, err)
 	}
 }
@@ -257,7 +257,7 @@ func TestPlaceStrictZoneRefusesShortTopology(t *testing.T) {
 		{ID: "b1", Zone: "z2", Rack: "r3"},
 		{ID: "b2", Zone: "z2", Rack: "r4"},
 	}
-	if _, err := Place(nodes, 1, 3, "", DomainZone, PolicyStrict); err == nil {
+	if _, err := Place(nodes, Unlimited(nodes), 1, 3, "", DomainZone, PolicyStrict); err == nil {
 		t.Fatal("strict zone placement accepted a 2-zone topology for 3 replicas")
 	}
 }
@@ -269,7 +269,7 @@ func TestPlaceBestEffortFallsBack(t *testing.T) {
 		{ID: "b", Zone: "z", Rack: "r2"},
 		{ID: "c", Zone: "z", Rack: "r1"},
 	}
-	p, err := Place(nodes, 4, 2, "", DomainZone, PolicyBestEffort)
+	p, err := Place(nodes, Unlimited(nodes), 4, 2, "", DomainZone, PolicyBestEffort)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestPlaceBestEffortFallsBack(t *testing.T) {
 		{ID: "a", Zone: "z", Rack: "r"},
 		{ID: "b", Zone: "z", Rack: "r"},
 	}
-	p, err = Place(sameRack, 2, 2, "", DomainZone, PolicyBestEffort)
+	p, err = Place(sameRack, Unlimited(sameRack), 2, 2, "", DomainZone, PolicyBestEffort)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestPlaceNoSharedDomain(t *testing.T) {
 		{ID: "c2", Zone: "z3", Rack: "r6"},
 	}
 	for _, level := range []FailureDomain{DomainZone, DomainRack, DomainNode} {
-		p, err := Place(nodes, 12, 3, "", level, PolicyStrict)
+		p, err := Place(nodes, Unlimited(nodes), 12, 3, "", level, PolicyStrict)
 		if err != nil {
 			t.Fatalf("%s: %v", level, err)
 		}
@@ -331,7 +331,7 @@ func TestPlaceDomainSpreadsLoad(t *testing.T) {
 		{ID: "b1", Zone: "z2"}, {ID: "b2", Zone: "z2"},
 		{ID: "c1", Zone: "z3"}, {ID: "c2", Zone: "z3"},
 	}
-	p, err := Place(nodes, 6, 2, "", DomainZone, PolicyStrict)
+	p, err := Place(nodes, Unlimited(nodes), 6, 2, "", DomainZone, PolicyStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestPlacePreferredRespectsDomain(t *testing.T) {
 		{ID: "b", Zone: "z2"},
 		{ID: "c", Zone: "z3"},
 	}
-	p, err := Place(nodes, 3, 2, "a", DomainZone, PolicyStrict)
+	p, err := Place(nodes, Unlimited(nodes), 3, 2, "a", DomainZone, PolicyStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +564,7 @@ func TestPlaceStrictLeavesOutUnlabelled(t *testing.T) {
 			bare := []NodeLoad{LoadFromLabels("absent", 0, nil), node("empty", 0, "")}
 			nodes := append(slices.Clone(bare), node("a", 50, "d1"), node("b", 50, "d2"))
 			for _, prefer := range []string{"", "empty"} {
-				p, err := Place(nodes, 8, 2, prefer, level, PolicyStrict)
+				p, err := Place(nodes, Unlimited(nodes), 8, 2, prefer, level, PolicyStrict)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -579,7 +579,7 @@ func TestPlaceStrictLeavesOutUnlabelled(t *testing.T) {
 			}
 
 			short := append(slices.Clone(bare), node("a", 50, "d1"))
-			if _, err := Place(short, 1, 2, "", level, PolicyStrict); !errors.Is(err, ErrPlacement) {
+			if _, err := Place(short, Unlimited(short), 1, 2, "", level, PolicyStrict); !errors.Is(err, ErrPlacement) {
 				t.Fatalf("one labelled domain for two replicas: %v", err)
 			}
 			if s, want := LeftOut(short, 2, level, PolicyStrict), "; 2 nodes without a "+level.String()+" label left out"; s != want {
@@ -600,7 +600,7 @@ func TestPlaceStrictLeavesOutUnlabelled(t *testing.T) {
 				replicas int
 				policy   PlacementPolicy
 			}{{1, PolicyStrict}, {2, PolicyBestEffort}} {
-				p, err := Place(short, 1, x.replicas, "", level, x.policy)
+				p, err := Place(short, Unlimited(short), 1, x.replicas, "", level, x.policy)
 				if err != nil || !slices.Contains(p[0], "absent") {
 					t.Fatalf("%d replicas, %s: %v, %v", x.replicas, x.policy, p, err)
 				}
@@ -610,7 +610,7 @@ func TestPlaceStrictLeavesOutUnlabelled(t *testing.T) {
 			for i, n := range short {
 				stores = append(stores, ObservedStore{NodeLoad: n, UUID: fmt.Sprintf("%08d-0000-4000-8000-000000000001", i), Generation: 1})
 			}
-			_, err := PlaceRefs(stores, 1, 2, "", level, PolicyStrict)
+			_, err := PlaceRefs(stores, nil, 1, 2, "", level, PolicyStrict)
 			if !errors.Is(err, ErrPlacement) || !strings.HasSuffix(err.Error(), LeftOut(short, 2, level, PolicyStrict)) {
 				t.Fatalf("PlaceRefs: %v", err)
 			}
@@ -648,7 +648,7 @@ func TestLeftOutPredicate(t *testing.T) {
 							kept[n.domainKey(level)] = true
 						}
 					}
-					_, err := Place(nodes, 2, replicas, "", level, policy)
+					_, err := Place(nodes, Unlimited(nodes), 2, replicas, "", level, policy)
 					caused := errors.Is(err, ErrPlacement) && out > 0 && len(nodes) >= replicas && len(kept) < replicas
 					want := ""
 					if caused {

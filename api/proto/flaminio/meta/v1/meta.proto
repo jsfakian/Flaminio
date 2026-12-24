@@ -65,6 +65,9 @@ service MetadataService {
   // tombstone that names them), then takes its stores out of every release, fence-holder list and
   // tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
   rpc ForgetNode(ForgetNodeRequest) returns (ForgetNodeResponse);
+  // Computes nodes' capacity ledgers from the metadata's records (docs/issues/72, S6): for a cluster
+  // older than the ledger, and after an older metadata instance ran. Caller: an administrator.
+  rpc InitCapacity(InitCapacityRequest) returns (InitCapacityResponse);
 
   // Makes a node the volume's target under a new epoch, and issues its capability token.
   // Caller: an administrator (the CSI controller, the failover controller); or, with
@@ -190,6 +193,63 @@ message Node {
   string store_uuid = 20;
   // Service-owned store lifetime generation. Callers never supply a nonzero value.
   uint64 store_generation = 21;
+  // Set by ListNodes; ignored in a RegisterNode request.
+  NodeCapacity capacity = 72;
+}
+
+// A node store's capacity and use, sent with the node's heartbeat by its data plane.
+message CapacityReport {
+  // Data clusters x cluster size.
+  uint64 data_bytes = 1;
+  // Allocated clusters x cluster size, with those freed since the last checkpoint.
+  uint64 used_bytes = 2;
+  // Freed clusters held back from reuse x cluster size.
+  uint64 quarantined_bytes = 3;
+  // Chunk replica slots.
+  uint64 slots = 4;
+  // Chunk replicas on the store.
+  uint64 slots_used = 5;
+}
+
+// A node's capacity as the service sees it.
+message NodeCapacity {
+  // Unset: no valid report of the node's present store.
+  CapacityReport report = 1;
+  // False: no readable ledger, so the node takes no new copy (InitCapacity).
+  bool ledger = 2;
+  // What the copies placed on the node may take, written or not. 0 without a readable ledger.
+  uint64 committed_bytes = 3;
+  uint64 committed_slots = 4;
+}
+
+message InitCapacityRequest {
+  // Every registered node's ledger; false: those absent, unreadable or still marked.
+  bool all = 1;
+}
+
+message InitCapacityResponse {
+  // Every registered node, by id.
+  repeated NodeCharge nodes = 1;
+  // Volumes holding a creation's claim: being created, or interrupted.
+  repeated string claims = 2;
+}
+
+message NodeCharge {
+  string node = 1;
+  // This call wrote the ledger.
+  bool initialized = 2;
+  // A readable ledger, or a mark's kept value, existed before the call: the previous figures.
+  bool had_ledger = 3;
+  uint64 previous_bytes = 4;
+  uint64 previous_slots = 5;
+  // The charge of the copies that the metadata names on the node.
+  uint64 recorded_bytes = 6;
+  uint64 recorded_slots = 7;
+  // The volume whose damaged records may name more copies on the node. Set for nodes that this
+  // call was to initialize only.
+  string blocked_by = 8;
+  // Still being initialized: the node takes no new copy until another call ends it.
+  bool marked = 9;
 }
 
 message DrainNodeRequest {
@@ -228,6 +288,8 @@ message NodeHeartbeatRequest {
   string store_uuid = 20;
   // Current store lifetime of the opened store. An administrator may omit it.
   uint64 store_generation = 21;
+  // From the node's data plane only. Without a valid one the node takes no new copy.
+  CapacityReport capacity = 72;
 }
 
 message NodeHeartbeatResponse {
