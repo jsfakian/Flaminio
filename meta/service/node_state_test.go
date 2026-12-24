@@ -1098,7 +1098,8 @@ func TestForgetReturnsTheDrainRevision(t *testing.T) {
 		s := releaseFixture(t, store)
 		setStateNow(t, s, "b", actFail)
 		endLiveness(t, s, "b")
-		during(t, store, forgottenKey, func() {
+		// The state is read after the mark and the drain marker.
+		during(t, store, nodeStateKey("b"), func() {
 			if _, err := s.DrainNode(adminContext(), &metav1.DrainNodeRequest{Node: "b", Draining: true}); err != nil {
 				t.Error(err)
 			}
