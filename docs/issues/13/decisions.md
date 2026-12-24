@@ -864,3 +864,5 @@ VMs cannot run the data plane (#83).
 31. **S17's "behind two calls" counts calls, it bounds no wait.** The client has four control workers with one call each: a
     stalled sweep and a stalled lookup leave two, so a `ChangeIsr` waits for neither. It waits when all four are
     stalled, by refreshes or heartbeats too, as before this issue.
+32. **Releases are swept every 30 s, not 5 s** (S6 and the design): #90 built it so, and it stays; a release only holds
+    space and one of the chunk's two places. Tombstones are swept every 5 s.

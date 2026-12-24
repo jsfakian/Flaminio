@@ -1,6 +1,7 @@
 # Issue #13: Replicas left behind by moves — design
 
-How the [spec](spec.md)'s rules (S1–S18) are built. Settled choices: [decisions](decisions.md).
+How the [spec](spec.md)'s rules (S1–S19) are built. Settled choices: [decisions](decisions.md).
+Approved 2026-11-13; implemented 2026-12-24 (decisions.md, Settled before implementation), its lab runs owed.
 It builds on #30 (a volume's first epoch, `Store::delete_volume(uuid, below)`), #10 (held
 groups, `settle_local`), #11 (S11, a dropped replica's acknowledgements) and #14 (the harness).
 

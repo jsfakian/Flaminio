@@ -599,7 +599,7 @@ had no failure.
 
 Nothing Low or worse: the data plane's fixes, and those made to the metadata service and the lab after their last rounds.
 Round 2's findings are closed. **The review loop is clear.**
-- **R3-D1 (Nit, left):** a peer that asks for more than 256 chunks not held within 3 s fills the cache of lookups, which
+- **R3-D1 (Nit, fixed later, with the additions below):** a peer that asks for more than 256 chunks not held within 3 s fills the cache of lookups, which
   then saves no more reads. Every request is still answered.
 
 ### Conformance, first run — 7ff004a6: FAIL
@@ -607,3 +607,7 @@ Round 2's findings are closed. **The review loop is clear.**
 The code does what the decisions say, and nothing found risks data. Missing: parts of S2, S3, S6, S14 and S16 that the plan's
 fit had called done, `flaminio-meta releases`, two lab checks, and documents that were wrong or lacked something.
 All of it is built or corrected, none dropped (decisions, after item 4).
+
+### Conformance, second run — b7cb9f96: PASS
+
+All ten gaps are closed. Left: Nits in the records, now written down, and the lab runs, which are owed.
