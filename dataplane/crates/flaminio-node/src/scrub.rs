@@ -143,13 +143,22 @@ impl ScrubPass {
     }
 }
 
-/// Sums over the passes that ended since the node started, however they ended.
+/// Sums since the node started, over every pass however it ended, and the running one so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScrubTotals {
+    /// Passes that ended.
     pub passes: u64,
     pub checked: u64,
     pub mismatches: u64,
     pub unreadable: u64,
+}
+
+impl ScrubTotals {
+    fn add(&mut self, pass: &ScrubPass) {
+        self.checked = self.checked.saturating_add(pass.checked);
+        self.mismatches = self.mismatches.saturating_add(pass.mismatches);
+        self.unreadable = self.unreadable.saturating_add(pass.unreadable);
+    }
 }
 
 /// The answer to a status request.
@@ -455,6 +464,10 @@ impl Scrub {
     }
 
     pub fn report(&self) -> ScrubReport {
+        let mut totals = self.totals;
+        if let Some(run) = &self.running {
+            totals.add(&run.pass);
+        }
         ScrubReport {
             rate: self.cfg.rate,
             next_start: self.next_start,
@@ -463,7 +476,7 @@ impl Scrub {
                 ..run.pass.clone()
             }),
             last: self.last.clone(),
-            totals: self.totals,
+            totals,
         }
     }
 
@@ -487,11 +500,8 @@ impl Scrub {
             pass.mismatches,
             pass.unreadable
         ));
-        let t = &mut self.totals;
-        t.passes = t.passes.saturating_add(1);
-        t.checked = t.checked.saturating_add(pass.checked);
-        t.mismatches = t.mismatches.saturating_add(pass.mismatches);
-        t.unreadable = t.unreadable.saturating_add(pass.unreadable);
+        self.totals.passes = self.totals.passes.saturating_add(1);
+        self.totals.add(&pass);
         self.last = Some(pass);
         if how != ScrubEnd::Shutdown {
             self.schedule(now, log);

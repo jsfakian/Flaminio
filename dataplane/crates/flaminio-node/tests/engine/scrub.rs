@@ -222,9 +222,10 @@ fn held_reads_hold_neither_the_target_nor_a_replica() {
     let capability = token(&lab.signer, "v", 2, "fl-a");
     assert_eq!(attach_result(a, &lab.signer, capability), Ok(2));
     let write = |op: u64| {
-        let data = pattern(op as u8, 4096).into();
-        let offset = op % 16 * 4096;
+        let bytes = pattern(op as u8, 4096);
+        let (offset, data) = (op % 16 * 4096, bytes.clone().into());
         a.io(op, Io::Write { offset, data });
+        (offset, bytes)
     };
     write(1);
 
@@ -243,8 +244,10 @@ fn held_reads_hold_neither_the_target_nor_a_replica() {
     let begun = Instant::now();
     let mut op = 2;
     while begun.elapsed() < Duration::from_micros(2 * short().lease) {
-        write(op);
-        op += 1;
+        let (offset, bytes) = write(op);
+        let read = a.io(op + 1, Io::Read { offset, len: 4096 });
+        assert_eq!(read.unwrap(), bytes);
+        op += 2;
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(isr(&lab.model), vec![vec!["fl-a", "fl-b"]; 2]);
@@ -480,6 +483,13 @@ fn a_quarantined_clock_does_not_stop_a_pass() {
         reply: reply.into(),
     });
     assert!(answer.try_recv().unwrap().is_err());
+    // The node's stop ends a pass here too.
+    start(&mut engine);
+    engine.scrub_step(engine.scrub_due().unwrap().max(Instant::now()));
+    assert_eq!(held.count(), 1);
+    assert!(!engine.handle(Input::Stop));
+    let last = report(&mut engine).last.unwrap();
+    assert_eq!((last.id, last.ended.unwrap().1), (3, ScrubEnd::Shutdown));
 }
 
 /// The node's stop ends the pass, and waits for no read.

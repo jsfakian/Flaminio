@@ -412,7 +412,13 @@ fn a_second_start_starts_none_and_a_stop_waits_for_the_read_that_is_out() {
     assert_eq!(r.start(), ScrubAnswer::Started(2));
     r.now += SECOND;
     r.step();
-    assert!(r.out().is_some());
+    let read = r.out().unwrap();
+    // The totals have the running pass's blocks at once, and the pass once it ended.
+    let crcs = r.read(read);
+    r.answer(crcs);
+    let report = r.scrub.report();
+    assert!(report.running.is_some());
+    assert_eq!((report.totals.passes, report.totals.checked), (1, 32));
 }
 
 #[test]

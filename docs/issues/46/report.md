@@ -213,3 +213,13 @@ Reviewer: code-reviewer. No finding in the product code: no false finding, misse
 - **A1-5, Nit:** the estimate of what is left can be 0 before the end. Said in its comment.
 
 The reviewer's change to the code for each of A1-1 to A1-3 now fails the test named, and that one alone.
+
+### Unit B, round 1, with unit A's fixes — 1847fbdf
+
+Reviewer: code-reviewer. Unit A's findings are closed. No defect in the driver. Three points, all fixed:
+
+- **B1-1, Low:** no test read as a client while a pass's read is held. `held_reads_hold_neither_the_target_nor_a_replica` does now, and
+  compares the bytes.
+- **B1-2, Low:** nothing tested the stop of a quarantined node during a pass. `a_quarantined_clock_does_not_stop_a_pass` does now: it fails
+  without the call.
+- **B1-3, Nit:** the disk's totals left out the running pass, though S9 says "since the node started". They have its blocks and findings now.
