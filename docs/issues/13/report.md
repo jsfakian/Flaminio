@@ -594,3 +594,10 @@ Round 1's findings are closed, and no path was found that formats a store with c
 Nothing Low or worse. R2-S1 and R2-S2 are closed; 24000 further simulated runs with a forging node, in three settings,
 had no failure.
 - **R3-S1 (Nit, accepted):** adopted drops go one a request, so many of them settle one after the other (decisions, 23).
+
+### Round 3, all parts — d10681f0 (code)
+
+Nothing Low or worse: the data plane's fixes, and those made to the metadata service and the lab after their last rounds.
+Round 2's findings are closed. **The review loop is clear.**
+- **R3-D1 (Nit, left):** a peer that asks for more than 256 chunks not held within 3 s fills the cache of lookups, which
+  then saves no more reads. Every request is still answered.
