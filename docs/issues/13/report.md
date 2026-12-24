@@ -506,3 +506,11 @@ No Critical or High, and no way around the authorization.
 - **R1-S1 (Medium):** deleting a volume whose copies are not located freed its id at once.
 - **R1-S2 (Medium):** a member that quotes its own uncommitted drop left the target unable to change the chunk's ISR.
 - **R1-S3, S4 (Nits):** a missing row is no longer visible; what a forgotten node may still do was not stated right.
+
+### Round 1, the metadata service — be46cff5 (code)
+
+No Critical or High; for each race with the mark, the compare that closes it was named and checked.
+- **R1-B1, B2 (Medium):** no test that the clearing leaves a deleting volume alone, nor of the header compare that keeps
+  it from undoing an unhold.
+- **R1-B3 (Low):** a published tombstone could go before its chunk records. **R1-B4 (Low):** `forget` had 30 s.
+  **R1-B5 (Low):** a deletion failed when a node was forgotten during it. **R1-B6, B7 (Nits):** the help, the lab guide.
