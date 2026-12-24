@@ -256,9 +256,10 @@ rule of the spec is narrowed.
 4. **Pinned clusters cost the store's changes nothing.** `Store::guard` calls `Bitmap::unblock_all` at every change, which returns at once only
    while nothing is blocked, and else clears the whole map. A pinned cluster that stays blocked must not make each change do that: once only
    pinned clusters are blocked, the call does nothing. `Bitmap::free` and the report of free space count a pinned free cluster as blocked.
-5. **A quarantined clock** (#83) stops new work until the operator restarts the node. A pass starts no read then. The read that is out is
-   finished when it completes, so that its pin ends, and the pass ends `failed`, reason `quarantined`: one more fixed word. `scrub status` is
-   answered; `scrub start` is refused as the other commands are. The automatic pass does not start.
+5. **A quarantined clock** (#83) does not stop a pass. A pass reads the node's own disk: it needs no epoch, no token and no metadata, and its
+   times are of the process's own `Instant`. So S5 and S8 hold as they are. The engine handles the scrub's inputs before it refuses others for
+   the quarantine, and `drive` waits for the scrub's `due` then too. (This point first ended the pass there, which narrowed both rules:
+   review F1-8.)
 6. **The poisoned store** is asked by `Store::is_poisoned` (#15). A pass ends failed at its next step, also with no read out.
 7. **A finding names the volume as `copies` prints it** (#13): the store's id in the text form that command uses, so that both can be compared.
    The design's "32 hex digits" is read so. docs/lab.md's rule from a name to its id uses the same form.
@@ -268,3 +269,33 @@ rule of the spec is narrowed.
 10. **The lab check** follows `scripts/checks/rebuild.sh` and `block-contracts.sh` as they are now for its guards, its run id, its restore and
     its fakes. Full ISRs, epochs and replicas are read with `replicaRefs` and `isrRefs` (#90).
 11. **The feature boundary of the fixture** is reviewed before unit L, as settled at approval; the result is in report.md.
+
+From that review (F1-1 to F1-14):
+
+12. **The socket's grammar** starts in `flaminio_io::text::decode_control`, which refuses an unknown command with `error: invalid command
+    arguments`. Unit C adds the three `scrub` lines there, with seeds for the fuzz target `control_request`. A malformed `scrub` line gets that
+    same answer. Unit L adds the `fixture` lines there under the feature. **"The socket's usage error" of the design is this exact answer:**
+    `scrub-build` and the check compare against it, and take nothing else for a default build.
+13. **`scrub-build` checks what runs and what is installed:** the running process must be the binary on disk (`/proc/PID/exe`), else a fixture
+    build that waits for a restart would pass. The physical nodes are asked too: S7's measurement runs there.
+14. **A fixture build is `flaminio-io` alone** (`-p flaminio-io`): built with the workspace, `flaminio-bench` and `flaminio-disk` would get
+    the store's feature. `lab.sh data-node-up` and every other caller of the deploy ignore `LAB_TOOLS`: only `make deploy` takes it.
+15. **`corrupt` and `restore` exclude each other** on the node by one lock, held for the whole run and taken before the first `fixture` line. A
+    killed ssh does not end what runs on the VM. `restore` waits for it a bounded time, then fails with nothing written.
+16. **The check runs on the lab's VMs,** as `rebuild.sh` does, and refuses before any change where the clock is not admitted. So its first run is
+    owed, like that of `make rebuild-test` (#83). The physical nodes get no fixture build: that would need a review of its own.
+17. **The fixture under a quarantined clock:** `fixture status`, `check` and `release` answer from memory, so that a block can be restored;
+    `fixture pin` is refused.
+18. **The lint reads every tracked file** but Markdown, not three places only: a cargo alias or a Dockerfile could enable the feature as well.
+    Allowed are the three declarations, `feature = "lab-tools"` in the sources of the three crates, the design's build lines, and the lint. The
+    fuzz workspace's `--all-features` is allowed by its text.
+19. **The raw write** is made by one small program that opens the device, asks `fixture check`, writes, and asks again. **The pin ends with the
+    process:** if the node restarts between the question and the write, the cluster may be another volume's by then. Any second answer but
+    `ok unchanged` is reported as a possible stray write, with its offset. The design's risk text is wrong there. Risk named: it needs a restart
+    and a reuse of the cluster within that moment.
+20. **Pinned clusters are not in the reported quarantined bytes** (#72), which the heartbeat sends and placement uses: a pass changes no metadata
+    (S6). They are still not free to allocate.
+21. **`scrub status`** is written with `serde_json`, which `flaminio-io` has by now. Its cap holds the findings of two passes, the running one and
+    the last, 1,024 each. An answer over the cap is an error.
+22. **Guard 2** names the unit's main process, its executable and its `--device`: `confirm.sh` is gone. `SCRUB_LIMIT` is 10 s, as `COPIES_LIMIT`:
+    an attach no longer leaves the engine undriven (#15).

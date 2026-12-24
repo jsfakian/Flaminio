@@ -182,3 +182,21 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+### Review of the fixture's boundary and of the fitted plan — 135d14ca
+
+Reviewer: plan-reviewer. The fixture is clear to build under F1-1 to F1-4, which are settled in decisions.md, items 12 to 16.
+
+- **F1-1, Medium:** the refusal that the design relies on does not exist any more. Item 12.
+- **F1-2, Medium:** `scrub-build` could pass with a fixture binary installed. Items 13, 14.
+- **F1-3, Medium:** the damage and the restore could run at once. Item 15.
+- **F1-4, Medium:** the lab's VMs do not run the data plane now. Item 16.
+- **F1-5, Low:** the fixture under a quarantined clock. Item 17.
+- **F1-6, Low:** the lint missed cargo aliases and Dockerfiles. Item 18.
+- **F1-7, Low:** the pin does not outlive the process. Item 19.
+- **F1-8, Low:** item 5 narrowed the spec. Changed: the pass goes on.
+- **F1-9, Low:** a pinned cluster showed in the heartbeat's figures. Item 20.
+- **F1-10, Low; F1-11 to F1-13, Nits:** items 21 and 22. **F1-14, Nit:** a fixture build stays in `target/debug` after its tests. Accepted: nothing
+  uses that path.
