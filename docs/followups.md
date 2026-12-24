@@ -172,7 +172,8 @@ new target copies them all.
 6. **Open: a chunk's join restarts the member's other resyncs.** Since #90 a session's grant is fixed when it
    opens. A committed join changes the member's role on that chunk, so the target opens a new session, which aborts
    every other round on that member; each is planned and compared again. No data is at risk. Item 5's check fails a
-   run with an aborted round, so it is expected to fail until this is fixed: fix this before measuring.
+   run with an aborted round, so it is expected to fail until this is fixed: fix this before measuring
+   ([#132](https://github.com/jsfakian/Flaminio/issues/132)).
 
 ## 4. Failure domains in placement
 

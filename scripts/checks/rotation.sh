@@ -293,6 +293,13 @@ delete_namespace() {
 
 # --- Restoring ---
 
+# tell MESSAGE: to restore.log, and to the terminal if that is still there. A step may call it: no failed
+# write ends it.
+tell() {
+    warn "$*" || true
+    { warn "$*"; } 2>&3 || true
+}
+
 # try WARNING CMD...: CMD in a shell of its own, so that its failure stops nothing else, and WARNING
 # then. Read its status after it: in a condition, bash would ignore errexit in CMD.
 try() {
@@ -300,7 +307,7 @@ try() {
     shift
     (set -e; "$@")
     rc=$?
-    ((rc == 0)) || warn "$what"
+    ((rc == 0)) || tell "$what"
     return "$rc"
 }
 
@@ -348,7 +355,7 @@ csi_leftovers() {
     local name out
     for name in flaminio-test flaminio-test-block; do
         out=$(kubectl_w get namespace "$name" --ignore-not-found -o name </dev/null) || return
-        [[ -z $out ]] || warn "csi-test left the namespace $name: delete it before the next rotation-test, which refuses to start with it (scripts/lab.sh kubectl delete namespace $name)"
+        [[ -z $out ]] || tell "csi-test left the namespace $name: delete it before the next rotation-test, which refuses to start with it (scripts/lab.sh kubectl delete namespace $name)"
     done
 }
 
@@ -356,11 +363,14 @@ csi_leftovers() {
 # renewed, and a process that does not take them is restarted, or it would soon be refused everywhere.
 restore() {
     local vm rc rows row
-    trap '' HUP INT TERM
-    # A signal is handled with the output of the command it met, which wait_for discards.
-    exec 2>&3
+    # A Ctrl-C also ends the `tee` this check may write to: PIPE, too.
+    trap '' HUP INT TERM PIPE
     set +e
-    warn "restoring after a failure: this may take some minutes (logs: $logs)"
+    # Not the terminal, whose loss would make each step fail that logs something; nor the output of the
+    # command that a signal met, which wait_for discards.
+    # Nor a log that cannot be written, on a full disk.
+    if { echo "restoring" >>"$logs/restore.log"; } 2>/dev/null; then exec >>"$logs/restore.log" 2>&1; else exec >/dev/null 2>&1; fi
+    tell "restoring after a failure: this may take some minutes (its steps: $logs/restore.log)"
     stop_renewing
     for vm in "$VM_A" "$VM_C"; do try "$vm may still be cut off the overlay: scripts/guest/partition.sh off" heal "$vm"; done
     for vm in $members; do try "not every certificate of $vm is issued again: run FORCE=1 make pki-renew VM=$vm" issue_vm "$vm"; done
@@ -376,7 +386,7 @@ restore() {
     if ((rc != 0)); then
         rows=$(stale)
         rc=$?
-        ((rc == 0)) || warn "cannot tell for every process whether it uses its new pair. If one does not, restart it (make meta-up, make node-up, make csi-deploy) before its old one expires, $short after its issue"
+        ((rc == 0)) || tell "cannot tell for every process whether it uses its new pair. If one does not, restart it (make meta-up, make node-up, make csi-deploy) before its old one expires, $short after its issue"
         # Once each: the metadata service has two pairs.
         while read -r -a row; do
             [[ -z ${row[*]} ]] || try "restart ${row[2]} on ${row[1]} by hand" restart "${row[@]}"
@@ -389,7 +399,7 @@ restore() {
 # It restores by itself: a signal that comes just as the check fails, before `restore` ignores it, would
 # otherwise end the restore with an `exit`.
 interrupted() {
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM PIPE
     restore
     trap - EXIT
     exit 1
@@ -568,7 +578,7 @@ done
 mkdir -p "$logs"
 
 exec 3>&2
-trap interrupted HUP INT TERM
+trap interrupted HUP INT TERM PIPE
 trap restore EXIT
 ensure_nodes </dev/null
 ensure_node_c </dev/null
@@ -601,5 +611,5 @@ wait_current
 same_since "$before" "while every pair went back to $CERT_DAYS days"
 delete_namespace
 made_ns=0
-trap - EXIT
+trap - EXIT HUP INT TERM PIPE
 log "OK: certificates of $short rotated for $HOURS hours with no restart${EXPIRE:+, and $VM_C came back from an expired one}; they last $CERT_DAYS days again"

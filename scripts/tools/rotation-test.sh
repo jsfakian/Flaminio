@@ -14,6 +14,9 @@ set -uo pipefail
 t=$(mktemp -d)
 trap 'touch "$t"/case.*/over 2>/dev/null; rm -rf "${t:?}"' EXIT
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0 n=0 what="" s="" rc=0
 fail() {
     echo "FAIL: $what: $*"
@@ -48,11 +51,38 @@ cp "$scripts/lab.conf" "$scripts/lib.sh" "$t/repo/scripts/"
 #   fails-renew-c   the one renewal of fl-c fails; restarts-c: and its node restarted
 #   fails-issue     VM: no pair can be issued there by hand once the check has failed
 #   stays           fl-c does not confirm a deletion by itself
+#   int=PATTERN     a Ctrl-C (SIGINT, to the check itself) arrives during the first such call, which
+#                   does not fail: only the signal can end the check
+#   int-again=PATTERN  another, during the first such call of the restore
+#   piped           the check's output goes to a process that the first Ctrl-C ends too
+#   full                from that Ctrl-C on, restore.log cannot be written
 cat >"$t/repo/scripts/lab.sh" <<'LAB'
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-rec() { echo "$*" >>"$STATE/calls"; }
+# The check sources this: $$ is then the check's own pid.
+[[ $1 != help ]] || echo $$ >"$STATE/pid"
+interrupt() { kill -INT "$(<"$STATE/pid")" || touch "$STATE/unsent"; }
+# The end of what reads the check's output. Not by PIPE, which some callers (CI) have all ignore.
+lose_output() {
+    kill -KILL "$(<"$STATE/reader")"
+    # Until its end of the pipe is closed.
+    for _ in {1..500}; do kill -0 "$(<"$STATE/reader")" 2>/dev/null || return 0; command sleep 0.01; done
+    touch "$STATE/unsent"
+}
+rec() {
+    echo "$*" >>"$STATE/calls"
+    if [[ -e $STATE/int && $* =~ $(<"$STATE/int") ]]; then
+        rm "$STATE/int"
+        [[ ! -e $STATE/reader ]] || lose_output
+        # shellcheck disable=SC2154 # logs: the check's own
+        [[ ! -e $STATE/full ]] || ln -s /dev/full "$logs/restore.log"
+        interrupt
+    elif [[ -e $STATE/int-again && ! -e $STATE/int && $* =~ $(<"$STATE/int-again") ]]; then
+        rm "$STATE/int-again"
+        interrupt
+    fi
+}
 files() { # VM
     echo pki/etcd meta-pki/meta-etcd meta-pki/meta pki/io
     [[ $1 == fl-w ]] || echo agent-pki/agent
@@ -253,6 +283,7 @@ metactl() {
         nodes) if slow; then echo $(($(cat "$STATE/slow-meta") - 1)) >"$STATE/slow-meta"; return 1; fi ;;
         get)
             if [[ $2 == vol1 ]]; then [[ -e $STATE/volume ]]; return; fi
+            rec "get $2"
             echo '{"volume":{"held":false,"chunks":[{"replicaRefs":[{"node":"fl-a"},{"node":"fl-b"},{"node":"fl-c"}]}]}}'
             ;;
         create) rec "create $2"; touch "$STATE/volumes/$2" ;;
@@ -298,6 +329,7 @@ check() {
     if looking; then
         rc=$(cat "$s/rc")
         [[ $rc == "$want" ]] || fail "exit $rc, want $want: $(tail -2 "$s/err")"
+        [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again ]] || fail "a Ctrl-C did not arrive"
         ! grep -m1 '^unknown' "$s/calls" || fail "a call that the fakes do not know (above)"
         return
     fi
@@ -313,20 +345,33 @@ check() {
         esac
     done
     (
-        # What the caller has set changes nothing.
-        env STATE="$s" LOCAL_STATE_DIR="$s/lab" FORMAT=1 AS=admin DEVICE=/dev/x HOURS="${hours-6}" CERT_LIFE="${life-30m}" \
-            EVERY="${every-2m}" EXPIRE="${expire-}" timeout 100 "$t/repo/scripts/checks/rotation.sh" >"$s/out" 2>"$s/err" &
+        # What the caller has set changes nothing. timeout also undoes that a job in the background ignores
+        # SIGINT, which bash could not trap then.
+        # So does env an ignored SIGPIPE, as CI may have it.
+        run=(env ${unpipe[@]+"${unpipe[@]}"} STATE="$s" LOCAL_STATE_DIR="$s/lab" FORMAT=1 AS=admin DEVICE=/dev/x HOURS="${hours-6}" CERT_LIFE="${life-30m}"
+            EVERY="${every-2m}" EXPIRE="${expire-}" timeout 100 "$t/repo/scripts/checks/rotation.sh")
+        if [[ -e $s/piped ]]; then
+            # Without bash's notice that the reader was killed.
+            { "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err"); echo "${PIPESTATUS[0]}" >"$s/rc"; } 2>/dev/null
+            exit
+        fi
+        "${run[@]}" >"$s/out" 2>"$s/err" &
         if [[ -n ${signal-} ]]; then
             for _ in {1..2000}; do grep -qE "$signal" "$s/calls" && break; sleep 0.02; done
             kill -TERM $!
         fi
         rc=0
         wait $! || rc=$?
+        # Not to be read: it has no end.
+        [[ ! -e $s/full ]] || rm "$s"/lab/*/*/restore.log
         echo "$rc" >"$s/rc"
     ) &
 }
 said() { looking || return 0; grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -2 "$s/err")"; }
-unsaid() { looking || return 0; ! grep -qF -- "$1" "$s/err" || fail "said '$1': $(grep -m1 -F -- "$1" "$s/err")"; }
+unsaid() { looking || return 0; ! grep -qsF -- "$1" "$s/err" "$s"/lab/*/*/restore.log || fail "said '$1': $(grep -hsm1 -F -- "$1" "$s/err" "$s"/lab/*/*/restore.log)"; }
+logged() { looking || return 0; grep -qF -- "$1" "$s"/lab/*/*/restore.log || fail "restore.log does not say '$1'"; }
+# The restore ran, and was not begun again by another signal.
+once() { looking || return 0; [[ $(grep -c "restoring after a failure" "$s"/lab/*/*/restore.log) == 1 ]] || fail "not one restore"; }
 called() { looking || return 0; grep -qE -- "$1" "$s/calls" || fail "no call '$1'"; }
 uncalled() { looking || return 0; ! grep -qE -- "$1" "$s/calls" || fail "a call '$1': $(grep -m1 -E -- "$1" "$s/calls")"; }
 in_order() { # CALL...: each after the one before
@@ -426,10 +471,10 @@ check "a pod on no Node yet" 0 pending
 restored
 check "no Node for the controller's only pod" 1 hostile-node=
 uncalled " 30m$"
-said "pods missing in flaminio-system"
+logged "pods missing in flaminio-system"
 check "no Node for the failover controller, beside two CSI controllers" 1 failover-pending
 uncalled " 30m$"
-said "pods missing in flaminio-system"
+logged "pods missing in flaminio-system"
 check "csi-test dies" 1 csi-dies
 said "csi-test left the namespace flaminio-test: delete it before the next rotation-test"
 unsaid "namespace flaminio-test-block:"
@@ -438,13 +483,13 @@ by_hand
 for bad in '-fl-w;id' $'\tfl-a' '$(id)' ' x'; do
     check "a pod's name: $bad" 1 "hostile-name=$bad"
     uncalled "fl-w;id|[$][(]|^unknown| 30m$"
-    said "refused: the pod "
+    logged "refused: the pod "
     said "by hand"
 done
 for bad in 'fl-w;id' 'fl-a fl-b' 'fl-x'; do
     check "a Node's name: $bad" 1 "hostile-node=$bad"
     uncalled ";id|^unknown| 30m$"
-    said "refused: the pod "
+    logged "refused: the pod "
     said "by hand"
 done
 check "a service restarts in a quiet hour" 1 restarts-in=2
@@ -492,7 +537,29 @@ said "not every certificate of fl-a is issued again: run FORCE=1 make pki-renew 
 in_order "^issue fl-a 30d$" "^warned$" "^issue fl-a 30d$" "^issue fl-b 30d$" "^issue fl-c 30d$" "^delete namespace"
 # Interrupted: it restores too.
 signal="^lab meta-smoke" check "interrupted" 1
+unsaid "meta-smoke failed"
 by_hand
+# A Ctrl-C, early, so that these runs are short. It restores once, also when another comes meanwhile.
+check "a Ctrl-C in what wait_for runs, whose output it discards, then another in the restore" 1 "int=^get pvc-1" "int-again=^issue fl-b 30d"
+unsaid "error:"
+once
+by_hand
+check "a failure, then a Ctrl-C in the restore" 1 deaf-at-first "int-again=^node down fl-b"
+once
+by_hand
+# It also ends the `tee` that the check writes to.
+check "a Ctrl-C with the output lost" 1 piped "int=^apply"
+unsaid "error:"
+in_order "^warned$" "^heal fl-a$" "^issue fl-w 30d$" "^ensure_node_c" "^delete namespace"
+once
+restored
+check "a Ctrl-C with the output lost, and a VM where no pair can be issued" 1 piped "int=^apply" fails-issue=fl-a
+logged "not every certificate of fl-a is issued again: run FORCE=1 make pki-renew VM=fl-a"
+in_order "^warned$" "^issue fl-a 30d$" "^issue fl-b 30d$" "^issue fl-c 30d$" "^delete namespace"
+once
+check "a Ctrl-C, and a log that cannot be written" 1 full "int=^apply"
+said "restoring after a failure"
+restored
 }
 width=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 cases

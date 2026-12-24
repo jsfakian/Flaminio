@@ -17,6 +17,9 @@ set -uo pipefail
 t=$(mktemp -d)
 trap 'rm -rf "${t:?}"' EXIT
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0 n=0 part="" what="" s="" rc=0
 fail() {
     echo "FAIL: $what: $*"
@@ -199,6 +202,7 @@ part_guest() {
 #   not-full            fl-b is in no ISR; bump: the epoch is one more; stuck: it stays 3
 #   stop-state          the unit's state after its stop          log-fails=N   the Nth reading of the log fails
 #   piped               the check's output goes to a process that the Ctrl-C ends too
+#   full                from the Ctrl-C on, restore.log cannot be written
 cat >"$t/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 while [[ $1 != ubuntu@* ]]; do shift; done
@@ -208,11 +212,17 @@ cmd=$*
 cd "$STATE" || exit 9
 knob() { [[ -e $1 ]]; }
 interrupt() { kill -INT "$(<pid)" || touch unsent; }
+# The end of what reads the check's output. Not by PIPE, which some callers (CI) have all ignore.
+lose_output() {
+    kill -KILL "$(<reader)"
+    for _ in {1..500}; do kill -0 "$(<reader)" 2>/dev/null || return 0; command sleep 0.01; done
+    touch unsent
+}
 # act CALL: records it, and fails as the case says.
 act() {
     echo "$*" >>calls
     if knob then && [[ $* =~ $(head -1 then) ]]; then mv then then.done; eval "$(tail -1 then.done)"; fi
-    if knob int && [[ $* =~ $(<int) ]]; then rm int; ! knob reader || kill -PIPE "$(<reader)"; interrupt; exit 130; fi
+    if knob int && [[ $* =~ $(<int) ]]; then rm int; ! knob reader || lose_output; ! knob full || ln -s /dev/full "$(echo lab/dirty-resync/*)/restore.log"; interrupt; exit 130; fi
     # The restore ignores it, and so do its commands.
     if knob int-again && [[ $* =~ $(<int-again) ]]; then rm int-again; interrupt; fi
     if knob fail && [[ $* =~ $(<fail) ]]; then rm fail; echo "failed: $*" >&2; exit 1; fi
@@ -432,15 +442,18 @@ check() {
     done
     rc=0
     # With a caller's environment that must not reach the nodes.
-    local run=(env "BASH_ENV=$t/env" "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 VOL=vol1 AS=io
+    # And with SIGPIPE not ignored, as CI may have it.
+    local run=(env ${unpipe[@]+"${unpipe[@]}"} "BASH_ENV=$t/env" "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 VOL=vol1 AS=io
         timeout 90 "$t/repo/scripts/checks/dirty-resync.sh")
     if [[ -e $s/piped ]]; then
-        "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
-        rc=${PIPESTATUS[0]}
+        # Without bash's notice that the reader was killed.
+        { "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err"); rc=${PIPESTATUS[0]}; } 2>/dev/null
     else
         "${run[@]}" >"$s/out" 2>"$s/err" || rc=$?
     fi
     [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again ]] || fail "a Ctrl-C did not arrive"
+    # Not to be read: it has no end.
+    [[ ! -e $s/full ]] || rm "$s"/lab/dirty-resync/*/restore.log
     [[ $rc =~ ^($want)$ ]] || fail "exit $rc, want $want: $(tail -3 "$s/err")"
 }
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -3 "$s/err")"; }
@@ -569,6 +582,7 @@ part_six_runs() {
     grep -q 'sources deployed in the VMs were those of commit `1\{40\}`' "$s/out" || fail "the results do not name the commit"
     grep -q "built from those sources was not checked" "$s/out" || fail "the results claim more of the binaries than is known"
     grep -q "resolution is the polling's, 0.5 s" "$s/out" || fail "the results do not give the wall time's resolution"
+    grep -q "digests' cost is the difference in bytes sent" "$s/out" || fail "the results do not say where the digests' cost is"
     [[ $(grep -c "wall time, " "$s/out") == 2 ]] || fail "the wall times are subtracted"
 
     # The figures by themselves: median, spread, and what is unstable.
@@ -659,6 +673,7 @@ part_restoring() {
     done
     failure "a deletion that fails once" "restored: both data planes run" "fail=^delete"
     failure "a deletion that fails once, after a failure" "restored: both data planes run" rx=1 "fail=^delete"
+    ctrl_c "a Ctrl-C, and a log that cannot be written" full "int=^data fl-a write base"
     # A second Ctrl-C, during the restore, changes nothing: after a failure, and after a first one.
     for step in "stop-io fl-a" "up fl-b" "delete"; do
         failure "a failure, then a Ctrl-C in the restore's '$step'" "restored: both data planes run" "fail=^data fl-a write first" "int-again=^$step"
@@ -680,10 +695,12 @@ part_restoring() {
     done
     # A Ctrl-C ends the \`tee\` that the check writes to as well, and so does a reader that has seen enough.
     for step in "data fl-a write base" "down fl-b"; do
-        failure "a Ctrl-C in '$step', with the output lost" "" piped "int=^$step"
+        check "a Ctrl-C in '$step', with the output lost" 1 piped "int=^$step"
+        restored
+        [[ $(grep -c "restoring after a failure" "$s"/lab/dirty-resync/*/restore.log) == 1 ]] || fail "the restore began more than once"
         grep -qF "restored: both data planes run" "$s"/lab/dirty-resync/*/restore.log || fail "restore.log does not say so"
     done
-    check "a Ctrl-C with the output lost, and a deletion that fails" "1|130|141" piped "int=^down fl-b" "fail-all=^delete"
+    check "a Ctrl-C with the output lost, and a deletion that fails" 1 piped "int=^down fl-b" "fail-all=^delete"
     grep -qF "not undone: delete $(cat "$s/last"): VOL=$(cat "$s/last") make vol-delete" "$s"/lab/dirty-resync/*/restore.log || fail "restore.log does not name what is left"
     [[ -e $s/node/fl-b ]] || fail "fl-b's data plane is left stopped"
     what="a step of the restore that fails halfway"

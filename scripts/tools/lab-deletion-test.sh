@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks lab.sh's deletions and vol-confirm (docs/issues/14, S5-S7): delete_volume, the write
 # campaign's start, write_volume and its restore, and vol-confirm, extracted from lab.sh, against
-# fake VMs and a fake metadata service that record every call. Run by `make lint`.
+# fake VMs and a fake metadata service that record every call. Also what partition-test,
+# domain-drain-test and chaos put back when they are cut short. Run by `make lint`.
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
     echo "lab-deletion-test: needs bash >= 4.4 (found $BASH_VERSION); skipped"
     exit 0
@@ -32,6 +33,9 @@ for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry met
 done
 # Above the real time a case takes, below a fake sleep (5 s): two polls, then the time-out.
 export TOMBSTONE_WAIT=3 VOL=vol1
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0
 n=0
 
@@ -598,6 +602,54 @@ done
 run "vol-confirm, fl-c not created" 1 'rm "$LOCAL_STATE_DIR/fl-c/created"; cmd_vol_confirm v c'
 said "not a data node"
 called "meta_build|install|confirm.sh|node.sh" no
+
+# What an EXIT trap puts back: every step, though nothing reads the output any more (a Ctrl-C also ends a
+# `tee`), a Ctrl-C comes during its first step, and every step fails.
+cat >"$t/trap-stubs" <<'STUBS'
+set -euo pipefail
+source "$SCRIPTS/lib.sh"
+rec() {
+    echo "$*" >>"$calls"
+    [[ $(wc -l <"$calls") != 1 ]] || kill -INT $$
+    return 1
+}
+run_on_vm() { rec "$1 ${2##*/} ${*:3}"; }
+probe() { rec "probe $*"; }
+metactl() { rec "metactl ${*:3}"; }
+zone_of_c() { rec "zone '$1'"; }
+STUBS
+lost='exec > >(exec true) 2>&1; wait $!' # nothing reads the output from there on
+puts_back() { # FUNCTION END RC CALLS: ended by END, it exits RC
+    local rc=0 did
+    rm -f "$t/$1.calls"
+    {
+        cat "$t/trap-stubs"
+        echo "$lost"
+        extract "$1" | awk "/^    (exec 3|trap ')/ { on = 1 } on { print } on && /' EXIT\$/ { exit }"
+        echo "$2"
+    } >"$t/$1.sh"
+    # timeout also undoes an ignored SIGINT, which would end nothing.
+    SCRIPTS=$SCRIPTS calls=$t/$1.calls timeout 20 env ${unpipe[@]+"${unpipe[@]}"} bash "$t/$1.sh" 2>"$t/$1.err" || rc=$?
+    did=$(tr '\n' ';' <"$t/$1.calls")
+    [[ $rc == "$3" && $did == "$4" ]] || {
+        echo "FAIL: $1, ended by $2: exit $rc, want $3; put back: $did"
+        failed=1
+    }
+}
+# After a failure, and after a Ctrl-C: bash handles the next signal differently in the two.
+for end in "exit 1:1" 'kill -INT $$:130'; do
+    puts_back cmd_partition "${end%:*}" "${end#*:}" "fl-a partition.sh off;probe fl-a stop reader;probe fl-a stop writer;"
+    puts_back cmd_domain_drain_test "${end%:*}" "${end#*:}" "metactl undrain fl-b;metactl undrain fl-c;zone '';"
+    puts_back cmd_chaos "${end%:*}" "${end#*:}" "fl-a partition.sh off;fl-a chaos.sh slow off;fl-b partition.sh off;fl-b chaos.sh slow off;"
+done
+# A Ctrl-C during a command whose output is discarded: what is left to do by hand is still said.
+lost="" puts_back cmd_domain_drain_test 'quiet() { kill -INT $$; sleep 1; }; quiet >/dev/null 2>&1' 130 "metactl undrain fl-b;metactl undrain fl-c;zone '';"
+for what in "undrain fl-b by hand" "undrain fl-c by hand" "clear the zone of fl-c by hand"; do
+    grep -q "$what" "$t/cmd_domain_drain_test.err" || {
+        echo "FAIL: cmd_domain_drain_test does not say '$what'"
+        failed=1
+    }
+done
 
 ((failed == 0)) || exit 1
 echo "lab-deletion-test: ok"
