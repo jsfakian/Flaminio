@@ -16,8 +16,21 @@ import (
 	"github.com/flaminio/flaminio/pkg/pki"
 )
 
+// leaveFailed leaves the node as one that failed and is away, which ForgetNode requires. It writes
+// the records alone, not the placement gate: whatever the gate stops is then ForgetNode's doing.
+func leaveFailed(t *testing.T, s *Service, node string) {
+	t.Helper()
+	st, _ := domain.AbsentNodeState().Fail(1, "gone", "test")
+	b, err := domain.EncodeNodeState(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestOps(t, s.kv, kv.Op{Key: nodeStateKey(node), Value: b}, kv.Op{Key: aliveKey(node), Delete: true})
+}
+
 func forget(t *testing.T, s *Service, node string) *metav1.ForgetNodeResponse {
 	t.Helper()
+	leaveFailed(t, s, node)
 	r, err := s.ForgetNode(context.Background(), &metav1.ForgetNodeRequest{Node: node})
 	if err != nil {
 		t.Fatal(err)
@@ -29,12 +42,21 @@ func forget(t *testing.T, s *Service, node string) *metav1.ForgetNodeResponse {
 func forgetAfter(t *testing.T, s *Service, store *interleaveKV, key, node string) *metav1.ForgetNodeResponse {
 	var r metav1.ForgetNodeResponse
 	hook := func() {
+		live, alive, err := s.kv.Get(context.Background(), aliveKey(node))
+		if err != nil {
+			t.Error(err)
+		}
+		leaveFailed(t, s, node)
 		got, err := s.ForgetNode(context.Background(), &metav1.ForgetNodeRequest{Node: node})
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		r.Releases, r.FenceHolds, r.Tombstones = got.Releases, got.FenceHolds, got.Tombstones
+		// The liveness as the call under test would find it, so that only the mark refuses.
+		if alive {
+			writeTestOps(t, s.kv, kv.Op{Key: aliveKey(node), Value: live.Value})
+		}
 	}
 	store.key = key
 	store.hook.Store(&hook)
@@ -982,9 +1004,17 @@ func TestForgetRaces(t *testing.T) {
 			refused(t, err)
 		},
 		"a heartbeat": func(t *testing.T, s *Service, store *interleaveKV) {
-			forgetAfter(t, s, store, forgottenKey, "b")
+			// The state is left as the heartbeat finds it: only the mark's compare stops it.
+			leaveFailed(t, s, "b")
+			mark := func() {
+				if _, err := s.ForgetNode(context.Background(), &metav1.ForgetNodeRequest{Node: "b"}); err != nil {
+					t.Error(err)
+				}
+			}
+			store.key = forgottenKey
+			store.hook.Store(&mark)
 			_, err := s.NodeHeartbeat(identityIO("b"), &metav1.NodeHeartbeatRequest{Node: "b", StoreUuid: testStoreUUID("b"), StoreGeneration: 1})
-			if code(err) != codes.Aborted {
+			if code(err) != codes.Aborted || store.hook.Load() != nil {
 				t.Fatal(err)
 			}
 		},

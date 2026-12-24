@@ -570,3 +570,103 @@ Reviewed commit bac60f2; findings of plan-reviewer (design-code and design-secur
   still at the first tick after the answer, adding exactly its own interval.
 - **Round 11's entry reworded** (R13-N1, Nit): the parenthetical inside the delay's terms is now a
   sentence of its own, "Round 12 added the tick after the success to this delay".
+
+## Settled before implementation (2026-12-24)
+
+The plan was approved before #90, #17, #18, #78, #13 and #72 were built. Fitted to the code as it is now; where this
+section and the design differ, this section wins. The intent and the spec's rules do not change.
+
+**What exists already:** `kv.Op.TTL` in both stores; `ScanKeys` (a page of keys and revisions, no values); the heartbeat
+refused to agents, its report taken from `io` only, and written in one transaction; `domain.DestinationRefusal`, the prefix
+by which a drain takes a destination out of a pass; `Drainer` with #18's `choose` and #17's maintenance asks; the forgotten
+mark, compared through the placement gate; a node's store UUID and generation.
+
+**What changes:**
+
+1. **`ListRevs` is not added.** The probe reads `alive/` with `ScanKeys`, page after page. The pages are not one snapshot, and need
+   not be: only the newest revision that rose counts.
+2. **The lease of a transactional TTL put stays as built:** renewed before the transaction, or granted. What is added is the
+   lease rule: the registration holds the lease and the revision, and only a newer commit replaces it (`TxnRev` and `PutTTL`).
+   A refused transaction does not revoke a lease it granted, against the design: an earlier attempt may have committed with
+   its answer lost, and revoking would delete the key it wrote. The unused lease expires. A transaction with two TTL
+   puts is refused, since only one lease is kept. An acquisition that committed but whose answer was lost has no
+   registration, so `Renew` gives `ErrLost` and the key expires: it fails closed.
+3. **The heartbeat** adds a compare of `node-state/<id>` to its transaction, and a write of it only when it changes: at the first
+   heartbeat ever, and from Missing to Active. A state that cannot be read leaves the heartbeat working (liveness is
+   not policy) and is left as it is; it refuses placement on the node and every transition except an administrator's Fail.
+4. **Refusals of a failed destination** use the existing prefix: `destination "b" has failed`, not `node failed: `. The drain
+   already treats that prefix as the design asks. `ErrNodeFailed` is not added.
+5. **Forgetting.** `ForgetNode` requires Failed and not alive only to write the mark. A node that already has the mark can be forgotten
+   again, whatever its state: that finishes a run that stopped halfway, also one begun before this version.
+   An administrator may Fail a forgotten node, so that the rebuild takes the replicas off one forgotten before this version.
+6. **Identity mode.** A transition, the policy and every write of the observer need the mode ACTIVE and compare it, as
+   registration does. Outside ACTIVE the observer does nothing.
+7. **Replacing a store (`ReplaceReplicaStore`, new since the plan) does not look at the state.** It places nothing: the node keeps
+   the place the records give it (S14). Q1's disk identity has since been built (#90), so a failed node may come back
+   with a new disk; the docs say so instead of forbidding to format it. A chunk whose move and replacement wait for each other is
+   #134, not solved here.
+8. **Refused proposals** are classified as the drain does it now, by the prefixes: a collision blocks the chunk; `destination …` or
+   `RESOURCE_EXHAUSTED` takes the destination out of the pass; any other `FAILED_PRECONDITION` concerns the volume and blocks
+   the chunk with its message (the design took the destination out: no other destination would do). Both blocks start the back-off.
+9. **Shared code.** The rebuild uses the drain's choice, maintenance sighting and proposal, moved to one place both packages use,
+   not copied. The drain's behaviour changes only by S7.
+10. **The rebuild's calls** go to the service's own methods, in the process, through an adapter with the fixed actor
+    `rebuild/<instance>`; each ask compares the ownership's revision: `AttachMaintenance` as designed, and `MoveReplica`
+    too, which costs nothing more and leaves no ask of a former owner to argue about.
+11. **Stopping.** `StartRebuild` and `StopRebuild` beside `StartCreateRecovery`: both goroutines are joined before the store closes.
+12. **The Rust model** is `IdentityMetadata` (the metadata of the data plane since #90) and its vectors are `identity_vectors`; the
+    chaos goes into the simulators that run on it.
+13. **The ADR** is 0024.
+14. **A chunk at its ISR minimum (S13, S15, Q6)** is no longer stuck while a target runs: since #86 a write that waits is
+    replayed to the joiner, so a move off a member that is down completes, and the write with it. What remains is the
+    second case of S15: with fewer ISR members than the minimum on alive nodes, a new target stays in fencing. So
+    `isr_minimum` is reported in that case only. For a volume that is held the move is asked all the same, since its target may be
+    running; for one that is not, neither the move nor a maintenance attach is asked, as approved. The tests are
+    `a_move_off_a_down_member_at_the_minimum_completes_a_waiting_write` and
+    `a_new_target_below_the_minimum_moves_nothing_off_a_down_member`.
+15. **An ownership is taken only when its key is absent,** never from another live owner: the key expires within its TTL. An attempt
+    on a key that exists could also renew this instance's own old lease and keep its lost ownership alive.
+16. **A reason is required** for Fail, Admit and Forget through `SetNodeState`: an empty one is refused.
+17. **A witness cannot be forgotten any more,** since it has no state and so is never Failed. It holds no replica, release or fence, so
+    nothing waits for it. One that has the mark already can be forgotten again. What a witness is: item 25.
+18. **Reasons beyond S15's six.** A refusal that concerns the volume (`replica gate missing`), or a failure domain the rebuild does not
+    know, is reported as `no_destination` with its message. A volume whose records cannot be given is listed in
+    `unavailable_volumes`, the pass goes on, and no node counts as re-protected meanwhile. `rebuild-status` reads the records
+    only: refusals and back-offs are known to the owner, and are in its log.
+19. **After a takeover** the new owner cannot tell whether a standing maintenance target has started. If no lost replica of the volume
+    goes down for 5 minutes after the first sight, it asks another node, once, and the copy starts over. A drain begun over
+    a standing attach does the same (#17). It costs a copy, nothing else.
+20. **The wait's origin is B0 + T,** not the stored credit: what is earned but not stored yet belongs to the time before the node was missing, and
+    would have failed it early. The clock's revision is compared as designed. After a crash that loses it, the failure only
+    comes later.
+21. **What rises.** A key counts if its revision is above every revision under `alive/` that the last tick read, of whatever node. Else a
+    node just admitted would credit a heartbeat up to 10 s old.
+22. **A record that cannot be read** is never overwritten by the service. An unreadable clock stops credit, Missing and timeout Failed,
+    not the rebuild of nodes that have failed. `docs/lab.md` has the way out.
+23. **Tests by substitute:** NOSPACE and expired certificates are heartbeats that stop, not a real alarm or certificate. Wall jumps have no
+    test: no wall time reaches a decision, the observer's clock being the time since its start.
+24. **`pb.rs` does not get the state fields:** no Rust code reads a node's state, and prost skips fields it does not know. The interop
+    tests show that the data plane works against a service that sends them.
+25. **The witness label (review, S1).** A node's own certificate can write any label, so a node could leave the states by calling itself a
+    witness, and nothing removes a label. So the label is refused, for every caller, on a node that has a store or a state
+    record. And the label counts for the states only on a node without a store, so that a node labelled before the identity mode
+    was ACTIVE has states like any data node (round 2, S1). Placement leaves out every labelled node, as before.
+26. **Each request of the rebuild compares the policy too,** at the revision the pass read, and a move compares its source's state, which must be
+    Failed (review, S2). So turning the policy off, or admitting the node, stops a step that is running.
+    Either ends the running step. A maintenance attach compares the state of one of the volume's failed nodes (round 2, C1).
+27. **A node admitted while it is not alive** waits from the owner's total at the first sight of the record, or from the record's
+    origin if that is larger (review, A1). After a takeover right after the admit, the credit of one pass may count too much.
+28. **The step has a goroutine of its own,** one per ownership, so that a long one holds up neither the observation nor the clock (review, A4).
+29. **A lost transition** of the observer is tried at most 4 times a pass (review, S3). A node that registers with ever new labels can still
+    delay others' transitions and moves, through #78's gate: a follow-up.
+30. **Forgetting logs the mark** when it commits, and the summary at the end. If the store does not confirm the mark, a warning says that it may
+    be written (review, S4).
+31. **A write that the store sent twice** (review, rounds 3 and 4): the store (`meta/kv`) sends a transaction again if it lost the answer, and the
+    second is refused if the first had committed. An administrator's write, or a node's transition, that is refused is taken for committed if
+    its key holds just what was sent. What the store does not confirm at all is logged as a warning, a heartbeat's transition too. Accepted: while the store refuses
+    writes but serves reads, the observer's warning repeats each pass.
+32. **The lab check does not measure the link's rate:** docs/lab.md says so. Who runs it measures the link beside it.
+33. **To wait with `forget` until the node is re-protected is advice, not a rule** (review, rounds 5 to 7). The design has it as a condition,
+    "no chunk names it as a replica", but a node may never get there: no command withdraws a move whose destination is gone. Forgetting
+    earlier loses nothing: the evidence says that the machine is gone, its replicas stay in the records, and the moves off it go on. The
+    report keeps counting every replica on the node, the copy that a move brings there too: it may be the only one in sync.

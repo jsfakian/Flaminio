@@ -1,6 +1,6 @@
 # Issue #45: Automatic replacement through existing moves — design
 
-Approved 2026-11-13; not implemented. Changed after approval, in rounds 1 to 13 of the plan
+Approved 2026-11-13. Implemented 2026-12-24 (decisions.md, Settled before implementation, wins over this text), its lab run owed. Changed after approval, in rounds 1 to 13 of the plan
 review (2026-11-14; see decisions.md).
 Implementation of existing [spec](spec.md) S1–S20 and [intent](intent.md).
 Scope is node-level steps 1/2 only: **#45 stays open** for

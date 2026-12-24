@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -48,17 +49,23 @@ func retry[T any](ctx context.Context, f func(context.Context) (T, error)) (T, e
 // Etcd is the KV on a dedicated etcd cluster.
 type Etcd struct {
 	c *clientv3.Client
-	// One lease per TTL key, renewed by PutTTL.
+	// The last committed TTL put of each key.
 	mu     sync.Mutex
-	leases map[string]clientv3.LeaseID
+	leases map[string]registration
 
 	snapMu    sync.Mutex
 	snapshots map[string]etcdSnapshot
 }
 
+// registration is a committed TTL put: its lease, and the revision it wrote.
+type registration struct {
+	lease clientv3.LeaseID
+	rev   int64
+}
+
 // NewEtcd wraps a connected client. The KV owns it from now on.
 func NewEtcd(c *clientv3.Client) *Etcd {
-	return &Etcd{c: c, leases: map[string]clientv3.LeaseID{}}
+	return &Etcd{c: c, leases: map[string]registration{}}
 }
 
 func (e *Etcd) Get(ctx context.Context, key string) (Entry, bool, error) {
@@ -212,43 +219,18 @@ func (e *Etcd) Txn(ctx context.Context, cmps []Cmp, ops []Op) (bool, error) {
 
 // TxnRev's revision is the transaction's: etcd gives every key written in it that ModRevision.
 func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, error) {
-	if len(cmps) > MaxTxnOps || len(ops) > MaxTxnOps {
-		return 0, false, fmt.Errorf("transaction too large: %d compares, %d ops", len(cmps), len(ops))
+	ttlPut, err := checkTxn(cmps, ops)
+	if err != nil {
+		return 0, false, err
 	}
 	cs := make([]clientv3.Cmp, len(cmps))
 	for i, c := range cmps {
 		cs[i] = clientv3.Compare(clientv3.ModRevision(c.Key), "=", c.Rev)
 	}
-	var ttlKey string
-	var ttl time.Duration
-	for _, o := range ops {
-		if o.TTL > 0 && !o.Delete {
-			ttlKey, ttl = o.Key, o.TTL
-			break
-		}
-	}
 	var lease clientv3.LeaseID
-	if ttlKey != "" {
-		e.mu.Lock()
-		id, ok := e.leases[ttlKey]
-		e.mu.Unlock()
-		if ok {
-			if _, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseKeepAliveResponse, error) {
-				return e.c.KeepAliveOnce(ctx, id)
-			}); err == nil {
-				lease = id
-			}
-		}
-		if lease == 0 {
-			secs := int64(ttl / time.Second)
-			if secs < 1 {
-				secs = 1
-			}
-			g, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseGrantResponse, error) { return e.c.Grant(ctx, secs) })
-			if err != nil {
-				return 0, false, err
-			}
-			lease = g.ID
+	if ttlPut != nil {
+		if lease, err = e.ttlLease(ctx, ttlPut.Key, ttlPut.TTL); err != nil {
+			return 0, false, err
 		}
 	}
 	os := make([]clientv3.Op, len(ops))
@@ -272,46 +254,87 @@ func (e *Etcd) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, e
 		// and revoking would delete the key it wrote. Unused, the lease expires by itself.
 		return 0, false, nil // nothing written: no revision to give
 	}
-	if ttlKey != "" {
-		e.mu.Lock()
-		e.leases[ttlKey] = lease
-		e.mu.Unlock()
+	rev := r.Header.GetRevision()
+	if ttlPut != nil {
+		e.register(ttlPut.Key, registration{lease, rev})
 	}
-	return r.Header.GetRevision(), true, nil
+	return rev, true, nil
 }
 
 func (e *Etcd) PutTTL(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	e.mu.Lock()
-	id, ok := e.leases[key]
-	e.mu.Unlock()
-	if ok {
-		if _, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseKeepAliveResponse, error) {
-			return e.c.KeepAliveOnce(ctx, id)
-		}); err == nil {
-			_, err = retry(ctx, func(ctx context.Context) (*clientv3.PutResponse, error) {
-				return e.c.Put(ctx, key, string(value), clientv3.WithLease(id))
-			})
-			return err
-		}
-		// The lease expired: grant a new one.
-	}
-	secs := int64(ttl / time.Second)
-	if secs < 1 {
-		secs = 1
-	}
-	g, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseGrantResponse, error) { return e.c.Grant(ctx, secs) })
+	lease, err := e.ttlLease(ctx, key, ttl)
 	if err != nil {
 		return err
 	}
-	if _, err := retry(ctx, func(ctx context.Context) (*clientv3.PutResponse, error) {
-		return e.c.Put(ctx, key, string(value), clientv3.WithLease(g.ID))
-	}); err != nil {
+	r, err := retry(ctx, func(ctx context.Context) (*clientv3.PutResponse, error) {
+		return e.c.Put(ctx, key, string(value), clientv3.WithLease(lease))
+	})
+	if err != nil {
 		return err
 	}
-	e.mu.Lock()
-	e.leases[key] = g.ID
-	e.mu.Unlock()
+	e.register(key, registration{lease, r.Header.GetRevision()})
 	return nil
+}
+
+// ttlLease returns a lease for a TTL put of key: the registered one, renewed, or a new one.
+func (e *Etcd) ttlLease(ctx context.Context, key string, ttl time.Duration) (clientv3.LeaseID, error) {
+	if reg, ok := e.registered(key); ok {
+		if _, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseKeepAliveResponse, error) {
+			return e.c.KeepAliveOnce(ctx, reg.lease)
+		}); err == nil {
+			return reg.lease, nil
+		}
+		// The lease expired: grant a new one.
+	}
+	secs := max(int64(ttl/time.Second), 1)
+	g, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseGrantResponse, error) { return e.c.Grant(ctx, secs) })
+	if err != nil {
+		return 0, err
+	}
+	return g.ID, nil
+}
+
+func (e *Etcd) registered(key string) (registration, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	reg, ok := e.leases[key]
+	return reg, ok
+}
+
+// register records a committed TTL put. Answers may come out of order: the later commit stays.
+func (e *Etcd) register(key string, reg registration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if reg.rev > e.leases[key].rev {
+		e.leases[key] = reg
+	}
+}
+
+func (e *Etcd) Renew(ctx context.Context, key string, rev int64) error {
+	reg, ok := e.registered(key)
+	if !ok || reg.rev != rev {
+		return ErrLost
+	}
+	// The lease alone proves nothing: it outlives a key that was deleted or put on another lease.
+	got, ok, err := e.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	if ok && got.Rev == rev {
+		_, err := retry(ctx, func(ctx context.Context) (*clientv3.LeaseKeepAliveResponse, error) {
+			return e.c.KeepAliveOnce(ctx, reg.lease)
+		})
+		if !errors.Is(err, rpctypes.ErrLeaseNotFound) {
+			return err
+		}
+	}
+	// The lease is left to expire: revoking it would delete a key still on it.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.leases[key] == reg { // not a newer put's
+		delete(e.leases, key)
+	}
+	return ErrLost
 }
 
 func (e *Etcd) Close() error { return e.c.Close() }

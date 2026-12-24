@@ -480,7 +480,7 @@ serves I/O.
 - **An administrator only requests a move.** `MoveReplica{chunk, from, to}` records
   `moving = (from, to)` on the chunk. It is refused unless `from` holds a replica, `to` does
   not and has no released copy of it left to delete, no move is pending, the chunk has room for one
-  more release (below), and `to` is neither draining nor forgotten. A refusal says why. It changes neither the replica set nor the
+  more release (below), and `to` is neither draining, failed nor forgotten. A refusal says why. It changes neither the replica set nor the
   ISR, and bumps no version.
 - **The request keeps the volume's failure domain** (docs/issues/18). Under `strict`, it is refused
   when `to` shares a domain at the volume's level with a replica that stays (every one but `from`),
@@ -523,6 +523,31 @@ node starts it under a new epoch, only while a move is pending, and ends it once
 reconciles, resyncs and moves by the rules above. If a client attaches meanwhile, the client's target
 finds the move half done, as after any target that died. A held volume is left to its client's target:
 if none runs, its moves wait.
+
+### Moves off a failed node
+
+The metadata service records a state for each data node: active, missing or failed (docs/issues/45,
+[ADR 0024](adr/0024-node-failure-requests-ordinary-moves-by-an-outage-aware-wait.md)). **A state says
+where replicas should be, never which data is good.** No ISR, version, minimum, replica set or fence
+changes because of it, no target is deposed, and no session, read, write or lease looks at it. So a
+node declared failed by mistake costs copies, never a write.
+
+While the policy is on, the rebuild requests, for each replica on a failed node, the move that a drain
+would request, and a maintenance target for a volume that no client holds. Chunks with the fewest in-sync
+members on active nodes go first. The rules above carry the moves out unchanged:
+- **The source may be down.** The resync copies from an ISR member. A source that is down has left
+  the ISR, or leaves it at the drop.
+- **At the ISR minimum,** a running target still moves a chunk off a member that is down: a write that
+  waits for that member is replayed to the joiner, and completes with the drop. A new target cannot begin
+  with fewer ISR members than the minimum on alive nodes: it stays in fencing (§6). So for such a chunk
+  of a volume that is not held, the rebuild asks nothing.
+- **A failed node that comes back** opens its sessions as any node. Outside an ISR it is resynced, inside
+  one it answers again, and its pending moves go on and drop it. It stays failed, so it takes no new
+  replica, until an administrator admits it.
+- **What blocks a move:** no destination, two unconfirmed releases, a held volume whose target's node is
+  down, no node for a maintenance target, the minimum as above, or a pending move whose destination is
+  missing or failed. No move is withdrawn. Other volumes go on, but one that is not held gets no
+  maintenance target while a pending move of its own is of the last two kinds.
 
 ### Replacement
 
@@ -576,7 +601,7 @@ A target that missed the commit of its own drop learns of it from the node that 
 
 A store that is gone never confirms. For a node gone for good, an administrator's `ForgetNode` clears the releases and
 tombstone rows of all its stores, and marks the node: no later move, placement or registration names it
-(docs/issues/13).
+(docs/issues/13). It is refused unless the node is failed and not alive (docs/issues/45).
 
 ## 8. Timing assumptions
 
@@ -669,6 +694,9 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
 7. **Held volumes** (docs/issues/17), against the simulator's own record of who holds the volume: no
    maintenance attach, start or end is applied while a client holds it, and the metadata's word on
    held agrees with that record after every request.
+8. **Node states** (docs/issues/45), in runs of their own on the identity simulator: nodes stop, are cut
+   off, fail and are admitted, among moves off them and maintenance attaches. A failure or an admission
+   leaves every chunk record and epoch as it was, and no move to a failed node is accepted.
 
 Small-budget campaigns use 8 or 16 slots so normal writes, repairs, partitions and restarts
 exercise coarsening. Forged-epoch campaigns alter Write prunes and Settle bounds only during
@@ -733,6 +761,10 @@ on 2026-11-04 (docs/issues/11):
 | Confirm a release without its revisions (§7) | `catches_confirm_without_revision` |
 | Move a chunk to a store that still has to delete its copy (§7) | `catches_move_while_released` |
 | Forget a node's releases without marking the node (§7) | `catches_forget_without_mark` |
+| Take a failed node out of its chunks' ISRs (§7) | `catches_fail_removes_isr` |
+| Record a move to a failed node (§7) | `catches_move_to_failed` |
+| Forget a node that is not failed (§7) | `catches_forget_not_failed` |
+| Forget a node that is alive (§7) | `catches_forget_alive` |
 | Refuse a whole grant for one chunk not assigned to the store (§3) | `catches_refuse_unassigned` |
 | Take a named chunk without a row as fenced (§3) | `catches_fence_without_a_row` |
 | Adopt a `NotHeld` record of another epoch (§3) | `catches_not_held_any_epoch` |

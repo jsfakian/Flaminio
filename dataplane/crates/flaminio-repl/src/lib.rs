@@ -26,6 +26,7 @@ pub mod initialization;
 pub mod maintenance;
 pub mod meta;
 pub mod msg;
+pub mod node_state;
 pub mod release;
 pub mod replacement;
 pub mod replica;

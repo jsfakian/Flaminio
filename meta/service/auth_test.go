@@ -377,6 +377,35 @@ func TestAuthorization(t *testing.T) {
 		_, err = c.ForgetNode(ctx, &metav1.ForgetNodeRequest{Node: "fl-a"})
 		expect(who+" forgets a node", err, codes.PermissionDenied)
 	}
+	// Nor does a node change its own state, or the policy (docs/issues/45, S8).
+	for who, c := range map[string]metav1.MetadataServiceClient{"its data plane": nodeA, "its agent": agentA, "its metadata service": metaA} {
+		for a := range metav1.NodeStateAction_name {
+			_, err = c.SetNodeState(ctx, &metav1.SetNodeStateRequest{Node: "fl-a", Action: metav1.NodeStateAction(a), Reason: "x", ExpectedStateRevision: nodeOf(t, svc, "fl-a").StateRevision})
+			expect(who+" sets its state", err, codes.PermissionDenied)
+		}
+		_, err = c.SetRebuildPolicy(ctx, &metav1.SetRebuildPolicyRequest{WaitSeconds: 1, Enabled: true})
+		expect(who+" sets the policy", err, codes.PermissionDenied)
+	}
+	_, err = agentA.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), StoreGeneration: 1})
+	expect("an agent heartbeats", err, codes.PermissionDenied)
+	failed, err := admin.SetNodeState(ctx, &metav1.SetNodeStateRequest{
+		Node: "fl-b", Action: metav1.NodeStateAction_NODE_STATE_ACTION_FAIL, Reason: "x", ExpectedStateRevision: nodeOf(t, svc, "fl-b").StateRevision,
+	})
+	expect("an administrator fails a node", err, codes.OK)
+	if got := failed.GetNode().GetStateActor(); got != pki.AdminID(td, "ops") {
+		t.Fatalf("actor %q", got)
+	}
+	_, err = nodeB.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-b", StoreUuid: testStoreUUID("fl-b"), StoreGeneration: 1})
+	expect("a failed node heartbeats", err, codes.OK)
+	if n := nodeOf(t, svc, "fl-b"); n.State != metav1.NodeState_NODE_STATE_FAILED || n.StateRevision != failed.Node.StateRevision {
+		t.Fatalf("after its heartbeat: %v", n)
+	}
+	_, err = admin.SetNodeState(ctx, &metav1.SetNodeStateRequest{
+		Node: "fl-b", Action: metav1.NodeStateAction_NODE_STATE_ACTION_ADMIT, Reason: "x", ExpectedStateRevision: failed.Node.StateRevision,
+	})
+	expect("an administrator admits a node", err, codes.OK)
+	_, err = admin.SetRebuildPolicy(ctx, &metav1.SetRebuildPolicyRequest{WaitSeconds: 600})
+	expect("an administrator sets the policy", err, codes.OK)
 	_, err = admin.ForgetNode(ctx, &metav1.ForgetNodeRequest{Node: "nobody"})
 	expect("an administrator forgets a node not registered", err, codes.NotFound)
 	_, err = nodeA.ReplaceReplicaStore(ctx, &metav1.ReplaceReplicaStoreRequest{Volume: "v"})

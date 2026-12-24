@@ -20,6 +20,12 @@
 //	                         registration to them, no release or tombstone of theirs
 //	                         (docs/issues/13); written with the placement gate
 //	placement-gate           value "1"; mod revision is the placement generation (docs/issues/78)
+//	node-state/<id>          a data node's state (JSON); none: active (docs/issues/45). Written with
+//	                         the placement gate into and out of failed
+//	rebuild-policy           the wait before a missing node is failed, and whether the service
+//	                         fails nodes and rebuilds by itself (JSON); none: off
+//	rebuild-clock            the time in which a missing node could have heartbeated (JSON)
+//	rebuild-observer         the instance that keeps the clock; expires if it stops
 //
 // Every update is an optimistic transaction: read, check with the domain rules, then write
 // conditional on the revisions read. A conflict means a concurrent update; the operation is
@@ -92,6 +98,9 @@ type Service struct {
 	recoveryCursors  []sourceCursor
 	recoveryCohort   map[string]rootObservation
 	recoveryPrev     map[string]rootObservation
+
+	rebuildMu   sync.Mutex
+	rebuildStop func()
 
 	grantOnce  sync.Once
 	grantTable *grantTable
@@ -258,9 +267,20 @@ func (s *Service) NodeHeartbeat(ctx context.Context, r *metav1.NodeHeartbeatRequ
 
 func (s *Service) ListNodes(ctx context.Context, _ *metav1.ListNodesRequest) (*metav1.ListNodesResponse, error) {
 	nodes, err := s.nodes(ctx)
-	return &metav1.ListNodesResponse{Nodes: nodes}, errStatus(err)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	p, err := s.readPolicy(ctx)
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	return &metav1.ListNodesResponse{
+		Nodes: nodes, WaitSeconds: p.WaitSeconds, PolicyRevision: uint64(p.rev), Enabled: p.Enabled,
+	}, nil
 }
 
+// nodes reads each node's state before its drain marker: a caller that read the placement gate first
+// and compares it has both as they were.
 func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 	entries, err := s.kv.List(ctx, prefix+"nodes/")
 	if err != nil {
@@ -273,6 +293,14 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 	live := map[string][]byte{}
 	for _, e := range alive {
 		live[strings.TrimPrefix(e.Key, prefix+"alive/")] = e.Value
+	}
+	states, err := s.kv.List(ctx, nodeStatePrefix)
+	if err != nil {
+		return nil, err
+	}
+	stored := map[string]storedState{}
+	for _, e := range states {
+		stored[strings.TrimPrefix(e.Key, nodeStatePrefix)] = stateOf(e, true)
 	}
 	capacities, err := s.kv.List(ctx, capacityPrefix)
 	if err != nil {
@@ -301,9 +329,20 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 		id := strings.TrimPrefix(e.Key, prefix+"nodes/")
 		value, alive := live[id]
 		node := &metav1.Node{Id: id, Address: rec.Address, Labels: rec.Labels, Alive: alive, Draining: draining[id]}
+		st, found := stored[id]
+		if !found {
+			st = stateOf(kv.Entry{}, false)
+		}
 		life, _, ok, err := s.readLifetime(ctx, id)
 		if err != nil {
 			return nil, err
+		}
+		if hasState(rec.Labels, ok) {
+			st.fill(node)
+		} else {
+			// With the revision of a record from before its label, an action on it is refused for what the
+			// node is.
+			node.StateRevision = uint64(st.rev)
 		}
 		report, reported := reportOf(value, life)
 		node.Capacity = capacityPB(ledgers[id], report, reported)
@@ -630,9 +669,15 @@ func logConfirmation(ctx context.Context, volume, node string, pending []string,
 		"volume", volume, "node", node, "pending", pending, "revision", rev)
 }
 
+// actorKey carries the name of the part of the service that calls, for the log. It grants nothing.
+type actorKey struct{}
+
 // callerFields are the caller's identity, address and certificate serial, for the log.
 func callerFields(ctx context.Context) (caller, addr, serial string) {
 	caller = "unauthenticated"
+	if actor, ok := ctx.Value(actorKey{}).(string); ok {
+		caller = actor
+	}
 	if id, ok := callerOf(ctx); ok {
 		caller = id.String()
 	}
@@ -819,12 +864,12 @@ func (s *Service) ListVolumes(ctx context.Context, _ *metav1.ListVolumesRequest)
 // change of the target's fails its compare and is tried again. Comparing the header fences the
 // move off a volume being deleted (docs/issues/8): a deletion marks the header first, so the
 // move then finds the volume gone (NotFound). An attach meanwhile makes the move read again.
-// A currently draining destination is refused before any CheckMove no-op. A strict volume's failure
+// A failed or currently draining destination is refused before any CheckMove no-op. A strict volume's failure
 // domain may refuse the destination too (docs/issues/18): this is the only check of it, as
 // ChangeIsr carries out recorded moves only.
 func (s *Service) MoveReplica(ctx context.Context, r *metav1.MoveReplicaRequest) (*metav1.MoveReplicaResponse, error) {
 	if _, _, err := s.requireActive(ctx); err != nil {
 		return nil, err
 	}
-	return s.moveIdentityReplica(ctx, r)
+	return s.moveIdentityReplica(ctx, r, nil)
 }

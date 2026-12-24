@@ -573,6 +573,28 @@ func TestDrainAndReleasedCopies(t *testing.T) {
 	}
 }
 
+// A chunk left with releasing nodes once another was refused waits, is asked again at each step, and
+// its message names the releasing nodes only.
+func TestDrainRefusedThenReleasing(t *testing.T) {
+	requests := 0
+	c, _, store := client(t, onMove(func(*metav1.MoveReplicaRequest) error {
+		requests++
+		return status.Error(codes.ResourceExhausted, "node c has no room")
+	}))
+	addNode(t, c, "a", nil)
+	addNode(t, c, "b", nil)
+	createOn(t, c, store, "v", "node", "strict", 1, "a", "b")
+	addNode(t, c, "c", nil)
+	addNode(t, c, "d", nil)
+	release(t, store, "v", 0, storeOf("d"))
+	for i := range 2 {
+		p := step(t, c, "b")
+		if want := "volume v: chunk 0: only nodes releasing it are left (d)"; requests != i+1 || p.Blocked != 0 || p.Refused != 0 || !slices.Equal(p.Held, []string{want}) {
+			t.Fatalf("%d requests, step: %+v", requests, p)
+		}
+	}
+}
+
 // A copy on an earlier store of a node does not keep the chunk off its present store.
 func TestDrainToANodeReleasingFromAnotherStore(t *testing.T) {
 	c, _, store := client(t)

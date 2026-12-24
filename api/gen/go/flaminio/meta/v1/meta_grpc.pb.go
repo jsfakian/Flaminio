@@ -43,6 +43,8 @@ const (
 	MetadataService_ListReleases_FullMethodName            = "/flaminio.meta.v1.MetadataService/ListReleases"
 	MetadataService_ConfirmRelease_FullMethodName          = "/flaminio.meta.v1.MetadataService/ConfirmRelease"
 	MetadataService_ForgetNode_FullMethodName              = "/flaminio.meta.v1.MetadataService/ForgetNode"
+	MetadataService_SetNodeState_FullMethodName            = "/flaminio.meta.v1.MetadataService/SetNodeState"
+	MetadataService_SetRebuildPolicy_FullMethodName        = "/flaminio.meta.v1.MetadataService/SetRebuildPolicy"
 	MetadataService_InitCapacity_FullMethodName            = "/flaminio.meta.v1.MetadataService/InitCapacity"
 	MetadataService_Attach_FullMethodName                  = "/flaminio.meta.v1.MetadataService/Attach"
 	MetadataService_PrepareVolumeUse_FullMethodName        = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
@@ -131,6 +133,13 @@ type MetadataServiceClient interface {
 	// tombstone that names them), then takes its stores out of every release, fence-holder list and
 	// tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
 	ForgetNode(ctx context.Context, in *ForgetNodeRequest, opts ...grpc.CallOption) (*ForgetNodeResponse, error)
+	// Declares a node failed, admits a failed one again, or forgets a failed one. A stale
+	// expected_state_revision is refused with ABORTED. Caller: an administrator.
+	SetNodeState(ctx context.Context, in *SetNodeStateRequest, opts ...grpc.CallOption) (*SetNodeStateResponse, error)
+	// Sets how long a node may be missing before it is failed, and whether the service fails nodes
+	// and rebuilds their replicas by itself. A stale expected_revision is refused with ABORTED.
+	// Caller: an administrator.
+	SetRebuildPolicy(ctx context.Context, in *SetRebuildPolicyRequest, opts ...grpc.CallOption) (*SetRebuildPolicyResponse, error)
 	// Computes nodes' capacity ledgers from the metadata's records (docs/issues/72, S6): for a cluster
 	// older than the ledger, and after an older metadata instance ran. Caller: an administrator.
 	InitCapacity(ctx context.Context, in *InitCapacityRequest, opts ...grpc.CallOption) (*InitCapacityResponse, error)
@@ -389,6 +398,26 @@ func (c *metadataServiceClient) ForgetNode(ctx context.Context, in *ForgetNodeRe
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ForgetNodeResponse)
 	err := c.cc.Invoke(ctx, MetadataService_ForgetNode_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) SetNodeState(ctx context.Context, in *SetNodeStateRequest, opts ...grpc.CallOption) (*SetNodeStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetNodeStateResponse)
+	err := c.cc.Invoke(ctx, MetadataService_SetNodeState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) SetRebuildPolicy(ctx context.Context, in *SetRebuildPolicyRequest, opts ...grpc.CallOption) (*SetRebuildPolicyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetRebuildPolicyResponse)
+	err := c.cc.Invoke(ctx, MetadataService_SetRebuildPolicy_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -760,6 +789,13 @@ type MetadataServiceServer interface {
 	// tombstone that names them), then takes its stores out of every release, fence-holder list and
 	// tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
 	ForgetNode(context.Context, *ForgetNodeRequest) (*ForgetNodeResponse, error)
+	// Declares a node failed, admits a failed one again, or forgets a failed one. A stale
+	// expected_state_revision is refused with ABORTED. Caller: an administrator.
+	SetNodeState(context.Context, *SetNodeStateRequest) (*SetNodeStateResponse, error)
+	// Sets how long a node may be missing before it is failed, and whether the service fails nodes
+	// and rebuilds their replicas by itself. A stale expected_revision is refused with ABORTED.
+	// Caller: an administrator.
+	SetRebuildPolicy(context.Context, *SetRebuildPolicyRequest) (*SetRebuildPolicyResponse, error)
 	// Computes nodes' capacity ledgers from the metadata's records (docs/issues/72, S6): for a cluster
 	// older than the ledger, and after an older metadata instance ran. Caller: an administrator.
 	InitCapacity(context.Context, *InitCapacityRequest) (*InitCapacityResponse, error)
@@ -918,6 +954,12 @@ func (UnimplementedMetadataServiceServer) ConfirmRelease(context.Context, *Confi
 }
 func (UnimplementedMetadataServiceServer) ForgetNode(context.Context, *ForgetNodeRequest) (*ForgetNodeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForgetNode not implemented")
+}
+func (UnimplementedMetadataServiceServer) SetNodeState(context.Context, *SetNodeStateRequest) (*SetNodeStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetNodeState not implemented")
+}
+func (UnimplementedMetadataServiceServer) SetRebuildPolicy(context.Context, *SetRebuildPolicyRequest) (*SetRebuildPolicyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetRebuildPolicy not implemented")
 }
 func (UnimplementedMetadataServiceServer) InitCapacity(context.Context, *InitCapacityRequest) (*InitCapacityResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method InitCapacity not implemented")
@@ -1299,6 +1341,42 @@ func _MetadataService_ForgetNode_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MetadataServiceServer).ForgetNode(ctx, req.(*ForgetNodeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_SetNodeState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetNodeStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).SetNodeState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_SetNodeState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).SetNodeState(ctx, req.(*SetNodeStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_SetRebuildPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetRebuildPolicyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).SetRebuildPolicy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_SetRebuildPolicy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).SetRebuildPolicy(ctx, req.(*SetRebuildPolicyRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1927,6 +2005,14 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForgetNode",
 			Handler:    _MetadataService_ForgetNode_Handler,
+		},
+		{
+			MethodName: "SetNodeState",
+			Handler:    _MetadataService_SetNodeState_Handler,
+		},
+		{
+			MethodName: "SetRebuildPolicy",
+			Handler:    _MetadataService_SetRebuildPolicy_Handler,
 		},
 		{
 			MethodName: "InitCapacity",

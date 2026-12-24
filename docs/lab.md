@@ -472,6 +472,7 @@ make drain-test                   # drain fl-b into fl-c under a verified write 
 make domain-drain-test            # drains and a volume's failure domain; no other volume may exist
 make drain-unattached             # drains of volumes that no client holds; no other volume may exist
 make capacity-check               # the capacity ledgers of fl-a and fl-b; volumes of its own, no data
+make rebuild-test                 # the replicas of a failed fl-b are replaced; no other volume may exist
 ```
 
 **fl-c** is a data VM on rhythm, beside fl-a and fl-w: 4 vCPU, 8 GiB, a 100 GiB data disk. It
@@ -725,6 +726,131 @@ there from fl-b; with both deleted, the ledgers are as before. It refuses, with 
 waits or fl-a or fl-b is draining. It writes no data and formats nothing; after a failure it names its volumes that are left,
 `cap-…`.
 
+#### Node states and the automatic rebuild (#45)
+
+Every data node has a state. `flaminio-meta nodes` shows it, with since when, why and by whom (`state`,
+`stateSinceUnixMs`, `stateReason`, `stateActor`):
+
+| State | Meaning | It ends |
+|---|---|---|
+| active | it heartbeats, or never has yet | |
+| missing | its heartbeat lapsed (10 s) | active at its next heartbeat; failed after the wait, if the policy is on |
+| failed | missing for longer than the wait, or declared by an administrator; it takes no new replica | only when an administrator admits it, even if it is back |
+
+Witnesses have none: nodes with the label and without a store. A witness is registered with its label
+before its first heartbeat: the label is refused on a node that has a store or a state. A state says
+where replicas should be, never which data is good: a failed node that runs still serves the replicas it
+has ([protocol](replication-protocol.md#moves-off-a-failed-node) §7).
+While the policy is on, the metadata service requests a move of each replica off every failed node, and a
+maintenance target for the volumes that no client holds, as a drain would.
+
+```bash
+metactl nodes                             # the states, and the policy (waitSeconds; "enabled" only if it is on)
+metactl rebuild-policy 600 on             # fail a node missing for 600 s, and rebuild; 1 to 86400 s, off by default
+metactl fail-node NODE REASON             # at once; the node may be running
+metactl admit-node NODE REASON            # a failed node takes replicas again; it is missing first if it is not alive
+metactl rebuild-status [NODE]             # what is left on the failed nodes, and what blocks it
+metactl forget NODE REASON                # a failed node gone for good: see "A node gone for good"
+```
+
+`metactl` stands for `flaminio-meta` with the administrator's connection flags. The reason is one
+argument of printable text, at most 256 bytes, and may not be empty. Every identity can read it. A
+command that is refused because the state or the policy changed meanwhile, or that fails otherwise: look
+at the state first, then repeat it if it is still needed. The service logs who asked for what, also if
+the store did not confirm the change.
+
+- **Turn the policy on only once every metadata instance is new** (`rebuild-policy … on`). An older one
+  knows no states, and may place replicas on a failed node. Nothing checks this.
+- **With the policy off,** no node is failed by the wait, and nothing is requested. `fail-node`,
+  `admit-node` and `forget` still work, a failed node still takes no new replica, and moves requested
+  before go on. Turning it off, or admitting the node, also stops a pass that is running.
+- **The wait** counts only time in which the service sees other nodes' heartbeats. So an outage of the
+  service or of etcd fails no node: at most 6 s of each count.
+- **Where RF equals the number of data nodes,** as on a 2-node edge site, a failed node's chunks have no
+  destination, and every creation of that RF is refused until the node is admitted, even if it is back.
+  Keep the policy off there, or the wait long.
+
+**`rebuild-status`** prints, for each failed node, whether it is `reprotected` (no chunk names it any
+more), the replicas left by the number of in-sync copies on active nodes (`lost_by_redundancy`), the moves
+pending off it and to it, and the blocked chunks by reason. A volume being created is not counted, in
+`reprotected` either, until it exists. It fails for a node that is not failed. It reads the records
+only: a request that the service refused is in the log of the metadata instance that made it. A volume in
+`unavailable_volumes` could not be read, and no node counts as re-protected meanwhile. The reasons:
+
+| Reason | What to do |
+|---|---|
+| `no_destination` | no active node may take the replica: add or admit one, or make room; the detail says why |
+| `releases` | copies of the chunk wait to be deleted: start the nodes that hold them |
+| `no_target` | a client holds the volume, and its node is down: start the node, or fail the volume over |
+| `no_maintenance_node` | no client holds the volume, and no node can run its maintenance target |
+| `isr_minimum` | fewer of the chunk's in-sync copies than its minimum are on nodes that are alive: start one of the others |
+| `destination_lost` | a move goes to a node that is missing or failed (the detail says which). Missing: start it. Failed: start it, then `admit-node` it, since it stays failed. If it is gone for good, see below |
+
+**A failed node that comes back** stays failed. Its moves go on, and it deletes its copies. Admit it once
+it may take replicas again. **It may come back with a new disk:** the metadata service knows each store by
+its identity (#90), so a node on a formatted disk is a new store. It never passes for the old one, and
+what is still placed on the node is copied in full. Before you format the disk:
+- check that `rebuild-status` counts no replica of redundancy 0: no active node has an in-sync copy of
+  that chunk, and the disk may hold the only one. It must name no volume in `unavailable_volumes` either:
+  the counts leave those out;
+- see "Formatting a node's store", below: nobody confirms the deletion of the old store's copies. A move
+  and a replacement of one chunk can then wait for each other
+  ([#134](https://github.com/jsfakian/Flaminio/issues/134)).
+
+**A move whose destination is gone for good** never ends: no command withdraws it, and forgetting the
+destination does not either. If no client holds the volume, it gets no maintenance target, and its other
+chunks keep their reduced redundancy too. Until a command exists ([follow-ups](followups.md) §20), either
+attach the volume, so that its client's target carries out the other moves; or run `metactl maintain VOLUME
+NODE`, and once the other moves are done, end that target on NODE as root (`maintenance end VOLUME`, as
+above). The one chunk stays as it is.
+
+**etcd needs periodic compaction** (`--auto-compaction-mode`, `--auto-compaction-retention`): heartbeats
+write a revision for each node every 3 s, and the rebuild at most one every 5 s while a node is missing.
+The lab's `scripts/guest/etcd.sh` sets none ([follow-ups](followups.md) §20).
+
+**A record that cannot be read** is logged once (`rebuild observer`, with `about`) and never overwritten:
+- **The clock** (`about=clock`): no node becomes missing or fails by the wait, until it is repaired. Delete the
+  etcd key `/flaminio/v1/rebuild-clock`, then `/flaminio/v1/rebuild-observer`: the next owner starts a clock at
+  zero. A node that is missing already then waits longer, by all the time the old clock had counted: use
+  `fail-node` for it.
+- **The ownership** (`about=ownership`): no instance runs the rebuild. Delete `/flaminio/v1/rebuild-observer`.
+- **A node's state** (`nodes` shows none, with the reason): the node takes no new replica. `fail-node`, then
+  `admit-node`.
+
+**`make rebuild-test`** checks it on fl-a, fl-b and fl-c. **It has not run: the run is owed, and no result
+exists.** The lab's VMs cannot run the data plane since #83: there it refuses with that reason, before it
+changes anything. On two volumes of its own (16 GiB in 64 chunks, RF 2, minimum 1, on fl-a and fl-b), one
+attached on fl-a, the other written and then detached:
+1. the policy is set to 5 s, on;
+2. fl-b's data plane is stopped under verified writes. fl-b fails by itself, and within 600 s no chunk
+   names it, and both volumes are in sync on fl-a and fl-c. No write fails;
+3. fl-b's data plane starts. fl-b stays failed, and deletes its copies within 60 s. Admitted, it takes
+   the replicas of an RF 3 volume, which is then deleted;
+4. fl-c is drained, which moves the replicas back to fl-b. fl-b is declared failed while it runs, under
+   verified writes, with the same result as in 2, and is admitted again;
+5. with the policy off, so that no node fails, fl-c alone and then fl-a alone, the other data planes
+   stopped, serves every byte of both volumes.
+
+For steps 2 and 4 it logs two figures. The time is from the first look that finds fl-b failed (one every
+second) to the first that finds it re-protected (one every 2 s). The bytes are all that fl-c received on the
+overlay from just before fl-b is stopped or declared failed: the copies, the load's own writes, and in step 2
+what came before fl-b failed, when fl-c had no replica yet. It does not measure the link.
+
+It refuses, with nothing changed:
+- if any volume exists, or the store identity mode is not `ACTIVE`;
+- unless every data node is active and alive: with a wait of 5 s, a missing one would fail at once. A node
+  that was forgotten but is still registered counts too;
+- if a data node other than the three takes replicas (drain it), or one of the three is draining;
+- if a metadata instance shows no states.
+
+Run it alone: any data node that lapses meanwhile is failed after 5 s. It formats no disk. However it
+ends, it tries twice to set the policy back, start the data planes that are stopped (with the settings
+that `make node-up` would use), admit the nodes that failed through it, undrain fl-c, and delete its
+volumes, `rebuild-…`, and only those. It leaves alone a policy that somebody else set meanwhile, and a node
+that somebody else declared failed. What it cannot undo it names, with the command, on the terminal and in
+`.lab/rebuild/<run>/restore.log`. **Look there after a failure: a node that is left failed takes no
+replica.**
+
 #### Upgrading, and going back (docs/issues/17)
 
 *Upgrading*, each step once the whole of the one before is done:
@@ -750,7 +876,8 @@ until the newer version is back.
 
 *Going back*, the other way round, and not at all once a node was forgotten
 ([A node gone for good](#deleting-volumes-and-the-copies-they-leave)):
-1. stop the drains, and start none;
+1. stop the drains, and start none. Turn the [rebuild](#node-states-and-the-automatic-rebuild-45) off, and
+   drain the nodes that stay failed: an older metadata instance ignores the states, and would place replicas there;
 2. the CSI driver and `lab.sh`, which unhold, and the data planes;
 3. the metadata service, last, and **only once no volume is marked** not held or under maintenance: an older
    one cannot read a marked volume (`DataLoss`), so it could not attach, though nothing is lost. This lists the
@@ -818,11 +945,18 @@ bash -c 'source scripts/lab.sh help >/dev/null; run_on_vm fl-c "$SCRIPTS/guest/n
 ```
 
 **A node gone for good** never confirms, so the ids of volumes deleted with a copy on it stay taken, and chunks
-released from it may not move. An administrator then forgets it (docs/issues/13):
+released from it may not move. An administrator then forgets it (docs/issues/13, docs/issues/45):
 
 ```bash
-flaminio-meta forget NODE                 # there is no way back
+flaminio-meta fail-node NODE REASON       # unless it is failed already
+flaminio-meta forget NODE REASON          # there is no way back
 ```
+
+- *Only a failed node that is not alive:* any other is refused. A run that stopped halfway can be repeated
+  whatever the state.
+- *Only on evidence from outside the cluster* that this machine will not return: it is powered off, or its
+  disk is destroyed. **Failed is no such evidence:** a node that is only cut off from the metadata service
+  fails in the same way, and may still be running.
 
 - *Only once every metadata instance runs the version that has `forget`,* and with no rollback to an older one
   afterwards: an older instance ignores the mark, so it would let the node register, be undrained and be given
@@ -831,7 +965,13 @@ flaminio-meta forget NODE                 # there is no way back
 - *For good:* the id is never used again, and nothing is placed on it or moved to it. Its releases and tombstones are
   cleared.
 - *Rerun it* after an error, and while its answer names volumes in `pending`: those were being created.
-- Its replicas stay in the records until `flaminio-meta drain NODE` moves them.
+- Its replicas stay in the records until the [rebuild](#node-states-and-the-automatic-rebuild-45) or
+  `flaminio-meta drain NODE` moves them, and forgetting stops neither. Best wait with
+  `forget` until `rebuild-status NODE` says `reprotected`. Do not wait if what is left cannot end: a move
+  to this node, to another that is gone for good, a replacement of this node's store, or a volume in
+  `unavailable_volumes` that nothing will repair.
+- It is never admitted again.
+- A witness has no state, so it cannot be forgotten. It holds no copy, so nothing waits for it.
 - A move already going to it is not cancelled, and cannot finish.
 - *If the machine does return,* reformat its disk first, then let it register under a new id: its old copies are
   still on the disk.
@@ -868,7 +1008,7 @@ places, and later the volumes' ids, would stay taken, and only `forget` would fr
 
    Both ask for the store that the node has now, and `releases` fails if none is known: stop there then. A
    `releasedRefs` entry of the node with another `deviceUuid` (`metactl get`) waits for a store that is gone already:
-   waiting does not help, and formatting again harms nothing. Only `forget` clears it, which retires the node's id.
+   waiting does not help, and formatting again harms nothing. Only `forget` clears it, which needs the node failed and stopped, and retires its id.
    Deleting its volume does not: the volume's id then stays taken. The same holds for a node whose disk is lost before
    this step;
 3. stop the node, start it with `FORMAT=1`, then `metactl undrain NODE`.
@@ -1368,6 +1508,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
 | `make capacity-check` | lab | not run yet; refused on the lab VMs (#83) | [the capacity ledgers](#capacity-72) follow creates, a move and deletions exactly, and stop them at the watermarks |
+| `make rebuild-test` | lab | not run yet; refused on the lab VMs (#83) | [the replicas of a failed node are replaced](#node-states-and-the-automatic-rebuild-45) with no command, after a stop and after a declaration, under verified writes; each node alone then serves every byte (needs `make data-node-up` and no volume) |
 | `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |
 | `scripts/checks/releases.sh` | lab | not run yet; refused on the lab VMs (#83) | [the copies that moves and deletions leave](#copies-that-moves-and-deletions-leave-13) are deleted, and a volume created again reads zeros |
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |

@@ -125,6 +125,7 @@ when it is not the default one (on centaur, `~/.ssh/id_rsa_mac`):
 | `scripts/checks/resync.sh` | follow-ups §3: a 16 GiB volume with 4 GiB written moved from fl-a to fl-b, fails above 4.5 GiB moved, or if fl-a keeps a copy (#13; this last check has not run yet) |
 | `scripts/checks/dirty-resync.sh` | [#44](lab.md#dirty-region-resync-44): what a resync moves after a node's absence, with the same target and with a replaced one; not run yet, and refused on the lab VMs (#83) |
 | `scripts/checks/releases.sh` | [#13](lab.md#copies-that-moves-and-deletions-leave-13): the copies that moves and a deletion leave are deleted, and a volume created again reads zeros; not run yet, and refused on the lab VMs (#83) |
+| `make rebuild-test` | [#45](lab.md#node-states-and-the-automatic-rebuild-45): the replicas of a failed node are replaced under verified writes; not run yet, and refused on the lab VMs (#83) |
 | `scripts/checks/pvc-loop.sh` | follow-ups §8: 100 PVC create/use/delete cycles, fails unless the stores end where they started |
 | `make node-fault`, `make partition-test`, `make chaos` | fault injection |
 | `scripts/lab.sh csi test` | the CSI driver on the lab's Kubernetes |

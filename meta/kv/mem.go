@@ -16,12 +16,18 @@ type Mem struct {
 	rev     int64
 	data    map[string]Entry
 	keys    []string // sorted index for ScanKeys; seek O(log N)
-	expires map[string]time.Time
+	expires map[string]expiry
 	now     func() time.Time
 
 	snapMu    sync.Mutex
 	snapshots map[string]*memSnapshot
 	snapBytes int
+}
+
+// expiry is when a TTL key disappears, and the TTL it was written with.
+type expiry struct {
+	at  time.Time
+	ttl time.Duration
 }
 
 // NewMem returns an empty in-memory KV. now is the clock for TTL keys (nil: time.Now). Its
@@ -34,7 +40,7 @@ func NewMem(now func() time.Time) *Mem {
 	return &Mem{
 		rev:     max(now().UnixMicro(), 0),
 		data:    map[string]Entry{},
-		expires: map[string]time.Time{},
+		expires: map[string]expiry{},
 		now:     now,
 	}
 }
@@ -42,14 +48,14 @@ func NewMem(now func() time.Time) *Mem {
 func (m *Mem) expireAll() {
 	t := m.now()
 	for k, e := range m.expires {
-		if !t.Before(e) {
+		if !t.Before(e.at) {
 			m.removeKey(k)
 		}
 	}
 }
 
 func (m *Mem) expireOne(key string) {
-	if exp, ok := m.expires[key]; ok && !m.now().Before(exp) {
+	if exp, ok := m.expires[key]; ok && !m.now().Before(exp.at) {
 		m.removeKey(key)
 	}
 }
@@ -214,8 +220,8 @@ func (m *Mem) Txn(ctx context.Context, cmps []Cmp, ops []Op) (bool, error) {
 }
 
 func (m *Mem) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, error) {
-	if len(cmps) > MaxTxnOps || len(ops) > MaxTxnOps {
-		return 0, false, fmt.Errorf("transaction too large: %d compares, %d ops", len(cmps), len(ops))
+	if _, err := checkTxn(cmps, ops); err != nil {
+		return 0, false, err
 	}
 	if err := charge(ctx); err != nil {
 		return 0, false, err
@@ -236,7 +242,7 @@ func (m *Mem) TxnRev(ctx context.Context, cmps []Cmp, ops []Op) (int64, bool, er
 		} else {
 			m.putKey(o.Key, o.Value, m.rev)
 			if o.TTL > 0 {
-				m.expires[o.Key] = m.now().Add(o.TTL)
+				m.expires[o.Key] = expiry{m.now().Add(o.TTL), o.TTL}
 			}
 		}
 	}
@@ -251,7 +257,23 @@ func (m *Mem) PutTTL(ctx context.Context, key string, value []byte, ttl time.Dur
 	defer m.mu.Unlock()
 	m.rev++
 	m.putKey(key, value, m.rev)
-	m.expires[key] = m.now().Add(ttl)
+	m.expires[key] = expiry{m.now().Add(ttl), ttl}
+	return nil
+}
+
+func (m *Mem) Renew(ctx context.Context, key string, rev int64) error {
+	if err := charge(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.expireOne(key)
+	exp, ok := m.expires[key]
+	if !ok || m.data[key].Rev != rev {
+		return ErrLost
+	}
+	exp.at = m.now().Add(exp.ttl)
+	m.expires[key] = exp
 	return nil
 }
 

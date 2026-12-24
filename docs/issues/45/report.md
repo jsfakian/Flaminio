@@ -305,3 +305,94 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the units of [units.md](units.md); what differs from the design is in decisions.md, "Settled before implementation".
+
+### Review round 1 — b5f349fc
+
+Reviewers: code-reviewer (metadata service, store, clock), code-reviewer (rebuild, drain, Rust, scripts, docs), security-reviewer.
+
+- **R1-S1, Medium:** a node leaves the states by registering itself as a witness. Fixed: the label is refused on a node with a store or a state.
+- **R1-S2, Medium:** the policy off, or an admit, does not stop a running step. Fixed: each request compares the policy, a move its source's state too.
+- **R1-S3, Low:** a node that registers in a loop delays others' transitions. The observer tries again; the rest is a follow-up.
+- **R1-S4, Low:** the forgotten mark can commit without an audit line. Fixed.
+- **R1-S5, Nit:** control characters in a reason. Fixed.
+- **R1-A1, Medium:** an admitted node that is not alive can fail at once. Fixed: it waits from the owner's first sight of it.
+- **R1-A2, Medium:** four compares of the observer without a test. Tests added.
+- **R1-A3, Low:** the liveness check before a transition without a test. Tests added.
+- **R1-A4, Low:** a long step holds up the observation and the clock. Fixed: a goroutine of its own.
+- **R1-A5, Low:** a failing clock write is not reported. Fixed.
+- **R1-A6, Nit:** the observer's record is not decoded strictly. Fixed.
+- **R1-B1, Medium:** the guide's advice for `destination_lost` does not help with a failed destination. Fixed.
+- **R1-B2, Low:** one volume's attach error ends the pass. Fixed.
+- **R1-B3, Low:** no back-off when the pick after a refusal is a releasing node. Fixed.
+- **R1-B4, Low:** two new refusals without an injected bug. Three added.
+- **R1-B5, R1-B6, Nits:** a sentence on volumes being created; the check's measurement starts earlier. Fixed.
+
+### Review round 2 — 2397ab8f
+
+Reviewers: code-reviewer, security-reviewer, on the fixes of round 1 (b5f349fc..2397ab8f). All of round 1 is fixed.
+
+- **R2-S1, Low:** a node labelled a witness before the identity mode was ACTIVE never gets a state. Fixed: a node with a store has one.
+- **R2-S2, Low:** a policy change whose commit is not confirmed is not logged. Fixed.
+- **R2-C1, Low:** every attach lists all nodes first. Fixed: it reads and compares the state of the volume's failed nodes only, which
+  also closes the window left by round 1.
+- **R2-C2, R2-C3, Nits:** two comments. Fixed.
+
+### Review round 3 — b5fa8216
+
+Reviewers: code-reviewer, security-reviewer, on the fixes of round 2 (2397ab8f..b5fa8216). All of round 2 is fixed.
+
+- **R3-C1, Low (R3-S1, Nit):** a fail or admit whose commit is not confirmed is not logged. Fixed, as for the policy.
+- **R3-C2, Nit:** a paragraph of the guide not wrapped. Fixed.
+
+### Review round 4 — 8b0af3ea
+
+Reviewer: code-reviewer, on the fix of round 3 (b5fa8216..8b0af3ea).
+
+- **R4I-C1, Low:** an administrator's write that committed is refused, and not logged, if the store (`meta/kv`) sent it twice. Fixed for the
+  states, the policy and the forgotten mark (decisions.md, item 31).
+- **R4I-C2, Nit:** a heartbeat's transition that is not confirmed is not logged. Fixed.
+- **R4I-C3, Nit:** the observer's warning can repeat each pass. Accepted (item 31).
+
+### Conformance — 8b0af3ea: PASS
+
+Every rule S1 to S20, the invariant, the contracts, the ADR and the test list. Owed: `make rebuild-test`. Its notes: the log line of R4I-C2, two
+sentences of the guide and the link's rate (item 32), all settled.
+
+### Review round 5 — 4c041612
+
+Reviewer: code-reviewer, on the fixes of round 4 (8b0af3ea..4c041612).
+
+- **R5-C1, Medium:** the guide let a node be forgotten only once `reprotected`, which one that a move goes to never is. Fixed.
+- **R5-C2, Low:** forget could take another run's mark for the drain marker's revision, and name volumes as pending without need. Fixed.
+- **R5-C3, Low:** a heartbeat's transition that the store sent twice is not logged. Fixed.
+- **R5-C4, R5-C5, Nits:** a compare of the check without a test; `meta/kv`, not etcd's client, sends again. Fixed.
+
+### Review round 6 — 5c1e9f17
+
+Reviewer: code-reviewer, on the fixes of round 5 (4c041612..5c1e9f17).
+
+- **R6-C1, Medium:** the guide's rule still could not be met by a node that died while it received a copy: that copy counted as lost. Changed in the
+  report, and taken back in round 7.
+- **R6-C2, Low:** the drain marker's revision could still be an old one if the node was draining before. Fixed: it is always read again.
+
+### Review round 7 — a3d4f649
+
+Reviewer: code-reviewer, on the fixes of round 6 (5c1e9f17..a3d4f649).
+
+- **R7-C1, High; R7-C2, Medium:** the report, changed in round 6, hid a copy that may be the only one in sync, and one with a pending replacement of
+  its store. The check before formatting a disk relies on that count. The report is as it was in round 5.
+- **R7-C3, Low:** the guide's rule for forgetting could still not be met in two cases. It is advice again, as it was up to round 3, and says when
+  not to wait (decisions.md, item 33).
+
+### Review round 8 — 5efd63bc
+
+Reviewer: code-reviewer, on the fixes of round 7 (a3d4f649..5efd63bc). No finding in the code.
+
+- **R8-C1, Low:** the guide's check before formatting a disk did not mention the volumes that the counts leave out. Fixed as proposed.
+- **R8-N1, Nit:** nor did its advice on when not to wait. Fixed as proposed.
+
+Both are sentences of `docs/lab.md` only, so no further round was run. **The review loop is clear.**

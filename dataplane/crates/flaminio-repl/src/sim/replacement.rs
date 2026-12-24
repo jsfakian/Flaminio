@@ -11,9 +11,15 @@
 //!
 //! During **chaos**, stores are lost (the node comes back with an empty one), nodes restart,
 //! connections break, targets are deposed, moves are requested, and metadata answers are late or
-//! lost. A loss never takes a chunk's last good copy. Then the run settles, and checks:
+//! lost. A loss never takes a chunk's last good copy. In runs with node states ([`run_states`],
+//! docs/issues/45), nodes also stop or are cut off for some seconds, are recorded missing and failed,
+//! are declared failed and admitted at any moment, moves are asked off failed nodes, and
+//! maintenance targets take the volume. Then the run settles, and checks:
 //! - linearizability per block, final reads included;
 //! - no copy is deleted while the metadata service names it;
+//! - a node's state changes no epoch and no chunk's record;
+//! - no move is recorded to a node that is failed then, and no node is marked forgotten that is
+//!   alive or not failed then;
 //! - a record that a target adopted from a replica's answer was committed;
 //! - full, equal replicas on current stores, no move left, and no copy nobody names, for every
 //!   chunk but one left in a state that only an administrator can repair ([`World::stuck`]).
@@ -23,16 +29,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::check::{CKind, COp, check_register};
 use super::{Data, MS, Rng, SEC};
 use crate::extent::Extent;
-use crate::meta::{Hold, MetaReply, MetaRequest, VolumeMeta};
+use crate::meta::{Hold, MetaReply, MetaRequest, Transition, VolumeMeta};
 use crate::meta::{IdentityBugs, IdentityMetadata, InitialResult, MAX_RELEASED, ReplaceRequest};
 use crate::msg::{ChunkRecord, FromReplica, HelloIdentity, Request, Response, ToReplica};
+use crate::node_state::{NodeState, NodeTransition};
 use crate::release::{Here, Listed, may_delete};
 use crate::replacement::{self, Change, Membership, Proposal, Row, Step};
 use crate::replica::{self, Action, Bootstrap, BootstrapAction, GrantPage, Replica};
 use crate::target::{self, Op, OpResult, Output, Target};
 use crate::types::{
-    Block, BootstrapId, ChunkIdx, Epoch, NodeId, Profile, ReplicaRef, Role, StoreGeneration,
-    StoreId, Time, Timing, Value, VolumeId,
+    Block, BootstrapId, ChunkIdx, Epoch, NodeId, OperationId, Profile, ReplicaRef, Role,
+    StoreGeneration, StoreId, Time, Timing, Value, VolumeId,
 };
 
 const VOL: VolumeId = 1;
@@ -41,6 +48,9 @@ const BLOCKS: Block = 6;
 const RF: usize = 3;
 const CHAOS: Time = 20 * SEC;
 const SETTLE: Time = 20 * SEC;
+/// How long a node's liveness lasts after a heartbeat, and the wait before a missing one fails.
+const ALIVE: Time = 1_500 * MS;
+const WAIT: Time = SEC;
 /// Client operations per block during chaos: the checker's limit, less the final read.
 const MAX_BLOCK_OPS: usize = super::check::MAX_OPS - 8;
 
@@ -108,6 +118,8 @@ impl Node {
 struct Runtime {
     node: NodeId,
     epoch: Epoch,
+    /// No client submits to it.
+    maintenance: bool,
     sm: Target<Data>,
     members: Membership,
     /// The stores of the last node list.
@@ -247,6 +259,14 @@ enum Ev {
         node: NodeId,
         inc: u64,
     },
+    /// In runs with node states: every node that can heartbeats, and the observer's pass.
+    Heartbeats,
+    /// A node stops or is cut off, an administrator acts, or maintenance is asked.
+    States,
+    /// A node that stopped or was cut off is back.
+    Heal {
+        node: NodeId,
+    },
 }
 
 /// What a run went through, so that tests can tell it covered enough.
@@ -270,6 +290,29 @@ pub struct Report {
     pub refuted: u32,
     /// Lost stores that came back.
     pub back: u32,
+    /// Nodes declared failed while alive, cut off and stopped, and those failed by the wait.
+    pub failed_alive: u32,
+    pub failed_apart: u32,
+    pub failed_down: u32,
+    pub timeouts: u32,
+    pub admitted: u32,
+    /// Moves that ended with their source failed, and those requested to a failed node.
+    pub moved_off: u32,
+    pub refused_moves: u32,
+    /// Requests to forget a node that is alive or not failed.
+    pub refused_forgets: u32,
+    pub maintenance: u32,
+}
+
+/// What a run with node states keeps beside the model's.
+struct States {
+    /// Its own, so that the other runs draw nothing for it.
+    rng: Rng,
+    /// Nodes that do not run.
+    down: BTreeSet<NodeId>,
+    /// Nodes that run, and reach neither the service nor another node.
+    apart: BTreeSet<NodeId>,
+    last_heartbeat: BTreeMap<NodeId, Time>,
 }
 
 pub struct World {
@@ -321,8 +364,12 @@ pub struct World {
     betrayed: BTreeMap<ChunkIdx, Time>,
     /// Nodes gone for good.
     forgotten: BTreeSet<NodeId>,
+    /// The last move seen of each chunk, and the nodes seen marked forgotten.
+    moves_seen: BTreeMap<ChunkIdx, OperationId>,
+    marks_seen: BTreeSet<NodeId>,
     /// Nodes that nothing reaches.
     cut: BTreeSet<NodeId>,
+    states: Option<States>,
     released_before: BTreeSet<(ChunkIdx, ReplicaRef)>,
     /// When a chunk lost its last in-sync copy.
     no_source: BTreeMap<ChunkIdx, Time>,
@@ -405,7 +452,10 @@ impl World {
             away: BTreeMap::new(),
             betrayed: BTreeMap::new(),
             forgotten: BTreeSet::new(),
+            moves_seen: BTreeMap::new(),
+            marks_seen: BTreeSet::new(),
             cut: BTreeSet::new(),
+            states: None,
             released_before: BTreeSet::new(),
             no_source: BTreeMap::new(),
             report: Report::default(),
@@ -613,13 +663,17 @@ impl World {
     // --- Targets ---
 
     fn attach(&mut self, node: NodeId) {
+        self.attach_as(node, Transition::Attach);
+    }
+
+    fn attach_as(&mut self, node: NodeId, t: Transition) {
         for chunk in 0..CHUNKS {
             if self.early(chunk).is_some() {
                 self.betrayed.entry(chunk).or_insert(self.now);
             }
         }
         self.early.clear();
-        let v = self.meta.attach(VOL, node).expect("attach");
+        let v = self.meta.transition(VOL, node, t).expect("attach");
         // The node's data plane has one target of the volume.
         self.end_targets(|rt| rt.node == node);
         let mut members = Membership::new(v.chunks.iter().map(|c| c.row()).collect());
@@ -641,6 +695,7 @@ impl World {
             Runtime {
                 node,
                 epoch: v.epoch,
+                maintenance: v.hold == Hold::Maintenance,
                 sm,
                 members,
                 observed,
@@ -936,7 +991,8 @@ impl World {
     // --- The metadata service ---
 
     fn serve(&mut self, target: u64, epoch: Epoch, call: Call) {
-        let silent = self.chaos && self.silent.get(&target).is_some_and(|&end| self.now < end);
+        let silent = self.chaos && self.silent.get(&target).is_some_and(|&end| self.now < end)
+            || (self.targets.get(&target)).is_some_and(|rt| self.apart(rt.node));
         if (self.unanswered)(&call) || silent || self.chaos && self.rng.pct(self.call_loss) {
             let req = match call {
                 // The target's own timeout covers its requests.
@@ -1000,7 +1056,11 @@ impl World {
                 self.released_before.insert((c as ChunkIdx, *r));
                 match old.replacement {
                     true => self.report.replaced += 1,
-                    false => self.report.moves += 1,
+                    false => {
+                        let state = self.meta.node_status(r.node).state;
+                        self.report.moves += 1;
+                        self.report.moved_off += u32::from(state == NodeState::Failed);
+                    }
                 }
             }
             for r in all(&new.replica_refs).difference(&all(&old.replica_refs)) {
@@ -1356,8 +1416,9 @@ impl World {
 
     fn sweep(&mut self, node: NodeId) {
         self.at(SEC, Ev::Sweep { node });
+        let unreachable = self.unreachable(node);
         let n = &mut self.nodes[node as usize];
-        if n.sweeping {
+        if n.sweeping || unreachable {
             return;
         }
         n.sweeping = true;
@@ -1383,8 +1444,14 @@ impl World {
     }
 
     fn listed(&mut self, node: NodeId, inc: u64, listed: Listed, chunks: Vec<(ChunkIdx, u64)>) {
+        let apart = self.apart(node);
         let n = &mut self.nodes[node as usize];
         if n.inc != inc {
+            return;
+        }
+        if apart {
+            // The list does not arrive.
+            n.sweeping = false;
             return;
         }
         let me = n.me(node);
@@ -1424,7 +1491,8 @@ impl World {
             let delay = self.rng.range(5 * MS, 60 * MS);
             self.at(delay, Ev::Client);
         }
-        let ids: Vec<u64> = self.targets.keys().copied().collect();
+        let clients = self.targets.iter().filter(|(_, rt)| !rt.maintenance);
+        let ids: Vec<u64> = clients.map(|(&id, _)| id).collect();
         if ids.is_empty() {
             return;
         }
@@ -1499,6 +1567,8 @@ impl World {
         self.at(delay, Ev::Fault);
         let node = self.rng.range(0, self.nodes.len() as u64 - 1) as NodeId;
         match self.rng.range(0, 99) {
+            // It loses nothing, starts nothing and registers nothing until it is back.
+            0..30 | 55..65 if self.unreachable(node) => {}
             0..20 => {
                 if self.may_lose(node) {
                     let old = self.take_store(node);
@@ -1585,10 +1655,209 @@ impl World {
     fn controller(&mut self) {
         self.at(SEC, Ev::Controller);
         let epoch = self.meta.volume(VOL).expect("volume").epoch;
-        if !self.targets.values().any(|rt| rt.epoch == epoch) {
+        let runs = |rt: &Runtime| rt.epoch == epoch && !self.unreachable(rt.node);
+        if !self.targets.values().any(runs) {
             let node = self.rng.range(0, self.nodes.len() as u64 - 1) as NodeId;
-            self.attach(node);
+            if !self.unreachable(node) {
+                self.attach(node);
+            }
         }
+    }
+
+    // --- Node states ---
+
+    fn apart(&self, node: NodeId) -> bool {
+        (self.states.as_ref()).is_some_and(|s| s.apart.contains(&node))
+    }
+
+    fn down(&self, node: NodeId) -> bool {
+        (self.states.as_ref()).is_some_and(|s| s.down.contains(&node))
+    }
+
+    fn unreachable(&self, node: NodeId) -> bool {
+        self.apart(node) || self.down(node)
+    }
+
+    /// Whether a message between a target and a node is lost. A node that is cut off still
+    /// reaches itself, but opens no session: that takes a grant.
+    fn severed(&self, target: u64, node: NodeId, hello: bool) -> bool {
+        let from = self.targets.get(&target).map(|rt| rt.node);
+        self.down(node)
+            || if from == Some(node) {
+                hello && self.apart(node)
+            } else {
+                self.apart(node) || from.is_some_and(|n| self.apart(n))
+            }
+    }
+
+    /// Changes a node's state, which must leave the volume as it was.
+    fn node_transition(&mut self, node: NodeId, t: NodeTransition) -> bool {
+        let before = self.meta.volume(VOL).cloned();
+        let applied = self.meta.node_transition(node, t).is_ok();
+        if self.meta.volume(VOL) != before.as_ref() {
+            self.fail(format!(
+                "a node's state changed a record: {t:?} of node {node}"
+            ));
+        }
+        applied
+    }
+
+    fn heartbeats(&mut self) {
+        self.at(500 * MS, Ev::Heartbeats);
+        for node in 0..self.nodes.len() as NodeId {
+            if !self.unreachable(node) {
+                self.node_transition(node, NodeTransition::Heartbeat);
+                let states = self.states.as_mut().expect("states");
+                states.last_heartbeat.insert(node, self.now);
+                continue;
+            }
+            let states = self.states.as_ref().expect("states");
+            let last = states.last_heartbeat.get(&node).copied().unwrap_or(0);
+            if self.now > last + ALIVE {
+                self.node_transition(node, NodeTransition::Lapse);
+                self.node_transition(node, NodeTransition::Missing);
+            }
+            if self.now > last + ALIVE + WAIT {
+                let failed = self.node_transition(node, NodeTransition::Timeout);
+                self.report.timeouts += u32::from(failed);
+            }
+        }
+    }
+
+    fn change_states(&mut self) {
+        if !self.chaos {
+            return;
+        }
+        let last = self.nodes.len() as u64 - 1;
+        let states = self.states.as_mut().expect("states");
+        let rng = &mut states.rng;
+        let delay = rng.range(50 * MS, 600 * MS);
+        let node = rng.range(0, last) as NodeId;
+        let what = rng.range(0, 99);
+        let stops = rng.pct(50);
+        let back = rng.range(200 * MS, 6 * SEC);
+        self.at(delay, Ev::States);
+        self.forget_too_soon(node);
+        match what {
+            0..15 if !self.unreachable(node) => {
+                self.at(back, Ev::Heal { node });
+                if stops {
+                    self.restart(node);
+                }
+                let states = self.states.as_mut().expect("states");
+                let set = if stops {
+                    &mut states.down
+                } else {
+                    &mut states.apart
+                };
+                set.insert(node);
+            }
+            15..35 => {
+                if self.node_transition(node, NodeTransition::Fail) {
+                    let count = if self.down(node) {
+                        &mut self.report.failed_down
+                    } else if self.apart(node) {
+                        &mut self.report.failed_apart
+                    } else {
+                        &mut self.report.failed_alive
+                    };
+                    *count += 1;
+                }
+            }
+            35..50 => {
+                let admitted = self.node_transition(node, NodeTransition::Admit);
+                self.report.admitted += u32::from(admitted);
+            }
+            50..90 => self.move_off_a_failed_node(node),
+            90.. if !self.unreachable(node) => self.maintain(node, stops),
+            _ => {}
+        }
+    }
+
+    /// Checks the records themselves, whatever the request was answered: each new move and each new
+    /// mark, by the state the node has as it is recorded.
+    fn check_node_records(&mut self) {
+        for chunk in 0..CHUNKS {
+            let c = &self.chunks()[chunk as usize];
+            let Some(to) = c.moving_to.filter(|_| !c.replacement) else {
+                continue;
+            };
+            let operation = c.move_operation;
+            if self.moves_seen.insert(chunk, operation) != Some(operation)
+                && self.meta.node_status(to.node).state == NodeState::Failed
+            {
+                self.fail(format!(
+                    "chunk {chunk} has a move recorded to failed {to:?}"
+                ));
+            }
+        }
+        for node in 0..self.nodes.len() as NodeId {
+            if !self.meta.is_forgotten(node) || !self.marks_seen.insert(node) {
+                continue;
+            }
+            let status = self.meta.node_status(node);
+            if status.state != NodeState::Failed {
+                self.fail(format!("node {node} is marked forgotten, and not failed"));
+            }
+            if status.alive {
+                self.fail(format!("node {node} is marked forgotten, and alive"));
+            }
+        }
+    }
+
+    /// An administrator's mistake: a node is to be forgotten that is alive or not failed. A node gone
+    /// for good is [`forgotten_node`]'s: here every node comes back.
+    fn forget_too_soon(&mut self, node: NodeId) {
+        let status = self.meta.node_status(node);
+        if status.state != NodeState::Failed || status.alive {
+            let _ = self.meta.forget(node);
+            self.report.refused_forgets += 1;
+        }
+    }
+
+    /// What the rebuild asks, for some chunk; the destination may be failed too.
+    fn move_off_a_failed_node(&mut self, to: NodeId) {
+        let failed = |n: NodeId| self.meta.node_status(n).state == NodeState::Failed;
+        let lost: Vec<_> = (0..)
+            .zip(self.chunks())
+            .flat_map(|(i, c)| c.replica_refs.iter().map(move |r| (i, *r)))
+            .filter(|(_, r)| failed(r.node))
+            .collect();
+        if lost.is_empty() {
+            return;
+        }
+        let refused = failed(to);
+        let (chunk, from) = self.states.as_mut().expect("states").rng.pick(&lost);
+        let to = self.nodes[to as usize].me(to);
+        let operation = self.operation();
+        let asked = self.meta.begin_move(VOL, chunk, from, to, operation);
+        self.check_node_records();
+        if refused && asked.is_ok() {
+            self.fail(format!("chunk {chunk} moves to {to:?}, which is failed"));
+        }
+        self.report.refused_moves += u32::from(refused);
+    }
+
+    fn heal(&mut self, node: NodeId) {
+        let states = self.states.as_mut().expect("states");
+        states.down.remove(&node);
+        states.apart.remove(&node);
+    }
+
+    /// The client goes, and `node` gets a maintenance target. The client's target may still run.
+    fn maintain(&mut self, node: NodeId, detached: bool) {
+        let v = self.meta.volume(VOL).expect("volume");
+        if let Some(target) = v.target.filter(|_| v.hold == Hold::Unmarked) {
+            if detached {
+                self.end_targets(|rt| rt.node == target);
+            }
+            let unheld = self.meta.transition(VOL, target, Transition::Unhold);
+            unheld.expect("held by its target");
+        }
+        let asked = (self.meta).transition(VOL, node, Transition::AttachMaintenance);
+        asked.expect("not held");
+        self.attach_as(node, Transition::StartMaintenance);
+        self.report.maintenance += 1;
     }
 
     // --- The run ---
@@ -1598,6 +1867,22 @@ impl World {
         self.now = at;
         match ev {
             Ev::ToReplica { to, .. } if self.cut.contains(&to) => {}
+            // What follows on a connection that lost a message does not arrive either.
+            Ev::ToReplica {
+                target,
+                to,
+                expected,
+                ref msg,
+            } if self.severed(target, to, expected.is_some()) => {
+                self.broken.insert((target, to, msg.session));
+            }
+            Ev::FromReplica {
+                target,
+                from,
+                ref msg,
+            } if self.severed(target, from, false) => {
+                self.broken.insert((target, from, msg.session));
+            }
             Ev::ToReplica {
                 target,
                 to,
@@ -1626,6 +1911,7 @@ impl World {
                     self.drain(target);
                 }
             }
+            Ev::LookupHeader(l) | Ev::LookupChunk { lookup: l, .. } if self.apart(l.node) => {}
             Ev::LookupHeader(lookup) => {
                 let epoch = self.meta.volume(VOL).expect("volume").epoch;
                 let delay = self.relay_delay();
@@ -1669,6 +1955,9 @@ impl World {
                     self.meta.confirm_release(VOL, chunk, store, revision);
                 }
             }
+            Ev::Heartbeats => self.heartbeats(),
+            Ev::States => self.change_states(),
+            Ev::Heal { node } => self.heal(node),
             Ev::SweepEnds { node, inc } => {
                 let n = &mut self.nodes[node as usize];
                 if n.inc == inc {
@@ -1681,6 +1970,7 @@ impl World {
     fn run_until(&mut self, end: Time) -> Result<(), String> {
         while self.now < end {
             self.step();
+            self.check_node_records();
             if let Some(why) = self.failure.take() {
                 return Err(why);
             }
@@ -1756,6 +2046,14 @@ impl World {
         }
         self.chaos = false;
         self.forger = None;
+        if let Some(states) = &mut self.states {
+            states.down.clear();
+            states.apart.clear();
+            let v = self.meta.volume(VOL).expect("volume");
+            if let Some(node) = v.target.filter(|_| v.hold != Hold::Unmarked) {
+                self.attach(node);
+            }
+        }
         self.run_until(CHAOS + SETTLE)?;
         let stuck = self.stuck();
         self.report.stuck = stuck.len() as u32;
@@ -1820,6 +2118,20 @@ pub fn run_forged(seed: u64, bugs: Bugs) -> Result<Report, String> {
     });
     w.call_loss = 30;
     w.drop_silence = 20;
+    w.run()
+}
+
+/// A random run whose nodes stop, are cut off, fail and are admitted (docs/issues/45).
+pub fn run_states(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::new(seed, bugs);
+    w.states = Some(States {
+        rng: Rng::new(seed ^ 0x57A7_E500),
+        down: BTreeSet::new(),
+        apart: BTreeSet::new(),
+        last_heartbeat: BTreeMap::new(),
+    });
+    w.at(0, Ev::Heartbeats);
+    w.at(3 * SEC, Ev::States);
     w.run()
 }
 
@@ -2458,7 +2770,10 @@ pub fn forgotten_node(seed: u64, bugs: Bugs) -> Result<Report, String> {
     w.cut.insert(HOLDER);
     w.break_links(HOLDER);
     let me = w.nodes[HOLDER as usize].me(HOLDER);
-    if w.meta.forget(HOLDER) != 1 || !w.chunks()[0].released.is_empty() {
+    if w.meta.forget(HOLDER).is_ok() || !w.node_transition(HOLDER, NodeTransition::Fail) {
+        return Err("a node is forgotten that did not fail".into());
+    }
+    if w.meta.forget(HOLDER) != Ok(1) || !w.chunks()[0].released.is_empty() {
         return Err("the release stays".into());
     }
     w.forgotten.insert(HOLDER);
@@ -2683,6 +2998,56 @@ mod tests {
         );
     }
 
+    fn state_seeds(seeds: std::ops::Range<u64>) -> Report {
+        let (mut total, mut stuck) = (Report::default(), 0);
+        let count = seeds.end - seeds.start;
+        for seed in seeds {
+            let r =
+                run_states(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            total.failed_alive += r.failed_alive;
+            total.failed_apart += r.failed_apart;
+            total.failed_down += r.failed_down;
+            total.timeouts += r.timeouts;
+            total.admitted += r.admitted;
+            total.moved_off += r.moved_off;
+            total.refused_moves += r.refused_moves;
+            total.refused_forgets += r.refused_forgets;
+            total.maintenance += r.maintenance;
+            total.losses += r.losses;
+            stuck += u64::from(r.stuck);
+        }
+        assert!(
+            stuck * 10 < count * 3,
+            "{stuck} chunks were not checked for progress"
+        );
+        total
+    }
+
+    /// Docs/issues/45: a node's state says where replicas should be, never which data is good.
+    #[test]
+    fn a_nodes_state_costs_copies_and_no_write() {
+        let t = state_seeds(0..100);
+        assert!(
+            t.failed_alive > 100
+                && t.failed_apart > 20
+                && t.failed_down > 20
+                && t.timeouts > 20
+                && t.admitted > 100
+                && t.moved_off > 100
+                && t.refused_moves > 100
+                && t.refused_forgets > 1000
+                && t.maintenance > 100
+                && t.losses > 50,
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by `make sim`"]
+    fn many_state_seeds() {
+        state_seeds(100..4_000);
+    }
+
     /// The wide run of `make sim`, in parts that run at the same time.
     fn many_seeds(part: u64) {
         let mut total = Report::default();
@@ -2780,6 +3145,12 @@ mod tests {
             "did not go on";
         catches_move_while_released: meta.move_while_released, run_seed, "in use";
         catches_forget_without_mark: meta.forget_without_mark, forgotten_node, "forgotten";
+        catches_fail_removes_isr: meta.fail_removes_isr, run_states,
+            "a node's state changed a record";
+        catches_move_to_failed: meta.move_to_failed, run_states, "a move recorded to failed";
+        catches_forget_not_failed: meta.forget_not_failed, run_states,
+            "marked forgotten, and not failed";
+        catches_forget_alive: meta.forget_alive, run_states, "marked forgotten, and alive";
         catches_not_held_any_epoch: target.not_held_any_epoch, forged_beside_another_failure,
             "never committed";
         catches_not_held_any_next_version: target.not_held_any_next_version, run_forged,

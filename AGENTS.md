@@ -37,6 +37,8 @@ Fuzz targets: `dataplane/fuzz/` (regression inputs in `regressions/<target>/`).
 | `control/csi` | CSI driver: controller, node plugin, tombstone sweep |
 | `control/agent` | Node agent: device discovery, claim policy |
 | `control/drain`, `control/failover` | Drain and failover controllers |
+| `control/rebuild` | Requests new replicas for those on failed nodes, and reports what is left; run by `meta/service` |
+| `control/relocate` | What the drain and the rebuild share: destinations, move requests, maintenance targets |
 | `pkg/pki`, `pkg/captoken` | Identities (SPIFFE URI SANs), capability tokens |
 | `api/proto` → `api/gen` | Protobuf contracts and generated Go code (`make proto`) |
 

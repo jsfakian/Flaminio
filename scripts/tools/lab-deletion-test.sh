@@ -340,7 +340,7 @@ run "a lost connection at a listing, then gone" 0 'record vol1 "[\"fl-a\"]"; pri
 run "the sweeps never confirm: time-out" 1 'record vol1 "[\"fl-a\"]"; echo "pending fl-a" >"$w/polls"; delete_volume vol1'
 said "pending for fl-a after 3 s"
 said "make node-up"
-said "gone for good, .*: flaminio-meta forget NODE"
+said "gone for good, .*: flaminio-meta fail-node NODE REASON, then forget NODE REASON"
 run "fl-c never confirms: time-out, named, with what to run again" 1 \
     'record wbench "[\"fl-c\",\"fl-a\"]"; printf "pending fl-a fl-c\npending fl-c\n" >"$w/polls"; RERUN="RESUME=/x make bench-writes" delete_wbench fl-b'
 said "wbench still pending for fl-c after 3 s"

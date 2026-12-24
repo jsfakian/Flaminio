@@ -2389,6 +2389,9 @@ cmd_domain_drain_test() {
     log "OK: a drain keeps a strict volume's zones, or fails and says why; bestEffort falls back"
 }
 
+# Docs/issues/45: the replicas of a failed node are replaced with no command, under verified writes.
+cmd_rebuild_test() { "$SCRIPTS/checks/rebuild.sh" "$@"; }
+
 # --- Phase 1 step 8: benchmark and chaos ---
 
 # The fio image: fio built statically in fl-a, on the pinned base, imported on every node.
@@ -3018,7 +3021,7 @@ delete_volume() {
         ((rc != 255)) || lost "$vm"
         ((rc == 0)) || [[ -z $owed ]] ||
             die "starting $vm's node failed (exit $rc), and its store still has copies to delete: ${owed//$'\n'/, }.
-    If its disk is raw, that store is gone and can never confirm: those ids and chunks wait for it for good, or until flaminio-meta forget $vm, after which $vm needs a new id (docs/lab.md).
+    If its disk is raw, that store is gone and can never confirm: those ids and chunks wait for it for good, or until $vm is failed, not alive, and forgotten (flaminio-meta fail-node $vm REASON, then forget $vm REASON), after which it needs a new id (docs/lab.md).
     Otherwise fix it, then run again: ${RERUN:-the interrupted command}"
         ((rc == 0)) || die "starting $vm's node failed (exit $rc): fix it, then run again: ${RERUN:-the interrupted command}"
     done
@@ -3043,7 +3046,7 @@ delete_volume() {
     ((rc == 0)) || warn "the last listing of the tombstones failed: $META_ERR"
     die "$vol still pending for ${pending:-(unknown: the last listing failed)} after ${TOMBSTONE_WAIT:-120} s: a node deletes its copies, and confirms, only while its data plane runs.
     Start it (make node-up; $VM_C: make data-node-up; a server: scripts/lab.sh phys node-up NODE), then run again: ${RERUN:-the interrupted command}
-    Only for a node gone for good, never for one that may come back: flaminio-meta forget NODE (docs/lab.md)"
+    Only for a node gone for good, never for one that may come back: flaminio-meta fail-node NODE REASON, then forget NODE REASON (docs/lab.md)"
 }
 
 # pending_for VOLUME: the nodes its tombstone waits for, from the listing in META_OUT.
@@ -3529,6 +3532,8 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   data-node-up fl-c, a third data node: VM, overlay, identities, build, disk claimed by the agent, node
   drain-test   verified writes while $VM_B is drained into $VM_C; $VM_C alone then serves every byte
   domain-drain-test  drains of $VM_B keep a zone/strict volume's zones, or fail; needs no other volume (docs/issues/18)
+  rebuild-test  automatic rebuild: $VM_B stopped, then declared failed, under verified writes; each node alone then
+               serves every byte; needs no other volume (docs/issues/45)
   chaos        ROUNDS (4) of random faults under a verified write load, each ending with a crashed target
   bench-writes writes against raw O_DSYNC from an empty state each run: NODE, RF, REPS, IDLE, ROUND, JOBS, QUEUES, NUMJOBS
   bench-reads  VOL against the raw disk where its data is: MODE=zero-copy|verify, NODE, REPS, RUNTIME, QUEUES, NUMJOBS
@@ -3590,6 +3595,7 @@ case "$cmd" in
     data-node-up) cmd_data_node_up ;;
     drain-test) cmd_drain_test ;;
     domain-drain-test) cmd_domain_drain_test ;;
+    rebuild-test) cmd_rebuild_test "$@" ;;
     k8s) cmd_k8s "$@" ;;
     kubectl) kubectl_lab "$@" ;;
     phys) cmd_phys "$@" ;;

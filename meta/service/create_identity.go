@@ -104,10 +104,16 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 		return nil, 0, err
 	}
 	var candidates []domain.ObservedStore
-	var taking, unreported, unledgered []*metav1.Node
+	var taking, failed, unreadable, unreported, unledgered []*metav1.Node
 	for _, n := range nodes {
-		if _, witness := n.GetLabels()[WitnessLabel]; n.GetAlive() && !witness && !n.GetDraining() {
+		if n.GetAlive() && !isWitness(n.GetLabels()) && !n.GetDraining() {
 			switch {
+			case n.GetState() == metav1.NodeState_NODE_STATE_FAILED:
+				failed = append(failed, n)
+				continue
+			case n.GetState() == metav1.NodeState_NODE_STATE_UNSPECIFIED:
+				unreadable = append(unreadable, n)
+				continue
 			case n.GetCapacity().GetReport() == nil:
 				unreported = append(unreported, n)
 				continue
@@ -129,6 +135,12 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 		return nil, 0, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
 	}
 	room, full, left := creationRoom(taking, unreported, unledgered, spec.ChunkBytes)
+	if len(failed) > 0 {
+		left += "; failed: " + nodeIDs(failed)
+	}
+	if len(unreadable) > 0 {
+		left += "; state record cannot be read: " + nodeIDs(unreadable)
+	}
 	placed, err := domain.PlaceRefs(candidates, room, count, int(spec.Replicas), spec.PreferNode, spec.Domain, spec.Policy)
 	switch {
 	case errors.Is(err, domain.ErrCapacity):

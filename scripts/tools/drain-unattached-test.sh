@@ -218,15 +218,16 @@ for f in "$STATE"/at/*; do
     line+="; ${f##*/}: maintenance on fl-a"
 done
 echo "   0s fl-b: 8 chunk replicas left, 8 moving$line" >&2
-phase=running
-[[ ! -e $STATE/asked-only.$c ]] || phase=starting
-echo " ${vols[0]} $phase 8" >"$STATE/running"
 end() { rm -f "$STATE/running" "$STATE/remote"; exit "$1"; }
 move() { echo fl-c >"$STATE/at/$1"; }
+# Before any target runs: the check would go on, if it saw one before this ends.
 if [[ -e $STATE/fail-drain.$c ]]; then
     move "${vols[0]}"
     end 1
 fi
+phase=running
+[[ ! -e $STATE/asked-only.$c ]] || phase=starting
+echo " ${vols[0]} $phase 8" >"$STATE/running"
 # until_there FILE: at most 20 s, so that no fake outlives its test for long.
 until_there() { for _ in {1..1000}; do [[ ! -e $1 ]] || return 0; sleep 0.02; done; exit 1; }
 # The second drain lasts until the crash, the pod's until the pod starts again.
