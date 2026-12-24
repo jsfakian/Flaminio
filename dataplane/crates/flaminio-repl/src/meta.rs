@@ -408,6 +408,29 @@ fn valid_move(m: &ChunkMeta, new: &[NodeId], new_isr: &BTreeSet<NodeId>) -> bool
         || (m.replicas.contains(&from) && new_isr.contains(&to) && new == remove.as_slice())
 }
 
+/// Whether the model makes the change of chunk 0, whose record is `row`.
+#[cfg(test)]
+pub(crate) fn accepts_change(row: &Row, change: &Change) -> bool {
+    let mut m = IdentityMetadata::default();
+    for r in &row.replicas {
+        m.register_store(r.node, r.store).unwrap();
+    }
+    let placement = vec![row.replicas.clone()];
+    m.create_volume(1, 1, 1, Profile::Ordinary, placement, [7; 16])
+        .unwrap();
+    let v = m.volumes.get_mut(&1).unwrap();
+    let (epoch, c) = (v.epoch, &mut v.chunks[0]);
+    c.initial_pending.clear();
+    c.isr_refs = row.isr.clone();
+    c.isr_ver = row.version;
+    if let Some(moving) = row.moving {
+        c.moving_from = Some(moving.from);
+        c.moving_to = Some(moving.to);
+        c.move_operation = moving.operation;
+    }
+    m.change_isr(1, epoch, std::slice::from_ref(change))
+}
+
 /// Observed store of one node. Lifetime survives forget and A→B→A.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreLifetime {

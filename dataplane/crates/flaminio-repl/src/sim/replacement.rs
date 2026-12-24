@@ -225,6 +225,10 @@ enum Ev {
     },
     Client,
     Fault,
+    /// A lost store comes back.
+    Returned {
+        node: NodeId,
+    },
     Controller,
     Sweep {
         node: NodeId,
@@ -264,6 +268,8 @@ pub struct Report {
     pub early: u32,
     /// Those that never were, so that their target ended.
     pub refuted: u32,
+    /// Lost stores that came back.
+    pub back: u32,
 }
 
 pub struct World {
@@ -306,11 +312,13 @@ pub struct World {
     /// The open drops of itself that the forging node quoted.
     quoted: Vec<(ChunkIdx, ChunkRecord)>,
     /// Those that a target adopted before they were committed, the last one of each chunk.
-    early: BTreeMap<ChunkIdx, ChunkRecord>,
+    early: BTreeMap<ChunkIdx, (NodeId, ChunkRecord)>,
+    /// Lost stores that will come back.
+    away: BTreeMap<NodeId, Node>,
     /// Chunks taken over by a new epoch while such a drop was not committed. The forging node is
     /// still in the ISR then, without what was written since, and may be read: the risk accepted
-    /// in S18. Their contents are not checked.
-    betrayed: BTreeSet<ChunkIdx>,
+    /// in S18. Their contents are not checked, nor their history since the first such takeover.
+    betrayed: BTreeMap<ChunkIdx, Time>,
     /// Nodes gone for good.
     forgotten: BTreeSet<NodeId>,
     /// Nodes that nothing reaches.
@@ -394,7 +402,8 @@ impl World {
             committed: BTreeMap::new(),
             quoted: Vec::new(),
             early: BTreeMap::new(),
-            betrayed: BTreeSet::new(),
+            away: BTreeMap::new(),
+            betrayed: BTreeMap::new(),
             forgotten: BTreeSet::new(),
             cut: BTreeSet::new(),
             released_before: BTreeSet::new(),
@@ -448,7 +457,7 @@ impl World {
 
     /// The first block of the range that `r`'s store holds an outdated copy of.
     fn outdated(&self, r: ReplicaRef, chunk: ChunkIdx, ext: Extent) -> Option<Block> {
-        if self.betrayed.contains(&chunk) {
+        if self.betrayed.contains_key(&chunk) {
             return None;
         }
         let replica = &self.nodes[r.node as usize].replica;
@@ -507,7 +516,7 @@ impl World {
         for r in members {
             // Only the node that lied may lack the write.
             if self.current(r)
-                && early.as_ref().is_none_or(|e| e.isr.contains(&r))
+                && early.as_ref().is_none_or(|(liar, _)| r.node != *liar)
                 && let Some(b) = self.outdated(r, chunk, ext)
             {
                 self.fail(format!(
@@ -519,9 +528,9 @@ impl World {
 
     /// The drop of the chunk that its target adopted and the service has not made, if any: not
     /// yet, or never, as it made another change of that version.
-    fn early(&self, chunk: ChunkIdx) -> Option<&ChunkRecord> {
+    fn early(&self, chunk: ChunkIdx) -> Option<&(NodeId, ChunkRecord)> {
         let c = &self.chunks()[chunk as usize];
-        self.early.get(&chunk).filter(|e| {
+        self.early.get(&chunk).filter(|(_, e)| {
             c.isr_ver < e.isr_ver || c.isr_ver == e.isr_ver && all(&c.replica_refs) != e.replicas
         })
     }
@@ -604,8 +613,11 @@ impl World {
     // --- Targets ---
 
     fn attach(&mut self, node: NodeId) {
-        let left = (0..CHUNKS).filter(|&c| self.early(c).is_some());
-        self.betrayed.extend(left.collect::<Vec<_>>());
+        for chunk in 0..CHUNKS {
+            if self.early(chunk).is_some() {
+                self.betrayed.entry(chunk).or_insert(self.now);
+            }
+        }
         self.early.clear();
         let v = self.meta.attach(VOL, node).expect("attach");
         // The node's data plane has one target of the volume.
@@ -655,8 +667,12 @@ impl World {
             events.retain(|e| !matches!(e, target::Event::ResyncSummary(_)));
             self.summaries += all - events.len();
             for e in &events {
-                let (chunk, record) = match e {
-                    target::Event::Adopted { chunk, record, .. } => (chunk, record),
+                let (node, chunk, record) = match e {
+                    target::Event::Adopted {
+                        node,
+                        chunk,
+                        record,
+                    } => (*node, chunk, record),
                     target::Event::Suspect {
                         node,
                         chunk,
@@ -681,7 +697,7 @@ impl World {
                 }
                 if self.quoted.contains(&(*chunk, record.clone())) {
                     self.report.early += 1;
-                    self.early.insert(*chunk, record.clone());
+                    self.early.insert(*chunk, (node, record.clone()));
                 } else {
                     self.failure.get_or_insert(format!(
                         "adopted a record never committed: chunk {chunk} version {isr_ver} at epoch {}",
@@ -1485,7 +1501,13 @@ impl World {
         match self.rng.range(0, 99) {
             0..20 => {
                 if self.may_lose(node) {
-                    self.lose(node);
+                    let old = self.take_store(node);
+                    // In runs with a forging node only, which draw for it.
+                    if self.forger.is_some() && self.relay_rng.pct(50) {
+                        self.away.insert(node, old);
+                        let delay = self.relay_rng.range(100 * MS, 4 * SEC);
+                        self.at(delay, Ev::Returned { node });
+                    }
                 }
             }
             20..30 => self.restart(node),
@@ -1623,6 +1645,17 @@ impl World {
             Ev::LookedUp { lookup, record } => self.looked_up(lookup, record),
             Ev::Client => self.client(),
             Ev::Fault => self.fault(),
+            Ev::Returned { node } => {
+                if let Some(old) = self.away.remove(&node) {
+                    self.put_back(node, old).expect("a store registers");
+                    for chunk in 0..CHUNKS {
+                        if self.has_source(chunk) {
+                            self.no_source.remove(&chunk);
+                        }
+                    }
+                    self.report.back += 1;
+                }
+            }
             Ev::Controller => self.controller(),
             Ev::Sweep { node } => self.sweep(node),
             Ev::Listed {
@@ -1683,7 +1716,7 @@ impl World {
             for b in 0..BLOCKS {
                 let of = |r: &ReplicaRef| self.nodes[r.node as usize].replica.block(VOL, chunk, b);
                 let values: BTreeSet<_> = c.isr_refs.iter().map(of).collect();
-                if values.len() != 1 && !self.betrayed.contains(&chunk) {
+                if values.len() != 1 && !self.betrayed.contains_key(&chunk) {
                     return bad(&format!("block {b} differs between replicas: {values:?}"));
                 }
             }
@@ -1692,21 +1725,23 @@ impl World {
     }
 
     fn check_history(&self) -> Result<(), String> {
-        for chunk in (0..CHUNKS).filter(|c| !self.betrayed.contains(c)) {
+        for chunk in 0..CHUNKS {
+            let end = self.betrayed.get(&chunk).copied().unwrap_or(Time::MAX);
+            let ret = |h: &Hist| h.ret.filter(|&at| at < end);
             for b in 0..BLOCKS {
                 let ops: Vec<COp> = self
                     .history
                     .iter()
                     .filter(|h| h.chunk == chunk && h.ext.contains(b))
-                    .filter(|h| h.write.is_some() || h.ret.is_some())
+                    .filter(|h| h.invoke < end && (h.write.is_some() || ret(h).is_some()))
                     .map(|h| COp {
                         invoke: h.invoke,
-                        ret: h.ret.unwrap_or(Time::MAX),
+                        ret: ret(h).unwrap_or(Time::MAX),
                         kind: match h.write {
                             Some(v) => CKind::Write(v),
                             None => CKind::Read(h.read[(b - h.ext.start) as usize]),
                         },
-                        optional: h.ret.is_none(),
+                        optional: ret(h).is_none(),
                     })
                     .collect();
                 check_register(&ops).map_err(|e| format!("chunk {chunk} block {b}: {e}"))?;
@@ -2208,9 +2243,9 @@ pub fn forged_after_a_drop_given_up(seed: u64, bugs: Bugs) -> Result<Report, Str
     forged_during_a_drop(seed, bugs, SPARE)
 }
 
-/// The source of a move says that it was dropped before the service hears of its drop. The target
-/// goes on without it, and once the service answers the chunk's ISR can still change.
-pub fn quoted_before_the_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
+/// The source of a move of chunk 0 says that it was dropped before the service hears of its drop,
+/// and the target adopts it. Gives the target, the source, and where the history of that is.
+fn quoted_early(seed: u64, bugs: Bugs) -> Result<(World, u64, ReplicaRef, usize), String> {
     let mut w = World::scripted(seed, bugs)?;
     w.unanswered = drops_holder;
     let (from, to) = (
@@ -2235,6 +2270,13 @@ pub fn quoted_before_the_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
     if w.report.early != 1 || !w.in_isr(0, from) {
         return Err("the drop was not adopted early".into());
     }
+    Ok((w, id, from, first))
+}
+
+/// The source of a move says that it was dropped before the service hears of its drop. The target
+/// goes on without it, and once the service answers the chunk's ISR can still change.
+pub fn quoted_before_the_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, id, from, first) = quoted_early(seed, bugs)?;
     w.unanswered = |_| false;
     // Another member fails: writes wait until it is out of the ISR.
     let away = w.nodes[2].me(2);
@@ -2249,6 +2291,161 @@ pub fn quoted_before_the_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
     w.forger = None;
     w.cut.clear();
     w.run()
+}
+
+/// The move's destination loses its store once the drop is adopted early, and the target hears of
+/// that before the service answers changes again: the drop is made all the same.
+pub fn quoted_then_the_destination_is_lost(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, id, from, first) = quoted_early(seed, bugs)?;
+    w.lose(SPARE);
+    let told = |w: &World| (w.targets.get(&id)).is_some_and(|rt| rt.sm.is_withheld(SPARE, 0));
+    w.wait("the loss is seen", told)?;
+    w.unanswered = |_| false;
+    w.run_until(w.now + 4 * SEC)?;
+    let written = w.history[first..].iter().all(|h| h.ret.is_some());
+    if !w.targets.contains_key(&id) || !written || w.in_isr(0, from) {
+        return Err("the drop was not made".into());
+    }
+    w.forger = None;
+    w.run()
+}
+
+/// Node 2 comes back into the ISR of chunk 0 while its source leaves it: one open drop is without
+/// node 2, and a later one is with it. Gives the target, the source and node 2's copy.
+fn joining_beside_a_drop(
+    seed: u64,
+    bugs: Bugs,
+) -> Result<(World, u64, ReplicaRef, ReplicaRef), String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let id = *w.targets.keys().next_back().expect("a target");
+    let (from, to, joiner) = (
+        w.nodes[HOLDER as usize].me(HOLDER),
+        w.nodes[SPARE as usize].me(SPARE),
+        w.nodes[2].me(2),
+    );
+    w.cut.insert(2);
+    w.break_links(2);
+    w.wait("the shrink", |w| !w.in_isr(0, joiner))?;
+    let joins = |call: &Call| match call {
+        Call::Change { changes, .. } => {
+            (changes.iter()).any(|c| c.chunk == 0 && c.isr.iter().any(|r| r.node == 2))
+        }
+        _ => false,
+    };
+    w.unanswered = |call| drops_holder(call);
+    let operation = w.operation();
+    (w.meta.begin_move(VOL, 0, from, to, operation)).map_err(|e| format!("move: {e}"))?;
+    let asked = |ev: &Ev| matches!(ev, Ev::Call { call, .. } if drops_holder(call));
+    w.wait("the drop's request", |w| w.queue.values().any(asked))?;
+    w.cut.clear();
+    let both = |ev: &Ev| matches!(ev, Ev::Call { call, .. } if drops_holder(call) && joins(call));
+    w.wait("the request with the join", |w| w.queue.values().any(both))?;
+    Ok((w, id, from, joiner))
+}
+
+/// Two drops of the source are open: the one that the service made adds node 2 to the ISR, whose
+/// store is lost since, and the other was asked for without node 2. The source quotes either one.
+/// The store comes back after a write: node 2 is a member, and must have it.
+pub fn quoted_without_the_joiner(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (mut w, id, from, joiner) = joining_beside_a_drop(seed, bugs)?;
+    w.answer_lost = drops_holder;
+    w.unanswered = |_| false;
+    w.wait("the drop", |w| w.in_isr(0, joiner) && !w.in_isr(0, from))?;
+    // The target still hears which stores the nodes have.
+    w.unanswered = |call| !matches!(call, Call::Nodes);
+    w.forger = Some(Forger {
+        node: HOLDER,
+        pct: 100,
+        quotes: Quotes::Only,
+        rng: Rng::new(seed),
+    });
+    let old = w.take_store(2);
+    let told = |w: &World| (w.targets.get(&id)).is_some_and(|rt| rt.sm.is_withheld(2, 0));
+    w.wait("the loss is seen", told)?;
+    // The drop is asked for again, without node 2.
+    w.run_until(w.now + 2 * TIMING.meta_timeout)?;
+    w.submit(id, 0, Extent::new(0, BLOCKS), true);
+    w.run_until(w.now + SEC)?;
+    if w.report.adopted != 1 {
+        return Err(format!("{} records adopted, not one", w.report.adopted));
+    }
+    w.put_back(2, old)?;
+    w.unanswered = |_| false;
+    w.answer_lost = |_| false;
+    w.forger = None;
+    w.run()
+}
+
+/// The source quotes one of its open drops, and every member but node 2 fails. The target keeps
+/// node 2 then, though it asked for its removal, and does not read from it: it is not in the
+/// service's ISR. Then all of it settles.
+fn read_after_a_quote(mut w: World, id: u64, seed: u64) -> Result<Report, String> {
+    w.unanswered = |call| !matches!(call, Call::Nodes);
+    w.forger = Some(Forger {
+        node: HOLDER,
+        pct: 100,
+        quotes: Quotes::Only,
+        rng: Rng::new(seed),
+    });
+    w.submit(id, 0, Extent::new(0, BLOCKS), true);
+    w.run_until(w.now + SEC)?;
+    if w.report.early != 1 || w.chunks()[0].isr_refs.iter().any(|r| r.node == 2) {
+        return Err("the drop was not adopted early".into());
+    }
+    for node in [0, SPARE] {
+        w.cut.insert(node);
+        w.break_links(node);
+    }
+    for block in 0..BLOCKS {
+        w.submit(id, 0, Extent::new(block, 1), false);
+    }
+    // The requests to the two time out first.
+    w.run_until(w.now + SEC)?;
+    w.cut.clear();
+    w.unanswered = |_| false;
+    w.answer_lost = |_| false;
+    w.forger = None;
+    w.run()
+}
+
+/// The quoted drop may be the one that node 2 joins with, which the service did not make.
+pub fn quoted_with_the_joiner(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let (w, id, ..) = joining_beside_a_drop(seed, bugs)?;
+    read_after_a_quote(w, id, seed)
+}
+
+/// The drop that the service made leaves out node 2, which was away for a while, and its answer is
+/// lost. The quoted one keeps node 2.
+pub fn quoted_beside_the_drop_made(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let id = *w.targets.keys().next_back().expect("a target");
+    let (from, to, away) = (
+        w.nodes[HOLDER as usize].me(HOLDER),
+        w.nodes[SPARE as usize].me(SPARE),
+        w.nodes[2].me(2),
+    );
+    w.unanswered = drops_holder;
+    let operation = w.operation();
+    (w.meta.begin_move(VOL, 0, from, to, operation)).map_err(|e| format!("move: {e}"))?;
+    let asked = |ev: &Ev| matches!(ev, Ev::Call { call, .. } if drops_holder(call));
+    w.wait("the drop's request", |w| w.queue.values().any(asked))?;
+    w.cut.insert(2);
+    w.break_links(2);
+    let without = |call: &Call| match call {
+        Call::Change { changes, .. } => {
+            (changes.iter()).any(|c| c.chunk == 0 && c.isr.iter().all(|r| r.node != 2))
+        }
+        _ => false,
+    };
+    let both = |ev: &Ev| matches!(ev, Ev::Call { call, .. } if drops_holder(call) && without(call));
+    w.wait("the request without node 2", |w| w.queue.values().any(both))?;
+    w.answer_lost = drops_holder;
+    w.unanswered = |_| false;
+    w.wait("the drop", |w| !w.in_isr(0, away) && !w.in_isr(0, from))?;
+    w.unanswered = |call| !matches!(call, Call::Nodes);
+    w.cut.clear();
+    w.run_until(w.now + SEC)?;
+    read_after_a_quote(w, id, seed)
 }
 
 /// A node is gone for good, with a copy to delete and a replica, and is forgotten. Its replica
@@ -2372,7 +2569,7 @@ mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 21] = [
+    const SCRIPTED: [Run; 25] = [
         first_copies_missing,
         failure_beside_missing_copies,
         loss_beside_an_unreachable_member,
@@ -2393,6 +2590,10 @@ mod tests {
         forged_beside_another_failure,
         forged_after_a_drop_given_up,
         quoted_before_the_drop,
+        quoted_then_the_destination_is_lost,
+        quoted_without_the_joiner,
+        quoted_with_the_joiner,
+        quoted_beside_the_drop_made,
         forgotten_node,
     ];
 
@@ -2457,6 +2658,7 @@ mod tests {
             total.forged += r.forged;
             total.early += r.early;
             total.refuted += r.refuted;
+            total.back += r.back;
         }
         total
     }
@@ -2585,8 +2787,14 @@ mod tests {
         catches_not_held_keep_closed: target.not_held_keep_closed, forged_after_a_drop_given_up,
             "never committed";
         catches_not_held_any_sender: target.not_held_any_sender, run_forged, "never committed";
-        catches_not_held_unblocks_reads: target.not_held_unblocks_reads,
-            |seed, bugs| run_forged(1_240 + seed, bugs), "out of the ISR";
+        catches_not_held_forgets_blocks: target.not_held_forgets_blocks,
+            quoted_beside_the_drop_made, "out of the ISR";
+        catches_not_held_reads_joiners: target.not_held_reads_joiners, quoted_with_the_joiner,
+            "out of the ISR";
+        catches_resend_without_lost_members: target.resend_without_lost_members,
+            quoted_then_the_destination_is_lost, "the drop was not made";
+        catches_not_held_ends_join: target.not_held_ends_join, quoted_without_the_joiner,
+            "differs between replicas";
         catches_not_held_is_final: target.not_held_is_final, quoted_before_the_drop,
             "did not change any more";
         catches_not_held_other_leavers: target.not_held_other_leavers,

@@ -543,7 +543,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         })
     }
 
-    /// An accepted Hello gives a volume with no chunk here its geometry.
+    /// The Hello that creates a volume's first chunk here gives it its geometry.
     fn set_geometry(&mut self, uuid: Uuid, size: u64, chunk_size: u64) {
         if let Some(v) = self.vols.get_mut(&uuid).filter(|v| v.chunks.is_empty()) {
             (v.size, v.chunk_size) = (size, chunk_size);
@@ -757,8 +757,6 @@ impl<D: BlockDevice> ReplicaService<D> {
                         self.core.set_chunk_blocks(vol, blocks);
                         let map = allowed.iter().map(|row| (row.chunk, *row)).collect();
                         self.core.install_session(vol, session, map);
-                        let (uuid, size) = (attempt.uuid, attempt.size);
-                        self.set_geometry(uuid, size, attempt.chunk_size);
                     }
                     pending.push(BootstrapAction::FencedIdentity {
                         id,

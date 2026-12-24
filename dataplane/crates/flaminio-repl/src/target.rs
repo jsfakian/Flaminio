@@ -148,7 +148,13 @@ pub struct Bugs {
     /// Adopt a proposal that leaves other members out too.
     pub not_held_other_leavers: bool,
     /// Read again from the members that open changes leave out, once a drop is adopted.
-    pub not_held_unblocks_reads: bool,
+    pub not_held_forgets_blocks: bool,
+    /// Read from a joiner of an adopted drop before a view confirms it.
+    pub not_held_reads_joiners: bool,
+    /// Leave every member whose store was lost out of an adopted drop that is sent again.
+    pub resend_without_lost_members: bool,
+    /// End the pending join of a lost store once a drop without it is adopted.
+    pub not_held_ends_join: bool,
     /// Take an adopted drop for committed, and do not send it again.
     pub not_held_is_final: bool,
 }
@@ -238,7 +244,9 @@ struct Unconfirmed {
     node: NodeId,
     /// The drop, as it was sent.
     change: IsrChange,
-    /// The request that carried it again.
+    /// Those that it adds to the ISR.
+    joiners: BTreeSet<NodeId>,
+    /// The request that carried it again, alone.
     req: Option<u64>,
 }
 
@@ -1510,17 +1518,21 @@ impl<P: Clone + Debug> Target<P> {
         if !self.accepts_meta_reply(req) {
             return;
         }
+        let applied = matches!(reply, MetaReply::Applied { .. });
+        let mut refused = None;
         if self.refresh_inflight.is_some_and(|(r, _)| r == req) {
             self.refresh_inflight = None;
         } else if self.meta_inflight.is_some_and(|(r, _)| r == req) {
             self.meta_inflight = None;
-            let applied = matches!(reply, MetaReply::Applied { .. });
             for (i, c) in self.chunks.iter_mut().enumerate() {
                 c.close_proposals(|o| o.req == req);
-                // Had the drop been committed before, this one would have been refused.
-                if let Some(u) = c.unconfirmed.as_ref().filter(|u| u.req == Some(req))
-                    && applied
-                {
+                let Some(u) = c.unconfirmed.as_ref().filter(|u| u.req == Some(req)) else {
+                    continue;
+                };
+                if !applied {
+                    refused = Some(i);
+                } else {
+                    // Had the drop been committed before, this one would have been refused.
                     self.events.push(Event::Suspect {
                         node: u.node,
                         chunk: i as ChunkIdx,
@@ -1545,6 +1557,19 @@ impl<P: Clone + Debug> Target<P> {
                 self.depose();
                 return;
             }
+        }
+        if let Some(i) = refused
+            && let Some(u) = self.chunks.get(i).and_then(|c| c.unconfirmed.as_ref())
+        {
+            // Nothing else was asked, and the version is still the one the drop was decided for:
+            // it can never be made, and no other change of the chunk may go before it.
+            self.events.push(Event::Suspect {
+                node: u.node,
+                chunk: i as ChunkIdx,
+                reason: "it said that it was dropped, and the drop is refused: the target ends",
+            });
+            self.depose();
+            return;
         }
         self.progress(now);
     }
@@ -1878,6 +1903,13 @@ impl<P: Clone + Debug> Target<P> {
             let Some(c) = self.chunks.get_mut(proposal.chunk as usize) else {
                 continue;
             };
+            if let Some(u) = &mut c.unconfirmed {
+                // The adopted drop, sent again.
+                if (epoch, version) == (self.epoch, c.isr_ver) {
+                    u.req = Some(req);
+                }
+                continue;
+            }
             if epoch != self.epoch || version != c.isr_ver + 1 {
                 continue;
             }
@@ -1942,14 +1974,18 @@ impl<P: Clone + Debug> Target<P> {
         let c = &self.chunks[i];
         let mut blocked = c.read_blocked.clone();
         blocked.remove(&from);
-        let joiners = committed.isr.difference(&c.isr);
-        blocked.extend(joiners.map(|&n| (n, c.isr_ver)));
-        self.apply_chunk(now, i, &committed);
+        #[cfg(test)]
+        if self.bugs.not_held_forgets_blocks {
+            blocked.clear();
+        }
+        let joiners: BTreeSet<NodeId> = committed.isr.difference(&c.isr).copied().collect();
+        blocked.extend(joiners.iter().map(|&n| (n, c.isr_ver)));
+        self.apply_chunk(now, i, &committed, true);
         // Another drop of the sender may be the one committed, and a member that one of them
         // leaves out may be out of the service's ISR: no reads from it before a view tells.
         #[cfg(test)]
-        if self.bugs.not_held_unblocks_reads {
-            blocked.clear();
+        if self.bugs.not_held_reads_joiners {
+            blocked.retain(|n, _| !joiners.contains(n));
         }
         self.chunks[i].read_blocked = blocked;
         #[cfg(test)]
@@ -1959,6 +1995,7 @@ impl<P: Clone + Debug> Target<P> {
         self.chunks[i].unconfirmed = (!settled).then_some(Unconfirmed {
             node: from,
             change,
+            joiners,
             req: None,
         });
         self.fail_request(kind);
@@ -3497,7 +3534,7 @@ impl<P: Clone + Debug> Target<P> {
         #[cfg(not(test))]
         let batch_limit = MAX_CHANGES_PER_REQUEST;
         let count = self.chunks.len();
-        let changes: Vec<IsrChange> = (0..count)
+        let mut changes: Vec<IsrChange> = (0..count)
             .map(|offset| (self.next_meta_chunk + offset) % count)
             .map(|i| (i, &self.chunks[i]))
             .filter(|(i, c)| ready(*i, c))
@@ -3505,11 +3542,15 @@ impl<P: Clone + Debug> Target<P> {
             .map(|(i, c)| {
                 if let Some(u) = &c.unconfirmed {
                     let mut change = u.change.clone();
-                    // A joiner lost since could not be named.
-                    let left = || change.new_isr.iter().copied().filter(|&n| !self.lost(i, n));
-                    if left().count() >= min {
-                        change.new_isr = left().collect();
-                    }
+                    // A joiner lost since could not be named. A member is, by the store it had:
+                    // the service refuses the drop without the move's destination in the ISR.
+                    let left_out = |n: &NodeId| u.joiners.contains(n);
+                    #[cfg(test)]
+                    let left_out =
+                        |n: &NodeId| left_out(n) || self.bugs.resend_without_lost_members;
+                    change
+                        .new_isr
+                        .retain(|n| !(left_out(n) && self.lost(i, *n)));
                     return change;
                 }
                 let mut new_isr: BTreeSet<NodeId> =
@@ -3548,6 +3589,10 @@ impl<P: Clone + Debug> Target<P> {
         if changes.is_empty() {
             return;
         }
+        // An adopted drop goes alone: a refusal is then its own, and refuses nothing else.
+        let alone = |c: &IsrChange| self.chunks[c.chunk as usize].unconfirmed.is_some();
+        let others = changes.iter().take_while(|c| !alone(c)).count();
+        changes.truncate(others.max(1));
         for change in &changes {
             let i = change.chunk as usize;
             // Whoever this leaves out may be out of the service's ISR from now on, even if the
@@ -3574,11 +3619,6 @@ impl<P: Clone + Debug> Target<P> {
         self.next_meta_chunk = (changes.last().expect("nonempty batch").chunk as usize + 1) % count;
         let req = self.next_req;
         self.next_req += 1;
-        for change in &changes {
-            if let Some(u) = &mut self.chunks[change.chunk as usize].unconfirmed {
-                u.req = Some(req);
-            }
-        }
         self.meta_inflight = Some((req, now));
         self.out.push(Output::Meta {
             req,
@@ -3652,13 +3692,14 @@ impl<P: Clone + Debug> Target<P> {
             return;
         }
         for (i, m) in view.chunks.iter().enumerate() {
-            self.apply_chunk(now, i, m);
+            self.apply_chunk(now, i, m, false);
         }
         self.after_view(now);
     }
 
     /// Takes over chunk `i`'s record, unless it is older than what this target knows.
-    fn apply_chunk(&mut self, now: Time, i: usize, m: &ChunkMeta) {
+    /// `quoted`: only the member that it drops vouches for it.
+    fn apply_chunk(&mut self, now: Time, i: usize, m: &ChunkMeta, quoted: bool) {
         let c = &mut self.chunks[i];
         // Requested moves change no version: any view at least as new as ours tells.
         if m.isr_ver >= c.isr_ver {
@@ -3704,7 +3745,11 @@ impl<P: Clone + Debug> Target<P> {
                 c.dirty.insert(r, std::mem::take(&mut d));
             }
         }
-        let gone = self.chunks[i].joining.filter(|&j| self.lost(i, j));
+        // Another drop of the same member may be the one committed, with the joiner in it: writes
+        // wait for the joiner until a view tells, whether its store is lost or not.
+        #[cfg(test)]
+        let quoted = quoted && !self.bugs.not_held_ends_join;
+        let gone = (self.chunks[i].joining).filter(|&j| !quoted && self.lost(i, j));
         let c = &mut self.chunks[i];
         if let Some(j) = gone.filter(|j| !m.isr.contains(j)) {
             c.joining = None;
@@ -8287,8 +8332,7 @@ mod tests {
                             req,
                             body: MetaRequest::ChangeIsr { changes, .. },
                         } => {
-                            let named =
-                                (self.members).name_changes(&changes, |n| Some(store_of(n).store));
+                            let named = self.names(&changes);
                             assert_eq!(named.len(), changes.len(), "{changes:?}");
                             self.t.proposed(req, self.members.proposals(3, &named));
                             (self.req, self.asked) = (req, changes);
@@ -8357,6 +8401,27 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(self.members.merge(0, row), None);
+        }
+
+        /// Whether the service accepts the change of chunk 0 that was asked for last.
+        fn accepts(&self) -> bool {
+            let changes: Vec<_> = self
+                .asked
+                .iter()
+                .filter(|c| c.chunk == 0)
+                .cloned()
+                .collect();
+            let named = self.names(&changes);
+            crate::meta::accepts_change(&self.members.rows()[0], &named[0])
+        }
+
+        /// The changes as the driver names them. A lost store has a new one in its place.
+        fn names(&self, changes: &[IsrChange]) -> Vec<crate::replacement::Change> {
+            let now = |n| match self.t.lost(0, n) {
+                true => [n as u8 + 100; 16],
+                false => store_of(n).store,
+            };
+            self.members.name_changes(changes, |n| Some(now(n)))
         }
 
         /// The service answers request `req`, with the rows as the driver has them.
@@ -8698,17 +8763,20 @@ mod tests {
             assert!(!d.t.take_events().iter().any(lied));
         }
 
-        // A joiner or member whose store was lost since cannot be named.
-        let mut d = Dropping::new();
-        d.assert_adopted("then a loss");
-        d.t.withhold(4, [0].into());
-        d.time_out();
-        assert_eq!(ask(&d).2, BTreeSet::from([1, 3]));
-        let mut record = d.dropped();
-        record.isr.remove(&store_of(4));
-        d.commit(&record);
-        d.answer(d.req, true);
-        assert_eq!(d.t.chunks[0].isr, BTreeSet::from([1, 3]));
+        // The store of a member is lost meanwhile, the move's destination or another: the drop
+        // names it by that store, or the service would refuse it.
+        for lost in [3, 4] {
+            let mut d = Dropping::new();
+            d.assert_adopted("then a loss");
+            d.t.withhold(lost, [0].into());
+            d.time_out();
+            assert_eq!(ask(&d), drop, "node {lost}");
+            assert!(d.accepts());
+            d.commit(&d.dropped());
+            d.answer(d.req, true);
+            d.collect();
+            assert_eq!((ask(&d).0, ask(&d).2.contains(&lost)), (1, false));
+        }
 
         // An earlier request of ours was committed in its place: node 2 is still a member.
         let mut d = Dropping::new();
@@ -8721,5 +8789,171 @@ mod tests {
         d.answer(d.req, false);
         assert!(d.t.is_deposed());
         assert!(d.t.take_events().iter().any(lied));
+    }
+
+    /// Node 4 is a replica out of the ISR, and joins while the drop of node 2 is open: the drop
+    /// is asked for without it, then with it.
+    fn joining_beside_a_drop() -> Dropping {
+        let mut row = row_of(&[1, 2, 3, 4], &[1, 2, 3]);
+        row.moving = Some(crate::replacement::Move {
+            from: store_of(2),
+            to: store_of(3),
+            operation: [7; 16],
+            replacement: false,
+        });
+        let mut d = Dropping::placed(row, &[], true, |n, m| n == 2 && is_write(m));
+        d.collect();
+        assert!(!d.asked[0].new_isr.contains(&4));
+        d.time_out();
+        assert!(d.asked[0].new_isr.contains(&4));
+        d
+    }
+
+    /// Another open drop leaves out node 4 too, and may be the one that was made: the adopted one,
+    /// which keeps node 4, does not allow reads from it before a view does.
+    #[test]
+    fn an_adopted_drop_keeps_the_reads_that_another_blocks() {
+        for made in [true, false] {
+            let mut d = Dropping::new();
+            d.t.withhold(4, [0].into());
+            d.time_out();
+            assert_eq!(d.asked[0].new_isr, BTreeSet::from([1, 3]));
+            // The removal is taken back.
+            d.t.withhold(4, BTreeSet::new());
+            d.t.chunks[0].removing.clear();
+            let events = d.not_held(store_of(2), Some(d.dropped()));
+            assert!(matches!(events[..], [Event::Adopted { .. }]), "{events:?}");
+            assert!(d.t.chunks[0].isr.contains(&4) && !d.t.may_read_from(0, 4));
+            assert!(d.t.may_read_from(0, 3));
+            let mut record = d.dropped();
+            record.isr.retain(|r| made || r.node != 4);
+            d.commit(&record);
+            d.answer(d.req, false);
+            assert_eq!(d.t.chunks[0].isr.contains(&4), made);
+            assert!(d.t.may_read_from(0, 4));
+        }
+    }
+
+    /// The drop that was made may lack the joiner of the adopted one.
+    #[test]
+    fn a_joiner_of_an_adopted_drop_is_not_read_before_a_view() {
+        let mut d = joining_beside_a_drop();
+        d.submit(1, true);
+        let mut record = d.dropped();
+        record.isr.insert(store_of(4));
+        let events = d.not_held(store_of(2), Some(record.clone()));
+        assert!(matches!(events[..], [Event::Adopted { .. }]), "{events:?}");
+        assert!(d.t.chunks[0].isr.contains(&4) && !d.t.may_read_from(0, 4));
+        d.commit(&record);
+        d.answer(d.req, true);
+        assert!(d.t.may_read_from(0, 4));
+    }
+
+    /// A joiner whose store is lost cannot be named, and is left out of the drop.
+    #[test]
+    fn a_lost_joiner_is_left_out_of_an_adopted_drop() {
+        let mut d = joining_beside_a_drop();
+        d.submit(1, true);
+        let mut record = d.dropped();
+        record.isr.insert(store_of(4));
+        let events = d.not_held(store_of(2), Some(record));
+        assert!(matches!(events[..], [Event::Adopted { .. }]), "{events:?}");
+        d.t.withhold(4, [0].into());
+        d.time_out();
+        assert_eq!(d.asked[0].new_isr, BTreeSet::from([1, 3]));
+        assert!(d.accepts());
+        d.commit(&d.dropped());
+        d.answer(d.req, true);
+        assert_eq!(d.t.chunks[0].isr, BTreeSet::from([1, 3]));
+        assert!(!d.t.is_deposed());
+    }
+
+    /// The drop that the service made has a joiner that the quoted one has not. No write is
+    /// acknowledged without the joiner, lost store or not, or it would be a member that lacks it.
+    #[test]
+    fn a_pending_join_outlives_the_quote_of_a_drop_without_it() {
+        let mut d = joining_beside_a_drop();
+        let mut committed = d.dropped();
+        committed.isr.insert(store_of(4));
+        d.submit(1, true);
+        d.t.withhold(4, [0].into());
+        d.time_out();
+        assert!(!d.asked[0].new_isr.contains(&4));
+        let events = d.not_held(store_of(2), Some(d.dropped()));
+        assert!(matches!(events[..], [Event::Adopted { .. }]), "{events:?}");
+        d.hold = |n, m| n == 4 && is_write(m);
+        d.held.clear();
+        d.submit(2, true);
+        assert!(!d.done.iter().any(|(op, _)| *op == 2), "without node 4");
+        // The store comes back, and a view tells that it is a member.
+        d.t.withhold(4, BTreeSet::new());
+        d.commit(&committed);
+        d.answer(d.req, false);
+        assert!(d.t.chunks[0].isr.contains(&4) && !d.t.is_deposed());
+        d.collect();
+        assert!(!d.done.iter().any(|(op, _)| *op == 2), "without node 4");
+    }
+
+    /// The service refuses the drop at the version it was decided for: it never will be made, and
+    /// nothing else may be asked for the chunk. Asking again at once would not end.
+    #[test]
+    fn an_adopted_drop_that_is_refused_for_good_ends_the_target() {
+        let mut d = Dropping::new();
+        d.assert_adopted("then refused");
+        // An answer to the first request, which the drop did not go out with again.
+        d.answer(d.req, false);
+        assert!(!d.t.is_deposed());
+        d.collect();
+        d.t.take_events();
+        d.answer(d.req, false);
+        assert!(d.t.is_deposed());
+        let events = d.t.take_events();
+        assert!(
+            matches!(events[..], [Event::Suspect { node: 2, chunk: 0, reason }] if reason.contains("refused")),
+            "{events:?}"
+        );
+    }
+
+    /// The driver may leave the drop out of the request, and node 2 is then not suspected of what
+    /// the service made of the rest.
+    #[test]
+    fn a_request_without_the_adopted_drop_settles_nothing() {
+        for applied in [false, true] {
+            let mut d = Dropping::new();
+            d.assert_adopted("not sent");
+            let old = d.req;
+            d.now += Timing::default().meta_timeout;
+            d.t.tick(d.now);
+            let asked = d.t.take_output().into_iter().find_map(|o| match o {
+                Output::Meta {
+                    req,
+                    body: MetaRequest::ChangeIsr { .. },
+                } => Some(req),
+                _ => None,
+            });
+            let req = asked.expect("the drop again");
+            assert!(req > old);
+            d.t.proposed(req, vec![]);
+            d.answer(req, applied);
+            assert!(!d.t.is_deposed() && d.t.take_events().is_empty());
+        }
+    }
+
+    /// Chunk 1's change neither waits for the adopted drop of chunk 0 nor is refused with it.
+    #[test]
+    fn an_adopted_drop_goes_in_a_request_of_its_own() {
+        let mut d = Dropping::new();
+        d.assert_adopted("early");
+        d.t.fail_peer(d.now, 3);
+        let mut chunks = Vec::new();
+        for _ in 0..4 {
+            d.time_out();
+            assert_eq!(d.asked.len(), 1, "{:?}", d.asked);
+            chunks.push(d.asked[0].chunk);
+        }
+        assert!(
+            chunks == [0, 1, 0, 1] || chunks == [1, 0, 1, 0],
+            "{chunks:?}"
+        );
     }
 }

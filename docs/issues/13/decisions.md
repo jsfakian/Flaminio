@@ -846,7 +846,7 @@ VMs cannot run the data plane (#83).
     header it had marked, so it can never delete a new volume of the same name. A damaged header's deletion, which goes
     round its loop, stops when the header is no longer the one it found.
 27. **Only chunks held here bind a volume's size and chunk size** (R1-T1): they come from the peer and nothing checks
-    them, so a node that holds nothing takes those of the session it accepts, and checks again when the grant arrives.
+    them. A node that holds nothing sets them with the first chunk it creates, and checks again when the grant arrives.
 28. **A late grant is checked against the fence in memory too** (R1-T2), not only against that of the chunks on disk.
 29. **A volume whose lookup answered nobody, or failed, is not read again for 500 ms** (R1-T3); one that is gone, for 3 s.
     A read also keeps the rows that nobody asked for yet, from the first one asked for on, up to 256 a volume (S17 kept

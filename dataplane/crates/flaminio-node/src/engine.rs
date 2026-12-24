@@ -4562,8 +4562,8 @@ impl<D: BlockDevice> Engine<D> {
                     record,
                 } => {
                     (self.log)(&format!(
-                        "flaminio-node: {volume}: chunk {chunk}: {} no longer holds it: adopted \
-                         the committed record at version {}",
+                        "flaminio-node: {volume}: chunk {chunk}: {} says that it no longer \
+                         holds it: adopted its drop at version {}, to be confirmed",
                         name(node),
                         record.isr_ver
                     ));

@@ -5869,7 +5869,7 @@ impl ThreeNodes {
     }
 }
 
-const ADOPTED: &str = "v: chunk 0: fl-b no longer holds it: adopted the committed record";
+const ADOPTED: &str = "v: chunk 0: fl-b says that it no longer holds it: adopted its drop";
 
 /// S18: fl-b says that it no longer holds the chunk, and the writes go on without the service.
 /// Its other chunk stays in sync: a write of it completes only with fl-b, as fl-a cannot change
@@ -6033,7 +6033,7 @@ fn a_target_adopts_the_drop_of_its_own_copy() {
         data: data.clone().into(),
     };
     n.a.io(1, write);
-    let adopted = "v: chunk 0: fl-a no longer holds it: adopted the committed record";
+    let adopted = "v: chunk 0: fl-a says that it no longer holds it: adopted its drop";
     assert_eq!(n.logged(adopted), 1, "{:?}", n.log.borrow());
     assert_eq!(sessions(), before, "saved by a new session");
     let read = Io::Read {
@@ -6089,7 +6089,7 @@ fn a_direct_read_of_a_deleted_copy_goes_to_another_member() {
         assert!(!matches!(o, Output::LocalRead(_)), "read a deleted copy");
         matches!(o, Output::Done { op: 2, result, .. } if result.is_ok())
     });
-    let adopted = n.logged("adopted the committed record");
+    let adopted = n.logged("adopted its drop");
     assert_eq!(adopted, 0, "{:?}", n.log.borrow());
     n.end();
 }

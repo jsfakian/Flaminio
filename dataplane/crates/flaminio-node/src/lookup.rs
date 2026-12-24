@@ -304,6 +304,10 @@ impl<R> Lookups<R> {
         }
         volume.records.retain(|_, (at, _)| fresh(*at, now));
         let answered = self.due.len();
+        // The rows from the first one asked for on are kept too, as far as there is room: a peer
+        // that asks for one chunk after the other has not each of them read for it.
+        let asked = volume.waiters.iter().map(|w| w.lookup.chunk);
+        let asked = asked.filter(|&c| c >= first).min().unwrap_or(first);
         for waiter in std::mem::take(&mut volume.waiters) {
             let chunk = waiter.lookup.chunk;
             let row = (chunk.checked_sub(first)).and_then(|i| rows.get(i as usize));
@@ -321,6 +325,15 @@ impl<R> Lookups<R> {
                 volume.records.insert(chunk, (now, record));
             }
             self.due.push((waiter, frame));
+        }
+        let rows = (first..).zip(&rows).skip((asked - first) as usize);
+        for (chunk, row) in rows {
+            if volume.records.len() >= LOOKUP_WAITERS_PER_VOLUME {
+                break;
+            }
+            if let Some(record) = record_of(own, &header, row) {
+                volume.records.insert(chunk, (now, record));
+            }
         }
         // Else a peer that asks again at once keeps a read in flight all the time.
         volume.paused = (self.due.len() == answered).then_some(now + LOOKUP_PAUSE);
@@ -526,17 +539,30 @@ mod tests {
         let soon = now + LOOKUP_CACHE_FOR - Duration::from_millis(1);
         ask(&mut l, soon, "v", 0, 3);
         assert_eq!(due(&mut l), [(3, 0)]);
-        // Only what was asked for and does not name this store is kept.
-        for (chunk, req) in [(1, 4), (2, 5)] {
-            ask(&mut l, soon, "v", chunk, req);
-            assert_eq!(due(&mut l), []);
-        }
-        assert_eq!(read_name(l.start()), "v");
-        l.answered(soon, &own(), whole("v", 4));
-        assert_eq!(due(&mut l), [(5, 2)]);
-        ask(&mut l, now + LOOKUP_CACHE_FOR, "v", 0, 6);
+        // So is a chunk read with it, but not one that names this store.
+        ask(&mut l, soon, "v", 2, 4);
+        assert_eq!(due(&mut l), [(4, 2)]);
+        assert!(!l.ready());
+        ask(&mut l, now + LOOKUP_CACHE_FOR, "v", 0, 5);
         assert_eq!(due(&mut l), [], "answered from an old read");
         assert_eq!(read_name(l.start()), "v");
+        l.answered(now + LOOKUP_CACHE_FOR, &own(), whole("v", 4));
+        assert_eq!(due(&mut l), [(5, 0)]);
+        ask(&mut l, now + LOOKUP_CACHE_FOR, "v", 1, 6);
+        assert_eq!(due(&mut l), []);
+        assert_eq!(read_name(l.start()), "v");
+    }
+
+    #[test]
+    fn the_rows_kept_are_bounded_and_start_at_the_chunk_asked_for() {
+        let (mut l, now) = (Test::default(), Instant::now());
+        ask(&mut l, now, "v", 1000, 1);
+        l.start().unwrap();
+        l.answered(now, &own(), whole("v", 4000));
+        due(&mut l);
+        let kept = &l.volumes[&life("v")].records;
+        assert_eq!(kept.len(), LOOKUP_WAITERS_PER_VOLUME);
+        assert_eq!(kept.keys().next(), Some(&1000));
     }
 
     /// A peer that asks again and again for what gets no answer keeps no read in flight.
