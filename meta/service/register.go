@@ -260,7 +260,7 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 		return nil, status.Error(codes.Aborted, "heartbeat raced another change of the node")
 	}
 	if changed {
-		logNodeState(ctx, r.GetNode(), st, next, rev)
+		logNodeState(nodeStateAttrs(ctx, r.GetNode(), st, next), rev)
 	}
 	return &metav1.NodeHeartbeatResponse{TtlSeconds: uint32(s.opts.TTL / time.Second)}, nil
 }

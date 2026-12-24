@@ -340,3 +340,10 @@ Reviewers: code-reviewer, security-reviewer, on the fixes of round 1 (b5f349fc..
 - **R2-C1, Low:** every attach lists all nodes first. Fixed: it reads and compares the state of the volume's failed nodes only, which
   also closes the window left by round 1.
 - **R2-C2, R2-C3, Nits:** two comments. Fixed.
+
+### Review round 3 — b5fa8216
+
+Reviewers: code-reviewer, security-reviewer, on the fixes of round 2 (2397ab8f..b5fa8216). All of round 2 is fixed.
+
+- **R3-C1, Low (R3-S1, Nit):** a fail or admit whose commit is not confirmed is not logged. Fixed, as for the policy.
+- **R3-C2, Nit:** a paragraph of the guide not wrapped. Fixed.

@@ -191,6 +191,16 @@ func TestNodeStates(t *testing.T) {
 				}
 			}
 		}
+		// An answer lost, committed: who asked for what is logged all the same.
+		rev, logged := nodeOf(t, s, "b").StateRevision, len(log())
+		lossy := New(&loseAnswerKV{KV: store, key: nodeStateKey("b")}, Options{TrustDomain: "lab"})
+		if _, err := setState(lossy, "b", actAdmit, rev); code(err) != codes.Unavailable {
+			t.Fatalf("a lost answer: %v", err)
+		}
+		if l := log()[logged:]; len(l) != 1 || l[0]["msg"] != "node state may have changed: the store did not confirm it" || l[0]["caller"] != admin ||
+			l[0]["node"] != "b" || l[0]["to"] != string(domain.NodeMissing) || l[0]["reason"] != "by hand" || l[0]["expected_revision"] != float64(rev) || l[0]["peer"] == nil || l[0]["serial"] == nil {
+			t.Fatalf("log: %v", l)
+		}
 		after := records()
 		for k, rev := range before {
 			if after[k] != rev {

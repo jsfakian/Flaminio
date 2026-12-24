@@ -204,13 +204,15 @@ func (s *Service) changeNodeState(ctx context.Context, node string, decide trans
 		ops = append(ops, bumpPlacementGateOp())
 	}
 	rev, applied, err := s.kv.TxnRev(ctx, cmps, ops)
+	attrs := nodeStateAttrs(ctx, node, v.state, next)
 	if err != nil {
+		slog.Warn("node state may have changed: the store did not confirm it", append(attrs, "expected_revision", v.state.rev, "err", err)...)
 		return fail(err)
 	}
 	if !applied {
 		return v, transitionLost, nil
 	}
-	logNodeState(ctx, node, v.state, next, rev)
+	logNodeState(attrs, rev)
 	v.state = storedState{NodeStateRecord: next, rev: rev}
 	return v, transitionCommitted, nil
 }
@@ -232,14 +234,17 @@ func (s *Service) checkDataNode(ctx context.Context, node string, e kv.Entry, ok
 	return nil
 }
 
-func logNodeState(ctx context.Context, node string, from storedState, to domain.NodeStateRecord, rev int64) {
+func logNodeState(attrs []any, rev int64) {
+	slog.Info("node state changed", append(attrs, "revision", rev)...)
+}
+
+func nodeStateAttrs(ctx context.Context, node string, from storedState, to domain.NodeStateRecord) []any {
 	_, addr, serial := callerFields(ctx)
 	before := from.State
 	if from.err != nil {
 		before = "unreadable"
 	}
-	slog.Info("node state changed", "caller", to.Actor, "peer", addr, "serial", serial, "node", node,
-		"from", before, "to", to.State, "reason", to.Reason, "revision", rev)
+	return []any{"caller", to.Actor, "peer", addr, "serial", serial, "node", node, "from", before, "to", to.State, "reason", to.Reason}
 }
 
 // checkStateRevision refuses a request made on a state that is not the present one.
