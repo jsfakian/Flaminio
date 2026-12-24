@@ -572,6 +572,95 @@ func TestReleases(t *testing.T) {
 	}
 }
 
+// S6 of docs/issues/72: the ledgers from the records, and the exit code 2 for a node left behind.
+func TestCapacityInit(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	if err := f.create("v"); err != nil {
+		t.Fatal(err)
+	}
+	put := func(key, value string) {
+		t.Helper()
+		if ok, err := f.store.Txn(context.Background(), nil, []kv.Op{{Key: key, Value: []byte(value)}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	type rows struct {
+		Nodes []struct {
+			Node                           string
+			HadLedger, Initialized, Marked bool
+			BlockedBy                      string
+		}
+	}
+	run := func(args ...string) (rows, string, error) {
+		t.Helper()
+		out, errOut, err := f.run(admin, append([]string{"capacity-init"}, args...)...)
+		var r rows
+		if jerr := json.Unmarshal([]byte(out), &r); jerr != nil {
+			t.Fatalf("%q: %v (%v)", out, jerr, err)
+		}
+		return r, errOut, err
+	}
+	r, errOut, err := run()
+	if err != nil || errOut != "" || len(r.Nodes) != 5 || r.Nodes[0].Initialized {
+		t.Fatalf("%+v %q %v", r, errOut, err)
+	}
+	if f.timeLeft < 29*time.Minute {
+		t.Fatalf("capacity-init has %v", f.timeLeft)
+	}
+	if r, _, err = run("--all"); err != nil || !r.Nodes[0].Initialized {
+		t.Fatalf("%+v %v", r, err)
+	}
+	// Its volume damaged, a node keeps its ledger or, with none, takes no copies.
+	v, err := f.svc.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := v.Volume.Chunks[0].ReplicaRefs[0].Node
+	put("/flaminio/v1/volumes/v", "not json")
+	if _, errOut, err = run("--all"); !errors.Is(err, errCapacityUnfinished) || errOut != "capacity-init: "+node+" blocked by v: kept its earlier ledger; run it again with --all once v clears\n" {
+		t.Fatalf("%q %v", errOut, err)
+	}
+	put("/flaminio/v1/capacity/"+node, "not json")
+	if _, errOut, err = run(); !errors.Is(err, errCapacityUnfinished) || errOut != "capacity-init: "+node+" blocked by v: wait for its confirmations or repair it, then run it again\n" {
+		t.Fatalf("%q %v", errOut, err)
+	}
+	before := f.total()
+	for _, args := range [][]string{{"capacity-init", "-all"}, {"capacity-init", "--all", "x"}, {"heartbeat", "fl-a", "1G"}, {"heartbeat", "fl-a", "x", "1"}, {"heartbeat", "fl-a", "1G", "-1"}} {
+		if _, _, err := f.run(admin, args...); err == nil {
+			t.Fatalf("%v succeeded", args)
+		}
+	}
+	if f.total() != before {
+		t.Fatal("a malformed command reached the service")
+	}
+	if _, _, err := f.run(f.as("io", pki.NodeID(td, "fl-a", "io")), "capacity-init"); err == nil {
+		t.Fatal("a node computed the ledgers")
+	}
+	if !strings.Contains(usage, "|capacity-init|") || !strings.Contains(usage, "  capacity-init: ") {
+		t.Fatal("the usage text does not name capacity-init")
+	}
+}
+
+func TestUnfinishedLines(t *testing.T) {
+	for want, n := range map[string]*metav1.NodeCharge{
+		"":                             {Node: "n", HadLedger: true},
+		"n still marked: run it again": {Node: "n", Marked: true},
+		"n blocked by v: raced a release: run it again":                                  {Node: "n", Marked: true, HadLedger: true, BlockedBy: "v"},
+		"n blocked by v: wait for its confirmations or repair it, then run it again":     {Node: "n", Marked: true, BlockedBy: "v"},
+		"n blocked by v: kept its earlier ledger; run it again with --all once v clears": {Node: "n", HadLedger: true, BlockedBy: "v"},
+	} {
+		var b bytes.Buffer
+		err := reportUnfinished(&b, &metav1.InitCapacityResponse{Nodes: []*metav1.NodeCharge{n}})
+		if want != "" {
+			want = "capacity-init: " + want + "\n"
+		}
+		if b.String() != want || (err == nil) != (want == "") {
+			t.Errorf("%q %v, want %q", b.String(), err, want)
+		}
+	}
+}
+
 // S15 of docs/issues/16: a node's data plane, at the right address and signed by the same CA,
 // does not pass for the metadata service.
 func TestClientChecksMeta(t *testing.T) {

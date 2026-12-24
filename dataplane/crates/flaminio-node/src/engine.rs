@@ -1501,6 +1501,8 @@ enum MetaWait {
         volume: String,
         generation: u64,
         chunk: u32,
+        /// Whose copy it replaces.
+        node: NodeId,
     },
     ReplaceDrop {
         volume: String,
@@ -4085,6 +4087,7 @@ impl<D: BlockDevice> Engine<D> {
                 volume,
                 generation,
                 chunk,
+                node,
             } => {
                 let Some(rt) = self
                     .targets
@@ -4113,7 +4116,11 @@ impl<D: BlockDevice> Engine<D> {
                         );
                     }
                     Answer::Failed { code, message } => {
-                        rt.members.refuse(&[chunk]);
+                        if code == flaminio_metaclient::Code::ResourceExhausted {
+                            rt.members.refuse_full(chunk, node);
+                        } else {
+                            rt.members.refuse(&[chunk]);
+                        }
                         eprintln!(
                             "flaminio-node: {volume}: ReplaceReplicaStore failed: {code:?}: {message}"
                         );
@@ -5714,6 +5721,7 @@ impl<D: BlockDevice> Engine<D> {
                 let Some(operation) = new_operation() else {
                     return;
                 };
+                let node = old.node;
                 let old = ref_pb(&rt.nodes, old);
                 eprintln!(
                     "flaminio-node: {volume}: replacing store {} of {} chunk {chunk}",
@@ -5740,6 +5748,7 @@ impl<D: BlockDevice> Engine<D> {
                         volume,
                         generation,
                         chunk,
+                        node,
                     },
                 )
             }
@@ -8913,6 +8922,7 @@ mod metadata_tests {
                 volume: "v".into(),
                 generation: 1,
                 chunk: 0,
+                node: 1,
             },
         );
         f.answer(
@@ -9638,9 +9648,9 @@ mod metadata_tests {
         }
     }
 
-    /// A refused replacement neither repeats at once nor holds up the next chunk's.
-    #[test]
-    fn a_refused_replacement_waits_for_the_next_refresh() {
+    /// fl-b has a new store, and each chunk's copy on its old one waits to be replaced: the first
+    /// request is out.
+    fn lost_on_b() -> (Fixture, pb::Volume) {
         let mut f = Fixture::new(1);
         f.identity();
         f.engine.peer_stores.insert(
@@ -9657,6 +9667,31 @@ mod metadata_tests {
             rt.merge_chunk(i, row);
         }
         f.engine.drive_replacement("v");
+        (f, v)
+    }
+
+    /// A node without room is not asked about its next chunk either.
+    #[test]
+    fn a_full_node_is_asked_again_after_the_next_refresh() {
+        let (mut f, v) = lost_on_b();
+        let sent = |f: &Fixture| waiting(f, |w| matches!(w, MetaWait::Replace { .. }));
+        let id = sent(&f).expect("no request");
+        f.answer(
+            id,
+            Answer::Failed {
+                code: flaminio_metaclient::Code::ResourceExhausted,
+                message: "full".into(),
+            },
+        );
+        assert_eq!(sent(&f), None, "asked again at once");
+        f.refresh(v);
+        assert!(sent(&f).is_some(), "not asked again after a refresh");
+    }
+
+    /// A refused replacement neither repeats at once nor holds up the next chunk's.
+    #[test]
+    fn a_refused_replacement_waits_for_the_next_refresh() {
+        let (mut f, v) = lost_on_b();
         let refused = [
             Answer::ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse::default()),
             Answer::Failed {
