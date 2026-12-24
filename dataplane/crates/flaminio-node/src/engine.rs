@@ -31,7 +31,7 @@ use crate::clock::{ClockDomain, ClockGeneration, ClockObserver, ClockSample, Suc
 use bytes::Bytes;
 use flaminio_metaclient::{Answer, Call, MetaClient, pb};
 use flaminio_net::BLOCK;
-use flaminio_net::frame::Frame;
+use flaminio_net::frame::{Frame, RecordRef};
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::initialization::VerifiedInitialization;
 use flaminio_net::session::AcceptedIdentity;
@@ -42,7 +42,7 @@ use flaminio_repl::maintenance::{End, MAX_LISTED, Maintainer, Output as MOut};
 use flaminio_repl::meta::{
     ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
 };
-use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
+use flaminio_repl::msg::{ChunkRecord, FromReplica, Request, Response, ToReplica};
 use flaminio_repl::release::Listed;
 use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
 use flaminio_repl::target::{Event, FastRead, Op, OpResult, Output as TOut, ResyncSummary, Target};
@@ -50,8 +50,11 @@ use flaminio_repl::types::{Block, NodeId, ReplicaRef as CoreRef, Role, Timing};
 use flaminio_store::BlockDevice;
 use smol::channel;
 
+use crate::lookup::{Lookups, VolumeLife, Waiter};
 use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
-use crate::replica::{ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32};
+use crate::replica::{
+    ChunkCopy, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
+};
 use flaminio_repl::msg::ReplicaGrantProof;
 use flaminio_repl::replica::{BootstrapAction, GrantPage};
 use flaminio_repl::types::{BootstrapId, Profile as IdentityProfile};
@@ -497,6 +500,11 @@ pub enum Input {
         len: u64,
         reply: mpsc::Sender<Option<Vec<u8>>>,
     },
+    /// The chunk copies on this node, of every volume or of one, from memory.
+    ListCopies {
+        volume: Option<String>,
+        reply: mpsc::Sender<Vec<ChunkCopy>>,
+    },
     /// Test only: drop every request from other nodes' targets until this instant.
     #[doc(hidden)]
     Deafen {
@@ -751,6 +759,8 @@ enum Sess {
     Remote {
         session: u64,
         key: Key,
+        /// The store that the Hello named.
+        store: [u8; 16],
         roles: BTreeMap<u32, Role>,
     },
 }
@@ -906,6 +916,59 @@ impl TargetRt {
         Some(CoreRef::new(self.node_id(&r.node), store))
     }
 
+    /// A `NotHeld` of node `from`. Its sender is the store of the session: the frame names none.
+    /// A record that names a node unknown here is none of this target's changes.
+    fn not_held(
+        &mut self,
+        from: NodeId,
+        session: u64,
+        frame: Frame,
+    ) -> Option<(u64, Response<Payload>)> {
+        let Frame::NotHeld {
+            req,
+            chunk,
+            epoch,
+            isr_ver,
+            replicas,
+            isr,
+        } = frame
+        else {
+            return None;
+        };
+        let store = match self.sessions.get(&from)? {
+            Sess::Local {
+                session: s,
+                sref: Some(sref),
+                ..
+            } if *s == session => sref.store,
+            Sess::Remote {
+                session: s, store, ..
+            } if *s == session => *store,
+            _ => return None,
+        };
+        // A read answered so gets no data.
+        self.reads.remove(&(from, req));
+        let known = |r: &RecordRef| {
+            let node = self.nodes.iter().position(|n| *n == r.node)?;
+            Some(CoreRef::new(node as NodeId, r.store))
+        };
+        let refs = |refs: &[RecordRef]| refs.iter().map(known).collect::<Option<BTreeSet<_>>>();
+        let record = refs(&replicas)
+            .zip(refs(&isr))
+            .map(|(replicas, isr)| ChunkRecord {
+                epoch,
+                isr_ver,
+                replicas,
+                isr,
+            });
+        let body = Response::NotHeld {
+            chunk,
+            sender: CoreRef::new(from, store),
+            record,
+        };
+        Some((req, body))
+    }
+
     /// Keeps chunks out of the Hellos to the stores that are not assigned them.
     fn withhold(&mut self, peers: &PeerStores) {
         for (n, name) in self.nodes.iter().enumerate().filter(|_| self.identity) {
@@ -984,12 +1047,12 @@ fn volume_lid(v: &pb::Volume) -> [u8; 16] {
 }
 
 /// The rows of each page of a volume but its last: what is asked for, and what the service sends.
-const PAGE_ROWS: usize = 128;
+pub(crate) const PAGE_ROWS: usize = 128;
 /// A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too. The client
 /// refuses a larger reply already.
 const PAGE_BYTES: usize = flaminio_metaclient::VOLUME_PAGE_BYTES;
 
-fn page_request(
+pub(crate) fn page_request(
     volume: &str,
     first_epoch: u64,
     lid: &[u8],
@@ -1083,7 +1146,7 @@ const MAX_FENCED_REFS: usize = 16;
 /// Bounds what a row of a page takes in memory, where an empty reference is far larger than in the
 /// page. The lists that [`valid_chunk_membership`] does not count are no longer than the service
 /// records them (`IdentityChunk.Validate` in meta/domain).
-fn valid_page_row(c: &pb::ChunkMeta, replicas: usize, min_isr: usize) -> bool {
+pub(crate) fn valid_page_row(c: &pb::ChunkMeta, replicas: usize, min_isr: usize) -> bool {
     c.released_refs.len() <= MAX_RELEASED_REFS
         && c.initial_pending_refs.len() <= replicas
         && c.isr_refs.len() <= replicas + 1
@@ -1185,7 +1248,7 @@ fn valid_store_uuid(uuid: &str) -> bool {
         && uuid.bytes().any(|b| b != b'0' && b != b'-')
 }
 
-fn identity_chunk(c: &pb::ChunkMeta) -> bool {
+pub(crate) fn identity_chunk(c: &pb::ChunkMeta) -> bool {
     c.identity_schema == 2 || !c.replica_refs.is_empty()
 }
 
@@ -1430,6 +1493,8 @@ enum MetaWait {
         volume: String,
         attempt: u64,
     },
+    /// The read in flight of [`Lookups`].
+    Lookup,
 }
 
 enum HelloSink {
@@ -1574,6 +1639,8 @@ pub struct Engine<D: BlockDevice> {
     release_busy: bool,
     /// Deletions of released copies to confirm, one call at a time.
     release_confirms: std::collections::VecDeque<pb::ConfirmReleaseRequest>,
+    /// Requests for chunks not held here, while their records are read.
+    lookups: Lookups<LocalFrom>,
     maintainer: Maintainer<String>,
     /// Maintenance generations, each until its `Detached` is taken: a clock or store fault drops
     /// none of their outputs.
@@ -1681,6 +1748,7 @@ impl<D: BlockDevice> Engine<D> {
             release_cursor: String::new(),
             release_busy: false,
             release_confirms: std::collections::VecDeque::new(),
+            lookups: Lookups::default(),
             maintainer,
             maintaining: BTreeSet::new(),
             next_maintenance: now,
@@ -1836,6 +1904,7 @@ impl<D: BlockDevice> Engine<D> {
         self.local.clear();
         self.local_reads.clear();
         self.meta_waits.clear();
+        self.lookups = Lookups::default();
         // Keep device work and its buffers alive. Poll/settle only work already submitted;
         // no queued network or client request is admitted after the gate closes.
         let permitted: BTreeSet<u64> = self
@@ -1975,6 +2044,9 @@ impl<D: BlockDevice> Engine<D> {
             Input::InspectLocal { reply, .. } => {
                 let _ = reply.send(None);
             }
+            Input::ListCopies { volume, reply } => {
+                let _ = reply.send(self.service.copies(volume.as_deref()));
+            }
             _ => {}
         }
         true
@@ -2013,6 +2085,9 @@ impl<D: BlockDevice> Engine<D> {
         // Relative timers only wake the driver; every awakened transition resamples BOOTTIME.
         if !self.targets.is_empty() || self.deleting.is_some() {
             t = t.min(Instant::now() + Duration::from_millis(10));
+        }
+        if self.lookups.ready() {
+            t = Instant::now();
         }
         if let Some(gather) = self.gather {
             let now = Instant::now();
@@ -2222,6 +2297,9 @@ impl<D: BlockDevice> Engine<D> {
                 self.settle_local(now);
                 let _ = reply.send(self.inspect(&volume, offset, len));
             }
+            Input::ListCopies { volume, reply } => {
+                let _ = reply.send(self.service.copies(volume.as_deref()));
+            }
             Input::Deafen { until } => self.deaf_until = Some(until),
             Input::Detach { volume, generation } => self.detach(&volume, generation),
             Input::DetachMaintenance {
@@ -2313,6 +2391,8 @@ impl<D: BlockDevice> Engine<D> {
             self.drain(now, &v);
         }
         self.flush_local(now);
+        self.lookups.prune(now);
+        self.lookup_turn(now);
         self.delete_turn(now);
         self.tombstone_turn(now);
         self.release_turn(now);
@@ -2411,6 +2491,44 @@ impl<D: BlockDevice> Engine<D> {
                 sessions: self.service.sessions_started(),
             },
         );
+    }
+
+    /// Has the record read for a request whose chunk is not held here.
+    fn ask_lookup(&mut self, now: Instant, route: LocalFrom, lookup: Lookup) {
+        let name = match &route {
+            LocalFrom::Conn(conn) => match self.conns.get(conn) {
+                Some(live) => live.volume.clone(),
+                None => return,
+            },
+            LocalFrom::Target { volume, .. } => volume.clone(),
+        };
+        let life = VolumeLife {
+            name,
+            first_epoch: lookup.session.first_epoch,
+            legacy_incarnation: lookup.session.legacy_incarnation,
+        };
+        self.lookups.ask(now, life, Waiter { route, lookup });
+    }
+
+    /// Answers the requests whose record was read, and starts the next read.
+    fn lookup_turn(&mut self, now: Instant) {
+        if !self.lookups.ready() {
+            return;
+        }
+        let (mut from, mut replies) = (Vec::new(), Vec::new());
+        for (Waiter { route, lookup }, frame) in self.lookups.take_due() {
+            if self.service.not_held(lookup.session, lookup.chunk) {
+                from.push(route);
+                replies.push(Reply::Send(frame));
+            }
+        }
+        if !from.is_empty() {
+            self.deliver_local(now, from, replies);
+            self.flush_local(now);
+        }
+        if let Some(call) = self.lookups.start() {
+            self.meta_call(call, MetaWait::Lookup);
+        }
     }
 
     fn own_ref(&self) -> pb::ReplicaRef {
@@ -2535,6 +2653,7 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         self.flush_local(now);
+        self.lookup_turn(now);
         self.fail_store_targets();
     }
 
@@ -3325,6 +3444,10 @@ impl<D: BlockDevice> Engine<D> {
         self.fail_store_targets();
         let mut touched = Vec::new();
         for (from, reply) in from.into_iter().zip(replies) {
+            if let Reply::Lookup(lookup) = reply {
+                self.ask_lookup(now, from, lookup);
+                continue;
+            }
             match from {
                 LocalFrom::Conn(c) => {
                     if let Some(live) = self.conns.get(&c) {
@@ -3879,6 +4002,15 @@ impl<D: BlockDevice> Engine<D> {
                     _ => self.release_cursor.clear(),
                 }
             }
+            MetaWait::Lookup => {
+                let own = RecordRef {
+                    node: self.cfg.node.clone(),
+                    store: self.service.store_id(),
+                };
+                if let Some(call) = self.lookups.answered(now, &own, answer) {
+                    self.meta_call(call, MetaWait::Lookup);
+                }
+            }
             MetaWait::ConfirmRelease => {
                 self.release_busy = false;
                 if let Answer::Failed { code, message } = answer {
@@ -4393,6 +4525,7 @@ impl<D: BlockDevice> Engine<D> {
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
+        let mut adopted = false;
         for e in rt.sm.take_events() {
             let name = |node: NodeId| rt.nodes.get(node as usize).map_or("?", String::as_str);
             match e {
@@ -4403,10 +4536,31 @@ impl<D: BlockDevice> Engine<D> {
                 Event::ResyncSummary(s) => {
                     (self.log)(&resync_summary_line(volume, name(s.node), &s));
                 }
-                // Only a change given to `Target::proposed` is adopted.
-                Event::Adopted { .. } => {}
+                Event::Adopted {
+                    node,
+                    chunk,
+                    record,
+                } => {
+                    rt.members.adopt(chunk, &record);
+                    if let Some(row) = rt.members.rows().get(chunk as usize) {
+                        rt.view.chunks[chunk as usize] = row.view();
+                    }
+                    adopted = true;
+                    (self.log)(&format!(
+                        "flaminio-node: {volume}: chunk {chunk}: {} no longer holds it: adopted \
+                         the committed record at version {}",
+                        name(node),
+                        record.isr_ver
+                    ));
+                }
             }
         }
+        if adopted {
+            self.close_stale_role_sessions(now, volume);
+        }
+        let Some(rt) = self.targets.get_mut(volume) else {
+            return;
+        };
         let generation = rt.generation;
         let outs = rt.sm.take_output();
         for o in outs {
@@ -4472,7 +4626,7 @@ impl<D: BlockDevice> Engine<D> {
                         // The core retains its pending work and retries after its timeout.
                         continue;
                     }
-                    let rt = self.targets.get(volume).expect("target");
+                    let rt = self.targets.get_mut(volume).expect("target");
                     let chunks: Vec<u32> = changes.iter().map(|c| c.chunk).collect();
                     if !valid_isr_indices(&chunks, rt.view.chunks.len()) {
                         continue;
@@ -4500,6 +4654,8 @@ impl<D: BlockDevice> Engine<D> {
                             continue;
                         }
                         chunks = named.iter().map(|c| c.chunk).collect();
+                        let proposals = rt.members.proposals(epoch, &named);
+                        rt.sm.proposed(req, proposals);
                         pb::ChangeIsrRequest {
                             volume: volume.to_string(),
                             epoch,
@@ -5221,11 +5377,13 @@ impl<D: BlockDevice> Engine<D> {
             let key = self.next_key;
             self.next_key += 1;
             let roles = Self::roles_for(rt, to);
+            let store = self.peer_stores.get(&rt.nodes[to as usize]);
             if let Some(Sess::Remote { key: old, .. }) = rt.sessions.insert(
                 to,
                 Sess::Remote {
                     session: msg.session,
                     key,
+                    store: store.map_or([0; 16], |&(store, ..)| store),
                     roles,
                 },
             ) {
@@ -5316,6 +5474,14 @@ impl<D: BlockDevice> Engine<D> {
                     let local = self.targets[volume].local;
                     self.reply_to_target(now, volume, local, msg.session, frame);
                 }
+                crate::replica::Admit::Reply(Reply::Lookup(lookup)) => {
+                    let route = LocalFrom::Target {
+                        volume: volume.to_string(),
+                        generation: rt.generation,
+                        session: msg.session,
+                    };
+                    self.ask_lookup(now, route, lookup);
+                }
                 crate::replica::Admit::Reply(_) => {} // the target's timeout handles it
             }
             return;
@@ -5364,7 +5530,11 @@ impl<D: BlockDevice> Engine<D> {
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
-        let Some((req, body)) = from_frame(frame) else {
+        let answer = match frame {
+            Frame::NotHeld { .. } => rt.not_held(from, session, frame),
+            frame => from_frame(frame),
+        };
+        let Some((req, body)) = answer else {
             return;
         };
         if let Response::Data(p) = &body {
@@ -8733,8 +8903,9 @@ mod metadata_tests {
     }
 
     /// Volume "w", with chunks 0 to 2 held here for a session of fl-b.
-    fn hold_w(f: &mut Fixture, session: u64, epoch: u64) {
-        f.engine
+    fn hold_w(f: &mut Fixture, session: u64, epoch: u64) -> SessionRef {
+        let (sref, _) = f
+            .engine
             .service
             .hello(&Accepted {
                 peer_node: "fl-b".into(),
@@ -8754,6 +8925,7 @@ mod metadata_tests {
                 chunks: vec![0, 1, 2],
             })
             .unwrap();
+        sref
     }
 
     /// Starts a sweep, and returns its listing call.
@@ -8826,12 +8998,165 @@ mod metadata_tests {
         assert_eq!(f.engine.release_cursor, "more");
     }
 
+    /// S17: a request for a deleted chunk is answered with its record, unless what it was asked
+    /// on is over by then, or the chunk is held again.
+    #[test]
+    fn a_read_of_a_deleted_chunk_is_answered_with_its_record() {
+        type Then = fn(&mut Fixture);
+        let cases: [(&str, bool, Then); 4] = [
+            ("nothing since", true, |_| {}),
+            ("a later session", false, |f| {
+                hold_w(f, 2, 7);
+            }),
+            ("a newer epoch", false, |f| {
+                hold_w(f, 1, 8);
+            }),
+            ("its connection closed", false, |f| {
+                f.engine.handle(Input::Net(NetEvent::Closed { conn: 90 }));
+            }),
+        ];
+        for (name, answered, then) in cases {
+            let mut f = Fixture::new(1);
+            let sref = hold_w(&mut f, 1, 7);
+            let id = ask_releases(&mut f);
+            f.answer(
+                id,
+                Answer::ListReleases(pb::ListReleasesResponse {
+                    volumes: vec![released("w", &[1])],
+                    next_cursor: String::new(),
+                }),
+            );
+            let (tx, replies) = channel::unbounded();
+            let live = LiveConn {
+                session: sref,
+                replies: tx,
+                peer: "fl-b".into(),
+                volume: "w".into(),
+                assignment_bytes: 0,
+            };
+            f.engine.conns.insert(90, live);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            f.engine.meta = Box::new(RecMeta(calls.clone()));
+            for req in [5, 6] {
+                f.engine.handle(Input::Net(NetEvent::Request {
+                    conn: 90,
+                    frame: Frame::Read {
+                        req,
+                        chunk: 1,
+                        ext: Extent::new(0, 1),
+                    },
+                }));
+                f.engine.flush();
+            }
+            let reads = |calls: &[Call]| {
+                (calls.iter())
+                    .filter(|c| matches!(c, Call::GetVolume(r) if r.id == "w"))
+                    .count()
+            };
+            assert_eq!(reads(&calls.lock().unwrap()), 1, "{name}");
+            then(&mut f);
+            let row = pb::ChunkMeta {
+                isr_ver: 3,
+                replica_refs: vec![store_of("fl-b", 81), store_of("fl-c", 82)],
+                isr_refs: vec![store_of("fl-b", 81)],
+                identity_schema: 2,
+                ..Default::default()
+            };
+            let volume = pb::Volume {
+                id: "w".into(),
+                first_epoch: 1,
+                epoch: 7,
+                replicas: 2,
+                min_isr: 1,
+                identity_schema: 2,
+                chunks: vec![row; 4],
+                ..Default::default()
+            };
+            let id = waiting(&f, |w| matches!(w, MetaWait::Lookup)).expect("no read");
+            f.answer(
+                id,
+                Answer::GetVolume(pb::GetVolumeResponse {
+                    volume: Some(volume),
+                }),
+            );
+            f.engine.flush();
+            let got: Vec<_> = std::iter::from_fn(|| replies.try_recv().ok())
+                .filter_map(|r| match r {
+                    Reply::Send(Frame::NotHeld { req, chunk, .. }) => Some((req, chunk)),
+                    _ => None,
+                })
+                .collect();
+            let want: &[_] = if answered { &[(5, 1), (6, 1)] } else { &[] };
+            assert_eq!(got, want, "{name}");
+            assert!(!f.engine.lookups.ready(), "{name}");
+        }
+    }
+
+    /// The sender of a `NotHeld` is the store of its session, whatever the record says, and the
+    /// read that it answers waits for no data.
+    #[test]
+    fn a_not_held_is_from_the_store_of_its_session() {
+        let mut f = Fixture::new(1);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        let peer = rt.nodes.iter().position(|n| n == "fl-b").unwrap() as NodeId;
+        let sess = Sess::Remote {
+            session: 4,
+            key: 9,
+            store: [81; 16],
+            roles: BTreeMap::new(),
+        };
+        rt.sessions.insert(peer, sess);
+        let on = |node: &str| {
+            vec![RecordRef {
+                node: node.into(),
+                store: [82; 16],
+            }]
+        };
+        let frame = |replicas: &str, isr: &str| Frame::NotHeld {
+            req: 5,
+            chunk: 0,
+            epoch: 7,
+            isr_ver: 3,
+            replicas: on(replicas),
+            isr: on(isr),
+        };
+        rt.reads.insert((peer, 5), 4096);
+        rt.reads.insert((peer, 6), 4096);
+        assert!(rt.not_held(peer, 3, frame("fl-b", "fl-b")).is_none());
+        assert_eq!(rt.reads.len(), 2, "an earlier session's answer");
+        let known = CoreRef::new(peer, [82; 16]);
+        for (replicas, isr, resolved) in [
+            ("fl-b", "fl-b", true),
+            ("fl-z", "fl-b", false),
+            ("fl-b", "fl-z", false),
+        ] {
+            let Some((5, Response::NotHeld { sender, record, .. })) =
+                rt.not_held(peer, 4, frame(replicas, isr))
+            else {
+                panic!("not taken");
+            };
+            assert_eq!(sender, CoreRef::new(peer, [81; 16]));
+            let want = resolved.then(|| ChunkRecord {
+                epoch: 7,
+                isr_ver: 3,
+                replicas: [known].into(),
+                isr: [known].into(),
+            });
+            assert_eq!(record, want);
+        }
+        assert!(rt.reads.keys().eq([&(peer, 6)]));
+    }
+
     #[test]
     fn released_chunks_are_kept_unless_the_listing_still_holds() {
         type Then = fn(&mut Fixture);
         let cases: [(&str, Then); 3] = [
-            ("a session since the listing", |f| hold_w(f, 2, 7)),
-            ("a newer epoch", |f| hold_w(f, 1, 8)),
+            ("a session since the listing", |f| {
+                hold_w(f, 2, 7);
+            }),
+            ("a newer epoch", |f| {
+                hold_w(f, 1, 8);
+            }),
             ("a failed deletion", |f| {
                 f.engine.service.delete_fault =
                     Some(flaminio_store::StoreError::OutOfSpace("metadata page pool"));

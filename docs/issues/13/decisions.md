@@ -798,3 +798,14 @@ VMs cannot run the data plane (#83).
 18. **Two of #90's injected bugs are caught in other scripted runs than before,** since S9's missing row now prevents
     the harm where they were caught. `forget_without_mark` loses no data any more: `may_delete` keeps the copy. The
     mark is still needed, so that no later drop or move names the node, and that is what its run checks.
+19. **S10 is dropped: the test of item 5 passes** (`an_older_target_is_refused_after_the_last_copy_and_its_fence_are_gone`,
+    over TLS with three engines). After the restart the grant is the only guard: with a service that grants an older
+    epoch the test fails. The service there is a fake that compares what `OpenReplicaGrant` and `FinishReplicaGrant`
+    do; the real refusal is `TestReplicaGrantProtocol`'s. Remote, local, maintenance and legacy sessions all need a
+    fresh grant.
+20. **The `NotHeld` frame has tag 71.** Lookups are kept by name, first epoch and legacy incarnation, so a volume created
+    again starts afresh; cached answers go out at the next turn.
+21. **A replacement's own drop (`ReplaceDrop`) is not a proposal** a `NotHeld` can confirm: if its answer is lost, the
+    target learns it from its next view. Only a target cut off for that long waits, as today.
+22. **Follow-up, there before this issue:** a volume's deletion does not cancel a `Hello` whose grant has just finished,
+    which may leave a chunk that no record names. `copies` lists it.

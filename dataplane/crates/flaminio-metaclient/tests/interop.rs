@@ -1159,7 +1159,7 @@ impl Io {
 #[test]
 #[ignore = "needs a metadata service: make meta-interop"]
 fn a_store_is_replaced_with_the_go_service() {
-    use pb::Role::{Initial, Member, ReplacementDest};
+    use pb::Role::{Initial, Member, NotHeld, ReplacementDest};
     let _stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
     let dir = std::env::var("FLAMINIO_META_INTEROP_DIR").expect("set by make meta-interop");
@@ -1197,7 +1197,8 @@ fn a_store_is_replaced_with_the_go_service() {
 
     let old = b.store.clone();
     b.open_store("0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b");
-    b.roles(&token).expect_err("a new store is no member");
+    let none = b.roles(&token).unwrap();
+    assert_eq!(none, [NotHeld; 2], "a new store is no member");
     let op = [[5u8; 16], [6u8; 16]];
     assert!(!a.replace(0, &old, &b, &op[0]), "the ISR names the store");
     assert!(a.change(&[&a.store], &[], &[]));

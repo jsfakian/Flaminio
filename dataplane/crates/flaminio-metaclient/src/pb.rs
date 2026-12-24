@@ -525,6 +525,8 @@ pub enum Role {
     MoveDest = 3,
     ReplacementDest = 4,
     Rejoin = 5,
+    /// The chunk's record does not name the caller's store.
+    NotHeld = 6,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

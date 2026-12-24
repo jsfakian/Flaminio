@@ -26,7 +26,7 @@ use flaminio_repl::meta::{
 };
 use flaminio_repl::replacement::Change;
 use flaminio_repl::target::ResyncSummary;
-use flaminio_repl::types::{NodeId, Profile, ReplicaRef, Role, Timing};
+use flaminio_repl::types::{NodeId, Profile, ReplicaRef, Timing};
 use flaminio_store::{MemDevice, Store, StoreConfig};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
@@ -103,9 +103,26 @@ struct Model {
     exact: Option<IdentityMetadata>,
     /// Signs the tokens of `exact`'s maintenance starts.
     signer: Option<Ed25519KeyPair>,
+    /// The next change that drops this store commits, its answer is lost, and its target reaches
+    /// the service no more.
+    cut_after_drop: Option<ReplicaRef>,
+    /// This node reaches the service no more.
+    cut_off: Option<String>,
+    /// Another listing of the releases follows each at once, as after a page.
+    sweeping: bool,
+    listings: u64,
+    /// Changes the record of chunk 0 that this node reads.
+    forged: Option<(String, Forge)>,
+    /// Grants opened, with the chunks of each, and refused, by node.
+    opened: BTreeMap<String, Vec<Vec<u32>>>,
+    refused: BTreeMap<String, u32>,
 }
 
+type Forge = fn(&mut pb::ChunkMeta, &mut u64);
+
 struct FakeMeta {
+    /// The node whose client it is.
+    node: String,
     model: Arc<Mutex<Model>>,
     inbox: mpsc::Sender<Input>,
 }
@@ -113,8 +130,33 @@ struct FakeMeta {
 impl MetaPort for FakeMeta {
     fn call(&self, id: u64, call: Call) {
         let mut m = self.model.lock().unwrap();
-        if let Some(answer) = exact_call(&mut m, &call) {
-            let _ = self.inbox.send(Input::Meta { id, answer });
+        if m.cut_off.as_ref() == Some(&self.node) {
+            return;
+        }
+        if let Some(mut answer) = exact_call(&mut m, &call) {
+            if let (Call::ChangeIsr(_), Some(store)) = (&call, m.cut_after_drop) {
+                let v = m.exact.as_ref().unwrap().volume(EXACT).unwrap();
+                if v.chunks.iter().any(|c| c.released.contains(&store)) {
+                    m.cut_after_drop = None;
+                    m.cut_off = Some(self.node.clone());
+                    return;
+                }
+            }
+            if let Answer::GetVolume(r) = &mut answer
+                && let Some((_, forge)) = m.forged.as_ref().filter(|(node, _)| *node == self.node)
+                && let Some(v) = &mut r.volume
+            {
+                forge(&mut v.chunks[0], &mut v.epoch);
+            }
+            let inbox = self.inbox.clone();
+            if m.sweeping && matches!(call, Call::ListReleases(_)) {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = inbox.send(Input::Meta { id, answer });
+                });
+                return;
+            }
+            let _ = inbox.send(Input::Meta { id, answer });
             return;
         }
         if m.lose_isr_calls && matches!(&call, Call::ChangeIsr(_)) {
@@ -722,6 +764,7 @@ fn start_node_timed(
         max_maintenance: 2,
     };
     let meta = Box::new(FakeMeta {
+        node: name.into(),
         model,
         inbox: tx.clone(),
     });
@@ -1108,7 +1151,11 @@ fn hand_driven(
         heartbeat,
         max_maintenance: 0,
     };
-    let meta = Box::new(FakeMeta { model, inbox: tx });
+    let meta = Box::new(FakeMeta {
+        node: name.into(),
+        model,
+        inbox: tx,
+    });
     (
         Engine::new(cfg, ReplicaService::new(store()), net, meta, clock, NONCE),
         rx,
@@ -2122,6 +2169,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
         max_maintenance: 0,
     };
     let meta = Box::new(FakeMeta {
+        node: "fl-a".into(),
         model: model.clone(),
         inbox: tx.clone(),
     });
@@ -2840,6 +2888,7 @@ impl Holding {
             max_maintenance: 0,
         };
         let meta = Box::new(FakeMeta {
+            node: "fl-a".into(),
             model: model.clone(),
             inbox: tx.clone(),
         });
@@ -3688,6 +3737,7 @@ fn fake_meta_atomically_refuses_unsupported_batches() {
     }));
     let (inbox, replies) = mpsc::channel();
     let meta = FakeMeta {
+        node: "fl-a".into(),
         model: model.clone(),
         inbox,
     };
@@ -4553,6 +4603,70 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
                 applied: exact.transition(EXACT, node, end).is_ok(),
             })
         }
+        // What `OpenReplicaGrant` and `FinishReplicaGrant` compare (meta/service/grant.go).
+        Call::OpenReplicaGrant(r) => {
+            let node = EXACT_NODES.iter().position(|n| *n == r.node)? as NodeId;
+            let store = flaminio_node::replica::parse_uuid(&r.store_uuid);
+            let life = exact.lifetime(node).unwrap();
+            let current = exact.volume(EXACT).is_some_and(|v| {
+                (v.epoch, v.first_epoch) == (r.epoch, r.first_epoch)
+                    && (life.last_uuid, life.generation) == (store, r.store_generation)
+            });
+            if current {
+                let opened = m.opened.entry(r.node.clone()).or_default();
+                opened.push(r.chunks.clone());
+                return None;
+            }
+            *m.refused.entry(r.node.clone()).or_default() += 1;
+            refused("grant incarnation or epoch")
+        }
+        Call::FinishReplicaGrant(r) => {
+            let open = m.grants.get(&r.grant)?;
+            if exact.volume(EXACT)?.epoch == open.epoch {
+                return None;
+            }
+            Answer::Failed {
+                code: flaminio_metaclient::Code::Aborted,
+                message: "grant authority changed".into(),
+            }
+        }
+        Call::ListReleases(r) => {
+            let store = exact_ref(r.r#ref.as_ref().unwrap());
+            let listed = exact.volume(EXACT).map(|v| pb::VolumeReleases {
+                volume: "v".into(),
+                first_epoch: v.first_epoch,
+                epoch: v.epoch,
+                chunks: (0..)
+                    .zip(&v.chunks)
+                    .filter(|(_, c)| c.released.contains(&store))
+                    .map(|(chunk, c)| pb::ChunkRelease {
+                        chunk,
+                        revision: c.revision as i64,
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            m.listings += 1;
+            Answer::ListReleases(pb::ListReleasesResponse {
+                volumes: listed
+                    .filter(|v| !v.chunks.is_empty())
+                    .into_iter()
+                    .collect(),
+                next_cursor: match m.sweeping {
+                    true => m.listings.to_string(),
+                    false => String::new(),
+                },
+            })
+        }
+        Call::ConfirmRelease(r) => {
+            let store = exact_ref(r.r#ref.as_ref().unwrap());
+            let done = (r.chunks.iter())
+                .all(|c| exact.confirm_release(EXACT, c.chunk, store, c.revision as u64));
+            match done {
+                true => Answer::ConfirmRelease(pb::ConfirmReleaseResponse {}),
+                false => refused("release"),
+            }
+        }
         Call::ReadReplicaGrantPage(r) => {
             let open = m.grants.get(&r.grant)?;
             let store = exact_ref(&pb::ReplicaRef {
@@ -4562,7 +4676,7 @@ fn exact_call(m: &mut Model, call: &Call) -> Option<Answer> {
             let rows: Result<Vec<_>, _> = (open.chunks.iter())
                 .map(|&chunk| {
                     let row = exact.select_role(EXACT, chunk, store)?;
-                    let earned = matches!(row.role, Role::Member | Role::Rejoin);
+                    let earned = !row.role.creates_empty();
                     Ok::<_, &'static str>(pb::SessionAssignment {
                         chunk,
                         role: row.role as i32,
@@ -5406,4 +5520,409 @@ fn a_session_outlives_a_renewal() {
     assert!(renewed == read("fl-a") && renewed != first_a);
     drop(replies);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Volume "v" of `chunks` chunks on fl-a and fl-b, attached on fl-a, and fl-c beside them.
+struct ThreeNodes {
+    dir: std::path::PathBuf,
+    ids: BTreeMap<&'static str, Files>,
+    signer: Ed25519KeyPair,
+    key: TokenKey,
+    model: Arc<Mutex<Model>>,
+    a: Node,
+    b: Option<Node>,
+    c: Node,
+    /// What fl-a has logged.
+    log: std::cell::RefCell<Vec<String>>,
+}
+
+const ON: [ReplicaRef; 3] = [
+    ReplicaRef {
+        node: 0,
+        store: [1; 16],
+    },
+    ReplicaRef {
+        node: 1,
+        store: [1; 16],
+    },
+    ReplicaRef {
+        node: 2,
+        store: [1; 16],
+    },
+];
+
+fn exact_volume(m: &Model) -> flaminio_repl::meta::IdentityVolume {
+    m.exact.as_ref().unwrap().volume(EXACT).unwrap().clone()
+}
+
+impl ThreeNodes {
+    fn new(name: &str, seed: u8, chunks: usize) -> Self {
+        let dir = std::env::temp_dir().join(format!("flaminio-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids = identities(&dir);
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+        let model = Arc::new(Mutex::new(Model {
+            exact: Some(IdentityMetadata::default()),
+            sweeping: true,
+            ..Default::default()
+        }));
+        let start = |name: &str| start_node(name, &ids[name], key.clone(), model.clone());
+        let (a, b, c) = (start("fl-a"), start("fl-b"), start("fl-c"));
+        wait_model(&model, "three registered nodes", |m| m.nodes.len() == 3);
+        {
+            let mut m = model.lock().unwrap();
+            let exact = m.exact.as_mut().unwrap();
+            let replicas = vec![vec![ON[0], ON[1]]; chunks];
+            exact
+                .create_volume(EXACT, 1, 1, Profile::Ordinary, replicas, [7; 16])
+                .unwrap();
+            exact.attach(EXACT, 0).unwrap();
+        }
+        let attached = attach_result(&a, &signer, token(&signer, "v", 2, "fl-a"));
+        assert_eq!(attached, Ok(2));
+        wait_model(&model, "both nodes in sync", |m| {
+            (exact_volume(m).chunks.iter())
+                .all(|c| c.isr_refs == [ON[0], ON[1]] && c.initial_pending.is_empty())
+        });
+        Self {
+            dir,
+            ids,
+            signer,
+            key,
+            model,
+            a,
+            b: Some(b),
+            c,
+            log: Default::default(),
+        }
+    }
+
+    /// Moves chunk 0 from fl-b to fl-c.
+    fn move_chunk_0(&self) {
+        let mut m = self.model.lock().unwrap();
+        let exact = m.exact.as_mut().unwrap();
+        exact.begin_move(EXACT, 0, ON[1], ON[2], [8; 16]).unwrap();
+    }
+
+    /// fl-b's sweep has deleted its copy of chunk 0 and confirmed.
+    fn wait_deleted(&self) {
+        wait_model(&self.model, "the move's end", |m| {
+            exact_volume(m).chunks[0].replica_refs == [ON[0], ON[2]]
+        });
+        wait_model(&self.model, "the deletion of the released copy", |m| {
+            exact_volume(m).chunks[0].released.is_empty()
+        });
+    }
+
+    /// Restarts fl-b's engine on its store, at the same address.
+    fn restart_b(&mut self) {
+        let store = self.b.take().unwrap().stop();
+        let listener = TcpListener::bind(&self.model.lock().unwrap().nodes["fl-b"]).unwrap();
+        self.b = Some(start_node_at(
+            listener,
+            [1; 16],
+            "fl-b",
+            &self.ids["fl-b"],
+            self.key.clone(),
+            self.model.clone(),
+            store,
+        ));
+    }
+
+    fn b(&self) -> &Node {
+        self.b.as_ref().unwrap()
+    }
+
+    /// A target on `node` that opens a session to fl-b, naming chunk 0: its connection and the
+    /// chunks that the reply lists, or why it was refused.
+    fn hello(&self, node: &str, epoch: u64) -> Result<(RawConn, Vec<u32>), String> {
+        use flaminio_net::frame::Frame;
+        let connector =
+            futures_rustls::TlsConnector::from(self.ids[node].identity_client_config().unwrap());
+        let mut hello = identity_hello("v", token(&self.signer, "v", epoch, node), [1; 16]);
+        if let Frame::HelloIdentity { epoch: e, size, .. } = &mut hello {
+            *e = epoch;
+            *size = CHUNK;
+        }
+        let addr: std::net::SocketAddr =
+            (self.model.lock().unwrap().nodes["fl-b"].parse()).unwrap();
+        let ask = async {
+            let io = smol::Async::<std::net::TcpStream>::connect(addr)
+                .await
+                .unwrap();
+            let mut conn = flaminio_net::session::connect_identity(
+                io,
+                &connector,
+                LOCALHOST,
+                TD,
+                "fl-b",
+                &hello,
+                || true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match conn.recv().await.map_err(|e| e.to_string())? {
+                Frame::FencedIdentity { uncertain, .. } => {
+                    Ok((conn, uncertain.iter().map(|&(chunk, _)| chunk).collect()))
+                }
+                Frame::Refused { reason } => Err(reason),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        smol::block_on(futures_lite::future::or(ask, async {
+            smol::Timer::after(Duration::from_secs(3)).await;
+            Err("no answer".into())
+        }))
+    }
+}
+
+type RawConn = flaminio_net::session::Conn<
+    futures_rustls::client::TlsStream<smol::Async<std::net::TcpStream>>,
+>;
+
+fn copies(node: &Node) -> Vec<(u64, u64)> {
+    let (reply, copies) = mpsc::channel();
+    let volume = Some("v".into());
+    node.inputs
+        .send(Input::ListCopies { volume, reply })
+        .unwrap();
+    let copies = copies.recv_timeout(Duration::from_secs(10)).unwrap();
+    copies.iter().map(|c| (c.index, c.fence)).collect()
+}
+
+/// What S10's fence-only record was for (docs/issues/13, decisions, "Settled before
+/// implementation"): a node that deleted its last chunk of a volume, and restarted, has no fence.
+/// An older target gets no session there all the same: every session needs a grant read then, and
+/// the service gives none at an epoch that is not the volume's.
+#[test]
+fn an_older_target_is_refused_after_the_last_copy_and_its_fence_are_gone() {
+    use flaminio_net::frame::Frame;
+    let mut n = ThreeNodes::new("fence-gone", 77, 1);
+    n.a.inputs
+        .send(Input::Detach {
+            volume: "v".into(),
+            generation: 1,
+        })
+        .unwrap();
+    n.a.wait("detach", |o| matches!(o, Output::Detached { .. }));
+    {
+        let mut m = n.model.lock().unwrap();
+        m.exact.as_mut().unwrap().attach(EXACT, 2).unwrap();
+    }
+    let attached = attach_result(&n.c, &n.signer, token(&n.signer, "v", 3, "fl-c"));
+    assert_eq!(attached, Ok(3));
+    n.move_chunk_0();
+    n.wait_deleted();
+
+    // Until it restarts, the fence in memory refuses the older target before any grant. (One of
+    // fl-a's own Hellos may have been refused while it detached.)
+    let refused = |n: &ThreeNodes| n.model.lock().unwrap().refused.get("fl-b").copied();
+    let before = refused(&n);
+    assert!(n.hello("fl-a", 2).is_err());
+    assert_eq!(refused(&n), before);
+
+    n.restart_b();
+    wait_model(&n.model, "another sweep", {
+        let before = n.model.lock().unwrap().listings;
+        move |m| m.listings > before + 3
+    });
+    assert_eq!(copies(n.b()), [], "a copy, or a fence, is left");
+    let why = n.hello("fl-a", 2).err().expect("an older target's session");
+    assert!(why.contains("grant"), "{why}");
+    let by_service = Some(before.unwrap_or(0) + 1);
+    assert_eq!(refused(&n), by_service, "not the service's refusal");
+    assert_eq!(copies(n.b()), []);
+
+    // The current target's session opens, though it names the chunk, and gives it nothing.
+    let (mut conn, rows) = n.hello("fl-c", 3).unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    let answer = smol::block_on(async {
+        let read = Frame::Read {
+            req: 2,
+            chunk: 0,
+            ext: flaminio_repl::extent::Extent::new(0, 1),
+        };
+        conn.send(&read).await.unwrap();
+        futures_lite::future::or(async { conn.recv().await.unwrap() }, async {
+            smol::Timer::after(Duration::from_secs(10)).await;
+            panic!("the read of a chunk not held got no answer")
+        })
+        .await
+    });
+    let Frame::NotHeld {
+        req,
+        chunk,
+        epoch,
+        isr_ver,
+        replicas,
+        ..
+    } = answer
+    else {
+        panic!("{answer:?}");
+    };
+    let record = exact_volume(&n.model.lock().unwrap()).chunks[0].clone();
+    assert_eq!((req, chunk, epoch, isr_ver), (2, 0, 3, record.isr_ver));
+    let nodes: Vec<_> = replicas.iter().map(|r| r.node.as_str()).collect();
+    assert_eq!(nodes, ["fl-a", "fl-c"]);
+    assert_eq!(copies(n.b()), [], "a session created a copy");
+    drop(conn);
+
+    // Without the service no target gets a session.
+    n.model.lock().unwrap().cut_off = Some("fl-b".into());
+    let before = n.model.lock().unwrap().opened["fl-b"].len();
+    for (node, epoch) in [("fl-a", 2), ("fl-c", 3)] {
+        assert!(n.hello(node, epoch).is_err(), "{node}: a session");
+    }
+    assert_eq!(n.model.lock().unwrap().opened["fl-b"].len(), before);
+    n.restart_b();
+    thread::sleep(Duration::from_millis(300));
+    for (node, epoch) in [("fl-a", 2), ("fl-c", 3)] {
+        assert!(n.hello(node, epoch).is_err(), "{node}: not registered yet");
+    }
+    let dir = n.dir.clone();
+    drop(n);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+impl ThreeNodes {
+    /// Moves chunk 0 to fl-c with fl-a's last change's answer lost: fl-b has deleted its copy,
+    /// while fl-a, which reaches the service no more, still counts on it.
+    fn cut_off_proposer(name: &str, seed: u8) -> Self {
+        let n = Self::new(name, seed, 2);
+        n.a.io(
+            1,
+            Io::Write {
+                offset: 0,
+                data: pattern(1, 4096).into(),
+            },
+        );
+        n.a.io(
+            2,
+            Io::Write {
+                offset: CHUNK,
+                data: pattern(2, 4096).into(),
+            },
+        );
+        n.model.lock().unwrap().cut_after_drop = Some(ON[1]);
+        n.move_chunk_0();
+        n.wait_deleted();
+        assert_eq!(n.model.lock().unwrap().cut_off.as_deref(), Some("fl-a"));
+        assert_eq!(copies(n.b()), [(1, 2)]);
+        n
+    }
+
+    /// The lines of fl-a's log that say `what`.
+    fn logged(&self, what: &str) -> usize {
+        let mut log = self.log.borrow_mut();
+        log.extend(self.a.log.try_iter());
+        log.iter().filter(|line| line.contains(what)).count()
+    }
+
+    fn end(self) {
+        let dir = self.dir.clone();
+        drop(self);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+const ADOPTED: &str = "v: chunk 0: fl-b no longer holds it: adopted the committed record";
+
+/// S18: fl-b says that it no longer holds the chunk, and the writes go on without the service.
+/// Its other chunk stays in sync: a write of it completes only with fl-b, as fl-a cannot change
+/// the in-sync set.
+fn writes_go_on(n: &ThreeNodes) {
+    n.a.io(
+        3,
+        Io::Write {
+            offset: 0,
+            data: pattern(3, 4096).into(),
+        },
+    );
+    assert_eq!(n.logged(ADOPTED), 1, "{:?}", n.log.borrow());
+    // A new session names what the adopted record leaves to fl-b.
+    wait_model(&n.model, "a session for chunk 1", |m| {
+        m.opened["fl-b"].last().unwrap() == &[1]
+    });
+    n.a.io(
+        4,
+        Io::Write {
+            offset: CHUNK,
+            data: pattern(4, 4096).into(),
+        },
+    );
+    assert_eq!(
+        n.a.io(
+            5,
+            Io::Read {
+                offset: 0,
+                len: 4096
+            }
+        ),
+        Some(pattern(3, 4096))
+    );
+    assert_eq!(n.c.inspect(0, 4096), pattern(3, 4096));
+    assert_eq!(n.b().inspect(CHUNK, 4096), pattern(4, 4096));
+    assert_eq!(copies(n.b()), [(1, 2)], "the chunk was created again");
+}
+
+#[test]
+fn a_cut_off_proposer_adopts_its_change_from_the_deleted_copys_node() {
+    let n = ThreeNodes::cut_off_proposer("cut-off", 78);
+    writes_go_on(&n);
+    n.end();
+}
+
+/// fl-a's Hello names the chunk that fl-b deleted: its session opens, for the other chunk.
+#[test]
+fn a_reconnect_that_names_a_deleted_chunk_opens_its_session() {
+    let mut n = ThreeNodes::cut_off_proposer("cut-off-restart", 79);
+    n.restart_b();
+    writes_go_on(&n);
+    n.end();
+}
+
+/// A record that is no change of fl-a's fails the session, and nothing of it is adopted.
+#[test]
+fn a_record_that_the_target_did_not_propose_is_not_adopted() {
+    let n = ThreeNodes::cut_off_proposer("forged", 80);
+    let forges: [Forge; 5] = [
+        |c, _| c.isr_ver -= 1,
+        |c, _| c.isr_ver += 1,
+        |_, epoch| *epoch += 1,
+        |c, _| c.replica_refs[1].device_uuid = Uuid([9; 16]).to_string(),
+        |c, _| c.replica_refs[1].node = "fl-z".into(),
+    ];
+    // fl-b opens a grant for each session that fl-a asks for once one has failed.
+    let sessions = || n.model.lock().unwrap().opened["fl-b"].len();
+    let write = Io::Write {
+        offset: 0,
+        data: pattern(3, 4096).into(),
+    };
+    n.model.lock().unwrap().forged = Some(("fl-b".into(), forges[0]));
+    n.a.inputs
+        .send(Input::Io {
+            generation: 1,
+            volume: "v".into(),
+            op: 9,
+            io: write,
+        })
+        .unwrap();
+    for (i, forge) in forges.into_iter().enumerate() {
+        n.model.lock().unwrap().forged = Some(("fl-b".into(), forge));
+        // What fl-b cached of the last one is over.
+        thread::sleep(Duration::from_millis(3100));
+        let before = sessions();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sessions() < before + 2 {
+            assert!(Instant::now() < deadline, "forgery {i} did not fail it");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(n.logged(ADOPTED), 0, "forgery {i} was adopted");
+    }
+    n.model.lock().unwrap().forged = None;
+    let done = |o: &Output| matches!(o, Output::Done { op: 9, result, .. } if result.is_ok());
+    n.a.wait("the write", done);
+    writes_go_on(&n);
+    n.end();
 }

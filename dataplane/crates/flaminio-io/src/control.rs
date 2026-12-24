@@ -8,6 +8,7 @@
 //! attach-readonly VOLUME BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY ->  ok /dev/ublkbM
 //! readonly-device-info VOLUME MAJ:MIN  ->  ok VOLUME running BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | ok none
 //! detach-readonly VOLUME BOOT INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ  ->  ok detached | ok absent
+//! copies [VOLUME]              ->  ok [HASH:INDEX:FENCE ...]   (or: error ...)
 //! maintenance                  ->  ok limit N [VOLUME STATE EPOCH ...]
 //! maintenance end VOLUME       ->  ok   (or: error ...)
 //! ```
@@ -17,6 +18,9 @@
 //! token, makes no metadata round trip and advances no epoch or generation.
 //!
 //! A maintenance target (docs/issues/17) has no device: only the `maintenance` commands show it.
+//!
+//! `copies` lists the chunk copies on this node's store, or those of one volume: HASH is the
+//! volume's id in the store (`flaminio_node::volume_uuid`), FENCE the epoch the copy is fenced at.
 //!
 //! The socket is root-only (mode 0600): an attach hands out the volume. This is what the CSI
 //! node plugin will drive.
@@ -33,7 +37,7 @@ use std::time::{Duration, Instant};
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::token::TokenKey;
 use flaminio_node::clock::ClockDomain;
-use flaminio_node::engine::AttachmentAuthority;
+use flaminio_node::engine::{AttachmentAuthority, Input};
 
 use crate::devices::Rdev;
 use crate::node::base64_decode;
@@ -48,6 +52,10 @@ pub(crate) const ATTACH_LIMIT: Duration = METADATA_LIMIT
     .saturating_add(START_LIMIT);
 /// How long a delete may take: below the CSI node plugin's limit, like an attach.
 const DELETE_LIMIT: Duration = Duration::from_secs(50);
+/// How long listing the copies may take: the engine answers from memory, between its other work.
+const COPIES_LIMIT: Duration = Duration::from_secs(10);
+/// The longest list of copies: that of a volume with the most chunks fits.
+const COPIES_BYTES: usize = flaminio_repl::geometry::MAX_CHUNKS as usize * 64;
 /// How long serving a read-only device may take: adding and starting it, no metadata phase.
 pub(crate) const READONLY_LIMIT: Duration = ADD_DEVICE_LIMIT.saturating_add(START_LIMIT);
 
@@ -183,16 +191,21 @@ pub(crate) fn serve(
         ["device-info", volume] => runtime.device_info(volume),
         ["device-info-v2", volume] => runtime.device_info_v2(volume),
         ["list"] => runtime.list(),
+        ["copies", volume @ ..] if volume.len() <= 1 => copies(runtime, volume.first().copied(), COPIES_BYTES),
         ["maintenance"] => runtime.maintenance_status(),
         ["maintenance", "end", volume] => runtime.maintenance_end(volume),
-        [command, volume, ..] if ["attach", "detach", "detach-device", "detach-device-v2", "delete", "status", "device-info", "device-info-v2", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
-        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | detach-device-v2 VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH LID MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | device-info-v2 VOLUME | list | maintenance [end VOLUME] | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attachment-status-v2 VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
+        [command, volume, ..] if ["attach", "detach", "detach-device", "detach-device-v2", "delete", "status", "copies", "device-info", "device-info-v2", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
+        _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | detach-device-v2 VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH LID MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | device-info-v2 VOLUME | list | copies [VOLUME] | maintenance [end VOLUME] | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attachment-status-v2 VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
     }
     };
     // The local profile's cap includes the newline. Valid replies are much shorter;
     // only a malformed argument or an arbitrarily long backend error can reach this bound.
     let v2 = words.first().is_some_and(|word| word.ends_with("-v2"));
-    let cap = if v2 { 1023 } else { 4095 };
+    let cap = match words.first() {
+        Some(&"copies") => COPIES_BYTES + 3,
+        _ if v2 => 1023,
+        _ => 4095,
+    };
     if answer.len() > cap {
         let mut end = cap;
         while !answer.is_char_boundary(end) {
@@ -401,10 +414,31 @@ fn delete(runtime: &Runtime, volume: &str) -> String {
     }
 }
 
+/// The chunk copies here, in at most `max` bytes: a list cut short would pass for a whole one.
+fn copies(runtime: &Runtime, volume: Option<&str>, max: usize) -> String {
+    let (reply, answer) = mpsc::channel();
+    runtime.send(Input::ListCopies {
+        volume: volume.map(Into::into),
+        reply,
+    });
+    let copies = match answer.recv_timeout(COPIES_LIMIT) {
+        Ok(copies) => copies,
+        Err(_) => return format!("error: no answer within {}", seconds(COPIES_LIMIT)),
+    };
+    let mut line = String::from("ok");
+    for c in copies {
+        line += &format!(" {}:{}:{}", c.volume, c.index, c.fence);
+        if line.len() > max + 2 {
+            return format!("error: the copies take over {max} bytes: name a volume");
+        }
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flaminio_node::engine::Input;
+    use flaminio_node::replica::ChunkCopy;
     use std::sync::atomic::Ordering;
     type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -910,6 +944,79 @@ mod tests {
         assert!(answer.contains("dropped the attach"), "{answer}");
     }
 
+    /// `line` on the socket, with an engine that holds `held`. The volumes that it was asked for.
+    fn ask_copies(line: &str, held: Vec<ChunkCopy>) -> (String, Vec<Option<String>>) {
+        use crate::test_support::{Clock, NONCE, token_key};
+        let domain = ClockDomain::new(
+            Arc::new(Clock::default()),
+            flaminio_node::clock::ClockQualification::new(1, 1, 1000).unwrap(),
+        );
+        let clock = ClockControl {
+            domain: Arc::new(domain.unwrap()),
+            nonce: NONCE,
+            key: token_key(),
+        };
+        let (engine, inputs) = mpsc::channel();
+        let runtime = runtime(clock.domain.clone(), engine, Arc::new(|| {}));
+        let node = thread::spawn(move || {
+            let mut asked = Vec::new();
+            while let Ok(input) = inputs.recv() {
+                if let Input::ListCopies { volume, reply } = input {
+                    asked.push(volume);
+                    reply.send(held.clone()).unwrap();
+                }
+            }
+            asked
+        });
+        let (mut client, server) = UnixStream::pair().unwrap();
+        writeln!(client, "{line}").unwrap();
+        let reader = thread::spawn(move || {
+            let mut answer = String::new();
+            BufReader::new(client).read_line(&mut answer).unwrap();
+            answer.trim_end().to_string()
+        });
+        let (ctl, _requests) = mpsc::channel();
+        serve(server, &ctl, &runtime, &clock);
+        drop(runtime);
+        (reader.join().unwrap(), node.join().unwrap())
+    }
+
+    #[test]
+    fn copies_formats_chunks_and_fences() {
+        let volume = flaminio_node::volume_uuid("v");
+        let held = |chunks: u64, fence| -> Vec<_> {
+            (0..chunks)
+                .map(|index| ChunkCopy {
+                    volume,
+                    index,
+                    fence,
+                })
+                .collect()
+        };
+        let every = ask_copies("copies", held(2, 7));
+        assert_eq!(every.0, format!("ok {volume}:0:7 {volume}:1:7"));
+        assert_eq!(every.1, [None]);
+        let one = ask_copies("copies v", Vec::new());
+        assert_eq!(one, ("ok".into(), vec![Some("v".into())]));
+        // The largest volume's list is whole; a longer one is refused, not cut.
+        let most = flaminio_repl::geometry::MAX_CHUNKS;
+        let (list, _) = ask_copies("copies v", held(most, u64::MAX));
+        assert!(list.ends_with(&format!("{volume}:{}:{}", most - 1, u64::MAX)));
+        let (over, _) = ask_copies("copies", held(most + 9000, u64::MAX));
+        assert!(over.starts_with("error: the copies take over"), "{over}");
+    }
+
+    #[test]
+    fn copies_refuses_a_bad_volume_id() {
+        for line in ["copies ../v", "copies -v", "copies v w"] {
+            let (answer, asked) = ask_copies(line, Vec::new());
+            assert!(answer.starts_with("error: "), "{line}: {answer}");
+            assert!(asked.is_empty(), "{line}: reached the engine");
+        }
+        let long = format!("copies {}", "v".repeat(129));
+        assert!(ask_copies(&long, Vec::new()).0.starts_with("error: "));
+    }
+
     /// The CSI node plugin's limit, read from its source: the data plane's answers must come
     /// before it gives up, or kubelet sees no cause (docs/issues/6). Takes `N * time.Second` or
     /// `N * time.Minute`, in a const declaration or block, with or without a comment.
@@ -952,6 +1059,7 @@ mod tests {
             DELETE_LIMIT < csi,
             "{DELETE_LIMIT:?} against the CSI's {csi:?}"
         );
+        assert!(COPIES_LIMIT < csi);
         assert_eq!(seconds(ATTACH_LIMIT), "50 s");
     }
 }

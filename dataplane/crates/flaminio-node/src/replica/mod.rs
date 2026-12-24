@@ -113,6 +113,25 @@ pub enum Reply {
     Nothing,
     /// Send `Refused` with the reason, then close the connection.
     Close(String),
+    /// Answer `NotHeld` if the chunk's record does not name this store, else nothing: the engine
+    /// reads the record. Nothing is sent for the reply itself.
+    Lookup(Lookup),
+}
+
+/// A request for a chunk that its session names and that is not held here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lookup {
+    pub session: SessionRef,
+    pub req: u64,
+    pub chunk: u32,
+}
+
+/// A chunk's copy on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChunkCopy {
+    pub volume: Uuid,
+    pub index: u64,
+    pub fence: u64,
 }
 
 #[derive(Debug)]
@@ -701,6 +720,8 @@ impl<D: BlockDevice> ReplicaService<D> {
                             continue;
                         }
                         self.core.raise_fence(vol, session.epoch);
+                        let blocks = (attempt.chunk_size / BLOCK as u64) as Block;
+                        self.core.set_chunk_blocks(vol, blocks);
                         let map = allowed.iter().map(|row| (row.chunk, *row)).collect();
                         self.core.install_session(vol, session, map);
                     }
@@ -732,8 +753,16 @@ impl<D: BlockDevice> ReplicaService<D> {
             && self.core.fenced(v.id) < first_epoch
         {
             let vol = v.id;
-            self.vols.remove(&uuid);
             self.core.remove_volume(vol);
+            // The Hello's session needs the volume, though it may create no chunk of it.
+            let volume = Vol {
+                id: vol,
+                size: attempt.size,
+                chunk_size: attempt.chunk_size,
+                chunks: BTreeSet::new(),
+                last_session: self.sessions,
+            };
+            self.vols.insert(uuid, volume);
         }
         if let Some(attempt) = self.attempts.get_mut(&id) {
             attempt
@@ -1397,7 +1426,8 @@ impl<D: BlockDevice> ReplicaService<D> {
                 Action::CreateChunk { .. } => replies[i] = Some(Reply::Nothing),
                 Action::Reply(r) => replies[i] = Some(Reply::Send(response_frame(req, r))),
                 Action::Fence { .. } => unreachable!("Hello never reaches handle"),
-                Action::Drop | Action::NotHeld { .. } => replies[i] = Some(Reply::Nothing),
+                Action::Drop => replies[i] = Some(Reply::Nothing),
+                Action::NotHeld { chunk } => replies[i] = Some(lookup(*s, req, chunk)),
                 Action::Write { chunk, ext, .. } => {
                     let Frame::Write { version, data, .. } = f else {
                         unreachable!("a write action comes from a write")
@@ -1605,12 +1635,18 @@ impl<D: BlockDevice> ReplicaService<D> {
                     .expect("staged")
                     .replies
                     .push(Some(Reply::Send(response_frame(req, r)))),
-                Action::Drop | Action::NotHeld { .. } => self
+                Action::Drop => self
                     .staged
                     .as_mut()
                     .expect("staged")
                     .replies
                     .push(Some(Reply::Nothing)),
+                Action::NotHeld { chunk } => self
+                    .staged
+                    .as_mut()
+                    .expect("staged")
+                    .replies
+                    .push(Some(lookup(*s, req, chunk))),
                 other => self
                     .staged
                     .as_mut()
@@ -1830,7 +1866,8 @@ impl<D: BlockDevice> ReplicaService<D> {
                 epoch: s.epoch,
             },
             Action::Reply(r) => Admit::Reply(Reply::Send(response_frame(req, r))),
-            Action::Drop | Action::NotHeld { .. } => Admit::Reply(Reply::Nothing),
+            Action::Drop => Admit::Reply(Reply::Nothing),
+            Action::NotHeld { chunk } => Admit::Reply(lookup(s, req, chunk)),
             other => Admit::Reply(Reply::Close(format!(
                 "unexpected action for a read: {other:?}"
             ))),
@@ -1864,6 +1901,26 @@ impl<D: BlockDevice> ReplicaService<D> {
         s.store == self.store_id
             && s.store_generation == self.store_generation
             && self.core.session_identity(s.vol) == Some(s.core())
+    }
+
+    /// Whether a request of session `s` for the chunk is still to be answered `NotHeld`.
+    pub fn not_held(&self, s: SessionRef, chunk: u32) -> bool {
+        self.session_current(s) && self.core.not_held(s.vol, s.epoch, s.session, chunk)
+    }
+
+    /// The copies on this node, or those of one volume, by volume then index.
+    pub fn copies(&self, volume: Option<&str>) -> Vec<ChunkCopy> {
+        let only = volume.map(volume_uuid);
+        let mut copies: Vec<_> = (self.store.chunks().into_iter())
+            .filter(|c| only.is_none_or(|uuid| c.key.volume == uuid))
+            .map(|c| ChunkCopy {
+                volume: c.key.volume,
+                index: c.key.index,
+                fence: c.fenced_epoch,
+            })
+            .collect();
+        copies.sort_unstable();
+        copies
     }
 
     /// Durably fences all remaining chunks before listing them or forgetting any volatile
@@ -1997,6 +2054,14 @@ impl<D: BlockDevice> ReplicaService<D> {
     }
 }
 
+fn lookup(session: SessionRef, req: u64, chunk: u32) -> Reply {
+    Reply::Lookup(Lookup {
+        session,
+        req,
+        chunk,
+    })
+}
+
 fn clone_err(e: &StoreError) -> StoreError {
     StoreError::Invalid(e.to_string())
 }
@@ -2068,7 +2133,8 @@ fn req_of(f: &Frame) -> u64 {
         | Frame::Data { req, .. }
         | Frame::Digests { req, .. }
         | Frame::Mappings { req, .. }
-        | Frame::Stale { req, .. } => *req,
+        | Frame::Stale { req, .. }
+        | Frame::NotHeld { req, .. } => *req,
         Frame::Refused { .. } => 0,
     }
 }
@@ -2124,7 +2190,7 @@ fn response_frame(req: u64, r: Response<()>) -> Frame {
         Response::Data(()) => unreachable!("reads are carried out by the service"),
         Response::Digests(_) => unreachable!("digests are carried out by the service"),
         Response::Mapped(_) => unreachable!("mappings are carried out by the service"),
-        Response::NotHeld { .. } => unreachable!("the core never replies it"),
+        Response::NotHeld { .. } => unreachable!("the core asks for a lookup instead"),
     }
 }
 

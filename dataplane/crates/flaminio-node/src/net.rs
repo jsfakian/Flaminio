@@ -464,7 +464,7 @@ async fn serve_conn(
                     }
                     writer.send(&f).await?;
                 }
-                Reply::Nothing => {}
+                Reply::Nothing | Reply::Lookup(_) => {}
                 Reply::Close(reason) => {
                     writer.send(&Frame::Refused { reason }).await?;
                     return Err(SessionError::Refused("closed by the engine".into()));

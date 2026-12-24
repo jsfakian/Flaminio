@@ -429,6 +429,23 @@ mod regressions {
     }
 
     #[test]
+    fn not_held_seed_semantics() {
+        for (name, accepted) in [
+            ("seed-not-held", true),
+            ("seed-not-held-too-many", false),
+            ("seed-not-held-bad-id", false),
+            ("seed-not-held-zero-store", false),
+            ("seed-not-held-duplicate", false),
+            ("seed-not-held-trailing", false),
+            ("seed-not-held-truncated", false),
+        ] {
+            let bytes = std::fs::read(path("regressions/repl_frame").join(name)).unwrap();
+            let decoded = super::Frame::decode(&bytes);
+            assert_eq!(decoded.is_ok(), accepted, "{name}: {decoded:?}");
+        }
+    }
+
+    #[test]
     fn operation_control_seed_semantics() {
         for (name, accepted) in [
             ("seed-operation-normal", true),

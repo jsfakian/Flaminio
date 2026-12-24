@@ -337,7 +337,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         "detach-readonly",
     ]
     .contains(&command)
-        || (command == "status" && words.len() > 1);
+        || (["status", "copies"].contains(&command) && words.len() > 1);
     // Malformed operation operands may contain credentials in shifted positions. Never
     // echo an unverified operand or an unknown command when reporting parser errors.
     let error = |message: &str| match words.get(1) {
@@ -369,10 +369,10 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
         return Err("invalid volume name".into());
     }
     let valid = match words.as_slice() {
-        ["clock-status" | "attach-challenge" | "list" | "status" | "maintenance"]
+        ["clock-status" | "attach-challenge" | "list" | "status" | "maintenance" | "copies"]
         | ["maintenance", "end", _] => true,
         [
-            "detach" | "delete" | "device-info" | "device-info-v2" | "status",
+            "detach" | "delete" | "device-info" | "device-info-v2" | "status" | "copies",
             _,
         ] => true,
         [
