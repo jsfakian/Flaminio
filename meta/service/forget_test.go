@@ -800,14 +800,32 @@ func TestOldTombstonesWithCopiesNotLocated(t *testing.T) {
 		}
 		free(t, s, "v")
 	})
+	t.Run("a record without a revision", func(t *testing.T) {
+		s, _ := setUp(t, 0)
+		if _, err := create(s, "w", 1, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, s.kv, kv.Op{Key: quarantineKey("0f", "0e"), Value: []byte(`{"source_key":"` + chunkKey("w", 0) + `"}`)})
+		remove(t, s, "w")
+		forget(t, s, "a")
+		keptTombstone(t, s, "w", "b")
+	})
 }
 
 // A deletion whose volume another one finished deleting, and whose name was taken again since, does
 // not go on to the new volume.
 func TestDeleteVolumeLeavesANewVolumeOfItsName(t *testing.T) {
+	t.Run("whole", func(t *testing.T) { testDeleteVolumeLeavesANewVolumeOfItsName(t, false) })
+	t.Run("damaged", func(t *testing.T) { testDeleteVolumeLeavesANewVolumeOfItsName(t, true) })
+}
+
+func testDeleteVolumeLeavesANewVolumeOfItsName(t *testing.T, damaged bool) {
 	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
 		ctx := context.Background()
 		s := releaseFixture(t, store)
+		if damaged {
+			writeTestOps(t, store, kv.Op{Key: volumeKey("v"), Value: []byte("not json")})
+		}
 		keys := []string{volumeKey("v"), chunkKey("v", 0)}
 		var created []kv.ReadResult
 		hook := func() {

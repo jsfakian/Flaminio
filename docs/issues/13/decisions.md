@@ -827,8 +827,8 @@ VMs cannot run the data plane (#83).
     - A damaged volume whose last chunk records are missing cannot be told apart, since the count was in its header: its
       last confirmation frees the id, as before.
     - Those records count only for a volume that is not newer than they are: one whose first epoch is above the
-      record's revision was created after it. A first epoch of 0 always counts. After etcd is restored without
-      `--bump-revision`, an id may be kept needlessly; copying the keys to a new cluster is not supported (#30, R3).
+      record's revision was created after it. A first epoch of 0, or a record without a
+      revision, always counts. Copying etcd's keys to a new cluster is not supported (#30, R3).
     - Kept, though perhaps nothing is left: a damaged volume whose stores are all on forgotten nodes, with nothing
       confirmed, or whose name has an enrollment record that was not corrected; a volume whose header was quarantined
       at enrollment and whose stores are all forgotten.
@@ -837,7 +837,8 @@ VMs cannot run the data plane (#83).
       `unlocated` tombstones whole: their copies and ids stay until the new version is back.
     - No command frees such an id.
 26. **A deletion goes on when a node is forgotten during it:** only the build of the tombstone is tried again, against the
-    header it had marked, so it can never delete a new volume of the same name.
+    header it had marked, so it can never delete a new volume of the same name. A damaged header's deletion, which goes
+    round its loop, stops when the header is no longer the one it found.
 27. **Only chunks held here bind a volume's size and chunk size** (R1-T1): they come from the peer and nothing checks
     them, so a node that holds nothing takes those of the session it accepts, and checks again when the grant arrives.
 28. **A late grant is checked against the fence in memory too** (R1-T2), not only against that of the chunks on disk.

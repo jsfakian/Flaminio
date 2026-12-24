@@ -564,3 +564,11 @@ No Critical or High; the offline tests pass, also on 2 CPUs.
 - **R1-L2 (Low, there before):** the write campaign formats a store that may owe other deletions. **R1-L3 (Low):** "no
   tombstone left" could be untrue. **R1-L4 (Low):** `resync.sh` could leave its volume without a word.
 - **Five Nits:** a stale list of nodes in a message, and wording.
+
+### Round 3, the metadata service — 7a270a63 (code and security)
+
+Round 2's findings are closed; the cost of the check (R2-B5) is bounded in memory, and still grows with enrollment's
+records.
+- **R3-B1 (Low):** an enrollment record without a revision, which only damage can leave, freed the id. It counts now.
+- **Nits:** a wrong sentence in item 25; and, on `main` too, the deletion of a damaged volume tried again could delete
+  a new volume of its name. It stops now when the header is not the one it found.

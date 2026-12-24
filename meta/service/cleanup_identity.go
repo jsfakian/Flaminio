@@ -28,6 +28,7 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 	if !domain.ValidID(r.GetId()) {
 		return nil, errStatus(fmt.Errorf("%w: volume id", domain.ErrInvalid))
 	}
+	var damaged int64 // the revision of the header that did not parse
 	for attempt := range retries {
 		if attempt > 0 {
 			if err := backoff(ctx, attempt); err != nil {
@@ -51,12 +52,17 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 			}
 			return nil, errStatus(fmt.Errorf("%w: volume %q", domain.ErrNotFound, r.GetId()))
 		}
+		// Another deletion may have finished, and the name may have been taken again: not this one's.
+		if damaged != 0 && e.Rev != damaged {
+			return nil, status.Error(codes.Aborted, "the damaged volume changed")
+		}
 		h, identity, err := decodeStoredHeader(r.GetId(), e.Value)
 		if err != nil {
 			// A header that does not parse needs no mark: no move or ISR change can commit
 			// against it, and the deletion must still be able to remove it.
 			if err := s.deleteDamagedIdentityVolume(ctx, r.GetId(), e.Rev); err != nil {
 				if status.Code(err) == codes.Aborted {
+					damaged = e.Rev
 					continue
 				}
 				return nil, errStatus(err)
@@ -1192,8 +1198,8 @@ func (s *Service) unlocatedByRecord(ctx context.Context, root domain.TombstoneRo
 		return false, nil
 	}
 	// A first epoch is the revision of the claim that created the volume, and its chunks are written
-	// after it: this chunk was an earlier volume's of the same name.
-	if root.FirstEpoch > q.SourceRevision {
+	// after it: this chunk was an earlier volume's of the same name. A record without a revision counts.
+	if q.SourceRevision != 0 && root.FirstEpoch > q.SourceRevision {
 		return false, nil
 	}
 	op, hash, _ := strings.Cut(strings.TrimPrefix(e.Key, prefix+"store-quarantine/"), "/")
