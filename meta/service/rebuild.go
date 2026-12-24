@@ -1,24 +1,27 @@
 package service
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/control/rebuild"
+	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 )
 
-// txnGuard makes a request depend on something of its caller's: its transactions compare cmp too.
+// txnGuard makes a request depend on something of its caller's: its transactions compare cmps too.
 // A nil one adds nothing.
 type txnGuard struct {
-	cmp kv.Cmp
+	cmps []kv.Cmp
+	// source is asked in each attempt of a move, and returns what more its transaction compares.
+	source func(ctx context.Context, node string) (kv.Cmp, error)
 	// before is asked just before each transaction, refused after one that did not apply. An error
 	// ends the request.
 	before  func() error
@@ -32,46 +35,61 @@ func (g *txnGuard) txnRev(ctx context.Context, store kv.KV, cmps []kv.Cmp, ops [
 	if err := g.before(); err != nil {
 		return 0, false, err
 	}
-	rev, ok, err := store.TxnRev(ctx, append(cmps, g.cmp), ops)
+	rev, ok, err := store.TxnRev(ctx, append(cmps, g.cmps...), ops)
 	if err == nil && !ok {
 		err = g.refused(ctx)
 	}
 	return rev, ok, err
 }
 
-// rebuildPort is the service as the rebuild calls it, in the process, for one ownership at a time.
+func (g *txnGuard) moveSource(ctx context.Context, node string) ([]kv.Cmp, error) {
+	if g == nil {
+		return nil, nil
+	}
+	c, err := g.source(ctx, node)
+	return []kv.Cmp{c}, err
+}
+
+// rebuildPort is the service as the rebuild calls it, in the process, for one ownership.
 // The rebuild is no caller of the API: it has no identity, only a name for the log.
 type rebuildPort struct {
 	o *observer
 	w *ownership
+	// The policy's revision, as the pass read it, and why the step ended before its end.
+	policyRev int64
+	stale     error
 }
 
-// newRebuildStep returns the observer's step: one step of the rebuild, which starts afresh with each
+// rebuildRun is the rebuild of one ownership.
+type rebuildRun struct {
+	port *rebuildPort
+	r    *rebuild.Rebuilder
+	last []nodeProgress
+}
+
+// rebuildStep is the observer's step: one step of the rebuild, which starts afresh with each
 // ownership.
-func newRebuildStep(o *observer) func(context.Context, int64) error {
-	p := &rebuildPort{o: o}
-	r := rebuild.New(p)
-	r.Log = slog.With("actor", o.actor())
-	var last []nodeProgress
-	return func(ctx context.Context, ownerRev int64) error {
-		if p.w == nil || p.w.rev != ownerRev {
-			w := o.current()
-			if w == nil || w.rev != ownerRev {
-				return rebuild.ErrOwnershipLost
-			}
-			p.w, last = w, nil
-			r.Reset()
-		}
-		rep, err := r.Step(ctx)
-		if err != nil {
-			return err
-		}
-		if now := progressOf(rep); !reflect.DeepEqual(now, last) {
-			r.Log.Info("rebuild progress", "nodes", now, "unavailable_volumes", len(rep.UnavailableVolumes))
-			last = now
-		}
+func (o *observer) rebuildStep(ctx context.Context, w *ownership, policyRev int64) error {
+	if w.run == nil {
+		p := &rebuildPort{o: o, w: w}
+		w.run = &rebuildRun{port: p, r: rebuild.New(p)}
+		w.run.r.Log = slog.With("actor", o.actor())
+	}
+	run, p := w.run, w.run.port
+	p.policyRev, p.stale = policyRev, nil
+	rep, err := run.r.Step(ctx)
+	if errors.Is(err, rebuild.ErrStale) {
+		run.r.Log.Info("rebuild step ended: the next pass reads again", "reason", cmp.Or(p.stale, err).Error())
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if now := progressOf(rep); !reflect.DeepEqual(now, run.last) {
+		run.r.Log.Info("rebuild progress", "nodes", now, "unavailable_volumes", len(rep.UnavailableVolumes))
+		run.last = now
+	}
+	return nil
 }
 
 // nodeProgress is the counts of a failed node's report, logged when they change.
@@ -99,32 +117,50 @@ func progressOf(rep rebuild.Report) []nodeProgress {
 	return out
 }
 
-func (p *rebuildPort) owned() error {
+// ended is why the step may ask nothing more, nil while it may.
+func (p *rebuildPort) ended() error {
 	if !p.o.holds(p.w) {
-		return status.Error(codes.Aborted, rebuild.ErrOwnershipLost.Error())
+		return rebuild.ErrOwnershipLost
 	}
-	return nil
+	return p.stale
 }
 
 func (p *rebuildPort) guard() *txnGuard {
 	return &txnGuard{
-		cmp:    kv.Cmp{Key: rebuildObserverKey, Rev: p.w.rev},
-		before: p.owned,
+		cmps: []kv.Cmp{{Key: rebuildObserverKey, Rev: p.w.rev}, {Key: rebuildPolicyKey, Rev: p.policyRev}},
+		source: func(ctx context.Context, node string) (kv.Cmp, error) {
+			st, err := p.o.s.readNodeState(ctx, node)
+			if err == nil && st.State != domain.NodeFailed {
+				p.stale = fmt.Errorf("%w: node %q is not failed any more", rebuild.ErrStale, node)
+				err = p.stale
+			}
+			return kv.Cmp{Key: nodeStateKey(node), Rev: st.rev}, err
+		},
+		before: p.ended,
 		refused: func(ctx context.Context) error {
-			p.o.stillOwner(ctx, p.w)
-			return p.owned()
+			if !p.o.stillOwner(ctx, p.w) {
+				return p.ended()
+			}
+			policy, err := p.o.s.readPolicy(ctx)
+			if err == nil && policy.rev != p.policyRev {
+				p.stale = fmt.Errorf("%w: the policy changed", rebuild.ErrStale)
+				err = p.stale
+			}
+			return err
 		},
 	}
 }
 
 func ownedCall[Q, A any](ctx context.Context, p *rebuildPort, f func(context.Context, Q) (A, error), q Q) (A, error) {
 	var none A
-	if err := p.owned(); err != nil {
-		return none, rebuild.ErrOwnershipLost
+	if err := p.ended(); err != nil {
+		return none, err
 	}
 	a, err := f(context.WithValue(ctx, actorKey{}, p.o.actor()), q)
-	if err != nil && p.owned() != nil {
-		return none, fmt.Errorf("%w: %v", rebuild.ErrOwnershipLost, err)
+	if err != nil {
+		if end := p.ended(); end != nil {
+			return none, end // without the status that the service made of it
+		}
 	}
 	return a, err
 }

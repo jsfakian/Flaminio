@@ -86,6 +86,17 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 		if err != nil {
 			return nil, errStatus(err)
 		}
+		st, err := s.readNodeState(ctx, n.GetId())
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		// Nothing removes a label, and a witness has no state: its own agent could else take a failed
+		// node out of the states.
+		newWitness := isWitness(labels) && !isWitness(rec.Labels)
+		if newWitness && (uuid != "" || lifeRev != 0 || st.rev != 0) {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"node %q has a store or a state: it cannot become a witness, which has the label before its first heartbeat", n.GetId())
+		}
 		if uuid == "" {
 			if !ok && rec.Address == "" && address == "" {
 				return nil, errStatus(fmt.Errorf("%w: node %q has no address on record: it registers with one first",
@@ -93,6 +104,10 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 			}
 			if ok && rec.Address == address && maps.Equal(rec.Labels, labels) {
 				return &metav1.RegisterNodeResponse{}, nil
+			}
+			var absent []kv.Cmp
+			if newWitness {
+				absent = []kv.Cmp{{Key: storeLifetimeKey(n.GetId())}, {Key: nodeStateKey(n.GetId())}}
 			}
 			b, _ := json.Marshal(nodeRecord{Address: address, Labels: labels})
 			ge, gok, err := s.kv.Get(ctx, placementGateKey)
@@ -103,7 +118,7 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 				continue
 			}
 			applied, err := s.kv.Txn(ctx,
-				append([]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}}, newLedger...),
+				append([]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}}, append(newLedger, absent...)...),
 				append([]kv.Op{{Key: key, Value: b}, bumpPlacementGateOp()}, newLedgerOps...),
 			)
 			if err != nil {

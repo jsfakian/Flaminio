@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -585,5 +586,58 @@ func TestReportJSON(t *testing.T) {
 	l.setState("b", metav1.NodeStateAction_NODE_STATE_ACTION_ADMIT)
 	if b, err := json.Marshal(l.status()); err != nil || string(b) != `{"nodes":[],"unavailable_volumes":[]}` {
 		t.Fatalf("%s %v", b, err)
+	}
+}
+
+// S17: a call that says the step is out of date ends it there; the next step goes on.
+func TestRebuildStale(t *testing.T) {
+	for n := 1; ; n++ {
+		l := newLab(t, "a", "b", "c")
+		l.volume("v", 2, "a", "b")
+		l.fail("b")
+		l.calls = 0
+		l.before = func(any) error {
+			if l.calls == n {
+				return fmt.Errorf("%w: %w", rebuild.ErrStale, status.Error(codes.FailedPrecondition, "destination compare"))
+			}
+			return nil
+		}
+		_, err := l.r.Step(context.Background())
+		if l.calls < n {
+			if err != nil || n < 7 {
+				t.Fatalf("%d calls: %v", l.calls, err)
+			}
+			return
+		}
+		if !errors.Is(err, rebuild.ErrStale) || l.calls != n {
+			t.Fatalf("stale at call %d: %v after %d", n, err, l.calls)
+		}
+		l.before = pass
+		if _, err := l.r.Step(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if v := l.get("v"); !v.GetMaintenance() || v.GetChunks()[0].GetMovingFromRef() == nil || v.GetChunks()[1].GetMovingFromRef() == nil {
+			t.Fatalf("not asked by the next step: %v", v)
+		}
+	}
+}
+
+// No attach is asked for a volume once the nodes it lost replicas on are admitted; one that is still
+// failed is enough.
+func TestRebuildAttachNeedsAFailedNode(t *testing.T) {
+	l := newLab(t, "a", "b", "c", "d")
+	l.volume("v", 1, "a", "b", "c")
+	l.volume("w", 1, "a", "b")
+	l.declare("b")
+	l.declare("c")
+	l.after = func(req any) error {
+		if q, move := req.(*metav1.MoveReplicaRequest); move && q.GetVolume() == "w" {
+			l.setState("b", metav1.NodeStateAction_NODE_STATE_ACTION_ADMIT)
+		}
+		return nil
+	}
+	_, err := l.r.Step(context.Background())
+	if !errors.Is(err, rebuild.ErrStale) || !slices.Equal(l.asks, []string{"v/0 b>d", "w/0 b>d", "v @a"}) {
+		t.Fatalf("asked %q: %v", l.asks, err)
 	}
 }

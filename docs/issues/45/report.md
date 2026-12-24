@@ -305,3 +305,28 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the units of [units.md](units.md); what differs from the design is in decisions.md, "Settled before implementation".
+
+### Review round 1 — b5f349fc
+
+Reviewers: code-reviewer (metadata service, store, clock), code-reviewer (rebuild, drain, Rust, scripts, docs), security-reviewer.
+
+- **R1-S1, Medium:** a node leaves the states by registering itself as a witness. Fixed: the label is refused on a node with a store or a state.
+- **R1-S2, Medium:** the policy off, or an admit, does not stop a running step. Fixed: each request compares the policy, a move its source's state too.
+- **R1-S3, Low:** a node that registers in a loop delays others' transitions. The observer tries again; the rest is a follow-up.
+- **R1-S4, Low:** the forgotten mark can commit without an audit line. Fixed.
+- **R1-S5, Nit:** control characters in a reason. Fixed.
+- **R1-A1, Medium:** an admitted node that is not alive can fail at once. Fixed: it waits from the owner's first sight of it.
+- **R1-A2, Medium:** four compares of the observer without a test. Tests added.
+- **R1-A3, Low:** the liveness check before a transition without a test. Tests added.
+- **R1-A4, Low:** a long step holds up the observation and the clock. Fixed: a goroutine of its own.
+- **R1-A5, Low:** a failing clock write is not reported. Fixed.
+- **R1-A6, Nit:** the observer's record is not decoded strictly. Fixed.
+- **R1-B1, Medium:** the guide's advice for `destination_lost` does not help with a failed destination. Fixed.
+- **R1-B2, Low:** one volume's attach error ends the pass. Fixed.
+- **R1-B3, Low:** no back-off when the pick after a refusal is a releasing node. Fixed.
+- **R1-B4, Low:** two new refusals without an injected bug. Three added.
+- **R1-B5, R1-B6, Nits:** a sentence on volumes being created; the check's measurement starts earlier. Fixed.

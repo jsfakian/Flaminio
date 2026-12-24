@@ -1691,7 +1691,9 @@ func TestAdmissionWitnessChangeForcesFreshPlan(t *testing.T) {
 		a := startAdmissionActor(t, store, req.Id, "create", func(ctx context.Context, svc *Service) (any, error) { return svc.CreateVolume(ctx, req) })
 		a.advancePhase(t, "stage")
 		a.requirePhase(t, "claim")
-		if err := register(ctx, s, "a", "a:7410", map[string]string{WitnessLabel: "true"}); err != nil {
+		// Only a node without a store or a state may become a witness.
+		writeTestOps(t, store, kv.Op{Key: storeLifetimeKey("a"), Delete: true}, kv.Op{Key: nodeStateKey("a"), Delete: true})
+		if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Labels: map[string]string{WitnessLabel: "true"}}}); err != nil {
 			t.Fatal(err)
 		}
 		gate, _, _ := store.Get(ctx, placementGateKey)

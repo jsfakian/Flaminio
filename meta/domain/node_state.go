@@ -1,8 +1,10 @@
 package domain
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -117,8 +119,23 @@ func (r NodeStateRecord) Admit(nowMs int64, alive bool, creditUs uint64, reason,
 	return n, true
 }
 
-// CheckStateReason bounds the reason an administrator gives.
-func CheckStateReason(s string) error { return checkStateText(s, MaxStateReasonBytes, "reason") }
+// CheckStateReason checks the reason an administrator gives: bounded, and printable, since terminals
+// and logs show it.
+func CheckStateReason(s string) error {
+	if err := checkStateText(s, MaxStateReasonBytes, "reason"); err != nil {
+		return err
+	}
+	return checkPrintable(s, "reason")
+}
+
+func checkPrintable(s, what string) error {
+	for _, r := range s {
+		if !unicode.IsPrint(r) { // of the spaces, only U+0020 is
+			return fmt.Errorf("%w: %s has a character that is not printable, %U", ErrInvalid, what, r)
+		}
+	}
+	return nil
+}
 
 func checkStateText(s string, max int, what string) error {
 	if len(s) > max {
@@ -130,6 +147,8 @@ func checkStateText(s string, max int, what string) error {
 	return nil
 }
 
+// Validate accepts text that is not printable: a stored record that has some stays readable. Only
+// EncodeNodeState refuses it.
 func (r NodeStateRecord) Validate() error {
 	if r.Schema != NodeStateSchema {
 		return fmt.Errorf("%w: node state schema %d", ErrInvalid, r.Schema)
@@ -145,7 +164,7 @@ func (r NodeStateRecord) Validate() error {
 	if r.State != NodeMissing && r.MissingCreditStartUs != 0 {
 		return fmt.Errorf("%w: node state wait without missing", ErrInvalid)
 	}
-	if err := CheckStateReason(r.Reason); err != nil {
+	if err := checkStateText(r.Reason, MaxStateReasonBytes, "reason"); err != nil {
 		return err
 	}
 	return checkStateText(r.Actor, MaxStateActorBytes, "actor")
@@ -153,6 +172,9 @@ func (r NodeStateRecord) Validate() error {
 
 func EncodeNodeState(r NodeStateRecord) ([]byte, error) {
 	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	if err := errors.Join(checkPrintable(r.Reason, "reason"), checkPrintable(r.Actor, "actor")); err != nil {
 		return nil, err
 	}
 	return marshalBound(r, MaxNodeStateRecordBytes, "node state")
@@ -163,13 +185,15 @@ func EncodeNodeState(r NodeStateRecord) ([]byte, error) {
 func DecodeNodeState(b []byte) (NodeStateRecord, error) {
 	var r NodeStateRecord
 	fields := []string{"schema", "state", "since_unix_ms", "reason", "actor", "ever_heartbeat", "missing_credit_start_us"}
-	if err := decodeStateRecord(b, MaxNodeStateRecordBytes, "node state", fields, &r); err != nil {
+	if err := DecodeStateRecord(b, MaxNodeStateRecordBytes, "node state", fields, &r); err != nil {
 		return NodeStateRecord{}, err
 	}
 	return r, nil
 }
 
-func decodeStateRecord(b []byte, max int, what string, fields []string, r interface{ Validate() error }) error {
+// DecodeStateRecord strictly reads one of the rebuild's stored records: exactly these fields, and nothing
+// after them.
+func DecodeStateRecord(b []byte, max int, what string, fields []string, r interface{ Validate() error }) error {
 	// encoding/json replaces invalid UTF-8 instead of refusing it.
 	if !utf8.Valid(b) {
 		return fmt.Errorf("%s: data loss: not UTF-8", what)
@@ -217,7 +241,7 @@ func EncodeRebuildPolicy(p RebuildPolicy) ([]byte, error) {
 func DecodeRebuildPolicy(b []byte) (RebuildPolicy, error) {
 	var p RebuildPolicy
 	fields := []string{"schema", "wait_seconds", "enabled"}
-	if err := decodeStateRecord(b, MaxRebuildPolicyRecordBytes, "rebuild policy", fields, &p); err != nil {
+	if err := DecodeStateRecord(b, MaxRebuildPolicyRecordBytes, "rebuild policy", fields, &p); err != nil {
 		return RebuildPolicy{}, err
 	}
 	return p, nil
@@ -272,7 +296,7 @@ func EncodeRebuildClock(c RebuildClock) ([]byte, error) {
 func DecodeRebuildClock(b []byte) (RebuildClock, error) {
 	var c RebuildClock
 	fields := []string{"schema", "credited_us", "sequence", "nonce"}
-	if err := decodeStateRecord(b, MaxRebuildClockRecordBytes, "rebuild clock", fields, &c); err != nil {
+	if err := DecodeStateRecord(b, MaxRebuildClockRecordBytes, "rebuild clock", fields, &c); err != nil {
 		return RebuildClock{}, err
 	}
 	return c, nil

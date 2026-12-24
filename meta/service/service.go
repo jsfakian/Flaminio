@@ -329,11 +329,15 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 		id := strings.TrimPrefix(e.Key, prefix+"nodes/")
 		value, alive := live[id]
 		node := &metav1.Node{Id: id, Address: rec.Address, Labels: rec.Labels, Alive: alive, Draining: draining[id]}
-		if !isWitness(rec.Labels) {
-			st, found := stored[id]
-			if !found {
-				st = stateOf(kv.Entry{}, false)
-			}
+		st, found := stored[id]
+		if !found {
+			st = stateOf(kv.Entry{}, false)
+		}
+		if isWitness(rec.Labels) {
+			// It has no state, but maybe a record from before its label: with the revision, an action on it
+			// is refused for what the node is.
+			node.StateRevision = uint64(st.rev)
+		} else {
 			st.fill(node)
 		}
 		life, _, ok, err := s.readLifetime(ctx, id)

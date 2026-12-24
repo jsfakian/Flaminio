@@ -38,7 +38,7 @@ type Reader interface {
 }
 
 // Port is what the rebuild needs of the metadata service. A MetadataServiceClient is one. Any call
-// may return an error that wraps ErrOwnershipLost.
+// may return an error that wraps ErrOwnershipLost or ErrStale.
 type Port interface {
 	Reader
 	MoveReplica(context.Context, *metav1.MoveReplicaRequest, ...grpc.CallOption) (*metav1.MoveReplicaResponse, error)
@@ -47,6 +47,10 @@ type Port interface {
 
 // ErrOwnershipLost is a Port's answer once this instance no longer owns the rebuild.
 var ErrOwnershipLost = errors.New("the ownership of the rebuild was lost")
+
+// ErrStale ends a step that acts on what is no longer so: the policy changed, or a node it took for
+// failed was admitted. The next step reads again.
+var ErrStale = errors.New("changed since the step read it")
 
 // Rebuilder runs the rebuild, step by step, for the instance that owns it. It is not safe for
 // concurrent use.
@@ -101,14 +105,14 @@ func (r *Rebuilder) Reset() {
 
 // Step requests the moves and maintenance attaches that the lost replicas need, and reports what is
 // left. Once a call says that the ownership was lost it asks nothing more and returns
-// ErrOwnershipLost, as does every step until Reset.
+// ErrOwnershipLost, as does every step until Reset. Once one says ErrStale, only this step ends so.
 func (r *Rebuilder) Step(ctx context.Context) (Report, error) {
 	if r.lost {
 		return Report{}, ErrOwnershipLost
 	}
 	g := &guard{Port: r.port, log: r.Log}
 	rep, err := r.step(ctx, g)
-	r.lost = g.lost
+	r.lost = errors.Is(g.ended, ErrOwnershipLost)
 	return rep, err
 }
 
@@ -234,6 +238,10 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 	w.Count(left, now)
 	v.target = p.plan(w, v, now, r.Stall)
 	if v.target.State == relocate.Due {
+		// The last use of what the step read may be long after its moves.
+		if err := p.stillLost(ctx, g, v); err != nil {
+			return err
+		}
 		v.target, err = w.Ask(ctx, g, v.GetId(), v.target.Node, now)
 		switch {
 		case unreadable(err):
@@ -243,6 +251,22 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 		}
 	}
 	return nil
+}
+
+// stillLost returns ErrStale if every node on which the volume lost replicas was admitted since the
+// step read it.
+func (p *pass) stillLost(ctx context.Context, g *guard, v *volume) error {
+	nodes, err := g.ListNodes(ctx, &metav1.ListNodesRequest{})
+	if err != nil {
+		return fmt.Errorf("list nodes: %w", err)
+	}
+	for _, n := range nodes.GetNodes() {
+		if n.GetState() == metav1.NodeState_NODE_STATE_FAILED && slices.Contains(p.failed, n.GetId()) &&
+			slices.ContainsFunc(v.GetChunks(), func(ch *metav1.ChunkMeta) bool { return relocate.ReplicaOn(ch, n.GetId()) != nil }) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: volume %s has no replica on a failed node any more", ErrStale, v.GetId())
 }
 
 func (r *Rebuilder) logBlocked(p *pass) {
@@ -267,25 +291,27 @@ func (r *Rebuilder) logBlocked(p *pass) {
 }
 
 // guard is the Port as a step uses it: each call bounded in time, each request logged, and no call
-// made once one has said that the ownership was lost.
+// made once one has ended the step.
 type guard struct {
 	Port
-	log  *slog.Logger
-	lost bool
+	log   *slog.Logger
+	ended error // ErrOwnershipLost or ErrStale
 }
 
 func call[Q, A any](ctx context.Context, g *guard, f func(context.Context, Q, ...grpc.CallOption) (A, error), q Q, opts []grpc.CallOption) (A, error) {
 	var none A
-	if g.lost {
-		return none, ErrOwnershipLost
+	if g.ended != nil {
+		return none, g.ended
 	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	a, err := f(ctx, q, opts...)
-	if errors.Is(err, ErrOwnershipLost) {
-		// Bare, so that no status it may wrap is taken for the service's answer.
-		g.lost = true
-		return none, ErrOwnershipLost
+	for _, end := range []error{ErrOwnershipLost, ErrStale} {
+		if errors.Is(err, end) {
+			// Bare, so that no status it may wrap is taken for the service's answer.
+			g.ended = end
+			return none, end
+		}
 	}
 	return a, err
 }

@@ -1,11 +1,9 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -50,7 +48,7 @@ type observerRecord struct {
 	Instance string `json:"instance"`
 }
 
-func (r observerRecord) validate() error {
+func (r observerRecord) Validate() error {
 	if r.Schema != domain.NodeStateSchema || !domain.ValidOperationID(r.Nonce) || r.Instance == "" || len(r.Instance) > maxInstanceBytes {
 		return errors.New("the rebuild observer's record is not valid")
 	}
@@ -58,16 +56,7 @@ func (r observerRecord) validate() error {
 }
 
 func decodeObserver(b []byte) error {
-	if len(b) > maxObserverRecordBytes {
-		return errors.New("the rebuild observer's record is too long")
-	}
-	var r observerRecord
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&r); err != nil {
-		return fmt.Errorf("the rebuild observer's record: %w", err)
-	}
-	return r.validate()
+	return domain.DecodeStateRecord(b, maxObserverRecordBytes, "rebuild observer", []string{"schema", "nonce", "instance"}, &observerRecord{})
 }
 
 type observer struct {
@@ -75,11 +64,13 @@ type observer struct {
 	instance string
 	// now is the monotonic clock.
 	now func() time.Duration
-	// step runs the rebuild for the ownership taken at ownerRev, after a pass, while the policy is on.
+	// step runs the rebuild for the ownership w, after a pass that read the policy at policyRev, and on.
 	// ctx ends with the ownership.
-	step func(ctx context.Context, ownerRev int64) error
+	step func(ctx context.Context, w *ownership, policyRev int64) error
+	// steps is the running steps: one, and those of former ownerships that have yet to end.
+	steps sync.WaitGroup
 
-	// clockMu guards what the two goroutines share: own, the ownership's fields that say so, and the
+	// clockMu guards what the goroutines share: own, the ownership's fields that say so, and the
 	// two below. It is never held across a call.
 	clockMu sync.Mutex
 	own     *ownership
@@ -110,9 +101,19 @@ type ownership struct {
 	tickAt, riseAt      time.Duration
 	newest              int64
 
-	// The pass's own: the clock as it last read it.
+	// The pass's own: the clock as it last read it, and the nodes that others made missing.
 	clock    domain.RebuildClock
 	clockRev int64
+	sights   map[string]sight
+
+	stepping bool        // under clockMu: a step runs
+	run      *rebuildRun // the step's own
+}
+
+// sight is the credit's whole sum when a pass first saw the state record of revision rev.
+type sight struct {
+	rev   int64
+	total uint64
 }
 
 func newObserver(s *Service, instance string) *observer {
@@ -252,7 +253,7 @@ func (o *observer) acquire(ctx context.Context) (*ownership, error) {
 		return nil, err
 	}
 	r := observerRecord{Schema: domain.NodeStateSchema, Nonce: nonce, Instance: o.instance}
-	if err := r.validate(); err != nil {
+	if err := r.Validate(); err != nil {
 		return nil, err
 	}
 	b, err := json.Marshal(r)
@@ -391,6 +392,10 @@ func (o *observer) keepClock(ctx context.Context, w *ownership, modeRev int64) (
 		if err == nil && !applied && !o.stillOwner(ctx, w) {
 			return fail(context.Canceled)
 		}
+		// What was earned stays, for the next write.
+		if err != nil || applied {
+			o.complain("clock write", err)
+		}
 	}
 	// Read it whatever became of the write, which may even commit after this: the next one then finds
 	// another revision, and the one after that sets the whole sum again.
@@ -424,11 +429,11 @@ func (s *Service) StartRebuild(parent context.Context, instance string) {
 		return
 	}
 	o := newObserver(s, instance)
-	o.step = newRebuildStep(o)
+	o.step = o.rebuildStep
 	s.rebuildStop = o.start(parent)
 }
 
-// start runs the ticks and the passes. stop returns once both have ended.
+// start runs the ticks and the passes. stop returns once both, and the steps, have ended.
 func (o *observer) start(parent context.Context) (stop func()) {
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
@@ -437,10 +442,11 @@ func (o *observer) start(parent context.Context) (stop func()) {
 	return func() {
 		cancel()
 		wg.Wait()
+		o.steps.Wait() // after the passes, which start them
 	}
 }
 
-// StopRebuild returns once both goroutines have ended, so that the store may then close.
+// StopRebuild returns once the goroutines have ended, so that the store may then close.
 func (s *Service) StopRebuild() {
 	s.rebuildMu.Lock()
 	defer s.rebuildMu.Unlock()

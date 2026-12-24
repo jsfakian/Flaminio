@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 )
 
@@ -183,7 +184,13 @@ func TestDrainRanksMaintenanceNodes(t *testing.T) {
 		{"lowest id", func(*lab) {}, "a"},
 		{"dead", func(l *lab) { l.kill("a") }, "c"},
 		{"draining", func(l *lab) { l.mark("a", true) }, "c"},
-		{"witness", func(l *lab) { addNode(l.t, l.c, "a", map[string]string{WitnessLabel: ""}) }, "c"},
+		{"witness", func(l *lab) {
+			// Labelled before the service refused the label on a node with a store.
+			n := kv.Op{Key: domain.NodeRecordKey("a"), Value: []byte(`{"address":"a:7411","labels":{"` + WitnessLabel + `":""}}`)}
+			if ok, err := l.store.Txn(context.Background(), nil, []kv.Op{n}); err != nil || !ok {
+				l.t.Fatal(ok, err)
+			}
+		}, "c"},
 		{"destination", func(l *lab) { l.kill("a"); l.kill("c") }, "d"},
 	} {
 		t.Run(x.name, func(t *testing.T) {

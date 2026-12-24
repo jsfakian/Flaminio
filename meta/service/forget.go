@@ -66,7 +66,7 @@ func (s *Service) ForgetNode(ctx context.Context, r *metav1.ForgetNodeRequest) (
 }
 
 func (s *Service) forgetNode(ctx context.Context, node, reason string, expectedState *uint64) (*metav1.ForgetNodeResponse, error) {
-	drained, err := s.markForgotten(ctx, node, expectedState)
+	drained, err := s.markForgotten(ctx, node, reason, expectedState)
 	if err != nil {
 		return nil, errStatus(err)
 	}
@@ -89,7 +89,7 @@ func (s *Service) forgetNode(ctx context.Context, node, reason string, expectedS
 // markForgotten writes the mark, and the drain marker unless the node has one: that keeps its
 // generation, so a running drain goes on. It returns the drain marker's revision. A node that has the
 // mark needs no state: that finishes a run begun before there were states, too.
-func (s *Service) markForgotten(ctx context.Context, node string, expectedState *uint64) (int64, error) {
+func (s *Service) markForgotten(ctx context.Context, node, reason string, expectedState *uint64) (int64, error) {
 	for attempt := range retries {
 		if attempt > 0 {
 			if err := backoff(ctx, attempt); err != nil {
@@ -157,6 +157,16 @@ func (s *Service) markForgotten(ctx context.Context, node string, expectedState 
 			ops = append(ops, kv.Op{Key: drainKey(node), Value: []byte("1")})
 		}
 		rev, ok, err := s.kv.TxnRev(ctx, cmps, ops)
+		// The mark is for good: it is logged here, whatever becomes of the rest of the run.
+		if !marked && (ok || err != nil) {
+			caller, addr, serial := callerFields(ctx)
+			attrs := []any{"caller", caller, "peer", addr, "serial", serial, "node", node, "reason", reason, "state_revision", st.rev}
+			if err != nil {
+				slog.Warn("node may be marked forgotten: the store did not confirm it", append(attrs, "err", err)...)
+			} else {
+				slog.Info("node marked forgotten", append(attrs, "revision", rev)...)
+			}
+		}
 		if err != nil {
 			return 0, err
 		}

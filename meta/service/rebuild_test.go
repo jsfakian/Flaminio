@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,7 +16,7 @@ import (
 // rebuilder is an instance that also runs the rebuild, on the raw store.
 func (l *observerLab) rebuilder(name string) (*observer, *observerKV) {
 	o, k := l.instance(name)
-	o.step = newRebuildStep(o)
+	o.step = o.rebuildStep
 	return o, k
 }
 
@@ -110,7 +111,7 @@ func TestRebuildAsksNothingWithThePolicyOff(t *testing.T) {
 		t.Fatalf("asked: %v", v)
 	}
 	l.policy(600, true)
-	o.pass()
+	o.passed()
 	if v := l.volume(); v.Chunks[0].MovingFromRef == nil || !v.Maintenance {
 		t.Fatalf("not asked: %v", v)
 	}
@@ -126,13 +127,13 @@ func TestRebuildAcrossATakeover(t *testing.T) {
 		two, _ := l.rebuilder("two")
 		takeOver := func(o, from *observer) {
 			t.Helper()
-			rev := revOf(t, l.s, rebuildObserverKey)
+			w := from.current()
 			writeTestOps(t, l.store, kv.Op{Key: rebuildObserverKey, Delete: true})
 			o.tick(context.Background())
-			o.pass()
-			from.pass() // not knowing yet
+			o.passed()
+			from.passed() // not knowing yet
 			from.tick(context.Background())
-			if err := from.step(context.Background(), rev); !errors.Is(err, rebuild.ErrOwnershipLost) {
+			if err := from.step(context.Background(), w, revOf(t, l.s, rebuildPolicyKey)); !errors.Is(err, rebuild.ErrOwnershipLost) {
 				t.Fatalf("a step without the ownership: %v", err)
 			}
 			if !o.holds(o.current()) || from.current() != nil {
@@ -140,7 +141,7 @@ func TestRebuildAcrossATakeover(t *testing.T) {
 			}
 		}
 		one.tick(context.Background())
-		one.pass()
+		one.passed()
 		v := l.volume()
 		if !v.Maintenance || v.Chunks[0].MovingFromRef == nil {
 			t.Fatalf("not asked: %v", v)
@@ -156,7 +157,7 @@ func TestRebuildAcrossATakeover(t *testing.T) {
 		}
 		on := l.on1("w")
 		setStateNow(t, l.s, on, actFail)
-		one.pass()
+		one.passed()
 		if r, err := l.s.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: "w"}); err != nil || r.Volume.Chunks[0].MovingFromRef.GetNode() != on {
 			t.Fatalf("one acts no more: %v %v", r, err)
 		}
@@ -293,4 +294,87 @@ func TestStartRebuild(t *testing.T) {
 			t.Fatalf("still an owner once stopped: %v, was %v", now, e)
 		}
 	})
+}
+
+// S17: turning the policy off, or admitting the node, stops the step that is running: no more moves
+// and no attach. The ownership stays.
+func TestRebuildStopsWithinAStep(t *testing.T) {
+	off := func(_ *testing.T, l *observerLab) { l.policy(600, false) }
+	admit := func(t *testing.T, l *observerLab) { setStateNow(t, l.s, "b", actAdmit) }
+	state := func(t *testing.T, l *observerLab) { // the record alone, which no other compare sees
+		writeTestOps(t, l.store, kv.Op{Key: nodeStateKey("b"), Delete: true})
+	}
+	for _, x := range []struct {
+		name   string
+		chunks uint64
+		under  bool // the change comes under the first move's transaction, else right after it
+		change func(*testing.T, *observerLab)
+		moves  int
+	}{
+		{"the policy off after the first move", 20, false, off, 1},
+		{"admitted after the first move", 20, false, admit, 1},
+		{"the policy off after the only move", 1, false, off, 1},
+		{"admitted after the only move", 1, false, admit, 1},
+		{"the policy off under the first move", 20, true, off, 0},
+		{"admitted under the first move", 20, true, admit, 0},
+		{"the state alone under the first move", 20, true, state, 0},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			rebuildBackends(t, func(t *testing.T, l *observerLab) {
+				if _, err := create(l.s, "v", x.chunks, 2, 1); err != nil {
+					t.Fatal(err)
+				}
+				addNodes(t, l.s, "c")
+				setStateNow(t, l.s, "b", actFail)
+				l.policy(600, true)
+				log := captureLog(t)
+				o, k := l.rebuilder("one")
+				o.tick(context.Background())
+				changed := false
+				k.txn = func(ops []kv.Op, call func() (int64, bool, error)) (int64, bool, error) {
+					if changed || !strings.HasPrefix(ops[0].Key, chunksPrefix) {
+						return call()
+					}
+					changed = true
+					if x.under {
+						x.change(t, l)
+						return call()
+					}
+					rev, ok, err := call()
+					if err != nil || !ok {
+						t.Fatalf("the first move: %v %v", ok, err)
+					}
+					x.change(t, l)
+					return rev, ok, err
+				}
+				asked := func() (moves int, attached bool) {
+					v := l.volume()
+					for _, ch := range v.Chunks {
+						if ch.MovingFromRef != nil {
+							moves++
+						}
+					}
+					return moves, v.Maintenance
+				}
+				w := o.current()
+				for range 2 { // the pass that is stopped, and one that finds it so
+					o.passed()
+					if moves, attached := asked(); !changed || moves != x.moves || attached {
+						t.Fatalf("%d moves, attached %v", moves, attached)
+					}
+				}
+				if !o.holds(w) || messages(log(), "rebuild observer") != 0 || messages(log(), "rebuild step ended: the next pass reads again") != 1 {
+					t.Fatalf("held %v, log %v", o.holds(w), log())
+				}
+				if nodeOf(t, l.s, "b").State != stateFailed {
+					setStateNow(t, l.s, "b", actFail)
+				}
+				l.policy(600, true)
+				o.passed()
+				if moves, attached := asked(); moves != int(x.chunks) || !attached {
+					t.Fatalf("on again: %d moves, attached %v", moves, attached)
+				}
+			})
+		})
+	}
 }

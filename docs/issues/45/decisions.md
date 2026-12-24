@@ -653,3 +653,12 @@ mark, compared through the placement gate; a node's store UUID and generation.
     record. This replaces the last sentence of item 17.
 26. **Each request of the rebuild compares the policy too,** at the revision the pass read, and a move compares its source's state, which must be
     Failed (review, S2). So turning the policy off, or admitting the node, stops a step that is running.
+    Either ends the running step. What remains: an admit just before the commit of a maintenance attach. The attach then stands, and
+    ends as any other does.
+27. **A node admitted while it is not alive** waits from the owner's total at the first sight of the record, or from the record's
+    origin if that is larger (review, A1). After a takeover right after the admit, the credit of one pass may count too much.
+28. **The step has a goroutine of its own,** one per ownership, so that a long one holds up neither the observation nor the clock (review, A4).
+29. **A lost transition** of the observer is tried at most 4 times a pass (review, S3). A node that registers with ever new labels can still
+    delay others' transitions and moves, through #78's gate: a follow-up.
+30. **Forgetting logs the mark** when it commits, and the summary at the end. If the store does not confirm the mark, a warning says that it may
+    be written (review, S4).

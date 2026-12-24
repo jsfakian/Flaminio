@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +25,7 @@ type observerKV struct {
 	scan    func() error
 	renew   func(call func() error) error
 	clock   func(call func() (int64, bool, error)) (int64, bool, error) // the clock's writes
+	txn     func(ops []kv.Op, call func() (int64, bool, error)) (int64, bool, error)
 	reads   map[string]int
 	writes  int // of the clock
 	takes   int // tries to take the ownership
@@ -81,6 +83,9 @@ func (k *observerKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (in
 			return k.clock(call)
 		}
 	}
+	if k.txn != nil {
+		return k.txn(ops, call)
+	}
 	return call()
 }
 
@@ -115,6 +120,12 @@ func (l *observerLab) instance(name string) (*observer, *observerKV) {
 	return o, k
 }
 
+// passed is a pass, and the step it started.
+func (o *observer) passed() {
+	o.pass()
+	o.steps.Wait()
+}
+
 func (l *observerLab) beat(nodes ...string) {
 	l.t.Helper()
 	for _, n := range nodes {
@@ -145,7 +156,7 @@ func (l *observerLab) run(o *observer, seconds int, done func() bool, nodes ...s
 		}
 		o.tick(context.Background())
 		if i%5 == 0 {
-			o.pass()
+			o.passed()
 		}
 		if done != nil && done() {
 			return i
@@ -161,9 +172,9 @@ func (l *observerLab) own(o *observer) {
 	if w := o.current(); w == nil || !w.held {
 		l.t.Fatal("the ownership was not taken")
 	}
-	o.pass()
+	o.passed()
 	endLiveness(l.t, l.s, "b")
-	o.pass()
+	o.passed()
 	wantState(l.t, l.s, "missing", "b", stateMissing)
 	l.ticks(o, 1, "a") // the first read
 }
@@ -253,7 +264,7 @@ func TestTimeoutNeedsThePolicy(t *testing.T) {
 		t.Fatal(n)
 	}
 	l.policy(100, true)
-	o.pass()
+	o.passed()
 	wantState(t, l.s, "the policy on", "b", stateFailed)
 	wantState(t, l.s, "alive", "a", stateActive)
 	wantState(t, l.s, "never alive", "new", stateActive)
@@ -269,7 +280,7 @@ func TestTimeoutAfterTheWait(t *testing.T) {
 	l.ticks(o, 4, "a", "b")
 	wantEarned(t, "earlier", o, 4*time.Second)
 	endLiveness(t, l.s, "b")
-	o.pass()
+	o.passed()
 	st, err := l.s.readNodeState(context.Background(), "b")
 	if err != nil || st.State != domain.NodeMissing || st.MissingCreditStartUs != 4_000_000 {
 		t.Fatalf("missing from %d us: %v", st.MissingCreditStartUs, err)
@@ -364,7 +375,7 @@ func TestTickCredit(t *testing.T) {
 		l, o, _ := setup(t)
 		l.ticks(o, 1, "f")
 		setStateNow(t, l.s, "f", actAdmit)
-		o.pass()
+		o.passed()
 		l.ticks(o, 1)
 		wantEarned(t, "its old heartbeat", o, 0)
 		l.ticks(o, 1, "f")
@@ -414,10 +425,10 @@ func TestTickCredit(t *testing.T) {
 	t.Run("nobody missing", func(t *testing.T) {
 		l, o, k := setup(t)
 		l.beat("b")
-		o.pass()
+		o.passed()
 		writes := k.writes
 		l.ticks(o, 3, "a", "b")
-		o.pass()
+		o.passed()
 		if wantEarned(t, "nobody missing", o, 0); k.writes != writes {
 			t.Fatal("the clock was written")
 		}
@@ -434,14 +445,14 @@ func TestClockCountsOnce(t *testing.T) {
 		o, k := l.instance("one")
 		l.own(o)
 		l.ticks(o, 3, "a")
-		o.pass()
+		o.passed()
 		l.stored("the first write", 103*s)
 		l.ticks(o, 2, "a")
 		return l, o, k
 	}
 	t.Run("across renewals", func(t *testing.T) {
 		l, o, _ := setup(t)
-		o.pass()
+		o.passed()
 		l.stored("the second write", 105*s)
 		c, _, err := l.s.readClock(context.Background())
 		if err != nil || c.Nonce != o.current().nonce {
@@ -454,20 +465,20 @@ func TestClockCountsOnce(t *testing.T) {
 			_, _, _ = call()
 			return 0, false, errStore
 		}
-		o.pass()
+		o.passed()
 		k.clock = nil
 		l.ticks(o, 2, "a")
-		o.pass()
+		o.passed()
 		l.stored("the next write", 107*s)
 	})
 	t.Run("the reply lost, not committed", func(t *testing.T) {
 		l, o, k := setup(t)
 		k.clock = func(func() (int64, bool, error)) (int64, bool, error) { return 0, false, errStore }
-		o.pass()
+		o.passed()
 		l.stored("not committed", 103*s)
 		k.clock = nil
 		l.ticks(o, 2, "a")
-		o.pass()
+		o.passed()
 		l.stored("the next write", 107*s)
 	})
 	t.Run("committed late", func(t *testing.T) {
@@ -477,19 +488,19 @@ func TestClockCountsOnce(t *testing.T) {
 			late = call
 			return 0, false, context.DeadlineExceeded
 		}
-		o.pass()
+		o.passed()
 		if _, ok, err := late(); !ok || err != nil {
 			t.Fatal(ok, err)
 		}
 		l.stored("the late commit", 105*s)
 		k.clock = nil
 		l.ticks(o, 2, "a")
-		o.pass() // refused: another compare lost, not the ownership
+		o.passed() // refused: another compare lost, not the ownership
 		if o.current() == nil {
 			t.Fatal("the ownership ended")
 		}
 		l.ticks(o, 1, "a")
-		o.pass()
+		o.passed()
 		l.stored("the write after", 108*s)
 	})
 }
@@ -503,12 +514,12 @@ func TestClockAcrossOwners(t *testing.T) {
 	two, _ := l.instance("two")
 	l.own(one)
 	l.ticks(one, 3, "a")
-	one.pass()
+	one.passed()
 	l.stored("one's", 3*s)
 	l.ticks(one, 2, "a")
 	var late func() (int64, bool, error)
 	k.clock = func(call func() (int64, bool, error)) (int64, bool, error) { late = call; return 0, false, errStore }
-	one.pass()
+	one.passed()
 	k.clock = nil
 	k.renew = func(func() error) error { return errStore }
 	l.at += 5 * s
@@ -520,9 +531,9 @@ func TestClockAcrossOwners(t *testing.T) {
 	if _, ok, err := late(); ok || err != nil {
 		t.Fatalf("the old owner's write: %v %v", ok, err)
 	}
-	two.pass()
+	two.passed()
 	l.ticks(two, 3, "a")
-	two.pass()
+	two.passed()
 	l.stored("two's first write", 5*s) // the first of the 3 ticks reads old keys
 	if one.tick(context.Background()); one.current() != nil {
 		t.Fatal("two owners")
@@ -532,9 +543,9 @@ func TestClockAcrossOwners(t *testing.T) {
 	l.at += 5 * s
 	l.ticks(one, 1, "a")
 	wantEarned(t, "a new ownership", one, 0)
-	one.pass()
+	one.passed()
 	l.ticks(one, 2, "a")
-	one.pass()
+	one.passed()
 	l.stored("one's again", 6*s)
 }
 
@@ -554,14 +565,14 @@ func TestNothingBeforeTheBase(t *testing.T) {
 		}
 		return call()
 	}
-	o.pass()
+	o.passed()
 	l.ticks(o, 3, "a")
-	o.pass()
+	o.passed()
 	if wantEarned(t, "without the base", o, 0); k.writes != 0 {
 		t.Fatal("the clock was written")
 	}
 	k.get = nil
-	o.pass()
+	o.passed()
 	l.ticks(o, 1, "a")
 	wantEarned(t, "with it", o, time.Second)
 }
@@ -582,16 +593,16 @@ func TestOwnershipStartsWithARenewal(t *testing.T) {
 		o.tick(context.Background())
 		k.reads[rebuildClockKey] = 0
 		clock := revOf(t, l.s, rebuildClockKey)
-		o.pass()
+		o.passed()
 		l.ticks(o, 3, "a")
-		o.pass()
+		o.passed()
 		if w := o.current(); w == nil || w.held || w.based || w.earned != 0 || !w.risen || k.writes != 0 || k.reads[rebuildClockKey] != 0 {
 			t.Fatalf("before a renewal: %+v, %d writes", w, k.writes)
 		}
 		k.renew = func(call func() error) error { l.at += slow; return call() }
 		l.ticks(o, 1, "a")
 		wantEarned(t, "the tick of the renewal", o, 0)
-		o.pass()
+		o.passed()
 		l.at -= slow
 		k.renew = nil
 		l.ticks(o, 1, "a")
@@ -643,15 +654,15 @@ func TestOwnershipEnds(t *testing.T) {
 		}, false},
 		{"a write refused, the key unchanged", func(_ *testing.T, _ *observerLab, o *observer, k *observerKV) {
 			k.clock = refuse
-			o.pass()
+			o.passed()
 		}, true},
 		{"a write refused, the key another's", func(t *testing.T, l *observerLab, o *observer, _ *observerKV) {
 			other(t, l)
-			o.pass()
+			o.passed()
 		}, false},
 		{"a write refused, the key gone", func(t *testing.T, l *observerLab, o *observer, _ *observerKV) {
 			writeTestOps(t, l.store, kv.Op{Key: rebuildObserverKey, Delete: true})
-			o.pass()
+			o.passed()
 		}, false},
 		{"a write refused, the key unreadable", func(_ *testing.T, _ *observerLab, o *observer, k *observerKV) {
 			k.clock = refuse
@@ -661,7 +672,7 @@ func TestOwnershipEnds(t *testing.T) {
 				}
 				return call()
 			}
-			o.pass()
+			o.passed()
 		}, false},
 	} {
 		t.Run(x.name, func(t *testing.T) {
@@ -682,7 +693,7 @@ func TestOwnershipEnds(t *testing.T) {
 			writes, renewals := k.writes, 0
 			k.renew = func(call func() error) error { renewals++; return call() }
 			o.locked(func() { o.credit(w, l.at, nil, true) })
-			o.pass()
+			o.passed()
 			o.renew(context.Background(), w)
 			if w.earned != 2_000_000 || k.writes != writes || renewals != 0 {
 				t.Fatal("an ended ownership went on")
@@ -725,7 +736,7 @@ func TestBoundIsCheckedAtEachUse(t *testing.T) {
 			}
 			return call()
 		}
-		o.pass()
+		o.passed()
 		if k.writes != writes {
 			t.Fatal("written")
 		}
@@ -739,7 +750,7 @@ func TestBoundIsCheckedAtEachUse(t *testing.T) {
 			}
 			return call()
 		}
-		o.pass()
+		o.passed()
 		wantState(t, l.s, "past the bound", "a", stateActive)
 	})
 }
@@ -769,21 +780,27 @@ func TestObserverCompares(t *testing.T) {
 	}
 	for _, x := range []struct {
 		name    string
+		before  bool // the liveness is read
 		timeout bool
 		change  func(*testing.T, *Service)
 		want    metav1.NodeState
 	}{
-		{"missing: nothing", false, func(*testing.T, *Service) {}, stateMissing},
-		{"missing: a heartbeat", false, heartbeat, stateActive},
-		{"missing: the clock", false, again(rebuildClockKey), stateActive},
-		{"missing: the ownership", false, again(rebuildObserverKey), stateActive},
-		{"missing: the policy does not matter", false, policy(5, false), stateMissing},
-		{"timeout: nothing", true, func(*testing.T, *Service) {}, stateFailed},
-		{"timeout: a heartbeat", true, heartbeat, stateActive},
-		{"timeout: the clock", true, again(rebuildClockKey), stateMissing},
-		{"timeout: the ownership", true, again(rebuildObserverKey), stateMissing},
-		{"timeout: a longer wait", true, policy(1000, true), stateMissing},
-		{"timeout: the policy off", true, policy(1, false), stateMissing},
+		{"missing: nothing", false, false, func(*testing.T, *Service) {}, stateMissing},
+		{"missing: a heartbeat", false, false, heartbeat, stateActive},
+		{"missing: the clock", false, false, again(rebuildClockKey), stateActive},
+		{"missing: the ownership", false, false, again(rebuildObserverKey), stateActive},
+		{"missing: the policy does not matter", false, false, policy(5, false), stateMissing},
+		{"missing: a heartbeat before the liveness is read", true, false, heartbeat, stateActive},
+		{"timeout: a heartbeat before the liveness is read", true, true, heartbeat, stateActive},
+		{"timeout: the liveness alone", true, true, func(t *testing.T, s *Service) {
+			writeTestOps(t, s.kv, kv.Op{Key: aliveKey("b"), Value: []byte("1")})
+		}, stateMissing},
+		{"timeout: nothing", false, true, func(*testing.T, *Service) {}, stateFailed},
+		{"timeout: a heartbeat", false, true, heartbeat, stateActive},
+		{"timeout: the clock", false, true, again(rebuildClockKey), stateMissing},
+		{"timeout: the ownership", false, true, again(rebuildObserverKey), stateMissing},
+		{"timeout: a longer wait", false, true, policy(1000, true), stateMissing},
+		{"timeout: the policy off", false, true, policy(1, false), stateMissing},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			interleaveStores(t, func(t *testing.T, store *interleaveKV) {
@@ -799,8 +816,12 @@ func TestObserverCompares(t *testing.T) {
 					endLiveness(t, l.s, "b")
 				}
 				ran := false
-				during(t, store, aliveKey("b"), func() { ran = true; x.change(t, l.s) })
-				o.pass()
+				last := aliveKey("b")
+				if x.before {
+					last = nodeKey("b") // the nodes were listed, this one's liveness is still to be read
+				}
+				during(t, store, last, func() { ran = true; x.change(t, l.s) })
+				o.passed()
 				if !ran {
 					t.Fatal("nothing raced")
 				}
@@ -814,7 +835,7 @@ func TestObserverCompares(t *testing.T) {
 	o, _ := l.instance("one")
 	l.own(o)
 	l.ticks(o, 2, "a")
-	o.pass()
+	o.passed()
 	wantState(t, l.s, "timeout", "b", stateFailed)
 	l.beat("b")
 	wantState(t, l.s, "a heartbeat after it", "b", stateFailed)
@@ -824,7 +845,7 @@ func TestObserverCompares(t *testing.T) {
 func (l *observerLab) missFor2s(o *observer) {
 	l.t.Helper()
 	endLiveness(l.t, l.s, "b")
-	o.pass()
+	o.passed()
 	wantState(l.t, l.s, "missing", "b", stateMissing)
 	l.ticks(o, 1, "a")
 	l.ticks(o, 2, "a")
@@ -839,10 +860,10 @@ func TestTimeoutUsesTheStoredClock(t *testing.T) {
 	l.own(o)
 	l.ticks(o, 5, "a")
 	k.clock = func(func() (int64, bool, error)) (int64, bool, error) { return 0, false, nil }
-	o.pass()
+	o.passed()
 	wantState(t, l.s, "the write refused", "b", stateMissing)
 	k.clock = nil
-	o.pass()
+	o.passed()
 	wantState(t, l.s, "written", "b", stateFailed)
 }
 
@@ -859,11 +880,11 @@ func TestObserverNeedsTheActiveMode(t *testing.T) {
 	}
 	stepped := 0
 	o, k := l.instance("one")
-	o.step = func(context.Context, int64) error { stepped++; return nil }
+	o.step = func(context.Context, *ownership, int64) error { stepped++; return nil }
 	log := captureLog(t)
 	writeTestOps(t, l.store, kv.Op{Key: e.Key, Value: legacy})
 	l.ticks(o, 3)
-	o.pass()
+	o.passed()
 	if o.current() != nil || revOf(t, l.s, rebuildObserverKey) != 0 || revOf(t, l.s, rebuildClockKey) != 0 || len(log()) != 0 {
 		t.Fatalf("an ownership in LEGACY; log %v", log())
 	}
@@ -873,7 +894,7 @@ func TestObserverNeedsTheActiveMode(t *testing.T) {
 	l.ticks(o, 3, "a")
 	writeTestOps(t, l.store, kv.Op{Key: e.Key, Value: legacy})
 	writes, before := k.writes, stepped
-	if o.pass(); k.writes != writes || stepped != before {
+	if o.passed(); k.writes != writes || stepped != before {
 		t.Fatal("a pass in LEGACY")
 	}
 	st, err := l.s.readNodeState(context.Background(), "b")
@@ -904,8 +925,8 @@ func TestPassTakesEveryNode(t *testing.T) {
 	log := captureLog(t)
 	writeTestOps(t, l.store, kv.Op{Key: nodeKey("n07"), Value: []byte("not json")})
 	clear(k.reads)
-	o.pass()
-	o.pass()
+	o.passed()
+	o.passed()
 	reads := 0
 	for _, n := range k.reads {
 		reads += n
@@ -932,7 +953,7 @@ func TestUnreadableClockAndObserver(t *testing.T) {
 		l.policy(1, true)
 		stepped := 0
 		o, _ := l.instance("one")
-		o.step = func(context.Context, int64) error { stepped++; return nil }
+		o.step = func(context.Context, *ownership, int64) error { stepped++; return nil }
 		l.own(o)
 		good, _, err := l.store.Get(context.Background(), rebuildClockKey)
 		if err != nil {
@@ -979,15 +1000,15 @@ func TestStepNeedsOwnershipAndPolicy(t *testing.T) {
 	l := newObserverLab(t, "a", "b")
 	o, k := l.instance("one")
 	var revs []int64
-	o.step = func(_ context.Context, rev int64) error { revs = append(revs, rev); return nil }
-	o.pass()
+	o.step = func(_ context.Context, w *ownership, _ int64) error { revs = append(revs, w.rev); return nil }
+	o.passed()
 	o.tick(context.Background())
 	rev := revOf(t, l.s, rebuildObserverKey)
-	o.pass()
+	o.passed()
 	l.policy(600, true)
-	o.pass()
+	o.passed()
 	l.policy(600, false)
-	o.pass()
+	o.passed()
 	l.policy(600, true)
 	// The bound passes as the policy is read, after a clock that cannot be.
 	writeTestOps(t, l.store, kv.Op{Key: rebuildClockKey, Value: []byte("not json")})
@@ -997,7 +1018,7 @@ func TestStepNeedsOwnershipAndPolicy(t *testing.T) {
 		}
 		return call()
 	}
-	o.pass()
+	o.passed()
 	if len(revs) != 1 || revs[0] != rev {
 		t.Fatalf("steps %v", revs)
 	}
@@ -1014,8 +1035,8 @@ func TestObserverGoroutines(t *testing.T) {
 		}
 		o := newObserver(s, "one")
 		began, ended := make(chan int64, 9), make(chan error, 9)
-		o.step = func(ctx context.Context, rev int64) error {
-			began <- rev
+		o.step = func(ctx context.Context, w *ownership, _ int64) error {
+			began <- w.rev
 			<-ctx.Done()
 			time.Sleep(time.Second)
 			ended <- ctx.Err()
@@ -1040,4 +1061,300 @@ func TestObserverGoroutines(t *testing.T) {
 			t.Fatal("stopped with a step running")
 		}
 	})
+}
+
+// S4: a transition that other writes make a pass lose is tried again in the same pass, a few times,
+// while the ownership holds.
+func TestObserverTriesALostTransitionAgain(t *testing.T) {
+	for _, x := range []struct {
+		name        string
+		lost, tries int
+		want        metav1.NodeState
+		takenBy     bool
+	}{
+		{"an admission under each try but the last", 3, 4, stateFailed, false},
+		{"under every try", 1000, 4, stateMissing, false},
+		{"the ownership lost", 1000, 1, stateMissing, true},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			rebuildBackends(t, func(t *testing.T, l *observerLab) {
+				l.policy(1, true)
+				o, k := l.instance("one")
+				o.tick(context.Background())
+				l.missFor2s(o)
+				tries := 0
+				k.get = func(key string, call func() (kv.Entry, bool, error)) (kv.Entry, bool, error) {
+					e, ok, err := call()
+					if key == aliveKey("b") { // the last read of a try
+						if tries++; tries <= x.lost {
+							writeTestOps(t, l.store, bumpPlacementGateOp())
+						}
+						if x.takenBy {
+							writeTestOps(t, l.store, kv.Op{Key: rebuildObserverKey, Value: []byte("another's"), TTL: observerTTL})
+						}
+					}
+					return e, ok, err
+				}
+				o.passed()
+				if wantState(t, l.s, x.name, "b", x.want); tries != x.tries {
+					t.Fatalf("%d tries, want %d", tries, x.tries)
+				}
+			})
+		})
+	}
+}
+
+// Every node lost at every try costs a pass its few tries of each, and no more.
+func TestObserverTriesAreBounded(t *testing.T) {
+	var nodes []string
+	for i := range 40 {
+		nodes = append(nodes, fmt.Sprintf("n%02d", i))
+	}
+	l := newObserverLab(t, nodes...)
+	o, k := l.instance("one")
+	o.tick(context.Background())
+	for _, n := range nodes {
+		endLiveness(t, l.s, n)
+	}
+	k.get = func(key string, call func() (kv.Entry, bool, error)) (kv.Entry, bool, error) {
+		e, ok, err := call()
+		if n, found := strings.CutPrefix(key, prefix+"alive/"); found {
+			r, _, _ := l.store.Get(context.Background(), nodeKey(n))
+			writeTestOps(t, l.store, kv.Op{Key: r.Key, Value: r.Value})
+		}
+		return e, ok, err
+	}
+	clear(k.reads)
+	o.passed()
+	for _, n := range nodes {
+		if got := k.reads[aliveKey(n)]; got != observeTries {
+			t.Fatalf("%s: %d tries", n, got)
+		}
+		wantState(t, l.s, "lost", n, stateActive)
+	}
+	k.get = nil
+	o.passed()
+	wantState(t, l.s, "the next pass", nodes[39], stateMissing)
+}
+
+// S5: a node admitted while not alive waits the policy's wait from its admission, though the credit
+// that the owner had yet to store ran ahead, whichever instance admitted it.
+func TestAdmittedNodeWaitsFromItsAdmission(t *testing.T) {
+	for _, own := range []bool{true, false} {
+		rebuildBackends(t, func(t *testing.T, l *observerLab) {
+			l.policy(4, true)
+			o, k := l.instance("one")
+			l.own(o)
+			by := l.s
+			if own {
+				by = o.s
+			}
+			admit := func() {
+				t.Helper()
+				setStateNow(t, by, "b", actFail)
+				setStateNow(t, by, "b", actAdmit)
+			}
+			pass := func(when string, want metav1.NodeState) {
+				t.Helper()
+				o.passed()
+				wantState(t, l.s, when, "b", want)
+			}
+			l.ticks(o, 4, "a")
+			admit()
+			pass("admitted, 4 s earned before", stateMissing)
+			l.ticks(o, 3, "a")
+			admit()
+			pass("admitted again, 3 s earned before", stateMissing)
+			l.ticks(o, 3, "a")
+			pass("3 s after it", stateMissing)
+			l.ticks(o, 4, "a")
+			// Once more, as the pass that would fail it stores the credit.
+			k.clock = func(call func() (int64, bool, error)) (int64, bool, error) {
+				k.clock = nil
+				admit()
+				return call()
+			}
+			pass("admitted within the pass", stateMissing)
+			l.ticks(o, 3, "a")
+			pass("3 s after the pass", stateMissing)
+			l.ticks(o, 1, "a")
+			pass("4 s after a pass saw it", stateMissing)
+			l.ticks(o, 3, "a")
+			pass("4 s after the last", stateFailed)
+		})
+	}
+}
+
+// S5, S17: what the acquisition and the clock's write compare, changed after it was read.
+func TestObserverWriteCompares(t *testing.T) {
+	legacy := func(t *testing.T, l *observerLab) {
+		b, err := domain.EncodeIdentityMode(domain.InitialMode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, l.store, kv.Op{Key: identityModeKey(), Value: b})
+	}
+	interleaved := func(t *testing.T, f func(*testing.T, *observerLab, *interleaveKV, *observer)) {
+		interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+			l := &observerLab{t: t}
+			l.on(store.KV, "a", "b")
+			o := newObserver(New(store, Options{}), "one")
+			o.now = func() time.Duration { return l.at }
+			f(t, l, store, o)
+		})
+	}
+	t.Run("acquisition: the mode", func(t *testing.T) {
+		interleaved(t, func(t *testing.T, l *observerLab, store *interleaveKV, o *observer) {
+			during(t, store, identityModeKey(), func() { legacy(t, l) })
+			o.tick(context.Background())
+			ran(t, store)
+			if o.current() != nil || revOf(t, l.s, rebuildObserverKey) != 0 {
+				t.Fatal("taken in LEGACY")
+			}
+		})
+	})
+	t.Run("acquisition: another's", func(t *testing.T) {
+		interleaved(t, func(t *testing.T, l *observerLab, store *interleaveKV, o *observer) {
+			putClock(t, l.s, 7) // else the clock's compare refuses it too
+			two, _ := l.instance("two")
+			during(t, store, rebuildObserverKey, func() { two.tick(context.Background()) })
+			o.tick(context.Background())
+			ran(t, store)
+			if w := two.current(); o.current() != nil || w == nil || revOf(t, l.s, rebuildObserverKey) != w.rev {
+				t.Fatalf("one %v, two %v", o.current(), w)
+			}
+		})
+	})
+	t.Run("acquisition: the clock", func(t *testing.T) {
+		interleaved(t, func(t *testing.T, l *observerLab, store *interleaveKV, o *observer) {
+			during(t, store, rebuildClockKey, func() { putClock(t, l.s, 7_000_000) })
+			o.tick(context.Background())
+			ran(t, store)
+			l.stored("created meanwhile", 7*time.Second)
+			if o.current() != nil {
+				t.Fatal("taken")
+			}
+			if o.tick(context.Background()); o.current() == nil {
+				t.Fatal("not taken by the next tick")
+			}
+			l.stored("taken", 7*time.Second)
+		})
+	})
+	t.Run("clock write: the mode", func(t *testing.T) {
+		interleaved(t, func(t *testing.T, l *observerLab, store *interleaveKV, o *observer) {
+			o.tick(context.Background())
+			l.missFor2s(o)
+			rev := revOf(t, l.s, rebuildClockKey)
+			during(t, store, identityModeKey(), func() { legacy(t, l) })
+			o.passed()
+			ran(t, store)
+			if revOf(t, l.s, rebuildClockKey) != rev {
+				t.Fatal("written in LEGACY")
+			}
+		})
+	})
+}
+
+// S5: writes of the clock that fail are logged once, and lose no credit.
+func TestClockWritesFail(t *testing.T) {
+	l := newObserverLab(t, "a", "b")
+	o, k := l.instance("one")
+	l.own(o)
+	log := captureLog(t)
+	stored := time.Duration(0)
+	for i := range 2 {
+		k.clock = func(func() (int64, bool, error)) (int64, bool, error) { return 0, false, errStore }
+		l.run(o, 60, nil, "a")
+		if n := messages(log(), "rebuild observer"); n != i+1 || log()[len(log())-1]["about"] != "clock write" {
+			t.Fatalf("%d complaints, want %d: %v", n, i+1, log())
+		}
+		l.stored("failing", stored)
+		k.clock = nil
+		o.passed()
+		if earned(o)-stored < 50*time.Second {
+			t.Fatalf("earned %v, %v before", earned(o), stored)
+		}
+		stored = earned(o)
+		l.stored("once they work", stored)
+	}
+}
+
+// S17: a step that hangs holds up neither the passes nor the next ownership's step, and only one runs
+// for each. stop waits for all of them.
+func TestStepRunsBesideThePasses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestService(t, kv.NewMem(nil), Options{})
+		addNodes(t, s, "a", "b")
+		if _, err := s.SetRebuildPolicy(adminContext(), &metav1.SetRebuildPolicyRequest{WaitSeconds: 600, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		o := newObserver(s, "one")
+		began, release := make(chan int64, 99), make(chan struct{})
+		o.step = func(_ context.Context, w *ownership, _ int64) error {
+			began <- w.rev
+			<-release // whatever becomes of its context
+			return nil
+		}
+		live := func(d time.Duration) {
+			t.Helper()
+			for range d / (3 * time.Second) {
+				time.Sleep(3 * time.Second)
+				if err := beat(s, "a"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		stop := o.start(context.Background())
+		live(3 * time.Minute)
+		wantState(t, s, "under a step", "b", stateMissing)
+		c, _, err := s.readClock(context.Background())
+		if err != nil || c.CreditedUs < 150_000_000 || len(began) != 1 {
+			t.Fatalf("%d us stored, %d steps: %v", c.CreditedUs, len(began), err)
+		}
+		first := <-began
+		release <- struct{}{}
+		live(9 * time.Second)
+		if len(began) != 1 || <-began != first {
+			t.Fatal("no step after the one that ended")
+		}
+		writeTestOps(t, s.kv, kv.Op{Key: rebuildObserverKey, Delete: true})
+		live(15 * time.Second)
+		if len(began) != 1 || <-began == first {
+			t.Fatal("no step of the next ownership")
+		}
+		stopped := make(chan struct{})
+		go func() { stop(); close(stopped) }()
+		for range 2 {
+			time.Sleep(time.Minute)
+			select {
+			case <-stopped:
+				t.Fatal("stopped with a step running")
+			default:
+			}
+			release <- struct{}{}
+		}
+		<-stopped
+		if len(began) != 0 {
+			t.Fatal("a step begun while stopping")
+		}
+	})
+}
+
+func TestObserverRecordIsStrict(t *testing.T) {
+	const good = `{"schema":1,"nonce":"abababababababababababababababab","instance":"one"}`
+	if err := decodeObserver([]byte(good)); err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]string{
+		"trailing data": good + `{}`,
+		"a duplicate":   strings.Replace(good, `"schema":1`, `"schema":1,"schema":1`, 1),
+		"unknown field": strings.Replace(good, `"schema":1`, `"schema":1,"x":1`, 1),
+		"missing field": strings.Replace(good, `"schema":1,`, ``, 1),
+		"no instance":   strings.Replace(good, `"one"`, `""`, 1),
+		"oversized":     good + strings.Repeat(" ", maxObserverRecordBytes),
+	} {
+		if decodeObserver([]byte(bad)) == nil {
+			t.Errorf("%s: decoded", name)
+		}
+	}
 }

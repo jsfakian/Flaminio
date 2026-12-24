@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,8 +64,12 @@ func (o *observer) dataNodes(ctx context.Context) ([]listedNode, error) {
 	return out, nil
 }
 
-// pass records what became of the nodes, then runs the rebuild. It tries each node once: what is
-// refused or fails is left to the next pass, and does not stop the others.
+// observeTries bounds how often a pass tries a node's transition that other writes make it lose, as
+// admissions do through the placement gate.
+const observeTries = 4
+
+// pass records what became of the nodes, then starts a step of the rebuild. What fails, or is lost observeTries
+// times, is left to the next pass, and does not stop the others.
 func (o *observer) pass() {
 	w := o.current()
 	if w == nil {
@@ -91,6 +96,7 @@ func (o *observer) pass() {
 		active[n.id] = n.state.State == domain.NodeActive
 		missing = missing || n.state.State == domain.NodeMissing
 	}
+	o.see(w, nodes)
 	// Also before the ownership is held: its ticks look for heartbeats already.
 	o.locked(func() { w.active, w.missing = active, missing })
 	if !o.holds(w) {
@@ -109,11 +115,46 @@ func (o *observer) pass() {
 		}
 	}
 	if policy.Enabled && o.step != nil && o.holds(w) {
-		err := o.step(ctx, w.rev)
-		if ctx.Err() == nil {
+		o.startStep(w, policy.rev)
+	}
+}
+
+// startStep runs a step beside the passes, which a long one must not hold up, unless this ownership
+// has one running. One of a former ownership may be: all that it still asks is refused.
+func (o *observer) startStep(w *ownership, policyRev int64) {
+	running := false
+	o.locked(func() { running, w.stepping = w.stepping, true })
+	if running {
+		return
+	}
+	o.steps.Go(func() {
+		err := o.step(w.ctx, w, policyRev)
+		if w.ctx.Err() == nil {
 			o.complain("rebuild", err)
 		}
+		o.locked(func() { w.stepping = false })
+	})
+}
+
+// see notes the credit's sum for each node that another than this owner made missing: an admission
+// takes the stored credit as its origin, behind that sum. After a takeover it is not known which
+// were: a node admitted just before may then fail early, by what the former owner had yet to store,
+// one pass's credit.
+func (o *observer) see(w *ownership, nodes []listedNode) {
+	var total uint64
+	o.locked(func() { total = w.base + w.earned })
+	sights := map[string]sight{}
+	for _, n := range nodes {
+		if n.state.State != domain.NodeMissing || n.state.rev < w.rev || n.state.Actor == o.actor() {
+			continue
+		}
+		s, ok := w.sights[n.id]
+		if !ok || s.rev != n.state.rev {
+			s = sight{rev: n.state.rev, total: total}
+		}
+		sights[n.id] = s
 	}
+	w.sights = sights
 }
 
 // policy is the stored policy, off if it cannot be read.
@@ -153,6 +194,7 @@ func (o *observer) observe(ctx context.Context, at observation, n listedNode) {
 	case domain.NodeMissing:
 		cmps = append(cmps, kv.Cmp{Key: rebuildPolicyKey, Rev: at.policy.rev})
 		next = func(st domain.NodeStateRecord, _ uint64) (domain.NodeStateRecord, bool) {
+			st.MissingCreditStartUs = max(st.MissingCreditStartUs, at.w.sights[n.id].total)
 			return st.TimeOut(time.Now().UnixMilli(), at.policy.RebuildPolicy, at.clock.CreditedUs, o.actor())
 		}
 	default:
@@ -163,22 +205,33 @@ func (o *observer) observe(ctx context.Context, at observation, n listedNode) {
 	}
 	nctx, cancel := context.WithTimeout(ctx, observerTimeout)
 	defer cancel()
-	v, result, err := o.s.changeNodeState(nctx, n.id, func(v nodeView) (domain.NodeStateRecord, bool, []kv.Cmp, error) {
+	decide := func(v nodeView) (domain.NodeStateRecord, bool, []kv.Cmp, error) {
 		var held bool
 		var total uint64
 		o.locked(func() { held, total = o.holding(at.w), at.w.base+at.w.earned })
-		if !held || v.alive || v.state.err != nil {
+		// A record written since the nodes were listed waits for the next pass.
+		if !held || v.alive || v.state.err != nil || v.state.rev != n.state.rev {
 			return domain.NodeStateRecord{}, false, nil, nil
 		}
 		r, changed := next(v.state.NodeStateRecord, total)
-		return r, changed, append(cmps, v.aliveCmp()), nil
-	})
+		return r, changed, append(slices.Clone(cmps), v.aliveCmp()), nil
+	}
+	var v nodeView
+	var result transitionResult
+	var err error
+	for try := range observeTries {
+		if try > 0 {
+			if err = backoff(nctx, try); err != nil {
+				break
+			}
+		}
+		v, result, err = o.s.changeNodeState(nctx, n.id, decide)
+		if err != nil || result != transitionLost || !o.stillOwner(ctx, at.w) {
+			break
+		}
+	}
 	o.complain("node "+n.id, err)
-	switch {
-	case err != nil:
-	case result == transitionLost:
-		o.stillOwner(ctx, at.w)
-	case result == transitionCommitted && v.state.State == domain.NodeMissing:
+	if err == nil && result == transitionCommitted && v.state.State == domain.NodeMissing {
 		o.locked(func() { at.w.missing = true })
 	}
 }

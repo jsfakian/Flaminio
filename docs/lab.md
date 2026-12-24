@@ -737,7 +737,8 @@ Every data node has a state. `flaminio-meta nodes` shows it, with since when, wh
 | missing | its heartbeat lapsed (10 s) | active at its next heartbeat; failed after the wait, if the policy is on |
 | failed | missing for longer than the wait, or declared by an administrator; it takes no new replica | only when an administrator admits it, even if it is back |
 
-Witnesses have none. A state says where replicas should be, never which data is good: a failed node that
+Witnesses have none. A witness is registered with its label, without a store, before its first heartbeat: the
+label is refused on a node that has a store or a state. A state says where replicas should be, never which data is good: a failed node that
 runs still serves the replicas it has ([protocol](replication-protocol.md#moves-off-a-failed-node) §7).
 While the policy is on, the metadata service requests a move of each replica off every failed node, and a
 maintenance target for the volumes that no client holds, as a drain would.
@@ -752,14 +753,14 @@ metactl forget NODE REASON                # a failed node gone for good: see "A 
 ```
 
 `metactl` stands for `flaminio-meta` with the administrator's connection flags. The reason is one
-argument, and may not be empty. A command that is refused because the state or the policy changed
+argument of printable text, at most 256 bytes, and may not be empty. Every identity can read it. A command that is refused because the state or the policy changed
 meanwhile did nothing: look again, then repeat it.
 
 - **Turn the policy on only once every metadata instance is new** (`rebuild-policy … on`). An older one
   knows no states, and may place replicas on a failed node. Nothing checks this.
 - **With the policy off,** no node is failed by the wait, and nothing is requested. `fail-node`,
   `admit-node` and `forget` still work, a failed node still takes no new replica, and moves requested
-  before go on.
+  before go on. Turning it off, or admitting the node, also stops a pass that is running.
 - **The wait** counts only time in which the service sees other nodes' heartbeats. So an outage of the
   service or of etcd fails no node: at most 6 s of each count.
 - **Where RF equals the number of data nodes,** as on a 2-node edge site, a failed node's chunks have no

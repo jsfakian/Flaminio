@@ -511,3 +511,6 @@ replicas ([lab guide](lab.md#node-states-and-the-automatic-rebuild-45),
    the rebuild's clock at most one every 5 s while a node is missing. `scripts/guest/etcd.sh` sets no
    `--auto-compaction-*`, so the history only grows.
 6. **A held volume whose target's node is lost** waits for a failover: the rebuild deposes no target.
+- **A node that registers without end** (review of #45, S3): each registration with a changed label bumps the placement gate, so a
+  compromised node can delay other nodes' transitions, moves and creations. It breaks nothing: what loses is tried again. To do:
+  a limit of a node's changed registrations, or no bump for labels that placement does not read.

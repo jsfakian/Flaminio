@@ -137,13 +137,21 @@ func TestNodeStateTextBounds(t *testing.T) {
 		"over":             {strings.Repeat("r", 257), false},
 		"over in bytes":    {strings.Repeat("é", 129), false},
 		"a cut character":  {"\xc3", false},
-		"escaped in JSON":  {strings.Repeat("\x01", 256), true},
+		"escaped in JSON":  {strings.Repeat("<", 256), true},
+		"printable":        {"disk 3: é 漢 “✓”", true},
+		"a new line":       {"a\nb", false},
+		"a tab":            {"a\tb", false},
+		"an escape":        {"\x1b[31m", false},
+		"C1 control":       {"a\u009b31m", false},
+		"text direction":   {"a\u202eb", false},
+		"line separator":   {"a\u2028b", false},
+		"another space":    {"a\u00a0b", false},
 		"not a UTF-8 byte": {"a\xffb", false},
 	} {
 		if err := CheckStateReason(x.reason); (err == nil) != x.ok || err != nil && !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
 		}
-		r, _ := AbsentNodeState().Fail(1, x.reason, strings.Repeat("\x01", MaxStateActorBytes))
+		r, _ := AbsentNodeState().Fail(1, x.reason, strings.Repeat("<", MaxStateActorBytes))
 		b, err := EncodeNodeState(r)
 		if (err == nil) != x.ok {
 			t.Errorf("%s: encode: %v", name, err)
@@ -157,6 +165,15 @@ func TestNodeStateTextBounds(t *testing.T) {
 	r, _ := AbsentNodeState().Fail(1, "", strings.Repeat("a", MaxStateActorBytes+1))
 	if _, err := EncodeNodeState(r); !errors.Is(err, ErrInvalid) {
 		t.Errorf("long actor: %v", err)
+	}
+	r, _ = AbsentNodeState().Fail(1, "", "rebuild/a\u202eb")
+	if _, err := EncodeNodeState(r); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "actor has a character that is not printable, U+202E") {
+		t.Errorf("actor: %v", err)
+	}
+	// One that is stored already stays readable.
+	const stored = `{"schema":1,"state":"failed","since_unix_ms":5,"reason":"x\u009b\n","actor":"a\u202e","ever_heartbeat":true,"missing_credit_start_us":0}`
+	if r, err := DecodeNodeState([]byte(stored)); err != nil || r.Reason != "x\u009b\n" || r.Actor != "a\u202e" {
+		t.Errorf("stored: %+v, %v", r, err)
 	}
 }
 

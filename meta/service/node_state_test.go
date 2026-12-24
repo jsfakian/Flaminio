@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"slices"
 	"strings"
@@ -203,10 +204,12 @@ func TestSetNodeStateRefusals(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		ctx := adminContext()
 		s := releaseFixture(t, store)
-		if err := registerStore(context.Background(), s, "w", "w:1", map[string]string{WitnessLabel: "true"}); err != nil {
+		if err := label(adminContext(), s, "w", "w:1", ""); err != nil {
 			t.Fatal(err)
 		}
-		heartbeatStore(t, s, "w")
+		if _, err := s.NodeHeartbeat(adminContext(), &metav1.NodeHeartbeatRequest{Node: "w"}); err != nil {
+			t.Fatal(err)
+		}
 		if n := wantState(t, s, "a witness", "w", stateNone); n.StateRevision != 0 || n.StateReason != "" {
 			t.Fatalf("a witness has a state: %v", n)
 		}
@@ -224,6 +227,8 @@ func TestSetNodeStateRefusals(t *testing.T) {
 			{"no reason to admit", &metav1.SetNodeStateRequest{Node: "b", Action: actAdmit, ExpectedStateRevision: rev}, codes.InvalidArgument},
 			{"no reason to forget", &metav1.SetNodeStateRequest{Node: "b", Action: actForget, ExpectedStateRevision: rev}, codes.InvalidArgument},
 			{"a long reason", &metav1.SetNodeStateRequest{Node: "b", Action: actFail, Reason: strings.Repeat("x", 257), ExpectedStateRevision: rev}, codes.InvalidArgument},
+			{"a reason of two lines", &metav1.SetNodeStateRequest{Node: "b", Action: actFail, Reason: "x\ny", ExpectedStateRevision: rev}, codes.InvalidArgument},
+			{"a reason that turns the text", &metav1.SetNodeStateRequest{Node: "b", Action: actForget, Reason: "x\u202ey", ExpectedStateRevision: rev}, codes.InvalidArgument},
 			{"a witness failed", &metav1.SetNodeStateRequest{Node: "w", Action: actFail, Reason: "x"}, codes.InvalidArgument},
 			{"a witness admitted", &metav1.SetNodeStateRequest{Node: "w", Action: actAdmit, Reason: "x"}, codes.InvalidArgument},
 			{"a witness forgotten", &metav1.SetNodeStateRequest{Node: "w", Action: actForget, Reason: "x"}, codes.InvalidArgument},
@@ -636,8 +641,14 @@ func TestForgetNeedsAFailedNode(t *testing.T) {
 		if err != nil || r.Forgotten == nil || r.Node.State != stateFailed || r.Node.StateRevision != failed.StateRevision || !r.Node.Draining {
 			t.Fatalf("forget: %v %v", r, err)
 		}
-		if l := logged(); len(l) != 1 || l[0]["msg"] != "node forgotten" || l[0]["reason"] != "by hand" || l[0]["caller"] != pki.AdminID("lab", "ops") {
+		l := logged()
+		if len(l) != 2 || l[0]["msg"] != "node marked forgotten" || l[1]["msg"] != "node forgotten" {
 			t.Fatalf("log: %v", l)
+		}
+		for _, r := range l {
+			if r["reason"] != "by hand" || r["caller"] != pki.AdminID("lab", "ops") || r["node"] != "b" {
+				t.Fatalf("log: %v", r)
+			}
 		}
 		if _, err := setState(s, "b", actAdmit, failed.StateRevision); code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "is forgotten") {
 			t.Fatalf("admit of a forgotten node: %v", err)
@@ -727,4 +738,235 @@ func TestRebuildPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// label registers the node with the witness label.
+func label(ctx context.Context, s *Service, node, address, uuid string) error {
+	_, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{
+		Id: node, Address: address, StoreUuid: uuid, Labels: map[string]string{WitnessLabel: "true"},
+	}})
+	return err
+}
+
+func wantNoWitness(t *testing.T, when string, err error) {
+	t.Helper()
+	if code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "cannot become a witness") {
+		t.Fatalf("%s: %v", when, err)
+	}
+}
+
+// S1: nobody makes a witness, which has no state, of a node with a store or a state. A witness
+// registers as before.
+func TestNodeWithAStateBecomesNoWitness(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		admin := adminContext()
+		failed := setStateNow(t, s, "b", actFail)
+		if err := registerStore(identityIO("store"), s, "store", "s:1", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RegisterNode(admin, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "state", Address: "s:2"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.NodeHeartbeat(admin, &metav1.NodeHeartbeatRequest{Node: "state"}); err != nil {
+			t.Fatal(err)
+		}
+		gate := revOf(t, s, placementGateKey)
+		for _, x := range []struct {
+			name                string
+			ctx                 context.Context
+			node, address, uuid string
+		}{
+			{"the agent", identityAgent("b"), "b", "", ""},
+			{"the agent, with an address", identityAgent("b"), "b", "b:9", ""},
+			{"the data plane", identityIO("b"), "b", "b:7410", testStoreUUID("b")},
+			{"the data plane, a new store", identityIO("b"), "b", "b:7410", testStoreUUID("b2")},
+			{"an administrator", admin, "b", "b:7410", ""},
+			{"a store alone", admin, "store", "s:1", ""},
+			{"a state alone", admin, "state", "s:2", ""},
+			{"a first registration with a store", identityIO("n"), "n", "n:1", testStoreUUID("n")},
+		} {
+			wantNoWitness(t, x.name, label(x.ctx, s, x.node, x.address, x.uuid))
+		}
+		if n := wantState(t, s, "after the refusals", "b", stateFailed); len(n.Labels) != 0 || n.StateRevision != failed.StateRevision {
+			t.Fatal(n)
+		}
+		if revOf(t, s, placementGateKey) != gate || revOf(t, s, nodeKey("n")) != 0 {
+			t.Fatal("a refused registration wrote something")
+		}
+
+		for _, address := range []string{"w:1", "w:1", "w:2", ""} {
+			if err := label(admin, s, "w", address, ""); err != nil {
+				t.Fatalf("a witness at %q: %v", address, err)
+			}
+			if _, err := s.NodeHeartbeat(admin, &metav1.NodeHeartbeatRequest{Node: "w"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := wantState(t, s, "a witness", "w", stateNone); !n.Alive || n.Address != "w:2" || n.StateRevision != 0 {
+			t.Fatal(n)
+		}
+	})
+}
+
+// A node that got the label before it was refused registers as before. Its record gives no state but
+// has a revision, with which each action says why it is refused.
+func TestWitnessWithAStateRecord(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		rev := setStateNow(t, s, "b", actFail).StateRevision
+		endLiveness(t, s, "b")
+		b, err := json.Marshal(nodeRecord{Address: "b:7410", Labels: map[string]string{WitnessLabel: "true"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, store, kv.Op{Key: nodeKey("b"), Value: b})
+		if err := label(identityAgent("b"), s, "b", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := label(identityIO("b"), s, "b", "b:9", testStoreUUID("b")); err != nil {
+			t.Fatal(err)
+		}
+		if n := wantState(t, s, "labelled", "b", stateNone); n.StateRevision != rev || n.StateReason != "" || n.Address != "b:9" {
+			t.Fatal(n)
+		}
+		for _, a := range []metav1.NodeStateAction{actFail, actAdmit, actForget} {
+			if _, err := setState(s, "b", a, rev); code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "is a witness") {
+				t.Fatalf("%v: %v", a, err)
+			}
+		}
+	})
+}
+
+// S1: the label against a store and a first heartbeat, whichever commits first.
+func TestWitnessLabelRaces(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		s := newTestService(t, store, Options{})
+		admin := adminContext()
+		register := func(id string) {
+			t.Helper()
+			if _, err := s.RegisterNode(admin, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: id, Address: id + ":1"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		heartbeat := func(id string) error {
+			_, err := s.NodeHeartbeat(admin, &metav1.NodeHeartbeatRequest{Node: id})
+			return err
+		}
+		register("a")
+		during(t, store, nodeStateKey("a"), func() {
+			if err := heartbeat("a"); err != nil {
+				t.Error(err)
+			}
+		})
+		wantNoWitness(t, "a heartbeat under the label", label(admin, s, "a", "", ""))
+		ran(t, store)
+		wantState(t, s, "a heartbeat under the label", "a", stateActive)
+
+		register("b")
+		life, _, err := domain.NextLifetime(nil, testStoreUUID("b"), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lb, err := domain.EncodeStoreLifetime(life)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The store alone: no other compare sees it.
+		during(t, store, nodeStateKey("b"), func() { writeTestOps(t, store.KV, kv.Op{Key: storeLifetimeKey("b"), Value: lb}) })
+		wantNoWitness(t, "a store under the label", label(admin, s, "b", "", ""))
+		ran(t, store)
+
+		register("c")
+		during(t, store, nodeStateKey("c"), func() {
+			if err := label(admin, s, "c", "", ""); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := heartbeat("c"); code(err) != codes.Aborted {
+			t.Fatalf("the label under a heartbeat: %v", err)
+		}
+		ran(t, store)
+		if revOf(t, s, nodeStateKey("c")) != 0 {
+			t.Fatal("a witness got a state")
+		}
+	})
+}
+
+// A stored reason that an administrator could not give now stays readable, and the node goes on.
+func TestStoredReasonNotPrintable(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		writeTestOps(t, store, kv.Op{Key: nodeStateKey("b"), Value: []byte(
+			`{"schema":1,"state":"failed","since_unix_ms":5,"reason":"x\u202e\ny","actor":"a\u009b","ever_heartbeat":true,"missing_credit_start_us":0}`)})
+		if n := wantState(t, s, "stored", "b", stateFailed); n.StateReason != "x\u202e\ny" || n.StateActor != "a\u009b" {
+			t.Fatal(n)
+		}
+		if err := beat(s, "b"); err != nil {
+			t.Fatal(err)
+		}
+		if n := setStateNow(t, s, "b", actAdmit); n.State != stateActive {
+			t.Fatal(n)
+		}
+	})
+}
+
+// forgetKV fails once a node is marked forgotten: the calls after it, or the mark's own answer.
+type forgetKV struct {
+	kv.KV
+	loseAnswer, marked bool
+}
+
+func (k *forgetKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (int64, bool, error) {
+	rev, ok, err := k.KV.TxnRev(ctx, cmps, ops)
+	if ok && slices.ContainsFunc(ops, func(op kv.Op) bool { return op.Key == forgottenKey }) {
+		k.marked = true
+		if k.loseAnswer {
+			return 0, false, errStore
+		}
+	}
+	return rev, ok, err
+}
+
+func (k *forgetKV) ScanKeys(ctx context.Context, prefix, after string, limit int) (kv.ScanPage, error) {
+	if k.marked {
+		return kv.ScanPage{}, errStore
+	}
+	return k.KV.ScanKeys(ctx, prefix, after, limit)
+}
+
+// S4: who marked a node, and why, is logged though the run stops right after the mark.
+func TestForgetLogsTheMark(t *testing.T) {
+	for _, loseAnswer := range []bool{false, true} {
+		backends(t, func(t *testing.T, store kv.KV) {
+			s := releaseFixture(t, store)
+			rev := setStateNow(t, s, "b", actFail).StateRevision
+			endLiveness(t, s, "b")
+			log := captureLog(t)
+			stopped := New(&forgetKV{KV: store, loseAnswer: loseAnswer}, Options{TrustDomain: "lab"})
+			if _, err := setState(stopped, "b", actForget, rev); code(err) != codes.Unavailable {
+				t.Fatal(err)
+			}
+			mark := revOf(t, s, forgottenKey)
+			l := log()
+			if mark == 0 || len(l) != 1 {
+				t.Fatalf("mark at %d, log %v", mark, l)
+			}
+			r := l[0]
+			if r["node"] != "b" || r["reason"] != "by hand" || r["caller"] != pki.AdminID("lab", "ops") || r["state_revision"] != float64(rev) {
+				t.Fatalf("log: %v", r)
+			}
+			if loseAnswer != (r["msg"] == "node may be marked forgotten: the store did not confirm it") || !loseAnswer && (r["msg"] != "node marked forgotten" || r["revision"] != float64(mark)) {
+				t.Fatalf("log: %v, the mark at %d", r, mark)
+			}
+			// The next run finishes it, and marks nothing, also if it has the drain marker to write.
+			writeTestOps(t, store, kv.Op{Key: drainKey("b"), Delete: true})
+			if _, err := setState(s, "b", actForget, rev); err != nil {
+				t.Fatal(err)
+			}
+			if l := log(); len(l) != 2 || l[1]["msg"] != "node forgotten" {
+				t.Fatalf("log: %v", l)
+			}
+		})
+	}
 }
