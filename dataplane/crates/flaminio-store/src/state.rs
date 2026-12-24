@@ -14,6 +14,7 @@ use flaminio_format::record::Record;
 
 use crate::bitmap::Bitmap;
 use crate::error::StoreError;
+use crate::scrub::{ClusterRef, Watch};
 
 /// Identifies a chunk replica: which volume, which chunk of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -152,6 +153,8 @@ pub(crate) struct State {
     /// Checksums per cluster.
     pub cpc: usize,
     pub chunks: Vec<Option<Chunk>>,
+    /// Per slot, how often a chunk was created in it or deleted from it since the store opened.
+    pub incarnations: Vec<u64>,
     pub headers: Vec<PageSlot>,
     pub by_key: HashMap<ChunkKey, u32>,
     pub data: Bitmap,
@@ -164,6 +167,8 @@ pub(crate) struct State {
     pub pending_pool: Vec<u64>,
     pub checkpoint_seq: u64,
     pub checkpoint_slot: PageSlot,
+    /// The scrub's read that is out. Never persisted.
+    pub watch: Option<Watch>,
 }
 
 impl State {
@@ -172,6 +177,7 @@ impl State {
             epp: layout.map_entries_per_page(),
             cpc: layout.csums_per_cluster(),
             chunks: (0..layout.chunk_slots).map(|_| None).collect(),
+            incarnations: vec![0; layout.chunk_slots as usize],
             headers: vec![PageSlot::default(); layout.chunk_slots as usize],
             by_key: HashMap::new(),
             data: Bitmap::new(layout.data_clusters),
@@ -182,6 +188,7 @@ impl State {
             pending_pool: Vec::new(),
             checkpoint_seq: 0,
             checkpoint_slot: PageSlot::default(),
+            watch: None,
             layout,
         }
     }
@@ -201,6 +208,29 @@ impl State {
         self.chunks[slot as usize]
             .as_ref()
             .expect("slot holds a chunk")
+    }
+
+    /// The chunk in `slot`, if it is still the one of `incarnation`.
+    pub(crate) fn incarnation(&self, slot: u32, incarnation: u64) -> Option<&Chunk> {
+        self.chunks[slot as usize]
+            .as_ref()
+            .filter(|_| self.incarnations[slot as usize] == incarnation)
+    }
+
+    /// The physical cluster and the checksum the map holds now for block `block` of the cluster
+    /// at `at`'s position, if it is mapped and the chunk is still the same.
+    pub(crate) fn block_entry(&self, at: &ClusterRef, block: usize) -> Option<(u64, u32)> {
+        let chunk = self.incarnation(at.chunk.slot, at.chunk.incarnation)?;
+        match layer_entry(&chunk.layers[at.layer], self.epp, at.cluster) {
+            (Phys::Cluster(phys), Some(csums)) => Some((phys, csums[block])),
+            _ => None,
+        }
+    }
+
+    /// The data cluster a read outside the store may still be targeting, beside those of
+    /// `Store::plan_read`: it is not reused, however often the store checkpoints meanwhile.
+    pub(crate) fn pinned(&self) -> Option<u64> {
+        self.watch.as_ref().map(|w| w.at.phys)
     }
 
     pub(crate) fn map_pages_per_chunk(&self, chunk_size: u64) -> usize {
@@ -235,12 +265,13 @@ impl State {
     /// Frees clusters and pages released since the last checkpoint. Called at the start of a
     /// checkpoint, so the bitmaps it writes already show them as free. With `quarantine`, data
     /// clusters stay unallocatable in memory (not on disk) until reads planned before now
-    /// finish: an in-flight read may still be targeting them.
+    /// finish: an in-flight read may still be targeting them. A pinned cluster always does.
     pub(crate) fn release_pending(&mut self, quarantine: bool) {
+        let pinned = self.pinned();
         for q in std::mem::take(&mut self.pending_data) {
             self.data.set(q, false);
-            if quarantine {
-                self.data.block(q);
+            if quarantine || pinned == Some(q) {
+                self.data.block(q, quarantine);
             }
         }
         for p in std::mem::take(&mut self.pending_pool) {
@@ -254,11 +285,18 @@ impl State {
         &mut self,
         rec: &Record<'r>,
     ) -> Result<Vec<(u64, &'r [u8])>, StoreError> {
+        if let Some(w) = &mut self.watch {
+            let top = self.chunks[w.at.chunk.slot as usize]
+                .as_ref()
+                .is_some_and(|c| c.layers.len() == w.at.layer + 1);
+            w.mark(rec, u64::from(self.layout.cluster_size), top);
+        }
         let State {
             layout,
             epp,
             cpc,
             chunks,
+            incarnations,
             headers,
             by_key,
             data,
@@ -316,6 +354,7 @@ impl State {
                         table: None,
                     }],
                 });
+                incarnations[s] += 1;
                 by_key.insert(key, *slot);
                 headers[s].dirty = true;
             }
@@ -324,6 +363,7 @@ impl State {
                 let chunk = chunks[s]
                     .take()
                     .ok_or_else(|| corrupt("no chunk in slot"))?;
+                incarnations[s] += 1;
                 by_key.remove(&chunk.key);
                 for table in chunk.layers.into_iter().filter_map(|l| l.table) {
                     for mp in table.map_pages.into_iter().flatten() {

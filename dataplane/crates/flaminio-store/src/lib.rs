@@ -12,11 +12,13 @@
 mod bitmap;
 mod device;
 mod error;
+mod scrub;
 mod state;
 mod store;
 
 pub use device::{BlockDevice, DeferredDevice, FileDevice, MemDevice};
 pub use error::StoreError;
+pub use scrub::{ScrubCursor, ScrubFinding, ScrubFindingKind, ScrubNext, ScrubResult, ScrubTicket};
 pub use state::ChunkKey;
 pub use store::{
     Allocation, ChunkInfo, FsckReport, PlannedRead, ReadPlan, ReadReq, Started, Stats, Store,

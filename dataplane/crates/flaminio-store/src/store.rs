@@ -113,7 +113,9 @@ pub struct Stats {
     pub journal_live_bytes: u64,
     /// Where the next journal batch goes (offset within the journal region).
     pub journal_head: u64,
-    /// Freed data clusters held back from reuse while planned reads are in flight.
+    /// Freed data clusters held back from reuse while planned reads are in flight. A
+    /// cluster that only a scrub's read holds back is not counted: a pass changes nothing that
+    /// the node reports (docs/issues/46, S6).
     pub data_quarantined: u64,
 }
 
@@ -383,7 +385,7 @@ impl ReadPlan {
 pub struct Store<D: BlockDevice> {
     dev: D,
     sb: Superblock,
-    state: State,
+    pub(crate) state: State,
     journal: Journal,
     config: StoreConfig,
     poisoned: bool,
@@ -727,7 +729,8 @@ impl<D: BlockDevice> Store<D> {
         }
         let result = self.settle().and_then(|()| {
             if self.reads_in_flight.get() == 0 {
-                self.state.data.unblock_all();
+                let pinned = self.state.pinned();
+                self.state.data.unblock_all(pinned);
             }
             f(self)
         });
@@ -2233,7 +2236,7 @@ impl<D: BlockDevice> Store<D> {
             checkpoint_seq: self.state.checkpoint_seq,
             journal_live_bytes: self.journal.live_bytes(),
             journal_head: self.journal.head.offset,
-            data_quarantined: self.state.data.blocked_count(),
+            data_quarantined: self.state.data.quarantined(),
         }
     }
 
