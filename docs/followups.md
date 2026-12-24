@@ -141,7 +141,9 @@ new target copies them all.
      0.13–0.17 s for chunk 0 and 0.14–0.16 s for chunk 32 (main: 0.20–0.24 and 0.19–0.27 s);
      see [the results](benchmarks/2026-11-04-reconcile-order.md).
 2. **Persisting the uncertain set at checkpoints** (a format v1 compat feature), so a restart
-   reports only what was really uncertain. Optional once item 1 is in.
+   reports only what was really uncertain. Optional once item 1 is in. The durable dirty record of
+   [issue #44](https://github.com/jsfakian/Flaminio/issues/44) (its step 1) needs this first: a record that a
+   new target may trust must also cover what a restarted replica is uncertain of.
 
 ## 3. Copying unwritten ranges
 
@@ -160,6 +162,17 @@ new target copies them all.
    - The lab found that a whole-chunk `Mapped` probe was longer than the frame decoder allowed
      for a request: the replica closed the session on every attempt. Probes now have their own
      limit (65 536 blocks), and a larger chunk is probed in pieces.
+5. **What a target that did not see the writes costs** ([issue #44](https://github.com/jsfakian/Flaminio/issues/44)):
+   a target that ran while a member was away resyncs it from its dirty set; one that replaced it compares every
+   chunk whole. The target logs what each resync did (`resync_summary`), and
+   [`scripts/checks/dirty-resync.sh`](lab.md#dirty-region-resync-44) measures both. **Owed: its run;** there is no
+   figure yet. The check is written for fl-a and fl-b, VMs whose clock #83 does not admit: before it can run, it must be
+   adapted to the physical nodes, or the VMs qualified. Whether to build a record of the dirty blocks that
+   outlives the target is decided from it, by the budget in [the decisions](issues/44/decisions.md).
+6. **Open: a chunk's join restarts the member's other resyncs.** Since #90 a session's grant is fixed when it
+   opens. A committed join changes the member's role on that chunk, so the target opens a new session, which aborts
+   every other round on that member; each is planned and compared again. No data is at risk. Item 5's check fails a
+   run with an aborted round, so it is expected to fail until this is fixed: fix this before measuring.
 
 ## 4. Failure domains in placement
 

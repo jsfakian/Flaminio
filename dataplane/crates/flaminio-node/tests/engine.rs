@@ -16,13 +16,16 @@ use flaminio_format::mkfs::FormatOptions;
 use flaminio_metaclient::{Answer, Call, pb};
 use flaminio_net::tls::Files;
 use flaminio_net::token::TokenKey;
-use flaminio_node::engine::{Engine, EngineConfig, Input, Io, Kind, MetaPort, Output};
+use flaminio_node::engine::{
+    Engine, EngineConfig, Input, Io, Kind, MetaPort, Output, resync_summary_line,
+};
 use flaminio_node::net::{self, NetConfig, ServerSide};
 use flaminio_node::replica::ReplicaService;
 use flaminio_repl::meta::{
     Hold, IdentityMetadata, MAX_CHANGES_PER_REQUEST, ReplaceRequest, Transition,
 };
 use flaminio_repl::replacement::Change;
+use flaminio_repl::target::ResyncSummary;
 use flaminio_repl::types::{NodeId, Profile, ReplicaRef, Role, Timing};
 use flaminio_store::{MemDevice, Store, StoreConfig};
 use rcgen::{
@@ -630,7 +633,9 @@ fn authenticated_malformed_hello_cannot_erase_or_fence_old_incarnation() {
 struct Node {
     inputs: mpsc::Sender<Input>,
     outputs: mpsc::Receiver<Output>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<thread::JoinHandle<Engine<MemDevice>>>,
+    /// The engine's log sink.
+    log: mpsc::Receiver<String>,
 }
 
 fn start_node(name: &str, files: &Files, token_key: TokenKey, model: Arc<Mutex<Model>>) -> Node {
@@ -720,7 +725,11 @@ fn start_node_timed(
         model,
         inbox: tx.clone(),
     });
-    let engine = Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE);
+    let mut engine = Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE);
+    let (log_tx, log) = mpsc::channel();
+    engine.set_log(Box::new(move |line| {
+        let _ = log_tx.send(line.to_string());
+    }));
     let (otx, orx) = mpsc::channel();
     let mark_tx = tx.clone();
     let worker = thread::spawn(move || {
@@ -738,12 +747,13 @@ fn start_node_timed(
                     .unwrap();
             }
             let _ = otx.send(o);
-        });
+        })
     });
     Node {
         inputs: tx,
         outputs: orx,
         worker: Some(worker),
+        log,
     }
 }
 
@@ -760,6 +770,14 @@ impl Drop for Node {
 }
 
 impl Node {
+    /// Stops the node: its store as it left it.
+    fn stop(mut self) -> Store<MemDevice> {
+        self.inputs.send(Input::Stop).unwrap();
+        let engine = self.worker.take().unwrap().join().unwrap();
+        let device = engine.into_service().into_store().into_device();
+        Store::open(device, StoreConfig::default()).unwrap()
+    }
+
     fn wait(&self, what: &str, f: impl Fn(&Output) -> bool) -> Output {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -951,6 +969,94 @@ fn replicated_volume_through_a_replica_failure() {
         assert!(b.inspect(off, len) == pattern(seed, len));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Docs/issues/44, S4: the line's exact text, which the lab check parses.
+#[test]
+fn the_resync_summary_line_is_fixed() {
+    let s = ResyncSummary {
+        node: 4,
+        epoch: 7,
+        planned: 32_768,
+        compared: 30_000,
+        copied: 20_000,
+        discarded: 10,
+        joined_chunks: 64,
+        dirty_chunks: 63,
+        aborted_rounds: 2,
+        elapsed_us: 1_234_567,
+    };
+    assert_eq!(
+        resync_summary_line("vol-1", "fl-b", &s),
+        "flaminio-node: resync_summary volume=vol-1 member=fl-b epoch=7 planned_blocks=32768 \
+         compared_blocks=30000 copied_blocks=20000 discarded_blocks=10 joined_chunks=64 \
+         dirty_chunks=63 aborted_rounds=2 elapsed_us=1234567"
+    );
+}
+
+/// Docs/issues/44, S4: fl-b is stopped, written around and started again on its store. fl-a logs
+/// one line, with what the resync did.
+#[test]
+fn a_resynced_member_is_logged_once() {
+    let dir = std::env::temp_dir().join(format!("flaminio-summary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[44; 32]).unwrap();
+    let key = TokenKey::from_raw(signer.public_key().as_ref()).unwrap();
+    let model = Arc::new(Mutex::new(Model::default()));
+    // A real node's timing: a request that times out on a slow machine would abort the round.
+    let start = |name: &str, listener, store| {
+        let (files, key, model) = (&ids[name], key.clone(), model.clone());
+        let timing = Timing::default();
+        start_node_timed(listener, [1; 16], name, files, key, model, store, timing)
+    };
+    let any = || TcpListener::bind((LOCALHOST, 0)).unwrap();
+    let a = start("fl-a", any(), store());
+    let b = start("fl-b", any(), store());
+    both_registered(&model);
+    // One chunk: a chunk that joins changes the member's role there, which opens its session again
+    // and aborts the rounds of the others.
+    model.lock().unwrap().volume = Some(volume_on(1, &["fl-a", "fl-b"], "fl-a", 2));
+    let capability = token(&signer, "v", 2, "fl-a");
+    assert_eq!(attach_result(&a, &signer, capability), Ok(2));
+    let write = |op, offset, len, seed| {
+        let data = pattern(seed, len).into();
+        a.io(op, Io::Write { offset, data });
+    };
+    write(1, 0, 256 << 10, 1);
+
+    let address = model.lock().unwrap().nodes["fl-b"].clone();
+    let kept = b.stop();
+    // 16 blocks that change, 16 written again as they were, and 16 that fl-b never had.
+    write(2, 0, 64 << 10, 3);
+    let same = pattern(1, 256 << 10)[128 << 10..192 << 10].to_vec();
+    let (offset, data) = (128 << 10, same.into());
+    a.io(3, Io::Write { offset, data });
+    write(4, MIB, 64 << 10, 4);
+    wait_model(&model, "fl-b out of the ISR", |m| {
+        let chunks = &m.volume.as_ref().unwrap().chunks;
+        chunks.iter().all(|c| c.isr == ["fl-a"])
+    });
+    assert!(a.log.try_recv().is_err());
+    let b = start("fl-b", TcpListener::bind(&address).unwrap(), kept);
+
+    let line = a.log.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(isr(&model).iter().all(|c| c.len() == 2), "logged too early");
+    let (figures, elapsed) = line.rsplit_once(" elapsed_us=").unwrap();
+    assert_eq!(
+        figures,
+        "flaminio-node: resync_summary volume=v member=fl-b epoch=2 planned_blocks=48 \
+         compared_blocks=48 copied_blocks=32 discarded_blocks=0 joined_chunks=1 dirty_chunks=1 \
+         aborted_rounds=0"
+    );
+    assert!(elapsed.parse::<u64>().unwrap() < 30_000_000);
+    // Later views, refreshed every two seconds, report nothing more.
+    let more = a.log.recv_timeout(Duration::from_millis(2500));
+    assert_eq!(more, Err(mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(b.inspect(0, 64 << 10), pattern(3, 64 << 10));
+    assert_eq!(b.inspect(MIB, 64 << 10), pattern(4, 64 << 10));
+    drop((a, b));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Timing with no heartbeat, lease renewal, volume refresh or request timeout within a test. A test that counts

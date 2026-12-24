@@ -86,3 +86,52 @@ Settled by the plan reviews. Each line: the choice, why, and the finding that ra
   the host's wait on its ssh ends with it. ssh's keepalives, which `lib.sh` already has, only
   end a dead connection: that run is invalid (spec S11), and the cleanup does not depend on
   the watcher. No host-side timeout is added.
+
+## Settled before implementation, 2026-12-24
+
+The plan predates #90, #15's node runtime, #83 and #17. Its rules (S1 to S15) stand unchanged. Where the design's
+mechanics name code that changed since, these win over its text:
+
+1. **A round can end in more ways than the design lists.** Besides `abort_resync` and `adopt_replicas`:
+   `require_full_copy` (#90: the member's store is replaced) drops a round, and also a finished one whose join was
+   not committed; `retire_source_reads` aborts one whose source is leaving. Each counts as an aborted round, with the
+   work acknowledged until then, exactly once. A finished round whose expansion the service refuses or a view undoes
+   is aborted too. A new way to end a round must pass the one function that closes its record.
+2. **Repeated work:** a digest that a failed session or a stale reply sends back to the queue is compared again, and
+   counts when both digests have arrived, once per completed comparison.
+3. **Maintenance targets (#17) resync too** (a drain's moves). They run the same state machine, so their summaries
+   are logged like any other: S3 makes a move's destination a member like any other.
+4. **The engine serves several volumes** (#15). The sink is the engine's, one for all; each line names its volume.
+5. **The sweep is the data plane's own** since #90, not `flaminio-csi`'s. S12's "the sweep runs on T and on the
+   member" is checked as: `flaminio-node` is active on both and the store identity mode is `ACTIVE`, in which a node's
+   IO lists and confirms its tombstones. `pgrep flaminio-csi` goes.
+6. **"No volume attached"** is asked of the control socket's `list`, which names every attachment, and of
+   `maintenance`; plain `status` can name one volume of several. fl-c's answer is read the same way: each volume it
+   lists is looked up.
+7. **Replica sets** are read from `replicaRefs` when a chunk has them, else from `replicas`, as `reconcile.sh` does.
+8. **Attaching** needs the data plane's challenge and hands the target over (`attach_target`), and a detached volume
+   stays held for its node until its hold is cleared (#17). The check attaches, detaches, clears the hold and
+   deletes with the lab's own functions and clears only its own volume's hold, after the detach was confirmed.
+9. **The lab VMs cannot run the data plane** since #83 (their clock is not admitted). The check is written for fl-a
+   and fl-b as S12 fixes, tested offline, and refuses there with that reason, before it changes anything. Its run,
+   and with it S14's results and the follow-ups' figures, is owed; the documents say so and give no figure.
+10. **`Makefile` and tests** follow today's `lint` list; code lines named in the design are found by symbol.
+11. **Found while building: a join restarts the member's other rounds** (since #90, commit 74410eea). A session's
+    grant is fixed when it opens. When a chunk's join commits, the member's role on that chunk changes from rejoin
+    to member, `Engine::close_stale_role_sessions` ends the session and says Hello again, and every other round on
+    that member is aborted and planned again. No data is at risk; the work is repeated. In an engine test of 16
+    chunks (8 written, three runs): 33 to 45 aborted rounds, about 10,000 to 12,000 blocks planned for about 1,840
+    written, and at most 1,504 copied.
+    - S11 fails a run that counts an aborted round, and a same-target run whose *planned* exceeds W. **Both stay as
+      approved,** so the check is expected to fail until this is fixed: it reports a real cost, which it exists to
+      find. Relaxing it would hide that cost, and is for the approver to decide.
+    - The fix changes the engine or the protocol, which S6 rules out here. It needs an issue of its own
+      (follow-ups §3). Measuring before it is fixed would charge its cost to both runs.
+12. **The check as written** (`scripts/checks/dirty-resync.sh`), where the design's text differs:
+    - it sources `lab.sh help`, as `drain-unattached.sh` does, for the lab's own functions (item 8);
+    - its data is an AES-CTR stream from a seed of the run, made again for the comparison, in place of payload files
+      and hash manifests; the reads and writes run as a named systemd unit that the cleanup stops first;
+    - it fails on more than S11 lists: fewer blocks copied, or fewer bytes received, than W, and a second summary
+      during the comparison through T. It also refuses deployed sources that are not this
+      commit's, and a running binary that is not the one on disk, whose hash it records;
+    - its results stay in `.lab/dirty-resync/<run>/`; `docs/lab.md` says where to copy them.

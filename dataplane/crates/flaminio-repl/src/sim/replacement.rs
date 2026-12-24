@@ -242,6 +242,10 @@ pub struct World {
     no_source: BTreeMap<ChunkIdx, Time>,
     report: Report,
     failure: Option<String>,
+    /// As [`super::Sim`]'s.
+    steps: Option<Vec<u64>>,
+    /// Resync summaries seen.
+    summaries: usize,
 }
 
 fn all(refs: &[ReplicaRef]) -> BTreeSet<ReplicaRef> {
@@ -308,6 +312,8 @@ impl World {
             no_source: BTreeMap::new(),
             report: Report::default(),
             failure: None,
+            steps: None,
+            summaries: 0,
         };
         w.attach(0);
         w.at(10 * MS, Ev::Client);
@@ -528,6 +534,17 @@ impl World {
     fn drain(&mut self, id: u64) {
         while let Some(rt) = self.targets.get_mut(&id) {
             let out = rt.sm.take_output();
+            let mut events = rt.sm.take_events();
+            let all = events.len();
+            events.retain(|e| !matches!(e, target::Event::ResyncSummary(_)));
+            self.summaries += all - events.len();
+            if let Some(steps) = &mut self.steps {
+                steps.push(super::step_hash(&(self.now, id, &out, &events), &mut rt.sm));
+            }
+            let bad = |r| super::check::resync_round(r).err();
+            if let Some(error) = rt.sm.resync_rounds().find_map(bad) {
+                self.failure.get_or_insert(error);
+            }
             if rt.sm.is_deposed() {
                 self.targets.remove(&id);
                 return;
@@ -1851,6 +1868,30 @@ mod tests {
                 && total.returned > 10,
             "{total:?}"
         );
+    }
+
+    /// As `the_resync_observer_changes_no_step` of the cluster runs, with stores lost and replaced.
+    #[test]
+    fn the_resync_observer_changes_no_step_of_a_replacement() {
+        let mut summaries = 0;
+        for seed in 0..20 {
+            let mut steps = |no_observer| {
+                let mut bugs = Bugs::default();
+                bugs.target.no_observer = no_observer;
+                let mut w = World::new(seed, bugs);
+                w.steps = Some(Vec::new());
+                w.run_until(CHAOS).unwrap();
+                assert!(!no_observer || w.summaries == 0);
+                summaries += w.summaries;
+                w.steps.unwrap()
+            };
+            let (on, off) = (steps(false), steps(true));
+            assert!(!on.is_empty());
+            let differs = on.iter().zip(&off).position(|(a, b)| a != b);
+            assert_eq!(differs, None, "seed {seed}: the first step that differs");
+            assert_eq!(on.len(), off.len(), "seed {seed}");
+        }
+        assert!(summaries > 0, "no resync was observed");
     }
 
     /// The wide run of `make sim`, in parts that run at the same time.

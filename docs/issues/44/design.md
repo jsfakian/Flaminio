@@ -1,7 +1,8 @@
 # Issue #44: Dirty-region resync measurement first — design
 
 How the existing [spec](spec.md)'s S1–S15 are built; [intent](intent.md);
-[decisions](decisions.md). Approved 2026-11-13; not implemented. This is a measurement-first slice, not
+[decisions](decisions.md). Approved 2026-11-13; implemented 2026-12-24, its lab run owed
+(decisions.md, Settled before implementation). This is a measurement-first slice, not
 implementation of durable dirty records, selective ISR removal or maintenance mode.
 **Issue #44 stays open.**
 

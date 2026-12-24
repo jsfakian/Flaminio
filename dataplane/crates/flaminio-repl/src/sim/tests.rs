@@ -711,8 +711,10 @@ fn campaign() {
         total.partitions += r.partitions;
         total.events += r.events;
         total.failed_local_reads += r.failed_local_reads;
+        total.resync_summaries += r.resync_summaries;
         runs += 1;
     }
+    assert!(total.resync_summaries > 0, "no resync was counted");
     eprintln!(
         "{runs} runs: {} ops ({} completed), {} failovers, {} crashes, {} partitions, {} events, \
          {} failed local reads",
@@ -2365,4 +2367,49 @@ fn late_callbacks_never_revive_a_replaced_attempt() {
 fn delayed_metadata_callback_is_dropped_on_crash() {
     crate::sim::identity::witness_delayed_callbacks(crate::sim::identity::IdentityBugs::default())
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The runs with the resync observer on and off take the same steps: what each target sends, in
+/// order, and its protocol state (docs/issues/44, S6).
+#[test]
+fn the_resync_observer_changes_no_step() {
+    let configs: [Configure; 3] = [Config::random, more_chunks, Config::maintenance];
+    let mut summaries = 0;
+    for config in configs {
+        for seed in 0..12 {
+            let run = |no_observer| {
+                Sim::new(seed, config(seed))
+                    .with_bugs(target(|b| b.no_observer = no_observer))
+                    .run_with_steps()
+            };
+            let ((on, on_steps), (off, off_steps)) = (run(false), run(true));
+            assert!(!on_steps.is_empty());
+            let differs = on_steps.iter().zip(&off_steps).position(|(a, b)| a != b);
+            assert_eq!(differs, None, "seed {seed}: the first step that differs");
+            assert_eq!(on_steps.len(), off_steps.len(), "seed {seed}");
+            let (mut on, off) = (on.unwrap(), off.unwrap());
+            summaries += on.resync_summaries;
+            assert_eq!(off.resync_summaries, 0);
+            on.resync_summaries = 0;
+            assert_eq!(format!("{on:?}"), format!("{off:?}"), "seed {seed}");
+        }
+    }
+    assert!(summaries > 0, "nothing was observed");
+}
+
+/// The checks of what a round counted refuse a round that breaks them.
+#[test]
+fn a_miscounted_resync_round_is_refused() {
+    let round = |compared, copied, left| {
+        let counts = crate::target::RoundCounts {
+            compared,
+            copied,
+            ..Default::default()
+        };
+        check::resync_round(&crate::target::ResyncRound::with(counts, left))
+    };
+    assert_eq!(round(2, 2, None), Ok(()));
+    assert_eq!(round(2, 1, Some(0)), Ok(()));
+    assert!(round(1, 2, None).is_err());
+    assert!(round(2, 1, Some(1)).is_err());
 }

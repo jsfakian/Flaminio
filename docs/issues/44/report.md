@@ -258,3 +258,51 @@ Reviewers: r44b7 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Units and their state: [units.md](units.md). Every round is read-only, on a frozen checkout, by reviewers who have
+not seen the code before.
+
+### Round 1, the observer — d8a71cd9 (code)
+
+No correctness bug found. **R1-C1 (Low):** no test of an aborted round after a join; added. **R1-C2 (Nit):** the
+replacement twin did not assert that it saw a resync; it does. **R1-C3 (Nit):** a filter that never rejects; kept, and
+said.
+
+### Round 1, everything — 7e0b6c7f (security)
+
+No Critical or High. The observer changes no decision, cannot panic or grow without bound, and logs ids and integers.
+- **R1-S1 (Medium):** the lab check's cleanup detached and deleted the volume even when it could not stop its writer,
+  which could then write to another volume given the same device name.
+- **R1-S2 (Low):** its `dd` created a regular file in `/dev` when the device was gone.
+- **R1-S3 (Nit; R1-D3, Low):** errexit was off in the first pass of the restore.
+
+### Round 1, the lab check — 7e0b6c7f (code)
+
+No Critical or High; no way found for a run to pass falsely.
+- **R1-D1 (Medium):** seven guards against a false pass had no test.
+- **R1-D2 (Medium):** a closed stderr killed the restore: a data plane stayed stopped, and nothing was named.
+- **R1-D4 (Low):** binaries were said to be the commit's. **R1-D5 (Low):** a false instruction for a replica on fl-c.
+  **R1-D6 (Low):** the clock check ignored `CLOCK_CONTRACT`. **R1-D7 (Low):** the follow-up did not say that the
+  check must be adapted before it can run. Four Nits.
+
+All fixed in the commit that follows, each behaviour with a test that fails without its fix.
+
+### Round 2, the fixes — e04d12ea and 89d07bb3 (code and security)
+
+Every fix of round 1 holds; each script fix was reverted in turn, and the test failed.
+- **R2-1 (Medium):** the offline test never delivered its Ctrl-C: the fake did not find the check's pid, so those cases
+  were ordinary failures. Real ones now, also a second one during the restore; a signal that does not arrive fails the
+  case. The check itself behaved correctly under them, unchanged.
+- **R2-2 (Nit):** `docs/lab.md` on what the cleanup holds back; corrected.
+
+### Conformance — 89d07bb3
+
+S1–S15 and the invariant: PASS. The simulator's 38 "caught at seed" lines are those of `main`. Corrected after it: the
+results' note on how to read the byte differences (the design's "Results"), which was missing; `docs/lab.md` on the
+cleanup's promises and on a change of day or binaries; the design's status line.
+
+**Owed:** the six runs of `scripts/checks/dirty-resync.sh`, with S14's figures and the result in follow-ups §3. Before
+them, the check must be adapted to nodes with an admitted clock (#83), and a chunk's join must stop restarting the
+member's other resyncs (follow-ups §3, item 6). Issue #44 stays open.
