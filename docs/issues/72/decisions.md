@@ -151,3 +151,58 @@ addressing_round_2).
 - **Growth's design side (R6-B3):** once #70 has landed, its `ExpandVolume` steps charge the
   ledger by #70's "Charges"; #70 adds it with `TestExpandChargesLedger`. Growth leaves the intent's open list. (Changed after #70's round 6:
   #70 lands with or after #72 and adds the charge itself; it has no step-1 refusal to remove.)
+
+## Settled before implementation (2026-12-24)
+
+The plan was approved before #90, #17, #18 and #13 were built. Fitted to the code as it is now; where this section and the
+design or the contracts differ, this section wins. The intent does not change. What is taken from #90's approved budgets
+(`docs/issues/90/budgets.md`, "Reports and replacement charges" and the transaction table) is marked **(#90)**.
+
+**What exists already:** `domain/capacity.go` has `Charge`, the claim (schema 2, with the charge of each store) and the
+alive report's record, none of them used; a tombstone has a row for each store with its bytes and slots; every node has a
+store UUID and generation; the drain takes a refused destination out of its candidates (S8, #18).
+
+**What changes:**
+
+1. **A copy belongs to a store, the ledger to the node (#90).** `capacity/<node>` stays the one ledger; copies of two stores
+   of one node are two copies. The volume's charge is the sum over its chunks of `CopyRefs(chunk, nil)`, a chunk size and a
+   slot each, plus one slot for each of the header's `fenced_refs`: what the tombstone's rows already hold.
+2. **S1: the report is in the heartbeat as `capacity = 72`,** five figures. The request already names the store and its
+   generation, so `CapacityReport` does not repeat them (#90 had it do so). The stored value is `AliveReport`,
+   schema 2; one whose store is not the node's present one is no report. The heartbeat's transaction is as it is.
+3. **S3: at most 110 nodes a create (#90),** not 116: admission has six more compares, and the tenancy plan adds four.
+4. **S3, S5: the claim's transaction is `admitIdentityCreate`,** which comes after the plan of the chunks is stored in many
+   steps. It reads the ledgers and the reports again there, checks the room of each node for all the copies placed on it at
+   soft, and charges them. A ledger that moved is read again without a new placement, up to 32 times; only a node that
+   no longer has the room makes the create place again. Otherwise a large volume would hardly ever be admitted beside others.
+5. **S3: replacing a store (`ReplaceReplicaStore`, new since the plan) charges the new store's copy** at hard, as a move does
+   (#90). The old store's copy stays charged when it is released. **Known limit, as approved (S11, Risks; #90):** a
+   lost disk cannot confirm its releases, so its copies stay charged until the node is forgotten or their
+   volumes are deleted. A node whose ledger is above about half its budget therefore cannot rebuild on a new disk in place;
+   the chunks move to other nodes instead. Goes to `docs/followups.md`.
+6. **S4: the rollback of a create that never finished writes no ledger (#90, #76):** it must work when etcd is out of
+   space, where every write but a deletion is refused. It leaves the claim key. No store can hold a copy of a volume not
+   published (no grant is given for one), so nothing has to be confirmed. A claim is **live** while the header is at the
+   claim's own revision, which one transaction wrote; any other claim is **left over**, and is settled in a transaction of its
+   own: header compared as read, claim deleted, each node's ledger by the release rule. Done after the rollback, by the recovery
+   pass, and before an admission of the same name, which compares the claim key's absence.
+7. **S4: `ConfirmDeletion` releases what the store's row holds.** The tombstone gets no `charges`, and an older instance
+   cannot drop them. **A damaged volume's rows** hold one byte a chunk, its chunk size being unknown: below the
+   smallest chunk size, so they are recognized, release nothing, and block their node in S6.
+8. **S11: `ConfirmRelease` takes 64 chunks (#90)** and compares the ledger too: 69 compares. No node becomes a fence holder any
+   more (#13, item 5), so it releases n chunk sizes and n slots, and no slot is kept.
+9. **S6: the snapshot is read in pages** (`BeginSnapshot`, `ListPage`) at one revision, not as one list of all metadata; #90
+   asked for bounded reads. A snapshot lives 30 s: one that ends fails the call (`UNAVAILABLE`), its nodes left marked. The
+   recorded charge is: each published volume, one being deleted included until its tombstone is published; each pending row of
+   a published tombstone; **every claim, a left-over one too,** because its settlement will subtract it. A volume being
+   created without a claim (by an older instance) counts by its stored plan. The transactions compare the identity mode: 119
+   marks a batch.
+10. **S6: a chunk record that does not parse** blocks the nodes whose id it contains, as a damaged header does those
+    its chunks name.
+11. **`ForgetNode` changes no ledger (#90):** a forgotten node takes no copy again.
+12. **S10: agents may not heartbeat at all** since #90. A report comes from the node's `io` identity; an administrator's
+    heartbeat with one is refused, and one without leaves the node without a report until its next own heartbeat.
+13. **S11's tests** `TestFenceHoldersAtMost16` and the slot kept are void with item 8.
+
+**Unchanged:** the watermarks, the room rule, the one rule for initialization and releases, the CLI and its exit codes, the
+errors' texts, the upgrade order. Growth stays #70's.
