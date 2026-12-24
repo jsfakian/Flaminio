@@ -17,6 +17,7 @@
 //	                  fails, naming the volumes, once every replica left has no destination)
 //	flaminio-meta [--server host:7400] undrain <node>
 //	flaminio-meta [--server host:7400] forget <node>     (a node gone for good, for good)
+//	flaminio-meta [--server host:7400] releases <node>     (copies its present store has yet to delete)
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
 //	flaminio-meta [--server host:7400] enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
 //
@@ -254,7 +255,7 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|tombstones|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|releases|tombstones|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   unhold: records that the client's attach on <node> has ended, so that a drain may move the volume:
@@ -262,6 +263,7 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   maintain: makes <node> the volume's maintenance target, unless a client holds the volume (then the
   answer has no "applied", and nothing changed).
   move: refused if the volume's failure domain is strict and does not allow <to> (get shows it).
+  Without "applied" in the answer, nothing changed, and "reason" says why.
   drain: exits 1, naming the volumes, once no replica left on the node has a destination. A volume
   that no client holds is moved by a maintenance target, which the drain asks for.
   forget: only for a node gone for good, and for good: there is no way back, and the id is never used
@@ -270,6 +272,8 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   going to it can neither finish nor be cancelled. Prints what it cleared, and in "pending" the
   volumes being created: run it again once they are. After an error, run it again too
   (docs/issues/13).
+  releases: the chunks moved off <node> whose copies its present store has yet to delete, by volume;
+  {} if there are none. A volume being created or deleted, or quarantined, is left out.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -318,6 +322,34 @@ func requestMove(ctx context.Context, c metav1.MetadataServiceClient, volume str
 		FromRef: ch.GetReplicaRefs()[i], ToRef: &metav1.ReplicaRef{Node: to, DeviceUuid: uuid},
 		ExpectedStoreGeneration: generation, Operation: operation, LegacyIncarnation: v.GetLegacyIncarnation(),
 	})
+}
+
+// listReleases reads every page of the releases of the node's present store.
+func listReleases(ctx context.Context, c metav1.MetadataServiceClient, node string) (*metav1.ListReleasesResponse, error) {
+	uuid, generation, err := nodeStore(ctx, c, node)
+	if err != nil {
+		return nil, err
+	}
+	all := &metav1.ListReleasesResponse{}
+	for cursor := ""; ; {
+		r, err := c.ListReleases(ctx, &metav1.ListReleasesRequest{
+			Ref: &metav1.ReplicaRef{Node: node, DeviceUuid: uuid}, ObservedStoreGeneration: generation, Cursor: cursor,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range r.GetVolumes() {
+			// A volume may go on from the page before.
+			if n := len(all.Volumes); n > 0 && all.Volumes[n-1].GetVolume() == v.GetVolume() {
+				all.Volumes[n-1].Chunks = append(all.Volumes[n-1].Chunks, v.GetChunks()...)
+				continue
+			}
+			all.Volumes = append(all.Volumes, v)
+		}
+		if cursor = r.GetNextCursor(); cursor == "" {
+			return all, nil
+		}
+	}
 }
 
 func listIdentityTombstones(ctx context.Context, c metav1.MetadataServiceClient, node, uuid string, gen uint64) ([]*metav1.Tombstone, error) {
@@ -404,7 +436,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 	defer conn.Close()
 	c := metav1.NewMetadataServiceClient(conn)
 	timeout := 30 * time.Second
-	if args[0] == "drain" || args[0] == "forget" { // forget reads every volume's chunks
+	if args[0] == "drain" || args[0] == "forget" || args[0] == "releases" { // the last two read every volume's chunks
 		timeout = 30 * time.Minute
 		if args[0] == "drain" && len(args) > 2 {
 			if timeout, err = time.ParseDuration(args[2]); err != nil {
@@ -521,6 +553,10 @@ func client(args []string, stdout, stderr io.Writer) error {
 			break
 		}
 		out, err = c.ForgetNode(ctx, &metav1.ForgetNodeRequest{Node: args[1]})
+	case "releases":
+		if err = need(1); err == nil {
+			out, err = listReleases(ctx, c, args[1])
+		}
 	case "tombstones":
 		// One node's, or every registered node's, each tombstone once, pending for the nodes
 		// among them that list it: the service answers for one store at a time.

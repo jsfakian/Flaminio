@@ -585,3 +585,40 @@ func TestDrainToANodeReleasingFromAnotherStore(t *testing.T) {
 		t.Fatalf("step: %s", p)
 	}
 }
+
+// A move that the service refused, for a release made since the step read the chunk, shows why.
+func TestRefusedMoveReasonShown(t *testing.T) {
+	var store kv.KV
+	c, _, st := client(t, onMove(func(*metav1.MoveReplicaRequest) error { release(t, store, "v", 0, storeOf("c")); return nil }))
+	store = st
+	addNode(t, c, "a", nil)
+	addNode(t, c, "b", nil)
+	createOn(t, c, store, "v", "node", "strict", 1, "a", "b")
+	addNode(t, c, "c", nil)
+	p := step(t, c, "b")
+	want := "volume v: move of chunk 0 to c refused: node c releases chunk 0"
+	if p.Moving != 0 || p.Remaining != 1 || p.Blocked != 0 || !slices.Equal(p.Held, []string{want}) || !strings.Contains(p.String(), want) {
+		t.Fatalf("step: %+v", p)
+	}
+}
+
+// S16: the chunk records that hold a release of the drained node are counted, whichever of its
+// stores it is of, once a record, and the drain ends with them.
+func TestProgressCountsReleases(t *testing.T) {
+	c, _, store := client(t)
+	addNode(t, c, "a", nil)
+	createOn(t, c, store, "v", "node", "strict", 4, "a")
+	addNode(t, c, "b", nil)
+	addNode(t, c, "c", nil)
+	before := domain.ReplicaRef{Node: "b", DeviceUUID: testStoreUUID("b-before")}
+	release(t, store, "v", 0, storeOf("b"), before)
+	release(t, store, "v", 1, before)
+	release(t, store, "v", 2, storeOf("c"))
+	var last Progress
+	if err := Run(context.Background(), c, "b", time.Millisecond, func(p Progress) { last = p }); err != nil {
+		t.Fatal(err)
+	}
+	if last.Released != 2 || last.Remaining != 0 || !strings.Contains(last.String(), "; 2 releases on the node not yet deleted") {
+		t.Fatalf("progress: %+v, %s", last, last)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -505,6 +506,62 @@ func TestForget(t *testing.T) {
 	}
 	if !strings.Contains(usage, "can neither finish nor be cancelled") {
 		t.Fatal("the usage text does not say what becomes of a move to the node")
+	}
+}
+
+// The releases of a node's present store, from every page, a volume that two pages hold once.
+func TestReleases(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	ctx := context.Background()
+	if _, err := f.svc.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "v", SizeBytes: 70 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinIsr: 1}); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := f.run(admin, "releases", "fl-s")
+	if err != nil || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("none: %q, %v", out, err)
+	}
+	if f.timeLeft < 29*time.Minute { // it reads the chunks of every volume
+		t.Fatalf("releases has %v", f.timeLeft)
+	}
+	for chunk, store := range map[int]string{3: "fl-s", 5: "fl-s-before", 69: "fl-s"} {
+		key := fmt.Sprintf("/flaminio/v1/chunks/v/%08d", chunk)
+		e, _, err := f.store.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := domain.DecodeIdentityChunk(e.Value, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.InitialPendingRefs = nil
+		c.ReleasedRefs = []domain.ReplicaRef{{Node: "fl-s", DeviceUUID: testStoreUUID(store)}}
+		b, err := domain.EncodeIdentityChunk(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.store.Txn(ctx, nil, []kv.Op{{Key: key, Value: b}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	out, _, err = f.run(admin, "releases", "fl-s")
+	var r struct {
+		Volumes []struct {
+			Volume string
+			Chunks []struct{ Chunk int }
+		}
+	}
+	if err != nil || json.Unmarshal([]byte(out), &r) != nil || len(r.Volumes) != 1 || r.Volumes[0].Volume != "v" ||
+		len(r.Volumes[0].Chunks) != 2 || r.Volumes[0].Chunks[0].Chunk != 3 || r.Volumes[0].Chunks[1].Chunk != 69 {
+		t.Fatalf("releases: %q, %v", out, err)
+	}
+	for _, args := range [][]string{{"releases"}, {"releases", "fl-x"}} {
+		if _, _, err := f.run(admin, args...); err == nil {
+			t.Fatalf("%v succeeded", args)
+		}
+	}
+	if !strings.Contains(usage, "|releases|") || !strings.Contains(usage, "  releases: ") {
+		t.Fatal("the usage text does not name releases")
 	}
 }
 

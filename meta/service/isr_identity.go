@@ -256,15 +256,19 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
 		}
-		if c.ISRVer != r.GetExpectedVer() || !domain.CheckIdentityMove(&c, from, to) {
-			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c)}, nil
+		reason := domain.IdentityMoveRefusal(&c, r.GetChunk(), from, to)
+		if c.ISRVer != r.GetExpectedVer() {
+			reason = "chunk version"
+		}
+		if reason != "" {
+			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c), Reason: reason}, nil
 		}
 		nodeCmps, err := s.checkMoveDomain(ctx, &h, &c, r.GetChunk(), from, to)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		if err := domain.ApplyIdentityMove(&c, from, to, op); err != nil {
-			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c)}, nil
+			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c), Reason: err.Error()}, nil
 		}
 		g, grev, gok, err := s.readGate(ctx, h.ID)
 		if err != nil {

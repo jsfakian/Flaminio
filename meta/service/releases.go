@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -192,11 +193,14 @@ func (s *Service) ConfirmRelease(ctx context.Context, r *metav1.ConfirmReleaseRe
 		if err := kv.CheckTxnBudget(cmps, ops, kv.IdentityTxnMaxBytes); err != nil {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		}
-		ok, err := s.kv.Txn(ctx, cmps, ops)
+		rev, ok, err := s.kv.TxnRev(ctx, cmps, ops)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		if ok {
+			caller, addr, serial := callerFields(ctx)
+			slog.Info("release confirmed", "caller", caller, "peer", addr, "serial", serial,
+				"volume", h.ID, "node", ref.Node, "chunks", len(r.GetChunks()), "revision", rev)
 			return &metav1.ConfirmReleaseResponse{}, nil
 		}
 	}

@@ -40,8 +40,12 @@ type Progress struct {
 	Blocked, Refused int
 	// The volumes of the blocked replicas.
 	BlockedVolumes []BlockedVolume
-	// Why each chunk that waits for the deletion of a released copy waits.
+	// Why each chunk that waits for the deletion of a released copy waits, and why the service
+	// refused each move that did not apply in this step.
 	Held []string
+	// Chunk records that hold a release of the node: copies it has yet to delete. The drain does not
+	// wait for them.
+	Released int
 	// Every volume with replicas on the node, and who moves them.
 	Volumes []VolumeState
 	// Volumes whose membership the metadata service refuses to give, such as quarantined ones: this
@@ -133,7 +137,10 @@ func (p Progress) String() string {
 		s += fmt.Sprintf("; %d refused by the service, tried again", p.Refused)
 	}
 	if len(p.Held) > 0 {
-		s += fmt.Sprintf("; %d waiting for released copies to be deleted, first: %s", len(p.Held), p.Held[0])
+		s += fmt.Sprintf("; %d waiting, first: %s", len(p.Held), p.Held[0])
+	}
+	if p.Released > 0 {
+		s += fmt.Sprintf("; %d releases on the node not yet deleted", p.Released)
 	}
 	if p.PendingCreations > 0 {
 		s += fmt.Sprintf("; %d pending creations", p.PendingCreations)
@@ -278,6 +285,7 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 		p.Moving += vp.Moving
 		p.Blocked += vp.Blocked
 		p.Refused += vp.Refused
+		p.Released += vp.Released
 		p.BlockedVolumes = append(p.BlockedVolumes, vp.BlockedVolumes...)
 		p.Held = append(p.Held, vp.Held...)
 		p.Volumes = append(p.Volumes, vp.Volumes...)
@@ -558,6 +566,9 @@ func stepVolume(ctx context.Context, c metav1.MetadataServiceClient, node string
 	}
 chunks:
 	for i, ch := range v.GetChunks() {
+		if slices.ContainsFunc(ch.GetReleasedRefs(), func(r *metav1.ReplicaRef) bool { return r.GetNode() == node }) {
+			p.Released++
+		}
 		from := replicaOn(ch, node)
 		if from == nil {
 			continue
@@ -631,6 +642,8 @@ chunks:
 				d.load[to]++
 				moved = append(moved, to)
 				p.Moving++
+			} else if r.GetReason() != "" { // an older service gives none
+				p.Held = append(p.Held, fmt.Sprintf("volume %s: move of chunk %d to %s refused: %s", v.GetId(), i, to, r.GetReason()))
 			}
 			continue chunks
 		}

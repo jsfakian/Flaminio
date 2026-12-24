@@ -4295,9 +4295,14 @@ func (x *MoveReplicaRequest) GetLegacyIncarnation() []byte {
 
 type MoveReplicaResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// False if refused: from holds no replica, to already holds one, or a move is pending.
-	Applied       bool       `protobuf:"varint,1,opt,name=applied,proto3" json:"applied,omitempty"`
-	Chunk         *ChunkMeta `protobuf:"bytes,2,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	// False if refused, for the reason given.
+	Applied bool       `protobuf:"varint,1,opt,name=applied,proto3" json:"applied,omitempty"`
+	Chunk   *ChunkMeta `protobuf:"bytes,2,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	// Why the move was refused, empty if applied: "chunk version", "chunk quarantined", "a move is
+	// pending", "initial replicas are not complete", "node F holds no replica of chunk C", "node T
+	// holds a replica of chunk C", "node T releases chunk C" (its copy of it is not deleted yet),
+	// "holding 2 releases of chunk C", or that the request is not valid.
+	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4344,6 +4349,13 @@ func (x *MoveReplicaResponse) GetChunk() *ChunkMeta {
 		return x.Chunk
 	}
 	return nil
+}
+
+func (x *MoveReplicaResponse) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
 }
 
 type ReplaceReplicaStoreRequest struct {
@@ -7758,10 +7770,11 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\fexpected_ver\x18\x17 \x01(\x04R\vexpectedVer\x12:\n" +
 	"\x19expected_store_generation\x18\x18 \x01(\x04R\x17expectedStoreGeneration\x12\x1c\n" +
 	"\toperation\x18\x19 \x01(\fR\toperation\x12-\n" +
-	"\x12legacy_incarnation\x18\x1a \x01(\fR\x11legacyIncarnation\"b\n" +
+	"\x12legacy_incarnation\x18\x1a \x01(\fR\x11legacyIncarnation\"z\n" +
 	"\x13MoveReplicaResponse\x12\x18\n" +
 	"\aapplied\x18\x01 \x01(\bR\aapplied\x121\n" +
-	"\x05chunk\x18\x02 \x01(\v2\x1b.flaminio.meta.v1.ChunkMetaR\x05chunk\"\x9b\x03\n" +
+	"\x05chunk\x18\x02 \x01(\v2\x1b.flaminio.meta.v1.ChunkMetaR\x05chunk\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\x9b\x03\n" +
 	"\x1aReplaceReplicaStoreRequest\x12\x16\n" +
 	"\x06volume\x18\x01 \x01(\tR\x06volume\x12\x1f\n" +
 	"\vfirst_epoch\x18\x02 \x01(\x04R\n" +

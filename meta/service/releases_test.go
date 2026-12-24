@@ -2,13 +2,20 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"math/big"
+	"net"
 	"testing"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
+	"github.com/flaminio/flaminio/pkg/pki"
 )
 
 func releaseList(t *testing.T, s *Service, node, cursor string) *metav1.ListReleasesResponse {
@@ -92,7 +99,7 @@ func TestReleasedCopiesMakeRoomOnceConfirmed(t *testing.T) {
 		s := releaseFixture(t, store)
 		carryOut(t, s, "v", "b", "c")
 		carryOut(t, s, "v", "c", "d")
-		if r, err := moveChunk(ctx, s, "v", 0, "d", "e"); err != nil || r.Applied || r.Chunk.GetMovingToRef() != nil {
+		if r, err := moveChunk(ctx, s, "v", 0, "d", "e"); err != nil || r.Applied || r.Chunk.GetMovingToRef() != nil || r.Reason != "holding 2 releases of chunk 0" {
 			t.Fatalf("a move beside two releases: %v %v", r, err)
 		}
 		if r := releaseList(t, s, "a", ""); len(r.Volumes) != 0 {
@@ -123,6 +130,88 @@ func TestReleasedCopiesMakeRoomOnceConfirmed(t *testing.T) {
 			}
 		}
 		carryOut(t, s, "v", "b", "e")
+	})
+}
+
+// S2: a chunk does not move back to a node that has yet to delete its copy, and the answer says why.
+func TestNoMoveBackWhileReleased(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s := releaseFixture(t, store)
+		carryOut(t, s, "v", "b", "c")
+		if r, err := moveChunk(ctx, s, "v", 0, "c", "b"); err != nil || r.Applied || r.Reason != "node b releases chunk 0" {
+			t.Fatalf("a move back: %v %v", r, err)
+		}
+		if err := confirmRelease(s, "b", releaseList(t, s, "b", "").Volumes[0]); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := moveChunk(ctx, s, "v", 0, "c", "b"); err != nil || !r.Applied || r.Reason != "" {
+			t.Fatalf("a move back once confirmed: %v %v", r, err)
+		}
+		if r, err := moveChunk(ctx, s, "v", 0, "a", "d"); err != nil || r.Applied || r.Reason != "a move is pending" {
+			t.Fatalf("a move beside another: %v %v", r, err)
+		}
+		uuid := refsOfNodes("a", "d")
+		h := headerOf(t, s, "v")
+		r, err := s.MoveReplica(ctx, &metav1.MoveReplicaRequest{
+			Volume: "v", FirstEpoch: h.FirstEpoch, ExpectedVer: 99, FromRef: uuid[0], ToRef: uuid[1], ExpectedStoreGeneration: 1, Operation: bytes16(9),
+		})
+		if err != nil || r.Applied || r.Reason != "chunk version" {
+			t.Fatalf("a move of another version: %v %v", r, err)
+		}
+	})
+}
+
+// S3: a confirmation logs one line once written, for audit, whatever the number of its chunks. A
+// refused one logs none.
+func TestConfirmReleaseLogsOnce(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		if _, err := create(s, "w", 2, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		for i := range uint32(2) {
+			editChunk(t, s, "w", i, func(c *domain.IdentityChunk) {
+				c.ReplicaRefs, c.ISRRefs, c.InitialPendingRefs = testIdentityRefs([]string{"a"}), testIdentityRefs([]string{"a"}), nil
+				c.ReleasedRefs = testIdentityRefs([]string{"b"})
+			})
+		}
+		v := releaseList(t, s, "b", "").Volumes[0]
+		if len(v.Chunks) != 2 {
+			t.Fatalf("listed: %v", v)
+		}
+		logged := captureLog(t)
+		ctx := peer.NewContext(identityIO("b"), &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.IPv4(10, 77, 0, 4), Port: 40000},
+			AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{{SerialNumber: big.NewInt(0xbeef)}},
+			}},
+		})
+		for i, want := range []codes.Code{codes.OK, codes.Aborted} {
+			if _, err := s.ConfirmRelease(ctx, &metav1.ConfirmReleaseRequest{
+				Volume: "w", Chunks: v.Chunks, Ref: refsOfNodes("b")[0], FirstEpoch: v.FirstEpoch, ObservedStoreGeneration: 1,
+			}); code(err) != want {
+				t.Fatalf("confirmation %d: %v", i, err)
+			}
+		}
+		e, _, err := store.Get(ctx, chunkKey("w", 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []map[string]any
+		for _, l := range logged() {
+			if l["msg"] == "release confirmed" {
+				lines = append(lines, l)
+			}
+		}
+		if len(lines) != 1 {
+			t.Fatalf("%d lines: %v", len(lines), lines)
+		}
+		l := lines[0]
+		if l["caller"] != pki.NodeID("lab", "b", "io") || l["peer"] != "10.77.0.4:40000" || l["serial"] != "beef" ||
+			l["volume"] != "w" || l["node"] != "b" || l["chunks"] != 2.0 || l["revision"] != float64(e.Rev) {
+			t.Fatalf("log line %v, written at %d", l, e.Rev)
+		}
 	})
 }
 

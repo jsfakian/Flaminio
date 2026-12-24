@@ -664,9 +664,14 @@ message MoveReplicaRequest {
 }
 
 message MoveReplicaResponse {
-  // False if refused: from holds no replica, to already holds one, or a move is pending.
+  // False if refused, for the reason given.
   bool applied = 1;
   ChunkMeta chunk = 2;
+  // Why the move was refused, empty if applied: "chunk version", "chunk quarantined", "a move is
+  // pending", "initial replicas are not complete", "node F holds no replica of chunk C", "node T
+  // holds a replica of chunk C", "node T releases chunk C" (its copy of it is not deleted yet),
+  // "holding 2 releases of chunk C", or that the request is not valid.
+  string reason = 3;
 }
 
 message ReplaceReplicaStoreRequest {

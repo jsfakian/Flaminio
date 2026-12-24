@@ -407,3 +407,24 @@ func TestForgetVectors(t *testing.T) {
 		t.Errorf("too few forgotten nodes: %d released, %d not, %d lines after one", took, none, later)
 	}
 }
+
+// S2 of docs/issues/13: each cause that refuses a move has its reason, in terms of nodes.
+func TestIdentityMoveRefusal(t *testing.T) {
+	a, b, c, d := storeRef("a", 1), storeRef("b", 1), storeRef("c", 1), storeRef("d", 1)
+	for want, edit := range map[string]func(*IdentityChunk){
+		"":                                   func(*IdentityChunk) {},
+		"chunk quarantined":                  func(ch *IdentityChunk) { ch.IdentityState = IdentityStateQuarantined },
+		"a move is pending":                  func(ch *IdentityChunk) { ch.MovingFromRef, ch.MovingToRef, ch.MoveKind = &a, &d, MoveKindMove },
+		"initial replicas are not complete":  func(ch *IdentityChunk) { ch.InitialPendingRefs = []ReplicaRef{b} },
+		"node a holds no replica of chunk 7": func(ch *IdentityChunk) { ch.ReplicaRefs = []ReplicaRef{b} },
+		"node c holds a replica of chunk 7":  func(ch *IdentityChunk) { ch.ReplicaRefs = []ReplicaRef{a, b, storeRef("c", 2)} },
+		"node c releases chunk 7":            func(ch *IdentityChunk) { ch.ReleasedRefs = []ReplicaRef{c, d} },
+		"holding 2 releases of chunk 7":      func(ch *IdentityChunk) { ch.ReleasedRefs = []ReplicaRef{storeRef("c", 2), d} },
+	} {
+		ch := IdentityChunk{IdentitySchema: IdentitySchema, ReplicaRefs: []ReplicaRef{a, b}, ISRRefs: []ReplicaRef{a, b}}
+		edit(&ch)
+		if got := IdentityMoveRefusal(&ch, 7, a, c); got != want || CheckIdentityMove(&ch, a, c) != (want == "") {
+			t.Errorf("%q, want %q", got, want)
+		}
+	}
+}
