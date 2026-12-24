@@ -273,6 +273,7 @@ func TestLostStoreKeepsItsMembershipUntilReplaced(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+			heartbeatStore(t, s, node)
 			return &metav1.ReplicaRef{Node: node, DeviceUuid: uuid}
 		}
 		role := func(node string) (metav1.Role, error) {

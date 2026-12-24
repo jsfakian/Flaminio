@@ -1049,7 +1049,13 @@ func (a *admissionScheduleActor) requirePhase(t *testing.T, want string) {
 		t.Fatalf("expected real %s storage operation, actor=%+v", want, a)
 	}
 	if want == "claim" {
-		if len(a.pause.cmps) != 6 || len(a.pause.ops) != 3 {
+		ledgers := 0
+		for _, c := range a.pause.cmps {
+			if strings.HasPrefix(c.Key, capacityPrefix) {
+				ledgers++
+			}
+		}
+		if ledgers == 0 || len(a.pause.cmps) != 7+ledgers || len(a.pause.ops) != 4+ledgers {
 			t.Fatalf("claim lost #76 root fence or constant bounds: %+v", a.pause)
 		}
 		var gate, root, header, tombstone, replicaGate, mode bool
@@ -1066,7 +1072,11 @@ func (a *admissionScheduleActor) requirePhase(t *testing.T, want string) {
 		}
 	}
 	if want == "batch" || want == "publish" || want == "clean" {
-		if len(a.pause.cmps) != 4 || len(a.pause.ops) > createBatchSize+2 {
+		want := 4
+		if a.pause.phase == "publish" {
+			want++ // the claim of its capacity
+		}
+		if len(a.pause.cmps) != want || len(a.pause.ops) > createBatchSize+2 {
 			t.Fatalf("publication lost bounded root/claim comparisons: %+v", a.pause)
 		}
 		var root, header, replicaGate, mode bool
@@ -1168,11 +1178,11 @@ func TestAdmissionClaimComparesGate(t *testing.T) {
 			}
 			if claim && gate {
 				sawGate.Store(true)
-				if len(cmps) > 6 {
-					t.Errorf("claim compares %d > 6", len(cmps))
+				if len(cmps) > 9 { // two ledgers and the claim's key
+					t.Errorf("claim compares %d > 9", len(cmps))
 				}
-				if len(ops) > 3 {
-					t.Errorf("claim ops %d > 3", len(ops))
+				if len(ops) > 6 {
+					t.Errorf("claim ops %d > 6", len(ops))
 				}
 			}
 		}
@@ -1527,7 +1537,7 @@ func TestAdmissionLegacyInitializationSurvivesLostReplyAndNoOps(t *testing.T) {
 				if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:7410"}}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a"}); err != nil {
+				if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a", Capacity: testCapacity()}); err != nil {
 					t.Fatal(err)
 				}
 				mark, err := s.DrainNode(ctx, &metav1.DrainNodeRequest{Node: "a", Draining: true})

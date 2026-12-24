@@ -28,6 +28,17 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 16 | Raw-block readonly | Implemented: each readonly raw-block publication binds a read-only ublk device of its own; the shipped-image root test passed; the lab step waits for a run on §18's hosts | A run of `make csi-test` on §18's hosts; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab now runs it through kubeadm with the install the plan requires, not yet run there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 18 | CSI mount ownership checks not yet run | The admission policy on a real API server, `make csi-mount-test` in the shipped image, and a deployment on qualified nodes | Before release of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
+| 19 | Capacity that placement knows | Built, first step: a ledger of what each node has promised, charged by creates, moves and replacements and refused beyond the watermarks. `make capacity-check` has not run yet. Open: a policy for each device class, with overcommit and the 90% watermark for moves by choice; an error for writes, and what a target does, when space runs out; a reserve for the largest failure domain ([#45](https://github.com/jsfakian/Flaminio/issues/45)); rebalancing; locality; alerts and metrics; several disks per node; measured operating limits; growth ([#70](https://github.com/jsfakian/Flaminio/issues/70)); retiring a lost store. Limits below | A run on hosts that can attach a volume | [#72](https://github.com/jsfakian/Flaminio/issues/72) |
+
+**Limits of the capacity ledger (#72):**
+- A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
+  volumes are deleted: they stay charged for as long as the node is in use, and each lost disk adds to them. Open: a way for an
+  administrator to retire a lost store, which would also free the ids of the deleted volumes. Until then, a node whose ledger is above about half its budget cannot rebuild on a new disk in place
+  (`ReplaceReplicaStore` answers `RESOURCE_EXHAUSTED`, and the target asks again every 2 s): drain it instead.
+- A copy deleted by hand gives nothing back until its volume is deleted and the node confirms that. A node that was forgotten keeps its charges,
+  which no longer matter.
+- An interrupted creation keeps its charge until it is finished or deleted (`flaminio-meta delete`); `capacity-init` lists
+  them in `claims`.
 
 ## Correctness audit (2026-11-12)
 

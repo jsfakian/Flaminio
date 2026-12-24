@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -23,7 +24,7 @@ const (
 	recoveryCohortSize   = 64
 )
 
-// recoverySource is one of the four rotating discovery sources.
+// recoverySource is one of the five rotating discovery sources.
 type recoverySource int
 
 const (
@@ -31,6 +32,7 @@ const (
 	srcHeaders
 	srcPlanOrphans
 	srcChunkOrphans
+	srcClaims
 	srcCount
 )
 
@@ -216,6 +218,8 @@ func (s *Service) fetchSourcePage(ctx context.Context, src recoverySource, cur *
 		pfx = createPlanPrefix
 	case srcChunkOrphans:
 		pfx = "/flaminio/v1/chunks/"
+	case srcClaims:
+		pfx = claimPrefix
 	}
 	page, err := s.kv.ScanKeys(ctx, pfx, cur.after, recoveryPageSize)
 	if err != nil {
@@ -238,6 +242,8 @@ func (s *Service) processRecoveryItem(ctx context.Context, src recoverySource, k
 		return s.recoverPlanOrphan(ctx, kr)
 	case srcChunkOrphans:
 		return s.recoverChunkOrphan(ctx, kr)
+	case srcClaims:
+		return s.settleClaim(ctx, strings.TrimPrefix(kr.Key, claimPrefix), false)
 	}
 	return false, nil
 }

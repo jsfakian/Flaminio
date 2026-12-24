@@ -1,5 +1,6 @@
 # Placement charges a per-node capacity ledger in its own transaction
 
+- **Built:** now [ADR 0023](../../adr/0023-placement-charges-a-per-node-capacity-ledger.md), which is binding; this is the draft.
 - **Status:** Accepted with the plan, 2026-11-13; binding for this plan's implementation from
   the approval on; numbered and moved into docs/adr/ only with the implementation.
 - **Date:** 2026-11-12, revised 2026-11-13 (design review, rounds 1 to 5; rounds 3 to 5 after

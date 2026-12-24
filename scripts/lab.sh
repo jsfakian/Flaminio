@@ -555,6 +555,23 @@ cmd_meta() {
             *) die "usage: meta up|down|status [VM]" ;;
         esac
     done
+    # Not for one instance: until all are new, an old one's changes would be missing from the ledgers.
+    [[ $action != up || ${2:-cluster} != cluster ]] || capacity_init
+}
+
+# The ledgers of the nodes that have none, from the records (#72): those registered before there were any.
+capacity_init() {
+    local rc=0
+    meta_retry capacity-init || rc=$?
+    ((rc != 255)) || lost "$VM_A"
+    if ((rc == 1)) && [[ $META_ERR == *"identity mode is not active"* ]]; then
+        log "capacity ledgers: none yet, the identity mode is not ACTIVE. If nodes are registered already, run make meta-up again once it is"
+        return 0
+    fi
+    ((rc == 0 || rc == 2)) || meta_failed capacity-init "$META_ERR"
+    log "capacity ledgers: $(jq -r '[.nodes[]? | "\(.node) \((.recordedBytes // "0" | tonumber) / 1073741824 | floor) GiB"
+        + (if .initialized then " (initialized)" else "" end)] | join(", ")' <<<"$META_OUT")"
+    ((rc == 0)) || warn "$META_ERR"
 }
 
 # Runs flaminio-meta's client in VM $1 against the metadata service on VM $2, as the identity
@@ -778,6 +795,13 @@ store_registered() {
     jq -e --arg n "$1" 'any(.nodes[]?; .id == $n and (.storeUuid // "") != "")' <<<"$out" >/dev/null
 }
 
+# The node's data plane reports its store's capacity: without it, nothing is placed there.
+capacity_reported() {
+    local out
+    out=$(metactl "$VM_A" "$VM_A" nodes) && [[ -n $out ]] || return 1
+    jq -e --arg n "$1" 'any(.nodes[]?; .id == $n and .alive and .capacity.report != null)' <<<"$out" >/dev/null
+}
+
 # End-to-end check of the metadata service: nodes, a volume, attach and ISR, then the loss of
 # one and of two etcd members.
 cmd_meta_smoke() {
@@ -801,7 +825,11 @@ cmd_meta_smoke() {
         [[ $vm == "$VM_B" ]] && labels+=(topology.kubernetes.io/zone=lab-b "flaminio.io/rack=rack-b")
         # The witness has no store: an administrator registers it by address and label alone.
         metactl "$VM_A" "$vm" register "$vm" "$(vmvar "$vm" WG):$REPL_PORT" "${labels[@]}" >/dev/null
-        metactl "$VM_A" "$vm" heartbeat "$vm" >/dev/null
+        # A data node's own heartbeats have its capacity, which an administrator's would clear.
+        [[ $vm != "$VM_W" ]] || metactl "$VM_A" "$vm" heartbeat "$vm" >/dev/null
+    done
+    for vm in $(data_vms); do
+        wait_for "$vm to report its capacity" 60 capacity_reported "$vm"
     done
     log "nodes: $(metactl "$VM_A" "$VM_A" nodes | jq -c '[.nodes[] | {id, alive, witness: (.labels // {} | has("flaminio.io/witness")), zone: .labels["topology.kubernetes.io/zone"]}]')"
     out=$(metactl "$VM_A" "$VM_A" create "$vol" 1G 2 1 256M)

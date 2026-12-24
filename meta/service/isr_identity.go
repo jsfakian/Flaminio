@@ -285,15 +285,20 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if err != nil {
 			return nil, errStatus(err)
 		}
+		ledgerCmp, ledgerOp, err := s.chargeCopy(ctx, to.Node, life, h.ChunkBytes)
+		if err != nil {
+			return nil, errStatus(err)
+		}
 		ok, err = s.kv.Txn(ctx,
 			append([]kv.Cmp{
+				ledgerCmp,
 				{Key: placementGateKey, Rev: gateRev},
 				{Key: e.Key, Rev: e.Rev},
 				{Key: volumeKey(h.ID), Rev: hrev},
 				{Key: replicaGateKey(h.ID), Rev: grev},
 				{Key: identityModeKey(), Rev: modeRev},
 			}, nodeCmps...),
-			[]kv.Op{{Key: e.Key, Value: b}, gop},
+			[]kv.Op{{Key: e.Key, Value: b}, gop, ledgerOp},
 		)
 		if err != nil {
 			return nil, errStatus(err)
@@ -477,8 +482,13 @@ func (s *Service) ReplaceReplicaStore(ctx context.Context, r *metav1.ReplaceRepl
 		if err != nil {
 			return nil, errStatus(err)
 		}
+		ledgerCmp, ledgerOp, err := s.chargeCopy(ctx, newRef.Node, life, h.ChunkBytes)
+		if err != nil {
+			return nil, errStatus(err)
+		}
 		ok, err = s.kv.Txn(ctx,
 			[]kv.Cmp{
+				ledgerCmp,
 				{Key: volumeKey(h.ID), Rev: hrev},
 				{Key: e.Key, Rev: e.Rev},
 				{Key: nodeKey(newRef.Node), Rev: ne.Rev},
@@ -486,7 +496,7 @@ func (s *Service) ReplaceReplicaStore(ctx context.Context, r *metav1.ReplaceRepl
 				{Key: replicaGateKey(h.ID), Rev: grev},
 				{Key: identityModeKey(), Rev: modeRev},
 			},
-			[]kv.Op{{Key: e.Key, Value: b}, gop},
+			[]kv.Op{{Key: e.Key, Value: b}, gop, ledgerOp},
 		)
 		if err != nil {
 			return nil, errStatus(err)

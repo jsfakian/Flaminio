@@ -2,7 +2,8 @@
 
 [Spec](spec.md), [contracts](capacity-contracts.md), [decisions](decisions.md). One step: a
 per-node capacity ledger, and admission of creates and moves. [ADR](adr-proposal.md), accepted
-with the plan, 2026-11-13.
+with the plan, 2026-11-13, now [ADR 0023](../../adr/0023-placement-charges-a-per-node-capacity-ledger.md). Implemented
+2026-12-24 (decisions.md, Settled before implementation, wins over this text), its lab run owed.
 
 The facts it starts from:
 - **Creation** lists every chunk record for replica counts (`meta/service/service.go:384–396`),

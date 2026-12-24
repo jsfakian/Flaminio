@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"math"
+	"math/bits"
 )
 
 // Charge is one exact ref's or one node's accounted bytes and slots.
@@ -172,6 +173,96 @@ func BuildCapacityClaim(chunks []IdentityChunk, chunkBytes uint64) (CapacityClai
 		return CapacityClaim{}, err
 	}
 	return claim, nil
+}
+
+// Watermarks in parts per million (ARCHITECTURE §11.6): creations stop at soft, moves at hard.
+const (
+	SoftPPM = 800_000
+	HardPPM = 950_000
+	// MaxPlacementNodes keeps a creation's admission, with its tenancy, in one transaction.
+	MaxPlacementNodes = 110
+	ledgerSchema      = 1
+	maxLedgerBytes    = 256
+)
+
+// Ledger is a node's committed charge. While Init is set the node takes no copy, and Prev, if any,
+// is the value the initialization found.
+type Ledger struct {
+	Charge
+	Init bool
+	Prev *Charge
+}
+
+type ledgerRecord struct {
+	Schema uint8   `json:"schema"`
+	Bytes  *uint64 `json:"bytes,omitempty"`
+	Slots  *uint64 `json:"slots,omitempty"`
+	Init   bool    `json:"init,omitempty"`
+	Prev   *Charge `json:"prev,omitempty"`
+}
+
+// EncodeLedger writes a ledger's record.
+func EncodeLedger(l Ledger) ([]byte, error) {
+	rec := ledgerRecord{Schema: ledgerSchema, Init: l.Init, Prev: l.Prev}
+	if !l.Init {
+		rec.Bytes, rec.Slots, rec.Prev = &l.Bytes, &l.Slots, nil
+	}
+	return marshalBound(rec, maxLedgerBytes, "capacity ledger")
+}
+
+// DecodeLedger strictly reads a ledger's record.
+func DecodeLedger(b []byte) (Ledger, error) {
+	var rec ledgerRecord
+	if _, err := decodeStrict(b, maxLedgerBytes, "capacity ledger",
+		[]string{"schema", "bytes", "slots", "init", "prev"}, []string{"schema"}, &rec); err != nil {
+		return Ledger{}, err
+	}
+	switch {
+	case rec.Schema != ledgerSchema:
+	case rec.Init && rec.Bytes == nil && rec.Slots == nil:
+		return Ledger{Init: true, Prev: rec.Prev}, nil
+	case !rec.Init && rec.Prev == nil && rec.Bytes != nil && rec.Slots != nil:
+		return Ledger{Charge: Charge{Bytes: *rec.Bytes, Slots: *rec.Slots}}, nil
+	}
+	return Ledger{}, fmt.Errorf("%w: capacity ledger", ErrInvalid)
+}
+
+// Add is the sum of two charges.
+func (c Charge) Add(d Charge) (Charge, error) { return addCharge(c, d) }
+
+// Sub is c less d; false if d is more.
+func (c Charge) Sub(d Charge) (Charge, bool) {
+	if d.Bytes > c.Bytes || d.Slots > c.Slots {
+		return Charge{}, false
+	}
+	return Charge{Bytes: c.Bytes - d.Bytes, Slots: c.Slots - d.Slots}, true
+}
+
+// Budget is floor(total * ppm / 1,000,000), for ppm up to a million.
+func Budget(total, ppm uint64) uint64 {
+	hi, lo := bits.Mul64(total, ppm)
+	q, _ := bits.Div64(hi, lo, 1_000_000)
+	return q
+}
+
+// Room is how many more copies of a chunk size a node may take at a watermark: by its ledger and by
+// its store's use, in bytes and in slots (docs/issues/72, S5).
+func Room(l Ledger, r AliveReport, ppm, chunkBytes uint64) uint64 {
+	if l.Init || chunkBytes == 0 || !r.Reports() {
+		return 0
+	}
+	left := func(budget, taken uint64) uint64 { return budget - min(budget, taken) }
+	bytes, slots := Budget(r.DataBytes, ppm), Budget(r.Slots, ppm)
+	return min(
+		left(bytes, max(l.Bytes, r.UsedBytes+r.QuarantinedBytes))/chunkBytes,
+		left(slots, max(l.Slots, r.SlotsUsed)),
+	)
+}
+
+// Reports reports whether the figures are a store's: a capacity, and no more use than that.
+func (a AliveReport) Reports() bool {
+	return a.DataBytes > 0 && a.Slots > 0 && a.SlotsUsed <= a.Slots &&
+		a.UsedBytes <= a.DataBytes && a.QuarantinedBytes <= a.DataBytes-a.UsedBytes
 }
 
 func (a AliveReport) Validate() error {

@@ -546,3 +546,49 @@ Reviewers: r72b12 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation (2026-12-24)
+
+Built as `decisions.md`, "Settled before implementation", fits the plan. Not run: `make capacity-check`, which needs hosts that can
+attach a volume (#83) and the user's go-ahead.
+
+### Round 1 — 284ce325 (code and security)
+
+No Critical or High.
+- **R1-S1, R1-C3 (Medium):** a claim that an older instance had left was released again once its volume was deleted.
+- **R1-S2 (Low):** a tombstone row with both real and placeholder bytes was not recognized as damaged.
+- **R1-C1 (Medium):** creates were refused although they fit, when nearly full, empty nodes were beside a large loaded one.
+- **R1-C2 (Medium):** no test failed without the ledger compare of a move, a replacement or a release.
+- **R1-C4, R1-C5 (Low):** a wrong hint in `lab.sh`; the ADR was not in `docs/adr/` (now 0023).
+- **Nits:** an overflow failed the whole initialization, two authorization tests, the limit of 110 nodes with tenancy: done. Accepted: a
+  refusal lists every candidate; a corrupt ledger is logged at each read; other refusals of a destination than a full one are
+  asked chunk by chunk; `Unlimited` is exported.
+
+### Round 2 — aef1c5f8 (code and security)
+
+No Critical or High.
+- **R2-S1, R2-C1 (Medium):** the same double release, for a deletion that an older instance had begun.
+- **R2-S2, R2-C2 (Medium):** the charge of a lost disk's copies does not end with their volumes, as the plan said. The texts are
+  corrected; a way to retire a lost store is open (`docs/followups.md`, item 19).
+- **R2-S3, R2-C3 (Low, Medium):** an absurd charge still failed the whole initialization, by way of the chunks.
+- **R2-C4 (Medium):** two more ledger compares without a test: a claim's settlement, and the mark.
+- **R2-S4, R2-C5 (Low):** the second placement pass was slow, and had slowed the first.
+- **R2-C6 (Nit):** the ADR said more than the code does.
+
+### Round 3 — 1d0c9fae (code and security)
+
+Nothing Medium or worse. **R3-S1 (Low):** `capacity-init` blamed a healthy volume for another's absurd charge. Two Nits. All fixed.
+
+### Round 4 — 6917e047 (code and security)
+
+Nothing, Nits included. **The review loop is clear.**
+
+### Conformance, first run — 6917e047: FAIL
+
+The code does what the decisions say. Missing in the texts: that a refusal names at most eight nodes, that the lab check attaches a volume, `README.md`, and
+most of the intent's open list in `docs/followups.md`. Eight cases of the test plan had no test. All written; the new tests passed without a
+change to the code.
+
+### Conformance, second run — 10b78eb3: PASS
+
+All gaps are closed. Owed: `make capacity-check`, and the charge of growth, with #70.

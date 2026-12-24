@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,7 +79,7 @@ func addNode(t *testing.T, c metav1.MetadataServiceClient, id string, labels map
 	if _, err := c.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: n}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id}); err != nil {
+	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, Capacity: &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 1 << 20}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -615,5 +616,72 @@ func TestDrainMovesOtherVolumesPastAnUnavailableOne(t *testing.T) {
 	}
 	if !slices.Equal(p.Unavailable, []string{"v1"}) || p.Moving != p.Remaining {
 		t.Fatalf("step: %+v", p)
+	}
+}
+
+// capacityOf gives a node's next heartbeat a capacity of n chunks of 1 MiB, or none at all.
+func capacityOf(t *testing.T, c metav1.MetadataServiceClient, node string, n uint64) {
+	t.Helper()
+	r := &metav1.NodeHeartbeatRequest{Node: node}
+	if n > 0 {
+		r.Capacity = &metav1.CapacityReport{DataBytes: n << 20, Slots: 1 << 20}
+	}
+	if _, err := c.NodeHeartbeat(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// movesTo counts the moves of the volumes off b by where they go.
+func movesTo(t *testing.T, c metav1.MetadataServiceClient, volumes ...string) map[string]int {
+	t.Helper()
+	to := map[string]int{}
+	for _, v := range volumes {
+		g, err := c.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range g.GetVolume().GetChunks() {
+			if n := ch.GetMovingToRef().GetNode(); n != "" {
+				to[n]++
+			}
+		}
+	}
+	return to
+}
+
+// S8 of docs/issues/72: a destination without room, or whose room is not known, takes no more.
+func TestDrainSkipsAFullDestination(t *testing.T) {
+	c, _, store := client(t)
+	volumesOnABC(t, c, store)
+	addNode(t, c, "e", nil)
+	capacityOf(t, c, "d", 3) // 2 chunks to the hard watermark
+	if p, err := Step(context.Background(), c, "b"); err != nil || p.Moving != 8 || p.Blocked != 0 {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if to := movesTo(t, c, "v1", "v2"); to["d"] != 2 || to["e"] != 6 {
+		t.Fatalf("%v", to)
+	}
+}
+
+func TestDrainSkipsAnUnreportedDestination(t *testing.T) {
+	c, _, store := client(t)
+	volumesOnABC(t, c, store)
+	addNode(t, c, "e", nil)
+	capacityOf(t, c, "d", 0)
+	if p, err := Step(context.Background(), c, "b"); err != nil || p.Moving != 8 || p.Blocked != 0 {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if to := movesTo(t, c, "v1", "v2"); to["d"] != 0 || to["e"] != 8 {
+		t.Fatalf("%v", to)
+	}
+}
+
+func TestDrainFailsWhenEveryDestinationIsFull(t *testing.T) {
+	c, _, store := client(t)
+	volumesOnABC(t, c, store)
+	capacityOf(t, c, "d", 1)
+	stuck := runBlocked(t, c, "b")
+	if len(stuck.Volumes) != 2 || stuck.Volumes[0].Chunks != 4 || !strings.Contains(stuck.Error(), "capacity") {
+		t.Fatalf("%v", stuck)
 	}
 }

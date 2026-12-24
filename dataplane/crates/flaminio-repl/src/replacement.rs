@@ -155,6 +155,8 @@ pub struct Membership {
     rows: Vec<Row>,
     /// Chunks whose last request failed, until [`Membership::retry_refused`].
     refused: BTreeSet<ChunkIdx>,
+    /// Nodes with no room for another copy, until [`Membership::retry_refused`].
+    full: BTreeSet<NodeId>,
     /// Where [`Membership::next_step`] starts: after the last refused chunk, so that many
     /// refused ones do not take every turn.
     next: usize,
@@ -167,6 +169,7 @@ impl Membership {
         Self {
             rows,
             refused: BTreeSet::new(),
+            full: BTreeSet::new(),
             next: 0,
             #[cfg(test)]
             bugs: Bugs::default(),
@@ -352,9 +355,17 @@ impl Membership {
         self.next = chunks.last().map_or(self.next, |&c| c as usize + 1);
     }
 
+    /// `node`'s new store has no room for the copy of `chunk`, nor then for the next chunk's: no
+    /// replacement of a copy on it starts until [`Membership::retry_refused`].
+    pub fn refuse_full(&mut self, chunk: ChunkIdx, node: NodeId) {
+        self.refuse(&[chunk]);
+        self.full.insert(node);
+    }
+
     /// The volume was read again: the refused requests may be made again.
     pub fn retry_refused(&mut self) {
         self.refused.clear();
+        self.full.clear();
     }
 
     /// The next request that advances a replacement. One is outstanding at a time.
@@ -412,6 +423,7 @@ impl Membership {
                     && store != old.store
                     && store != [0; 16]
                     && generation != 0
+                    && !self.full.contains(&old.node)
                 {
                     return Some(Step::Start {
                         chunk: i as ChunkIdx,
@@ -517,6 +529,24 @@ mod tests {
         assert_eq!(next(&m), None, "asked again before the volume was read");
         m.retry_refused();
         assert_eq!(next(&m), Some(1));
+    }
+
+    #[test]
+    fn a_full_node_is_asked_once_and_holds_up_no_other() {
+        let lost = row(&[r(0, 0), r(1, 1)], &[r(0, 0)]);
+        let elsewhere = row(&[r(0, 0), r(2, 2)], &[r(0, 0)]);
+        let mut m = Membership::new(vec![lost.clone(), lost, elsewhere]);
+        let next = |m: &Membership| match m.next_step(1, |n| (n > 0).then_some(([9; 16], 1))) {
+            Some(Step::Start { chunk, .. }) => Some(chunk),
+            _ => None,
+        };
+        assert_eq!(next(&m), Some(0));
+        m.refuse_full(0, 1);
+        assert_eq!(next(&m), Some(2));
+        m.refuse_full(2, 2);
+        assert_eq!(next(&m), None);
+        m.retry_refused();
+        assert_eq!(next(&m), Some(0));
     }
 
     #[test]

@@ -62,7 +62,7 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 	var allowed bool
 	switch method {
 	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain", "PrepareVolumeUse",
-		"UnholdVolume", "AttachMaintenance", "ForgetNode":
+		"UnholdVolume", "AttachMaintenance", "ForgetNode", "InitCapacity":
 		allowed = admin
 	case "ReserveInitialization", "StartInitialization", "FinishInitialization":
 		r := req.(*metav1.InitializationRequest)
@@ -88,7 +88,7 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 		allowed = admin || isNode(req.(*metav1.RegisterNodeRequest).GetNode().GetId())
 	case "NodeHeartbeat":
 		r := req.(*metav1.NodeHeartbeatRequest)
-		allowed = admin || (id.Component == "io" && id.Node != "" && id.Node == r.GetNode())
+		allowed = admin && r.GetCapacity() == nil || (id.Component == "io" && id.Node != "" && id.Node == r.GetNode())
 	case "ListTombstones":
 		r := req.(*metav1.ListTombstonesRequest)
 		node := r.GetNode()

@@ -222,6 +222,12 @@ func (s *Service) ConfirmRelease(ctx context.Context, r *metav1.ConfirmReleaseRe
 			cmps = append(cmps, kv.Cmp{Key: keys[i], Rev: rec.Entry.Rev})
 			ops = append(ops, kv.Op{Key: keys[i], Value: b})
 		}
+		n := uint64(len(r.GetChunks()))
+		ledgerCmp, ledgerOp, err := s.releaseCharge(ctx, ref.Node, domain.Charge{Bytes: n * h.ChunkBytes, Slots: n})
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		cmps, ops = append(cmps, ledgerCmp...), append(ops, ledgerOp...)
 		if err := kv.CheckTxnBudget(cmps, ops, kv.IdentityTxnMaxBytes); err != nil {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		}

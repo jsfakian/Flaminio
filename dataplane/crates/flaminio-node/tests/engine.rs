@@ -88,6 +88,8 @@ struct Model {
     nodes: BTreeMap<String, String>,
     stores: BTreeMap<String, String>,
     volume: Option<pb::Volume>,
+    /// Each node's last heartbeat.
+    heartbeats: BTreeMap<String, pb::NodeHeartbeatRequest>,
     /// Registrations to refuse, as a contended or unreachable service does.
     refuse_registrations: u32,
     batches: Vec<pb::ChangeIsrRequest>,
@@ -208,7 +210,8 @@ impl MetaPort for FakeMeta {
                 code: flaminio_metaclient::Code::NotFound,
                 message: format!("node {:?} is not registered", h.node),
             },
-            Call::NodeHeartbeat(_) => {
+            Call::NodeHeartbeat(h) => {
+                m.heartbeats.insert(h.node.clone(), h);
                 Answer::NodeHeartbeat(pb::NodeHeartbeatResponse { ttl_seconds: 10 })
             }
             Call::ListNodes(_) => Answer::ListNodes(pb::ListNodesResponse {
@@ -2154,6 +2157,64 @@ fn a_refused_or_lost_registration_is_sent_again() {
     // The service loses the record: the next heartbeat gets NotFound, and the node registers again.
     model.lock().unwrap().nodes.clear();
     registered(&mut engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each heartbeat reports the store's capacity and use as they are then.
+#[test]
+fn heartbeat_carries_capacity() {
+    let dir = std::env::temp_dir().join(format!("flaminio-capacity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = identities(&dir);
+    let model = Arc::new(Mutex::new(Model::default()));
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[14; 32]).unwrap();
+    let (mut engine, rx) = hand_driven(
+        "fl-a",
+        &ids["fl-a"],
+        TokenKey::from_raw(signer.public_key().as_ref()).unwrap(),
+        model.clone(),
+        Timing::default(),
+        Some(Duration::from_millis(20)),
+    );
+    // The report of a heartbeat sent from now on.
+    let report = |engine: &mut Engine<MemDevice>| {
+        model.lock().unwrap().heartbeats.clear();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(Instant::now() < deadline, "no heartbeat");
+            pump(engine, &rx);
+            if let Some(h) = model.lock().unwrap().heartbeats.get("fl-a") {
+                return h.capacity.expect("no report");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // What a 256 MiB device with a 16 MiB journal holds: clusters of 64 KiB, the fewest slots.
+    let empty = pb::CapacityReport {
+        data_bytes: 3775 << 16,
+        used_bytes: 0,
+        quarantined_bytes: 0,
+        slots: 64,
+        slots_used: 0,
+    };
+    assert_eq!(report(&mut engine), empty);
+
+    model.lock().unwrap().volume = Some(volume(&["fl-a"], 2));
+    attach(&mut engine, &rx, &signer, 2);
+    // The attach creates the copies of both chunks, empty.
+    let attached = pb::CapacityReport {
+        slots_used: 2,
+        ..empty
+    };
+    assert_eq!(report(&mut engine), attached);
+    write_at_0(&mut engine, &rx, 1, pattern(1, MIB));
+    assert_eq!(
+        report(&mut engine),
+        pb::CapacityReport {
+            used_bytes: MIB,
+            ..attached
+        }
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

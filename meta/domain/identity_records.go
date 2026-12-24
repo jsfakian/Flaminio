@@ -274,7 +274,7 @@ type ObservedStore struct {
 // PlaceRefs picks replica refs so that no two replicas of a chunk share a failure domain.
 // Distinct UUIDs on one node are never independent members. A node without a verified store
 // is not eligible.
-func PlaceRefs(nodes []ObservedStore, n int, replicas int, prefer string, domain FailureDomain, policy PlacementPolicy) ([][]ReplicaRef, error) {
+func PlaceRefs(nodes []ObservedStore, room map[string]uint64, n int, replicas int, prefer string, domain FailureDomain, policy PlacementPolicy) ([][]ReplicaRef, error) {
 	loads := make([]NodeLoad, 0, len(nodes))
 	byID := map[string]ObservedStore{}
 	for _, s := range nodes {
@@ -287,7 +287,7 @@ func PlaceRefs(nodes []ObservedStore, n int, replicas int, prefer string, domain
 		loads = append(loads, s.NodeLoad)
 		byID[s.ID] = s
 	}
-	placed, err := Place(loads, n, replicas, prefer, domain, policy)
+	placed, err := Place(loads, room, n, replicas, prefer, domain, policy)
 	if errors.Is(err, ErrPlacement) {
 		err = fmt.Errorf("%w%s", err, LeftOut(loads, replicas, domain, policy))
 	}

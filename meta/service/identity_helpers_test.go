@@ -68,6 +68,21 @@ func registerStore(ctx context.Context, s *Service, id, addr string, labels map[
 	return err
 }
 
+// testCapacity is a store with room for every test's volumes.
+func testCapacity() *metav1.CapacityReport {
+	return &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 1 << 20}
+}
+
+// initCapacity gives the nodes of an older cluster their ledgers.
+func initCapacity(t *testing.T, s *Service, all bool) *metav1.InitCapacityResponse {
+	t.Helper()
+	r, err := s.InitCapacity(context.Background(), &metav1.InitCapacityRequest{All: all})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 func heartbeatStore(t *testing.T, s *Service, id string) {
 	t.Helper()
 	ctx := context.Background()
@@ -87,7 +102,7 @@ func heartbeatStore(t *testing.T, s *Service, id string) {
 		uuid = testStoreUUID(id)
 		gen = 1
 	}
-	if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, StoreUuid: uuid, StoreGeneration: gen}); err != nil {
+	if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, StoreUuid: uuid, StoreGeneration: gen, Capacity: testCapacity()}); err != nil {
 		t.Fatal(err)
 	}
 }

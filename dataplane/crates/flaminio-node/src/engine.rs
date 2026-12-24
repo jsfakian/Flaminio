@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use crate::clock::{ClockDomain, ClockGeneration, ClockObserver, ClockSample, SuccessPermit};
 use bytes::Bytes;
+use flaminio_format::layout::Layout;
 use flaminio_metaclient::{Answer, Call, MetaClient, pb};
 use flaminio_net::BLOCK;
 use flaminio_net::frame::{Frame, RecordRef};
@@ -47,7 +48,7 @@ use flaminio_repl::release::Listed;
 use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
 use flaminio_repl::target::{Event, FastRead, Op, OpResult, Output as TOut, ResyncSummary, Target};
 use flaminio_repl::types::{Block, NodeId, ReplicaRef as CoreRef, Role, Timing};
-use flaminio_store::BlockDevice;
+use flaminio_store::{BlockDevice, Stats};
 use smol::channel;
 
 use crate::lookup::{Lookups, VolumeLife, Waiter};
@@ -1231,6 +1232,19 @@ fn view_role(c: &ChunkMeta, n: NodeId) -> Option<Role> {
     }
 }
 
+/// The report of a heartbeat; none if a figure overflows. No cluster is both used and
+/// quarantined: the store holds back only clusters it has freed.
+fn capacity_report(stats: &Stats, layout: &Layout) -> Option<pb::CapacityReport> {
+    let bytes = |clusters: u64| clusters.checked_mul(layout.cluster_size.into());
+    Some(pb::CapacityReport {
+        data_bytes: bytes(stats.data_clusters)?,
+        used_bytes: bytes(stats.data_used)?,
+        quarantined_bytes: bytes(stats.data_quarantined)?,
+        slots: layout.chunk_slots,
+        slots_used: stats.chunks as u64,
+    })
+}
+
 fn change_pb(nodes: &[String], c: Change) -> pb::IsrChange {
     let refs = |refs: &[CoreRef]| refs.iter().map(|&r| ref_pb(nodes, r)).collect::<Vec<_>>();
     pb::IsrChange {
@@ -1487,6 +1501,8 @@ enum MetaWait {
         volume: String,
         generation: u64,
         chunk: u32,
+        /// Whose copy it replaces.
+        node: NodeId,
     },
     ReplaceDrop {
         volume: String,
@@ -2409,6 +2425,10 @@ impl<D: BlockDevice> Engine<D> {
                     node: self.cfg.node.clone(),
                     store_uuid: self.service.store_uuid(),
                     store_generation: self.service.store_generation(),
+                    capacity: {
+                        let store = self.service.store();
+                        capacity_report(&store.stats(), &store.superblock().layout)
+                    },
                 };
                 let registered = self.registrations;
                 self.meta_call(Call::NodeHeartbeat(hb), MetaWait::Heartbeat { registered });
@@ -4067,6 +4087,7 @@ impl<D: BlockDevice> Engine<D> {
                 volume,
                 generation,
                 chunk,
+                node,
             } => {
                 let Some(rt) = self
                     .targets
@@ -4095,7 +4116,11 @@ impl<D: BlockDevice> Engine<D> {
                         );
                     }
                     Answer::Failed { code, message } => {
-                        rt.members.refuse(&[chunk]);
+                        if code == flaminio_metaclient::Code::ResourceExhausted {
+                            rt.members.refuse_full(chunk, node);
+                        } else {
+                            rt.members.refuse(&[chunk]);
+                        }
                         eprintln!(
                             "flaminio-node: {volume}: ReplaceReplicaStore failed: {code:?}: {message}"
                         );
@@ -5696,6 +5721,7 @@ impl<D: BlockDevice> Engine<D> {
                 let Some(operation) = new_operation() else {
                     return;
                 };
+                let node = old.node;
                 let old = ref_pb(&rt.nodes, old);
                 eprintln!(
                     "flaminio-node: {volume}: replacing store {} of {} chunk {chunk}",
@@ -5722,6 +5748,7 @@ impl<D: BlockDevice> Engine<D> {
                         volume,
                         generation,
                         chunk,
+                        node,
                     },
                 )
             }
@@ -8895,6 +8922,7 @@ mod metadata_tests {
                 volume: "v".into(),
                 generation: 1,
                 chunk: 0,
+                node: 1,
             },
         );
         f.answer(
@@ -9583,9 +9611,46 @@ mod metadata_tests {
         }
     }
 
-    /// A refused replacement neither repeats at once nor holds up the next chunk's.
+    /// A figure that does not fit its field leaves the heartbeat without a report.
     #[test]
-    fn a_refused_replacement_waits_for_the_next_refresh() {
+    fn a_capacity_report_that_overflows_is_none() {
+        let f = Fixture::new(1);
+        let store = f.engine.service.store();
+        let layout = store.superblock().layout;
+        let cluster = u64::from(layout.cluster_size);
+        let most = u64::MAX / cluster;
+        let stats = Stats {
+            data_clusters: most,
+            data_used: 5,
+            data_quarantined: 2,
+            chunks: 3,
+            ..store.stats()
+        };
+        assert_eq!(
+            capacity_report(&stats, &layout),
+            Some(pb::CapacityReport {
+                data_bytes: most * cluster,
+                used_bytes: 5 * cluster,
+                quarantined_bytes: 2 * cluster,
+                slots: layout.chunk_slots,
+                slots_used: 3,
+            })
+        );
+        let over: [fn(&mut Stats, u64); 3] = [
+            |s, n| s.data_clusters = n,
+            |s, n| s.data_used = n,
+            |s, n| s.data_quarantined = n,
+        ];
+        for set in over {
+            let mut stats = stats.clone();
+            set(&mut stats, most + 1);
+            assert_eq!(capacity_report(&stats, &layout), None, "{stats:?}");
+        }
+    }
+
+    /// fl-b has a new store, and each chunk's copy on its old one waits to be replaced: the first
+    /// request is out.
+    fn lost_on_b() -> (Fixture, pb::Volume) {
         let mut f = Fixture::new(1);
         f.identity();
         f.engine.peer_stores.insert(
@@ -9602,6 +9667,31 @@ mod metadata_tests {
             rt.merge_chunk(i, row);
         }
         f.engine.drive_replacement("v");
+        (f, v)
+    }
+
+    /// A node without room is not asked about its next chunk either.
+    #[test]
+    fn a_full_node_is_asked_again_after_the_next_refresh() {
+        let (mut f, v) = lost_on_b();
+        let sent = |f: &Fixture| waiting(f, |w| matches!(w, MetaWait::Replace { .. }));
+        let id = sent(&f).expect("no request");
+        f.answer(
+            id,
+            Answer::Failed {
+                code: flaminio_metaclient::Code::ResourceExhausted,
+                message: "full".into(),
+            },
+        );
+        assert_eq!(sent(&f), None, "asked again at once");
+        f.refresh(v);
+        assert!(sent(&f).is_some(), "not asked again after a refresh");
+    }
+
+    /// A refused replacement neither repeats at once nor holds up the next chunk's.
+    #[test]
+    fn a_refused_replacement_waits_for_the_next_refresh() {
+        let (mut f, v) = lost_on_b();
         let refused = [
             Answer::ReplaceReplicaStore(pb::ReplaceReplicaStoreResponse::default()),
             Answer::Failed {

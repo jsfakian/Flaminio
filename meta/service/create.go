@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -680,6 +681,9 @@ func (s *Service) stepUnpublishedRollback(ctx context.Context, expectedHeader do
 	}
 	if !ok {
 		return status.Errorf(codes.Aborted, "volume %q changed during unpublished rollback", id)
+	}
+	if _, err := s.settleClaim(ctx, id, false); err != nil {
+		slog.Warn("a rolled back creation's capacity is not given back yet", "volume", id, "err", err)
 	}
 	return s.cleanupOrphanPublicChunks(ctx, id)
 }

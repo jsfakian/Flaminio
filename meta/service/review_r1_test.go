@@ -36,7 +36,7 @@ func TestHeartbeatComparedPutDoesNotRestoreAliveAfterUUIDChange(t *testing.T) {
 				t.Fatal(err)
 			}
 			n := nodeOf(t, s, id)
-			if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, StoreUuid: n.StoreUuid, StoreGeneration: n.StoreGeneration}); err != nil {
+			if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, StoreUuid: n.StoreUuid, StoreGeneration: n.StoreGeneration, Capacity: testCapacity()}); err != nil {
 				t.Fatal(err)
 			}
 			next := altUUID(id)
@@ -44,7 +44,7 @@ func TestHeartbeatComparedPutDoesNotRestoreAliveAfterUUIDChange(t *testing.T) {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				_, _ = s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, StoreUuid: n.StoreUuid, StoreGeneration: n.StoreGeneration})
+				_, _ = s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: id, StoreUuid: n.StoreUuid, StoreGeneration: n.StoreGeneration, Capacity: testCapacity()})
 			}()
 			go func() {
 				defer wg.Done()

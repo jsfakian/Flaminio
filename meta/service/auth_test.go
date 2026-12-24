@@ -112,7 +112,7 @@ func TestAuthorization(t *testing.T) {
 	}{{nodeA, "fl-a"}, {nodeB, "fl-b"}} {
 		_, err := c.client.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: c.node, Address: c.node + ":7410", StoreUuid: testStoreUUID(c.node)}})
 		expect("register self", err, codes.OK)
-		_, err = c.client.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: c.node, StoreUuid: testStoreUUID(c.node), StoreGeneration: 1})
+		_, err = c.client.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: c.node, StoreUuid: testStoreUUID(c.node), StoreGeneration: 1, Capacity: testCapacity()})
 		expect("heartbeat self", err, codes.OK)
 	}
 	_, err = nodeA.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "fl-b", Address: "evil:1"}})
@@ -121,6 +121,18 @@ func TestAuthorization(t *testing.T) {
 	expect("heartbeat for another node", err, codes.PermissionDenied)
 	_, err = metaA.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-a"})
 	expect("heartbeat from the wrong component", err, codes.PermissionDenied)
+	_, err = admin.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-a", Capacity: testCapacity()})
+	expect("an administrator reports a capacity", err, codes.PermissionDenied)
+	_, err = agentA.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), StoreGeneration: 1, Capacity: testCapacity()})
+	expect("an agent reports a capacity", err, codes.PermissionDenied)
+	_, err = nodeA.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-b", StoreUuid: testStoreUUID("fl-b"), StoreGeneration: 1, Capacity: testCapacity()})
+	expect("a report for another node", err, codes.PermissionDenied)
+	_, err = nodeA.InitCapacity(ctx, &metav1.InitCapacityRequest{})
+	expect("a node initializes ledgers", err, codes.PermissionDenied)
+	_, err = agentA.InitCapacity(ctx, &metav1.InitCapacityRequest{})
+	expect("an agent initializes ledgers", err, codes.PermissionDenied)
+	_, err = admin.InitCapacity(ctx, &metav1.InitCapacityRequest{})
+	expect("an administrator initializes ledgers", err, codes.OK)
 	_, err = foreign.ListNodes(ctx, &metav1.ListNodesRequest{})
 	expect("another trust domain", err, codes.Unauthenticated)
 

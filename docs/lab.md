@@ -348,6 +348,8 @@ flaminio-meta enroll-store status --operation UUID
 is a JSON list of up to 16 `{"item": …, "evidenceDigest": …, "knownOriginal": true, "refs": …}`, in
 inventory order; it may take only the first of them, so continue after the printed
 `status.enrollCursor` items, with a new `--batch`.
+After `activate`, run `flaminio-meta capacity-init`: nodes registered earlier have no [capacity ledger](#capacity-72), and
+without one nothing is placed on them.
 `item` and `correct` inspect or repair a converted inventory row. `--active-profiles` defaults
 to `0` (ordinary). Profiles `1`, `2` and `4` refuse. A proven first-epoch-0 volume needs
 profile `3` and its enrolled legacy incarnation. An empty new cluster still inventories and
@@ -469,6 +471,7 @@ make agent-disks VM=c             # every device of a VM, with the claim policy'
 make drain-test                   # drain fl-b into fl-c under a verified write load; back again
 make domain-drain-test            # drains and a volume's failure domain; no other volume may exist
 make drain-unattached             # drains of volumes that no client holds; no other volume may exist
+make capacity-check               # the capacity ledgers of fl-a and fl-b; volumes of its own, no data
 ```
 
 **fl-c** is a data VM on rhythm, beside fl-a and fl-w: 4 vCPU, 8 GiB, a 100 GiB data disk. It
@@ -699,6 +702,28 @@ It refuses, with nothing changed, if any volume exists, if fl-a, fl-b or fl-c is
 run, if fl-b or fl-c cannot list its copies, or if the store identity mode is not `ACTIVE`. It formats nothing. However it ends, it starts
 fl-b's data plane, with the settings that `make node-up` would use, and deletes its volume, `releases-…`, and only
 that; the deletion also starts the data plane of fl-a or fl-c if it has stopped by then. What it cannot undo it names, with the command, on the terminal and in `.lab/releases/<run>/restore.log`.
+
+#### Capacity (#72)
+
+Every node has a ledger of what the copies placed on it may take. A create, a move and the replacement of a lost
+store charge it, and are refused with `RESOURCE_EXHAUSTED` beyond a share of what the node's data plane reports: 80% for
+creates, 95% for the others. The deletion of a copy gives it back once the node confirms it. `flaminio-meta nodes` shows
+both, `committedBytes` and `report`. **A node without a report or a ledger takes no copy:** an administrator's `heartbeat`
+clears the report until the data plane's next.
+
+A new node gets its ledger when it registers. Those of older nodes are computed from the records by
+`flaminio-meta capacity-init`, which `make meta-up` runs for the whole cluster. It exits 2, with a line for each node that is
+not finished, saying what to do. `--all` computes every node's again.
+
+*Upgrading:* the metadata service, every instance; then the data planes; then `flaminio-meta capacity-init --all`, as an
+instance of the older version charges nothing. Until a node's data plane is new, it reports nothing: creates, moves
+and drains to it are refused. After going back to an older version and up again, run `capacity-init --all` again.
+
+`make capacity-check` checks it on fl-a and fl-b. **It has not run: the lab's VMs cannot attach a volume (#83).** A volume larger
+than the cluster is refused; one that fills fl-a to 80% is placed there and charged exactly; one more chunk moves
+there from fl-b; with both deleted, the ledgers are as before. It refuses, with nothing changed, while a deletion
+waits or fl-a or fl-b is draining. It writes no data and formats nothing; after a failure it names its volumes that are left,
+`cap-…`.
 
 #### Upgrading, and going back (docs/issues/17)
 
@@ -1342,6 +1367,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone; the drained node keeps no copy (this last check has not run yet) (needs `make data-node-up`) |
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
+| `make capacity-check` | lab | not run yet; refused on the lab VMs (#83) | [the capacity ledgers](#capacity-72) follow creates, a move and deletions exactly, and stop them at the watermarks |
 | `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |
 | `scripts/checks/releases.sh` | lab | not run yet; refused on the lab VMs (#83) | [the copies that moves and deletions leave](#copies-that-moves-and-deletions-leave-13) are deleted, and a volume created again reads zeros |
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |

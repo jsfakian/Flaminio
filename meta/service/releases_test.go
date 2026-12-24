@@ -254,6 +254,7 @@ func TestConfirmReleaseRefusals(t *testing.T) {
 		if got := releaseList(t, s, "b", ""); len(got.Volumes) != 1 {
 			t.Fatalf("a refused confirmation removed the release: %v", got)
 		}
+		wantLedgers(t, s, "refused confirmations", "b 1/1")
 		if _, err := s.ListReleases(identityIO("b"), &metav1.ListReleasesRequest{Ref: refsOfNodes("b")[0], ObservedStoreGeneration: 2}); code(err) != codes.FailedPrecondition {
 			t.Errorf("list with another generation: %v", err)
 		}

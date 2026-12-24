@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+
+	"github.com/flaminio/flaminio/pkg/geometry"
 )
 
 // TombstoneRoot is the bounded schema3 deletion root. It never holds a volume-wide ref array.
@@ -39,6 +41,19 @@ type TombstoneRefRow struct {
 	Bytes  uint64     `json:"bytes"`
 	Slots  uint64     `json:"slots"`
 	State  string     `json:"state"`
+}
+
+// Unpriced reports whether the row is of a volume whose chunk size was lost with its header: it holds
+// one byte for each copy counted after that. A chunk size is a multiple of the smallest, and a volume
+// has fewer chunks than that has bytes, so the odd bytes show.
+func (r TombstoneRefRow) Unpriced() bool { return r.Bytes%geometry.MinChunkBytes != 0 }
+
+// Charge is what the store's confirmation releases.
+func (r TombstoneRefRow) Charge() Charge {
+	if r.Unpriced() {
+		return Charge{}
+	}
+	return Charge{Bytes: r.Bytes, Slots: r.Slots}
 }
 
 // TombstoneIndex is the per-ref listing pointer. Keys carry the identity; the value is schema1.

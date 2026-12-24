@@ -18,6 +18,42 @@ pub struct Node {
     pub store_uuid: String,
     #[prost(uint64, tag = "21")]
     pub store_generation: u64,
+    /// Set by ListNodes.
+    #[prost(message, optional, tag = "72")]
+    pub capacity: Option<NodeCapacity>,
+}
+
+/// A node store's capacity and use.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct CapacityReport {
+    #[prost(uint64, tag = "1")]
+    pub data_bytes: u64,
+    /// With what was freed since the last checkpoint.
+    #[prost(uint64, tag = "2")]
+    pub used_bytes: u64,
+    /// Freed, but held back from reuse; not in `used_bytes`.
+    #[prost(uint64, tag = "3")]
+    pub quarantined_bytes: u64,
+    /// Chunk replica slots.
+    #[prost(uint64, tag = "4")]
+    pub slots: u64,
+    #[prost(uint64, tag = "5")]
+    pub slots_used: u64,
+}
+
+/// A node's capacity as the service sees it.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct NodeCapacity {
+    /// Unset: no valid report of the node's present store.
+    #[prost(message, optional, tag = "1")]
+    pub report: Option<CapacityReport>,
+    /// False: no readable ledger, so the node takes no new copy.
+    #[prost(bool, tag = "2")]
+    pub ledger: bool,
+    #[prost(uint64, tag = "3")]
+    pub committed_bytes: u64,
+    #[prost(uint64, tag = "4")]
+    pub committed_slots: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -45,6 +81,9 @@ pub struct NodeHeartbeatRequest {
     pub store_uuid: String,
     #[prost(uint64, tag = "21")]
     pub store_generation: u64,
+    /// Without a valid one the node takes no new copy.
+    #[prost(message, optional, tag = "72")]
+    pub capacity: Option<CapacityReport>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

@@ -60,6 +60,9 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 		if err != nil {
 			// A header that does not parse needs no mark: no move or ISR change can commit
 			// against it, and the deletion must still be able to remove it.
+			if _, err := s.settleClaim(ctx, r.GetId(), true); err != nil {
+				return nil, errStatus(err)
+			}
 			if err := s.deleteDamagedIdentityVolume(ctx, r.GetId(), e.Rev); err != nil {
 				if status.Code(err) == codes.Aborted {
 					damaged = e.Rev
@@ -91,6 +94,10 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 			if err != nil {
 				return nil, errStatus(err)
 			}
+		}
+		// Also if an older instance, which settles no claim, began this deletion.
+		if _, err := s.settleClaim(ctx, r.GetId(), false); err != nil {
+			return nil, errStatus(err)
 		}
 		if h.Deleting {
 			if _, rok, rerr := s.kv.GetBounded(ctx, domain.TombstoneRootKey(r.GetId()), domain.MaxTombstoneRootBytes); rerr != nil {
@@ -1120,16 +1127,23 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 		if !nok {
 			return nil, errStatus(fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, ref.Node))
 		}
+		var ledgerCmp []kv.Cmp
+		var ledgerOp []kv.Op
+		if c := row.Charge(); c != (domain.Charge{}) {
+			if ledgerCmp, ledgerOp, err = s.releaseCharge(ctx, ref.Node, c); err != nil {
+				return nil, errStatus(err)
+			}
+		}
 		ok, err := s.kv.Txn(ctx,
-			[]kv.Cmp{
+			append([]kv.Cmp{
 				{Key: re.Key, Rev: re.Rev},
 				{Key: rowKey, Rev: rowE.Rev},
 				{Key: nodeKey(ref.Node), Rev: ne.Rev},
 				{Key: storeLifetimeKey(ref.Node), Rev: lifeRev},
 				{Key: replicaGateKey(r.GetVolume()), Rev: grev},
 				{Key: identityModeKey(), Rev: modeRev},
-			},
-			[]kv.Op{{Key: re.Key, Value: rb}, {Key: rowKey, Value: rowB}, gop},
+			}, ledgerCmp...),
+			append([]kv.Op{{Key: re.Key, Value: rb}, {Key: rowKey, Value: rowB}, gop}, ledgerOp...),
 		)
 		if err != nil {
 			return nil, errStatus(err)

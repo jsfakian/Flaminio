@@ -566,7 +566,7 @@ func TestLiveness(t *testing.T) {
 	addNodes(t, s, "a", "b")
 	ctx := context.Background()
 	now = now.Add(6 * time.Second)
-	if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a"}); err != nil {
+	if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a", Capacity: testCapacity()}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(6 * time.Second)
@@ -588,7 +588,7 @@ func TestWitnessHoldsNoData(t *testing.T) {
 	if _, err := s.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: w}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "w"}); err != nil {
+	if _, err := s.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "w", Capacity: testCapacity()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := create(s, "v3", 1, 3, 1); code(err) != codes.FailedPrecondition {
@@ -760,7 +760,7 @@ func TestGRPC(t *testing.T) {
 	if _, err := c.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: "a", Address: "a:1", StoreUuid: testStoreUUID("a")}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a", StoreUuid: testStoreUUID("a"), StoreGeneration: 1}); err != nil {
+	if _, err := c.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "a", StoreUuid: testStoreUUID("a"), StoreGeneration: 1, Capacity: testCapacity()}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := c.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "v", SizeBytes: mib, ChunkBytes: mib, Replicas: 1, MinIsr: 1})

@@ -96,6 +96,9 @@ type Service struct {
 	grantOnce  sync.Once
 	grantTable *grantTable
 
+	badReportsMu sync.Mutex
+	badReports   map[string]bool // nodes whose last capacity report was refused
+
 	legacySrcMu sync.Mutex
 	legacySrc   []byte
 
@@ -126,7 +129,7 @@ func errStatus(err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, domain.ErrUseChanged), errors.Is(err, domain.ErrConflict):
 		return status.Error(codes.Aborted, err.Error())
-	case errors.Is(err, domain.ErrNoRoom):
+	case errors.Is(err, domain.ErrNoRoom), errors.Is(err, domain.ErrCapacity):
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, kv.ErrSnapshotGone):
 		return status.Error(codes.Aborted, err.Error())
@@ -267,9 +270,18 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	live := map[string]bool{}
+	live := map[string][]byte{}
 	for _, e := range alive {
-		live[strings.TrimPrefix(e.Key, prefix+"alive/")] = true
+		live[strings.TrimPrefix(e.Key, prefix+"alive/")] = e.Value
+	}
+	capacities, err := s.kv.List(ctx, capacityPrefix)
+	if err != nil {
+		return nil, err
+	}
+	ledgers := map[string]nodeLedger{}
+	for _, e := range capacities {
+		id := strings.TrimPrefix(e.Key, capacityPrefix)
+		ledgers[id] = ledgerOf(id, kv.ReadResult{Entry: e, Found: true})
 	}
 	// Kept apart from the node record, which the node rewrites whenever it registers.
 	drains, err := s.kv.List(ctx, prefix+"drain/")
@@ -287,10 +299,15 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 			return nil, err
 		}
 		id := strings.TrimPrefix(e.Key, prefix+"nodes/")
-		node := &metav1.Node{Id: id, Address: rec.Address, Labels: rec.Labels, Alive: live[id], Draining: draining[id]}
-		if life, _, ok, err := s.readLifetime(ctx, id); err != nil {
+		value, alive := live[id]
+		node := &metav1.Node{Id: id, Address: rec.Address, Labels: rec.Labels, Alive: alive, Draining: draining[id]}
+		life, _, ok, err := s.readLifetime(ctx, id)
+		if err != nil {
 			return nil, err
-		} else if ok && life.LastUUID != nil {
+		}
+		report, reported := reportOf(value, life)
+		node.Capacity = capacityPB(ledgers[id], report, reported)
+		if ok && life.LastUUID != nil {
 			node.StoreUuid = *life.LastUUID
 			node.StoreGeneration = life.Generation
 		}

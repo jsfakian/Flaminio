@@ -121,6 +121,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/drain-unattached-test.sh
 	@bash scripts/tools/dirty-resync-test.sh
 	@bash scripts/tools/releases-test.sh
+	@bash scripts/tools/capacity-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -335,6 +336,10 @@ domain-drain-test: ## Drains keep a zone/strict volume's zones, or fail and say 
 
 drain-unattached: ## Drains of fl-b move volumes that no client holds, through a crash of the maintenance node; ends with drain-test (SIZE=4G; no other volume may exist)
 	SIZE='$(or $(SIZE),4G)' scripts/checks/drain-unattached.sh
+
+.PHONY: capacity-check
+capacity-check: ## Creates and a move charge the nodes' capacity ledgers and stop at the watermark; deletions give it back (volumes of its own, no data)
+	scripts/checks/capacity.sh
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

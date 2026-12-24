@@ -457,7 +457,7 @@ func TestMoveCompares(t *testing.T) {
 		return store.KV.Txn(ctx, c, o)
 	}
 	acceptedMove(t, s, "v", "n0", "n5")
-	if len(cmps) != 10 || len(ops) != 2 || len(cmps) > kv.MaxTxnOps {
+	if len(cmps) != 11 || len(ops) != 3 || len(cmps) > kv.MaxTxnOps {
 		t.Fatalf("%d compares, %d operations", len(cmps), len(ops))
 	}
 	for i := 1; i <= 5; i++ {
