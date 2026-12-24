@@ -14,6 +14,9 @@ set -uo pipefail
 t=$(mktemp -d)
 trap 'rm -rf "${t:?}"' EXIT
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0 n=0 what="" s="" rc=0
 fail() {
     echo "FAIL: $what: $*"
@@ -268,11 +271,11 @@ check() {
     rc=0
     # timeout also undoes an ignored SIGINT, which bash could not trap.
     # So does env an ignored SIGPIPE, as CI may have it.
-    local run=(env --default-signal=PIPE "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 "SIZE=${size-1G}"
+    local run=(env ${unpipe[@]+"${unpipe[@]}"} "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 "SIZE=${size-1G}"
         timeout 60 "$t/repo/scripts/checks/drain-unattached.sh")
     if [[ -e $s/piped ]]; then
-        "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
-        rc=${PIPESTATUS[0]}
+        # Without bash's notice that the reader was killed.
+        { "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err"); rc=${PIPESTATUS[0]}; } 2>/dev/null
     else
         "${run[@]}" >"$s/out" 2>"$s/err" || rc=$?
     fi
@@ -393,6 +396,7 @@ restored
 check "a volume that cannot be deleted" 1 fail-drain.1 fail-delete=1
 called "^delete_volume du17-[0-9]+-2$"
 grep -qE "delete by hand: du17-[0-9]+-1 \(" "$s/err" || fail "did not name the one volume left"
+grep -qE "scripts/lab.sh vol-confirm du17-[0-9]+-1 fl-c" "$s/err" || fail "did not say how to confirm it"
 check "a drain that ends before the crash" 1 fail-drain.2
 uncalled "^kill"
 restored

@@ -17,6 +17,9 @@ set -uo pipefail
 t=$(mktemp -d)
 trap 'rm -rf "${t:?}"' EXIT
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0 n=0 part="" what="" s="" rc=0
 fail() {
     echo "FAIL: $what: $*"
@@ -199,6 +202,7 @@ part_guest() {
 #   not-full            fl-b is in no ISR; bump: the epoch is one more; stuck: it stays 3
 #   stop-state          the unit's state after its stop          log-fails=N   the Nth reading of the log fails
 #   piped               the check's output goes to a process that the Ctrl-C ends too
+#   full                from the Ctrl-C on, restore.log cannot be written
 cat >"$t/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 while [[ $1 != ubuntu@* ]]; do shift; done
@@ -218,7 +222,7 @@ lose_output() {
 act() {
     echo "$*" >>calls
     if knob then && [[ $* =~ $(head -1 then) ]]; then mv then then.done; eval "$(tail -1 then.done)"; fi
-    if knob int && [[ $* =~ $(<int) ]]; then rm int; ! knob reader || lose_output; interrupt; exit 130; fi
+    if knob int && [[ $* =~ $(<int) ]]; then rm int; ! knob reader || lose_output; ! knob full || ln -s /dev/full "$(echo lab/dirty-resync/*)/restore.log"; interrupt; exit 130; fi
     # The restore ignores it, and so do its commands.
     if knob int-again && [[ $* =~ $(<int-again) ]]; then rm int-again; interrupt; fi
     if knob fail && [[ $* =~ $(<fail) ]]; then rm fail; echo "failed: $*" >&2; exit 1; fi
@@ -439,15 +443,17 @@ check() {
     rc=0
     # With a caller's environment that must not reach the nodes.
     # And with SIGPIPE not ignored, as CI may have it.
-    local run=(env --default-signal=PIPE "BASH_ENV=$t/env" "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 VOL=vol1 AS=io
+    local run=(env ${unpipe[@]+"${unpipe[@]}"} "BASH_ENV=$t/env" "PATH=$t/bin:$PATH" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 VOL=vol1 AS=io
         timeout 90 "$t/repo/scripts/checks/dirty-resync.sh")
     if [[ -e $s/piped ]]; then
-        "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
-        rc=${PIPESTATUS[0]}
+        # Without bash's notice that the reader was killed.
+        { "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err"); rc=${PIPESTATUS[0]}; } 2>/dev/null
     else
         "${run[@]}" >"$s/out" 2>"$s/err" || rc=$?
     fi
     [[ ! -e $s/unsent && ! -e $s/int && ! -e $s/int-again ]] || fail "a Ctrl-C did not arrive"
+    # Not to be read: it has no end.
+    [[ ! -e $s/full ]] || rm "$s"/lab/dirty-resync/*/restore.log
     [[ $rc =~ ^($want)$ ]] || fail "exit $rc, want $want: $(tail -3 "$s/err")"
 }
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -3 "$s/err")"; }
@@ -667,6 +673,7 @@ part_restoring() {
     done
     failure "a deletion that fails once" "restored: both data planes run" "fail=^delete"
     failure "a deletion that fails once, after a failure" "restored: both data planes run" rx=1 "fail=^delete"
+    ctrl_c "a Ctrl-C, and a log that cannot be written" full "int=^data fl-a write base"
     # A second Ctrl-C, during the restore, changes nothing: after a failure, and after a first one.
     for step in "stop-io fl-a" "up fl-b" "delete"; do
         failure "a failure, then a Ctrl-C in the restore's '$step'" "restored: both data planes run" "fail=^data fl-a write first" "int-again=^$step"

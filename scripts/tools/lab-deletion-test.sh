@@ -33,6 +33,9 @@ for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry met
 done
 # Above the real time a case takes, below a fake sleep (5 s): two polls, then the time-out.
 export TOMBSTONE_WAIT=3 VOL=vol1
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0
 n=0
 
@@ -626,7 +629,7 @@ puts_back() { # FUNCTION END RC CALLS: ended by END, it exits RC
         echo "$2"
     } >"$t/$1.sh"
     # timeout also undoes an ignored SIGINT, which would end nothing.
-    SCRIPTS=$SCRIPTS calls=$t/$1.calls timeout 20 env --default-signal=PIPE bash "$t/$1.sh" 2>"$t/$1.err" || rc=$?
+    SCRIPTS=$SCRIPTS calls=$t/$1.calls timeout 20 env ${unpipe[@]+"${unpipe[@]}"} bash "$t/$1.sh" 2>"$t/$1.err" || rc=$?
     did=$(tr '\n' ';' <"$t/$1.calls")
     [[ $rc == "$3" && $did == "$4" ]] || {
         echo "FAIL: $1, ended by $2: exit $rc, want $3; put back: $did"

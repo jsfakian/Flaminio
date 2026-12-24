@@ -2465,7 +2465,7 @@ cmd_chaos() {
         log "round $r/$rounds: target $target, replica $other"
         wait_isr_full
         dev=$(node_device "$target" "$VOL")
-        write_load "$target" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/chaos-$VOL-$r" >"$LOCAL_STATE_DIR/chaos-load.log" 2>&1 &
+        write_load "$target" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/chaos-$VOL-$r" >"$LOCAL_STATE_DIR/chaos-load.log" 2>&1 3>&- &
         load_pid=$!
         faults=0
         sleep 5

@@ -14,6 +14,9 @@ set -uo pipefail
 t=$(mktemp -d)
 trap 'touch "$t"/case.*/over 2>/dev/null; rm -rf "${t:?}"' EXIT
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Undoes an ignored SIGPIPE, as CI may have it. GNU env only: elsewhere the tests take it as it is.
+unpipe=()
+! env --default-signal=PIPE true 2>/dev/null || unpipe=(--default-signal=PIPE)
 failed=0 n=0 what="" s="" rc=0
 fail() {
     echo "FAIL: $what: $*"
@@ -345,11 +348,11 @@ check() {
         # What the caller has set changes nothing. timeout also undoes that a job in the background ignores
         # SIGINT, which bash could not trap then.
         # So does env an ignored SIGPIPE, as CI may have it.
-        run=(env --default-signal=PIPE STATE="$s" LOCAL_STATE_DIR="$s/lab" FORMAT=1 AS=admin DEVICE=/dev/x HOURS="${hours-6}" CERT_LIFE="${life-30m}"
+        run=(env ${unpipe[@]+"${unpipe[@]}"} STATE="$s" LOCAL_STATE_DIR="$s/lab" FORMAT=1 AS=admin DEVICE=/dev/x HOURS="${hours-6}" CERT_LIFE="${life-30m}"
             EVERY="${every-2m}" EXPIRE="${expire-}" timeout 100 "$t/repo/scripts/checks/rotation.sh")
         if [[ -e $s/piped ]]; then
-            "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err")
-            echo "${PIPESTATUS[0]}" >"$s/rc"
+            # Without bash's notice that the reader was killed.
+            { "${run[@]}" 2>&1 | (echo "$BASHPID" >"$s/reader"; exec cat >"$s/err"); echo "${PIPESTATUS[0]}" >"$s/rc"; } 2>/dev/null
             exit
         fi
         "${run[@]}" >"$s/out" 2>"$s/err" &
