@@ -5,13 +5,16 @@
 //! [`may_delete`] for released copies. The metadata service is [`IdentityMetadata`], whose
 //! transitions the Go service replays (`isr-identity-vectors.jsonl`). What the node engine does
 //! around them is modeled here: it opens a session per Hello, closes one whose roles changed, has
-//! one replacement request outstanding, and sweeps released copies one call at a time.
+//! one replacement request outstanding, sweeps released copies one call at a time, and reads a
+//! chunk's record to answer a request for one it does not hold (docs/issues/13, S17), the header
+//! and the chunk at different times.
 //!
 //! During **chaos**, stores are lost (the node comes back with an empty one), nodes restart,
 //! connections break, targets are deposed, moves are requested, and metadata answers are late or
 //! lost. A loss never takes a chunk's last good copy. Then the run settles, and checks:
 //! - linearizability per block, final reads included;
 //! - no copy is deleted while the metadata service names it;
+//! - a record that a target adopted from a replica's answer was committed;
 //! - full, equal replicas on current stores, no move left, and no copy nobody names, for every
 //!   chunk but one left in a state that only an administrator can repair ([`World::stuck`]).
 
@@ -22,10 +25,10 @@ use super::{Data, MS, Rng, SEC};
 use crate::extent::Extent;
 use crate::meta::{Hold, MetaReply, MetaRequest, VolumeMeta};
 use crate::meta::{IdentityBugs, IdentityMetadata, InitialResult, MAX_RELEASED, ReplaceRequest};
-use crate::msg::{FromReplica, HelloIdentity, Request, Response, ToReplica};
+use crate::msg::{ChunkRecord, FromReplica, HelloIdentity, Request, Response, ToReplica};
 use crate::release::{Here, Listed, may_delete};
-use crate::replacement::{self, Change, Membership, Row, Step};
-use crate::replica::{self, Bootstrap, BootstrapAction, GrantPage, Replica};
+use crate::replacement::{self, Change, Membership, Proposal, Row, Step};
+use crate::replica::{self, Action, Bootstrap, BootstrapAction, GrantPage, Replica};
 use crate::target::{self, Op, OpResult, Output, Target};
 use crate::types::{
     Block, BootstrapId, ChunkIdx, Epoch, NodeId, Profile, ReplicaRef, Role, StoreGeneration,
@@ -90,6 +93,7 @@ impl Node {
             last_session: 0,
             sweeping: false,
         };
+        n.replica.core.set_chunk_blocks(VOL, BLOCKS);
         n.replica.core.bugs = bugs.replica;
         n.boot.bugs = bugs.replica;
         n
@@ -125,6 +129,27 @@ struct Hist {
     ext: Extent,
     write: Option<Value>,
     read: Data,
+}
+
+/// A request for a chunk that its node does not hold, while the node reads the chunk's record.
+#[derive(Debug, Clone)]
+struct Lookup {
+    target: u64,
+    node: NodeId,
+    /// The node's restarts and losses when the request came.
+    inc: u64,
+    epoch: Epoch,
+    session: u64,
+    req: u64,
+    chunk: ChunkIdx,
+}
+
+/// A node that answers some requests with a record that its target must not adopt.
+struct Forger {
+    node: NodeId,
+    /// How many requests in a hundred it answers so.
+    pct: u64,
+    rng: Rng,
 }
 
 /// A metadata call of a target.
@@ -176,6 +201,16 @@ enum Ev {
     Wake {
         target: u64,
     },
+    /// A lookup reads the volume's epoch, then the chunk, then its answer arrives.
+    LookupHeader(Lookup),
+    LookupChunk {
+        lookup: Lookup,
+        epoch: Epoch,
+    },
+    LookedUp {
+        lookup: Lookup,
+        record: ChunkRecord,
+    },
     Client,
     Fault,
     Controller,
@@ -209,6 +244,10 @@ pub struct Report {
     pub returned: u32,
     /// Chunks left in a state that only an administrator can repair.
     pub stuck: u32,
+    /// Answers of a node that does not hold the chunk, and those that a target adopted.
+    pub not_held: u32,
+    pub adopted: u32,
+    pub forged: u32,
 }
 
 pub struct World {
@@ -216,6 +255,9 @@ pub struct World {
     seq: u64,
     queue: BTreeMap<(Time, u64), Ev>,
     rng: Rng,
+    /// The lookups' own, so that a run without one draws nothing for them.
+    relay_rng: Rng,
+    forger: Option<Forger>,
     bugs: Bugs,
     meta: IdentityMetadata,
     nodes: Vec<Node>,
@@ -235,6 +277,14 @@ pub struct World {
     spare: bool,
     /// Calls of a target that the service does not answer, in a scripted run.
     unanswered: fn(&Call) -> bool,
+    /// Calls that the service carries out, and whose answer is lost.
+    answer_lost: fn(&Call) -> bool,
+    /// How many calls in a hundred are lost during chaos, and how many answers.
+    call_loss: u64,
+    /// Every record that a target's change made, with the last epoch it was made at.
+    committed: BTreeMap<(ChunkIdx, u64, BTreeSet<ReplicaRef>, BTreeSet<ReplicaRef>), Epoch>,
+    /// Nodes gone for good.
+    forgotten: BTreeSet<NodeId>,
     /// Nodes that nothing reaches.
     cut: BTreeSet<NodeId>,
     released_before: BTreeSet<(ChunkIdx, ReplicaRef)>,
@@ -290,6 +340,8 @@ impl World {
             now: 1,
             seq: 0,
             queue: BTreeMap::new(),
+            relay_rng: Rng::new(rng.clone().next_u64() ^ 0x5E1A_7000),
+            forger: None,
             rng,
             bugs,
             meta,
@@ -307,6 +359,10 @@ impl World {
             min_isr,
             spare,
             unanswered: |_| false,
+            answer_lost: |_| false,
+            call_loss: 3,
+            committed: BTreeMap::new(),
+            forgotten: BTreeSet::new(),
             cut: BTreeSet::new(),
             released_before: BTreeSet::new(),
             no_source: BTreeMap::new(),
@@ -532,12 +588,31 @@ impl World {
 
     /// Carries out what the target asks for, then advances a replacement: the engine's `drain`.
     fn drain(&mut self, id: u64) {
+        let mut adopted = false;
         while let Some(rt) = self.targets.get_mut(&id) {
             let out = rt.sm.take_output();
             let mut events = rt.sm.take_events();
             let all = events.len();
             events.retain(|e| !matches!(e, target::Event::ResyncSummary(_)));
             self.summaries += all - events.len();
+            // Before any output: the changes among them are named after the record adopted.
+            for e in &events {
+                let target::Event::Adopted { chunk, record, .. } = e else {
+                    continue;
+                };
+                adopted = true;
+                self.report.adopted += 1;
+                rt.members.adopt(*chunk, record);
+                let ChunkRecord { isr_ver, .. } = *record;
+                let key = (*chunk, isr_ver, record.replicas.clone(), record.isr.clone());
+                // Made at a later epoch, by a target that deposed this one.
+                if self.committed.get(&key).is_none_or(|&at| at < rt.epoch) {
+                    self.failure.get_or_insert(format!(
+                        "adopted a record never committed: chunk {chunk} version {isr_ver} at epoch {}",
+                        rt.epoch
+                    ));
+                }
+            }
             if let Some(steps) = &mut self.steps {
                 steps.push(super::step_hash(&(self.now, id, &out, &events), &mut rt.sm));
             }
@@ -555,6 +630,11 @@ impl World {
             for o in out {
                 self.output(id, o);
             }
+        }
+        if adopted {
+            // As after any view: the roles changed.
+            self.renew_sessions(id, BTreeSet::new());
+            return;
         }
         let Some(rt) = self.targets.get_mut(&id) else {
             return;
@@ -652,6 +732,7 @@ impl World {
                         if changes.is_empty() {
                             return;
                         }
+                        rt.sm.proposed(req, rt.members.proposals(epoch, &changes));
                         Call::Change { req, changes }
                     }
                     _ => {
@@ -760,7 +841,7 @@ impl World {
     // --- The metadata service ---
 
     fn serve(&mut self, target: u64, epoch: Epoch, call: Call) {
-        if (self.unanswered)(&call) || self.chaos && self.rng.pct(3) {
+        if (self.unanswered)(&call) || self.chaos && self.rng.pct(self.call_loss) {
             let req = match call {
                 // The target's own timeout covers its requests.
                 Call::Get { .. } | Call::Nodes | Call::Change { .. } => return,
@@ -770,6 +851,7 @@ impl World {
             self.at(TIMING.meta_timeout, Ev::Answered { target, answer });
             return;
         }
+        let lost = (self.answer_lost)(&call);
         let before: Vec<_> = self.chunks().to_vec();
         let (req, named, changed) = match &call {
             Call::Nodes => {
@@ -780,7 +862,7 @@ impl World {
             }
             Call::Get { req } => (Some(*req), (0..CHUNKS).collect(), None),
             Call::Change { req, changes } => {
-                let ok = self.meta.change_isr(VOL, epoch, changes);
+                let ok = self.commit(epoch, changes);
                 (
                     Some(*req),
                     changes.iter().map(|c| c.chunk).collect(),
@@ -788,7 +870,7 @@ impl World {
                 )
             }
             Call::Drop(changes) => {
-                let ok = self.meta.change_isr(VOL, epoch, changes);
+                let ok = self.commit(epoch, changes);
                 // The engine reads the rows of an applied change only.
                 let chunks = changes.iter().map(|c| c.chunk).filter(|_| ok).collect();
                 (None, chunks, ok.then_some(changes))
@@ -807,6 +889,10 @@ impl World {
         for (c, old) in before.iter().enumerate() {
             let new = &self.meta.volume(VOL).expect("volume").chunks[c];
             for r in all(&new.released).difference(&all(&old.released)) {
+                if self.forgotten.contains(&r.node) {
+                    let why = format!("forgotten {r:?} has to delete chunk {c}");
+                    self.failure.get_or_insert(why);
+                }
                 self.released_before.insert((c as ChunkIdx, *r));
                 match old.replacement {
                     true => self.report.replaced += 1,
@@ -830,7 +916,7 @@ impl World {
         let delay = self.delay();
         let ev = Ev::Answered { target, answer };
         // An answer lost on the way leaves the caller not knowing.
-        if self.chaos && self.rng.pct(3) {
+        if lost || self.chaos && self.rng.pct(self.call_loss) {
             let answer = match req {
                 Some(_) => return,
                 None => Answer::Failed { req },
@@ -839,6 +925,18 @@ impl World {
         } else {
             self.at(delay, ev);
         }
+    }
+
+    /// Applies ISR changes, and remembers the records they made.
+    fn commit(&mut self, epoch: Epoch, changes: &[Change]) -> bool {
+        let ok = self.meta.change_isr(VOL, epoch, changes);
+        for change in changes.iter().filter(|_| ok) {
+            let c = &self.chunks()[change.chunk as usize];
+            let (replicas, isr) = (all(&c.replica_refs), all(&c.isr_refs));
+            let key = (change.chunk, c.isr_ver, replicas, isr);
+            self.committed.insert(key, epoch);
+        }
+        ok
     }
 
     // --- Replicas ---
@@ -853,14 +951,150 @@ impl World {
         if self.broken.contains(&(target, to, msg.session)) {
             return;
         }
+        if let Some((chunk, record)) = self.forge(target, to, &msg) {
+            self.report.forged += 1;
+            self.answer_not_held(target, to, (msg.epoch, msg.session, msg.req), chunk, record);
+            return;
+        }
+        let mut lacks = None;
         let reply = match expected {
             Some(expected) => self.bootstrap(to, expected, &msg),
-            None => self.nodes[to as usize].replica.handle(&msg),
+            None => (self.nodes[to as usize].replica).handle_observed(&msg, |action| {
+                if let Action::NotHeld { chunk } = action {
+                    lacks = Some(*chunk);
+                }
+            }),
         };
         if let Some(msg) = reply {
             let from = to;
             self.deliver_in_order(target, to, false, Ev::FromReplica { target, from, msg });
         }
+        if let Some(chunk) = lacks {
+            let lookup = Lookup {
+                target,
+                node: to,
+                inc: self.nodes[to as usize].inc,
+                epoch: msg.epoch,
+                session: msg.session,
+                req: msg.req,
+                chunk,
+            };
+            let delay = self.relay_delay();
+            self.at(delay, Ev::LookupHeader(lookup));
+        }
+    }
+
+    /// One step of a lookup in ten is slow enough for the request to time out, or for a change to
+    /// commit between two of them.
+    fn relay_delay(&mut self) -> Time {
+        if self.relay_rng.pct(10) {
+            self.relay_rng.range(50 * MS, 600 * MS)
+        } else {
+            self.relay_rng.range(50, 2 * MS)
+        }
+    }
+
+    fn looked_up(&mut self, l: Lookup, record: ChunkRecord) {
+        let n = &self.nodes[l.node as usize];
+        if n.inc == l.inc
+            && n.replica.core.not_held(VOL, l.epoch, l.session, l.chunk)
+            && !record.replicas.contains(&n.me(l.node))
+        {
+            self.report.not_held += 1;
+            let of = (l.epoch, l.session, l.req);
+            self.answer_not_held(l.target, l.node, of, l.chunk, record);
+        }
+    }
+
+    fn answer_not_held(
+        &mut self,
+        target: u64,
+        from: NodeId,
+        (epoch, session, req): (Epoch, u64, u64),
+        chunk: ChunkIdx,
+        record: ChunkRecord,
+    ) {
+        let msg = FromReplica {
+            vol: VOL,
+            epoch,
+            session,
+            req,
+            body: Response::NotHeld {
+                chunk,
+                sender: self.nodes[from as usize].me(from),
+                record: Some(record),
+            },
+        };
+        self.deliver_in_order(target, from, false, Ev::FromReplica { target, from, msg });
+    }
+
+    /// What the forging node answers this request with, if it forges: a record that no change
+    /// made, or that its target may not take from it. Never one that the target must adopt.
+    fn forge(
+        &mut self,
+        target: u64,
+        to: NodeId,
+        msg: &ToReplica<Data>,
+    ) -> Option<(ChunkIdx, ChunkRecord)> {
+        let forger = self.forger.as_mut().filter(|f| f.node == to)?;
+        let chunk = match msg.body {
+            Request::Hello { .. } | Request::Heartbeat => return None,
+            Request::Write { chunk, .. }
+            | Request::Read { chunk, .. }
+            | Request::BeginResync { chunk }
+            | Request::Settle { chunk, .. }
+            | Request::Copy { chunk, .. }
+            | Request::Digest { chunk, .. }
+            | Request::Mapped { chunk, .. }
+            | Request::Discard { chunk, .. } => chunk,
+        };
+        let rt = self.targets.get(&target)?;
+        if !forger.rng.pct(forger.pct) {
+            return None;
+        }
+        let me = self.nodes[to as usize].me(to);
+        let (open, closed) = rt.sm.known_proposals(chunk);
+        let only_me =
+            |p: &&Proposal| p.drops.contains(&me) && p.leaves.iter().all(|member| *member == me);
+        let row = &rt.members.rows()[chunk as usize];
+        let mut left = all(&row.replicas);
+        left.remove(&me);
+        let isr = left
+            .iter()
+            .copied()
+            .filter(|_| forger.rng.pct(50))
+            .collect();
+        let mut kinds = vec![vec![ChunkRecord {
+            epoch: rt.epoch,
+            isr_ver: row.version + 1,
+            replicas: left,
+            isr,
+        }]];
+        let later = forger.rng.pct(50);
+        let other_epoch = |p: &Proposal| ChunkRecord {
+            epoch: if later { rt.epoch + 1 } else { rt.epoch - 1 },
+            ..p.record.clone()
+        };
+        kinds.push(open.iter().filter(only_me).map(other_epoch).collect());
+        kinds.push(
+            closed
+                .iter()
+                .filter(only_me)
+                .map(|p| p.record.clone())
+                .collect(),
+        );
+        kinds.push(
+            open.iter()
+                .filter(|p| !only_me(p))
+                .map(|p| p.record.clone())
+                .collect(),
+        );
+        kinds.retain(|records| !records.is_empty());
+        let kind = forger.rng.range(0, kinds.len() as u64 - 1) as usize;
+        let i = forger.rng.range(0, kinds[kind].len() as u64 - 1) as usize;
+        let record = kinds[kind].swap_remove(i);
+        let honest = open.iter().filter(only_me).any(|p| p.record == record);
+        (!honest).then_some((chunk, record))
     }
 
     /// Opens an identity session: every step is durable or answered at once here; the identity
@@ -1150,15 +1384,7 @@ impl World {
                     self.lose(node);
                 }
             }
-            20..30 => {
-                let n = &mut self.nodes[node as usize];
-                n.inc += 1;
-                n.sweeping = false;
-                n.replica.restart();
-                n.boot = Bootstrap::new(n.store, n.generation);
-                n.boot.bugs = self.bugs.replica;
-                self.end_targets(|rt| rt.node == node);
-            }
+            20..30 => self.restart(node),
             30..55 => {
                 let ids: Vec<u64> = self.targets.keys().copied().collect();
                 if !ids.is_empty() {
@@ -1170,7 +1396,15 @@ impl World {
             _ => {
                 let chunk = self.rng.range(0, u64::from(CHUNKS) - 1) as ChunkIdx;
                 let from = self.chunks()[chunk as usize].replica_refs.clone();
-                let from = self.rng.pick(&from);
+                let mut from = self.rng.pick(&from);
+                // A forging node matters most while it is moved away.
+                let forged = self.forger.as_ref().map(|f| f.node);
+                let forged = forged.map(|n| self.nodes[n as usize].me(n));
+                if let Some(me) =
+                    forged.filter(|me| self.chunks()[chunk as usize].replica_refs.contains(me))
+                {
+                    from = me;
+                }
                 // Often back to a node that released its copy.
                 let back = (self.released_before.iter())
                     .filter(|(c, r)| *c == chunk && self.current(*r))
@@ -1182,6 +1416,21 @@ impl World {
                 let _ = self.meta.begin_move(VOL, chunk, from, to, operation);
             }
         }
+    }
+
+    fn restart(&mut self, node: NodeId) {
+        let n = &mut self.nodes[node as usize];
+        n.inc += 1;
+        n.sweeping = false;
+        n.replica.restart();
+        if n.held.is_empty() {
+            // The store keeps a volume's fence with its chunks.
+            n.replica.core.remove_volume(VOL);
+            n.replica.core.set_chunk_blocks(VOL, BLOCKS);
+        }
+        n.boot = Bootstrap::new(n.store, n.generation);
+        n.boot.bugs = self.bugs.replica;
+        self.end_targets(|rt| rt.node == node);
     }
 
     /// The connection of the current session breaks: what is under way on it is lost, and the
@@ -1251,6 +1500,23 @@ impl World {
                     self.drain(target);
                 }
             }
+            Ev::LookupHeader(lookup) => {
+                let epoch = self.meta.volume(VOL).expect("volume").epoch;
+                let delay = self.relay_delay();
+                self.at(delay, Ev::LookupChunk { lookup, epoch });
+            }
+            Ev::LookupChunk { lookup, epoch } => {
+                let c = &self.chunks()[lookup.chunk as usize];
+                let record = ChunkRecord {
+                    epoch,
+                    isr_ver: c.isr_ver,
+                    replicas: all(&c.replica_refs),
+                    isr: all(&c.isr_refs),
+                };
+                let delay = self.relay_delay();
+                self.at(delay, Ev::LookedUp { lookup, record });
+            }
+            Ev::LookedUp { lookup, record } => self.looked_up(lookup, record),
             Ev::Client => self.client(),
             Ev::Fault => self.fault(),
             Ev::Controller => self.controller(),
@@ -1302,6 +1568,9 @@ impl World {
                 return bad("still releases a copy");
             }
             for (n, node) in self.nodes.iter().enumerate() {
+                if self.forgotten.contains(&(n as NodeId)) {
+                    continue;
+                }
                 let named = c.replica_refs.contains(&node.me(n as NodeId));
                 if node.held.contains(&chunk) != named {
                     return bad(&format!("is held by node {n} or not, unlike its record,"));
@@ -1347,6 +1616,7 @@ impl World {
             self.run_until(CHAOS)?;
         }
         self.chaos = false;
+        self.forger = None;
         self.run_until(CHAOS + SETTLE)?;
         let stuck = self.stuck();
         self.report.stuck = stuck.len() as u32;
@@ -1396,6 +1666,16 @@ fn roles(members: &Membership, sm: &Target<Data>, node: NodeId) -> BTreeMap<Chun
 
 pub fn run_seed(seed: u64, bugs: Bugs) -> Result<Report, String> {
     World::new(seed, bugs).run()
+}
+
+/// A random run with a forging node, whose target often hears nothing from the service.
+pub fn run_forged(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::new(seed, bugs);
+    let mut rng = Rng::new(seed ^ 0xF0_26E5);
+    let node = rng.range(0, w.nodes.len() as u64 - 1) as NodeId;
+    w.forger = Some(Forger { node, pct: 10, rng });
+    w.call_loss = 30;
+    w.run()
 }
 
 /// Scripted runs: orders of events that a random run seldom has. Each settles and is checked as
@@ -1463,7 +1743,7 @@ impl World {
             operation: None,
         };
         let epoch = self.meta.volume(VOL).expect("volume").epoch;
-        if !self.meta.change_isr(VOL, epoch, &[change]) {
+        if !self.commit(epoch, &[change]) {
             return Err("the shrink was refused".into());
         }
         Ok(())
@@ -1729,6 +2009,119 @@ pub fn late_confirmation(seed: u64, bugs: Bugs) -> Result<Report, String> {
     w.run()
 }
 
+/// Whether the call asks to drop `HOLDER`'s replica of a chunk.
+fn drops_holder(call: &Call) -> bool {
+    match call {
+        Call::Change { changes, .. } => changes.iter().any(|c| {
+            (c.replicas.as_ref()).is_some_and(|left| left.iter().all(|r| r.node != HOLDER))
+        }),
+        _ => false,
+    }
+}
+
+/// A move's drop commits and its answer is lost, with everything the service says to the target
+/// after it. The source deletes its copy while the chunk is idle, and may restart. The next write
+/// learns of the drop from the source, and goes on (docs/issues/13, S17, S18).
+fn cut_off_proposer(seed: u64, bugs: Bugs, restart: bool) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    let id = *w.targets.keys().next_back().expect("a target");
+    w.answer_lost = drops_holder;
+    w.moves(HOLDER, SPARE)?;
+    w.unanswered = |_| true;
+    w.wait("the sweep", |w| !w.nodes[HOLDER as usize].held.contains(&0))?;
+    if restart {
+        w.restart(HOLDER);
+    }
+    // Chunk 1 is on the source too, and stays there.
+    let first = w.history.len();
+    for chunk in [0, 1] {
+        w.submit(id, chunk, Extent::new(0, BLOCKS), true);
+    }
+    w.run_until(w.now + 3 * SEC)?;
+    if !w.targets.contains_key(&id) || w.history[first..].iter().any(|h| h.ret.is_none()) {
+        return Err("the next write did not go on".into());
+    }
+    if w.report.adopted != 1 {
+        return Err(format!("{} records adopted, not one", w.report.adopted));
+    }
+    w.unanswered = |_| false;
+    w.answer_lost = |_| false;
+    w.run()
+}
+
+pub fn cut_off_proposer_learns_its_drop(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    cut_off_proposer(seed, bugs, false)
+}
+
+pub fn and_after_the_source_restarts(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    cut_off_proposer(seed, bugs, true)
+}
+
+/// The source of a move forges its answers while the service does not hear of its drop, and
+/// `also`, another member, fails.
+fn forged_during_a_drop(seed: u64, bugs: Bugs, also: NodeId) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    w.unanswered = drops_holder;
+    let (from, to) = (
+        w.nodes[HOLDER as usize].me(HOLDER),
+        w.nodes[SPARE as usize].me(SPARE),
+    );
+    let operation = w.operation();
+    (w.meta.begin_move(VOL, 0, from, to, operation)).map_err(|e| format!("move: {e}"))?;
+    let asked = |ev: &Ev| matches!(ev, Ev::Call { call, .. } if drops_holder(call));
+    w.wait("the drop's request", |w| w.queue.values().any(asked))?;
+    w.unanswered = |call| matches!(call, Call::Change { .. });
+    w.forger = Some(Forger {
+        node: HOLDER,
+        pct: 100,
+        rng: Rng::new(seed),
+    });
+    w.cut.insert(also);
+    w.break_links(also);
+    let id = *w.targets.keys().next_back().expect("a target");
+    w.submit(id, 0, Extent::new(0, BLOCKS), true);
+    w.run_until(w.now + 3 * SEC)?;
+    w.forger = None;
+    w.cut.clear();
+    w.unanswered = |_| false;
+    w.run()
+}
+
+/// The next request drops the source and leaves out a second member.
+pub fn forged_beside_another_failure(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    forged_during_a_drop(seed, bugs, 2)
+}
+
+/// The move's destination fails: the target gives the drop up.
+pub fn forged_after_a_drop_given_up(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    forged_during_a_drop(seed, bugs, SPARE)
+}
+
+/// A node is gone for good, with a copy to delete and a replica, and is forgotten. Its replica
+/// moves away and leaves nothing for it to delete, and no chunk goes back to it (S19).
+pub fn forgotten_node(seed: u64, bugs: Bugs) -> Result<Report, String> {
+    let mut w = World::scripted(seed, bugs)?;
+    // It sweeps no more.
+    w.nodes[HOLDER as usize].sweeping = true;
+    w.moves(HOLDER, SPARE)?;
+    w.cut.insert(HOLDER);
+    w.break_links(HOLDER);
+    let me = w.nodes[HOLDER as usize].me(HOLDER);
+    if w.meta.forget(HOLDER) != 1 || !w.chunks()[0].released.is_empty() {
+        return Err("the release stays".into());
+    }
+    w.forgotten.insert(HOLDER);
+    let operation = w.operation();
+    let to = w.nodes[0].me(0);
+    (w.meta.begin_move(VOL, 1, me, to, operation)).map_err(|e| format!("move: {e}"))?;
+    w.wait("the move", |w| !w.chunks()[1].replica_refs.contains(&me))?;
+    let operation = w.operation();
+    if w.meta.begin_move(VOL, 1, to, me, operation).is_ok() {
+        return Err("a chunk moves to a forgotten node".into());
+    }
+    w.run()
+}
+
 /// The only store with a chunk's current data is lost. Nothing can restore that chunk, and the
 /// node's others are replaced all the same.
 pub fn sole_source_lost(seed: u64, bugs: Bugs) -> Result<Report, String> {
@@ -1742,7 +2135,7 @@ pub fn sole_source_lost(seed: u64, bugs: Bugs) -> Result<Report, String> {
         operation: None,
     };
     let epoch = w.meta.volume(VOL).expect("volume").epoch;
-    if !w.meta.change_isr(VOL, epoch, &[alone]) {
+    if !w.commit(epoch, &[alone]) {
         return Err("the shrink was refused".into());
     }
     w.lose(HOLDER);
@@ -1825,7 +2218,7 @@ mod tests {
     use super::*;
 
     type Run = fn(u64, Bugs) -> Result<Report, String>;
-    const SCRIPTED: [Run; 15] = [
+    const SCRIPTED: [Run; 20] = [
         first_copies_missing,
         failure_beside_missing_copies,
         loss_beside_an_unreachable_member,
@@ -1841,6 +2234,11 @@ mod tests {
         first_refused,
         takeover_after_loss,
         lost_joiner_of_a_moving_chunk,
+        cut_off_proposer_learns_its_drop,
+        and_after_the_source_restarts,
+        forged_beside_another_failure,
+        forged_after_a_drop_given_up,
+        forgotten_node,
     ];
 
     #[test]
@@ -1892,6 +2290,34 @@ mod tests {
             assert_eq!(on.len(), off.len(), "seed {seed}");
         }
         assert!(summaries > 0, "no resync was observed");
+    }
+
+    fn forged_seeds(seeds: std::ops::Range<u64>) -> Report {
+        let mut total = Report::default();
+        for seed in seeds {
+            let r =
+                run_forged(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            total.not_held += r.not_held;
+            total.adopted += r.adopted;
+            total.forged += r.forged;
+        }
+        total
+    }
+
+    #[test]
+    fn a_forging_node_gets_nothing_adopted() {
+        let total = forged_seeds(0..100);
+        assert!(
+            total.forged > 1000 && total.not_held > 0 && total.adopted > 0,
+            "{total:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by `make sim`"]
+    fn many_forged_seeds() {
+        let total = forged_seeds(100..4_000);
+        assert!(total.not_held > 100 && total.adopted > 100, "{total:?}");
     }
 
     /// The wide run of `make sim`, in parts that run at the same time.
@@ -1954,13 +2380,13 @@ mod tests {
             "full_range_before_join";
         catches_rejoin_names_replicas: members.rejoin_names_replicas, rejoin_before_drop,
             "still moves";
-        catches_hello_names_lost_copies: members.hello_names_lost_copies, crossed_replacements,
-            "the first copies";
+        catches_hello_names_lost_copies: members.hello_names_lost_copies,
+            loss_beside_an_unreachable_member, "the only copy left the ISR";
         catches_transfer_old_ack_lease: target.transfer_old_ack_lease, run_seed,
             "ack_lease_ref_isolation";
         catches_refused_first: members.refused_first, first_refused, "lacks replicas";
-        catches_new_store_stands_for_lost: target.new_store_stands_for_lost, takeover_after_loss,
-            "took the place";
+        catches_new_store_stands_for_lost: target.new_store_stands_for_lost,
+            lost_joiner_of_a_moving_chunk, "still moves";
         catches_change_with_copies_pending: target.admit_pending_io, failure_beside_missing_copies,
             "the shrink of chunk 2";
         catches_keep_takeover_removals: target.keep_takeover_removals,
@@ -1982,6 +2408,29 @@ mod tests {
         catches_delete_by_old_listing: delete_by_old_listing, late_listing, "in use";
         catches_confirm_without_revision: meta.confirm_without_revision, late_confirmation,
             "unlike its record";
+        catches_refuse_unassigned: meta.refuse_unassigned, and_after_the_source_restarts,
+            "did not go on";
+        catches_move_while_released: meta.move_while_released, run_seed, "in use";
+        catches_forget_without_mark: meta.forget_without_mark, forgotten_node, "forgotten";
+        catches_not_held_any_epoch: target.not_held_any_epoch, forged_beside_another_failure,
+            "never committed";
+        catches_not_held_any_next_version: target.not_held_any_next_version, run_forged,
+            "never committed";
+        catches_not_held_keep_closed: target.not_held_keep_closed, forged_after_a_drop_given_up,
+            "never committed";
+        catches_not_held_any_sender: target.not_held_any_sender, run_forged, "never committed";
+        catches_not_held_other_leavers: target.not_held_other_leavers,
+            forged_beside_another_failure,
+            "never committed";
+    }
+
+    /// A new store has no row for a chunk that names the lost one, and is withheld too.
+    #[test]
+    fn catches_fence_without_a_row() {
+        let mut bugs = Bugs::default();
+        bugs.target.fence_without_a_row = true;
+        bugs.target.new_store_stands_for_lost = true;
+        caught(bugs, takeover_after_loss, "took the place");
     }
 
     #[test]

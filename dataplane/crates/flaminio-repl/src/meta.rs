@@ -533,6 +533,8 @@ pub struct IdentityMetadata {
     grants: BTreeMap<[u8; 32], GrantRecord>,
     next_grant: u64,
     revision: u64,
+    /// Nodes gone for good. Never shrinks.
+    forgotten: BTreeSet<NodeId>,
     #[cfg(test)]
     pub bugs: IdentityBugs,
 }
@@ -553,6 +555,12 @@ pub struct IdentityBugs {
     pub placed_destination_rejoins: bool,
     /// Apply an ISR change while initial copies are still pending.
     pub change_while_pending: bool,
+    /// Refuse a whole grant for one chunk that the store is not assigned.
+    pub refuse_unassigned: bool,
+    /// Move a chunk to a store that still has to delete its copy, or past the bound on releases.
+    pub move_while_released: bool,
+    /// Forget a node's releases without marking the node forgotten.
+    pub forget_without_mark: bool,
 }
 
 impl IdentityMetadata {
@@ -563,6 +571,9 @@ impl IdentityMetadata {
     ) -> Result<StoreGeneration, &'static str> {
         if uuid == [0; 16] {
             return Err("uuid");
+        }
+        if self.forgotten.contains(&node) {
+            return Err("forgotten");
         }
         let entry = self.lifetimes.entry(node).or_insert(StoreLifetime {
             generation: 0,
@@ -689,6 +700,7 @@ impl IdentityMetadata {
         let v = self.volumes.get(&vol).ok_or("volume")?;
         let c = v.chunks.get(chunk as usize).ok_or("chunk")?;
         let pending = c.initial_pending.contains(&r);
+        let mut pending_initial_count = c.initial_pending.len() as u32;
         let placed = c.replica_refs.contains(&r);
         let in_isr = c.isr_refs.contains(&r);
         #[cfg(test)]
@@ -721,7 +733,13 @@ impl IdentityMetadata {
                 c.move_operation,
             )
         } else {
-            return Err("unassigned");
+            #[cfg(test)]
+            if self.bugs.refuse_unassigned {
+                return Err("unassigned");
+            }
+            // The grant's other chunks still open: only this one gives the store nothing.
+            pending_initial_count = 0;
+            (Role::NotHeld, [0; 16])
         };
         Ok(SessionAssignment {
             chunk,
@@ -731,7 +749,7 @@ impl IdentityMetadata {
             chunk_version: c.isr_ver,
             snapshot_generation: 0,
             root_set_digest: [0; 32],
-            pending_initial_count: c.initial_pending.len() as u32,
+            pending_initial_count,
         })
     }
 
@@ -915,7 +933,7 @@ impl IdentityMetadata {
             if let Some(refs) = &change.replicas {
                 if let Some(from) = c.moving_from.filter(|from| !refs.contains(from)) {
                     c.end_move();
-                    if !c.released.contains(&from) {
+                    if !c.released.contains(&from) && !self.forgotten.contains(&from.node) {
                         c.released.push(from);
                     }
                 }
@@ -946,13 +964,43 @@ impl IdentityMetadata {
         let Some(c) = v.chunks.get_mut(chunk as usize) else {
             return false;
         };
-        if (c.revision != revision && !any_revision) || !c.released.contains(&store) {
+        if self.forgotten.contains(&store.node)
+            || (c.revision != revision && !any_revision)
+            || !c.released.contains(&store)
+        {
             return false;
         }
         c.released.retain(|r| *r != store);
         c.revision += 1;
         v.replica_gate = v.replica_gate.saturating_add(1);
         true
+    }
+
+    /// Forgets a node gone for good (docs/issues/13, S19): marks it first, so that no move or
+    /// replacement goes to it and no drop releases it again, then takes its stores out of every
+    /// release. Returns how many it took out.
+    pub fn forget(&mut self, node: NodeId) -> usize {
+        #[cfg(test)]
+        let mark = !self.bugs.forget_without_mark;
+        #[cfg(not(test))]
+        let mark = true;
+        if mark {
+            self.forgotten.insert(node);
+        }
+        let mut taken = 0;
+        for v in self.volumes.values_mut() {
+            for c in &mut v.chunks {
+                let before = c.released.len();
+                c.released.retain(|r| r.node != node);
+                if c.released.len() < before {
+                    taken += before - c.released.len();
+                    c.revision += 1;
+                    v.replica_gate = v.replica_gate.saturating_add(1);
+                }
+            }
+        }
+        self.revision = self.revision.saturating_add(1);
+        taken
     }
 
     pub fn replace_store(&mut self, req: ReplaceRequest) -> Result<(), &'static str> {
@@ -972,6 +1020,9 @@ impl IdentityMetadata {
         let v = self.volumes.get(&vol).ok_or("volume")?;
         if v.snapshot_profile || v.root_profile {
             return Err("unsupported_profile");
+        }
+        if self.forgotten.contains(&new.node) {
+            return Err("forgotten");
         }
         let life = self.lifetimes.get(&new.node).ok_or("lifetime")?;
         if life.last_uuid != Some(new.store) || life.generation != expected_generation {
@@ -1024,13 +1075,19 @@ impl IdentityMetadata {
         to: ReplicaRef,
         operation: OperationId,
     ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        let ignore_releases = self.bugs.move_while_released;
+        #[cfg(not(test))]
+        let ignore_releases = false;
+        if self.forgotten.contains(&to.node) {
+            return Err("forgotten");
+        }
         let v = self.volumes.get_mut(&vol).ok_or("volume")?;
         let c = v.chunks.get_mut(chunk as usize).ok_or("chunk")?;
         if !c.replica_refs.contains(&from)
             || c.replica_refs.iter().any(|r| r.node == to.node)
             || c.moving_to.is_some()
-            || c.released.contains(&to)
-            || c.released.len() >= MAX_RELEASED
+            || !ignore_releases && (c.released.contains(&to) || c.released.len() >= MAX_RELEASED)
         {
             return Err("move");
         }

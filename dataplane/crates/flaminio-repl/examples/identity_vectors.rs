@@ -1,8 +1,8 @@
 //! Test vectors for the membership of a chunk by exact store (docs/issues/90).
 //!
 //! Drives [`IdentityMetadata`], which the simulator runs the data plane against, through random
-//! attach transitions, ISR changes, moves, replacements, store losses and confirmed releases, valid and not, and
-//! prints one JSON object per line: the request, whether it was applied, and the chunk after it,
+//! attach transitions, ISR changes, moves, replacements, store losses, confirmed releases and
+//! forgotten nodes, valid and not, and prints one JSON object per line: the request, whether it was applied, and the chunk after it,
 //! with the role each store is granted on it. The Go metadata service replays them
 //! (`meta/service`). A store is `n<node>/<number>`.
 //!
@@ -45,6 +45,7 @@ fn role(m: &IdentityMetadata, r: ReplicaRef) -> &'static str {
         Ok(Role::MoveDest) => "MOVE_DEST",
         Ok(Role::ReplacementDest) => "REPLACEMENT_DEST",
         Ok(Role::Rejoin) => "REJOIN",
+        Ok(Role::NotHeld) => "NOT_HELD",
         Ok(other) => panic!("role {other:?}"),
         Err(_) => "",
     }
@@ -121,9 +122,25 @@ fn main() {
             after(&m)
         )
         .unwrap();
+        let mut forgotten = Vec::new();
         let mut operation = 0u8;
-        for _ in 0..r.range(15, 70) {
+        for step in 0..r.range(15, 70) {
             let c = m.volume(VOL).unwrap().chunks[0].clone();
+            // One run in four forgets a node, once: one that has a copy to delete, if there is any
+            // for a while.
+            let forgets = seed % 4 == 0 && forgotten.is_empty();
+            if forgets && (step >= 10 && !c.released.is_empty() || step == 40) {
+                let node = c.released.first().map_or(0, |r| r.node);
+                let took = m.forget(node) > 0;
+                writeln!(
+                    out,
+                    "{{\"op\":\"forget\",\"node\":\"n{node}\",\"applied\":{took},\"after\":{}}}",
+                    after(&m)
+                )
+                .unwrap();
+                forgotten.push(node);
+                continue;
+            }
             let any = |r: &mut Rng, stores: &[u8]| {
                 let node = r.range(0, u64::from(n) - 1) as NodeId;
                 store(node, r.range(1, u64::from(stores[node as usize])) as u8)
@@ -138,6 +155,10 @@ fn main() {
                 }
                 0..7 => {
                     let node = r.range(0, u64::from(n) - 1) as NodeId;
+                    if forgotten.contains(&node) {
+                        // It registers no store any more.
+                        continue;
+                    }
                     stores[node as usize] += 1;
                     let new = current(node, &stores);
                     m.register_store(node, new.store).unwrap();

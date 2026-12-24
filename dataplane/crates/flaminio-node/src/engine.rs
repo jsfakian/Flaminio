@@ -4403,6 +4403,8 @@ impl<D: BlockDevice> Engine<D> {
                 Event::ResyncSummary(s) => {
                     (self.log)(&resync_summary_line(volume, name(s.node), &s));
                 }
+                // Only a change given to `Target::proposed` is adopted.
+                Event::Adopted { .. } => {}
             }
         }
         let generation = rt.generation;

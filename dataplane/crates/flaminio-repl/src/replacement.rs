@@ -10,7 +10,10 @@
 use std::collections::BTreeSet;
 
 use crate::meta::{ChunkMeta, IsrChange, MAX_CHANGES_PER_REQUEST, MAX_RELEASED};
-use crate::types::{ChunkIdx, NodeId, OperationId, ReplicaRef, Role, StoreGeneration, StoreId};
+use crate::msg::ChunkRecord;
+use crate::types::{
+    ChunkIdx, Epoch, NodeId, OperationId, ReplicaRef, Role, StoreGeneration, StoreId,
+};
 
 /// A requested move of a chunk's replica: to another node, or (`replacement`) to the store that
 /// took the place of a lost one on the same node.
@@ -99,6 +102,18 @@ pub struct Change {
     pub replicas: Option<Vec<ReplicaRef>>,
     /// The move under way, if any: the change is refused once it is another one.
     pub operation: Option<OperationId>,
+}
+
+/// A named change as it was sent to the metadata service, for [`crate::target::Target::proposed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub chunk: ChunkIdx,
+    /// The chunk's record once the change is applied.
+    pub record: ChunkRecord,
+    /// The replicas that the change drops.
+    pub drops: BTreeSet<ReplicaRef>,
+    /// The ISR members that it leaves out.
+    pub leaves: BTreeSet<ReplicaRef>,
 }
 
 /// The metadata request that advances a replacement.
@@ -301,6 +316,46 @@ impl Membership {
             replicas,
             operation: row.moving.map(|m| m.operation),
         })
+    }
+
+    /// What `changes`, named by [`Membership::name_changes`] and sent at `epoch`, would leave.
+    pub fn proposals(&self, epoch: Epoch, changes: &[Change]) -> Vec<Proposal> {
+        let set = |refs: &[ReplicaRef]| refs.iter().copied().collect::<BTreeSet<_>>();
+        let proposal = |c: &Change| {
+            let row = self.rows.get(c.chunk as usize)?;
+            let (replicas, isr) = (set(&row.replicas), set(&c.isr));
+            let after = c.replicas.as_deref().map_or_else(|| replicas.clone(), set);
+            Some(Proposal {
+                chunk: c.chunk,
+                drops: &replicas - &after,
+                leaves: &set(&row.isr) - &isr,
+                record: ChunkRecord {
+                    epoch,
+                    isr_ver: c.expected_ver + 1,
+                    replicas: after,
+                    isr,
+                },
+            })
+        };
+        changes.iter().filter_map(proposal).collect()
+    }
+
+    /// The target adopted a committed record that a replica answered with
+    /// ([`crate::target::Event::Adopted`]).
+    pub fn adopt(&mut self, chunk: ChunkIdx, record: &ChunkRecord) {
+        let Some(row) = self.rows.get_mut(chunk as usize) else {
+            return;
+        };
+        if record.isr_ver <= row.version {
+            return;
+        }
+        row.replicas = record.replicas.iter().copied().collect();
+        row.isr = record.isr.iter().copied().collect();
+        row.version = record.isr_ver;
+        if row.moving.is_some_and(|m| !row.replicas.contains(&m.from)) {
+            row.moving = None;
+            row.released += 1;
+        }
     }
 
     /// The metadata service did not apply the last request for these chunks. Leaves them out of

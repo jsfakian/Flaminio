@@ -3,6 +3,8 @@
 //! `P` is the payload: the data of an extent. The simulator uses one value per block; the data
 //! plane uses handles to buffers.
 
+use std::collections::BTreeSet;
+
 use crate::extent::Extent;
 use crate::types::{
     Block, BootstrapId, ChunkIdx, Epoch, LegacyIncarnation, Profile, ReplicaRef, Role, SessionRef,
@@ -88,7 +90,8 @@ pub struct FromReplica<P> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response<P> {
     /// The volume is fenced at the request's epoch. Lists, for every chunk of the volume this
-    /// node holds, the extents whose last write may not have completed.
+    /// node holds, the extents whose last write may not have completed. A chunk that the `Hello`
+    /// named and that has no row is not held there, and gets nothing from the reply.
     Fenced {
         uncertain: Vec<(ChunkIdx, Vec<Extent>)>,
     },
@@ -104,6 +107,27 @@ pub enum Response<P> {
     Stale {
         fenced: Epoch,
     },
+    /// This store does not hold the chunk of the request, and the chunk's record does not name it
+    /// (docs/issues/13, S17).
+    NotHeld {
+        chunk: ChunkIdx,
+        /// The store of the session that answered. The receiver fills it in from its session,
+        /// never from the message.
+        sender: ReplicaRef,
+        /// The record, as read from the metadata service. `None` if it names a node that the
+        /// target does not know: it is then none of its proposals.
+        record: Option<ChunkRecord>,
+    },
+}
+
+/// A chunk's record in the metadata service, as a replica read it or as a change would leave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkRecord {
+    /// The volume's epoch.
+    pub epoch: Epoch,
+    pub isr_ver: u64,
+    pub replicas: BTreeSet<ReplicaRef>,
+    pub isr: BTreeSet<ReplicaRef>,
 }
 
 /// One immutable grant row installed for a Hello session.

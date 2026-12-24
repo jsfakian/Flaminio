@@ -1397,7 +1397,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                 Action::CreateChunk { .. } => replies[i] = Some(Reply::Nothing),
                 Action::Reply(r) => replies[i] = Some(Reply::Send(response_frame(req, r))),
                 Action::Fence { .. } => unreachable!("Hello never reaches handle"),
-                Action::Drop => replies[i] = Some(Reply::Nothing),
+                Action::Drop | Action::NotHeld { .. } => replies[i] = Some(Reply::Nothing),
                 Action::Write { chunk, ext, .. } => {
                     let Frame::Write { version, data, .. } = f else {
                         unreachable!("a write action comes from a write")
@@ -1605,7 +1605,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                     .expect("staged")
                     .replies
                     .push(Some(Reply::Send(response_frame(req, r)))),
-                Action::Drop => self
+                Action::Drop | Action::NotHeld { .. } => self
                     .staged
                     .as_mut()
                     .expect("staged")
@@ -1830,7 +1830,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                 epoch: s.epoch,
             },
             Action::Reply(r) => Admit::Reply(Reply::Send(response_frame(req, r))),
-            Action::Drop => Admit::Reply(Reply::Nothing),
+            Action::Drop | Action::NotHeld { .. } => Admit::Reply(Reply::Nothing),
             other => Admit::Reply(Reply::Close(format!(
                 "unexpected action for a read: {other:?}"
             ))),
@@ -2124,6 +2124,7 @@ fn response_frame(req: u64, r: Response<()>) -> Frame {
         Response::Data(()) => unreachable!("reads are carried out by the service"),
         Response::Digests(_) => unreachable!("digests are carried out by the service"),
         Response::Mapped(_) => unreachable!("mappings are carried out by the service"),
+        Response::NotHeld { .. } => unreachable!("the core never replies it"),
     }
 }
 

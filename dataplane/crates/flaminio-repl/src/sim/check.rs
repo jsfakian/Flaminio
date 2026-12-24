@@ -516,18 +516,11 @@ fn covers(report: &[Extent], expected: Extent) -> bool {
     false
 }
 
-/// Validate an entire Hello answer independently of Target::valid_fenced. The required set
-/// is the one captured when the pending Hello was sent, even after placement changes.
-pub(super) fn valid_fenced<P>(
-    body: &Response<P>,
-    required: &[ChunkIdx],
-    chunks: u32,
-    blocks: Block,
-) -> bool {
+/// Validate an entire Hello answer independently of Target::valid_fenced.
+pub(super) fn valid_fenced<P>(body: &Response<P>, chunks: u32, blocks: Block) -> bool {
     let Response::Fenced { uncertain } = body else {
         return false;
     };
-    let mut required = required.iter().copied().peekable();
     let mut previous_chunk = None;
     let mut total = 0usize;
     if uncertain.len() > UNCERTAINTY_BUDGET as usize {
@@ -538,12 +531,6 @@ pub(super) fn valid_fenced<P>(
             return false;
         }
         previous_chunk = Some(*chunk);
-        if required.peek().is_some_and(|needed| *needed < *chunk) {
-            return false;
-        }
-        if required.peek() == Some(chunk) {
-            required.next();
-        }
         let Some(count) = total.checked_add(extents.len()) else {
             return false;
         };
@@ -562,13 +549,12 @@ pub(super) fn valid_fenced<P>(
             previous_end = end;
         }
     }
-    required.next().is_none()
-        && uncertain
-            .len()
-            .checked_add(total)
-            .and_then(|n| n.checked_mul(8))
-            .and_then(|n| n.checked_add(13))
-            .is_some_and(|body| body <= 1_048_704)
+    uncertain
+        .len()
+        .checked_add(total)
+        .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_add(13))
+        .is_some_and(|body| body <= 1_048_704)
 }
 
 pub(super) fn check_fenced_authority(

@@ -81,6 +81,8 @@ pub enum Role {
     MoveDest = 3,
     ReplacementDest = 4,
     Rejoin = 5,
+    /// The chunk's record does not name the store: the session gives it nothing there.
+    NotHeld = 6,
 }
 
 impl Role {
@@ -92,6 +94,7 @@ impl Role {
             3 => Self::MoveDest,
             4 => Self::ReplacementDest,
             5 => Self::Rejoin,
+            6 => Self::NotHeld,
             _ => return None,
         })
     }
