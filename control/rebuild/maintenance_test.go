@@ -1,6 +1,7 @@
 package rebuild_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -152,6 +153,33 @@ func TestRebuildAttachAnswers(t *testing.T) {
 		t.Fatalf("%v", v)
 	}
 	l.step(time.Hour)
+}
+
+// An attach refused for the volume's own records leaves the volume unavailable, and the later ones get
+// their target.
+func TestRebuildAttachOfADamagedVolume(t *testing.T) {
+	l := newLab(t, "a", "b", "c")
+	for _, v := range []string{"v", "w"} {
+		l.volume(v, 1, "a", "b")
+		l.moveTo(v, 0, "b", "c")
+	}
+	l.fail("b")
+	l.put(keys+"replica-gate/v", []byte("damaged"))
+	for range 2 {
+		l.asks = nil
+		rep, err := l.r.Step(t.Context())
+		if err != nil || !slices.Equal(rep.UnavailableVolumes, []string{"v"}) {
+			t.Fatalf("%v: %+v", err, rep)
+		}
+		if v := l.get("w"); !v.GetMaintenance() || v.GetTarget() != "a" {
+			t.Fatalf("asked %q: %v", l.asks, v)
+		}
+	}
+	// Any other error ends the step.
+	l.before = on(anyAttach, status.Error(codes.Unavailable, "etcd"))
+	if _, err := l.r.Step(t.Context()); status.Code(err) != codes.Unavailable {
+		t.Fatal(err)
+	}
 }
 
 // S17: two rebuilds with a takeover between them, at each moment: one maintenance epoch for one

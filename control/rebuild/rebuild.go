@@ -234,7 +234,11 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 	w.Count(left, now)
 	v.target = p.plan(w, v, now, r.Stall)
 	if v.target.State == relocate.Due {
-		if v.target, err = w.Ask(ctx, g, v.GetId(), v.target.Node, now); err != nil {
+		v.target, err = w.Ask(ctx, g, v.GetId(), v.target.Node, now)
+		switch {
+		case unreadable(err):
+			p.setUnavailable(v)
+		case err != nil:
 			return fmt.Errorf("maintenance attach of volume %s: %w", v.GetId(), err)
 		}
 	}
@@ -536,7 +540,12 @@ func (v *volume) settle(chunk int, o relocate.Outcome) (refused bool) {
 	case relocate.AtBound:
 		set(Releases, fmt.Sprintf("holding %d releases of chunk %d", len(v.GetChunks()[chunk].GetReleasedRefs()), chunk))
 	case relocate.Releasing:
-		set(Releases, "only nodes releasing it are left")
+		why := "only nodes releasing it are left"
+		if o.Refused {
+			why += "; refused: " + o.Why
+		}
+		set(Releases, why)
+		return o.Refused
 	case relocate.NoDestination:
 		set(NoDestination, o.Why)
 		return o.Refused

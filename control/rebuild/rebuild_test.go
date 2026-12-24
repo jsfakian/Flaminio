@@ -357,6 +357,24 @@ func TestRebuildEveryDestinationRefused(t *testing.T) {
 	l.step(0, "v/0 b>c")
 }
 
+// S11, S15: a chunk left with nodes that release it once the service refused another candidate backs
+// off as well, whichever chunk that candidate was refused for.
+func TestRebuildRefusedThenReleasing(t *testing.T) {
+	l := newLab(t, "a", "b", "c", "d")
+	l.volume("v", 2, "a", "b")
+	l.attach("v", "a")
+	for i := range 2 {
+		l.release("v", i, "d")
+	}
+	l.fail("b")
+	l.before = on(anyMove, status.Error(codes.ResourceExhausted, "node c has no room"))
+	want := "b releases v[0 1]: only nodes releasing it are left; refused: c: node c has no room"
+	l.wantBlocked(l.step(0, "v/0 b>c"), want)
+	l.wantBlocked(l.step(l.r.Backoff-1), want)
+	l.before = pass
+	l.wantBlocked(l.step(1, "v/0 b>c", "v/1 b>c"))
+}
+
 // Settled 8: another failed precondition concerns the volume: its chunk is blocked with the message,
 // and the destination stays.
 func TestRebuildVolumeRefused(t *testing.T) {

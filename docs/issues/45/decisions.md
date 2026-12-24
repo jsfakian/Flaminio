@@ -648,3 +648,8 @@ mark, compared through the placement gate; a node's store UUID and generation.
     test: no wall time reaches a decision, the observer's clock being the time since its start.
 24. **`pb.rs` does not get the state fields:** no Rust code reads a node's state, and prost skips fields it does not know. The interop
     tests show that the data plane works against a service that sends them.
+25. **The witness label (review, S1).** A node's own certificate can write any label, so a node could leave the states by calling itself a
+    witness, and nothing removes a label. So the label is refused, for every caller, on a node that has a store or a state
+    record. This replaces the last sentence of item 17.
+26. **Each request of the rebuild compares the policy too,** at the revision the pass read, and a move compares its source's state, which must be
+    Failed (review, S2). So turning the policy off, or admitting the node, stops a step that is running.

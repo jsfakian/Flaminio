@@ -762,6 +762,9 @@ on 2026-11-04 (docs/issues/11):
 | Move a chunk to a store that still has to delete its copy (§7) | `catches_move_while_released` |
 | Forget a node's releases without marking the node (§7) | `catches_forget_without_mark` |
 | Take a failed node out of its chunks' ISRs (§7) | `catches_fail_removes_isr` |
+| Record a move to a failed node (§7) | `catches_move_to_failed` |
+| Forget a node that is not failed (§7) | `catches_forget_not_failed` |
+| Forget a node that is alive (§7) | `catches_forget_alive` |
 | Refuse a whole grant for one chunk not assigned to the store (§3) | `catches_refuse_unassigned` |
 | Take a named chunk without a row as fenced (§3) | `catches_fence_without_a_row` |
 | Adopt a `NotHeld` record of another epoch (§3) | `catches_not_held_any_epoch` |

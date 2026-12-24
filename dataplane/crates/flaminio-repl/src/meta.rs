@@ -589,6 +589,11 @@ pub struct IdentityBugs {
     pub forget_without_mark: bool,
     /// Take a node that fails out of its chunks' ISRs.
     pub fail_removes_isr: bool,
+    /// Record a move to a failed node.
+    pub move_to_failed: bool,
+    /// Forget a node that is not failed, and one that is alive.
+    pub forget_not_failed: bool,
+    pub forget_alive: bool,
 }
 
 impl IdentityMetadata {
@@ -648,6 +653,11 @@ impl IdentityMetadata {
         self.states.insert(node, status);
         self.revision = self.revision.saturating_add(1);
         Ok(status)
+    }
+
+    #[cfg(test)]
+    pub fn is_forgotten(&self, node: NodeId) -> bool {
+        self.forgotten.contains(&node)
     }
 
     fn failed(&self, node: NodeId) -> bool {
@@ -1049,12 +1059,16 @@ impl IdentityMetadata {
     /// release. Returns how many it took out. Only a node that is failed and not alive is marked;
     /// one marked before may be forgotten again, whatever its state, to finish what stopped halfway.
     pub fn forget(&mut self, node: NodeId) -> Result<usize, &'static str> {
+        #[cfg(test)]
+        let (any_state, alive) = (self.bugs.forget_not_failed, self.bugs.forget_alive);
+        #[cfg(not(test))]
+        let (any_state, alive) = (false, false);
         if !self.forgotten.contains(&node) {
             let status = self.node_status(node);
-            if status.state != NodeState::Failed {
+            if status.state != NodeState::Failed && !any_state {
                 return Err("not failed");
             }
-            if status.alive {
+            if status.alive && !alive {
                 return Err("alive");
             }
         }
@@ -1154,13 +1168,14 @@ impl IdentityMetadata {
         operation: OperationId,
     ) -> Result<(), &'static str> {
         #[cfg(test)]
-        let ignore_releases = self.bugs.move_while_released;
+        let (ignore_releases, to_failed) =
+            (self.bugs.move_while_released, self.bugs.move_to_failed);
         #[cfg(not(test))]
-        let ignore_releases = false;
+        let (ignore_releases, to_failed) = (false, false);
         if self.forgotten.contains(&to.node) {
             return Err("forgotten");
         }
-        if self.failed(to.node) {
+        if self.failed(to.node) && !to_failed {
             return Err("failed");
         }
         let v = self.volumes.get_mut(&vol).ok_or("volume")?;

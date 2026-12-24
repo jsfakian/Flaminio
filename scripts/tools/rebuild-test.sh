@@ -32,6 +32,7 @@ ln -s "$scripts/guest" "$t/repo/scripts/guest"
 # written/V, the seed of its data. Time and the service go on at each question to it. Knobs, files of the case:
 #   volumes, extra      a listing of volumes; one more node        lost.N, clock.N   it cannot be reached; its clock
 #   mode, limit         the identity mode, the maintenance limit   old-meta=N        N's metadata service has no states
+#   late=LINES          fl-b fails that many looks later
 #   stuck               the rebuild moves nothing                  half              it says it is done, with a volume left
 #   self-admit          fl-b is active again by itself             no-sweep=N        N deletes no copy
 #   bad-copy=N          what N has of the second volume is wrong   writing=N         the load on N cannot be stopped
@@ -84,7 +85,13 @@ act() {
 answered() { ! matches no-answer "$*" || { rm "$STATE/no-answer"; return 255; }; }
 valid_id() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]]; }
 # Time passes faster here.
-sleep() { command sleep 0.01; SECONDS=$((SECONDS + $1 * 4)); }
+sleep() {
+    ! has state/fl-b MISSING || echo "$1" >>"$STATE/slept"
+    command sleep 0.01
+    SECONDS=$((SECONDS + $1 * 4))
+}
+# A line of the case's `late` is one more look at the nodes before a missing one fails.
+late() { [[ -s $STATE/late ]] && tail -n +2 "$STATE/late" >"$STATE/late.new" && mv "$STATE/late.new" "$STATE/late"; }
 place() { # VOLUME NODE...: its replicas besides fl-a's
     local v=$1 n
     shift
@@ -101,7 +108,7 @@ settle() {
             "MISSING "?*) echo ACTIVE >"$STATE/state/$n" ;;
             FAILED*" "?*) ! knob self-admit || echo ACTIVE >"$STATE/state/$n" ;;
         esac
-        ! has "state/$n" MISSING || [[ $on == off ]] || echo "FAILED missing longer than $wait s" >"$STATE/state/$n"
+        ! has "state/$n" MISSING || [[ $on == off ]] || late || echo "FAILED missing longer than $wait s" >"$STATE/state/$n"
     done
     if [[ $on == on && $(<"$STATE/state/fl-b") == FAILED* ]] && ! knob stuck; then
         for f in "$STATE"/at/*; do
@@ -213,7 +220,7 @@ write_load() {
 vssh() {
     case $2 in
         "sudo systemctl stop 'flaminio-write-load-*'; ! pgrep -x fio >/dev/null") act "stop-load $1" && ! has writing "$1" ;;
-        "cat /sys/class/net/wg0/statistics/rx_bytes") echo $((1000000000 * ($(cat "$STATE/reads" 2>/dev/null | wc -l) + 1))); echo >>"$STATE/reads" ;;
+        "cat /sys/class/net/wg0/statistics/rx_bytes") act "received $1" && echo $((1000000000 * ($(cat "$STATE/reads" 2>/dev/null | wc -l) + 1))); echo >>"$STATE/reads" ;;
         *) return 9 ;;
     esac
 }
@@ -340,12 +347,12 @@ part_passing() {
     local want got
     check "the check" 0
     said "OK: fl-b's replicas were replaced"
-    said "fl-b stopped: from failed to re-protected in"
+    said "fl-b stopped: from seen failed to seen re-protected in"
     [[ $(grep -c "seconds=[0-9]* received_bytes=1000000000$" "$s"/lab/rebuild/*/figures) == 2 ]] || fail "figures: $(cat "$s"/lab/rebuild/*/figures)"
     restored
     want="metactl drain fl-c 2m;metactl create V-1 16G 2 1 256M fl-a;metactl create V-2 16G 2 1 256M fl-a;metactl undrain fl-c;"
-    want+="vol attach fl-a V-2;vol attach fl-a V-1;vol detach fl-a V-2;metactl rebuild-policy 5 on;node down fl-b;node up fl-b;metactl admit-node fl-b V;"
-    want+="metactl create V-3 1G 3 1 256M;delete V-3;metactl drain fl-c;metactl undrain fl-c;metactl fail-node fl-b V;metactl admit-node fl-b V;"
+    want+="vol attach fl-a V-2;vol attach fl-a V-1;vol detach fl-a V-2;metactl rebuild-policy 5 on;received fl-c;node down fl-b;received fl-c;node up fl-b;metactl admit-node fl-b V;"
+    want+="metactl create V-3 1G 3 1 256M;delete V-3;metactl drain fl-c;metactl undrain fl-c;received fl-c;metactl fail-node fl-b V;received fl-c;metactl admit-node fl-b V;"
     want+="metactl rebuild-policy 600 off;vol detach fl-a V-1;"
     want+="node down fl-a;node down fl-b;vol attach fl-c V-1;vol detach fl-c V-1;vol attach fl-c V-2;vol detach fl-c V-2;ensure_nodes;ensure_node_c;"
     want+="vol attach fl-a V-1;vol detach fl-a V-1;vol attach fl-a V-2;vol detach fl-a V-2;"
@@ -357,6 +364,10 @@ part_passing() {
     [[ $(grep -cE "^load fl-[ac] .*-[12] seed=[0-9]+ 16G verify=1$" "$s/calls") == 4 ]] || fail "not four verifications: $(grep "verify=1" "$s/calls" | tr '\n' ';')"
     # No two passes of the load have the same data.
     [[ -z $(grep -E "^load .*verify=0$" "$s/calls" | sort | uniq -d) ]] || fail "two passes of the load with one seed"
+    # A failure is seen within a second.
+    check "a failure after some looks" 0 $'late=1\n2\n3'
+    [[ $(sort -u "$s/slept") == 1 ]] || fail "while fl-b was missing it slept: $(tr '\n' ' ' <"$s/slept")"
+    restored
     check "with the policy on before" 0 "policy=900 on"
     called "^metactl rebuild-policy 900 off$"
     [[ $(tail -1 "$s/calls") == "metactl rebuild-policy 900 on" ]] || fail "the policy was not set back last"
@@ -374,6 +385,7 @@ part_failures() {
     failure "a write that fails while fl-b is down" "failed or did not verify" "fail=seed=741[2-9]"
     failure "a load that ends at once" "failed or did not verify" "fail-all=seed=7411"
     uncalled "node down"
+    failure "a node that does not fail" "timed out after 60s waiting for fl-b to be failed" "late=$(seq 100)"
     failure "a rebuild that moves nothing" "fl-b is not re-protected after 600 s" stuck
     said '"lost_replicas":128'
     failure "a rebuild that leaves a volume" "the volumes are not in sync on fl-a and fl-c alone" half

@@ -768,10 +768,10 @@ meanwhile did nothing: look again, then repeat it.
 
 **`rebuild-status`** prints, for each failed node, whether it is `reprotected` (no chunk names it any
 more), the replicas left by the number of in-sync copies on active nodes (`lost_by_redundancy`), the moves
-pending off it and to it, and the blocked chunks by reason. It fails for a node that is not failed. It
-reads the records only: a request that the service refused is in the log of the metadata instance that
-made it. A volume in `unavailable_volumes` could not be read, and no node counts as re-protected
-meanwhile. The reasons:
+pending off it and to it, and the blocked chunks by reason. A volume being created is not counted, in
+`reprotected` either, until it exists. It fails for a node that is not failed. It reads the records
+only: a request that the service refused is in the log of the metadata instance that made it. A volume in
+`unavailable_volumes` could not be read, and no node counts as re-protected meanwhile. The reasons:
 
 | Reason | What to do |
 |---|---|
@@ -780,7 +780,7 @@ meanwhile. The reasons:
 | `no_target` | a client holds the volume, and its node is down: start the node, or fail the volume over |
 | `no_maintenance_node` | no client holds the volume, and no node can run its maintenance target |
 | `isr_minimum` | fewer of the chunk's in-sync copies than its minimum are on nodes that are alive: start one of the others |
-| `destination_lost` | a move goes to a node that is missing or failed: start it; if it is gone for good, see below |
+| `destination_lost` | a move goes to a node that is missing or failed (the detail says which). Missing: start it. Failed: start it, then `admit-node` it, since it stays failed. If it is gone for good, see below |
 
 **A failed node that comes back** stays failed. Its moves go on, and it deletes its copies. Admit it once
 it may take replicas again. **It may come back with a new disk:** the metadata service knows each store by
@@ -826,8 +826,10 @@ attached on fl-a, the other written and then detached:
 5. with the policy off, so that no node fails, fl-c alone and then fl-a alone, the other data planes
    stopped, serves every byte of both volumes.
 
-For steps 2 and 4 it logs the time from failed to re-protected, as its polling every 2 s sees it, and
-what fl-c received on the overlay meanwhile, the load's own writes included. It does not measure the link.
+For steps 2 and 4 it logs two figures. The time is from the first look that finds fl-b failed (one every
+second) to the first that finds it re-protected (one every 2 s). The bytes are all that fl-c received on the
+overlay from just before fl-b is stopped or declared failed: the copies, the load's own writes, and in step 2
+what came before fl-b failed, when fl-c had no replica yet. It does not measure the link.
 
 It refuses, with nothing changed:
 - if any volume exists, or the store identity mode is not `ACTIVE`;

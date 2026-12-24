@@ -194,11 +194,19 @@ func (d *Destinations) why(ch *metav1.ChunkMeta, node, refusal, collided string,
 	case len(all) == 0:
 		return "no eligible node"
 	}
-	slices.Sort(all)
-	for i, n := range all {
-		all[i] = n + ": " + d.out[n]
+	return "every candidate refused earlier in this step: " + strings.Join(d.refusals(ch), "; ")
+}
+
+// refusals is the chunk's candidates that this step's refusals took out, each with its message.
+func (d *Destinations) refusals(ch *metav1.ChunkMeta) []string {
+	var out []string
+	for _, n := range d.without(ch) {
+		if why, refused := d.out[n]; refused {
+			out = append(out, n+": "+why)
+		}
 	}
-	return "every candidate refused earlier in this step: " + strings.Join(all, "; ")
+	slices.Sort(out)
+	return out
 }
 
 // maintainers is the nodes that may be the volume's maintenance target (docs/issues/17, S16), the
@@ -249,7 +257,8 @@ type Outcome struct {
 	To, Why string
 	Nodes   []string
 	Chunk   *metav1.ChunkMeta
-	// With NoDestination: the service refused one of the chunk's candidates in this step.
+	// With NoDestination and Releasing: the service refused one of the chunk's candidates in this
+	// step. With Releasing, Why names them.
 	Refused bool
 }
 
@@ -263,16 +272,14 @@ func (d *Destinations) pick(ch *metav1.ChunkMeta, node, refusal string, level do
 		return Outcome{Verdict: AtBound}
 	}
 	to, releasing := d.choose(ch, node, level, policy)
+	refused := d.refusals(ch)
 	switch {
 	case to != "":
 		return Outcome{Verdict: Chosen, To: to}
 	case len(releasing) > 0:
-		return Outcome{Verdict: Releasing, Nodes: releasing}
+		return Outcome{Verdict: Releasing, Nodes: releasing, Why: strings.Join(refused, "; "), Refused: len(refused) > 0}
 	}
-	return Outcome{
-		Verdict: NoDestination, Why: d.why(ch, node, refusal, "", level, policy),
-		Refused: len(d.left(ch)) < len(d.without(ch)),
-	}
+	return Outcome{Verdict: NoDestination, Why: d.why(ch, node, refusal, "", level, policy), Refused: len(refused) > 0}
 }
 
 // Propose requests the move of the replica from of chunk i, to the next destination as long as the

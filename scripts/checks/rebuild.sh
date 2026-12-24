@@ -326,10 +326,18 @@ rebuilt() {
     local what=$1 reason=$2 start before bytes secs
     shift 2
     start_load
-    "$@"
-    wait_for "$VM_B to be failed" 60 is "$VM_B" FAILED "$reason"
-    start=$SECONDS
+    # Before the failure, so that no copy is missed.
     before=$(received "$VM_C")
+    "$@"
+    log "waiting for $VM_B to be failed"
+    start=$SECONDS
+    # Every second, since the time counts from here. The state's own time is by the clock of whichever metadata instance
+    # recorded it.
+    until is "$VM_B" FAILED "$reason" 2>/dev/null; do
+        ((SECONDS - start < 60)) || die "timed out after 60s waiting for $VM_B to be failed"
+        sleep 1
+    done
+    start=$SECONDS
     until reprotected; do
         loading
         ((SECONDS - start < LIMIT)) || die "$VM_B is not re-protected after $LIMIT s ($logs/rebuild-status.json): ${META_ERR:-$(jq -c '.nodes' <<<"$META_OUT")}"
@@ -341,7 +349,7 @@ rebuilt() {
     loading
     both_on "$VM_C" || die "$VM_B is re-protected, but the volumes are not in sync on $VM_A and $VM_C alone"
     end_load
-    log "$what: from failed to re-protected in $secs s; $VM_C received $((bytes >> 20)) MiB meanwhile, $(((bytes >> 20) / (secs > 0 ? secs : 1))) MiB/s"
+    log "$what: from seen failed to seen re-protected in $secs s (polled every 1 and 2 s); $VM_C received $((bytes >> 20)) MiB since just before that step, the load's writes included, $(((bytes >> 20) / (secs > 0 ? secs : 1))) MiB for each of these seconds"
     echo "$what: seconds=$secs received_bytes=$bytes" >>"$logs/figures"
 }
 

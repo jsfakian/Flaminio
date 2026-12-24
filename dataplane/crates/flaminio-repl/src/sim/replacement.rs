@@ -18,6 +18,8 @@
 //! - linearizability per block, final reads included;
 //! - no copy is deleted while the metadata service names it;
 //! - a node's state changes no epoch and no chunk's record;
+//! - no move is recorded to a node that is failed then, and no node is marked forgotten that is
+//!   alive or not failed then;
 //! - a record that a target adopted from a replica's answer was committed;
 //! - full, equal replicas on current stores, no move left, and no copy nobody names, for every
 //!   chunk but one left in a state that only an administrator can repair ([`World::stuck`]).
@@ -36,8 +38,8 @@ use crate::replacement::{self, Change, Membership, Proposal, Row, Step};
 use crate::replica::{self, Action, Bootstrap, BootstrapAction, GrantPage, Replica};
 use crate::target::{self, Op, OpResult, Output, Target};
 use crate::types::{
-    Block, BootstrapId, ChunkIdx, Epoch, NodeId, Profile, ReplicaRef, Role, StoreGeneration,
-    StoreId, Time, Timing, Value, VolumeId,
+    Block, BootstrapId, ChunkIdx, Epoch, NodeId, OperationId, Profile, ReplicaRef, Role,
+    StoreGeneration, StoreId, Time, Timing, Value, VolumeId,
 };
 
 const VOL: VolumeId = 1;
@@ -297,6 +299,8 @@ pub struct Report {
     /// Moves that ended with their source failed, and those requested to a failed node.
     pub moved_off: u32,
     pub refused_moves: u32,
+    /// Requests to forget a node that is alive or not failed.
+    pub refused_forgets: u32,
     pub maintenance: u32,
 }
 
@@ -360,6 +364,9 @@ pub struct World {
     betrayed: BTreeMap<ChunkIdx, Time>,
     /// Nodes gone for good.
     forgotten: BTreeSet<NodeId>,
+    /// The last move seen of each chunk, and the nodes seen marked forgotten.
+    moves_seen: BTreeMap<ChunkIdx, OperationId>,
+    marks_seen: BTreeSet<NodeId>,
     /// Nodes that nothing reaches.
     cut: BTreeSet<NodeId>,
     states: Option<States>,
@@ -445,6 +452,8 @@ impl World {
             away: BTreeMap::new(),
             betrayed: BTreeMap::new(),
             forgotten: BTreeSet::new(),
+            moves_seen: BTreeMap::new(),
+            marks_seen: BTreeSet::new(),
             cut: BTreeSet::new(),
             states: None,
             released_before: BTreeSet::new(),
@@ -1728,6 +1737,7 @@ impl World {
         let stops = rng.pct(50);
         let back = rng.range(200 * MS, 6 * SEC);
         self.at(delay, Ev::States);
+        self.forget_too_soon(node);
         match what {
             0..15 if !self.unreachable(node) => {
                 self.at(back, Ev::Heal { node });
@@ -1764,6 +1774,47 @@ impl World {
         }
     }
 
+    /// Checks the records themselves, whatever the request was answered: each new move and each new
+    /// mark, by the state the node has as it is recorded.
+    fn check_node_records(&mut self) {
+        for chunk in 0..CHUNKS {
+            let c = &self.chunks()[chunk as usize];
+            let Some(to) = c.moving_to.filter(|_| !c.replacement) else {
+                continue;
+            };
+            let operation = c.move_operation;
+            if self.moves_seen.insert(chunk, operation) != Some(operation)
+                && self.meta.node_status(to.node).state == NodeState::Failed
+            {
+                self.fail(format!(
+                    "chunk {chunk} has a move recorded to failed {to:?}"
+                ));
+            }
+        }
+        for node in 0..self.nodes.len() as NodeId {
+            if !self.meta.is_forgotten(node) || !self.marks_seen.insert(node) {
+                continue;
+            }
+            let status = self.meta.node_status(node);
+            if status.state != NodeState::Failed {
+                self.fail(format!("node {node} is marked forgotten, and not failed"));
+            }
+            if status.alive {
+                self.fail(format!("node {node} is marked forgotten, and alive"));
+            }
+        }
+    }
+
+    /// An administrator's mistake: a node is to be forgotten that is alive or not failed. A node gone
+    /// for good is [`forgotten_node`]'s: here every node comes back.
+    fn forget_too_soon(&mut self, node: NodeId) {
+        let status = self.meta.node_status(node);
+        if status.state != NodeState::Failed || status.alive {
+            let _ = self.meta.forget(node);
+            self.report.refused_forgets += 1;
+        }
+    }
+
     /// What the rebuild asks, for some chunk; the destination may be failed too.
     fn move_off_a_failed_node(&mut self, to: NodeId) {
         let failed = |n: NodeId| self.meta.node_status(n).state == NodeState::Failed;
@@ -1780,6 +1831,7 @@ impl World {
         let to = self.nodes[to as usize].me(to);
         let operation = self.operation();
         let asked = self.meta.begin_move(VOL, chunk, from, to, operation);
+        self.check_node_records();
         if refused && asked.is_ok() {
             self.fail(format!("chunk {chunk} moves to {to:?}, which is failed"));
         }
@@ -1918,6 +1970,7 @@ impl World {
     fn run_until(&mut self, end: Time) -> Result<(), String> {
         while self.now < end {
             self.step();
+            self.check_node_records();
             if let Some(why) = self.failure.take() {
                 return Err(why);
             }
@@ -2958,6 +3011,7 @@ mod tests {
             total.admitted += r.admitted;
             total.moved_off += r.moved_off;
             total.refused_moves += r.refused_moves;
+            total.refused_forgets += r.refused_forgets;
             total.maintenance += r.maintenance;
             total.losses += r.losses;
             stuck += u64::from(r.stuck);
@@ -2981,6 +3035,7 @@ mod tests {
                 && t.admitted > 100
                 && t.moved_off > 100
                 && t.refused_moves > 100
+                && t.refused_forgets > 1000
                 && t.maintenance > 100
                 && t.losses > 50,
             "{t:?}"
@@ -3092,6 +3147,10 @@ mod tests {
         catches_forget_without_mark: meta.forget_without_mark, forgotten_node, "forgotten";
         catches_fail_removes_isr: meta.fail_removes_isr, run_states,
             "a node's state changed a record";
+        catches_move_to_failed: meta.move_to_failed, run_states, "a move recorded to failed";
+        catches_forget_not_failed: meta.forget_not_failed, run_states,
+            "marked forgotten, and not failed";
+        catches_forget_alive: meta.forget_alive, run_states, "marked forgotten, and alive";
         catches_not_held_any_epoch: target.not_held_any_epoch, forged_beside_another_failure,
             "never committed";
         catches_not_held_any_next_version: target.not_held_any_next_version, run_forged,
