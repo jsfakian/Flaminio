@@ -601,3 +601,114 @@ func TestAGrantPageReadBlocksNoOtherGrant(t *testing.T) {
 	}
 	finishGrant(t, s, "a", slow)
 }
+
+// A chunk that the caller's store does not hold gets a row that gives nothing, and the grant's
+// other chunks still open; a record that says nothing sure refuses the grant (docs/issues/13, S9).
+func TestGrantRowForAChunkNotHeld(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s, _ := keyedService(t, store)
+		addNodes(t, s, "a", "b")
+		if _, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "g", SizeBytes: 3 * mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1}); err != nil {
+			t.Fatal(err)
+		}
+		att, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "g", Node: "a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Chunk 1 was moved off b, which still has a copy to delete.
+		moved := domain.IdentityChunk{
+			IdentitySchema: domain.IdentitySchema, ISRVer: 7, ReplicaRefs: testIdentityRefs([]string{"a"}),
+			ISRRefs: testIdentityRefs([]string{"a"}), ReleasedRefs: testIdentityRefs([]string{"b"}),
+		}
+		put := func(b []byte) { writeTestOps(t, store, kv.Op{Key: chunkKey("g", 1), Value: b}) }
+		encoded := func(c domain.IdentityChunk) []byte {
+			b, err := domain.EncodeIdentityChunk(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		put(encoded(moved))
+		open := openGrant(t, s, att.Token, att.Volume, "b", []uint32{0, 1, 2})
+		page, err := s.ReadReplicaGrantPage(identityIO("b"), &metav1.ReadReplicaGrantPageRequest{Grant: open.Grant})
+		if err != nil || len(page.Assignments) != 3 || !page.Complete {
+			t.Fatalf("page: %v %v", page, err)
+		}
+		want := &metav1.SessionAssignment{Chunk: 1, Role: metav1.Role_ROLE_NOT_HELD, Ref: refsOfNodes("b")[0], ChunkVersion: 7}
+		if !proto.Equal(page.Assignments[1], want) {
+			t.Fatalf("row of the chunk not held: %v", page.Assignments[1])
+		}
+		for _, i := range []int{0, 2} {
+			if page.Assignments[i].Role != metav1.Role_ROLE_INITIAL {
+				t.Fatalf("row %d: %v", i, page.Assignments[i])
+			}
+		}
+		// The proof stands for the chunks assigned, and earns nothing for the other.
+		finishGrant(t, s, "b", open)
+		complete := func(chunk uint32) error {
+			uuid, err := domain.StoreUUIDBytes(testStoreUUID("b"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := att.Volume
+			op := v.Chunks[chunk].InitialOperation
+			ev := initialEvidence(uuid, v.FirstEpoch, v.Epoch, 1, [16]byte(op), chunk, v.Epoch)
+			_, err = s.CompleteInitialReplicas(identityIO("b"), &metav1.CompleteInitialReplicasRequest{
+				Volume: "g", FirstEpoch: v.FirstEpoch, Epoch: v.Epoch, StoreGeneration: 1, Ref: refsOfNodes("b")[0], InitialOperation: op, Grant: open.Grant,
+				Rows: []*metav1.InitialCompletion{{Chunk: chunk, ExpectedVersion: v.Chunks[chunk].IsrVer, DurableEvidence: ev[:]}},
+			})
+			return err
+		}
+		if err := complete(1); code(err) != codes.FailedPrecondition {
+			t.Fatalf("completion of the chunk not held: %v", err)
+		}
+		if err := complete(0); err != nil {
+			t.Fatal(err)
+		}
+
+		quarantined := moved
+		quarantined.IdentityState = domain.IdentityStateQuarantined
+		for name, x := range map[string]struct {
+			value []byte
+			want  codes.Code
+		}{
+			"quarantined": {encoded(quarantined), codes.FailedPrecondition},
+			"undecodable": {[]byte(`{"identity_schema":2}`), codes.DataLoss},
+			"missing":     {nil, codes.FailedPrecondition},
+		} {
+			if x.value != nil {
+				put(x.value)
+			} else {
+				writeTestOps(t, store, kv.Op{Key: chunkKey("g", 1), Delete: true})
+			}
+			open := openGrant(t, s, att.Token, att.Volume, "b", []uint32{0, 1, 2})
+			if _, err := s.ReadReplicaGrantPage(identityIO("b"), &metav1.ReadReplicaGrantPageRequest{Grant: open.Grant}); code(err) != x.want {
+				t.Errorf("%s record: %v, want %v", name, err, x.want)
+			}
+		}
+	})
+}
+
+// A forgotten node's replicas stay members until they are moved off it: its grants are still served,
+// and its completions counted (docs/issues/13, S19).
+func TestGrantsOfAForgottenNode(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		ctx := context.Background()
+		s, _ := keyedService(t, store)
+		addNodes(t, s, "a", "b")
+		if _, err := s.CreateVolume(ctx, &metav1.CreateVolumeRequest{Id: "g", SizeBytes: mib, ChunkBytes: mib, Replicas: 2, MinIsr: 1}); err != nil {
+			t.Fatal(err)
+		}
+		att, err := s.Attach(ctx, &metav1.AttachRequest{Volume: "g", Node: "a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		forget(t, s, "b")
+		r := completion(t, s, "b", att.Volume, att.Token) // opens, reads and finishes a grant
+		done, err := s.CompleteInitialReplicas(identityIO("b"), r)
+		if err != nil || len(done.Results) != 1 || done.Results[0].Result != metav1.InitialResultCode_INITIAL_RESULT_CODE_APPLIED {
+			t.Fatalf("completion: %v %v", done, err)
+		}
+	})
+}

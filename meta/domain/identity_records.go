@@ -425,15 +425,32 @@ func ApplyIdentityIsrChange(chunks []IdentityChunk, changes []IdentityIsrChange)
 
 // CheckIdentityMove reports whether an ordinary move of from to to may be requested.
 func CheckIdentityMove(ch *IdentityChunk, from, to ReplicaRef) bool {
-	if ch == nil || ch.quarantined() || ch.moving() || len(ch.InitialPendingRefs) > 0 {
-		return false
+	return ch != nil && IdentityMoveRefusal(ch, 0, from, to) == ""
+}
+
+// IdentityMoveRefusal is why a move of the chunk of the index given may not be requested, or ""
+// (docs/issues/13, S2).
+func IdentityMoveRefusal(ch *IdentityChunk, chunk uint32, from, to ReplicaRef) string {
+	switch {
+	case ch.quarantined():
+		return "chunk quarantined"
+	case ch.moving():
+		return "a move is pending"
+	case len(ch.InitialPendingRefs) > 0:
+		return "initial replicas are not complete"
+	case from.Validate() != nil || to.Validate() != nil || from.Node == to.Node:
+		return "the source and the destination are not two valid stores of two nodes"
+	case !containsRef(ch.ReplicaRefs, from):
+		return fmt.Sprintf("node %s holds no replica of chunk %d", from.Node, chunk)
+	case nodeOfRefs(ch.ReplicaRefs, to.Node):
+		return fmt.Sprintf("node %s holds a replica of chunk %d", to.Node, chunk)
+	case containsRef(ch.ReleasedRefs, to):
+		return fmt.Sprintf("node %s releases chunk %d", to.Node, chunk)
+	case len(ch.ReleasedRefs) >= MaxReleasedRefs:
+		// The drop that ends the move releases its source, so there must be room for it.
+		return fmt.Sprintf("holding %d releases of chunk %d", len(ch.ReleasedRefs), chunk)
 	}
-	if from.Validate() != nil || to.Validate() != nil || from.Node == to.Node {
-		return false
-	}
-	// The drop that ends the move releases its source, so there must be room for it.
-	return containsRef(ch.ReplicaRefs, from) && !nodeOfRefs(ch.ReplicaRefs, to.Node) &&
-		!containsRef(ch.ReleasedRefs, to) && len(ch.ReleasedRefs) < MaxReleasedRefs
+	return ""
 }
 
 // ConfirmRelease removes a release whose copy its store has deleted. It reports whether the chunk

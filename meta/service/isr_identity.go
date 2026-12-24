@@ -126,6 +126,19 @@ func (s *Service) changeIdentityIsr(ctx context.Context, r *metav1.ChangeIsrRequ
 			return reply(false), nil
 		}
 		domain.ApplyIdentityIsrChange(named, changes)
+		if slices.ContainsFunc(changes, func(c domain.IdentityIsrChange) bool { return c.ChangeReplicas }) {
+			// A drop releases no store of a forgotten node. Read after the placement gate, whose
+			// compare covers the mark.
+			forgotten, _, err := s.readForgotten(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for i := range named {
+				for _, node := range forgotten {
+					domain.Forget(&named[i], node)
+				}
+			}
+		}
 		gop, err := bumpGateOp(h.ID, g)
 		if err != nil {
 			return nil, errStatus(err)
@@ -203,6 +216,14 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if !lifeOK || life.LastUUID == nil || *life.LastUUID != to.DeviceUUID || life.Generation != r.GetExpectedStoreGeneration() {
 			return nil, status.Error(codes.FailedPrecondition, domain.DestinationRefusal+"lifetime")
 		}
+		// Read after the placement gate, whose compare covers the mark.
+		forgotten, _, err := s.readForgotten(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(forgotten, to.Node) {
+			return nil, status.Errorf(codes.FailedPrecondition, domain.DestinationRefusal+"%q is forgotten", to.Node)
+		}
 		draining, err := s.nodeIsDraining(ctx, to.Node)
 		if err != nil {
 			return nil, errStatus(err)
@@ -235,15 +256,19 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if err != nil {
 			return nil, status.Error(codes.DataLoss, err.Error())
 		}
-		if c.ISRVer != r.GetExpectedVer() || !domain.CheckIdentityMove(&c, from, to) {
-			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c)}, nil
+		reason := domain.IdentityMoveRefusal(&c, r.GetChunk(), from, to)
+		if c.ISRVer != r.GetExpectedVer() {
+			reason = "chunk version"
+		}
+		if reason != "" {
+			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c), Reason: reason}, nil
 		}
 		nodeCmps, err := s.checkMoveDomain(ctx, &h, &c, r.GetChunk(), from, to)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		if err := domain.ApplyIdentityMove(&c, from, to, op); err != nil {
-			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c)}, nil
+			return &metav1.MoveReplicaResponse{Applied: false, Chunk: identityChunkPB(c), Reason: err.Error()}, nil
 		}
 		g, grev, gok, err := s.readGate(ctx, h.ID)
 		if err != nil {
@@ -405,6 +430,14 @@ func (s *Service) ReplaceReplicaStore(ctx context.Context, r *metav1.ReplaceRepl
 		}
 		if c.ISRVer != r.GetExpectedVer() {
 			return &metav1.ReplaceReplicaStoreResponse{Applied: false, Chunk: identityChunkPB(c), Reason: "chunk version"}, nil
+		}
+		// Read after the placement gate, whose compare covers the mark.
+		forgotten, _, err := s.readForgotten(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(forgotten, newRef.Node) {
+			return &metav1.ReplaceReplicaStoreResponse{Applied: false, Chunk: identityChunkPB(c), Reason: fmt.Sprintf("node %q is forgotten", newRef.Node)}, nil
 		}
 		life, _, lifeOK, err := s.readLifetime(ctx, newRef.Node)
 		if err != nil {

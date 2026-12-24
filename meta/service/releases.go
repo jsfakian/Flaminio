@@ -3,7 +3,10 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -32,7 +35,9 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 	if _, _, err := s.requireActive(ctx); err != nil {
 		return nil, err
 	}
-	if caller, ok := callerOf(ctx); !ok || caller.Admin == "" {
+	caller, ok := callerOf(ctx)
+	admin := ok && caller.Admin != ""
+	if !admin {
 		if _, err := s.requireObserved(ctx, ref, r.GetObservedStoreGeneration()); err != nil {
 			return nil, err
 		}
@@ -59,32 +64,60 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 	var volume string
 	var header *domain.IdentityHeader // of volume, unless its releases are not to be deleted
 	var listed *metav1.VolumeReleases
+	leaveOut := func(id string) {
+		if n := len(out.LeftOut); admin && (n == 0 || out.LeftOut[n-1] != id) {
+			out.LeftOut = append(out.LeftOut, id)
+		}
+	}
 	for _, rec := range records {
 		id, index, ok := parseChunkKey(rec.Entry.Key)
+		if !rec.Found || !ok {
+			continue
+		}
+		// Any store may hold what a record without its replicas, or an unreadable one, is about.
+		if admin {
+			if _, err := domain.DecodeIdentityChunk(rec.Entry.Value, 5); err != nil || unlocatedChunk(rec.Entry.Value) {
+				leaveOut(id)
+				continue
+			}
+		}
 		// Most chunks release nothing: look for the store before decoding.
-		if !rec.Found || !ok || !bytes.Contains(rec.Entry.Value, []byte(`"released_refs"`)) ||
-			!bytes.Contains(rec.Entry.Value, []byte(ref.DeviceUUID)) {
+		released := bytes.Contains(rec.Entry.Value, []byte(`"released_refs"`))
+		if !released && !admin || !bytes.Contains(rec.Entry.Value, []byte(ref.DeviceUUID)) {
 			continue
 		}
 		if id != volume {
 			volume, header, listed = id, nil, nil
 			h, _, err := s.readIdentityHeader(ctx, id)
+			// One damaged header must not hold up the sweep of every other volume.
+			var syntax *json.SyntaxError
+			var typed *json.UnmarshalTypeError
+			if errors.As(err, &syntax) || errors.As(err, &typed) {
+				err = status.Error(codes.DataLoss, err.Error())
+			}
 			switch status.Code(errStatus(err)) {
 			case codes.OK:
 				// A volume being deleted has its copies deleted under its tombstone.
 				if !h.Creating && !h.Deleting && h.IdentityState != domain.IdentityStateQuarantined {
 					header = &h
 				}
-			case codes.NotFound, codes.FailedPrecondition, codes.DataLoss:
+			case codes.DataLoss:
+				slog.Warn("a damaged volume's released copies stay", "volume", id, "err", err)
+			case codes.NotFound, codes.FailedPrecondition:
 			default:
 				return nil, errStatus(err)
 			}
 		}
 		if header == nil {
+			leaveOut(id)
 			continue
 		}
 		c, err := domain.DecodeIdentityChunk(rec.Entry.Value, header.Replicas)
-		if err != nil || !domain.ConfirmRelease(&c, ref) {
+		if err != nil {
+			leaveOut(id)
+			continue
+		}
+		if !domain.ConfirmRelease(&c, ref) {
 			continue
 		}
 		if listed == nil {
@@ -192,19 +225,26 @@ func (s *Service) ConfirmRelease(ctx context.Context, r *metav1.ConfirmReleaseRe
 		if err := kv.CheckTxnBudget(cmps, ops, kv.IdentityTxnMaxBytes); err != nil {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		}
-		ok, err := s.kv.Txn(ctx, cmps, ops)
+		rev, ok, err := s.kv.TxnRev(ctx, cmps, ops)
 		if err != nil {
 			return nil, errStatus(err)
 		}
 		if ok {
+			caller, addr, serial := callerFields(ctx)
+			slog.Info("release confirmed", "caller", caller, "peer", addr, "serial", serial,
+				"volume", h.ID, "node", ref.Node, "chunks", len(r.GetChunks()), "revision", rev)
 			return &metav1.ConfirmReleaseResponse{}, nil
 		}
 	}
 	return nil, status.Error(codes.Aborted, "too much contention")
 }
 
-// requireObserved refuses a caller whose store is not the one its node last registered.
+// requireObserved refuses a caller whose store is not the one its node last registered, or whose
+// node is forgotten.
 func (s *Service) requireObserved(ctx context.Context, ref domain.ReplicaRef, generation uint64) (int64, error) {
+	if _, err := s.refuseForgotten(ctx, ref.Node); err != nil {
+		return 0, err
+	}
 	life, rev, ok, err := s.readLifetime(ctx, ref.Node)
 	if err != nil {
 		return 0, errStatus(err)

@@ -28,6 +28,8 @@ pub const IDENTITY_VERSION: u16 = 4;
 pub const MAX_ROOT_CHUNKS: usize = 4096;
 /// Largest identity Hello token, including a future root ticket.
 pub const MAX_IDENTITY_TOKEN: usize = crate::token::MAX_IDENTITY_LEN;
+/// Most stores in each list of a `NotHeld` record.
+pub const MAX_RECORD_REFS: usize = 16;
 /// ALPN required by every identity session.
 pub const ALPN_V4: &[u8] = b"flaminio-repl/4";
 
@@ -151,10 +153,35 @@ pub enum Frame {
         req: u64,
         fenced: u64,
     },
+    /// This store does not hold the request's chunk, and the chunk's record, given here as the
+    /// metadata service has it, does not name it (docs/issues/13, S17).
+    NotHeld {
+        req: u64,
+        chunk: u32,
+        epoch: u64,
+        isr_ver: u64,
+        replicas: Vec<RecordRef>,
+        isr: Vec<RecordRef>,
+    },
     /// The connection is refused (authentication or protocol error) and will be closed.
     Refused {
         reason: String,
     },
+}
+
+/// A replica's store in a [`Frame::NotHeld`] record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRef {
+    pub node: String,
+    pub store: [u8; 16],
+}
+
+/// Whether a `NotHeld` may carry this list.
+pub fn valid_record_refs(refs: &[RecordRef]) -> bool {
+    refs.len() <= MAX_RECORD_REFS
+        && (refs.iter().enumerate()).all(|(i, r)| {
+            valid_identity_id(&r.node) && nonzero_uuid(&r.store) && !refs[..i].contains(r)
+        })
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -412,6 +439,7 @@ mod tag {
     pub const REFUSED: u8 = 68;
     pub const DIGESTS: u8 = 69;
     pub const MAPPINGS: u8 = 70;
+    pub const NOT_HELD: u8 = 71;
 }
 
 struct W(Vec<u8>);
@@ -441,10 +469,18 @@ impl W {
         self.u16(b.len() as u16);
         self.0.extend_from_slice(b);
     }
+    fn record_refs(&mut self, refs: &[RecordRef]) {
+        assert!(valid_record_refs(refs), "invalid NotHeld record");
+        self.u8(refs.len() as u8);
+        for r in refs {
+            self.short_bytes(r.node.as_bytes());
+            self.0.extend_from_slice(&r.store);
+        }
+    }
 }
 
 impl Frame {
-    /// Encodes the frame, checking Hello and Fenced before allocating the encoded body or
+    /// Encodes the frame, checking Hello, Fenced and NotHeld before allocating the encoded body or
     /// sending any bytes. Other frame types use the existing trusted encoder.
     pub fn encode_checked(&self) -> Result<Vec<u8>, EncodeError> {
         if let Frame::Hello {
@@ -617,6 +653,11 @@ impl Frame {
                 }
             }
             return Ok(w.0);
+        }
+        if let Frame::NotHeld { replicas, isr, .. } = self
+            && !(valid_record_refs(replicas) && valid_record_refs(isr))
+        {
+            return Err(EncodeError::Invalid("NotHeld record"));
         }
         let Frame::Fenced { req, uncertain } = self else {
             return Ok(self.encode());
@@ -892,6 +933,22 @@ impl Frame {
                 w.u64(*req);
                 w.u64(*fenced);
             }
+            Frame::NotHeld {
+                req,
+                chunk,
+                epoch,
+                isr_ver,
+                replicas,
+                isr,
+            } => {
+                w.u8(tag::NOT_HELD);
+                w.u64(*req);
+                w.u32(*chunk);
+                w.u64(*epoch);
+                w.u64(*isr_ver);
+                w.record_refs(replicas);
+                w.record_refs(isr);
+            }
             Frame::Refused { reason } => {
                 w.u8(tag::REFUSED);
                 let r = &reason.as_bytes()[..reason.len().min(1024)];
@@ -1134,6 +1191,14 @@ impl Frame {
             tag::STALE => Frame::Stale {
                 req: r.u64()?,
                 fenced: r.u64()?,
+            },
+            tag::NOT_HELD => Frame::NotHeld {
+                req: r.u64()?,
+                chunk: r.u32()?,
+                epoch: r.u64()?,
+                isr_ver: r.u64()?,
+                replicas: r.record_refs()?,
+                isr: r.record_refs()?,
             },
             tag::REFUSED => Frame::Refused {
                 reason: String::from_utf8_lossy(r.short_bytes()?).into_owned(),
@@ -1391,6 +1456,30 @@ impl<'a> R<'a> {
         let n = self.u16()? as usize;
         self.take(n)
     }
+    fn record_refs(&mut self) -> Result<Vec<RecordRef>, DecodeError> {
+        let n = self.u8()? as usize;
+        if n > MAX_RECORD_REFS {
+            return Err(DecodeError::Invalid("too many stores in a record"));
+        }
+        let mut refs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let node = std::str::from_utf8(self.short_bytes()?)
+                .map_err(|_| DecodeError::Invalid("node id is not UTF-8"))?;
+            if !valid_identity_id(node) {
+                return Err(DecodeError::Invalid("node id of a record"));
+            }
+            let mut store = [0; 16];
+            store.copy_from_slice(self.take(16)?);
+            refs.push(RecordRef {
+                node: node.to_string(),
+                store,
+            });
+        }
+        if !valid_record_refs(&refs) {
+            return Err(DecodeError::Invalid("store of a record"));
+        }
+        Ok(refs)
+    }
     /// Exactly the extent's payload, and nothing after it.
     fn data(&mut self, ext: Extent) -> Result<Vec<u8>, DecodeError> {
         let n = ext.len as usize * BLOCK;
@@ -1512,10 +1601,101 @@ mod tests {
                 req: 11,
                 fenced: 12,
             },
+            Frame::NotHeld {
+                req: 18,
+                chunk: 5,
+                epoch: 7,
+                isr_ver: 4,
+                replicas: vec![record_ref("fl-a", 1), record_ref("fl-c", 1)],
+                isr: vec![record_ref("fl-a", 1)],
+            },
             Frame::Refused {
                 reason: "token names another node".into(),
             },
         ]
+    }
+
+    fn record_ref(node: &str, store: u8) -> RecordRef {
+        RecordRef {
+            node: node.into(),
+            store: [store; 16],
+        }
+    }
+
+    /// Sixteen stores fit in each list; a record past a limit is neither sent nor accepted.
+    #[test]
+    fn not_held_limits() {
+        let frame = |refs: Vec<RecordRef>| Frame::NotHeld {
+            req: 1,
+            chunk: 2,
+            epoch: 3,
+            isr_ver: 4,
+            replicas: refs.clone(),
+            isr: refs,
+        };
+        // As `encode`, without its checks.
+        let raw = |refs: &[RecordRef]| {
+            let mut w = W(vec![tag::NOT_HELD]);
+            w.u64(1);
+            w.u32(2);
+            w.u64(3);
+            w.u64(4);
+            for _ in 0..2 {
+                w.u8(refs.len() as u8);
+                for r in refs {
+                    w.short_bytes(r.node.as_bytes());
+                    w.0.extend_from_slice(&r.store);
+                }
+            }
+            w.0
+        };
+        // The count is refused before what it counts is read.
+        let mut many = raw(&[]);
+        many.truncate(many.len() - 2);
+        many.push(17);
+        let why = Err(DecodeError::Invalid("too many stores in a record"));
+        assert_eq!(Frame::decode_v4(&many), why);
+        let longest = "n".repeat(128);
+        let full: Vec<_> = (1..=16).map(|i| record_ref(&longest, i)).collect();
+        let sent = frame(full.clone()).encode_checked().unwrap();
+        assert_eq!(sent[4..], raw(&full));
+        assert_eq!(Frame::decode_v4(&sent[4..]), Ok(frame(full.clone())));
+        // The same node may be named with two stores, during a replacement.
+        assert!(valid_record_refs(&[
+            record_ref("fl-b", 1),
+            record_ref("fl-b", 2)
+        ]));
+        for bad in [
+            [full.clone(), vec![record_ref("m", 1)]].concat(),
+            vec![record_ref("", 1)],
+            vec![record_ref(&"n".repeat(129), 1)],
+            vec![record_ref("a b", 1)],
+            vec![record_ref("fl-a", 0)],
+            vec![record_ref("fl-a", 1), record_ref("fl-a", 1)],
+        ] {
+            assert!(Frame::decode_v4(&raw(&bad)).is_err(), "accepted {bad:?}");
+            assert!(frame(bad).encode_checked().is_err());
+        }
+        let mut not_utf8 = raw(&[record_ref("fl-a", 1)]);
+        not_utf8[1 + 8 + 4 + 8 + 8 + 1 + 2] = 0xff;
+        assert!(Frame::decode_v4(&not_utf8).is_err());
+        let trailing = [raw(&full), vec![0]].concat();
+        assert!(Frame::decode_v4(&trailing).is_err());
+    }
+
+    #[test]
+    fn not_held_is_no_request() {
+        let frame = Frame::NotHeld {
+            req: 1,
+            chunk: 0,
+            epoch: 1,
+            isr_ver: 1,
+            replicas: Vec::new(),
+            isr: Vec::new(),
+        };
+        assert!(crate::session::check_request(&frame).is_err());
+        let profile = flaminio_repl::types::Profile::Ordinary;
+        assert!(crate::session::check_request_identity(profile, &frame).is_err());
     }
 
     #[test]

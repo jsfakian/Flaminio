@@ -361,6 +361,12 @@ func TestAuthorization(t *testing.T) {
 		_, err = tc.c.ConfirmRelease(ctx, &metav1.ConfirmReleaseRequest{Volume: "v", Ref: ref})
 		expect(tc.who+" confirms a release", err, tc.confirm)
 	}
+	for who, c := range map[string]metav1.MetadataServiceClient{"its data plane": nodeA, "another data plane": nodeB, "its agent": agentA} {
+		_, err = c.ForgetNode(ctx, &metav1.ForgetNodeRequest{Node: "fl-a"})
+		expect(who+" forgets a node", err, codes.PermissionDenied)
+	}
+	_, err = admin.ForgetNode(ctx, &metav1.ForgetNodeRequest{Node: "nobody"})
+	expect("an administrator forgets a node not registered", err, codes.NotFound)
 	_, err = nodeA.ReplaceReplicaStore(ctx, &metav1.ReplaceReplicaStoreRequest{Volume: "v"})
 	if code(err) == codes.PermissionDenied {
 		t.Fatalf("target io replace refused by auth: %v", err)

@@ -25,7 +25,7 @@ lease confirmation or a write acknowledgement. A reusable node name is not repli
 Ordinary mutations, Attach and replica sessions require identity mode `ACTIVE`. A new or
 existing database starts in `LEGACY`. Enrollment is administrator maintenance. Snapshot
 and root identity profiles are not implemented: requesting them refuses before allocation.
-#13 retained-fence cleanup, #51 catch-up, #58 roots and #72 capacity accounting are not
+#51 catch-up, #58 roots and #72 capacity accounting are not
 implemented here.
 
 Write versions are `(epoch, seq)`. `seq` restarts at 0 in each epoch and increases with every
@@ -111,8 +111,9 @@ an expired request or an earlier target instance cannot answer a later batch.
 
 A target talks to each replica over a **session**: one ordered connection, opened by
 `HelloIdentity`. Session numbers increase within an epoch. The chunk set is captured by the
-target when it sends Hello and travels with that request; later placement changes cannot alter
-the rows its reply must contain. Every identity session requires mutual TLS and exact ALPN
+target when it sends Hello and travels with that request. The reply has a row for each of them that
+the replica holds; one without a row gets nothing from the reply, and the session opens all the
+same. Every identity session requires mutual TLS and exact ALPN
 `flaminio-repl/4`. Legacy `Hello` / `Fenced` frames are refused. The synthetic local Hello uses
 the same bootstrap.
 
@@ -128,6 +129,9 @@ selects the profile from the volume's first epoch.
   A missing or changed identity, an unsupported profile, an incomplete grant or a metadata
   outage refuses the session. A higher durable fence still answers `Stale`.
   - A **MEMBER** grant never creates a missing chunk.
+  - A chunk whose record does not name this store has a row of its own in the grant,
+    **ROLE_NOT_HELD** (docs/issues/13): the replica creates nothing for it and reports no row,
+    even if a copy is still on its disk, and the session's other chunks open as usual.
   - Only an **INITIAL**, **MOVE_DEST** or **REPLACEMENT_DEST** grant may create an empty
     destination chunk. INITIAL is consumable per exact chunk and ref: after the create and
     fence are durable, metadata completion consumes that pending authority, and a new Hello
@@ -137,9 +141,9 @@ selects the profile from the volume's first epoch.
   - After authorization, a positive-incarnation session may delete earlier-incarnation chunks,
     then durably sets `fenced_epoch := epoch`. The checked fence must be durable before the
     session is Ready. The replica then replies `FencedIdentity` with its actual store UUID and
-    generation and the uncertain set of every held required chunk.
-  - Newly created authorized chunks have explicit empty rows; retained moved/released chunks
-    may appear as extra rows. An empty MEMBER row is not trusted as earned data.
+    generation and the uncertain set of every chunk that it holds, but those granted ROLE_NOT_HELD.
+  - Newly created authorized chunks have explicit empty rows; retained copies that the Hello did
+    not name may appear as extra rows. An empty MEMBER row is not trusted as earned data.
 - **A later move, replacement or role change** closes the old session. The target sends a new
   Hello; there is no in-place grant extension. `BeginResync` on a session opened before that
   change is refused.
@@ -150,9 +154,11 @@ selects the profile from the volume's first epoch.
   waits for the request timeout, which fails the member.
 - **Before accepting a Hello reply**, the target validates the complete `FencedIdentity`
   report: the actual store UUID and generation match the session, sorted unique in-range chunk
-  IDs, every captured required chunk present, bounded counts and checked ordered nonoverlapping
+  IDs, bounded counts and checked ordered nonoverlapping
   extents within chunk geometry. A non-Fenced or malformed reply grants no session, lease,
-  first-fence or ready facts. `Stale` still deposes first. Both local and remote reply paths
+  first-fence or ready facts. A chunk that the Hello named and the reply leaves out is no error:
+  it is not taken as fenced there, so the target waits for that member as for one that does not
+  answer (§6), and if the member was in the chunk's ISR the target logs it, once a reply. `Stale` still deposes first. Both local and remote reply paths
   use this validation. The Fenced codec checks counts, shape and body size before
   allocation/send; an encoding refusal writes no bytes.
 - **A volume created again** (docs/issues/30): its token carries its first epoch, above every
@@ -167,12 +173,30 @@ selects the profile from the volume's first epoch.
   volume skips this delete.
 - **Every other request** carries `(epoch, session)`:
   - `epoch < fenced_epoch` gets `Stale`;
-  - any other session that is not the current one is **dropped** without effect.
+  - any other session that is not the current one is **dropped** without effect;
+  - a chunk of the session that the replica has none to serve from, as its role is ROLE_NOT_HELD
+    or its copy was deleted since, gets **`NotHeld`** (below).
 
   So a message delayed on an old connection can never act after a new session has started.
   A Write's version and optional prune, and a Settle's bound, must also carry that session's
   epoch; a foreign-epoch field drops the request before uncertainty changes. A same-epoch
   bound remains the target's existing claim about completed writes.
+- **`NotHeld`** (docs/issues/13) tells a target that missed the commit of its own drop: the
+  answer was lost, and the copy is deleted.
+  - *The replica* reads the chunk's record from the metadata service, one read at a time, and
+    answers with it, if it does not name this store. If the read fails or the record names the
+    store, the request is dropped. Nothing about deleted copies is remembered.
+  - *The target* adopts the record only if it equals a change that this target proposed and that is
+    still open, epoch and version included, and that drops the sender and no other ISR member. So a
+    node that lies can only have itself dropped. At most 4 open proposals a chunk are kept.
+  - *An adopted drop is provisional,* since the sender may have quoted it before it was committed.
+    The target goes on without the sender, but sends the same drop again, in a request of its own,
+    before any other change of the chunk, until the metadata service's answer or view settles it.
+    Until then, a join that was under way stays pending, and members that another open drop leaves out
+    are not read. If another change was committed at that version, or the drop is refused at the old
+    one, the target is deposed, and the volume attaches again.
+  - *Any other `NotHeld`* fails the session, except one from a store that the target's view no
+    longer names: that only fails the request, whose work goes to another member.
 - **On timeout**, the target treats a request as failed, closes that session, and opens a new
   one with a new number later. Replies on a closed session are ignored.
 - **One target per epoch, for its whole life.** Session numbers are the target's own
@@ -455,7 +479,8 @@ serves I/O.
   (docs/issues/78).
 - **An administrator only requests a move.** `MoveReplica{chunk, from, to}` records
   `moving = (from, to)` on the chunk. It is refused unless `from` holds a replica, `to` does
-  not, no move is pending, and `to` is not draining. It changes neither the replica set nor the
+  not and has no released copy of it left to delete, no move is pending, the chunk has room for one
+  more release (below), and `to` is neither draining nor forgotten. A refusal says why. It changes neither the replica set nor the
   ISR, and bumps no version.
 - **The request keeps the volume's failure domain** (docs/issues/18). Under `strict`, it is refused
   when `to` shares a domain at the volume's level with a replica that stays (every one but `from`),
@@ -541,7 +566,17 @@ copies, and confirms them. A confirmation names the revision of each chunk's rec
 listing, with the exact store, its generation and the volume's first epoch. One listed before a
 later change to the chunk is refused, so a copy that was placed there
 again is never confirmed away. A chunk with two unconfirmed releases cannot move or be replaced
-again until one is confirmed; a store that is gone never confirms (#13).
+again until one is confirmed.
+
+A node keeps no fence for a volume of which it deleted the last copy. An older target is refused there all the same:
+every session needs a grant, and the metadata service grants none for an epoch that is not the volume's.
+
+A target that missed the commit of its own drop learns of it from the node that deleted the copy
+(`NotHeld`, §3).
+
+A store that is gone never confirms. For a node gone for good, an administrator's `ForgetNode` clears the releases and
+tombstone rows of all its stores, and marks the node: no later move, placement or registration names it
+(docs/issues/13).
 
 ## 8. Timing assumptions
 
@@ -620,6 +655,17 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
    unsupported snapshot or root profile refuses before allocation. Snapshot-stage and root
    completeness are not claimed.
 
+   Its replacement runs (`sim/replacement.rs`) also move and lose chunks, with each node's sweep of
+   released copies as a listing that may be old when it deletes, and with a lookup that reads the
+   volume's epoch and the chunk's record apart. In runs of their own, one node **forges** its answers:
+   `NotHeld` with a record that no change made, of another epoch, of a proposal that is closed or
+   that drops others, or with its own open drop before it is committed. What is checked: a target
+   adopts only a record that was committed, or a drop of the sender that the sender itself quoted
+   early; an early one ends as the drop made, or with the target deposed; no copy in use is deleted;
+   and a forgotten node gets no chunk back. One risk is accepted: if another node is attached before an
+   early drop is made, it may count the sender's copy, which may lack writes. From then on, that chunk's
+   data is not checked in the run.
+
 7. **Held volumes** (docs/issues/17), against the simulator's own record of who holds the volume: no
    maintenance attach, start or end is applied while a client holds it, and the metadata's word on
    held agrees with that record after every request.
@@ -685,6 +731,20 @@ on 2026-11-04 (docs/issues/11):
 | Grant a placed move destination REJOIN (§7, moves) | `catches_placed_destination_rejoins` |
 | Delete a released copy from an old listing (§7) | `catches_delete_by_old_listing` |
 | Confirm a release without its revisions (§7) | `catches_confirm_without_revision` |
+| Move a chunk to a store that still has to delete its copy (§7) | `catches_move_while_released` |
+| Forget a node's releases without marking the node (§7) | `catches_forget_without_mark` |
+| Refuse a whole grant for one chunk not assigned to the store (§3) | `catches_refuse_unassigned` |
+| Take a named chunk without a row as fenced (§3) | `catches_fence_without_a_row` |
+| Adopt a `NotHeld` record of another epoch (§3) | `catches_not_held_any_epoch` |
+| Adopt any record of the next version (§3) | `catches_not_held_any_next_version` |
+| Adopt a proposal that was refused or given up (§3) | `catches_not_held_keep_closed` |
+| Adopt a proposal that does not drop the sender (§3) | `catches_not_held_any_sender` |
+| Adopt a proposal that leaves out other members too (§3) | `catches_not_held_other_leavers` |
+| Take an adopted drop for committed, and not send it again (§3) | `catches_not_held_is_final` |
+| Read again, after an adoption, from members that open changes leave out (§3) | `catches_not_held_forgets_blocks` |
+| Read from a joiner of an adopted drop before a view confirms it (§3) | `catches_not_held_reads_joiners` |
+| End a pending join once a drop without it is adopted (§3) | `catches_not_held_ends_join` |
+| Leave lost members out of an adopted drop that is sent again (§3) | `catches_resend_without_lost_members` |
 | Clean up a first-epoch-0 volume's chunks (§3) | `catches_legacy_zero_epoch_cleanup` |
 | Collect a create plan that a live authority still names | `identity_gc_weak_classifier_is_required_counterexample` |
 | Reconstruct a replacement from the dirty set only | `catches_replacement_dirty_only` |

@@ -13,6 +13,7 @@
 
 pub mod clock;
 pub mod engine;
+mod lookup;
 pub mod net;
 pub mod replica;
 

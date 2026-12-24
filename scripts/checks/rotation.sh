@@ -284,11 +284,10 @@ stop_pod() {
     wait_for "the pod's volume to be detached" 300 unheld "$pod_volume"
 }
 gone() { admin tombstones </dev/null | jq -e --arg v "$1" 'all(.tombstones[]?; .volume != $v)' >/dev/null; }
-# Its volume may have a replica on fl-c, whose deletion may have to be confirmed by hand.
+# And its volume, on every node that has a copy.
 delete_namespace() {
     kubectl_w delete namespace "$ns" --ignore-not-found --wait=true --timeout=300s </dev/null >/dev/null || return
-    [[ -z $pod_volume ]] || (wait_for "$pod_volume to be deleted everywhere" 180 gone "$pod_volume") ||
-        "$SCRIPTS/lab.sh" vol-confirm "$pod_volume" "$VM_C" </dev/null
+    [[ -z $pod_volume ]] || wait_for "$pod_volume to be deleted everywhere" 180 gone "$pod_volume"
 }
 
 # --- Restoring ---
@@ -312,17 +311,6 @@ try() {
 }
 
 heal() { run_on_vm "$1" "$SCRIPTS/guest/partition.sh" off </dev/null >/dev/null; }
-
-# The volume of the expiry step. It has a replica on fl-c, whose deletion may have to be confirmed.
-delete_expiry_volume() {
-    local rc=0
-    # Not in a condition: bash would ignore errexit in it.
-    set +e
-    (set -e; delete_volume "$volume") </dev/null
-    rc=$?
-    set -e
-    ((rc == 0)) || "$SCRIPTS/lab.sh" vol-confirm "$volume" "$VM_C" </dev/null
-}
 
 # restart KIND WHERE NAME ...: a process that did not pick up its pair.
 restart() {
@@ -379,7 +367,7 @@ restore() {
     try "the metadata service does not answer: see make etcd-status and make meta-status" meta_answers
     try "start the nodes of $VM_A and $VM_B by hand (make node-up)" ensure_nodes </dev/null
     try "start $VM_C's node by hand (scripts/lab.sh data-node-up)" ensure_node_c </dev/null
-    ((made_ns == 0)) || try "delete the namespace $ns by hand" delete_namespace
+    ((made_ns == 0)) || try "delete the namespace $ns by hand; if only its volume ${pod_volume:-} is left, start the nodes that metactl tombstones names" delete_namespace
     try "cannot tell whether csi-test left its namespaces flaminio-test and flaminio-test-block: delete them before the next rotation-test" csi_leftovers
     try "some process does not use its new pair" wait_current
     rc=$?
@@ -393,7 +381,7 @@ restore() {
         done < <(sort -u -k1,3 <<<"$rows")
         try "some process still does not use its new pair ($logs/stale): restart it by hand" wait_current
     fi
-    [[ -z $volume ]] || try "delete $volume by hand: VOL=$volume make vol-delete, then scripts/lab.sh vol-confirm $volume $VM_C" delete_expiry_volume
+    [[ -z $volume ]] || try "delete $volume by hand: VOL=$volume make vol-delete" delete_volume "$volume" </dev/null
 }
 
 # It restores by itself: a signal that comes just as the check fails, before `restore` ignores it, would
@@ -545,7 +533,7 @@ expire() {
     log "one renewal later $VM_C is in every ISR of $volume, with no restart"
     stop_renewing
     start_renewing
-    delete_expiry_volume
+    delete_volume "$volume" </dev/null
     volume=""
 }
 

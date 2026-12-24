@@ -1219,19 +1219,12 @@ impl Sim {
                 let local = n.clock.local(self.now);
                 if let Some(t) = n.target.as_mut() {
                     // Only the target that still owns this exact pending Hello can gain
-                    // authority from the reply. Its query exposes the send-time chunk set;
-                    // old replies and dead/replaced targets must not be associated anew.
+                    // authority from the reply: old replies and dead/replaced targets must not
+                    // be associated anew.
                     let invalid_hello = m.vol == VOL
                         && !matches!(m.body, Response::Stale { .. })
-                        && t.hello_chunks_for_reply(p.from, m.epoch, m.session, m.req)
-                            .is_some_and(|required| {
-                                !valid_fenced(
-                                    &m.body,
-                                    required,
-                                    self.cfg.chunks,
-                                    self.cfg.blocks_per_chunk,
-                                )
-                            });
+                        && t.awaits_hello(p.from, m.epoch, m.session, m.req)
+                        && !valid_fenced(&m.body, self.cfg.chunks, self.cfg.blocks_per_chunk);
                     let before = invalid_hello.then(|| t.fenced_authority(p.from));
                     // A report the target ignores (a stale session) leaves the reply to it.
                     if fail && t.on_read_failed(local, p.from, m.epoch, m.session, m.req) {

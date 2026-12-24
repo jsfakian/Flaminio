@@ -487,3 +487,148 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Units and their state: [units.md](units.md). Every round is read-only, on a frozen checkout, by reviewers who have
+not seen the code before.
+
+### Round 1, the core — e667aaa0 (code)
+
+No Critical or High; no way found for an honest run to adopt an uncommitted record or to lose an acknowledged write.
+- **R1-A1 (Medium):** the vectors were not committed with their generator; they came with the next commit.
+- **R1-A2, A3 (Medium), A4 (Low):** no test of reads, digests, probes and copies answered `NotHeld`, of a proposal
+  sent again and refused, of the retired digest and a wrong sender. **R1-A5 (Low):** no check that honest runs get there.
+
+### Round 1, the core and the metadata service — be46cff5 (security)
+
+No Critical or High, and no way around the authorization.
+- **R1-S1 (Medium):** deleting a volume whose copies are not located freed its id at once.
+- **R1-S2 (Medium):** a member that quotes its own uncommitted drop left the target unable to change the chunk's ISR.
+- **R1-S3, S4 (Nits):** a missing row is no longer visible; what a forgotten node may still do was not stated right.
+
+### Round 1, the metadata service — be46cff5 (code)
+
+No Critical or High; for each race with the mark, the compare that closes it was named and checked.
+- **R1-B1, B2 (Medium):** no test that the clearing leaves a deleting volume alone, nor of the header compare that keeps
+  it from undoing an unhold.
+- **R1-B3 (Low):** a published tombstone could go before its chunk records. **R1-B4 (Low):** `forget` had 30 s.
+  **R1-B5 (Low):** a deletion failed when a node was forgotten during it. **R1-B6, B7 (Nits):** the help, the lab guide.
+
+### Round 1, the node — 12695364 (security)
+
+No Critical, High or Medium.
+- **R1-T1 (Low):** a target that lies about a volume's size left it on a node that holds nothing, which then refused
+  honest sessions until a restart.
+- **R1-T2 (Low, reachable before, easier now):** a grant answered late passed a newer fence held only in memory. An older
+  target could get a session, or leave a stray copy; its reads and writes were refused as stale.
+- **R1-T3 (Nit):** lookups are bounded in number, not in rate.
+
+### Found on the way
+
+With more than the usual calls lost, some simulated runs never settle, also without this change (09331e63: 2, 8 and 10
+of 8000 seeds at 30, 50 and 60 % loss; none at the usual 3 %). A chunk that is moving, with its ISR at the minimum, whose
+other replicas lose their stores, waits for ever: the replacement waits for the move, and the move cannot drop its source.
+The traced runs were with this change's code. `stuck()` in the simulator leaves out this state only. It has its own issue.
+
+### Round 1, the node — 12695364 (code)
+
+No Critical or High.
+- **R1-N1 (Medium):** no test where the target's own copy is the one that is gone.
+- **R1-N2, N3 (Low):** paged lookups had no engine test; a paged volume created again was read at each request.
+- **R1-N4 to N7 (Nits):** a high chunk may wait for low ones; one forgery that never arrived; three untested lines;
+  leftovers.
+
+### Round 2, the metadata service — 5a612c3a (code and security)
+
+Round 1's findings on it are closed. No Critical or High.
+- **R2-B1 (Medium):** the check of enrollment's records went by name only, so a leftover record kept the id of an ordinary
+  volume, created later, for ever.
+- **R2-B2 (Medium), B3 (Low):** no test that a deletion tried again leaves a new volume of the same name alone, nor of
+  a name that is the prefix of another.
+- **R2-B4, B5 (Nits):** what item 25 leaves out; the cost of the check at ordinary deletions.
+
+### Round 2, the core and the node — 68e9ab47 (security)
+
+Round 1's security findings are closed for what they described. No Critical or High.
+- **R2-S1 (Medium):** the adopted drop was sent again without a destination whose store was lost: refused for ever,
+  without a pause, holding up the volume's other changes.
+- **R2-S2 (Low):** a quoted drop could end another node's pending join, which then came back without the writes
+  acknowledged meanwhile.
+- **R2-S3, S4 (Nits):** answered lookups have no limit in rate; a log line called the record committed.
+
+### Round 1, the lab and the documents — cf8e2630 (code and security)
+
+No Critical or High; the offline tests pass, also on 2 CPUs.
+- **R1-L1 (Medium):** the lab guide had a node formatted right after its drain, before it confirmed its releases.
+- **R1-L2 (Low, there before):** the write campaign formats a store that may owe other deletions. **R1-L3 (Low):** "no
+  tombstone left" could be untrue. **R1-L4 (Low):** `resync.sh` could leave its volume without a word.
+- **Five Nits:** a stale list of nodes in a message, and wording.
+
+### Round 3, the metadata service — 7a270a63 (code and security)
+
+Round 2's findings are closed; the cost of the check (R2-B5) is bounded in memory, and still grows with enrollment's
+records.
+- **R3-B1 (Low):** an enrollment record without a revision, which only damage can leave, freed the id. It counts now.
+- **Nits:** a wrong sentence in item 25; and, on `main` too, the deletion of a damaged volume tried again could delete
+  a new volume of its name. It stops now when the header is not the one it found.
+
+### Round 2, the core and the node — 68e9ab47 (code)
+
+Round 1's findings are closed. No Critical or High, and no bug beyond those of the security review of the same commit.
+- **R2-D1, D2 (Medium):** no test that an accepted session sets the shape of a volume with no chunk here, nor that the
+  reads other open drops block stay blocked after an adoption.
+- **R2-D3 (Low):** one injected bug was caught by a single seed. **R2-D4 (Nit):** the simulator excused a whole history
+  where only what follows the takeover is at risk.
+
+### Round 2, the lab and the documents — 004f6493 (code and security)
+
+Round 1's findings are closed, and no path was found that formats a store with copies to delete.
+- **R2-L1 (Medium):** the guide and a warning said that deleting the volume clears a release of an earlier store. It moves
+  into the volume's tombstone, and the id stays taken: only `forget` clears it.
+- **Four Nits,** all fixed: advice that did not cover an attached volume or a lost disk, a guard that did not stop a
+  pasted block, a warning repeated at each poll, and a listing that raced a confirmation was not tried again.
+
+### Round 3, the core and the node — d10681f0 (security)
+
+Nothing Low or worse. R2-S1 and R2-S2 are closed; 24000 further simulated runs with a forging node, in three settings,
+had no failure.
+- **R3-S1 (Nit, accepted):** adopted drops go one a request, so many of them settle one after the other (decisions, 23).
+
+### Round 3, all parts — d10681f0 (code)
+
+Nothing Low or worse: the data plane's fixes, and those made to the metadata service and the lab after their last rounds.
+Round 2's findings are closed. **The review loop is clear.**
+- **R3-D1 (Nit, fixed later, with the additions below):** a peer that asks for more than 256 chunks not held within 3 s fills the cache of lookups, which
+  then saves no more reads. Every request is still answered.
+
+### Conformance, first run — 7ff004a6: FAIL
+
+The code does what the decisions say, and nothing found risks data. Missing: parts of S2, S3, S6, S14 and S16 that the plan's
+fit had called done, `flaminio-meta releases`, two lab checks, and documents that were wrong or lacked something.
+All of it is built or corrected, none dropped (decisions, after item 4).
+
+### Conformance, second run — b7cb9f96: PASS
+
+All ten gaps are closed. Left: Nits in the records, now written down, and the lab runs, which are owed.
+
+### Round 4, what the conformance check had asked for — b7cb9f96 (code and security)
+
+No Critical, High or Medium.
+- **R4-1 (Low):** the guide's wait before a store is formatted passed with a release of a quarantined or half deleted
+  volume. `releases` names such volumes now. Its test found that one damaged header failed the listing for all volumes, so
+  that the node deleted no released copy: fixed.
+- **Three Nits,** fixed: a comment, two checks that took a failed command for an empty list, a long line.
+
+### Round 5, the listing of releases — e887a45d (code and security)
+
+No Critical or High.
+- **R5-1 (Medium):** no test of a volume with placed copies only. **R5-2 (Medium), R5-3 (Low):** a chunk whose stores
+  enrollment could not tell, or a damaged one that was never moved, was not named.
+- **R5-4 (Low):** the guide's `make vol-delete` without a name would have deleted `vol1`.
+- **R5-5 to R5-7 (Low):** a displaced assertion; a damaged header is logged now; no test that a failing etcd fails the page.
+
+### Round 6, the same — 12e58c86 (code and security)
+
+Nothing Low or worse. **The review loop is clear.** Three Nits, fixed: a damaged record that is still valid JSON is
+named too, and two sentences of the guide.

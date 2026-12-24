@@ -113,6 +113,25 @@ pub enum Reply {
     Nothing,
     /// Send `Refused` with the reason, then close the connection.
     Close(String),
+    /// Answer `NotHeld` if the chunk's record does not name this store, else nothing: the engine
+    /// reads the record. Nothing is sent for the reply itself.
+    Lookup(Lookup),
+}
+
+/// A request for a chunk that its session names and that is not held here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lookup {
+    pub session: SessionRef,
+    pub req: u64,
+    pub chunk: u32,
+}
+
+/// A chunk's copy on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChunkCopy {
+    pub volume: Uuid,
+    pub index: u64,
+    pub fence: u64,
 }
 
 #[derive(Debug)]
@@ -460,10 +479,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         if let Some(reason) = self.unsupported.get(&uuid) {
             return Err(format!("volume unsupported on this node: {reason}"));
         }
-        if let Some(v) = self.vols.get(&uuid)
-            && (first_epoch == 0 || self.core.fenced(v.id) >= first_epoch)
-            && (v.chunk_size != chunk_size || v.size != size)
-        {
+        if let Some(v) = self.other_geometry(uuid, first_epoch, size, chunk_size) {
             return Err(format!(
                 "volume exists here with {} bytes in {}-byte chunks",
                 v.size, v.chunk_size
@@ -511,6 +527,29 @@ impl<D: BlockDevice> ReplicaService<D> {
         Ok(self.drive_store(id, actions))
     }
 
+    /// The volume, if chunks of it are here in another geometry. Only they bind it: neither the
+    /// token nor the grant says that a Hello's is right.
+    fn other_geometry(
+        &self,
+        uuid: Uuid,
+        first_epoch: u64,
+        size: u64,
+        chunk_size: u64,
+    ) -> Option<&Vol> {
+        self.vols.get(&uuid).filter(|v| {
+            !v.chunks.is_empty()
+                && (first_epoch == 0 || self.core.fenced(v.id) >= first_epoch)
+                && (v.chunk_size != chunk_size || v.size != size)
+        })
+    }
+
+    /// The Hello that creates a volume's first chunk here gives it its geometry.
+    fn set_geometry(&mut self, uuid: Uuid, size: u64, chunk_size: u64) {
+        if let Some(v) = self.vols.get_mut(&uuid).filter(|v| v.chunks.is_empty()) {
+            (v.size, v.chunk_size) = (size, chunk_size);
+        }
+    }
+
     /// Applies metadata grant answers and returns the next bootstrap actions.
     pub fn grant_opened(
         &mut self,
@@ -539,13 +578,26 @@ impl<D: BlockDevice> ReplicaService<D> {
         id: BootstrapId,
         proof: ReplicaGrantProof,
     ) -> Vec<BootstrapAction> {
-        let Some(volume) = self.attempts.get(&id).map(|attempt| attempt.volume.clone()) else {
+        let Some(a) = self.attempts.get(&id) else {
             return Vec::new();
         };
-        let fence = self.volume_fence(&volume);
+        let (uuid, size, chunk_size) = (a.uuid, a.size, a.chunk_size);
+        // A volume with no chunk here has its fence in memory only.
+        let fence = (self.volume_fence(&a.volume)).max(self.core.fenced(a.vol));
+        // Another Hello may have created chunks since this one began.
+        let other = self.other_geometry(uuid, a.hello.first_epoch, size, chunk_size);
+        let refused = other.is_some();
         let Some(attempt) = self.attempts.get_mut(&id) else {
             return Vec::new();
         };
+        if refused {
+            let mut actions = attempt.boot.cancel(id, "geometry");
+            actions.push(BootstrapAction::Refused {
+                id,
+                reason: "geometry",
+            });
+            return actions;
+        }
         let actions = attempt.boot.grant_finished(id, proof, fence);
         self.drive_store(id, actions)
     }
@@ -701,6 +753,8 @@ impl<D: BlockDevice> ReplicaService<D> {
                             continue;
                         }
                         self.core.raise_fence(vol, session.epoch);
+                        let blocks = (attempt.chunk_size / BLOCK as u64) as Block;
+                        self.core.set_chunk_blocks(vol, blocks);
                         let map = allowed.iter().map(|row| (row.chunk, *row)).collect();
                         self.core.install_session(vol, session, map);
                     }
@@ -721,7 +775,6 @@ impl<D: BlockDevice> ReplicaService<D> {
             return Err("attempt".into());
         };
         let uuid = attempt.uuid;
-        let volume = attempt.volume.clone();
         if first_epoch == 0 {
             return Ok(());
         }
@@ -732,14 +785,21 @@ impl<D: BlockDevice> ReplicaService<D> {
             && self.core.fenced(v.id) < first_epoch
         {
             let vol = v.id;
-            self.vols.remove(&uuid);
             self.core.remove_volume(vol);
+            // The Hello's session needs the volume, though it may create no chunk of it.
+            let volume = Vol {
+                id: vol,
+                size: attempt.size,
+                chunk_size: attempt.chunk_size,
+                chunks: BTreeSet::new(),
+                last_session: self.sessions,
+            };
+            self.vols.insert(uuid, volume);
         }
         if let Some(attempt) = self.attempts.get_mut(&id) {
             attempt
                 .boot
                 .set_held(held_of(&self.store, uuid, &self.vols));
-            let _ = volume;
         }
         Ok(())
     }
@@ -788,6 +848,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         self.core
             .add_chunk(vol, chunk, blocks)
             .map_err(|error| format!("add chunk to replica core: {error:?}"))?;
+        self.set_geometry(uuid, size, chunk_size);
         self.vols
             .entry(uuid)
             .or_insert(Vol {
@@ -1398,6 +1459,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                 Action::Reply(r) => replies[i] = Some(Reply::Send(response_frame(req, r))),
                 Action::Fence { .. } => unreachable!("Hello never reaches handle"),
                 Action::Drop => replies[i] = Some(Reply::Nothing),
+                Action::NotHeld { chunk } => replies[i] = Some(lookup(*s, req, chunk)),
                 Action::Write { chunk, ext, .. } => {
                     let Frame::Write { version, data, .. } = f else {
                         unreachable!("a write action comes from a write")
@@ -1611,6 +1673,12 @@ impl<D: BlockDevice> ReplicaService<D> {
                     .expect("staged")
                     .replies
                     .push(Some(Reply::Nothing)),
+                Action::NotHeld { chunk } => self
+                    .staged
+                    .as_mut()
+                    .expect("staged")
+                    .replies
+                    .push(Some(lookup(*s, req, chunk))),
                 other => self
                     .staged
                     .as_mut()
@@ -1831,6 +1899,7 @@ impl<D: BlockDevice> ReplicaService<D> {
             },
             Action::Reply(r) => Admit::Reply(Reply::Send(response_frame(req, r))),
             Action::Drop => Admit::Reply(Reply::Nothing),
+            Action::NotHeld { chunk } => Admit::Reply(lookup(s, req, chunk)),
             other => Admit::Reply(Reply::Close(format!(
                 "unexpected action for a read: {other:?}"
             ))),
@@ -1864,6 +1933,26 @@ impl<D: BlockDevice> ReplicaService<D> {
         s.store == self.store_id
             && s.store_generation == self.store_generation
             && self.core.session_identity(s.vol) == Some(s.core())
+    }
+
+    /// Whether a request of session `s` for the chunk is still to be answered `NotHeld`.
+    pub fn not_held(&self, s: SessionRef, chunk: u32) -> bool {
+        self.session_current(s) && self.core.not_held(s.vol, s.epoch, s.session, chunk)
+    }
+
+    /// The copies on this node, or those of one volume, by volume then index.
+    pub fn copies(&self, volume: Option<&str>) -> Vec<ChunkCopy> {
+        let only = volume.map(volume_uuid);
+        let mut copies: Vec<_> = (self.store.chunks().into_iter())
+            .filter(|c| only.is_none_or(|uuid| c.key.volume == uuid))
+            .map(|c| ChunkCopy {
+                volume: c.key.volume,
+                index: c.key.index,
+                fence: c.fenced_epoch,
+            })
+            .collect();
+        copies.sort_unstable();
+        copies
     }
 
     /// Durably fences all remaining chunks before listing them or forgetting any volatile
@@ -1997,6 +2086,14 @@ impl<D: BlockDevice> ReplicaService<D> {
     }
 }
 
+fn lookup(session: SessionRef, req: u64, chunk: u32) -> Reply {
+    Reply::Lookup(Lookup {
+        session,
+        req,
+        chunk,
+    })
+}
+
 fn clone_err(e: &StoreError) -> StoreError {
     StoreError::Invalid(e.to_string())
 }
@@ -2068,7 +2165,8 @@ fn req_of(f: &Frame) -> u64 {
         | Frame::Data { req, .. }
         | Frame::Digests { req, .. }
         | Frame::Mappings { req, .. }
-        | Frame::Stale { req, .. } => *req,
+        | Frame::Stale { req, .. }
+        | Frame::NotHeld { req, .. } => *req,
         Frame::Refused { .. } => 0,
     }
 }
@@ -2124,6 +2222,7 @@ fn response_frame(req: u64, r: Response<()>) -> Frame {
         Response::Data(()) => unreachable!("reads are carried out by the service"),
         Response::Digests(_) => unreachable!("digests are carried out by the service"),
         Response::Mapped(_) => unreachable!("mappings are carried out by the service"),
+        Response::NotHeld { .. } => unreachable!("the core asks for a lookup instead"),
     }
 }
 

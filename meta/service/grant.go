@@ -432,7 +432,8 @@ func assignmentFor(h domain.IdentityHeader, c domain.IdentityChunk, chunk uint32
 		}
 		row.Operation = mustHex(c.MoveOperation)
 	default:
-		return nil, status.Error(codes.FailedPrecondition, "ref is not assigned this chunk")
+		// The grant's other chunks still open: only this one gives the store nothing.
+		return &metav1.SessionAssignment{Chunk: chunk, Role: metav1.Role_ROLE_NOT_HELD, Ref: row.Ref, ChunkVersion: c.ISRVer}, nil
 	}
 	return row, nil
 }

@@ -34,15 +34,13 @@ ln -s "$scripts/guest" "$t/repo/scripts/guest"
 #   csi, csi-error      the driver is installed, or the cluster does not answer
 #   namespace           flaminio-test exists; late-namespace: someone makes it during the run
 #   fail-load, fail-kill, fail-fill               the load, the crash or the pod's fill fails
-#   fail-drain.N        it fails after its first volume moved; with stall, no maintenance target
-#                       starts after that, so that only volumes with a client move
+#   fail-drain.N        it fails after its first volume moved
 #   asked-only.N        its maintenance is asked for, and stays starting
 #   bad-copy=N          what fl-c gets of volume -N is wrong
 #   fail-delete=N       volume -N cannot be deleted
-#   stay                fl-c never gives the pod's volume back
+#   stay                fl-c does not delete its copy of the pod's volume
 #   late                the pod holds its volume too late
 #   no-pvc              the pod's volume is never provisioned
-#   no-restart          the pod, once stopped, does not become Ready again
 #   no-pinned           the pod does not become Ready on one given node
 #   fail-namespace      the first deletion of the namespace times out
 #   old-epoch           no target after the crash
@@ -150,12 +148,10 @@ write_load() {
 wait_isr_full() { :; }
 vol_degraded() { echo 0; }
 meta_try() { local rc=0; META_OUT=$(metactl fl-a fl-a "$@" 2>"$STATE/meta-err") || rc=$?; META_ERR=$(<"$STATE/meta-err"); return "$rc"; }
-no_releases_on_c() { rec "released $VOL"; }
 delete_volume() {
     rec "delete_volume $1"
-    [[ $(cat "$STATE/at/$1" 2>/dev/null) != fl-c ]] || die "$1 is pending for fl-c, which has no sweep"
     [[ ! -e $STATE/fail-delete || $1 != *-$(cat "$STATE/fail-delete") ]] || die "deleting $1 failed"
-    rm -f "$STATE/at/$1"
+    rm -f "$STATE/at/$1" "$STATE/held/$1" # it detaches it first
 }
 cmd_drain_test() { rec "drain-test $VOL"; echo fl-a >"$STATE/held/$VOL"; echo "   0s fl-b: 4 chunk replicas left, 4 moving; $VOL: in use on fl-a" >&2; }
 csi_test_manifest() { echo "manifest $*"; }
@@ -167,7 +163,7 @@ scaled() {
         rm -f "$STATE/pod" "$STATE/held/pvc-1"
     else
         touch "$STATE/pod"
-        [[ -e $STATE/no-restart || (-e $STATE/no-pinned && $2 == 1) ]] || echo fl-a >"$STATE/held/pvc-1"
+        [[ -e $STATE/no-pinned && $2 == 1 ]] || echo fl-a >"$STATE/held/pvc-1"
     fi
 }
 # found_or_not NAME ARGS...: kubectl's answer for NAME, if there is one (empty: none).
@@ -182,16 +178,14 @@ kubectl_lab() {
             [[ -e $STATE/pod ]] && jq -cn --arg r "$([[ -e $STATE/held/pvc-1 ]] && echo True || echo False)" \
                 '{metadata: {name: "data-0"}, status: {conditions: [{type: "Ready", status: $r}]}}'
             ;;
-        "get pvc") [[ -e $STATE/at/pvc-1 ]] && echo pvc-1 ;;
+        "get pvc") rec "get pvc"; [[ -e $STATE/at/pvc-1 ]] && echo pvc-1 ;;
         "exec -n") [[ ! -e $STATE/fail-fill ]] ;;
         "scale statefulset") rec "scale ${*: -1}"; scaled "$(sed 's/.*=//' <<<"${*: -1}")" ;;
         "patch statefulset") rec "patch ${*: -1}"; scaled $(jq '.spec | .replicas, (.. | .nodeSelectorTerms? // empty | length)' <<<"${*: -1}") ;;
-        "delete pod") rec "delete pod" ;;
         "delete namespace")
             rec "delete namespace $3 ${*:4}"
             if [[ -e $STATE/fail-namespace ]]; then rm "$STATE/fail-namespace"; return 1; fi
-            # fl-c never confirms by itself.
-            [[ $(cat "$STATE/at/pvc-1" 2>/dev/null) != fl-c ]] || touch "$STATE/tombstone/pvc-1"
+            [[ ! -e $STATE/stay ]] || touch "$STATE/tombstone/pvc-1"
             rm -f "$STATE/scaled" "$STATE/pod" "$STATE/at/pvc-1" "$STATE/held/pvc-1" "$STATE/namespace"
             ;;
     esac
@@ -211,16 +205,7 @@ fi
 read -r node limit <<<"${2##* drain }"
 rec "metactl drain $node $limit"
 shopt -s nullglob
-maintained() { [[ ! -e $STATE/stalled ]]; }
-if [[ $node == fl-c ]]; then
-    for f in "$STATE"/at/*; do
-        [[ $(cat "$f") == fl-c ]] || continue
-        [[ ! -e $STATE/stay || $f != */pvc-1 ]] || exit 1
-        [[ -e $STATE/held/${f##*/} ]] || maintained || exit 1
-        echo fl-b >"$f"
-    done
-    exit 0
-fi
+[[ $node == fl-b ]] || exit 0
 c=$(($(cat "$STATE/drains" 2>/dev/null || echo 0) + 1))
 echo "$c" >"$STATE/drains"
 echo $$ >"$STATE/ssh.$c"
@@ -240,7 +225,6 @@ end() { rm -f "$STATE/running" "$STATE/remote"; exit "$1"; }
 move() { echo fl-c >"$STATE/at/$1"; }
 if [[ -e $STATE/fail-drain.$c ]]; then
     move "${vols[0]}"
-    [[ ! -e $STATE/stall ]] || touch "$STATE/stalled"
     end 1
 fi
 # until_there FILE: at most 20 s, so that no fake outlives its test for long.
@@ -325,7 +309,6 @@ restored() {
     left=$(find "$s/at" "$s/held" "$s/down" "$s/tombstone" -type f)
     [[ -z $left ]] || fail "left: ${left//$'\n'/ }"
     unsaid "by hand"
-    unsaid "vol-confirm"
 }
 
 # Refusals.
@@ -373,7 +356,6 @@ restored
 # Failures.
 check "a load that fails" 1 fail-load
 said "restoring after a failure"
-called "^vol detach fl-a du17-[0-9]+-1$"
 uncalled "namespace"
 restored
 check "a wrong copy on fl-c" 1 bad-copy=1
@@ -385,9 +367,7 @@ called "^kill"
 restored
 check "a drain that fails" 1 fail-drain.1
 said "draining fl-b failed"
-restored
-check "maintenance targets that start no more" 1 fail-drain.1 stall
-in_order "^metactl drain fl-b" "^vol attach fl-a du17-[0-9]+-1$" "^vol attach fl-a du17-[0-9]+-2$" "^metactl drain fl-c"
+in_order "^metactl drain fl-b" "^ensure_nodes" "^metactl undrain fl-b$" "^metactl undrain fl-c$" "^delete_volume du17-[0-9]+-1$" "^delete_volume du17-[0-9]+-2$"
 restored
 check "maintenance targets that never start" 1 asked-only.2
 said "waited 120 s, before a maintenance target of du17-"
@@ -396,7 +376,6 @@ restored
 check "a volume that cannot be deleted" 1 fail-drain.1 fail-delete=1
 called "^delete_volume du17-[0-9]+-2$"
 grep -qE "delete by hand: du17-[0-9]+-1 \(" "$s/err" || fail "did not name the one volume left"
-grep -qE "scripts/lab.sh vol-confirm du17-[0-9]+-1 fl-c" "$s/err" || fail "did not say how to confirm it"
 check "a drain that ends before the crash" 1 fail-drain.2
 uncalled "^kill"
 restored
@@ -411,32 +390,24 @@ said "cannot create the namespace"
 uncalled "apply|delete namespace"
 restored
 check "a pod step that fails before its drain" 1 csi fail-fill
-in_order "^apply$" "^metactl drain fl-c" "^released pvc-1$" "^delete namespace"
-uncalled "^scale|^patch|^delete pod|^vol .* pvc-1$"
+in_order "^apply$" "^metactl undrain fl-c$" "^delete namespace"
+uncalled "^scale|^patch|^vol .* pvc-1$"
 restored
 check "a pod whose volume is never provisioned" 1 csi no-pvc
 said "waiting for the pod's volume"
 uncalled "^scale"
 called "^delete namespace"
 restored
-check "a pod step that fails, and maintenance targets that start no more" 1 csi fail-drain.3 stall
-in_order "^scale --replicas=0$" "^ensure_nodes" "^patch .*fl-a.*fl-b" "^delete pod$" "^metactl drain fl-c" "^released pvc-1$" "^delete namespace"
-uncalled "^vol .* pvc-1$"
+check "a drain of the pod's volume that fails" 1 csi fail-drain.3
+in_order "^scale --replicas=0$" "^ensure_nodes" "^metactl undrain fl-c$" "^delete namespace"
+uncalled "^vol .* pvc-1$|^patch"
 restored
-check "the same, and a pod that does not start again" 1 csi fail-drain.3 stall no-restart
-said "the pod does not hold pvc-1"
-logged "timed out after 300s waiting for the pod to hold pvc-1"
-in_order "^patch .*fl-a.*fl-b" "^metactl drain fl-c 2m$" "^metactl undrain fl-c$"
-in_order "^patch .*fl-a.*fl-b" "^metactl drain fl-c 2m$" "^delete namespace"
-said "scripts/lab.sh vol-confirm pvc-1 fl-c"
-uncalled "^vol .* pvc-1$"
 check "a pod that does not start where its volume is maintained" 1 csi no-pinned
 said "waiting for the pod to be Ready"
-in_order "^scale --replicas=0$" '^patch .*"values":\["fl-a"\]' "^ensure_nodes" "^patch .*fl-a.*fl-b" "^delete pod$" "^metactl drain fl-c [^2]" "^released pvc-1$" "^delete namespace"
+in_order "^scale --replicas=0$" '^patch .*"values":\["fl-a"\]' "^ensure_nodes" "^delete namespace"
 restored
 check "a namespace whose deletion times out" 1 csi fail-namespace
 in_order '^patch .*"values":\["fl-a"\]' "^delete namespace" "^ensure_nodes" "^delete namespace"
-uncalled "^patch .*fl-a.*fl-b|^delete pod$"
 restored
 check "a pod whose maintenance target never starts" 1 csi asked-only.3
 said "waited 120 s, before a maintenance target of pvc-1 ran"
@@ -444,15 +415,16 @@ uncalled '^patch .*"values":\["fl-a"\]}\]}\]}'
 restored
 check "a pod that holds its volume too late" 1 csi late
 said "nothing was shown: run again"
-in_order "^patch" "^metactl drain fl-c" "^delete namespace"
+in_order "^patch" "^metactl undrain fl-c$" "^delete namespace"
 uncalled "^vol .* pvc-1$"
 restored
 check "a pod step that fails, its volume staying on fl-c" 1 csi stay
-said "scripts/lab.sh vol-confirm pvc-1 fl-c"
+said "the pod's volume pvc-1 is not gone"
+said "start the nodes that metactl tombstones names for it"
 called "^delete namespace"
 
 # A Ctrl-C: it restores once, whatever the check was doing, also when another comes during the restore.
-check "a Ctrl-C in what wait_for runs, whose output it discards" 1 "int=^released"
+check "a Ctrl-C in what wait_for runs, whose output it discards" 1 csi "int=^get pvc"
 said "restoring after a failure"
 once
 restored

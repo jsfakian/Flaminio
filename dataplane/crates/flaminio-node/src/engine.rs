@@ -31,7 +31,7 @@ use crate::clock::{ClockDomain, ClockGeneration, ClockObserver, ClockSample, Suc
 use bytes::Bytes;
 use flaminio_metaclient::{Answer, Call, MetaClient, pb};
 use flaminio_net::BLOCK;
-use flaminio_net::frame::Frame;
+use flaminio_net::frame::{Frame, RecordRef};
 use flaminio_net::handoff::{Purpose, VerifiedHandoff};
 use flaminio_net::initialization::VerifiedInitialization;
 use flaminio_net::session::AcceptedIdentity;
@@ -42,7 +42,7 @@ use flaminio_repl::maintenance::{End, MAX_LISTED, Maintainer, Output as MOut};
 use flaminio_repl::meta::{
     ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
 };
-use flaminio_repl::msg::{FromReplica, Request, Response, ToReplica};
+use flaminio_repl::msg::{ChunkRecord, FromReplica, Request, Response, ToReplica};
 use flaminio_repl::release::Listed;
 use flaminio_repl::replacement::{Change, Membership, Move, Row, Step};
 use flaminio_repl::target::{Event, FastRead, Op, OpResult, Output as TOut, ResyncSummary, Target};
@@ -50,8 +50,11 @@ use flaminio_repl::types::{Block, NodeId, ReplicaRef as CoreRef, Role, Timing};
 use flaminio_store::BlockDevice;
 use smol::channel;
 
+use crate::lookup::{Lookups, VolumeLife, Waiter};
 use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
-use crate::replica::{ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32};
+use crate::replica::{
+    ChunkCopy, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
+};
 use flaminio_repl::msg::ReplicaGrantProof;
 use flaminio_repl::replica::{BootstrapAction, GrantPage};
 use flaminio_repl::types::{BootstrapId, Profile as IdentityProfile};
@@ -497,6 +500,11 @@ pub enum Input {
         len: u64,
         reply: mpsc::Sender<Option<Vec<u8>>>,
     },
+    /// The chunk copies on this node, of every volume or of one, from memory.
+    ListCopies {
+        volume: Option<String>,
+        reply: mpsc::Sender<Vec<ChunkCopy>>,
+    },
     /// Test only: drop every request from other nodes' targets until this instant.
     #[doc(hidden)]
     Deafen {
@@ -751,6 +759,8 @@ enum Sess {
     Remote {
         session: u64,
         key: Key,
+        /// The store that the Hello named.
+        store: [u8; 16],
         roles: BTreeMap<u32, Role>,
     },
 }
@@ -805,6 +815,8 @@ struct TargetRt {
     deposed_reported: bool,
     /// The metadata service has no such volume any more.
     gone: bool,
+    /// When a suspicion of each kind was last logged, by node.
+    suspected: BTreeMap<(NodeId, &'static str), Instant>,
 }
 
 impl TargetRt {
@@ -906,6 +918,69 @@ impl TargetRt {
         Some(CoreRef::new(self.node_id(&r.node), store))
     }
 
+    /// Whether to log a suspicion of `node`: a peer can raise one with each session or answer.
+    fn log_suspect(&mut self, now: Instant, node: NodeId, reason: &'static str) -> bool {
+        let last = self.suspected.get(&(node, reason));
+        if last.is_some_and(|&at| now.saturating_duration_since(at) < SUSPECT_LOG_EVERY) {
+            return false;
+        }
+        self.suspected.insert((node, reason), now);
+        true
+    }
+
+    /// A `NotHeld` of node `from`. Its sender is the store of the session: the frame names none.
+    /// A record that names a node unknown here is none of this target's changes.
+    fn not_held(
+        &mut self,
+        from: NodeId,
+        session: u64,
+        frame: Frame,
+    ) -> Option<(u64, Response<Payload>)> {
+        let Frame::NotHeld {
+            req,
+            chunk,
+            epoch,
+            isr_ver,
+            replicas,
+            isr,
+        } = frame
+        else {
+            return None;
+        };
+        let store = match self.sessions.get(&from)? {
+            Sess::Local {
+                session: s,
+                sref: Some(sref),
+                ..
+            } if *s == session => sref.store,
+            Sess::Remote {
+                session: s, store, ..
+            } if *s == session => *store,
+            _ => return None,
+        };
+        // A read answered so gets no data.
+        self.reads.remove(&(from, req));
+        let known = |r: &RecordRef| {
+            let node = self.nodes.iter().position(|n| *n == r.node)?;
+            Some(CoreRef::new(node as NodeId, r.store))
+        };
+        let refs = |refs: &[RecordRef]| refs.iter().map(known).collect::<Option<BTreeSet<_>>>();
+        let record = refs(&replicas)
+            .zip(refs(&isr))
+            .map(|(replicas, isr)| ChunkRecord {
+                epoch,
+                isr_ver,
+                replicas,
+                isr,
+            });
+        let body = Response::NotHeld {
+            chunk,
+            sender: CoreRef::new(from, store),
+            record,
+        };
+        Some((req, body))
+    }
+
     /// Keeps chunks out of the Hellos to the stores that are not assigned them.
     fn withhold(&mut self, peers: &PeerStores) {
         for (n, name) in self.nodes.iter().enumerate().filter(|_| self.identity) {
@@ -984,12 +1059,12 @@ fn volume_lid(v: &pb::Volume) -> [u8; 16] {
 }
 
 /// The rows of each page of a volume but its last: what is asked for, and what the service sends.
-const PAGE_ROWS: usize = 128;
+pub(crate) const PAGE_ROWS: usize = 128;
 /// A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too. The client
 /// refuses a larger reply already.
 const PAGE_BYTES: usize = flaminio_metaclient::VOLUME_PAGE_BYTES;
 
-fn page_request(
+pub(crate) fn page_request(
     volume: &str,
     first_epoch: u64,
     lid: &[u8],
@@ -1080,10 +1155,13 @@ const MAX_RELEASED_REFS: usize = 2;
 /// Nor more fenced copies of a volume (`MaxFenceHolders`, there too).
 const MAX_FENCED_REFS: usize = 16;
 
+/// How often a target logs the same suspicion of a node, whatever the chunk.
+const SUSPECT_LOG_EVERY: Duration = Duration::from_secs(60);
+
 /// Bounds what a row of a page takes in memory, where an empty reference is far larger than in the
 /// page. The lists that [`valid_chunk_membership`] does not count are no longer than the service
 /// records them (`IdentityChunk.Validate` in meta/domain).
-fn valid_page_row(c: &pb::ChunkMeta, replicas: usize, min_isr: usize) -> bool {
+pub(crate) fn valid_page_row(c: &pb::ChunkMeta, replicas: usize, min_isr: usize) -> bool {
     c.released_refs.len() <= MAX_RELEASED_REFS
         && c.initial_pending_refs.len() <= replicas
         && c.isr_refs.len() <= replicas + 1
@@ -1185,7 +1263,7 @@ fn valid_store_uuid(uuid: &str) -> bool {
         && uuid.bytes().any(|b| b != b'0' && b != b'-')
 }
 
-fn identity_chunk(c: &pb::ChunkMeta) -> bool {
+pub(crate) fn identity_chunk(c: &pb::ChunkMeta) -> bool {
     c.identity_schema == 2 || !c.replica_refs.is_empty()
 }
 
@@ -1430,6 +1508,15 @@ enum MetaWait {
         volume: String,
         attempt: u64,
     },
+    /// The read in flight of [`Lookups`].
+    Lookup,
+}
+
+/// The node's sweeps: of the deleted volumes, and of the copies released on its store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    Tombstones,
+    Releases,
 }
 
 enum HelloSink {
@@ -1568,12 +1655,17 @@ pub struct Engine<D: BlockDevice> {
     next_heartbeat: Instant,
     next_tombstone: Instant,
     tombstone_cursor: Vec<u8>,
-    tombstone_busy: bool,
+    /// The confirmation to send of a tombstone's deletion.
+    tombstone_confirm: Option<pb::ConfirmDeletionRequest>,
     next_release: Instant,
     release_cursor: String,
-    release_busy: bool,
+    /// A call of one of the two sweeps is unanswered.
+    sweep_busy: bool,
+    last_sweep: Sweep,
     /// Deletions of released copies to confirm, one call at a time.
     release_confirms: std::collections::VecDeque<pb::ConfirmReleaseRequest>,
+    /// Requests for chunks not held here, while their records are read.
+    lookups: Lookups<LocalFrom>,
     maintainer: Maintainer<String>,
     /// Maintenance generations, each until its `Detached` is taken: a clock or store fault drops
     /// none of their outputs.
@@ -1676,11 +1768,13 @@ impl<D: BlockDevice> Engine<D> {
             next_heartbeat: now,
             next_tombstone: now,
             tombstone_cursor: Vec::new(),
-            tombstone_busy: false,
+            tombstone_confirm: None,
             next_release: now,
             release_cursor: String::new(),
-            release_busy: false,
+            sweep_busy: false,
+            last_sweep: Sweep::Releases,
             release_confirms: std::collections::VecDeque::new(),
+            lookups: Lookups::default(),
             maintainer,
             maintaining: BTreeSet::new(),
             next_maintenance: now,
@@ -1836,6 +1930,10 @@ impl<D: BlockDevice> Engine<D> {
         self.local.clear();
         self.local_reads.clear();
         self.meta_waits.clear();
+        self.lookups = Lookups::default();
+        self.sweep_busy = false;
+        self.tombstone_confirm = None;
+        self.release_confirms.clear();
         // Keep device work and its buffers alive. Poll/settle only work already submitted;
         // no queued network or client request is admitted after the gate closes.
         let permitted: BTreeSet<u64> = self
@@ -1975,6 +2073,9 @@ impl<D: BlockDevice> Engine<D> {
             Input::InspectLocal { reply, .. } => {
                 let _ = reply.send(None);
             }
+            Input::ListCopies { volume, reply } => {
+                let _ = reply.send(self.service.copies(volume.as_deref()));
+            }
             _ => {}
         }
         true
@@ -2013,6 +2114,17 @@ impl<D: BlockDevice> Engine<D> {
         // Relative timers only wake the driver; every awakened transition resamples BOOTTIME.
         if !self.targets.is_empty() || self.deleting.is_some() {
             t = t.min(Instant::now() + Duration::from_millis(10));
+        }
+        if self.lookups.ready() {
+            t = Instant::now();
+        }
+        // A call that is not answered yet wakes the engine with its answer.
+        if !self.quarantined && !self.sweep_busy && self.service.store_generation() != 0 {
+            if self.tombstone_confirm.is_some() || !self.release_confirms.is_empty() {
+                t = Instant::now();
+            } else if self.deleting.is_none() {
+                t = t.min(self.next_tombstone).min(self.next_release);
+            }
         }
         if let Some(gather) = self.gather {
             let now = Instant::now();
@@ -2222,6 +2334,9 @@ impl<D: BlockDevice> Engine<D> {
                 self.settle_local(now);
                 let _ = reply.send(self.inspect(&volume, offset, len));
             }
+            Input::ListCopies { volume, reply } => {
+                let _ = reply.send(self.service.copies(volume.as_deref()));
+            }
             Input::Deafen { until } => self.deaf_until = Some(until),
             Input::Detach { volume, generation } => self.detach(&volume, generation),
             Input::DetachMaintenance {
@@ -2313,9 +2428,10 @@ impl<D: BlockDevice> Engine<D> {
             self.drain(now, &v);
         }
         self.flush_local(now);
+        self.lookups.prune(now);
+        self.lookup_turn(now);
         self.delete_turn(now);
-        self.tombstone_turn(now);
-        self.release_turn(now);
+        self.sweep_turn(now);
         self.maintenance_turn(now);
         self.fail_store_targets();
     }
@@ -2365,52 +2481,108 @@ impl<D: BlockDevice> Engine<D> {
         }
     }
 
-    fn tombstone_turn(&mut self, now: Instant) {
-        if self.tombstone_busy
-            || self.deleting.is_some()
-            || now < self.next_tombstone
-            || self.service.store_generation() == 0
-        {
-            return;
+    /// Whose call the sweeps' slot is free for, if one is due: they take turns.
+    fn next_sweep(&self, now: Instant) -> Option<Sweep> {
+        if self.sweep_busy || self.service.store_generation() == 0 {
+            return None;
         }
-        self.next_tombstone = now + TOMBSTONE_SWEEP;
-        self.tombstone_busy = true;
-        self.meta_call(
-            Call::ListTombstones(pb::ListTombstonesRequest {
-                node: self.cfg.node.clone(),
-                r#ref: Some(pb::ReplicaRef {
-                    node: self.cfg.node.clone(),
-                    device_uuid: self.service.store_uuid(),
-                }),
-                observed_store_generation: self.service.store_generation(),
-                limit: 32,
-                cursor: self.tombstone_cursor.clone(),
-            }),
-            MetaWait::ListTombstones,
-        );
+        let list = self.deleting.is_none();
+        let tombstones = self.tombstone_confirm.is_some() || list && now >= self.next_tombstone;
+        let releases = !self.release_confirms.is_empty() || list && now >= self.next_release;
+        match (tombstones, releases) {
+            (false, false) => None,
+            (true, true) if self.last_sweep == Sweep::Tombstones => Some(Sweep::Releases),
+            (true, _) => Some(Sweep::Tombstones),
+            (false, true) => Some(Sweep::Releases),
+        }
     }
 
-    /// Lists the copies released on this store, a page at a time (`flaminio_repl::release`).
-    fn release_turn(&mut self, now: Instant) {
-        if self.release_busy
-            || self.deleting.is_some()
-            || now < self.next_release
-            || self.service.store_generation() == 0
-        {
+    /// Makes the sweeps' next call. The two have one call at the metadata service between them
+    /// (docs/issues/13, S6), so that a `ChangeIsr` waits behind no more of theirs.
+    fn sweep_turn(&mut self, now: Instant) {
+        let Some(sweep) = self.next_sweep(now) else {
             return;
+        };
+        self.sweep_busy = true;
+        self.last_sweep = sweep;
+        let (call, wait) = match sweep {
+            Sweep::Tombstones => self.tombstone_call(now),
+            Sweep::Releases => self.release_call(now),
+        };
+        self.meta_call(call, wait);
+    }
+
+    /// The confirmation of the volume deleted last, or a page of tombstones.
+    fn tombstone_call(&mut self, now: Instant) -> (Call, MetaWait) {
+        if let Some(confirm) = self.tombstone_confirm.take() {
+            return (Call::ConfirmDeletion(confirm), MetaWait::ConfirmDeletion);
+        }
+        self.next_tombstone = now + TOMBSTONE_SWEEP;
+        let list = pb::ListTombstonesRequest {
+            node: self.cfg.node.clone(),
+            r#ref: Some(self.own_ref()),
+            observed_store_generation: self.service.store_generation(),
+            limit: 32,
+            cursor: self.tombstone_cursor.clone(),
+        };
+        (Call::ListTombstones(list), MetaWait::ListTombstones)
+    }
+
+    /// The next confirmation, or a page of the copies released on this store
+    /// (`flaminio_repl::release`).
+    fn release_call(&mut self, now: Instant) -> (Call, MetaWait) {
+        if let Some(confirm) = self.release_confirms.pop_front() {
+            return (Call::ConfirmRelease(confirm), MetaWait::ConfirmRelease);
         }
         self.next_release = now + RELEASE_SWEEP;
-        self.release_busy = true;
-        self.meta_call(
-            Call::ListReleases(pb::ListReleasesRequest {
-                r#ref: Some(self.own_ref()),
-                observed_store_generation: self.service.store_generation(),
-                cursor: self.release_cursor.clone(),
-            }),
-            MetaWait::ListReleases {
-                sessions: self.service.sessions_started(),
+        let list = pb::ListReleasesRequest {
+            r#ref: Some(self.own_ref()),
+            observed_store_generation: self.service.store_generation(),
+            cursor: self.release_cursor.clone(),
+        };
+        let sessions = self.service.sessions_started();
+        (
+            Call::ListReleases(list),
+            MetaWait::ListReleases { sessions },
+        )
+    }
+
+    /// Has the record read for a request whose chunk is not held here.
+    fn ask_lookup(&mut self, now: Instant, route: LocalFrom, lookup: Lookup) {
+        let name = match &route {
+            LocalFrom::Conn(conn) => match self.conns.get(conn) {
+                Some(live) => live.volume.clone(),
+                None => return,
             },
-        );
+            LocalFrom::Target { volume, .. } => volume.clone(),
+        };
+        let life = VolumeLife {
+            name,
+            first_epoch: lookup.session.first_epoch,
+            legacy_incarnation: lookup.session.legacy_incarnation,
+        };
+        self.lookups.ask(now, life, Waiter { route, lookup });
+    }
+
+    /// Answers the requests whose record was read, and starts the next read.
+    fn lookup_turn(&mut self, now: Instant) {
+        if !self.lookups.ready() {
+            return;
+        }
+        let (mut from, mut replies) = (Vec::new(), Vec::new());
+        for (Waiter { route, lookup }, frame) in self.lookups.take_due() {
+            if self.service.not_held(lookup.session, lookup.chunk) {
+                from.push(route);
+                replies.push(Reply::Send(frame));
+            }
+        }
+        if !from.is_empty() {
+            self.deliver_local(now, from, replies);
+            self.flush_local(now);
+        }
+        if let Some(call) = self.lookups.start() {
+            self.meta_call(call, MetaWait::Lookup);
+        }
     }
 
     fn own_ref(&self) -> pb::ReplicaRef {
@@ -2461,32 +2633,20 @@ impl<D: BlockDevice> Engine<D> {
                 }
             }
         }
-        self.confirm_next_release();
-    }
-
-    fn confirm_next_release(&mut self) {
-        if let Some(r) = self.release_confirms.pop_front() {
-            self.release_busy = true;
-            self.meta_call(Call::ConfirmRelease(r), MetaWait::ConfirmRelease);
-        }
     }
 
     fn confirm_tombstone(&mut self, tombstone: pb::Tombstone) {
-        self.tombstone_busy = true;
-        self.meta_call(
-            Call::ConfirmDeletion(pb::ConfirmDeletionRequest {
-                volume: tombstone.volume,
-                node: self.cfg.node.clone(),
-                r#ref: tombstone.r#ref,
-                first_epoch: tombstone.first_epoch,
-                observed_store_generation: self.service.store_generation(),
-                expected_root_revision: tombstone.root_revision,
-                expected_ref_revision: tombstone.ref_revision,
-                deletion_operation: tombstone.deletion_operation,
-                legacy_incarnation: tombstone.legacy_incarnation,
-            }),
-            MetaWait::ConfirmDeletion,
-        );
+        self.tombstone_confirm = Some(pb::ConfirmDeletionRequest {
+            volume: tombstone.volume,
+            node: self.cfg.node.clone(),
+            r#ref: tombstone.r#ref,
+            first_epoch: tombstone.first_epoch,
+            observed_store_generation: self.service.store_generation(),
+            expected_root_revision: tombstone.root_revision,
+            expected_ref_revision: tombstone.ref_revision,
+            deletion_operation: tombstone.deletion_operation,
+            legacy_incarnation: tombstone.legacy_incarnation,
+        });
     }
 
     fn start_tombstone_delete(&mut self, now: Instant, tombstone: pb::Tombstone) {
@@ -2494,18 +2654,13 @@ impl<D: BlockDevice> Engine<D> {
         if self.targets.contains_key(&volume)
             || self.attaching.contains_key(&volume)
             || self.prepared.contains_key(&volume)
+            || self.deleting.is_some()
         {
-            self.tombstone_busy = false;
-            return;
-        }
-        if self.deleting.is_some() {
-            self.tombstone_busy = false;
             return;
         }
         self.pending_delete.insert(volume.clone());
         self.settle_local(now);
         if !self.admit() {
-            self.tombstone_busy = false;
             return;
         }
         match self.service.begin_delete(&volume) {
@@ -2520,7 +2675,6 @@ impl<D: BlockDevice> Engine<D> {
             }
             Err(why) => {
                 eprintln!("flaminio-node: tombstone delete {volume}: {why}");
-                self.tombstone_busy = false;
             }
         }
     }
@@ -2535,6 +2689,7 @@ impl<D: BlockDevice> Engine<D> {
             return;
         }
         self.flush_local(now);
+        self.lookup_turn(now);
         self.fail_store_targets();
     }
 
@@ -3325,6 +3480,10 @@ impl<D: BlockDevice> Engine<D> {
         self.fail_store_targets();
         let mut touched = Vec::new();
         for (from, reply) in from.into_iter().zip(replies) {
+            if let Reply::Lookup(lookup) = reply {
+                self.ask_lookup(now, from, lookup);
+                continue;
+            }
             match from {
                 LocalFrom::Conn(c) => {
                     if let Some(live) = self.conns.get(&c) {
@@ -3836,7 +3995,7 @@ impl<D: BlockDevice> Engine<D> {
                 self.on_initial_complete(id, action, answer)
             }
             MetaWait::ListTombstones => {
-                self.tombstone_busy = false;
+                self.sweep_busy = false;
                 match answer {
                     Answer::ListTombstones(page) => {
                         if let Some(tombstone) = page.tombstones.into_iter().find(|t| {
@@ -3867,9 +4026,10 @@ impl<D: BlockDevice> Engine<D> {
                     }
                     _ => self.tombstone_cursor.clear(),
                 }
+                self.sweep_turn(now);
             }
             MetaWait::ListReleases { sessions } => {
-                self.release_busy = false;
+                self.sweep_busy = false;
                 match answer {
                     Answer::ListReleases(page) => self.delete_releases(now, page, sessions),
                     Answer::Failed { code, message } => {
@@ -3878,19 +4038,30 @@ impl<D: BlockDevice> Engine<D> {
                     }
                     _ => self.release_cursor.clear(),
                 }
+                self.sweep_turn(now);
+            }
+            MetaWait::Lookup => {
+                let own = RecordRef {
+                    node: self.cfg.node.clone(),
+                    store: self.service.store_id(),
+                };
+                if let Some(call) = self.lookups.answered(now, &own, answer) {
+                    self.meta_call(call, MetaWait::Lookup);
+                }
             }
             MetaWait::ConfirmRelease => {
-                self.release_busy = false;
+                self.sweep_busy = false;
                 if let Answer::Failed { code, message } = answer {
                     eprintln!("flaminio-node: release confirm failed: {code:?}: {message}");
                 }
-                self.confirm_next_release();
+                self.sweep_turn(now);
             }
             MetaWait::ConfirmDeletion => {
-                self.tombstone_busy = false;
+                self.sweep_busy = false;
                 if let Answer::Failed { code, message } = answer {
                     eprintln!("flaminio-node: tombstone confirm failed: {code:?}: {message}");
                 }
+                self.sweep_turn(now);
             }
             MetaWait::Replace {
                 volume,
@@ -4277,6 +4448,7 @@ impl<D: BlockDevice> Engine<D> {
             reads: BTreeMap::new(),
             deposed_reported: false,
             gone: false,
+            suspected: BTreeMap::new(),
         };
         if identity {
             let rows = v.chunks.iter().map(|c| rt.row(c)).collect();
@@ -4394,6 +4566,11 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         for e in rt.sm.take_events() {
+            if let Event::Suspect { node, reason, .. } = e
+                && !rt.log_suspect(now, node, reason)
+            {
+                continue;
+            }
             let name = |node: NodeId| rt.nodes.get(node as usize).map_or("?", String::as_str);
             match e {
                 Event::SessionFailed { node, reason } => {
@@ -4403,8 +4580,33 @@ impl<D: BlockDevice> Engine<D> {
                 Event::ResyncSummary(s) => {
                     (self.log)(&resync_summary_line(volume, name(s.node), &s));
                 }
+                Event::Adopted {
+                    node,
+                    chunk,
+                    record,
+                } => {
+                    (self.log)(&format!(
+                        "flaminio-node: {volume}: chunk {chunk}: {} says that it no longer \
+                         holds it: adopted its drop at version {}, to be confirmed",
+                        name(node),
+                        record.isr_ver
+                    ));
+                }
+                Event::Suspect {
+                    node,
+                    chunk,
+                    reason,
+                } => {
+                    (self.log)(&format!(
+                        "flaminio-node: {volume}: chunk {chunk}: {}: {reason}",
+                        name(node)
+                    ));
+                }
             }
         }
+        let Some(rt) = self.targets.get_mut(volume) else {
+            return;
+        };
         let generation = rt.generation;
         let outs = rt.sm.take_output();
         for o in outs {
@@ -4470,7 +4672,7 @@ impl<D: BlockDevice> Engine<D> {
                         // The core retains its pending work and retries after its timeout.
                         continue;
                     }
-                    let rt = self.targets.get(volume).expect("target");
+                    let rt = self.targets.get_mut(volume).expect("target");
                     let chunks: Vec<u32> = changes.iter().map(|c| c.chunk).collect();
                     if !valid_isr_indices(&chunks, rt.view.chunks.len()) {
                         continue;
@@ -4498,6 +4700,8 @@ impl<D: BlockDevice> Engine<D> {
                             continue;
                         }
                         chunks = named.iter().map(|c| c.chunk).collect();
+                        let proposals = rt.members.proposals(epoch, &named);
+                        rt.sm.proposed(req, proposals);
                         pb::ChangeIsrRequest {
                             volume: volume.to_string(),
                             epoch,
@@ -5219,11 +5423,13 @@ impl<D: BlockDevice> Engine<D> {
             let key = self.next_key;
             self.next_key += 1;
             let roles = Self::roles_for(rt, to);
+            let store = self.peer_stores.get(&rt.nodes[to as usize]);
             if let Some(Sess::Remote { key: old, .. }) = rt.sessions.insert(
                 to,
                 Sess::Remote {
                     session: msg.session,
                     key,
+                    store: store.map_or([0; 16], |&(store, ..)| store),
                     roles,
                 },
             ) {
@@ -5314,6 +5520,14 @@ impl<D: BlockDevice> Engine<D> {
                     let local = self.targets[volume].local;
                     self.reply_to_target(now, volume, local, msg.session, frame);
                 }
+                crate::replica::Admit::Reply(Reply::Lookup(lookup)) => {
+                    let route = LocalFrom::Target {
+                        volume: volume.to_string(),
+                        generation: rt.generation,
+                        session: msg.session,
+                    };
+                    self.ask_lookup(now, route, lookup);
+                }
                 crate::replica::Admit::Reply(_) => {} // the target's timeout handles it
             }
             return;
@@ -5362,7 +5576,11 @@ impl<D: BlockDevice> Engine<D> {
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
-        let Some((req, body)) = from_frame(frame) else {
+        let answer = match frame {
+            Frame::NotHeld { .. } => rt.not_held(from, session, frame),
+            frame => from_frame(frame),
+        };
+        let Some((req, body)) = answer else {
             return;
         };
         if let Response::Data(p) = &body {
@@ -6703,6 +6921,7 @@ mod metadata_tests {
                     reads: BTreeMap::new(),
                     deposed_reported: false,
                     gone: false,
+                    suspected: BTreeMap::new(),
                     members: Membership::default(),
                     identity: false,
                     replace_busy: false,
@@ -8731,8 +8950,9 @@ mod metadata_tests {
     }
 
     /// Volume "w", with chunks 0 to 2 held here for a session of fl-b.
-    fn hold_w(f: &mut Fixture, session: u64, epoch: u64) {
-        f.engine
+    fn hold_w(f: &mut Fixture, session: u64, epoch: u64) -> SessionRef {
+        let (sref, _) = f
+            .engine
             .service
             .hello(&Accepted {
                 peer_node: "fl-b".into(),
@@ -8752,12 +8972,14 @@ mod metadata_tests {
                 chunks: vec![0, 1, 2],
             })
             .unwrap();
+        sref
     }
 
     /// Starts a sweep, and returns its listing call.
     fn ask_releases(f: &mut Fixture) -> u64 {
+        f.engine.next_tombstone = Instant::now() + TOMBSTONE_SWEEP;
         f.engine.next_release = Instant::now();
-        f.engine.release_turn(Instant::now());
+        f.engine.sweep_turn(Instant::now());
         waiting(f, |w| matches!(w, MetaWait::ListReleases { .. })).expect("no listing asked for")
     }
 
@@ -8812,24 +9034,473 @@ mod metadata_tests {
         let is_confirm = |w: &MetaWait| matches!(w, MetaWait::ConfirmRelease);
         for left in [1, 0] {
             assert_eq!(f.engine.release_confirms.len(), left);
-            f.engine.release_turn(Instant::now());
+            f.engine.sweep_turn(Instant::now());
             assert!(waiting(&f, |w| matches!(w, MetaWait::ListReleases { .. })).is_none());
             let id = waiting(&f, is_confirm).expect("no confirmation");
             f.answer(id, Answer::ConfirmRelease(pb::ConfirmReleaseResponse {}));
         }
         assert!(waiting(&f, is_confirm).is_none());
         // The next page follows at once.
-        f.engine.release_turn(Instant::now());
         assert!(waiting(&f, |w| matches!(w, MetaWait::ListReleases { .. })).is_some());
         assert_eq!(f.engine.release_cursor, "more");
+    }
+
+    /// S17: a request for a deleted chunk is answered with its record, unless what it was asked
+    /// on is over by then, or the chunk is held again.
+    #[test]
+    fn a_read_of_a_deleted_chunk_is_answered_with_its_record() {
+        type Then = fn(&mut Fixture);
+        let cases: [(&str, bool, Then); 5] = [
+            ("nothing since", true, |_| {}),
+            ("a volume in pages", true, |f| {
+                let id = waiting(f, |w| matches!(w, MetaWait::Lookup)).expect("no read");
+                let refused = Answer::Failed {
+                    code: flaminio_metaclient::Code::FailedPrecondition,
+                    message: "paged volume requires pages".into(),
+                };
+                f.answer(id, refused);
+            }),
+            ("a later session", false, |f| {
+                hold_w(f, 2, 7);
+            }),
+            ("a newer epoch", false, |f| {
+                hold_w(f, 1, 8);
+            }),
+            ("its connection closed", false, |f| {
+                f.engine.handle(Input::Net(NetEvent::Closed { conn: 90 }));
+            }),
+        ];
+        for (name, answered, then) in cases {
+            let mut f = Fixture::new(1);
+            let sref = hold_w(&mut f, 1, 7);
+            let id = ask_releases(&mut f);
+            f.answer(
+                id,
+                Answer::ListReleases(pb::ListReleasesResponse {
+                    volumes: vec![released("w", &[1])],
+                    next_cursor: String::new(),
+                }),
+            );
+            let (tx, replies) = channel::unbounded();
+            let live = LiveConn {
+                session: sref,
+                replies: tx,
+                peer: "fl-b".into(),
+                volume: "w".into(),
+                assignment_bytes: 0,
+            };
+            f.engine.conns.insert(90, live);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            f.engine.meta = Box::new(RecMeta(calls.clone()));
+            for req in [5, 6] {
+                f.engine.handle(Input::Net(NetEvent::Request {
+                    conn: 90,
+                    frame: Frame::Read {
+                        req,
+                        chunk: 1,
+                        ext: Extent::new(0, 1),
+                    },
+                }));
+                f.engine.flush();
+            }
+            let reads = |calls: &[Call]| {
+                (calls.iter())
+                    .filter(|c| matches!(c, Call::GetVolume(r) if r.id == "w"))
+                    .count()
+            };
+            assert_eq!(reads(&calls.lock().unwrap()), 1, "{name}");
+            then(&mut f);
+            let row = pb::ChunkMeta {
+                isr_ver: 3,
+                replica_refs: vec![store_of("fl-b", 81), store_of("fl-c", 82)],
+                isr_refs: vec![store_of("fl-b", 81)],
+                identity_schema: 2,
+                ..Default::default()
+            };
+            let volume = pb::Volume {
+                id: "w".into(),
+                first_epoch: 1,
+                epoch: 7,
+                replicas: 2,
+                min_isr: 1,
+                identity_schema: 2,
+                chunks: vec![row; 4],
+                ..Default::default()
+            };
+            let id = waiting(&f, |w| matches!(w, MetaWait::Lookup)).expect("no read");
+            let answer = match calls.lock().unwrap().last() {
+                Some(Call::ReadIdentityVolumePage(_)) => {
+                    let rows = (0..).zip(volume.chunks.clone());
+                    Answer::ReadIdentityVolumePage(pb::ReadIdentityVolumePageResponse {
+                        chunks: rows
+                            .map(|(index, row)| pb::IndexedChunk {
+                                index,
+                                chunk: Some(row),
+                            })
+                            .collect(),
+                        header: Some(volume),
+                        next_chunk: 4,
+                        complete: true,
+                        ..Default::default()
+                    })
+                }
+                _ => Answer::GetVolume(pb::GetVolumeResponse {
+                    volume: Some(volume),
+                }),
+            };
+            f.answer(id, answer);
+            f.engine.flush();
+            let got: Vec<_> = std::iter::from_fn(|| replies.try_recv().ok())
+                .filter_map(|r| match r {
+                    Reply::Send(Frame::NotHeld { req, chunk, .. }) => Some((req, chunk)),
+                    _ => None,
+                })
+                .collect();
+            let want: &[_] = if answered { &[(5, 1), (6, 1)] } else { &[] };
+            assert_eq!(got, want, "{name}");
+            assert!(!f.engine.lookups.ready(), "{name}");
+        }
+    }
+
+    fn sweep_calls(f: &Fixture) -> Vec<(u64, Sweep)> {
+        (f.engine.meta_waits.iter())
+            .filter_map(|(&id, w)| match w {
+                MetaWait::ListTombstones | MetaWait::ConfirmDeletion => {
+                    Some((id, Sweep::Tombstones))
+                }
+                MetaWait::ListReleases { .. } | MetaWait::ConfirmRelease => {
+                    Some((id, Sweep::Releases))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answers up to `n` calls of the sweeps, each as `answer` says, and says whose they were.
+    /// Of the two sweeps only one ever has a call unanswered (docs/issues/13, S6).
+    fn sweeps(
+        f: &mut Fixture,
+        n: usize,
+        mut answer: impl FnMut(usize, &MetaWait) -> Answer,
+    ) -> Vec<Sweep> {
+        let mut order = Vec::new();
+        for i in 0..n {
+            // A deletion takes turns without a call.
+            for _ in 0..8 {
+                f.engine.turn();
+            }
+            let calls = sweep_calls(f);
+            assert!(calls.len() <= 1, "call {i}: {calls:?} outstanding");
+            let Some(&(id, sweep)) = calls.first() else {
+                break;
+            };
+            order.push(sweep);
+            let answer = answer(i, &f.engine.meta_waits[&id]);
+            f.answer(id, answer);
+        }
+        order
+    }
+
+    fn tombstone_of(volume: &str) -> pb::Tombstone {
+        pb::Tombstone {
+            volume: volume.into(),
+            first_epoch: 1,
+            r#ref: Some(store_of("fl-a", 81)),
+            ..Default::default()
+        }
+    }
+
+    /// Both have more to do than fits: pages and pages, deletions, confirmations, failures.
+    #[test]
+    fn the_sweeps_share_one_call_and_take_turns() {
+        let mut f = Fixture::new(1);
+        hold_w(&mut f, 1, 7);
+        let (mut order, mut i, mut confirmed) = (Vec::new(), 0u8, 0);
+        for _ in 0..10 {
+            let now = Instant::now();
+            (f.engine.next_tombstone, f.engine.next_release) = (now, now);
+            order.extend(sweeps(&mut f, 8, |_, wait| {
+                i += 1;
+                match wait {
+                    _ if i % 7 == 6 => Answer::Failed {
+                        code: flaminio_metaclient::Code::Unavailable,
+                        message: "stalled".into(),
+                    },
+                    MetaWait::ListTombstones => {
+                        Answer::ListTombstones(pb::ListTombstonesResponse {
+                            tombstones: Vec::from_iter((i % 3 == 0).then(|| tombstone_of("x"))),
+                            next_cursor: vec![i],
+                            ..Default::default()
+                        })
+                    }
+                    MetaWait::ListReleases { .. } => {
+                        Answer::ListReleases(pb::ListReleasesResponse {
+                            volumes: vec![released("w", &[1]), released("y", &[0])],
+                            next_cursor: i.to_string(),
+                        })
+                    }
+                    MetaWait::ConfirmRelease => Answer::ConfirmRelease(Default::default()),
+                    MetaWait::ConfirmDeletion => {
+                        confirmed += 1;
+                        Answer::ConfirmDeletion(Default::default())
+                    }
+                    _ => unreachable!(),
+                }
+            }));
+        }
+        assert_eq!(held_w(&f), [0, 2]);
+        assert!(confirmed > 0, "no deletion was confirmed");
+        for sweep in [Sweep::Tombstones, Sweep::Releases] {
+            let calls = order.iter().filter(|s| **s == sweep).count();
+            assert!(calls >= 20, "{sweep:?}: {order:?}");
+        }
+    }
+
+    /// While one sweep lists page after page, the other's call is made after the one under way.
+    #[test]
+    fn neither_sweep_starves_the_other() {
+        let mut f = Fixture::new(1);
+        for (long, short) in [
+            (Sweep::Tombstones, Sweep::Releases),
+            (Sweep::Releases, Sweep::Tombstones),
+        ] {
+            let now = Instant::now();
+            (f.engine.next_tombstone, f.engine.next_release) = (now, now);
+            let order = sweeps(&mut f, 10, |i, wait| {
+                let more = |sweep| {
+                    if sweep == long {
+                        i.to_string()
+                    } else {
+                        String::new()
+                    }
+                };
+                match wait {
+                    MetaWait::ListTombstones => {
+                        let next_cursor = more(Sweep::Tombstones).into_bytes();
+                        Answer::ListTombstones(pb::ListTombstonesResponse {
+                            complete: next_cursor.is_empty(),
+                            next_cursor,
+                            ..Default::default()
+                        })
+                    }
+                    _ => Answer::ListReleases(pb::ListReleasesResponse {
+                        next_cursor: more(Sweep::Releases),
+                        ..Default::default()
+                    }),
+                }
+            });
+            assert!(order[..2].contains(&short), "{short:?} waits: {order:?}");
+            let of_long = order.iter().filter(|s| **s == long).count();
+            assert_eq!(of_long, 9, "{long:?} waits: {order:?}");
+            let (id, _) = sweep_calls(&f)[0];
+            let down = Answer::Failed {
+                code: flaminio_metaclient::Code::Unavailable,
+                message: "down".into(),
+            };
+            f.answer(id, down);
+            // Nothing is due: no call, and no wakeup before the next sweep.
+            f.engine.turn();
+            assert!(sweep_calls(&f).is_empty());
+            f.engine.next_heartbeat = now + Duration::from_secs(60);
+            f.engine.targets.clear();
+            let wake = f.engine.next_wakeup();
+            assert_eq!(wake, f.engine.next_tombstone.min(f.engine.next_release));
+            assert!(wake > now + TOMBSTONE_SWEEP - Duration::from_secs(2));
+        }
+    }
+
+    /// A confirmation that waits for the slot wakes the engine, and a fault forgets the sweeps.
+    #[test]
+    fn sweeps_wake_the_engine_and_end_at_a_fault() {
+        let mut f = Fixture::new(1);
+        f.engine.targets.clear();
+        ask_releases(&mut f);
+        let far = Instant::now() + Duration::from_secs(60);
+        f.engine.next_heartbeat = far;
+        f.engine.next_tombstone = Instant::now();
+        assert_eq!(f.engine.next_wakeup(), far, "wakes for a slot in use");
+        // Neither waits for the next listing.
+        (f.engine.next_tombstone, f.engine.next_release) = (far, far);
+        f.engine.confirm_tombstone(tombstone_of("x"));
+        f.engine.sweep_busy = false;
+        assert!(f.engine.next_wakeup() <= Instant::now());
+        f.engine.sweep_turn(Instant::now());
+        assert!(waiting(&f, |w| matches!(w, MetaWait::ConfirmDeletion)).is_some());
+        f.engine.confirm_tombstone(tombstone_of("x"));
+        f.engine.release_confirms.push_back(Default::default());
+        f.clock.fail_after(0);
+        f.engine.turn();
+        assert!(!f.engine.clock.status().is_healthy());
+        assert!(!f.engine.sweep_busy && f.engine.tombstone_confirm.is_none());
+        assert!(f.engine.release_confirms.is_empty());
+        assert_eq!(f.engine.next_wakeup(), far, "a stopped engine spins");
+    }
+
+    /// With a metadata client that answers nothing, a `ChangeIsr` has at most two calls of the
+    /// node's own before it: one of the sweeps, and one lookup (docs/issues/13, S17).
+    #[test]
+    fn a_stalled_client_holds_a_change_isr_behind_two_calls() {
+        let mut f = Fixture::new(1);
+        let session = hold_w(&mut f, 1, 7);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        f.engine.meta = Box::new(RecMeta(calls.clone()));
+        let now = Instant::now();
+        (f.engine.next_tombstone, f.engine.next_release) = (now, now);
+        for (req, name) in [(5, "w"), (6, "x"), (7, "y")] {
+            let life = VolumeLife {
+                name: name.into(),
+                first_epoch: 1,
+                legacy_incarnation: [0; 16],
+            };
+            let lookup = Lookup {
+                session,
+                req,
+                chunk: 1,
+            };
+            let route = LocalFrom::Conn(90);
+            f.engine.lookups.ask(now, life, Waiter { route, lookup });
+        }
+        for _ in 0..5 {
+            f.engine.turn();
+        }
+        // The change that was sent before times out, and is sent again.
+        f.clock.0.store(1_100_000, Ordering::Relaxed);
+        f.engine.turn();
+        let calls = calls.lock().unwrap();
+        let change = calls.iter().position(|c| matches!(c, Call::ChangeIsr(_)));
+        let before = &calls[..change.expect("no change sent")];
+        let sweeps = |c: &&Call| {
+            matches!(
+                c,
+                Call::ListTombstones(_)
+                    | Call::ConfirmDeletion(_)
+                    | Call::ListReleases(_)
+                    | Call::ConfirmRelease(_)
+            )
+        };
+        let lookups = |c: &&Call| matches!(c, Call::GetVolume(r) if r.id != "v");
+        assert_eq!(before.iter().filter(sweeps).count(), 1, "{before:?}");
+        assert_eq!(before.iter().filter(lookups).count(), 1, "{before:?}");
+    }
+
+    /// The engine wakes for a read to start, forgets old ones, and all of them at a fault.
+    #[test]
+    fn lookups_follow_the_engines_turns() {
+        let mut f = Fixture::new(1);
+        let session = hold_w(&mut f, 1, 7);
+        f.engine.turn();
+        let life = VolumeLife {
+            name: "w".into(),
+            first_epoch: 1,
+            legacy_incarnation: [0; 16],
+        };
+        let waiter = || Waiter {
+            route: LocalFrom::Conn(90),
+            lookup: Lookup {
+                session,
+                req: 5,
+                chunk: 1,
+            },
+        };
+        let old = Instant::now() - Duration::from_secs(10);
+        let own = RecordRef {
+            node: "fl-a".into(),
+            store: [81; 16],
+        };
+        f.engine.lookups.ask(old, life.clone(), waiter());
+        assert!(f.engine.next_wakeup() <= Instant::now());
+        f.engine.lookups.start().unwrap();
+        let gone = Answer::GetVolume(pb::GetVolumeResponse { volume: None });
+        f.engine.lookups.answered(old, &own, gone);
+        assert!(!f.engine.lookups.is_empty());
+        f.engine.turn();
+        assert!(f.engine.lookups.is_empty(), "an old read is kept");
+        f.engine.lookups.ask(Instant::now(), life, waiter());
+        f.clock.fail_after(0);
+        f.engine.turn();
+        assert!(!f.engine.clock.status().is_healthy());
+        assert!(f.engine.lookups.is_empty(), "kept through a fault");
+    }
+
+    /// A peer that does the same again and again gets a line a minute, one kind apart from another.
+    #[test]
+    fn a_suspicion_is_not_logged_again_at_once() {
+        let mut f = Fixture::new(1);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        let now = Instant::now();
+        let soon = now + SUSPECT_LOG_EVERY - Duration::from_millis(1);
+        assert!(rt.log_suspect(now, 1, "one"));
+        assert!(!rt.log_suspect(soon, 1, "one"));
+        assert!(rt.log_suspect(soon, 1, "other") && rt.log_suspect(soon, 2, "one"));
+        assert!(rt.log_suspect(now + SUSPECT_LOG_EVERY, 1, "one"));
+        assert_eq!(rt.suspected.len(), 3);
+    }
+
+    /// The sender of a `NotHeld` is the store of its session, whatever the record says, and the
+    /// read that it answers waits for no data.
+    #[test]
+    fn a_not_held_is_from_the_store_of_its_session() {
+        let mut f = Fixture::new(1);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        let peer = rt.nodes.iter().position(|n| n == "fl-b").unwrap() as NodeId;
+        let sess = Sess::Remote {
+            session: 4,
+            key: 9,
+            store: [81; 16],
+            roles: BTreeMap::new(),
+        };
+        rt.sessions.insert(peer, sess);
+        let on = |node: &str| {
+            vec![RecordRef {
+                node: node.into(),
+                store: [82; 16],
+            }]
+        };
+        let frame = |replicas: &str, isr: &str| Frame::NotHeld {
+            req: 5,
+            chunk: 0,
+            epoch: 7,
+            isr_ver: 3,
+            replicas: on(replicas),
+            isr: on(isr),
+        };
+        rt.reads.insert((peer, 5), 4096);
+        rt.reads.insert((peer, 6), 4096);
+        assert!(rt.not_held(peer, 3, frame("fl-b", "fl-b")).is_none());
+        assert_eq!(rt.reads.len(), 2, "an earlier session's answer");
+        let known = CoreRef::new(peer, [82; 16]);
+        for (replicas, isr, resolved) in [
+            ("fl-b", "fl-b", true),
+            ("fl-z", "fl-b", false),
+            ("fl-b", "fl-z", false),
+        ] {
+            let Some((5, Response::NotHeld { sender, record, .. })) =
+                rt.not_held(peer, 4, frame(replicas, isr))
+            else {
+                panic!("not taken");
+            };
+            assert_eq!(sender, CoreRef::new(peer, [81; 16]));
+            let want = resolved.then(|| ChunkRecord {
+                epoch: 7,
+                isr_ver: 3,
+                replicas: [known].into(),
+                isr: [known].into(),
+            });
+            assert_eq!(record, want);
+        }
+        assert!(rt.reads.keys().eq([&(peer, 6)]));
     }
 
     #[test]
     fn released_chunks_are_kept_unless_the_listing_still_holds() {
         type Then = fn(&mut Fixture);
         let cases: [(&str, Then); 3] = [
-            ("a session since the listing", |f| hold_w(f, 2, 7)),
-            ("a newer epoch", |f| hold_w(f, 1, 8)),
+            ("a session since the listing", |f| {
+                hold_w(f, 2, 7);
+            }),
+            ("a newer epoch", |f| {
+                hold_w(f, 1, 8);
+            }),
             ("a failed deletion", |f| {
                 f.engine.service.delete_fault =
                     Some(flaminio_store::StoreError::OutOfSpace("metadata page pool"));

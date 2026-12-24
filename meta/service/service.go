@@ -16,6 +16,9 @@
 //	tombstones/<id>          deleted volume awaiting replica cleanup (JSON)
 //	drain/<node>             node being drained: no new replicas go there; marker mod rev is
 //	                         the drain generation (docs/issues/78)
+//	forgotten                nodes gone for good (JSON), never removed: no move, placement or
+//	                         registration to them, no release or tombstone of theirs
+//	                         (docs/issues/13); written with the placement gate
 //	placement-gate           value "1"; mod revision is the placement generation (docs/issues/78)
 //
 // Every update is an optimistic transaction: read, check with the domain rules, then write
@@ -724,7 +727,7 @@ func (s *Service) markDrain(ctx context.Context, node string) (*metav1.DrainNode
 }
 
 // unmarkDrain deletes the drain marker and advances the placement gate together. Already absent
-// is a no-op (generation 0). It does not cancel creations.
+// is a no-op (generation 0). It does not cancel creations. A forgotten node stays marked.
 func (s *Service) unmarkDrain(ctx context.Context, node string) (*metav1.DrainNodeResponse, error) {
 	for attempt := range retries {
 		if attempt > 0 {
@@ -748,6 +751,10 @@ func (s *Service) unmarkDrain(ctx context.Context, node string) (*metav1.DrainNo
 		}
 		if !gok {
 			continue
+		}
+		// Read after the gate, which forgetting a node bumps: the compare below covers the mark.
+		if _, err := s.refuseForgotten(ctx, node); err != nil {
+			return nil, err
 		}
 		_, modeRev, err := s.requireActive(ctx)
 		if err != nil {

@@ -40,6 +40,10 @@ impl Service<http::Request<tonic::body::Body>> for MetaSvc {
         let hang_grant = self.hang_grant;
         Box::pin(async move {
             let path = req.uri().path().to_string();
+            // A sweep's call and a lookup: nothing answers them.
+            if path.ends_with("/ListTombstones") || path.ends_with("/GetVolume") {
+                std::future::pending::<()>().await;
+            }
             if path.ends_with("/OpenReplicaGrant") {
                 if hang_grant {
                     std::future::pending::<()>().await;
@@ -176,6 +180,34 @@ fn a_page_larger_than_the_service_sends_is_refused() {
         panic!("a page over the bound was decoded");
     };
     assert_eq!(code, flaminio_metaclient::Code::OutOfRange);
+}
+
+/// A node has one call of its sweeps and one lookup at the service at most: with both stalled, a
+/// worker is still free for a `ChangeIsr`, of the volume looked up too.
+#[test]
+fn a_stalled_sweep_and_lookup_do_not_delay_a_change_isr() {
+    let ca = Ca::new();
+    let addr = spawn_server(&ca, false, Arc::new(AtomicUsize::new(0)));
+    let (tx, rx) = mpsc::channel();
+    let client = MetaClient::spawn(
+        client_cfg(&ca, vec![addr.to_string()], Duration::from_secs(8)),
+        move |id, answer| {
+            let _ = tx.send((id, answer));
+        },
+    )
+    .unwrap();
+    client.call(1, Call::ListTombstones(Default::default()));
+    client.call(2, Call::GetVolume(pb::GetVolumeRequest { id: "v".into() }));
+    let change = pb::ChangeIsrRequest {
+        volume: "v".into(),
+        ..Default::default()
+    };
+    client.call(3, Call::ChangeIsr(change));
+    let first = rx.recv_timeout(Duration::from_secs(3));
+    assert!(
+        matches!(first, Ok((3, Answer::ChangeIsr(_)))),
+        "waited behind the stalled calls: {first:?}"
+    );
 }
 
 #[test]

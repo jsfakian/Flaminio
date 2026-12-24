@@ -1301,7 +1301,8 @@ fn an_older_metadata_service_is_asked_again() {
     n.scan();
     assert!(n.f.engine.maintenance_unknown);
     n.scan();
-    assert_eq!((n.count(is_list), n.log.len()), (2, 4), "{:?}", n.log);
+    // And a sweep's call, which nothing answers.
+    assert_eq!((n.count(is_list), n.log.len()), (2, 3), "{:?}", n.log);
     n.fail = |_| None;
     n.scan();
     n.started();

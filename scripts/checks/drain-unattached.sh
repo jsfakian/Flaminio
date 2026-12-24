@@ -68,21 +68,10 @@ no_maintenance() {
 
 absent() { ! meta_try get "$1" && [[ $META_ERR == *"code = NotFound"* ]]; }
 
-# fl-c has deleted what it released of VOL, or VOL was never made.
-released() { no_releases_on_c || absent "$VOL"; }
-
 # VOLUME is deleted, and so are its replicas everywhere.
 gone() {
     absent "$1" && meta_try tombstones &&
         jq -e --arg v "$1" 'all(.tombstones[]?; .volume != $v)' <<<"$META_OUT" >/dev/null
-}
-
-# This run's volumes back on fl-a and fl-b: a deletion with replicas on fl-c waits for an operator
-# (vol-confirm).
-move_back() {
-    admin undrain "$VM_B" >/dev/null
-    admin drain "$VM_C" "$drain_limit" >/dev/null
-    admin undrain "$VM_C" >/dev/null
 }
 
 delete_made() {
@@ -90,7 +79,6 @@ delete_made() {
     # A node deletes no replica of a volume whose target it still runs.
     wait_for "the maintenance targets to end" 120 no_maintenance
     for v in "${made[@]}"; do
-        VOL=$v wait_for "$VM_C to delete its released copies of $v" 120 released
         delete_volume "$v"
         made=("${made[@]:1}")
     done
@@ -116,17 +104,6 @@ start_pod() {
         requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [$ARGS.positional[] |
             {matchFields: [{key: "metadata.name", operator: "In", values: [.]}]}]}}}}}}}' --args "$@")
     kubectl_lab patch statefulset -n flaminio-test data --type=merge -p "$patch" >/dev/null
-}
-
-# The pod holds its volume. If it is not Ready it is started afresh, wherever it can run: a StatefulSet
-# does not replace such a pod for a new template alone.
-hold_pod_volume() {
-    local rc=0
-    pod_ready >/dev/null 2>&1 || rc=$?
-    ((rc != 0)) || return 0
-    start_pod "$VM_A" "$VM_B"
-    kubectl_lab delete pod -n flaminio-test data-0 --ignore-not-found --wait=false >/dev/null
-    wait_for "the pod to hold $pod_volume" 300 pod_ready
 }
 
 delete_namespace() { kubectl_lab delete namespace flaminio-test --ignore-not-found --wait=true --timeout=180s >/dev/null; }
@@ -160,12 +137,9 @@ try() {
     return "$rc"
 }
 
-# On a failure only. The moves back run while a client holds each volume: maintenance targets, which
-# this check is about, may be what failed. For the volumes in made that is an attach on fl-a. For the
-# pod's it is the pod: the service refuses vol attach, which is for raw volumes, on its filesystem.
-# Whatever fails, each deletion is still tried.
+# On a failure only. Whatever fails, each deletion is still tried.
 restore() {
-    local v vm rc attach=() left=()
+    local v vm rc left=()
     # A Ctrl-C also ends the `tee` this check may write to: PIPE, too.
     trap '' HUP INT TERM PIPE
     set +e
@@ -179,31 +153,11 @@ restore() {
     try "start the nodes of $VM_A and $VM_B by hand (make node-up)" ensure_nodes
     try "start $VM_C's node by hand" ensure_node_c
     try "not every node is alive" wait_for "the three nodes to be alive" 60 all_alive
-    if ((pod == 1)); then # at 2, its replicas have moved back already
-        [[ -n $pod_volume ]] || find_pod_volume 2>/dev/null
-        if [[ -n $pod_volume ]]; then
-            try "the pod does not hold $pod_volume: its replicas may stay on $VM_C" hold_pod_volume
-            rc=$?
-            # Then only a maintenance target can move it, if they still work. No other volume is left
-            # to move: the steps before the pod's deleted theirs.
-            ((rc == 0)) || drain_limit=2m
-        fi
-    fi
-    for v in "${made[@]}"; do absent "$v" || attach+=("$v"); done
-    for v in "${attach[@]}"; do
-        (VOL=$v cmd_vol detach c) >/dev/null 2>&1
-        VOL=$v try "$v is not attached on $VM_A: its replicas may stay on $VM_C" cmd_vol attach a >/dev/null
-    done
-    try "not every replica moved off $VM_C" move_back
-    [[ -z $pod_volume ]] ||
-        VOL=$pod_volume try "$VM_C still has released copies of $pod_volume" wait_for "$VM_C to delete its released copies of $pod_volume" 120 released
-    for v in "${attach[@]}"; do
-        VOL=$v try "$VM_C still has released copies of $v" wait_for "$VM_C to delete its released copies of $v" 120 released
-        (VOL=$v cmd_vol detach a) >/dev/null 2>&1
-    done
+    for vm in "$VM_B" "$VM_C"; do try "undrain $vm by hand" admin undrain "$vm" >/dev/null; done
+    ((pod == 0)) || [[ -n $pod_volume ]] || find_pod_volume 2>/dev/null
     ((pod == 0)) || try "delete the namespace flaminio-test by hand" delete_namespace
     if [[ -n $pod_volume ]]; then
-        try "the pod's volume $pod_volume is not gone. Once it is deleted (kubectl get pv), and if only $VM_C is pending for it: scripts/lab.sh vol-confirm $pod_volume $VM_C" \
+        try "the pod's volume $pod_volume is not gone: if it is deleted (kubectl get pv), start the nodes that metactl tombstones names for it" \
             wait_for "the pod's volume $pod_volume to be deleted" 180 gone "$pod_volume"
     elif ((pod == 1)); then
         tell "the pod's volume, if it had one, is not known. Volumes now: $(admin volumes | jq -r '[.ids[]?] | join(" ")')"
@@ -212,11 +166,10 @@ restore() {
         try "a maintenance target still runs" wait_for "the maintenance targets to end" 120 no_maintenance
     fi
     for v in "${made[@]}"; do
-        RERUN="VOL=$v make vol-delete" try "$v is not deleted. If only $VM_C is pending for it (metactl tombstones): scripts/lab.sh vol-confirm $v $VM_C" delete_volume "$v"
+        RERUN="VOL=$v make vol-delete" try "$v is not deleted" delete_volume "$v"
         rc=$?
         ((rc == 0)) || left+=("$v")
     done
-    for vm in "$VM_B" "$VM_C"; do try "undrain $vm by hand" admin undrain "$vm" >/dev/null; done
     ((${#left[@]} == 0)) || tell "delete by hand: ${left[*]} (VOL=<volume> make vol-delete)"
 }
 
@@ -367,7 +320,7 @@ drain_pair() {
     end_drain "$v1" "$v2"
     for v in "$v1" "$v2"; do says "$v" "maintenance on " || die "the drain reported no maintenance of $v ($drain_log)"; done
     verify "$v1" "$v2"
-    move_back
+    admin undrain "$VM_B" >/dev/null
     delete_made
     log "a written and a never attached volume moved off $VM_B without a client, and $VM_C alone serves them"
 }
@@ -390,7 +343,7 @@ drain_through_crash() {
     ((now > epoch)) || die "$busy was killed after the last move of $v1, so nothing was shown: increase SIZE"
     log "asked for $v1: $(grep -oE "; $v1: maintenance on [^;,]+" "$drain_log" | sed 's/.* on //' | uniq | tr '\n' ' ')"
     verify "$v1" "$v2"
-    move_back
+    admin undrain "$VM_B" >/dev/null
     delete_made
     log "the drain completed through the crash of $busy, and both volumes verify from $VM_C alone"
 }
@@ -423,9 +376,7 @@ pod_under_maintenance() {
     [[ $(data_pod_says) == "verified on $busy" ]] || die "the pod on a volume under maintenance on $busy: $(data_pod_says)"
     end_drain "$v"
     says "$v" "in use on $busy" || die "the moves ended before the pod held $v, so nothing was shown: run again"
-    move_back
-    VOL=$v wait_for "$VM_C to delete its released copies of $v" 120 released
-    pod=2
+    admin undrain "$VM_B" >/dev/null
     delete_namespace
     pod=0
     wait_for "the pod's volume to be deleted" 180 gone "$v"

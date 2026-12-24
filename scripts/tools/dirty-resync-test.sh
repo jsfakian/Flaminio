@@ -197,7 +197,7 @@ part_guest() {
 #   rx=N, tx=N          what fl-b receives and sends, in bytes
 #   watch               lost: no second line; clock: it goes back
 #   stays-in-isr, back-in-isr, alive   fl-b does not leave; fl-a does not; its flaminio-io survives a stop
-#   pending             the deletion waits for that node
+#   pending             a copy on that node, whose data plane does not run
 #   then=PATTERN, and COMMAND on a second line   runs COMMAND at the first call that matches
 #   not-full            fl-b is in no ISR; bump: the epoch is one more; stuck: it stays 3
 #   stop-state          the unit's state after its stop          log-fails=N   the Nth reading of the log fails
@@ -276,7 +276,16 @@ meta() {
             ! knob io/fl-a || echo "IO GOES ON" >>calls
             rm "vol/$2" 2>/dev/null || rpc NotFound "no volume"
             ;;
-        tombstones) if knob pending; then echo "{\"tombstones\":[{\"volume\":\"$(<last)\",\"pending\":[\"$(<pending)\"]}]}"; else echo '{}'; fi ;;
+        tombstones)
+            # Of the volume deleted last. The nodes that run sweep it after this listing.
+            pending=$(! knob pending || echo "\"$(<pending)\"")
+            for f in replicas/*; do
+                [[ -e $f ]] && ! knob "vol/$(<last)" || continue
+                pending+="${pending:+,}\"${f#*/}\""
+                ! knob "node/${f#*/}" || { echo "sweep ${f#*/}" >>calls; rm "$f"; }
+            done
+            echo "{\"tombstones\":[$([[ -z $pending ]] || echo "{\"volume\":\"$(<last)\",\"pending\":[$pending]}")]}"
+            ;;
         *) exit 9 ;;
     esac
 }
@@ -394,7 +403,6 @@ case $args in
         ! knob "io/$vm" || echo "IO GOES ON" >>calls
         if [[ $(cat "attached/$vm" 2>/dev/null) == "$volume" ]]; then rm "attached/$vm"; echo detached; else echo "not attached"; fi
         ;;
-    delete) running; act "clean $vm $volume"; rm -f "replicas/$vm"; echo "deleted 64" ;;
     *) exit 9 ;;
 esac
 SSH
@@ -409,6 +417,12 @@ esac
 GIT
 # Not the hosts' addresses: the VMs are behind them.
 printf '#!/bin/sh\n' >"$t/bin/ip"
+# BSD's paste, which needs a file operand.
+cat >"$t/bin/paste" <<'PASTE'
+#!/usr/bin/env bash
+[[ $# != 0 && (${!#} == - || ${!#} != -*) ]] || { echo "usage: paste file ..." >&2; exit 1; }
+PATH=${PATH#*:} exec paste "$@"
+PASTE
 chmod +x "$t/bin"/*
 # Time passes faster in the check: bash reads this before the script.
 cat >"$t/env" <<'ENV'
@@ -562,7 +576,7 @@ part_six_runs() {
     restored
     want="create V 16G 2 1 256M fl-a;detach fl-b V;attach fl-a V;serve fl-a V;data fl-a write base;down fl-b;data fl-a write first;REPLACE"
     want+="data fl-a write second;watch;up fl-b;data fl-a verify;detach fl-a V;unhold fl-a V;down fl-a;attach fl-b V;serve fl-b V;data fl-b verify;"
-    want+="stop-io fl-a;stop-io fl-b;up fl-a;detach fl-a V;unhold fl-a V;detach fl-b V;unhold fl-b V;detach fl-a V;detach fl-b V;delete V;clean fl-a V;clean fl-b V;"
+    want+="stop-io fl-a;stop-io fl-b;up fl-a;detach fl-a V;unhold fl-a V;detach fl-b V;unhold fl-b V;detach fl-a V;detach fl-b V;delete V;sweep fl-a;sweep fl-b;"
     v=$(cat "$s/last") v=${v%-6}
     for i in 1 2 3 4 5 6; do
         got=$(awk -v from="create $v-$i " '/^create / { on = index($0, from) == 1 } on' "$s/calls" | sed "s/$v-$i/V/g" | tr '\n' ';')
@@ -701,7 +715,7 @@ part_restoring() {
         grep -qF "restored: both data planes run" "$s"/lab/dirty-resync/*/restore.log || fail "restore.log does not say so"
     done
     check "a Ctrl-C with the output lost, and a deletion that fails" 1 piped "int=^down fl-b" "fail-all=^delete"
-    grep -qF "not undone: delete $(cat "$s/last"): VOL=$(cat "$s/last") make vol-delete" "$s"/lab/dirty-resync/*/restore.log || fail "restore.log does not name what is left"
+    grep -qF "not undone: delete $(cat "$s/last"), with its copies on every node: VOL=$(cat "$s/last") make vol-delete" "$s"/lab/dirty-resync/*/restore.log || fail "restore.log does not name what is left"
     [[ -e $s/node/fl-b ]] || fail "fl-b's data plane is left stopped"
     what="a step of the restore that fails halfway"
     {
@@ -713,7 +727,7 @@ stop_io() { :; }
 cmd_vol() { :; }
 start_node() { :; }
 delete_ours() { false; echo "WENT ON"; }
-ours=v creating="" target=fl-a member=fl-b unit=u ELSEWHERE=4 left=() logs=$1
+ours=v creating="" target=fl-a member=fl-b unit=u left=() logs=$1
 exec 3>&2
 trap restore EXIT
 exit 1
@@ -726,17 +740,17 @@ STUBS
     # What cannot be undone is named, and the rest is still done.
     check "a data plane that does not start" 1 "fail-all=^up fl-b"
     said "not undone: start the data plane of fl-b: scripts/lab.sh node up fl-b"
-    said "not undone: delete $(cat "$s/last"): VOL=$(cat "$s/last") make vol-delete"
+    said "not undone: delete $(cat "$s/last"), with its copies on every node: VOL=$(cat "$s/last") make vol-delete"
     unsaid "restored: "
     called "^detach fl-a"
     check "a volume that cannot be deleted" 1 rx=1 "fail-all=^delete"
-    said "not undone: delete $(cat "$s/last"): VOL=$(cat "$s/last") make vol-delete"
+    said "not undone: delete $(cat "$s/last"), with its copies on every node: VOL=$(cat "$s/last") make vol-delete"
     [[ -e $s/node/fl-a && -e $s/node/fl-b && ! -e $s/attached/fl-a && ! -e $s/attached/fl-b ]] || fail "the rest was not done"
     FL_C=1 check "a deletion that waits for fl-c" 1 rx=1 pending=fl-c
     v=$(cat "$s/last")
-    said "not undone: $v is deleted, but NOT its replicas on another node than fl-a and fl-b, which this check leaves alone. Do not confirm them yet: VOL=$v make vol-delete"
-    ! grep -rqE "are deleted: confirm|vol-confirm" "$s/err" "$s"/lab/dirty-resync/*/restore.log || fail "told to confirm replicas that are not deleted"
-    uncalled "confirm|fl-c"
+    said "not undone: delete $v, with its copies on every node: VOL=$v make vol-delete"
+    grep -qF "$v still pending for fl-c after" "$s"/lab/dirty-resync/*/restore.log || fail "restore.log does not name fl-c"
+    uncalled "fl-c"
 }
 
 # At the same time, each with cases of its own.

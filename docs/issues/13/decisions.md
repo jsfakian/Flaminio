@@ -733,3 +733,141 @@ Made after the approval of 2026-11-13, in round 8 of the batch's plan review (re
   for 3 s, the cache), the invariant, and the tests' S6, S17/S18 and simulator bullets.
 - **Follow-up, not a mechanism here:** `ChangeIsr` resends can pile up in the metadata client's
   unbounded queue when the service is slow; that exists today (reopened spec review 2).
+
+## Settled before implementation (2026-12-24)
+
+The plan was approved before #90, #84, #17 and #18 were built. Fitted to the code as it is now; where this section and
+the design differ, this section wins. The intent does not change: each of its eight wants is met, by what exists or by
+what is built here.
+
+**What #90, #17 and #18 already built, and this issue keeps as it is:**
+
+1. **S1, S2, S4: done.** `released_refs` (two at most a chunk), named by node and store UUID; `CheckMove` and
+   `ReplaceReplicaStore` refuse a released store and a chunk at the bound; `ListReleases` in pages of 64 chunk records.
+2. **S3: done but for the fence holders,** which are dropped (item 5). A confirmation names the listed revisions.
+3. **S6, S7, S11, S12, S15: done.** The node's data plane sweeps tombstones and releases; the CSI sweep is gone. S7's
+   rule is `flaminio_repl::release::may_delete`: a session that started after the listing, or a higher fence, keeps the
+   copy. It has no age limit (#90, "A release needs no age limit and no fence holder"); the simulator has the sweep.
+4. **S14: no `--delete-released`.** The option protected against metadata instances that drop `released`. Releases exist
+   only in identity mode `ACTIVE`, which an instance without them cannot serve. **Not so for `forgotten`:** an instance of
+   #90 serves `ACTIVE` and ignores the mark. So no node is forgotten until every metadata instance is new, and none goes
+   back after it (docs/lab.md), as the design's S14 says.
+   **S16: done:** `Progress.Held`, the drain's reasons.
+
+   **Corrected after the conformance check:** items 1 to 4 called these done, though a part was missing. They are built
+   here as designed: the reason of a refused move (S2), the log line of a confirmed release (S3), one sweep call at a time
+   (S6), the drain's count of releases (S16), `flaminio-meta releases NODE`, and the checks in `make drain-test` and
+   `scripts/checks/resync.sh`.
+
+**What changes:**
+
+5. **S10 (the fence-only record) is not built: another mechanism already gives what it was for.** Its purpose: an older
+   target stays refused by a node that deleted its last chunk of the volume, also after a restart. Every session now
+   needs a grant, read from the metadata service when the `Hello` arrives, and `OpenReplicaGrant` refuses an epoch that is
+   not the volume's (`meta/service/grant.go`). A node that has no fence therefore refuses the older target too, and with
+   no metadata service it accepts nobody. So: no format change, no feature bit, no fence holders, and no "no rollback"
+   rule. **To be proven here by a test:** last chunk deleted, node restarted, the older target's `Hello` refused.
+   If that test cannot be made to pass, S10 is built as approved.
+6. **S9: a `Hello` creates no chunk already;** only the roles INITIAL, MOVE_DEST and REPLACEMENT_DEST do. What is missing
+   is its other half, "the session opens" when a named chunk is no longer held: `assignmentFor` refuses the whole grant,
+   so a stale target loses the node for every chunk. The grant gets a row of a new role, `ROLE_NOT_HELD`, for a chunk
+   whose record does not name the store. The replica gives such a chunk nothing and creates nothing; requests for it
+   are answered as S17 says.
+7. **S17, S18: built as approved, in terms of refs.** The record in `NotHeld` carries node and store UUID; "drops the
+   sender" and "keeps every other ISR member" compare refs. A request for a chunk whose role in the session is
+   `ROLE_NOT_HELD`, or that the node no longer holds, is answered; one that a held chunk's role forbids is dropped as today.
+8. **S19: built as approved,** with these changes: releases and tombstone rows are by store, so every store of the node
+   goes; `store-lifetime/<node>` stays (#90, S1); the node's own `io` calls for releases, tombstones and maintenance are refused
+   through the mark. It may still open grants for, and complete, the replicas it has: they are valid members until moved. It also ends #90's known limit, a release slot held by a store whose node is gone. Transactions stay within
+   `kv.IdentityTxnMaxBytes` and compare the gate, as `ConfirmRelease` does.
+9. **S8: the socket line is `copies [VOLUME]`:** `list` is taken, by the attached volumes (#84). No fence entries.
+10. **S13: as approved.** `vol-confirm`, `confirm.sh` and `flaminio-meta confirm` go; the checks that name them
+    (`drain-unattached.sh`, `rotation.sh`, `dirty-resync.sh`) wait for the sweeps instead.
+11. **S5: done by the tombstone's building;** a test proves that a store with only a release is named.
+
+The simulator's injected bugs of S17–S19 are built as designed; those of S9 and S10 (`hello_creates_at_fence`,
+`fence_lost_with_last_chunk`) become the test of item 5 and the sweep's existing ones. **The lab checks stay owed:** lab
+VMs cannot run the data plane (#83).
+
+**Settled while building** (each the choice that keeps today's behaviour or refuses):
+
+12. **Forgetting always bumps the placement gate,** also for a node that already drains: a drop or an undrain that read
+    the gate before could otherwise commit after the mark. The running drain keeps its generation.
+13. **`pending` names the volumes being created that were admitted before the drain marker** (`CheckDrain`'s rule). The
+    design's, those whose chunks release the node, is empty: a volume being created releases nothing.
+14. **A tombstone that enrollment quarantined is not cleared,** and its id stays taken: #90 did not record what it
+    deletes, and its list of nodes may be incomplete.
+15. **A move already going to a node when it is forgotten is not cancelled.** No move can be cancelled today (#90, known
+    limits), and the plan does not ask for it. A follow-up.
+16. **A normal attach on a forgotten node is not refused;** the plan does not list it, and the node cannot register.
+17. **A forgotten node's disk is reformatted before the machine comes back under a new id** (docs/lab.md): its old
+    copies stay on it.
+18. **Two of #90's injected bugs are caught in other scripted runs than before,** since S9's missing row now prevents
+    the harm where they were caught. `forget_without_mark` loses no data any more: `may_delete` keeps the copy. The
+    mark is still needed, so that no later drop or move names the node, and that is what its run checks.
+19. **S10 is dropped: the test of item 5 passes** (`an_older_target_is_refused_after_the_last_copy_and_its_fence_are_gone`,
+    over TLS with three engines). After the restart the grant is the only guard: with a service that grants an older
+    epoch the test fails. The service there is a fake that compares what `OpenReplicaGrant` and `FinishReplicaGrant`
+    do; the real refusal is `TestReplicaGrantProtocol`'s. Remote, local, maintenance and legacy sessions all need a
+    fresh grant.
+20. **The `NotHeld` frame has tag 71.** Lookups are kept by name, first epoch and legacy incarnation, so a volume created
+    again starts afresh; cached answers go out at the next turn.
+21. **A replacement's own drop (`ReplaceDrop`) is not a proposal** a `NotHeld` can confirm: if its answer is lost, the
+    target learns it from its next view. Only a target cut off for that long waits, as today.
+22. **Follow-up, there before this issue:** a volume's deletion does not cancel a `Hello` whose grant has just finished,
+    which may leave a chunk that no record names. `copies` lists it.
+23. **A record adopted from a `NotHeld` is provisional until the metadata service shows it** (security review, R1-S2). A
+    member can quote its own drop before it commits, and the target would then ask for changes at a version that the
+    service never reaches. So the target sends the adopted drop again, at the version it was decided for, before any
+    other change of the chunk; the dropped member is not taken back meanwhile. The engine's rows and view stay as the
+    service last gave them. After an honest answer this costs one refused `ChangeIsr`.
+    - Applied: the member had quoted it too early. A log line names it.
+    - Another change of the target's had committed at that version: the member is still in the ISR and may lack writes, so
+      the target is deposed with a reason, and the volume attaches again.
+    - Reads from a member that another open drop names wait until a view settles the adoption.
+    - The drop is sent again exactly as it was decided, in a request of its own, so that it cannot have the changes of
+      other chunks refused. Lost members stay in it, by their old store; only a joiner whose store was lost is left out.
+      After an outage in which a member quoted many drops, they settle one round trip at a time (R3-S1, accepted).
+    - Refused, with the service still at the old version: it can never be accepted, so the target is deposed with a reason
+      (round 2, R2-S1). It never asks again after a refusal.
+    - A join under way stays pending until a view settles the adoption, although the adopted record leaves the joiner out:
+      the join may be what was committed, so no write is acknowledged without it (R2-S2).
+    - The accepted risk of S18 stays: a new epoch before the early drop commits may count that member's copy.
+24. **A `Fenced` reply that leaves out a chunk** its sender should hold is logged, once a reply (R1-S3).
+25. **An id is freed only when what its deletion had to delete is known** (security review, R1-S1). A tombstone is marked
+    `unlocated` when a chunk's stores are not known, or a damaged volume's chunk records have a gap or are all missing.
+    Known stores still delete their copies; the id stays taken, and the log says so. For a tombstone from before the
+    upgrade, enrollment's own records decide.
+    - A damaged volume whose last chunk records are missing cannot be told apart, since the count was in its header: its
+      last confirmation frees the id, as before.
+    - Those records count only for a volume that is not newer than they are: one whose first epoch is above the
+      record's revision was created after it. A first epoch of 0, or a record without a
+      revision, always counts. Copying etcd's keys to a new cluster is not supported (#30, R3).
+    - Kept, though perhaps nothing is left: a damaged volume whose stores are all on forgotten nodes, with nothing
+      confirmed, or whose name has an enrollment record that was not corrected; a volume whose header was quarantined
+      at enrollment and whose stores are all forgotten.
+    - Freed, as before: a damaged volume's tombstone from before the upgrade, with a gap that enrollment did not record.
+    - During a rolling upgrade, an old instance still frees unmarked ids unchecked. After a rollback it refuses
+      `unlocated` tombstones whole: their copies and ids stay until the new version is back.
+    - No command frees such an id.
+26. **A deletion goes on when a node is forgotten during it:** only the build of the tombstone is tried again, against the
+    header it had marked, so it can never delete a new volume of the same name. A damaged header's deletion, which goes
+    round its loop, stops when the header is no longer the one it found.
+27. **Only chunks held here bind a volume's size and chunk size** (R1-T1): they come from the peer and nothing checks
+    them. A node that holds nothing sets them with the first chunk it creates, and checks again when the grant arrives.
+28. **A late grant is checked against the fence in memory too** (R1-T2), not only against that of the chunks on disk.
+29. **A volume whose lookup answered nobody, or failed, is not read again for 500 ms** (R1-T3); one that is gone, for 3 s.
+    A read also keeps the rows that nobody asked for yet, from the first one asked for on, up to 256 a volume (S17 kept
+    only those asked for). This makes reads rarer; it is no limit in rate (R2-S3).
+30. **The node's two sweeps share one slot** (S6): one call at a time, in turns, tombstones and releases alike; a call that
+    stalls holds it until the client gives up, at 6 s. A node that serves no volume wakes for them too.
+31. **S17's "behind two calls" counts calls, it bounds no wait.** The client has four control workers with one call each: a
+    stalled sweep and a stalled lookup leave two, so a `ChangeIsr` waits for neither. It waits when all four are
+    stalled, by refreshes or heartbeats too, as before this issue.
+32. **Releases are swept every 30 s, not 5 s** (S6 and the design): #90 built it so, and it stays; a release only holds
+    space and one of the chunk's two places. Tombstones are swept every 5 s.
+33. **`releases` names what it cannot speak for** (`left_out`, administrators only; round 4, R4-1): volumes with a copy on
+    the store that are being created or deleted, quarantined, or damaged, and, for every store, those whose records do
+    not say which stores hold a copy. Empty lists then mean that nothing is owed, and
+    the store may be formatted. A damaged volume's header no longer fails the listing: it held up the node's sweep of
+    every other volume (#90).

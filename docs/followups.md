@@ -22,8 +22,8 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 10 | A faster first attach after a restart | Attach limits sized for what an attach does now (docs/issues/6); partition scanning goes off once libublk accepts the flag (ublk-org/libublk-rs#72) | With item 2 | [#6](https://github.com/jsfakian/Flaminio/issues/6) |
 | 11 | Draining volumes that are not attached | Built: a drain moves a volume that no client holds through a maintenance target, a target without a device. `make drain-unattached` has not run yet | A run on hosts that can attach a volume | [#17](https://github.com/jsfakian/Flaminio/issues/17) |
 | 12 | Zero-copy local reads after an attach | With `--zero-copy`, local reads that waited for reconciliation fail with EINVAL, and the target drops the local replica for 3 s each time | Before the chaos run (step 8) | [#5](https://github.com/jsfakian/Flaminio/issues/5) |
-| 13 | Replicas left behind by moves | A move leaves the source's replica on its disk: fl-a kept all 64 moved replicas (4 GiB) after the item 3 check | #90 deletes released copies; older ones that no record names, and `ForgetNode` for a store that is gone, remain | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
-| 14 | Tombstones on nodes outside Kubernetes | After #90 activation, own-node IO sweeps; the CSI agent cannot list or confirm. For a data node that must be confirmed by hand (fl-c), an operator uses `lab.sh vol-confirm` as that node's IO | With the node agent (step 6) | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
+| 13 | Replicas left behind by moves | Built: nodes delete the copies that moves, replacements and deletions leave, and `flaminio-meta forget` clears what waits for a node gone for good. Lab check not run yet | A run of `scripts/checks/releases.sh` on hosts that can attach a volume | [#13](https://github.com/jsfakian/Flaminio/issues/13) |
+| 14 | Tombstones on nodes outside Kubernetes | Done: every data node's own data plane sweeps, and nobody confirms by hand | Later items in §14 | [#14](https://github.com/jsfakian/Flaminio/issues/14) |
 | 15 | Reclaiming CSI incarnation profiles | The CSI node state never removes a profile and counts profiles toward its 16,384-record bound: after about 16k volume incarnations on one node, new stages and publications are refused for good | Before production use of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 16 | Raw-block readonly | Implemented: each readonly raw-block publication binds a read-only ublk device of its own; the shipped-image root test passed; the lab step waits for a run on §18's hosts | A run of `make csi-test` on §18's hosts; a release gate | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 17 | Another kubelet profile, and the lab | The CSI node plugin serves only upstream kubelet v1.35.0; the lab now runs it through kubeadm with the install the plan requires, not yet run there | Before the next CSI lab run | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
@@ -81,7 +81,7 @@ needs administrator `enroll-store` activation before create or attach. Snapshot 
 identity profiles refuse. After ordinary ISR removal the current target drives
 `ReplaceReplicaStore` and reconstructs the current chunk before join. Nodes delete the copies
 that moves and replacements release. Still open: a move or replacement whose destination store is
-lost again cannot be cancelled, and a store that is gone keeps its release slot (#13). Lab
+lost again cannot be cancelled (§13). Lab
 checks passed on the two physical servers, disk replacement under load included
 ([report](issues/90/report.md)). With two volumes rebuilding at once under writes over 1 GbE, one
 copy timed out 4 times before it went on: copies in flight are bounded for each volume, not for
@@ -349,27 +349,36 @@ to fl-b, fl-a still held them (4 GiB) until they were deleted by hand through th
 socket (`node.sh delete`).
 
 **Steps:**
-1. **The node agent deletes replicas the metadata service no longer places on it**, under a
-   fencing epoch higher than any target's, as for tombstones (item 8). A replica of a chunk in
-   a move is kept until the move ends.
-2. *Done when:* draining a node leaves no chunk replicas of the drained volumes on its disk.
+1. **Done (#90, [docs/issues/13](issues/13/decisions.md)): each node's data plane deletes them.** A drop records the
+   store it released; the node lists its releases every 30 s, deletes the copies and confirms. `flaminio-meta forget`
+   clears the releases and tombstones of a node gone for good.
+2. **Left: the lab runs** of [`scripts/checks/releases.sh`](lab.md#copies-that-moves-and-deletions-leave-13), and of the
+   checks that `make drain-test` and `scripts/checks/resync.sh` make since: the node left keeps no copy.
+   *Done when* they pass, and draining a node leaves no chunk replicas of the drained volumes on its disk.
+3. **Later** (docs/issues/13, decisions):
+   - a move to a forgotten or lost destination cannot be cancelled, and a move and a replacement of one
+     chunk can wait for each other for ever (#134);
+   - a tombstone can keep its id taken when it is not known what the deletion had to delete (the decisions say
+     when), and no command frees it. The same holds for one that waits for a store formatted since, and `tombstones` lists only what
+     waits for the stores that the nodes have now;
+   - a volume's deletion does not cancel a session whose grant has just finished, which may leave a chunk that no
+     record names. `node.sh copies` lists it;
+   - copies that no record names are deleted [by hand](lab.md#deleting-volumes-and-the-copies-they-leave), and only by
+     the volume's name: fl-c held about 136 on 2026-11-02;
+   - each listing of a node's releases reads every chunk record, every 30 s a node: an index of releases by node;
+   - `delete VOLUME` on the control socket needs no token: root on a node can delete the copies of any volume there;
+   - when the metadata service is slow, `ChangeIsr` requests sent again take places in the data plane's queue of calls
+     to it. The queue is bounded since the plan was written: once it is full, further calls are refused, others' too.
 
 ## 14. Tombstones on nodes outside Kubernetes
 
-After #90 activation, own-node IO sweeps tombstones (item 8). A data node whose IO is down
-does not confirm: its replicas of deleted volumes stay, and the volume ids stay taken. For
-fl-c, an operator can still confirm by hand.
+After #90 activation, each data node's own IO sweeps tombstones (item 8). While it is down, its replicas of
+deleted volumes stay, and the volume ids stay taken.
 
 **Steps:**
-1. **The sweep moves into the node agent** (step 6), which runs on every data node. Then no data
-   node is without a sweep, and `vol-confirm` goes.
-2. **Done (docs/issues/14): confirming by hand, for fl-c.**
-   - `flaminio-meta tombstones [node]` lists them; `flaminio-meta confirm` confirms one volume for
-     one node, as that node's own IO or an administrator, with `--replicas-deleted`.
-   - `lab.sh vol-confirm` checks on the node that nothing sweeps there and that its replicas are
-     deleted, then confirms: the only supported way to confirm by hand.
-   - The harness deletes a volume's replicas on every data node, never confirms, and stops when
-     the volume is pending for fl-c. The metadata service logs every new confirmation.
+1. **Done (#90, docs/issues/13): no data node is without a sweep.** The data plane does it, not the node agent,
+   fl-c's too; `vol-confirm` and `flaminio-meta confirm` are gone.
+2. **Done (docs/issues/14), and replaced by step 1: confirming by hand, for fl-c.**
    - *Lab, 2026-11-02:*
      - The one-time cleanup: `vol-confirm` freed wbench and volb, each pending for fl-c only
        since 2026-10-30; no tombstone was left, and the service logged both confirmations with
@@ -390,13 +399,9 @@ fl-c, an operator can still confirm by hand.
 3. **Later** (docs/issues/14, decisions):
    - a tombstone's incarnation, given by the listing and required by the confirmation, so that a
      confirmation cannot land on a later deletion of the same name;
-   - confirming for a node gone for good: an administrator could confirm for any stopped node,
-     which still holds its replicas;
    - a lab-wide lock: two harness runs at once can delete each other's replicas;
    - the token key and the etcd client certificate on the metadata members only: fl-c holds them
      today;
-   - `meta-smoke`, the resync check and the CSI controller's deletions keep leaving tombstones
-     pending for fl-c until step 1;
    - creating a volume again under the same name: done (#30). It starts above every epoch of the
      name, and drops an earlier volume's chunks at its first session on each node. Left (#30,
      S8 and S9): the old tokens still open sessions on nodes the new volume has not reached, and

@@ -671,6 +671,7 @@ func TestProgressLine(t *testing.T) {
 		Remaining: 9, Moving: 2, Blocked: 1, Refused: 1,
 		BlockedVolumes:   []BlockedVolume{{ID: "v3", Level: "zone", Policy: "strict", Why: "no eligible node", Chunks: 1}},
 		Held:             []string{"volume v4: why"},
+		Released:         5,
 		PendingCreations: 3, Incoming: 4,
 		Volumes: []VolumeState{
 			{ID: "v1", State: InUse, Node: "a"},
@@ -680,7 +681,7 @@ func TestProgressLine(t *testing.T) {
 		Unavailable: []string{"v5"},
 	}
 	want := "9 chunk replicas left, 2 moving; 1 blocked (no destination): v3 (zone/strict, 1 chunks: no eligible node)" +
-		"; 1 refused by the service, tried again; 1 waiting for released copies to be deleted, first: volume v4: why" +
+		"; 1 refused by the service, tried again; 1 waiting, first: volume v4: why; 5 releases on the node not yet deleted" +
 		"; 3 pending creations; 4 incoming moves" +
 		"; v1: in use on a; v2: maintenance on c, no progress for 6m1s; v3: waiting: no destination (zone/strict)" +
 		"; unavailable volumes: [v5]"

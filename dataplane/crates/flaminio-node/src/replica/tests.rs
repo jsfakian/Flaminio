@@ -1869,3 +1869,83 @@ fn older_hello_finishing_last_leaves_the_newer_session() {
         Admit::Read { .. }
     ));
 }
+
+/// Whoever says what size a volume has that has no chunk here binds no later Hello by it.
+#[test]
+fn a_volume_with_no_chunk_here_has_no_geometry_yet() {
+    use flaminio_repl::types::Role::{MoveDest, NotHeld};
+    let mut s = service();
+    s.set_store_generation(1);
+    let store = s.store_id();
+    let begin = |s: &mut ReplicaService<MemDevice>, n: u64, epoch: u64, count: u64, chunk: u32| {
+        let id = boot_id(n);
+        let (first, lid) = (1, [0; 16]);
+        let size = count * CHUNK;
+        let chunks = [chunk];
+        s.begin_local_hello(
+            id,
+            1,
+            epoch,
+            n,
+            first,
+            "pvc-1",
+            size,
+            CHUNK,
+            &chunks,
+            epoch,
+            first,
+            lid,
+            "fl-a",
+            &[],
+        )
+        .map(|actions| (id, actions))
+    };
+    let mut go = |n, epoch, count, role| {
+        let (id, actions) = begin(&mut s, n, epoch, count, 0)?;
+        drive_local(&mut s, id, actions, vec![assignment(0, role, store)], epoch).map(|_| ())
+    };
+    assert_eq!(go(1, 3, 8, NotHeld), Ok(()));
+    assert_eq!(go(2, 4, 4, NotHeld), Ok(()));
+    // Of two that are under way at once, the one that creates the first chunk binds the other.
+    let (late, late_actions) = begin(&mut s, 3, 5, 8, 1).unwrap();
+    let (id, actions) = begin(&mut s, 4, 5, 4, 0).unwrap();
+    let rows = vec![assignment(0, MoveDest, store)];
+    drive_local(&mut s, id, actions, rows, 5).unwrap();
+    let rows = vec![assignment(1, MoveDest, store)];
+    let refused = drive_local(&mut s, late, late_actions, rows, 5);
+    assert_eq!(refused.unwrap_err(), "geometry");
+    let why = begin(&mut s, 5, 6, 8, 0).unwrap_err();
+    assert!(why.contains("16777216 bytes"), "{why}");
+    let held: Vec<_> = s.copies(None).iter().map(|c| c.index).collect();
+    assert_eq!(held, [0]);
+    assert_eq!(s.vols[&volume_uuid("pvc-1")].size, 4 * CHUNK);
+}
+
+/// A grant of an older target that comes after a newer one's session, on a node with no chunk of
+/// the volume to keep the fence, creates and installs nothing.
+#[test]
+fn a_late_grant_does_not_pass_a_fence_in_memory() {
+    use flaminio_repl::types::Role::{MoveDest, NotHeld};
+    for (role, dropped) in [
+        (NotHeld, false),
+        (NotHeld, true),
+        (MoveDest, false),
+        (MoveDest, true),
+    ] {
+        let mut s = service();
+        let store = s.store_id();
+        let (old, old_actions) = start_local(&mut s, 1, 2, 2, &[0]).unwrap();
+        let (new, actions) = start_local(&mut s, 2, 3, 3, &[1]).unwrap();
+        let rows = vec![assignment(1, NotHeld, store)];
+        let (sref, _) = drive_local(&mut s, new, actions, rows, 3).unwrap();
+        if dropped {
+            s.drop_session(sref);
+        }
+        let rows = vec![assignment(0, role, store)];
+        let refused = drive_local(&mut s, old, old_actions, rows, 2);
+        assert_eq!(refused.unwrap_err(), "fence", "{role:?} {dropped}");
+        assert_eq!(s.copies(None), [], "{role:?} {dropped}: created a chunk");
+        assert_eq!(s.session_current(sref), !dropped, "{role:?}");
+        assert_eq!(s.core.session_identity(sref.vol).is_some(), !dropped);
+    }
+}

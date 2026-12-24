@@ -37,6 +37,10 @@ pub enum Action<P> {
     Fence { epoch: Epoch, reply: Response<P> },
     /// Ignore the request: it belongs to a session that is no longer current.
     Drop,
+    /// This store does not hold the chunk, though the session named it: read the chunk's record,
+    /// and answer [`Response::NotHeld`] if it does not name this store, the session is still
+    /// current and the chunk still not held ([`ReplicaCore::not_held`]). Otherwise as `Drop`.
+    NotHeld { chunk: ChunkIdx },
     /// Write the extent, then reply `Ok`.
     Write {
         chunk: ChunkIdx,
@@ -201,11 +205,22 @@ struct CoreVol {
     /// Immutable grants of the current identity session. Empty means the legacy Hello path.
     allowed: BTreeMap<ChunkIdx, SessionAssignment>,
     identity: Option<SessionRef>,
+    /// Blocks per chunk, once the caller said ([`ReplicaCore::set_chunk_blocks`]).
+    chunk_blocks: Option<Block>,
     #[cfg(test)]
     work: std::cell::Cell<UncertaintyWork>,
 }
 
 impl CoreVol {
+    /// Whether the session named the chunk and this store has none to serve it from: the record
+    /// did not name the store, or the copy was deleted since. A destination without its chunk is a
+    /// protocol error instead.
+    fn not_held(&self, chunk: ChunkIdx) -> bool {
+        self.allowed.get(&chunk).is_some_and(|row| {
+            row.role == Role::NotHeld || row.role.earned() && !self.chunks.contains_key(&chunk)
+        })
+    }
+
     fn clear_records(&mut self, chunk: ChunkIdx) -> Option<Version> {
         #[cfg(test)]
         let before = self.records;
@@ -344,6 +359,11 @@ impl CoreVol {
         let rows: Vec<_> = self
             .chunks
             .iter()
+            .filter(|(chunk, _)| {
+                // A copy still here that the record does not name: released, or left by a move.
+                let row = self.allowed.get(chunk);
+                row.is_none_or(|row| row.role != Role::NotHeld)
+            })
             .map(|(&chunk, c)| {
                 let extents = if c.restarted_at.is_some() || c.cover.is_some() {
                     vec![Extent::new(0, c.blocks)]
@@ -446,7 +466,8 @@ impl ReplicaCore {
             })
     }
 
-    /// A complete report, including explicit empty rows for every held chunk.
+    /// A complete report, including explicit empty rows for every held chunk but those that the
+    /// session has no role on.
     pub fn report(&self, vol: VolumeId) -> Vec<(ChunkIdx, Vec<Extent>)> {
         self.vols.get(&vol).map_or_else(Vec::new, CoreVol::report)
     }
@@ -607,6 +628,19 @@ impl ReplicaCore {
             .and_then(|v| v.allowed.get(&chunk).copied())
     }
 
+    /// The size of the volume's chunks, held or not. Until it is known, a request for a chunk
+    /// that is not held is dropped.
+    pub fn set_chunk_blocks(&mut self, vol: VolumeId, blocks: Block) {
+        self.vols.entry(vol).or_default().chunk_blocks = Some(blocks);
+    }
+
+    /// Whether a request for the chunk still gets [`Action::NotHeld`] on this session.
+    pub fn not_held(&self, vol: VolumeId, epoch: Epoch, session: u64, chunk: ChunkIdx) -> bool {
+        self.vols.get(&vol).is_some_and(|v| {
+            v.fenced == epoch && v.session == Some((epoch, session)) && v.not_held(chunk)
+        })
+    }
+
     fn identity_session(&self, vol: VolumeId) -> bool {
         self.vols.get(&vol).is_some_and(|v| v.identity.is_some())
     }
@@ -671,6 +705,30 @@ impl ReplicaCore {
                 | Request::Mapped { chunk, .. }
                 | Request::Discard { chunk, .. } => Some(*chunk),
             };
+            if let Some(chunk) = chunk
+                && v.not_held(chunk)
+            {
+                let ext = match &m.body {
+                    Request::Write { ext, .. }
+                    | Request::Read { ext, .. }
+                    | Request::Copy { ext, .. }
+                    | Request::Digest { ext, .. }
+                    | Request::Mapped { ext, .. }
+                    | Request::Discard { ext, .. } => Some(ext),
+                    Request::Settle { .. } => None,
+                    Request::BeginResync { .. } | Request::Hello { .. } | Request::Heartbeat => {
+                        return Action::Drop;
+                    }
+                };
+                // The service granted the row, so the chunk is one of the volume's.
+                let fits = v
+                    .chunk_blocks
+                    .is_some_and(|blocks| ext.is_none_or(|x| x.len > 0 && x.end() <= blocks));
+                return match fits {
+                    true => Action::NotHeld { chunk },
+                    false => Action::Drop,
+                };
+            }
             if let Some(chunk) = chunk {
                 let row = v.allowed.get(&chunk);
                 let role = row.map(|row| row.role);
@@ -1151,7 +1209,7 @@ impl Bootstrap {
             {
                 return self.refuse(id, "row");
             }
-            if matches!(row.role, Role::Member | Role::Rejoin) && row.operation != [0; 16] {
+            if !row.role.creates_empty() && row.operation != [0; 16] {
                 return self.refuse(id, "operation");
             }
             if row.role.creates_empty() && row.operation == [0; 16] {
@@ -1587,7 +1645,8 @@ impl Replica {
         let body = match action {
             Action::CreateChunk { .. } => unreachable!("created above"),
             Action::Reply(r) | Action::Fence { reply: r, .. } => r,
-            Action::Drop => return None,
+            // The simulator that has records to read sees it through `observe`.
+            Action::Drop | Action::NotHeld { .. } => return None,
             Action::Write { chunk, ext, data } => {
                 assert_eq!(data.len(), ext.len as usize, "payload size");
                 let c = self.data.get_mut(&(m.vol, chunk)).expect("chunk");
@@ -2923,6 +2982,151 @@ mod tests {
         core.bugs.admit_pending_io = true;
         for request in requests() {
             assert!(!matches!(core.handle(&msg(4, 1, request)), Action::Drop));
+        }
+    }
+
+    /// A session's grant with a role on each chunk of the list, on a store that holds them all.
+    fn granted(roles: &[Role]) -> ReplicaCore {
+        let mut core = ReplicaCore::default();
+        let chunks: Vec<ChunkIdx> = (0..roles.len() as ChunkIdx).collect();
+        for &chunk in &chunks {
+            core.add_chunk(1, chunk, 8).unwrap();
+        }
+        let hello = HelloIdentity {
+            chunks: chunks.clone(),
+            ..identity_hello()
+        };
+        let mut boot = Bootstrap::new([2; 16], 1);
+        boot.set_held(chunks.into_iter().collect());
+        boot.hello_accepted(hello.clone());
+        let (grant, digest) = ([3; 32], [4; 32]);
+        boot.grant_opened(hello.id, grant, digest, 0);
+        let rows: Vec<_> = (0..)
+            .zip(roles)
+            .map(|(chunk, &role)| SessionAssignment {
+                chunk,
+                role,
+                ref_: hello.expected,
+                operation: if role.creates_empty() {
+                    [7; 16]
+                } else {
+                    [0; 16]
+                },
+                chunk_version: 1,
+                snapshot_generation: 0,
+                root_set_digest: [0; 32],
+                pending_initial_count: 0,
+            })
+            .collect();
+        let page = GrantPage {
+            grant,
+            cursor: 0,
+            next: rows.len() as u32,
+            rows,
+            complete: true,
+            digest,
+        };
+        boot.grant_page(hello.id, page);
+        let proof = ReplicaGrantProof {
+            grant,
+            request_digest: digest,
+            floor_epoch: 4,
+            store_generation: 1,
+            snapshot_revision: 1,
+            replica_gate: 1,
+            profile: hello.profile,
+            legacy_incarnation: [0; 16],
+        };
+        let session = boot.session().unwrap();
+        boot.grant_finished(hello.id, proof, 0);
+        boot.cleanup_done(hello.id, 1, true);
+        let ready = boot.fence_durable(hello.id, 2, 4, session);
+        let [BootstrapAction::FencedIdentity { allowed, .. }] = &ready[..] else {
+            panic!("no session, or a chunk was created: {ready:?}");
+        };
+        core.raise_fence(1, 4);
+        let allowed = allowed.iter().map(|row| (row.chunk, *row)).collect();
+        core.install_session(1, session, allowed);
+        core
+    }
+
+    /// Requests for a chunk that the record does not name, still here or not, and for one deleted
+    /// since are to be answered `NotHeld` (docs/issues/13, S17).
+    #[test]
+    fn not_held_is_for_named_chunks_that_are_not_here() {
+        use Role::{Member, NotHeld, Rejoin};
+        let mut core = granted(&[NotHeld, Member, Rejoin, NotHeld, Member]);
+        // Chunk 0 is released, and not deleted yet.
+        for chunk in 2..5 {
+            core.remove_chunk(1, chunk);
+        }
+        let rows: Vec<_> = core.report(1).into_iter().map(|(chunk, _)| chunk).collect();
+        assert_eq!(rows, [1], "nothing is reported of a chunk that is not held");
+
+        let version = Version { epoch: 4, seq: 1 };
+        let requests = |chunk, ext: Extent| {
+            let data = vec![1; ext.len as usize];
+            [
+                Request::Read { chunk, ext },
+                Request::Digest { chunk, ext },
+                Request::Mapped { chunk, ext },
+                Request::Discard { chunk, ext },
+                Request::Copy {
+                    chunk,
+                    ext,
+                    data: data.clone(),
+                },
+                Request::Write {
+                    chunk,
+                    ext,
+                    data,
+                    version,
+                    prune: None,
+                },
+            ]
+        };
+        let fits = Extent::new(6, 2);
+        let read = |chunk| msg(4, 1, Request::Read { chunk, ext: fits });
+        assert_eq!(core.handle(&read(0)), Action::Drop, "chunk size unknown");
+        core.set_chunk_blocks(1, 8);
+        for chunk in [0, 2, 3, 4] {
+            for request in requests(chunk, fits) {
+                let action = core.handle(&msg(4, 1, request));
+                assert_eq!(action, Action::NotHeld { chunk });
+            }
+            let settle = Request::Settle {
+                chunk,
+                below: version,
+            };
+            let action = core.handle(&msg(4, 1, settle));
+            assert_eq!(action, Action::NotHeld { chunk });
+            let resync = msg(4, 1, Request::BeginResync { chunk });
+            assert_eq!(core.handle(&resync), Action::Drop);
+            for ext in [Extent { start: 0, len: 0 }, Extent::new(7, 2)] {
+                for request in requests(chunk, ext) {
+                    assert_eq!(core.handle(&msg(4, 1, request)), Action::Drop);
+                }
+            }
+            let old = msg(4, 2, Request::Read { chunk, ext: fits });
+            assert_eq!(core.handle(&old), Action::Drop, "another session");
+            assert!(core.not_held(1, 4, 1, chunk) && !core.not_held(1, 4, 2, chunk));
+        }
+        assert!(matches!(core.handle(&read(1)), Action::Read { .. }));
+        assert_eq!(core.handle(&read(9)), Action::Drop, "not named");
+    }
+
+    /// What a held chunk's role forbids, and a destination that lost its chunk, stay protocol
+    /// errors.
+    #[test]
+    fn other_refused_requests_stay_dropped() {
+        let mut core = granted(&[Role::Rejoin, Role::MoveDest]);
+        core.set_chunk_blocks(1, 8);
+        core.remove_chunk(1, 1);
+        let ext = Extent::new(0, 1);
+        for chunk in [0, 1] {
+            let read = msg(4, 1, Request::Read { chunk, ext });
+            assert_eq!(core.handle(&read), Action::Drop, "chunk {chunk}");
+            assert!(!core.not_held(1, 4, 1, chunk));
         }
     }
 }

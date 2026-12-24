@@ -27,6 +27,11 @@ type TombstoneRoot struct {
 // volume incarnation it deletes.
 const TombstoneQuarantineEnrollment = "enrollment"
 
+// TombstoneQuarantineUnlocated marks a root whose volume has copies on stores that no record names.
+// The rows it has are exact and their stores delete their copies, but it is never reclaimed: its
+// volume's id stays taken.
+const TombstoneQuarantineUnlocated = "unlocated"
+
 // TombstoneRefRow is one exact ref's aggregated deletion charge.
 type TombstoneRefRow struct {
 	Schema uint8      `json:"schema"`
@@ -237,12 +242,29 @@ func ConfirmTombstoneRef(root *TombstoneRoot, row *TombstoneRefRow) (already boo
 	return false, nil
 }
 
+// ForgetTombstoneRef counts a row out of its root, whose store is on a node gone for good: the
+// caller deletes the row (docs/issues/13, S19). A root still being built stays so.
+func ForgetTombstoneRef(root *TombstoneRoot, row TombstoneRefRow) error {
+	if root == nil || root.RefCount == 0 || row.State == RefPending && root.PendingCount == 0 {
+		return fmt.Errorf("%w: tombstone counts", ErrPrecondition)
+	}
+	root.RefCount--
+	if row.State == RefPending {
+		root.PendingCount--
+	}
+	if root.Phase == TombstonePending && root.PendingCount == 0 {
+		root.Phase = TombstoneDrained
+	}
+	return nil
+}
+
 // TombstoneCleanupAuthority reports whether a root may authorize cleanup. BUILDING rows are
 // never cleanup authority, nor is a root that enrollment quarantined: which volume its copies
 // belonged to is not known. A root of a damaged volume that an administrator deleted once
-// identities were active is quarantined too, but it names exact stores: Quarantine is empty.
+// identities were active is quarantined too, but it names exact stores: Quarantine is empty, or says
+// that not every store is named.
 func TombstoneCleanupAuthority(root TombstoneRoot) bool {
-	if root.Quarantine != "" {
+	if root.Quarantine != "" && root.Quarantine != TombstoneQuarantineUnlocated {
 		return false
 	}
 	return root.Phase == TombstonePending || root.Phase == TombstoneDrained || root.Phase == TombstoneReclaiming
