@@ -538,3 +538,12 @@ No Critical or High.
 - **R1-N2, N3 (Low):** paged lookups had no engine test; a paged volume created again was read at each request.
 - **R1-N4 to N7 (Nits):** a high chunk may wait for low ones; one forgery that never arrived; three untested lines;
   leftovers.
+
+### Round 2, the metadata service — 5a612c3a (code and security)
+
+Round 1's findings on it are closed. No Critical or High.
+- **R2-B1 (Medium):** the check of enrollment's records went by name only, so a leftover record kept the id of an ordinary
+  volume, created later, for ever.
+- **R2-B2 (Medium), B3 (Low):** no test that a deletion tried again leaves a new volume of the same name alone, nor of
+  a name that is the prefix of another.
+- **R2-B4, B5 (Nits):** what item 25 leaves out; the cost of the check at ordinary deletions.
