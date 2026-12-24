@@ -556,3 +556,11 @@ Round 1's security findings are closed for what they described. No Critical or H
 - **R2-S2 (Low):** a quoted drop could end another node's pending join, which then came back without the writes
   acknowledged meanwhile.
 - **R2-S3, S4 (Nits):** answered lookups have no limit in rate; a log line called the record committed.
+
+### Round 1, the lab and the documents — cf8e2630 (code and security)
+
+No Critical or High; the offline tests pass, also on 2 CPUs.
+- **R1-L1 (Medium):** the lab guide had a node formatted right after its drain, before it confirmed its releases.
+- **R1-L2 (Low, there before):** the write campaign formats a store that may owe other deletions. **R1-L3 (Low):** "no
+  tombstone left" could be untrue. **R1-L4 (Low):** `resync.sh` could leave its volume without a word.
+- **Five Nits:** a stale list of nodes in a message, and wording.
