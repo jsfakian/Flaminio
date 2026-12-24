@@ -461,6 +461,11 @@ mod regressions {
             ("seed-operation-unused-bits", false),
             ("seed-operation-standard-base64", false),
             ("seed-operation-tab", false),
+            ("seed-scrub-start", true),
+            ("seed-scrub-stop", true),
+            ("seed-scrub-status", true),
+            ("seed-scrub-extra", false),
+            ("seed-scrub-bare", false),
         ] {
             let bytes = std::fs::read(path("regressions/control_request").join(name)).unwrap();
             assert_eq!(

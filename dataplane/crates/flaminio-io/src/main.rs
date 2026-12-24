@@ -19,6 +19,8 @@ mod remote;
 mod replica;
 #[cfg(target_os = "linux")]
 mod runtime;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod scrub_io;
 #[cfg(target_os = "linux")]
 mod ublk;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

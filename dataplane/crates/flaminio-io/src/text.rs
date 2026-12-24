@@ -370,7 +370,8 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
     }
     let valid = match words.as_slice() {
         ["clock-status" | "attach-challenge" | "list" | "status" | "maintenance" | "copies"]
-        | ["maintenance", "end", _] => true,
+        | ["maintenance", "end", _]
+        | ["scrub", "start" | "stop" | "status"] => true,
         [
             "detach" | "delete" | "device-info" | "device-info-v2" | "status" | "copies",
             _,
@@ -497,6 +498,29 @@ mod tests {
         assert!(decode_control(padded(1024).as_bytes()).is_ok());
         let long = decode_control(padded(1025).as_bytes()).unwrap_err();
         assert_eq!(long, "oversized command");
+    }
+
+    #[test]
+    fn scrub_lines_are_exact() {
+        for word in ["start", "stop", "status"] {
+            let line = format!("scrub {word}\n");
+            assert_eq!(decode_control(line.as_bytes()), Ok(vec!["scrub", word]));
+        }
+        for line in [
+            "scrub",
+            "scrub begin",
+            "scrub START",
+            "scrub start 1",
+            "scrub start v",
+            "scrub stop 1",
+            "scrub status v",
+            "scrub status status",
+            "scrubstart",
+            "Scrub start",
+        ] {
+            let error = decode_control(format!("{line}\n").as_bytes()).unwrap_err();
+            assert_eq!(error, "invalid command arguments", "{line}");
+        }
     }
 
     #[test]
