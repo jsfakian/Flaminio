@@ -60,6 +60,9 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 		if err != nil {
 			// A header that does not parse needs no mark: no move or ISR change can commit
 			// against it, and the deletion must still be able to remove it.
+			if _, err := s.settleClaim(ctx, r.GetId(), true); err != nil {
+				return nil, errStatus(err)
+			}
 			if err := s.deleteDamagedIdentityVolume(ctx, r.GetId(), e.Rev); err != nil {
 				if status.Code(err) == codes.Aborted {
 					damaged = e.Rev
@@ -119,6 +122,9 @@ func (s *Service) deleteIdentityVolume(ctx context.Context, r *metav1.DeleteVolu
 			}
 		}
 		if !h.Deleting {
+			if _, err := s.settleClaim(ctx, r.GetId(), false); err != nil {
+				return nil, errStatus(err)
+			}
 			h.Deleting = true
 			b, err := domain.EncodeIdentityHeader(h)
 			if err != nil {

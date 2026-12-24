@@ -300,6 +300,7 @@ const (
 	claimLive     claimState = iota // its volume is being created
 	claimFinished                   // its volume is published: the chunks hold the charge
 	claimLeftOver                   // its creation was rolled back
+	claimUnknown                    // its volume's header does not parse: published or not
 )
 
 // stateOfClaim tells a claim's state from the volume's header, if there is one. One transaction
@@ -313,7 +314,10 @@ func stateOfClaim(claimRev int64, header kv.ReadResult) claimState {
 	}
 	// An older instance publishes a volume without removing its claim.
 	h, err := domain.DecodeIdentityHeader(header.Entry.Value)
-	if err == nil && !h.Creating && h.FirstEpoch == uint64(claimRev) {
+	switch {
+	case err != nil:
+		return claimUnknown
+	case !h.Creating && h.FirstEpoch == uint64(claimRev):
 		return claimFinished
 	}
 	return claimLeftOver
@@ -322,7 +326,11 @@ func stateOfClaim(claimRev int64, header kv.ReadResult) claimState {
 // settleClaim ends a claim that no creation holds any more. A left-over one gives its charge back:
 // no store has a copy of a volume that was never published, so no node has to confirm anything. The
 // rollback cannot do it itself, as it must work when etcd takes deletions only.
-func (s *Service) settleClaim(ctx context.Context, volume string) (settled bool, err error) {
+//
+// The deletion of a volume settles its claim first: without the header, a finished one would look left
+// over, and be released beside the copies. Of a volume whose header does not parse, only its deletion
+// (damaged) ends the claim, and gives nothing back.
+func (s *Service) settleClaim(ctx context.Context, volume string, damaged bool) (settled bool, err error) {
 	for attempt := range retries {
 		if attempt > 0 {
 			if err := backoff(ctx, attempt); err != nil {
@@ -338,7 +346,7 @@ func (s *Service) settleClaim(ctx context.Context, volume string) (settled bool,
 			return false, nil
 		}
 		state := stateOfClaim(records[0].Entry.Rev, records[1])
-		if state == claimLive {
+		if state == claimLive || state == claimUnknown && !damaged {
 			return false, nil
 		}
 		_, modeRev, err := s.requireActive(ctx)

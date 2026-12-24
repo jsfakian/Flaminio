@@ -289,7 +289,7 @@ func (s *Service) admitIdentityCreate(ctx context.Context, op string, root creat
 }
 
 func (s *Service) tryAdmitIdentityCreate(ctx context.Context, op string, root createRoot, rootRev, gateRev int64, ih domain.IdentityHeader, charged domain.CapacityClaim) (claim int64, ledgerMoved bool, err error) {
-	if _, err := s.settleClaim(ctx, root.Volume); err != nil {
+	if _, err := s.settleClaim(ctx, root.Volume, false); err != nil {
 		return 0, false, err
 	}
 	_, modeRev, err := s.requireActive(ctx)

@@ -44,8 +44,9 @@ type TombstoneRefRow struct {
 }
 
 // Unpriced reports whether the row is of a volume whose chunk size was lost with its header: it holds
-// one byte for each copy, less than any chunk.
-func (r TombstoneRefRow) Unpriced() bool { return r.Bytes > 0 && r.Bytes < geometry.MinChunkBytes }
+// one byte for each copy counted after that. A chunk size is a multiple of the smallest, and a volume
+// has fewer chunks than that has bytes, so the odd bytes show.
+func (r TombstoneRefRow) Unpriced() bool { return r.Bytes%geometry.MinChunkBytes != 0 }
 
 // Charge is what the store's confirmation releases.
 func (r TombstoneRefRow) Charge() Charge {

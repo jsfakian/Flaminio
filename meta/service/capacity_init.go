@@ -167,10 +167,14 @@ func (r *recorded) block(node, volume string) {
 	}
 }
 
-func (r *recorded) add(node string, c domain.Charge) error {
+// add counts a volume's charge on a node; one too large to be true blocks the node.
+func (r *recorded) add(node, volume string, c domain.Charge) {
 	sum, err := r.charges[node].Add(c)
+	if err != nil {
+		r.block(node, volume)
+		return
+	}
 	r.charges[node] = sum
-	return err
 }
 
 func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
@@ -246,9 +250,11 @@ func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 		}
 		claimed[id] = state == claimLive
 		for node, c := range claim.Charges {
-			if err := r.add(node, c); err != nil {
-				return err
+			if state == claimUnknown {
+				r.block(node, id)
+				continue
 			}
+			r.add(node, id, c)
 		}
 		return nil
 	}); err != nil {
@@ -324,7 +330,8 @@ func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 			r.block(row.Ref.Node, id)
 			return nil
 		}
-		return r.add(row.Ref.Node, row.Charge())
+		r.add(row.Ref.Node, id, row.Charge())
+		return nil
 	}); err != nil {
 		return nil, err
 	}

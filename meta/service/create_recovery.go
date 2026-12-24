@@ -243,7 +243,7 @@ func (s *Service) processRecoveryItem(ctx context.Context, src recoverySource, k
 	case srcChunkOrphans:
 		return s.recoverChunkOrphan(ctx, kr)
 	case srcClaims:
-		return s.settleClaim(ctx, strings.TrimPrefix(kr.Key, claimPrefix))
+		return s.settleClaim(ctx, strings.TrimPrefix(kr.Key, claimPrefix), false)
 	}
 	return false, nil
 }

@@ -511,7 +511,8 @@ func TestInterruptedCreateKeepsItsCharge(t *testing.T) {
 		audit(t, s, "created again")
 	})
 	// An older instance ends the create, and knows no claim: the chunks hold the charge.
-	t.Run("finished by an older instance", func(t *testing.T) {
+	older := func(t *testing.T) *Service {
+		t.Helper()
 		s := setUp(t, kv.NewMem(nil))
 		claim, _, err := s.kv.Get(ctx, domain.CapacityClaimKey("v"))
 		if err != nil {
@@ -530,10 +531,45 @@ func TestInterruptedCreateKeepsItsCharge(t *testing.T) {
 		if e, ok, _ := s.kv.Get(ctx, domain.CapacityClaimKey("v")); !ok || e.Rev != claim.Rev {
 			t.Fatal("the claim went")
 		}
+		return s
+	}
+	t.Run("finished by an older instance", func(t *testing.T) {
+		s := older(t)
 		audit(t, s, "with a claim of the past")
 		recover(t, s)
 		wantLedgers(t, s, "its claim removed", "a 2/2, b 2/2")
 		audit(t, s, "its claim removed")
+	})
+	// Deleted before the recovery pass sees the claim, its copies are released once.
+	t.Run("finished by an older instance, then deleted", func(t *testing.T) {
+		s := older(t)
+		initCapacity(t, s, true)
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+			t.Fatal(err)
+		}
+		recover(t, s)
+		wantLedgers(t, s, "nothing confirmed", "a 2/2, b 2/2")
+		confirmListed(t, s, "a", "v")
+		confirmListed(t, s, "b", "v")
+		gone(t, s, "confirmed")
+	})
+	t.Run("finished by an older instance, then damaged", func(t *testing.T) {
+		s := older(t)
+		writeTestOps(t, s.kv, kv.Op{Key: volumeKey("v"), Value: []byte("not json")})
+		recover(t, s)
+		if r := initCapacity(t, s, true); rowOf(t, r, "a").BlockedBy != "v" {
+			t.Fatalf("%v", r)
+		}
+		wantLedgers(t, s, "damaged", "a 2/2, b 2/2")
+		if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+			t.Fatal(err)
+		}
+		recover(t, s)
+		wantLedgers(t, s, "deleted", "a 2/2, b 2/2")
+		confirmListed(t, s, "a", "v")
+		confirmListed(t, s, "b", "v")
+		initCapacity(t, s, true)
+		gone(t, s, "computed again")
 	})
 	t.Run("a claim that does not parse", func(t *testing.T) {
 		s := noSpace(t)

@@ -210,3 +210,14 @@ func TestPlaceRoom(t *testing.T) {
 		}
 	}
 }
+
+// A build that began before the header was lost leaves rows with both kinds of bytes.
+func TestUnpricedRows(t *testing.T) {
+	const mib = 1 << 20
+	for bytes, want := range map[uint64]bool{0: false, 1: true, 65536: true, mib: false, 3 * mib: false, 2*mib + 2: true} {
+		r := TombstoneRefRow{Bytes: bytes, Slots: 4}
+		if r.Unpriced() != want || (r.Charge() == Charge{}) != want && bytes > 0 {
+			t.Errorf("%d bytes: unpriced %t, %+v", bytes, r.Unpriced(), r.Charge())
+		}
+	}
+}
