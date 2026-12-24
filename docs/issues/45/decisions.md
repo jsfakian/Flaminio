@@ -646,3 +646,5 @@ mark, compared through the placement gate; a node's store UUID and generation.
     not the rebuild of nodes that have failed. `docs/lab.md` has the way out.
 23. **Tests by substitute:** NOSPACE and expired certificates are heartbeats that stop, not a real alarm or certificate. Wall jumps have no
     test: no wall time reaches a decision, the observer's clock being the time since its start.
+24. **`pb.rs` does not get the state fields:** no Rust code reads a node's state, and prost skips fields it does not know. The interop
+    tests show that the data plane works against a service that sends them.
