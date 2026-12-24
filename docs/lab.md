@@ -791,7 +791,8 @@ it may take replicas again. **It may come back with a new disk:** the metadata s
 its identity (#90), so a node on a formatted disk is a new store. It never passes for the old one, and
 what is still placed on the node is copied in full. Before you format the disk:
 - check that `rebuild-status` counts no replica of redundancy 0: no active node has an in-sync copy of
-  that chunk, and the disk may hold the only one;
+  that chunk, and the disk may hold the only one. It must name no volume in `unavailable_volumes` either:
+  the counts leave those out;
 - see "Formatting a node's store", below: nobody confirms the deletion of the old store's copies. A move
   and a replacement of one chunk can then wait for each other
   ([#134](https://github.com/jsfakian/Flaminio/issues/134)).
@@ -967,7 +968,8 @@ flaminio-meta forget NODE REASON          # there is no way back
 - Its replicas stay in the records until the [rebuild](#node-states-and-the-automatic-rebuild-45) or
   `flaminio-meta drain NODE` moves them, and forgetting stops neither. Best wait with
   `forget` until `rebuild-status NODE` says `reprotected`. Do not wait if what is left cannot end: a move
-  to this node, to another that is gone for good, or a replacement of this node's store.
+  to this node, to another that is gone for good, a replacement of this node's store, or a volume in
+  `unavailable_volumes` that nothing will repair.
 - It is never admitted again.
 - A witness has no state, so it cannot be forgotten. It holds no copy, so nothing waits for it.
 - A move already going to it is not cancelled, and cannot finish.

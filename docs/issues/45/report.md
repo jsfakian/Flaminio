@@ -387,3 +387,12 @@ Reviewer: code-reviewer, on the fixes of round 6 (5c1e9f17..a3d4f649).
   its store. The check before formatting a disk relies on that count. The report is as it was in round 5.
 - **R7-C3, Low:** the guide's rule for forgetting could still not be met in two cases. It is advice again, as it was up to round 3, and says when
   not to wait (decisions.md, item 33).
+
+### Review round 8 — 5efd63bc
+
+Reviewer: code-reviewer, on the fixes of round 7 (a3d4f649..5efd63bc). No finding in the code.
+
+- **R8-C1, Low:** the guide's check before formatting a disk did not mention the volumes that the counts leave out. Fixed as proposed.
+- **R8-N1, Nit:** nor did its advice on when not to wait. Fixed as proposed.
+
+Both are sentences of `docs/lab.md` only, so no further round was run. **The review loop is clear.**
