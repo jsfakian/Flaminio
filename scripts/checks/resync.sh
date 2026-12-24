@@ -23,10 +23,20 @@ control() { # VM COMMAND
 s = socket.socket(socket.AF_UNIX); s.settimeout(600); s.connect(\"/run/flaminio/node.sock\")
 s.sendall((sys.argv[1] + \"\\n\").encode()); print(s.makefile().readline().strip())' '$2'"
 }
-swept() { metactl "$VM_A" "$VM_A" tombstones | jq -e --arg v "$VOL" 'all(.tombstones[]?; .volume != $v)'; }
+# The volume and its tombstone are gone.
+swept() {
+    local out
+    ! out=$(metactl "$VM_A" "$VM_A" get "$VOL" 2>&1) || return 1
+    [[ $out == *"code = NotFound"* ]] || return 1
+    metactl "$VM_A" "$VM_A" tombstones | jq -e --arg v "$VOL" 'all(.tombstones[]?; .volume != $v)'
+}
 cleanup() {
+    local out
     control "$FROM" "detach $VOL" >/dev/null 2>&1 || true
-    metactl "$VM_A" "$VM_A" delete "$VOL" >/dev/null 2>&1 || true
+    out=$(metactl "$VM_A" "$VM_A" delete "$VOL" 2>&1) || [[ $out == *"code = NotFound"* ]] || {
+        warn "$VOL is not deleted: ${out:-no answer}. Delete it: VOL=$VOL make vol-delete"
+        return 0
+    }
     # Its nodes delete the copies.
     (wait_for "$VOL to be deleted on its nodes" 120 swept) || warn "$VOL is still pending (flaminio-meta tombstones)"
 }

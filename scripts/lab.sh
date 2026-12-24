@@ -2927,13 +2927,14 @@ detach_all() {
 # tombstone to go: the data plane of each node that holds a copy, fl-c's too, sweeps it, deletes
 # the copies and confirms (docs/issues/13, S13). A stopped node is started first, as a stopped one does
 # not sweep; a stopped physical node is refused. FORMAT_NODE, the campaign's node, may have a raw disk: it
-# is started formatted, unless the tombstone waits for it: a formatted store could never confirm.
+# is started formatted, unless its store still has copies to delete, of any volume: a formatted one could
+# never confirm them.
 # Callers run it before stopping or formatting a node.
 # It exits 255 when ssh loses its connection (a campaign resumes), 1 on any other stop, and when a
 # server's containers cannot be checked after a step (phys_checked); RERUN is the command to run
 # again after a stop.
 delete_volume() {
-    local vol=$1 format=${2:-} nodes stopped vm rc start pending=""
+    local vol=$1 format=${2:-} nodes stopped vm rc start pending="" owed
     valid_id "$vol" || die "'$vol' is not a volume id"
     nodes=$(volume_nodes "$vol") || return
     # Detached everywhere, before the metadata service forgets where it is attached.
@@ -2945,17 +2946,12 @@ delete_volume() {
     meta_retry delete "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
     ((rc == 0)) || [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "delete $vol" "$META_ERR"
-    if [[ -n $stopped ]]; then
-        rc=0
-        meta_retry tombstones || rc=$?
-        ((rc != 255)) || lost "$VM_A"
-        ((rc == 0)) || meta_failed tombstones "$META_ERR"
-        pending=$(pending_for "$vol") || die "reading $vol's tombstone failed"
-    fi
     for vm in $stopped; do
         log "$vm: its node is not running; starting it, to delete $vol's replicas there"
+        owed=""
+        if [[ $vm == "$format" ]]; then owed=$(owed_by "$vm") || return; fi
         rc=0
-        if [[ $vm == "$format" && " $pending " != *" $vm "* ]]; then
+        if [[ $vm == "$format" && -z $owed ]]; then
             FORMAT=1 cmd_node up "$vm" >/dev/null || rc=$?
         elif [[ $vm == "$VM_C" ]]; then
             FORMAT=0 ensure_node_c || rc=$?
@@ -2963,6 +2959,10 @@ delete_volume() {
             FORMAT=0 cmd_node up "$vm" >/dev/null || rc=$?
         fi
         ((rc != 255)) || lost "$vm"
+        ((rc == 0)) || [[ -z $owed ]] ||
+            die "starting $vm's node failed (exit $rc), and its store still has copies to delete: ${owed//$'\n'/, }.
+    If its disk is raw, that store is gone and can never confirm: those ids and chunks wait for it for good, or until flaminio-meta forget $vm, after which $vm needs a new id (docs/lab.md).
+    Otherwise fix it, then run again: ${RERUN:-the interrupted command}"
         ((rc == 0)) || die "starting $vm's node failed (exit $rc): fix it, then run again: ${RERUN:-the interrupted command}"
     done
     start=$SECONDS
@@ -2972,7 +2972,7 @@ delete_volume() {
         if ((rc == 0)); then
             pending=$(pending_for "$vol") || die "reading the tombstones, waiting for $vol's to go, failed"
             [[ -n $pending ]] || {
-                log "$vol deleted: no tombstone left"
+                log "$vol deleted: the tombstones list no node that still has copies of it (they list only the stores that the nodes have now: if one was formatted or lost meanwhile, the id stays taken: docs/lab.md)"
                 return 0
             }
         elif ((rc != 255)) && ! transient "$META_ERR"; then
@@ -2992,6 +2992,44 @@ delete_volume() {
 # pending_for VOLUME: the nodes its tombstone waits for, from the listing in META_OUT.
 pending_for() {
     jq -r --arg v "$1" '[.tombstones // [] | .[] | select(.volume == $v) | .pending // [] | .[]] | unique | join(" ")' <<<"$META_OUT"
+}
+
+# owed_by NODE [VOLUME]: the copies that NODE's store still has to delete, of volumes other than VOLUME, one
+# line a volume: "ID (deleted)", "ID (moved away)". Its data plane does it, while it runs. A store
+# formatted before that never confirms: the id, or the chunk's place for a release, stays taken. What
+# waits for an earlier store of NODE, gone already, is not counted, only told; if NODE's present
+# store is not known, everything is counted.
+owed_by() {
+    local node=$1 but=${2:-} id ids rc=0 store out old=()
+    meta_retry tombstones || rc=$?
+    ((rc != 255)) || lost "$VM_A"
+    ((rc == 0)) || meta_failed tombstones "$META_ERR"
+    jq -r --arg n "$node" --arg but "$but" '.tombstones // [] | .[] | select(.volume != $but and (.pending // [] | index($n))) | "\(.volume) (deleted)"' \
+        <<<"$META_OUT" || die "reading the tombstones failed"
+    meta_retry nodes || rc=$?
+    ((rc != 255)) || lost "$VM_A"
+    ((rc == 0)) || meta_failed nodes "$META_ERR"
+    store=$(jq -r --arg n "$node" '.nodes // [] | .[] | select(.id == $n) | .storeUuid // ""' <<<"$META_OUT") || die "reading the nodes failed"
+    meta_retry volumes || rc=$?
+    ((rc != 255)) || lost "$VM_A"
+    ((rc == 0)) || meta_failed volumes "$META_ERR"
+    ids=$(jq -r '.ids // [] | .[]' <<<"$META_OUT") || die "reading the volumes failed"
+    for id in $ids; do
+        valid_id "$id" || die "invalid volume id in metadata listing"
+        [[ $id != "$but" ]] || continue
+        rc=0
+        meta_retry get "$id" || rc=$?
+        ((rc != 255)) || lost "$VM_A"
+        if ((rc != 0)); then
+            [[ $META_ERR == *"code = NotFound"* ]] && continue # deleted since the listing
+            meta_failed "get $id" "$META_ERR"
+        fi
+        out=$(jq -r --arg n "$node" --arg s "$store" '[.volume.chunks[] | .releasedRefs // [] | .[] | select(.node == $n)
+            | if $s == "" or (.deviceUuid // $s) == $s then "now" else "old" end] | unique | join(" ")' <<<"$META_OUT") || die "reading $id's record failed"
+        [[ $out != *now* ]] || echo "$id (moved away)"
+        [[ $out != *old* ]] || old+=("$id")
+    done
+    ((${#old[@]} == 0)) || warn "copies of ${old[*]} wait for an earlier store of $node, which is gone: not counted (they clear only when the volume is deleted, or by flaminio-meta forget)"
 }
 
 # --- Writes, by the rules of docs/performance-plan.md (W1–W3) ---
@@ -3023,8 +3061,21 @@ write_reset() {
     return 0
 }
 
-# wbench deleted, with its copies on every data node (delete_volume): its id is free, and their space.
-delete_wbench() { delete_volume wbench "$1"; }
+# Before NODE's store is formatted: wbench deleted, with its copies on every data node (delete_volume), so that
+# its id is free, and their space; and nothing else left for that store to delete, of a volume deleted or
+# moved since the campaign's start.
+delete_wbench() {
+    local node=$1 owed start
+    delete_volume wbench "$node" || return
+    start=$SECONDS
+    while true; do
+        owed=$(owed_by "$node") || return
+        [[ -n $owed ]] || return 0
+        ((SECONDS - start < ${TOMBSTONE_WAIT:-120})) ||
+            die "$node still has copies to delete after ${TOMBSTONE_WAIT:-120} s: ${owed//$'\n'/, }; formatted now, it could never confirm them. Its data plane deletes them while it runs. Then run again: ${RERUN:-the interrupted command}"
+        sleep 5
+    done
+}
 
 # A freshly formatted store on NODE, and a new 16 GiB volume wbench (RF replicas, one on NODE)
 # attached there. Placement drops a preferred node that is not alive: wbench is created once
@@ -3279,10 +3330,11 @@ cmd_bench_writes() {
 # every reset, so a volume other than wbench and $VOL with a replica on NODE, or moving to or
 # from it, stops the campaign, named, before anything is removed. Then $VOL, wherever it is, is
 # deleted with its replicas, rather than drained (a drain can stall when the only other replicas
-# are remote and resync does not finish). A volume being created or deleted is not listed: the
-# check holds at the start only.
+# are remote and resync does not finish). It also stops while NODE has copies of another volume to
+# delete, which its formatted store could never confirm. A volume being created is not listed: the
+# check of the replicas holds at the start only; that of the copies to delete is made before each format.
 write_start() {
-    local node=$1 id rc found=0 on=() ids
+    local node=$1 id rc found=0 on=() ids owed line owing=()
     rc=0
     meta_retry volumes || rc=$?
     ((rc != 255)) || lost "$VM_A"
@@ -3312,6 +3364,18 @@ write_start() {
     done
     ((${#on[@]} == 0)) ||
         die "$node holds replicas of ${on[*]}, and the campaign formats its disk: move them away (metactl drain) or delete them first"
+    # The resets delete wbench, and wait for it.
+    owed=$(owed_by "$node" wbench) || return
+    while read -r line; do
+        case $line in
+            "") ;;
+            "$VOL (deleted)") found=1 ;; # a deletion cut short: it goes on below
+            "$VOL ("*) ;;
+            *) owing+=("$line") ;;
+        esac
+    done <<<"$owed"
+    ((${#owing[@]} == 0)) ||
+        die "$node still has copies to delete: $(printf '%s, ' "${owing[@]}" | sed 's/, $//'); the campaign formats its disk, and it could then never confirm them. Its data plane deletes them within about 30 s while it runs (make node-up): run again after that"
     if ((found)); then
         log "removing $VOL before the write campaign ($node's disk will be reset)"
         delete_volume "$VOL" "$node" || return

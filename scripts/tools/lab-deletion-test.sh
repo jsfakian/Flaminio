@@ -17,12 +17,12 @@ export chunk_replica_nodes='if ((.replicaRefs // []) | length) > 0 then [.replic
 export chunk_isr_nodes='if ((.isrRefs // []) | length) > 0 then [.isrRefs[].node] else (.isr // []) end'
 ensure_identity_active() { :; }
 # The functions under test: lab.sh runs commands when sourced.
-extract() {
+extract() { # FUNCTION [SCRIPT]
     awk -v f="$1() {" '
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
-        on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
+        on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/${2:-lab.sh}"
 }
-for f in valid_id transient cmd_vol data_vms lost meta_try meta_retry meta_failed release_lab_volume volume_nodes volume_detach detach_all delete_volume pending_for \
+for f in valid_id transient cmd_vol data_vms lost meta_try meta_retry meta_failed release_lab_volume volume_nodes volume_detach detach_all delete_volume pending_for owed_by \
     delete_wbench write_volume write_start write_restore write_reset write_whole; do
     # shellcheck source=/dev/null
     source <(extract "$f")
@@ -45,6 +45,9 @@ n=0
 #   meta/ID       volume ID's record (get)        volumes       the ids ListVolumes gives, in order
 #   polls         the tombstone listings, one a call, the last one repeated: gone, pending NODES...,
 #                 fail RC, unknown
+#   store         the UUID of fl-b's present store
+#   owes          "ID NODE..." a line: also listed, the deletion of ID pending for the nodes, until a listing
+#                 finds $w/owes-for used up (a count of listings; without it, for good)
 # and knobs: delete-err, start-fails, alive-after, placement. Every call goes to $w/calls.
 rec() { echo "$*" >>"$w/calls"; }
 
@@ -120,6 +123,15 @@ metactl() {
         tombstones)
             local a
             a=$(head -1 "$w/polls" 2>/dev/null || true)
+            # Nothing is pending before a deletion.
+            [[ $a != "pending "* || -e $w/deleted ]] || { echo "{}"; return 0; }
+            if [[ -e $w/owes ]]; then
+                a=$(cat "$w/owes-for" 2>/dev/null || echo 99)
+                ((a > 0)) || { echo "{}"; return 0; }
+                echo $((a - 1)) >"$w/owes-for"
+                jq -Rc 'split(" ") | {volume: .[0], pending: .[1:]}' "$w/owes" | jq -sc '{tombstones: .}'
+                return 0
+            fi
             if (($(wc -l <"$w/polls" 2>/dev/null || echo 0) > 1)); then
                 tail -n +2 "$w/polls" >"$w/polls.next" && mv "$w/polls.next" "$w/polls"
             fi
@@ -161,7 +173,7 @@ metactl() {
                 echo '{"nodes":[{"id":"fl-a","alive":true},{"id":"fl-b","alive":true}]}'
             else
                 echo '{"nodes":[{"id":"fl-a","alive":true},{"id":"fl-b"}]}'
-            fi
+            fi | jq -c --arg s "$(cat "$w/store" 2>/dev/null || true)" 'if $s != "" then .nodes[1].storeUuid = $s else . end'
             ;;
         create) jq -c '{volume: {chunks: map({replicas: .})}}' <<<"$(cat "$w/placement" 2>/dev/null || echo '[["fl-b"]]')" ;;
     esac
@@ -253,6 +265,7 @@ record() {
 run "delete" 0 'record vol1 "[\"fl-a\",\"fl-b\"]"; echo vol1 >"$w/attached/fl-b"; printf "pending fl-a fl-b\npending fl-b\ngone\n" >"$w/polls"; TOMBSTONE_WAIT=9 delete_volume vol1'
 called "run_on_vm fl-c node.sh detach"
 called "metactl delete vol1"
+said "they list only the stores that the nodes have now"
 [[ $(tail -3 "$w/calls" | sort -u) == "metactl tombstones" ]] || fail "it did not wait for every sweep"
 called "cmd_node|ensure_node_c" no
 
@@ -280,6 +293,15 @@ called "FORMAT=1" no
 run "a stopped node, and a listing that fails: it is not started" 1 \
     'record wbench "[\"fl-b\"]"; touch "$w/down/fl-b"; echo "error Internal" >"$w/polls"; delete_wbench fl-b'
 called "cmd_node" no
+run "the campaign's node stopped, with another volume's copies to delete: not formatted" 1 \
+    'touch "$w/down/fl-b" "$w/start-fails"; echo "v9 fl-b" >"$w/owes"; delete_wbench fl-b'
+called "cmd_node up fl-b FORMAT=0"
+called "FORMAT=1" no
+said "its store still has copies to delete: v9 \(deleted\)"
+said "If its disk is raw, that store is gone and can never confirm"
+run "a listing that fails after a start: no node is named" 1 \
+    'record wbench "[\"fl-b\"]"; touch "$w/down/fl-b"; printf "pending fl-b\nfail 1\n" >"$w/polls"; delete_wbench fl-b'
+said "wbench still pending for \(unknown: the last listing failed\)"
 run "fl-c as the campaign's node, stopped: formatted, by the serial disk" 0 \
     'touch "$w/down/fl-c"; delete_wbench fl-c'
 called "cmd_node up fl-c FORMAT=1"
@@ -431,6 +453,30 @@ called "metactl delete" no
 called "node.sh" no
 run "only \$VOL on the campaign's node: removed" 0 'record vol1 "[\"fl-b\"]"; echo vol1 >"$w/volumes"; write_start fl-b'
 called "metactl delete vol1"
+# released ID NODE [STORE]: a move left a copy of ID's first chunk on NODE, in its store s1.
+released() { jq -c --arg n "$2" --arg s "${3:-s1}" '.volume.chunks[0].releasedRefs += [{node: $n, deviceUuid: $s}]' "$w/meta/$1" >"$w/x" && mv "$w/x" "$w/meta/$1"; }
+run "copies of other volumes to delete on the campaign's node: stops before anything" 1 \
+    'record vol1 "[\"fl-b\"]"; record z "[\"fl-a\"]"; record y "[\"fl-a\"]"; released z fl-b; released y fl-c
+     printf "vol1\nz\ny\n" >"$w/volumes"; printf "v9 fl-a fl-b\nv8 fl-a\n" >"$w/owes"; write_start fl-b'
+said "fl-b still has copies to delete: v9 \(deleted\), z \(moved away\);"
+called "metactl delete|node.sh|cmd_node" no
+for store in s1 ""; do
+    run "copies to delete in the present store '$store'" 1 'echo "'"$store"'" >"$w/store"; record z "[\"fl-a\"]"; released z fl-b; echo z >"$w/volumes"; write_start fl-b'
+    said "fl-b still has copies to delete: z \(moved away\);"
+    said "an earlier store" no
+done
+run "copies in an earlier store: told, and the campaign goes on" 0 'echo s2 >"$w/store"; record z "[\"fl-a\"]"; released z fl-b; echo z >"$w/volumes"; write_start fl-b'
+said "copies of z wait for an earlier store of fl-b, which is gone: not counted"
+run "copies in an earlier store and in the present one" 1 'echo s2 >"$w/store"; record z "[\"fl-a\"]"; released z fl-b; released z fl-b s2; echo z >"$w/volumes"; write_start fl-b'
+run "a listing of the nodes that fails" 1 'echo Internal >"$w/nodes-errs"; record z "[\"fl-a\"]"; echo z >"$w/volumes"; write_start fl-b'
+said "nodes: .*code = Internal"
+run "copies of wbench and \$VOL to delete: the campaign waits for those itself" 0 \
+    'record vol1 "[\"fl-a\"]"; record wbench "[\"fl-a\"]"; released vol1 fl-b; released wbench fl-b
+     printf "vol1\nwbench\n" >"$w/volumes"; printf "wbench fl-b\n" >"$w/owes"; write_start fl-b'
+called "metactl delete vol1"
+run "\$VOL's deletion cut short: gone on with" 0 'echo "vol1 fl-b" >"$w/owes"; echo 3 >"$w/owes-for"; TOMBSTONE_WAIT=9 write_start fl-b'
+called "metactl delete vol1"
+[[ $(tail -1 "$w/calls") == "metactl tombstones" && $(cat "$w/owes-for") == 0 ]] || fail "it did not wait for vol1's copies"
 run "\$VOL elsewhere: removed too" 0 'record vol1 "[\"fl-a\"]"; echo vol1 >"$w/volumes"; write_start fl-b'
 called "metactl delete vol1"
 run "a volume gone since the listing: skipped" 0 'record vol1 "[\"fl-a\"]"; printf "ghost\nvol1\n" >"$w/volumes"; write_start fl-b'
@@ -467,6 +513,14 @@ called "attach_wbench" no
 
 run "a record jq cannot read: stops" 1 'echo "not json" >"$w/meta/x"; echo x >"$w/volumes"; write_start fl-b'
 said "reading x's record failed"
+# Before each format, the node's store has nothing left to delete.
+for step in "write_reset fl-b raw 1" "write_whole fl-b flaminio 1" "write_restore fl-b"; do
+    run "$step: another volume's copies to delete, gone in time" 0 'echo "v9 fl-b" >"$w/owes"; echo 3 >"$w/owes-for"; TOMBSTONE_WAIT=20; '"$step"
+    [[ $(cat "$w/owes-for") == 0 ]] || fail "it did not wait for them"
+    run "$step: another volume's copies to delete, that stay" 1 'record z "[\"fl-a\"]"; released z fl-b; echo z >"$w/volumes"; '"$step"
+    said "fl-b still has copies to delete after 3 s: z \(moved away\)"
+    called "cmd_node|bench-writes.sh" no
+done
 # The resets delete wbench as the campaign's: a stopped campaign node that holds none starts formatted.
 for step in "write_reset fl-b raw 1" "write_whole fl-b flaminio 1" "write_restore fl-b"; do
     run "$step: the campaign's node, stopped" 0 'touch "$w/down/fl-b"; '"$step"
@@ -515,6 +569,23 @@ run "release_lab_volume" 0 'touch "$w/down/fl-b"; release_lab_volume'
 called "metactl unhold vol1 fl-a"
 called "metactl unhold vol1 fl-b" no
 run "release_lab_volume, a failed unhold" 0 'echo x >"$w/unhold-err"; release_lab_volume'
+
+# --- resync.sh's cleanup: a volume that stays is told ---
+for f in swept cleanup; do
+    # shellcheck source=/dev/null
+    source <(extract "$f" checks/resync.sh)
+done
+control() { rec "control $*"; }
+export FROM=fl-a
+run "resync.sh's cleanup" 0 'record vol1 "[\"fl-b\"]"; printf "pending fl-a\ngone\n" >"$w/polls"; cleanup'
+[[ $(grep -c "metactl tombstones" "$w/calls") == 2 ]] || fail "it did not wait for the sweeps"
+said "warning" no
+run "resync.sh's cleanup, the volume never made" 0 cleanup
+said "warning" no
+run "resync.sh's cleanup, a deletion that fails" 0 'record vol1 "[\"fl-b\"]"; echo "rpc error: code = Internal" >"$w/delete-err"; cleanup'
+said "vol1 is not deleted: .*code = Internal.*VOL=vol1 make vol-delete"
+run "a volume that exists is not swept" 1 'record vol1 "[\"fl-b\"]"; swept'
+run "a volume that cannot be read is not swept" 1 'touch "$w/lost/fl-a"; swept'
 
 # What an EXIT trap puts back: every step, though nothing reads the output any more (a Ctrl-C also ends a
 # `tee`), a Ctrl-C comes during its first step, and every step fails.

@@ -357,8 +357,8 @@ socket (`node.sh delete`).
 3. **Later** (docs/issues/13, decisions):
    - a move to a forgotten or lost destination cannot be cancelled, and a move and a replacement of one
      chunk can wait for each other for ever (#134);
-   - a tombstone that enrollment quarantined, or whose copies are not all located, keeps its id taken, and no
-     command frees it. The same holds for one that waits for a store formatted since, and `tombstones` lists only what
+   - a tombstone can keep its id taken when it is not known what the deletion had to delete (the decisions say
+     when), and no command frees it. The same holds for one that waits for a store formatted since, and `tombstones` lists only what
      waits for the stores that the nodes have now;
    - a volume's deletion does not cancel a session whose grant has just finished, which may leave a chunk that no
      record names. `node.sh copies` lists it;

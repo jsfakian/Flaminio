@@ -115,7 +115,7 @@ refuse_unless_ready() {
     nodes=$(admin nodes) || die "cannot list the nodes"
     out=$(jq -r '[.nodes[]? | select((.alive // false) and (.draining // false | not)
         and (.labels // {} | has("flaminio.io/witness") | not)) | .id] | sort | join(" ")' <<<"$nodes") || die "cannot read the nodes"
-    [[ $out == "$(printf '%s\n' "$target" "$member" | sort | paste -sd' ')" ]] ||
+    [[ $out == "$(printf '%s\n' "$target" "$member" | sort | paste -sd' ' -)" ]] ||
         die "the nodes that would take replicas are '$out', not $target and $member alone: drain the others, or start these"
     for vm in $(data_vms) $(phys_members); do
         [[ $vm != "$target" && $vm != "$member" ]] || continue

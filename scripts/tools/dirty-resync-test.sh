@@ -417,6 +417,12 @@ esac
 GIT
 # Not the hosts' addresses: the VMs are behind them.
 printf '#!/bin/sh\n' >"$t/bin/ip"
+# BSD's paste, which needs a file operand.
+cat >"$t/bin/paste" <<'PASTE'
+#!/usr/bin/env bash
+[[ $# != 0 && (${!#} == - || ${!#} != -*) ]] || { echo "usage: paste file ..." >&2; exit 1; }
+PATH=${PATH#*:} exec paste "$@"
+PASTE
 chmod +x "$t/bin"/*
 # Time passes faster in the check: bash reads this before the script.
 cat >"$t/env" <<'ENV'

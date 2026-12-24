@@ -3,15 +3,14 @@
 # own (1 GiB in 4 chunks, RF 1, on fl-b), attached on fl-a and written there:
 #   1. every chunk moves to fl-c. Then fl-b holds no copy of it (node.sh copies), no record names one to
 #      delete, and the data verifies from fl-c;
-#   2. every chunk moves back, which the metadata service refuses until fl-b has deleted its old copy, and
-#      the data verifies from fl-b;
+#   2. every chunk moves back, and the data verifies from fl-b;
 #   3. fl-b's data plane is stopped and the volume deleted: the deletion stays pending for fl-b, and the
 #      name cannot be used. fl-b's data plane starts: it deletes its copies, and the deletion ends;
 #   4. a volume created with the same name reads zeros.
 # It refuses, with nothing changed, while any volume exists, and unless fl-a, fl-b and fl-c run the data
 # plane, none draining; the lab's VMs cannot run it (#83). It formats no disk. However it ends, it starts
-# fl-b's data plane if it stopped it (with the settings of make node-up) and deletes its volume, and only
-# that; what it cannot undo it names, with the command. Its log is in .lab/releases/<run>/.
+# fl-b's data plane if it is stopped (with the settings of make node-up) and deletes its volume, and only
+# that; the deletion also starts the data plane of fl-a or fl-c if it has stopped by then. What it cannot undo it names, with the command. Its log is in .lab/releases/<run>/.
 #   scripts/checks/releases.sh
 set -euo pipefail
 # Nothing of the caller's environment changes a node's binary, formats its disk, or changes who asks the
@@ -57,7 +56,7 @@ refuse_unless_ready() {
     [[ -z $out ]] || die "volumes exist ($out): this check stops the data plane of $holder. Delete them first (make vol-delete)"
     out=$(admin nodes | jq -r '[.nodes[]? | select(.alive and (.draining | not)) | .id | select(IN($ARGS.positional[]))] | sort | join(" ")' \
         --args "$client" "$holder" "$other") || die "cannot read the nodes"
-    [[ $out == "$(printf '%s\n' "$client" "$holder" "$other" | sort | paste -sd' ')" ]] ||
+    [[ $out == "$(printf '%s\n' "$client" "$holder" "$other" | sort | paste -sd' ' -)" ]] ||
         die "of $client, $holder and $other only '$out' are alive and not draining: start the others (make node-up, make data-node-up), or undrain them"
     for vm in "$holder" "$other"; do
         out=$(copies_on "$vm") || die "$vm: its data plane does not list its copies (make deploy, then make node-up, and make data-node-up)"

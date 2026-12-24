@@ -690,10 +690,10 @@ on fl-b, attached on fl-a), written with verified data:
    the same name is refused. Once fl-b's data plane runs again, its copies are gone within 60 s, and the deletion ends;
 4. a volume created again with the name reads zeros throughout.
 
-It refuses, with nothing changed, if any volume exists, if fl-a, fl-b or fl-c is draining or its data plane does not run
-or cannot list its copies, or if the store identity mode is not `ACTIVE`. It formats nothing. However it ends, it starts
+It refuses, with nothing changed, if any volume exists, if fl-a, fl-b or fl-c is draining or its data plane does not
+run, if fl-b or fl-c cannot list its copies, or if the store identity mode is not `ACTIVE`. It formats nothing. However it ends, it starts
 fl-b's data plane, with the settings that `make node-up` would use, and deletes its volume, `releases-…`, and only
-that. What it cannot undo it names, with the command, on the terminal and in `.lab/releases/<run>/restore.log`.
+that; the deletion also starts the data plane of fl-a or fl-c if it has stopped by then. What it cannot undo it names, with the command, on the terminal and in `.lab/releases/<run>/restore.log`.
 
 #### Upgrading, and going back (docs/issues/17)
 
@@ -743,7 +743,8 @@ make vol-delete                           # vol1, and its replicas on every node
 
 A deleted volume leaves a tombstone, which names each store that may hold copies of it. Every 5 s each
 running data node, fl-c included, lists the tombstones of its store, deletes those copies and confirms. The last
-confirmation removes the tombstone; until then the volume's id cannot be created again. A move, a drain or a
+confirmation removes the tombstone; until then the volume's id cannot be created again. If it is not known what the
+deletion had to delete, the id may stay taken ([follow-ups](followups.md) §13). A move, a drain or a
 replacement leaves a *release* in the chunk's record in the same way: the node that lost the chunk looks for those
 every 30 s. A node leaves a volume alone while it is attached there. Both need the identity mode `ACTIVE`.
 Nobody confirms by hand.
@@ -752,14 +753,15 @@ Nobody confirms by hand.
 1. detach the volume on its nodes (every data VM, or the physical nodes it is on), and delete it from the metadata
    service;
 2. start every one of those VMs' nodes that is not running (a stopped physical node refuses the deletion), as it is.
-   Only the campaign's node starts with its store formatted (the campaign formats it anyway), and not while the
-   deletion waits for it: a new store cannot confirm for the old one;
+   Only the campaign's node starts with its store formatted (the campaign formats it anyway), and not while its
+   store still has copies to delete, of any volume: a new store cannot confirm for the old one;
 3. wait, at most `TOMBSTONE_WAIT` seconds (120), until no node is pending. After that they stop, and name the nodes
    still pending: start those, then run the same command again (`RESUME=<dir> make bench-writes`, or
    `make vol-delete`).
 
-A campaign also stops at its start when a volume other than wbench and vol1 has a replica on its node, whose disk
-every reset formats.
+Every reset formats the disk of the campaign's node. So a campaign also stops at its start, before it changes
+anything, when a volume other than wbench and vol1 has a replica there, or when the node still has copies of one to
+delete; and each reset waits for such copies, as in 3.
 
 fl-c counts as a data node only when the checkout that runs the lab has `.lab/fl-c/created`,
 which `make data-node-up` writes. A new checkout or worktree of a lab where fl-c exists needs it
@@ -802,7 +804,23 @@ bash -c 'source scripts/lab.sh help >/dev/null; ENV_VARS="VOLUME=oldvol" run_on_
 ```
 
 It deletes every copy of that volume on the node, whatever the records say, so never run it for a volume that exists.
-Copies whose volume's name is not known can only go with the store: drain the node, then format it.
+Copies whose volume's name is not known can only go with the store, formatted as follows.
+
+**Formatting a node's store** (`metactl` stands for `flaminio-meta` with the administrator's connection flags). A
+drain ends before the node has deleted the copies it leaves, and a formatted store never confirms them: the chunks'
+places, and later the volumes' ids, would stay taken, and only `forget` would free them. So:
+1. `metactl drain NODE`;
+2. with the node's data plane running, wait until neither of these prints anything about it:
+
+   ```bash
+   store=$(metactl nodes | jq -r '.nodes[]? | select(.id == "NODE") | .storeUuid // ""'); echo "store: ${store:?not known: stop here}"
+   for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r --arg n NODE --arg s "$store" '.volume | select(any(.chunks[]; any(.releasedRefs[]?; .node == $n and .deviceUuid == $s))) | .id'; done
+   metactl tombstones NODE | jq -r '.tombstones[]?.volume'
+   ```
+   These ask for the store that the node has now. A `releasedRefs` entry of the node with another `deviceUuid` waits
+   for a store that is gone already: waiting does not help, and formatting again harms nothing. It clears only when
+   its volume is deleted, or by `forget`;
+3. stop the node, start it with `FORMAT=1`, then `metactl undrain NODE`.
 
 ### Partition test (step 5)
 
