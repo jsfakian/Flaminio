@@ -172,7 +172,7 @@ func (s *Service) changeIdentityIsr(ctx context.Context, r *metav1.ChangeIsrRequ
 	return nil, status.Error(codes.Aborted, "too much contention")
 }
 
-func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplicaRequest) (*metav1.MoveReplicaResponse, error) {
+func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplicaRequest, guard *txnGuard) (*metav1.MoveReplicaResponse, error) {
 	from, err := refFromPB(r.GetFromRef())
 	if err != nil {
 		if r.GetFrom() != "" || r.GetTo() != "" {
@@ -300,7 +300,7 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if err != nil {
 			return nil, errStatus(err)
 		}
-		ok, err = s.kv.Txn(ctx,
+		_, ok, err = guard.txnRev(ctx, s.kv,
 			append([]kv.Cmp{
 				ledgerCmp,
 				{Key: placementGateKey, Rev: gateRev},

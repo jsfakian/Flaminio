@@ -452,9 +452,9 @@ func TestMoveCompares(t *testing.T) {
 	}
 	var cmps []kv.Cmp
 	var ops []kv.Op
-	store.txn = func(ctx context.Context, c []kv.Cmp, o []kv.Op) (bool, error) {
+	store.txnRev = func(ctx context.Context, c []kv.Cmp, o []kv.Op) (int64, bool, error) {
 		cmps, ops = c, o
-		return store.KV.Txn(ctx, c, o)
+		return store.KV.TxnRev(ctx, c, o)
 	}
 	acceptedMove(t, s, "v", "n0", "n5")
 	if len(cmps) != 11 || len(ops) != 3 || len(cmps) > kv.MaxTxnOps {

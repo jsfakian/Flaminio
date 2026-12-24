@@ -637,3 +637,12 @@ mark, compared through the placement gate; a node's store UUID and generation.
 19. **After a takeover** the new owner cannot tell whether a standing maintenance target has started. If no lost replica of the volume
     goes down for 5 minutes after the first sight, it asks another node, once, and the copy starts over. A drain begun over
     a standing attach does the same (#17). It costs a copy, nothing else.
+20. **The wait's origin is B0 + T,** not the stored credit: what is earned but not stored yet belongs to the time before the node was missing, and
+    would have failed it early. The clock's revision is compared as designed. After a crash that loses it, the failure only
+    comes later.
+21. **What rises.** A key counts if its revision is above every revision under `alive/` that the last tick read, of whatever node. Else a
+    node just admitted would credit a heartbeat up to 10 s old.
+22. **A record that cannot be read** is never overwritten by the service. An unreadable clock stops credit, Missing and timeout Failed,
+    not the rebuild of nodes that have failed. `docs/lab.md` has the way out.
+23. **Tests by substitute:** NOSPACE and expired certificates are heartbeats that stop, not a real alarm or certificate. Wall jumps have no
+    test: no wall time reaches a decision, the observer's clock being the time since its start.

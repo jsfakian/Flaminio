@@ -99,6 +99,9 @@ type Service struct {
 	recoveryCohort   map[string]rootObservation
 	recoveryPrev     map[string]rootObservation
 
+	rebuildMu   sync.Mutex
+	rebuildStop func()
+
 	grantOnce  sync.Once
 	grantTable *grantTable
 
@@ -662,9 +665,15 @@ func logConfirmation(ctx context.Context, volume, node string, pending []string,
 		"volume", volume, "node", node, "pending", pending, "revision", rev)
 }
 
+// actorKey carries the name of the part of the service that calls, for the log. It grants nothing.
+type actorKey struct{}
+
 // callerFields are the caller's identity, address and certificate serial, for the log.
 func callerFields(ctx context.Context) (caller, addr, serial string) {
 	caller = "unauthenticated"
+	if actor, ok := ctx.Value(actorKey{}).(string); ok {
+		caller = actor
+	}
 	if id, ok := callerOf(ctx); ok {
 		caller = id.String()
 	}
@@ -858,5 +867,5 @@ func (s *Service) MoveReplica(ctx context.Context, r *metav1.MoveReplicaRequest)
 	if _, _, err := s.requireActive(ctx); err != nil {
 		return nil, err
 	}
-	return s.moveIdentityReplica(ctx, r)
+	return s.moveIdentityReplica(ctx, r, nil)
 }

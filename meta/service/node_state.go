@@ -94,15 +94,21 @@ func (s *Service) readPolicy(ctx context.Context) (storedPolicy, error) {
 // readCredit returns the stored credit of the rebuild clock, and the clock's revision: 0 and 0
 // before its first write.
 func (s *Service) readCredit(ctx context.Context) (uint64, int64, error) {
+	c, rev, err := s.readClock(ctx)
+	return c.CreditedUs, rev, err
+}
+
+// readClock returns the zero clock and revision before the first write.
+func (s *Service) readClock(ctx context.Context) (domain.RebuildClock, int64, error) {
 	e, ok, err := s.kv.Get(ctx, rebuildClockKey)
 	if err != nil || !ok {
-		return 0, 0, err
+		return domain.RebuildClock{}, 0, err
 	}
 	c, err := domain.DecodeRebuildClock(e.Value)
 	if err != nil {
-		return 0, 0, status.Error(codes.DataLoss, err.Error())
+		return domain.RebuildClock{}, 0, status.Error(codes.DataLoss, err.Error())
 	}
-	return c.CreditedUs, e.Rev, nil
+	return c, e.Rev, nil
 }
 
 // nodeView is what a transition is decided on. Its transaction compares all of it but the

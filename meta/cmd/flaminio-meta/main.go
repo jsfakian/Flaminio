@@ -20,6 +20,7 @@
 //	flaminio-meta [--server host:7400] admit-node <node> <reason>     (a failed node takes replicas again)
 //	flaminio-meta [--server host:7400] forget <node> <reason>     (a failed node gone for good, for good)
 //	flaminio-meta [--server host:7400] rebuild-policy <wait-seconds> on|off     (automatic failure and rebuild)
+//	flaminio-meta [--server host:7400] rebuild-status [node]     (what is left to rebuild of failed nodes)
 //	flaminio-meta [--server host:7400] releases <node>     (copies its present store has yet to delete)
 //	flaminio-meta [--server host:7400] capacity-init [--all]     (nodes' ledgers, from the records)
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
@@ -73,6 +74,7 @@ import (
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/control/drain"
+	"github.com/flaminio/flaminio/control/rebuild"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
 	"github.com/flaminio/flaminio/pkg/captoken"
@@ -166,7 +168,9 @@ func serve(args []string) error {
 	}
 	svc := service.New(store, opts)
 	svc.StartCreateRecovery(ctx)
+	svc.StartRebuild(ctx, instanceName())
 	defer func() {
+		svc.StopRebuild()
 		svc.StopCreateRecovery()
 		store.Close()
 	}()
@@ -175,6 +179,16 @@ func serve(args []string) error {
 	slog.Info("flaminio-meta serving", "listen", lis.Addr().String(), "etcd", *endpoints,
 		"tls", !*insecureMode, "trust_domain", *trustDomain)
 	return serveUntil(ctx, srv, lis)
+}
+
+// instanceName names this instance in the records and the log: a nonce, not the name, tells the
+// rebuild's owners apart.
+func instanceName() string {
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		return "unknown"
+	}
+	return name
 }
 
 // watchTLS is the configurations of the service's listener and, if withEtcd, of its etcd client,
@@ -262,7 +276,7 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|fail-node|admit-node|forget|rebuild-policy|releases|capacity-init|tombstones|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|fail-node|admit-node|forget|rebuild-policy|rebuild-status|releases|capacity-init|tombstones|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   unhold: records that the client's attach on <node> has ended, so that a drain may move the volume:
@@ -285,6 +299,10 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   rebuild-policy: how long a node may be missing before the service fails it (1 to 86400 s), and whether
   it does so, and moves replicas off failed nodes, by itself. nodes shows the policy: without "enabled"
   it is off.
+  rebuild-status: what is left to rebuild of each failed node, or of <node>, as the records say: the
+  replicas still there, by how many in-sync replicas of their chunks are on active nodes, the moves
+  pending, and the chunks that are blocked, by reason. "reprotected": nothing is left there. A volume in
+  "unavailable_volumes" could not be read, and is not counted.
   fail-node, admit-node and forget take the reason as one argument, for the record. They and
   rebuild-policy are refused if what they read changed meanwhile: look again, then run them again.
   releases: the chunks moved off <node> whose copies its present store has yet to delete, by volume;
@@ -354,6 +372,32 @@ func setRebuildPolicy(ctx context.Context, c metav1.MetadataServiceClient, args 
 	return c.SetRebuildPolicy(ctx, &metav1.SetRebuildPolicyRequest{
 		ExpectedRevision: l.GetPolicyRevision(), WaitSeconds: uint32(wait), Enabled: args[2] == "on",
 	})
+}
+
+// rebuildStatus prints what is left to rebuild, of one failed node if args name it.
+func rebuildStatus(ctx context.Context, c metav1.MetadataServiceClient, args []string, stdout io.Writer) error {
+	if len(args) > 1 {
+		return errors.New("rebuild-status takes at most one node")
+	}
+	rep, err := rebuild.Status(ctx, c)
+	if err != nil {
+		return err
+	}
+	if len(args) == 1 {
+		rep.Nodes = slices.DeleteFunc(rep.Nodes, func(n rebuild.NodeReport) bool { return n.Node != args[0] })
+		if len(rep.Nodes) == 0 {
+			if _, err := findNode(ctx, c, args[0]); err != nil {
+				return err
+			}
+			return fmt.Errorf("%s has not failed", args[0])
+		}
+	}
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, string(b))
+	return err
 }
 
 // requestMove asks for a move of the chunk's replica between two nodes, by the stores they have.
@@ -503,7 +547,7 @@ func client(args []string, stdout, stderr io.Writer) error {
 	defer conn.Close()
 	c := metav1.NewMetadataServiceClient(conn)
 	timeout := 30 * time.Second
-	if args[0] == "drain" || args[0] == "forget" || args[0] == "releases" || args[0] == "capacity-init" { // the last three read every volume's chunks
+	if args[0] == "drain" || args[0] == "forget" || args[0] == "releases" || args[0] == "rebuild-status" || args[0] == "capacity-init" { // the last four read every volume's chunks
 		timeout = 30 * time.Minute
 		if args[0] == "drain" && len(args) > 2 {
 			if timeout, err = time.ParseDuration(args[2]); err != nil {
@@ -642,6 +686,8 @@ func client(args []string, stdout, stderr io.Writer) error {
 		out, err = setNodeState(ctx, c, args, metav1.NodeStateAction_NODE_STATE_ACTION_ADMIT)
 	case "rebuild-policy":
 		out, err = setRebuildPolicy(ctx, c, args)
+	case "rebuild-status":
+		return rebuildStatus(ctx, c, args[1:], stdout)
 	case "releases":
 		if err = need(1); err == nil {
 			out, err = listReleases(ctx, c, args[1])

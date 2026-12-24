@@ -803,6 +803,15 @@ above). The one chunk stays as it is.
 write a revision for each node every 3 s, and the rebuild at most one every 5 s while a node is missing.
 The lab's `scripts/guest/etcd.sh` sets none ([follow-ups](followups.md) §20).
 
+**A record that cannot be read** is logged once (`rebuild observer`, with `about`) and never overwritten:
+- **The clock** (`about=clock`): no node becomes missing or fails by the wait, until it is repaired. Delete the
+  etcd key `/flaminio/v1/rebuild-clock`, then `/flaminio/v1/rebuild-observer`: the next owner starts a clock at
+  zero. A node that is missing already then waits longer, by all the time the old clock had counted: use
+  `fail-node` for it.
+- **The ownership** (`about=ownership`): no instance runs the rebuild. Delete `/flaminio/v1/rebuild-observer`.
+- **A node's state** (`nodes` shows none, with the reason): the node takes no new replica. `fail-node`, then
+  `admit-node`.
+
 **`make rebuild-test`** checks it on fl-a, fl-b and fl-c. **It has not run: the run is owed, and no result
 exists.** The lab's VMs cannot run the data plane since #83: there it refuses with that reason, before it
 changes anything. On two volumes of its own (16 GiB in 64 chunks, RF 2, minimum 1, on fl-a and fl-b), one

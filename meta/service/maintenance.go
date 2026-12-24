@@ -24,8 +24,8 @@ const maxMaintenanceEntries = 1024
 // after a lost race. It returns the header and its revision after the transition or, if the
 // transition did not apply, as read. A transition that takes an epoch keeps a client attach's
 // conditions: it bumps the replica gate, and compares the gate and the tombstone too. With
-// refuseForgotten, a forgotten node gets none.
-func (s *Service) changeHold(ctx context.Context, volume, node string, refuseForgotten bool, transition func(*domain.Header) bool) (domain.IdentityHeader, int64, bool, error) {
+// refuseForgotten, a forgotten node gets none. guard may be nil.
+func (s *Service) changeHold(ctx context.Context, volume, node string, refuseForgotten bool, guard *txnGuard, transition func(*domain.Header) bool) (domain.IdentityHeader, int64, bool, error) {
 	fail := func(err error) (domain.IdentityHeader, int64, bool, error) {
 		return domain.IdentityHeader{}, 0, false, errStatus(err)
 	}
@@ -92,7 +92,7 @@ func (s *Service) changeHold(ctx context.Context, volume, node string, refuseFor
 		if err != nil {
 			return fail(err)
 		}
-		newRev, ok, err := s.kv.TxnRev(ctx, cmps, append(ops, kv.Op{Key: volumeKey(volume), Value: b}))
+		newRev, ok, err := guard.txnRev(ctx, s.kv, cmps, append(ops, kv.Op{Key: volumeKey(volume), Value: b}))
 		if err != nil {
 			return fail(err)
 		}
@@ -110,7 +110,7 @@ func logHold(ctx context.Context, msg, node string, h domain.IdentityHeader, rev
 }
 
 func (s *Service) UnholdVolume(ctx context.Context, r *metav1.UnholdVolumeRequest) (*metav1.UnholdVolumeResponse, error) {
-	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), r.GetNode(), false, func(h *domain.Header) bool { return h.Unhold(r.GetNode()) })
+	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), r.GetNode(), false, nil, func(h *domain.Header) bool { return h.Unhold(r.GetNode()) })
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +121,10 @@ func (s *Service) UnholdVolume(ctx context.Context, r *metav1.UnholdVolumeReques
 }
 
 func (s *Service) AttachMaintenance(ctx context.Context, r *metav1.AttachMaintenanceRequest) (*metav1.AttachMaintenanceResponse, error) {
+	return s.attachMaintenance(ctx, r, nil)
+}
+
+func (s *Service) attachMaintenance(ctx context.Context, r *metav1.AttachMaintenanceRequest, guard *txnGuard) (*metav1.AttachMaintenanceResponse, error) {
 	node := r.GetNode()
 	if !domain.ValidID(node) {
 		return nil, errStatus(fmt.Errorf("%w: node id %q", domain.ErrInvalid, node))
@@ -131,7 +135,7 @@ func (s *Service) AttachMaintenance(ctx context.Context, r *metav1.AttachMainten
 	} else if !ok {
 		return nil, errStatus(fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, node))
 	}
-	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), node, true, func(h *domain.Header) bool { return h.AttachMaintenance(node) })
+	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), node, true, guard, func(h *domain.Header) bool { return h.AttachMaintenance(node) })
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +154,7 @@ func (s *Service) StartMaintenance(ctx context.Context, r *metav1.StartMaintenan
 	if len(nonce) != 0 && !captoken.ValidTargetNonce(nonce) {
 		return nil, errStatus(fmt.Errorf("%w: target_nonce must be 32 bytes and not all zero", domain.ErrInvalid))
 	}
-	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), node, true, func(h *domain.Header) bool { return h.StartMaintenance(node) })
+	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), node, true, nil, func(h *domain.Header) bool { return h.StartMaintenance(node) })
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +188,7 @@ func (s *Service) StartMaintenance(ctx context.Context, r *metav1.StartMaintenan
 }
 
 func (s *Service) EndMaintenance(ctx context.Context, r *metav1.EndMaintenanceRequest) (*metav1.EndMaintenanceResponse, error) {
-	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), r.GetNode(), true, func(h *domain.Header) bool { return h.EndMaintenance(r.GetNode(), r.GetEpoch()) })
+	h, rev, applied, err := s.changeHold(ctx, r.GetVolume(), r.GetNode(), true, nil, func(h *domain.Header) bool { return h.EndMaintenance(r.GetNode(), r.GetEpoch()) })
 	if err != nil {
 		return nil, err
 	}

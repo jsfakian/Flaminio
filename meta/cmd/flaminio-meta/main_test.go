@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/control/rebuild"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
@@ -871,5 +872,63 @@ func TestClientNeedsItsCertificate(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "need --cert") {
 			t.Fatalf("%s alone: %v", flag, err)
 		}
+	}
+}
+
+// What is left to rebuild, of every failed node or of one.
+func TestRebuildStatus(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	status := func(args ...string) (rep rebuild.Report) {
+		t.Helper()
+		out, _, err := f.run(admin, append([]string{"rebuild-status"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("%s: %v", out, err)
+		}
+		return rep
+	}
+	if rep := status(); rep.Nodes == nil || len(rep.Nodes) != 0 {
+		t.Fatalf("no failed node: %+v", rep)
+	}
+	if err := f.create("v"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := f.svc.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := v.Volume.Chunks[0].ReplicaRefs[0].Node
+	for _, n := range []string{on, "fl-s"} {
+		if _, _, err := f.run(admin, "fail-node", n, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rep := status(); len(rep.Nodes) != 2 {
+		t.Fatalf("two failed nodes: %+v", rep)
+	}
+	if rep := status(on); len(rep.Nodes) != 1 || rep.Nodes[0].Node != on || rep.Nodes[0].LostReplicas != 1 || rep.Nodes[0].Reprotected {
+		t.Fatalf("%s: %+v", on, rep)
+	}
+	if rep := status("fl-s"); len(rep.Nodes) != 1 || !rep.Nodes[0].Reprotected {
+		t.Fatalf("fl-s: %+v", rep)
+	}
+	active := "fl-a"
+	if on == active {
+		active = "fl-b"
+	}
+	for args, want := range map[string]string{"nobody": "nobody is not registered", active: active + " has not failed"} {
+		if out, _, err := f.run(admin, "rebuild-status", args); err == nil || !strings.Contains(err.Error(), want) || out != "" {
+			t.Fatalf("%s: %q %v", args, out, err)
+		}
+	}
+	calls := f.total()
+	if _, _, err := f.run(admin, "rebuild-status", "a", "b"); err == nil || f.total() != calls {
+		t.Fatalf("two nodes: %v", err)
+	}
+	if !strings.Contains(usage, "|rebuild-status|") || !strings.Contains(usage, "  rebuild-status: ") {
+		t.Fatal("the usage text does not explain it")
 	}
 }
