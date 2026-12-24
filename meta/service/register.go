@@ -163,6 +163,8 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 	return nil, status.Error(codes.Aborted, "too much contention")
 }
 
+// heartbeatIdentity records in one transaction that the node is alive and, at its first heartbeat or
+// if it is missing, that it is active (docs/issues/45). A state that cannot be read stays as it is.
 func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeatRequest) (*metav1.NodeHeartbeatResponse, error) {
 	_, modeRev, err := s.requireActive(ctx)
 	if err != nil {
@@ -211,15 +213,39 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 	if err != nil {
 		return nil, errStatus(err)
 	}
-	applied, err := s.kv.Txn(ctx,
-		[]kv.Cmp{{Key: nodeKey(r.GetNode()), Rev: ne.Rev}, {Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}},
-		[]kv.Op{{Key: aliveKey(r.GetNode()), Value: alive, TTL: s.opts.TTL}},
-	)
+	st, err := s.readNodeState(ctx, r.GetNode())
+	if err != nil {
+		return nil, errStatus(err)
+	}
+	ops := []kv.Op{{Key: aliveKey(r.GetNode()), Value: alive, TTL: s.opts.TTL}}
+	actor, _, _ := callerFields(ctx)
+	next, changed := st.Heartbeat(time.Now().UnixMilli(), actor)
+	var rec nodeRecord
+	if json.Unmarshal(ne.Value, &rec) == nil && isWitness(rec.Labels) {
+		changed = false // it has no state
+	}
+	if changed {
+		b, err := domain.EncodeNodeState(next)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		ops = append(ops, kv.Op{Key: nodeStateKey(r.GetNode()), Value: b})
+	}
+	rev, applied, err := s.kv.TxnRev(ctx, []kv.Cmp{
+		{Key: nodeKey(r.GetNode()), Rev: ne.Rev},
+		{Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev},
+		{Key: identityModeKey(), Rev: modeRev},
+		{Key: forgottenKey, Rev: markRev},
+		{Key: nodeStateKey(r.GetNode()), Rev: st.rev},
+	}, ops)
 	if err != nil {
 		return nil, errStatus(err)
 	}
 	if !applied {
-		return nil, status.Error(codes.Aborted, "heartbeat raced a registration")
+		return nil, status.Error(codes.Aborted, "heartbeat raced another change of the node")
+	}
+	if changed {
+		logNodeState(ctx, r.GetNode(), st, next, rev)
 	}
 	return &metav1.NodeHeartbeatResponse{TtlSeconds: uint32(s.opts.TTL / time.Second)}, nil
 }

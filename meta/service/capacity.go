@@ -156,6 +156,14 @@ func someOf(items []string, sep string) string {
 	return strings.Join(items, sep)
 }
 
+func nodeIDs(nodes []*metav1.Node) string {
+	var out []string
+	for _, n := range nodes {
+		out = append(out, n.GetId())
+	}
+	return someOf(out, ", ")
+}
+
 // creationRoom is the candidates' room at the soft watermark, and what to add to an error of the
 // placement: the fullest nodes if it is for room, and the nodes left out.
 func creationRoom(candidates, unreported, unledgered []*metav1.Node, chunkBytes uint64) (room map[string]uint64, full, left string) {
@@ -172,18 +180,11 @@ func creationRoom(candidates, unreported, unledgered []*metav1.Node, chunkBytes 
 		l, r := capacityFromPB(n.GetCapacity())
 		why = append(why, roomRefusal(n.GetId(), l, r, domain.SoftPPM, chunkBytes))
 	}
-	ids := func(nodes []*metav1.Node) string {
-		var out []string
-		for _, n := range nodes {
-			out = append(out, n.GetId())
-		}
-		return someOf(out, ", ")
-	}
 	if len(unreported) > 0 {
-		left += "; no capacity report: " + ids(unreported)
+		left += "; no capacity report: " + nodeIDs(unreported)
 	}
 	if len(unledgered) > 0 {
-		left += "; no readable capacity ledger (flaminio-meta capacity-init): " + ids(unledgered)
+		left += "; no readable capacity ledger (flaminio-meta capacity-init): " + nodeIDs(unledgered)
 	}
 	return room, "; " + someOf(why, "; "), left
 }

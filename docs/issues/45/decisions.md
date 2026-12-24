@@ -627,3 +627,6 @@ mark, compared through the placement gate; a node's store UUID and generation.
 15. **An ownership is taken only when its key is absent,** never from another live owner: the key expires within its TTL. An attempt
     on a key that exists could also renew this instance's own old lease and keep its lost ownership alive.
 16. **A reason is required** for Fail, Admit and Forget through `SetNodeState`: an empty one is refused.
+17. **A witness cannot be forgotten any more,** since it has no state and so is never Failed. It holds no replica, release or fence, so
+    nothing waits for it. One that has the mark already can be forgotten again. A data node that is given the witness label while it
+    has replicas cannot be failed or forgotten either: nothing refuses such a label, and it is an operator's error.

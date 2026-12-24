@@ -224,6 +224,17 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if slices.Contains(forgotten, to.Node) {
 			return nil, status.Errorf(codes.FailedPrecondition, domain.DestinationRefusal+"%q is forgotten", to.Node)
 		}
+		// The gate covers the state too.
+		st, err := s.readNodeState(ctx, to.Node)
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		if st.err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, domain.DestinationRefusal+"%q has a state record that cannot be read", to.Node)
+		}
+		if st.State == domain.NodeFailed {
+			return nil, status.Errorf(codes.FailedPrecondition, domain.DestinationRefusal+"%q has failed", to.Node)
+		}
 		draining, err := s.nodeIsDraining(ctx, to.Node)
 		if err != nil {
 			return nil, errStatus(err)

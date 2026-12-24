@@ -54,15 +54,19 @@ func withoutNodes(refs []domain.ReplicaRef, nodes []string) []domain.ReplicaRef 
 	return slices.DeleteFunc(refs, func(r domain.ReplicaRef) bool { return slices.Contains(nodes, r.Node) })
 }
 
-// ForgetNode marks a node as gone for good, then clears what waits for it. Nothing that names it is
-// written after the mark, so each step works from what it lists, and a run that fails halfway is
-// finished by the next. A volume being deleted is left to its tombstone.
+// ForgetNode marks a failed node that is not alive as gone for good, then clears what waits for it.
+// Nothing that names it is written after the mark, so each step works from what it lists, and a run
+// that fails halfway is finished by the next. A volume being deleted is left to its tombstone.
 func (s *Service) ForgetNode(ctx context.Context, r *metav1.ForgetNodeRequest) (*metav1.ForgetNodeResponse, error) {
 	node := r.GetNode()
 	if !domain.ValidID(node) {
 		return nil, errStatus(fmt.Errorf("%w: node id %q", domain.ErrInvalid, node))
 	}
-	drained, err := s.markForgotten(ctx, node)
+	return s.forgetNode(ctx, node, "", nil)
+}
+
+func (s *Service) forgetNode(ctx context.Context, node, reason string, expectedState *uint64) (*metav1.ForgetNodeResponse, error) {
+	drained, err := s.markForgotten(ctx, node, expectedState)
 	if err != nil {
 		return nil, errStatus(err)
 	}
@@ -77,14 +81,15 @@ func (s *Service) ForgetNode(ctx context.Context, r *metav1.ForgetNodeRequest) (
 		return nil, errStatus(err)
 	}
 	caller, addr, serial := callerFields(ctx)
-	slog.Info("node forgotten", "caller", caller, "peer", addr, "serial", serial, "node", node,
+	slog.Info("node forgotten", "caller", caller, "peer", addr, "serial", serial, "node", node, "reason", reason,
 		"releases", out.Releases, "fence_holds", out.FenceHolds, "tombstones", out.Tombstones, "pending", out.Pending)
 	return out, nil
 }
 
 // markForgotten writes the mark, and the drain marker unless the node has one: that keeps its
-// generation, so a running drain goes on. It returns the drain marker's revision.
-func (s *Service) markForgotten(ctx context.Context, node string) (int64, error) {
+// generation, so a running drain goes on. It returns the drain marker's revision. A node that has the
+// mark needs no state: that finishes a run begun before there were states, too.
+func (s *Service) markForgotten(ctx context.Context, node string, expectedState *uint64) (int64, error) {
 	for attempt := range retries {
 		if attempt > 0 {
 			if err := backoff(ctx, attempt); err != nil {
@@ -95,15 +100,17 @@ func (s *Service) markForgotten(ctx context.Context, node string) (int64, error)
 		if err != nil {
 			return 0, err
 		}
-		// Not compared: a node's registration is never removed.
-		if _, ok, err := s.kv.Get(ctx, nodeKey(node)); err != nil {
-			return 0, err
-		} else if !ok {
-			return 0, fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, node)
-		}
 		gateRev, err := s.readPlacementGate(ctx)
 		if err != nil {
 			return 0, err
+		}
+		// The gate covers it: a registration that changes something bumps that.
+		ne, registered, err := s.kv.Get(ctx, nodeKey(node))
+		if err != nil {
+			return 0, err
+		}
+		if !registered {
+			return 0, fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, node)
 		}
 		forgotten, markRev, err := s.readForgotten(ctx)
 		if err != nil {
@@ -113,12 +120,31 @@ func (s *Service) markForgotten(ctx context.Context, node string) (int64, error)
 		if err != nil {
 			return 0, err
 		}
+		st, err := s.readNodeState(ctx, node)
+		if err != nil {
+			return 0, err
+		}
+		if expectedState != nil {
+			if err := checkStateRevision(node, st, *expectedState); err != nil {
+				return 0, err
+			}
+		}
 		marked := slices.Contains(forgotten, node)
 		if marked && draining {
 			return drainRev, nil
 		}
+		cmps := []kv.Cmp{
+			{Key: forgottenKey, Rev: markRev},
+			{Key: drainKey(node), Rev: drainRev},
+			{Key: placementGateKey, Rev: gateRev},
+			{Key: identityModeKey(), Rev: modeRev},
+		}
 		ops := []kv.Op{bumpPlacementGateOp()}
 		if !marked {
+			if err := s.checkForgettable(ctx, node, ne, st); err != nil {
+				return 0, err
+			}
+			cmps = append(cmps, kv.Cmp{Key: nodeStateKey(node), Rev: st.rev}, kv.Cmp{Key: aliveKey(node)})
 			nodes := append(slices.Clone(forgotten), node)
 			slices.Sort(nodes)
 			b, err := json.Marshal(forgottenRecord{Nodes: nodes})
@@ -130,12 +156,7 @@ func (s *Service) markForgotten(ctx context.Context, node string) (int64, error)
 		if !draining {
 			ops = append(ops, kv.Op{Key: drainKey(node), Value: []byte("1")})
 		}
-		rev, ok, err := s.kv.TxnRev(ctx, []kv.Cmp{
-			{Key: forgottenKey, Rev: markRev},
-			{Key: drainKey(node), Rev: drainRev},
-			{Key: placementGateKey, Rev: gateRev},
-			{Key: identityModeKey(), Rev: modeRev},
-		}, ops)
+		rev, ok, err := s.kv.TxnRev(ctx, cmps, ops)
 		if err != nil {
 			return 0, err
 		}
@@ -147,6 +168,25 @@ func (s *Service) markForgotten(ctx context.Context, node string) (int64, error)
 		}
 	}
 	return 0, status.Error(codes.Aborted, "too much contention")
+}
+
+// checkForgettable refuses a node that has not failed, or that is alive (docs/issues/45, S4).
+func (s *Service) checkForgettable(ctx context.Context, node string, record kv.Entry, st storedState) error {
+	if err := checkDataNode(node, record, true); err != nil {
+		return err
+	}
+	if st.err != nil {
+		return unreadableState(node)
+	}
+	if st.State != domain.NodeFailed {
+		return status.Errorf(codes.FailedPrecondition, "node %q is not failed", node)
+	}
+	if _, alive, err := s.kv.Get(ctx, aliveKey(node)); err != nil {
+		return err
+	} else if alive {
+		return status.Errorf(codes.FailedPrecondition, "node %q is alive", node)
+	}
+	return nil
 }
 
 // clearReleases takes the node's stores out of every chunk's releases.

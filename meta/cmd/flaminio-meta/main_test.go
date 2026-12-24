@@ -469,7 +469,7 @@ func TestUnholdAndMaintain(t *testing.T) {
 	}
 }
 
-// forget takes exactly one node, prints what it cleared, and says that there is no way back
+// forget takes exactly a node and a reason, only once the node has failed and is not alive, prints what it cleared, and says that there is no way back
 // (docs/issues/13, S19).
 func TestForget(t *testing.T) {
 	f := newFixture(t)
@@ -482,12 +482,23 @@ func TestForget(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := f.total()
-	for _, args := range [][]string{{"forget"}, {"forget", "fl-a", "fl-c"}} {
+	for _, args := range [][]string{{"forget"}, {"forget", "fl-a"}, {"forget", "fl-a", "gone", "fl-c"}} {
 		if _, _, err := f.run(admin, args...); err == nil || f.total() != calls {
 			t.Fatalf("%v: %v, %d calls", args, err, f.total()-calls)
 		}
 	}
-	out, _, err := f.run(admin, "forget", "fl-a")
+	for _, want := range []string{"is not failed", "is alive"} {
+		if _, _, err := f.run(admin, "forget", "fl-a", "gone"); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
+			t.Fatalf("forget, want %q: %v", want, err)
+		}
+		if _, _, err := f.run(admin, "fail-node", "fl-a", "gone"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := f.store.Txn(context.Background(), nil, []kv.Op{{Key: "/flaminio/v1/alive/fl-a", Delete: true}}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	out, _, err := f.run(admin, "forget", "fl-a", "gone")
 	var r struct{ Tombstones int }
 	if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.Tombstones != 1 {
 		t.Fatalf("forget: %q, %v", out, err)
@@ -495,7 +506,7 @@ func TestForget(t *testing.T) {
 	if f.timeLeft < 29*time.Minute { // it reads the chunks of every volume
 		t.Fatalf("forget has %v", f.timeLeft)
 	}
-	if out, _, err = f.run(admin, "forget", "fl-a"); err != nil || strings.TrimSpace(out) != "{}" {
+	if out, _, err = f.run(admin, "forget", "fl-a", "gone"); err != nil || strings.TrimSpace(out) != "{}" {
 		t.Fatalf("forget again: %q, %v", out, err)
 	}
 	if _, _, err := f.run(admin, "undrain", "fl-a"); err == nil || !strings.Contains(err.Error(), "is forgotten") {
@@ -506,6 +517,82 @@ func TestForget(t *testing.T) {
 	}
 	if !strings.Contains(usage, "can neither finish nor be cancelled") {
 		t.Fatal("the usage text does not say what becomes of a move to the node")
+	}
+}
+
+// The commands of the node states read the revision they send; nodes shows what they did.
+func TestNodeStateCommands(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	calls := f.total()
+	for _, args := range [][]string{
+		{"fail-node"}, {"fail-node", "fl-a"}, {"fail-node", "fl-a", "two", "words"}, {"admit-node", "fl-a"},
+		{"rebuild-policy"}, {"rebuild-policy", "600"}, {"rebuild-policy", "600", "yes"}, {"rebuild-policy", "ten", "on"},
+	} {
+		if _, _, err := f.run(admin, args...); err == nil || f.total() != calls {
+			t.Fatalf("%v: %v, %d calls", args, err, f.total()-calls)
+		}
+	}
+	type node struct{ Id, State, StateReason, StateActor string }
+	nodes := func() (out struct {
+		Nodes       []node
+		WaitSeconds uint32
+		Enabled     bool
+	}) {
+		t.Helper()
+		s, _, err := f.run(admin, "nodes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if l := nodes(); l.WaitSeconds != 600 || l.Enabled {
+		t.Fatalf("the default policy: %+v", l)
+	}
+	// Twice each: the second reads the first one's revision.
+	for _, x := range []struct{ command, reason, state string }{
+		{"fail-node", "its disk makes noises", "NODE_STATE_FAILED"},
+		{"fail-node", "again", "NODE_STATE_FAILED"},
+		{"admit-node", "a new disk", "NODE_STATE_ACTIVE"},
+		{"admit-node", "again", "NODE_STATE_ACTIVE"},
+	} {
+		out, _, err := f.run(admin, x.command, "fl-a", x.reason)
+		var r struct{ Node node }
+		if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.Node.State != x.state {
+			t.Fatalf("%s: %s %v", x.command, out, err)
+		}
+		if x.reason == "again" {
+			continue
+		}
+		want := node{"fl-a", x.state, x.reason, pki.AdminID(td, "ops")}
+		if l := nodes(); r.Node != want || l.Nodes[0] != want {
+			t.Fatalf("%s: %+v, listed %+v, want %+v", x.command, r.Node, l.Nodes[0], want)
+		}
+	}
+	if _, _, err := f.run(admin, "fail-node", "nobody", "x"); err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatal(err)
+	}
+	for _, x := range []struct {
+		wait, on string
+		seconds  uint32
+	}{{"30", "on", 30}, {"900", "off", 900}} {
+		if _, _, err := f.run(admin, "rebuild-policy", x.wait, x.on); err != nil {
+			t.Fatal(err)
+		}
+		if l := nodes(); l.WaitSeconds != x.seconds || l.Enabled != (x.on == "on") {
+			t.Fatalf("policy %v: %+v", x, l)
+		}
+	}
+	if _, _, err := f.run(admin, "rebuild-policy", "0", "on"); status.Code(err) != codes.InvalidArgument {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"fail-node", "admit-node", "rebuild-policy"} {
+		if !strings.Contains(usage, "|"+command+"|") || !strings.Contains(usage, "  "+command+": ") {
+			t.Fatalf("the usage text does not explain %s", command)
+		}
 	}
 }
 
