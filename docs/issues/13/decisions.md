@@ -818,6 +818,12 @@ VMs cannot run the data plane (#83).
     - Another change of the target's had committed at that version: the member is still in the ISR and may lack writes, so
       the target is deposed with a reason, and the volume attaches again.
     - Reads from a member that another open drop names wait until a view settles the adoption.
+    - The drop is sent again exactly as it was decided, in a request of its own, so that it cannot have the changes of
+      other chunks refused. Lost members stay in it, by their old store; only a joiner whose store was lost is left out.
+    - Refused, with the service still at the old version: it can never be accepted, so the target is deposed with a reason
+      (round 2, R2-S1). It never asks again after a refusal.
+    - A join under way stays pending until a view settles the adoption, although the adopted record leaves the joiner out:
+      the join may be what was committed, so no write is acknowledged without it (R2-S2).
     - The accepted risk of S18 stays: a new epoch before the early drop commits may count that member's copy.
 24. **A `Fenced` reply that leaves out a chunk** its sender should hold is logged, once a reply (R1-S3).
 25. **An id is freed only when what its deletion had to delete is known** (security review, R1-S1). A tombstone is marked
@@ -843,3 +849,5 @@ VMs cannot run the data plane (#83).
     them, so a node that holds nothing takes those of the session it accepts, and checks again when the grant arrives.
 28. **A late grant is checked against the fence in memory too** (R1-T2), not only against that of the chunks on disk.
 29. **A volume whose lookup answered nobody, or failed, is not read again for 500 ms** (R1-T3); one that is gone, for 3 s.
+    A read also keeps the rows that nobody asked for yet, from the first one asked for on, up to 256 a volume (S17 kept
+    only those asked for). This makes reads rarer; it is no limit in rate (R2-S3).
