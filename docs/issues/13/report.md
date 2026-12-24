@@ -487,3 +487,22 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Units and their state: [units.md](units.md). Every round is read-only, on a frozen checkout, by reviewers who have
+not seen the code before.
+
+### Round 1, the core — e667aaa0 (code)
+
+No Critical or High; no way found for an honest run to adopt an uncommitted record or to lose an acknowledged write.
+- **R1-A1 (Medium):** the vectors were not committed with their generator; they came with the next commit.
+- **R1-A2, A3 (Medium), A4 (Low):** no test of reads, digests, probes and copies answered `NotHeld`, of a proposal
+  sent again and refused, of the retired digest and a wrong sender. **R1-A5 (Low):** no check that honest runs get there.
+
+### Round 1, the core and the metadata service — be46cff5 (security)
+
+No Critical or High, and no way around the authorization.
+- **R1-S1 (Medium):** deleting a volume whose copies are not located freed its id at once.
+- **R1-S2 (Medium):** a member that quotes its own uncommitted drop left the target unable to change the chunk's ISR.
+- **R1-S3, S4 (Nits):** a missing row is no longer visible; what a forgotten node may still do was not stated right.

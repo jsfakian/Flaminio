@@ -770,8 +770,8 @@ what is built here.
    sender" and "keeps every other ISR member" compare refs. A request for a chunk whose role in the session is
    `ROLE_NOT_HELD`, or that the node no longer holds, is answered; one that a held chunk's role forbids is dropped as today.
 8. **S19: built as approved,** with these changes: releases and tombstone rows are by store, so every store of the node
-   goes; `store-lifetime/<node>` stays (#90, S1); the node's own `io` calls that read its lifetime are refused through the
-   mark. It also ends #90's known limit, a release slot held by a store whose node is gone. Transactions stay within
+   goes; `store-lifetime/<node>` stays (#90, S1); the node's own `io` calls for releases, tombstones and maintenance are refused
+   through the mark. It may still open grants for, and complete, the replicas it has: they are valid members until moved. It also ends #90's known limit, a release slot held by a store whose node is gone. Transactions stay within
    `kv.IdentityTxnMaxBytes` and compare the gate, as `ConfirmRelease` does.
 9. **S8: the socket line is `copies [VOLUME]`:** `list` is taken, by the attached volumes (#84). No fence entries.
 10. **S13: as approved.** `vol-confirm`, `confirm.sh` and `flaminio-meta confirm` go; the checks that name them
