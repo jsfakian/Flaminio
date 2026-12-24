@@ -588,3 +588,7 @@ Nothing, Nits included. **The review loop is clear.**
 The code does what the decisions say. Missing in the texts: that a refusal names at most eight nodes, that the lab check attaches a volume, `README.md`, and
 most of the intent's open list in `docs/followups.md`. Eight cases of the test plan had no test. All written; the new tests passed without a
 change to the code.
+
+### Conformance, second run — 10b78eb3: PASS
+
+All gaps are closed. Owed: `make capacity-check`, and the charge of growth, with #70.
