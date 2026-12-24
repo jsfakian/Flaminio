@@ -965,8 +965,9 @@ flaminio-meta forget NODE REASON          # there is no way back
   cleared.
 - *Rerun it* after an error, and while its answer names volumes in `pending`: those were being created.
 - Its replicas stay in the records until the [rebuild](#node-states-and-the-automatic-rebuild-45) or
-  `flaminio-meta drain NODE` moves them. Forget it only once `rebuild-status NODE` says `reprotected`:
-  no record names it as a replica then.
+  `flaminio-meta drain NODE` moves them. Forget it only once `rebuild-status NODE` shows no
+  `lost_replicas`, no `moves_pending` and no `unavailable_volumes`. Moves to it (`moves_to_node`) may
+  remain, and keep it from `reprotected`.
 - It is never admitted again.
 - A witness has no state, so it cannot be forgotten. It holds no copy, so nothing waits for it.
 - A move already going to it is not cancelled, and cannot finish.

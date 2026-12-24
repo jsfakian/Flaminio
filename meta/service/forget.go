@@ -176,7 +176,9 @@ func (s *Service) markForgotten(ctx context.Context, node, reason string, expect
 			return drainRev, nil
 		}
 		if ok {
-			return rev, nil
+			// Not rev: another run may have written the same mark, after a drain wrote the marker.
+			_, drainRev, err = s.drainMarkerPresent(ctx, node)
+			return drainRev, err
 		}
 	}
 	return 0, status.Error(codes.Aborted, "too much contention")

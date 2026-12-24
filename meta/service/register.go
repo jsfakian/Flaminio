@@ -239,14 +239,15 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 	if json.Unmarshal(ne.Value, &rec) == nil && !hasState(rec.Labels, lifeOK) {
 		changed = false // it has no state
 	}
+	var state []byte
 	if changed {
-		b, err := domain.EncodeNodeState(next)
-		if err != nil {
+		if state, err = domain.EncodeNodeState(next); err != nil {
 			return nil, errStatus(err)
 		}
-		ops = append(ops, kv.Op{Key: nodeStateKey(r.GetNode()), Value: b})
+		ops = append(ops, kv.Op{Key: nodeStateKey(r.GetNode()), Value: state})
 	}
-	rev, applied, err := s.kv.TxnRev(ctx, []kv.Cmp{
+	// Without a transition, a second one sent is not refused for the first.
+	rev, applied, err := s.txnOf(ctx, nodeStateKey(r.GetNode()), state, []kv.Cmp{
 		{Key: nodeKey(r.GetNode()), Rev: ne.Rev},
 		{Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev},
 		{Key: identityModeKey(), Rev: modeRev},

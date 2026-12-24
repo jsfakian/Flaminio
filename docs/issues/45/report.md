@@ -352,7 +352,7 @@ Reviewers: code-reviewer, security-reviewer, on the fixes of round 2 (2397ab8f..
 
 Reviewer: code-reviewer, on the fix of round 3 (b5fa8216..8b0af3ea).
 
-- **R4I-C1, Low:** an administrator's write that committed is refused, and not logged, if the store's client sent it twice. Fixed for the
+- **R4I-C1, Low:** an administrator's write that committed is refused, and not logged, if the store (`meta/kv`) sent it twice. Fixed for the
   states, the policy and the forgotten mark (decisions.md, item 31).
 - **R4I-C2, Nit:** a heartbeat's transition that is not confirmed is not logged. Fixed.
 - **R4I-C3, Nit:** the observer's warning can repeat each pass. Accepted (item 31).
@@ -361,3 +361,12 @@ Reviewer: code-reviewer, on the fix of round 3 (b5fa8216..8b0af3ea).
 
 Every rule S1 to S20, the invariant, the contracts, the ADR and the test list. Owed: `make rebuild-test`. Its notes: the log line of R4I-C2, two
 sentences of the guide and the link's rate (item 32), all settled.
+
+### Review round 5 — 4c041612
+
+Reviewer: code-reviewer, on the fixes of round 4 (8b0af3ea..4c041612).
+
+- **R5-C1, Medium:** the guide let a node be forgotten only once `reprotected`, which one that a move goes to never is. Fixed.
+- **R5-C2, Low:** forget could take another run's mark for the drain marker's revision, and name volumes as pending without need. Fixed.
+- **R5-C3, Low:** a heartbeat's transition that the store sent twice is not logged. Fixed.
+- **R5-C4, R5-C5, Nits:** a compare of the check without a test; `meta/kv`, not etcd's client, sends again. Fixed.

@@ -1013,7 +1013,7 @@ func (k *loseAnswerKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (
 	return rev, ok, err
 }
 
-// resendKV sends each write twice and gives the second answer, as etcd's client does if it loses the first.
+// resendKV sends each write twice and gives the second answer, as the store does if it loses the first.
 // between runs between the two.
 type resendKV struct {
 	kv.KV
@@ -1030,8 +1030,8 @@ func (k *resendKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (int6
 	return k.KV.TxnRev(ctx, cmps, ops)
 }
 
-// An administrator's write that committed is answered and logged as one, though its resend was refused.
-func TestResentAdministratorWrites(t *testing.T) {
+// A write that committed is answered and logged as one, though its resend was refused.
+func TestResentWrites(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		s := releaseFixture(t, store)
 		resend := &resendKV{KV: store}
@@ -1068,6 +1068,49 @@ func TestResentAdministratorWrites(t *testing.T) {
 			t.Fatalf("forget: %v", err)
 		}
 		logged("node marked forgotten", revOf(t, s, forgottenKey))
+
+		endLiveness(t, s, "c")
+		recordMissing(t, s, "c")
+		n := len(log())
+		if err := beat(again, "c"); err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
+		if l := log()[n:]; len(l) != 1 || l[0]["msg"] != "node state changed" || l[0]["to"] != string(domain.NodeActive) {
+			t.Fatalf("heartbeat: log %v", l)
+		}
+
+		// Refused for something else while the key holds the same value since before: not written.
+		e, _, err := store.Get(t.Context(), rebuildPolicyKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := s.txnOf(t.Context(), e.Key, e.Value, []kv.Cmp{{Key: e.Key, Rev: e.Rev}, {Key: "/other", Rev: 1}},
+			[]kv.Op{{Key: e.Key, Value: e.Value}}); ok || err != nil {
+			t.Fatalf("a write that another compare refused: %v %v", ok, err)
+		}
+	})
+}
+
+// Two runs mark a node, the other just before this one's write, and after a drain of the node: the
+// revision returned is the drain marker's.
+func TestForgetReturnsTheDrainRevision(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		s := releaseFixture(t, store)
+		setStateNow(t, s, "b", actFail)
+		endLiveness(t, s, "b")
+		during(t, store, forgottenKey, func() {
+			if _, err := s.DrainNode(adminContext(), &metav1.DrainNodeRequest{Node: "b", Draining: true}); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.markForgotten(adminContext(), "b", "first", nil); err != nil {
+				t.Error(err)
+			}
+		})
+		got, err := s.markForgotten(adminContext(), "b", "second", nil)
+		ran(t, store)
+		if drain := revOf(t, s, drainKey("b")); err != nil || got != drain || drain == revOf(t, s, forgottenKey) {
+			t.Fatalf("returned %d %v, the drain marker is at %d", got, err, drain)
+		}
 	})
 }
 
