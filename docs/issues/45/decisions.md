@@ -666,5 +666,7 @@ mark, compared through the placement gate; a node's store UUID and generation.
     its key holds just what was sent. What the store does not confirm at all is logged as a warning, a heartbeat's transition too. Accepted: while the store refuses
     writes but serves reads, the observer's warning repeats each pass.
 32. **The lab check does not measure the link's rate:** docs/lab.md says so. Who runs it measures the link beside it.
-33. **`lost_replicas` leaves out the copy that a pending move was bringing to the failed node** (review, round 6, C1): the source still has the
-    replica, and `moves_to_node` counts the move. So a node gone for good reaches 0, and can be forgotten, though the move stays.
+33. **To wait with `forget` until the node is re-protected is advice, not a rule** (review, rounds 5 to 7). The design has it as a condition,
+    "no chunk names it as a replica", but a node may never get there: no command withdraws a move whose destination is gone. Forgetting
+    earlier loses nothing: the evidence says that the machine is gone, its replicas stay in the records, and the moves off it go on. The
+    report keeps counting every replica on the node, the copy that a move brings there too: it may be the only one in sync.

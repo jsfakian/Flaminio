@@ -39,8 +39,7 @@ type NodeReport struct {
 	Node string `json:"node"`
 	// No chunk names the node as a replica or in a move, and every volume could be read.
 	Reprotected bool `json:"reprotected"`
-	// Chunk replicas on the node, in all and by the redundancy of their chunks. Not the copy that a
-	// pending move was bringing there: its source still has the replica.
+	// Chunk replicas on the node, in all and by the redundancy of their chunks.
 	LostReplicas     int               `json:"lost_replicas"`
 	LostByRedundancy []RedundancyCount `json:"lost_by_redundancy"`
 	// Moves pending off the node, and to it.
@@ -136,15 +135,14 @@ func (p *pass) report() Report {
 	p.eachNamed(func(node string, v *volume, chunk int) {
 		n, ch := at[node], v.GetChunks()[chunk]
 		n.Reprotected = false
-		moveTo := ch.GetMovingToRef().GetNode() == node
-		if relocate.ReplicaOn(ch, node) != nil && !moveTo {
+		if relocate.ReplicaOn(ch, node) != nil {
 			n.LostReplicas++
 			n.countRedundancy(p.redundancy(ch))
 		}
 		if ch.GetMovingFromRef().GetNode() == node {
 			n.MovesPending++
 		}
-		if moveTo {
+		if ch.GetMovingToRef().GetNode() == node {
 			n.MovesToNode++
 		}
 		b := p.blockOf(v, chunk)

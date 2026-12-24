@@ -227,15 +227,22 @@ func TestRebuildReportsAMoveToAFailedNode(t *testing.T) {
 	if n := rep.Nodes[0]; n.Reprotected || n.LostReplicas != 0 || n.MovesToNode != 1 {
 		t.Fatalf("%+v", n)
 	}
-	// Nor is its copy lost once the target has added it, before it was in sync.
-	l.place("v", 0, []string{"a", "b", "c"}, []string{"a", "b"})
-	rep = l.step(0)
-	l.wantBlocked(rep, `c destination_lost v[0]: destination "c" has failed`)
-	if n := rep.Nodes[0]; n.Reprotected || n.LostReplicas != 0 || len(n.LostByRedundancy) != 0 || n.MovesToNode != 1 {
-		t.Fatalf("%+v", n)
-	}
 	l.fail("b")
 	l.wantBlocked(l.step(0), `b destination_lost v[0]: destination "c" has failed`, `c destination_lost v[0]: destination "c" has failed`)
+}
+
+// The copy that a move brought to a node, and that alone is in sync, is counted when the node fails: the
+// guide has that count checked before the disk is formatted.
+func TestRebuildReportsTheOnlyCopyOnADestination(t *testing.T) {
+	l := newLab(t, "a", "b", "c", "d")
+	l.volume("v", 1, "a", "b")
+	l.moveTo("v", 0, "b", "c")
+	l.place("v", 0, []string{"a", "b", "c"}, []string{"c"})
+	l.fail("c")
+	n := l.step(0).Nodes[0]
+	if n.Reprotected || n.LostReplicas != 1 || n.MovesToNode != 1 || !slices.Equal(n.LostByRedundancy, []rebuild.RedundancyCount{{Redundancy: 0, Replicas: 1}}) {
+		t.Fatalf("%+v", n)
+	}
 }
 
 // S12: one move no new target could end keeps the volume from a maintenance attach, and its other
