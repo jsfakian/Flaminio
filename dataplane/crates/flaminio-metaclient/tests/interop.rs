@@ -574,6 +574,7 @@ fn interop_with_the_go_service() {
             node: node.into(),
             store_uuid: store_uuid.into(),
             store_generation,
+            capacity: Some(REPORT),
         };
         call_blocking(&cfg, Call::NodeHeartbeat(request)).unwrap()
     };
@@ -591,6 +592,15 @@ fn interop_with_the_go_service() {
     ] {
         assert!(matches!(answer, Answer::Failed { code, .. } if code == want));
     }
+    let Answer::ListNodes(after) =
+        call_blocking(&cfg, Call::ListNodes(pb::ListNodesRequest {})).unwrap()
+    else {
+        panic!("ListNodes failed");
+    };
+    let own = after.nodes.iter().find(|n| n.id == "fl-a").unwrap();
+    let capacity = own.capacity.expect("a node's capacity");
+    assert_eq!(capacity.report, Some(REPORT));
+    assert!(capacity.ledger, "{capacity:?}");
     let mut nodes: Vec<(String, String)> = l.nodes.into_iter().map(|n| (n.id, n.address)).collect();
     nodes.sort();
     assert_eq!(
@@ -964,6 +974,15 @@ fn bounded_isr_recovery_with_go_service() {
     assert_eq!(batch_volume(&recovery.cfg), taken_over);
 }
 
+/// A store with room for every volume of these tests.
+const REPORT: pb::CapacityReport = pb::CapacityReport {
+    data_bytes: 100 << 30,
+    used_bytes: 3 << 30,
+    quarantined_bytes: 1 << 30,
+    slots: 3200,
+    slots_used: 7,
+};
+
 /// One node's data plane, and the store it has open.
 struct Io {
     cfg: Config,
@@ -1012,6 +1031,18 @@ impl Io {
         assert!(matches!(answer, Answer::RegisterNode(_)), "{answer:?}");
         self.observe();
         assert_eq!(self.store.device_uuid, uuid);
+        self.heartbeat();
+    }
+
+    /// With the open store's report, without which the node takes no new copy.
+    fn heartbeat(&self) {
+        let answer = self.call(Call::NodeHeartbeat(pb::NodeHeartbeatRequest {
+            node: self.store.node.clone(),
+            store_uuid: self.store.device_uuid.clone(),
+            store_generation: self.generation,
+            capacity: Some(REPORT),
+        }));
+        assert!(matches!(answer, Answer::NodeHeartbeat(_)), "{answer:?}");
     }
 
     fn volume(&self) -> pb::Volume {
@@ -1309,13 +1340,8 @@ fn maintenance_with_the_go_service() {
     };
     let asked = |method| -> Applied { rt.block_on(geometry_unary(admin.clone(), method, named())) };
     let io = |call| a.call(call);
-    // Placement takes live nodes only.
-    let alive = io(Call::NodeHeartbeat(pb::NodeHeartbeatRequest {
-        node: named().node,
-        store_uuid: a.store.device_uuid.clone(),
-        store_generation: a.generation,
-    }));
-    assert!(matches!(alive, Answer::NodeHeartbeat(_)), "{alive:?}");
+    // Placement takes live nodes only, with a report.
+    a.heartbeat();
     let get = || {
         let id = named().volume;
         match io(Call::GetVolume(pb::GetVolumeRequest { id })) {
