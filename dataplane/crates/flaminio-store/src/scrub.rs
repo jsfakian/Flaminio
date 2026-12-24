@@ -132,7 +132,8 @@ pub struct ScrubCursor {
 
 impl ScrubCursor {
     /// An estimate of the blocks the pass has yet to read: those stored when it started, less
-    /// those it has read. Blocks deleted meanwhile still count, until the pass is done.
+    /// those it has read. Blocks deleted meanwhile still count, until the pass is done. Blocks
+    /// written meanwhile do not, so it can be 0 before the pass is done.
     pub fn blocks_left(&self) -> u64 {
         self.blocks_left
     }

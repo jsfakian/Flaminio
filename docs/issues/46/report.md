@@ -200,3 +200,16 @@ Reviewer: plan-reviewer. The fixture is clear to build under F1-1 to F1-4, which
 - **F1-9, Low:** a pinned cluster showed in the heartbeat's figures. Item 20.
 - **F1-10, Low; F1-11 to F1-13, Nits:** items 21 and 22. **F1-14, Nit:** a fixture build stays in `target/debug` after its tests. Accepted: nothing
   uses that path.
+
+### Unit A, round 1 — 23acb6cf
+
+Reviewer: code-reviewer. No finding in the product code: no false finding, missed block, reuse of a cluster or wrong count. Four on the tests:
+
+- **A1-1, Medium:** no test had an absent map page. Fixed: `data_behind_absent_map_pages_is_checked`.
+- **A1-2, Medium:** no test had a changed block whose read fails. Fixed: `a_block_deleted_while_its_read_fails_is_skipped`.
+- **A1-3, Low:** nor a cluster unmapped between two of its reads. Fixed: `a_cluster_unmapped_between_two_of_its_reads_does_not_shift_the_next`.
+- **A1-4, Low:** the race test could fail on correct code, for a block that came back to its place. Fixed: it compares after every change;
+  `the_race_knows_a_block_that_came_back_to_its_place`.
+- **A1-5, Nit:** the estimate of what is left can be 0 before the end. Said in its comment.
+
+The reviewer's change to the code for each of A1-1 to A1-3 now fails the test named, and that one alone.

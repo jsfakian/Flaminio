@@ -281,6 +281,33 @@ fn a_sparse_map_is_walked_in_bounded_steps() {
 }
 
 #[test]
+fn data_behind_absent_map_pages_is_checked() {
+    let mut s = Store::open(formatted(64 * KIB), config()).unwrap();
+    let size = 512 * MIB;
+    s.create_chunk(key(0), size, size, 1).unwrap();
+    write(&mut s, 0, size / BLOCK - 16, 16, 1);
+    let slot = s.state.slot_of(key(0)).unwrap() as usize;
+    let layer = &s.state.chunks[slot].as_ref().unwrap().layers[0];
+    assert!(layer.table.as_ref().unwrap().map_pages[0].is_none());
+    let mut cursor = s.start_scrub().unwrap();
+    let (_, sum) = drain(&mut s, &mut cursor, |s, t| read(s, t));
+    assert_eq!((sum.checked, sum.skipped), (16, 0));
+}
+
+#[test]
+fn a_cluster_unmapped_between_two_of_its_reads_does_not_shift_the_next() {
+    let mut s = store(256 * KIB);
+    write(&mut s, 0, 0, 128, 1);
+    let mut cursor = s.start_scrub().unwrap();
+    let t = ticket(&mut s, &mut cursor);
+    let crcs = read(&s, &t);
+    s.finish_scrub(&mut cursor, t, &crcs).unwrap();
+    s.discard(key(0), 0, 64 * BLOCK, 1).unwrap();
+    let (_, sum) = drain(&mut s, &mut cursor, |s, t| read(s, t));
+    assert_eq!((sum.checked, sum.skipped), (64, 0));
+}
+
+#[test]
 fn one_ticket_is_out_at_a_time() {
     let mut s = store(64 * KIB);
     write(&mut s, 0, 0, 32, 1);
@@ -434,6 +461,21 @@ fn a_block_is_read_at_most_three_times() {
     assert_eq!(pass_with(&[fails, fails]).findings, unreadable);
     assert_eq!(pass_with(&[bad, fails]).findings, unreadable);
     assert_eq!(pass_with(&[fails, bad, fails]).findings, unreadable);
+}
+
+#[test]
+fn a_block_deleted_while_its_read_fails_is_skipped() {
+    let mut s = store(64 * KIB);
+    write(&mut s, 0, 0, 16, 1);
+    let mut cursor = s.start_scrub().unwrap();
+    let fails = || Err(io::Error::other("read error"));
+    let t = ticket(&mut s, &mut cursor);
+    s.finish_scrub(&mut cursor, t, &fails()).unwrap();
+    let t = ticket(&mut s, &mut cursor);
+    assert_eq!(t.len, BLOCK_SIZE);
+    s.delete_chunk(key(0), 1).unwrap();
+    let r = s.finish_scrub(&mut cursor, t, &fails()).unwrap();
+    assert_eq!((r.skipped, &r.findings[..]), (1, &[][..]));
 }
 
 #[test]
@@ -785,6 +827,10 @@ struct Race {
     found: BTreeSet<Pos>,
     decided: u64,
     done: bool,
+    /// The blocks stored at the start whose entry was the same after every change since. The
+    /// entry at the end alone does not tell: a block of zeros can be discarded and come back to
+    /// the same cluster.
+    stable: BTreeMap<Pos, (u64, u32)>,
 }
 
 impl Race {
@@ -844,6 +890,11 @@ impl Race {
             Op::Scrub(_) => unreachable!("not a change"),
         }
         assert!(!s.is_poisoned());
+    }
+
+    fn note_changes(&mut self) {
+        let now = stored(&self.s);
+        self.stable.retain(|p, e| now.get(p) == Some(e));
     }
 
     /// The cluster being read is not given to anyone else.
@@ -955,6 +1006,7 @@ fn race(case: &Case, bug: Option<Bug>) -> Result<(), TestCaseError> {
         found: BTreeSet::new(),
         decided: 0,
         done: false,
+        stable: BTreeMap::new(),
     };
     for op in &case.before {
         r.change(op);
@@ -962,6 +1014,7 @@ fn race(case: &Case, bug: Option<Bug>) -> Result<(), TestCaseError> {
     settle(&mut r.s);
 
     let start = stored(&r.s);
+    r.stable = start.clone();
     for f in &case.damage {
         if let Some((&p, &entry)) = start.iter().nth((f * start.len() as f64) as usize) {
             let cluster = r.s.state.layout.data_cluster_offset(entry.0);
@@ -975,7 +1028,10 @@ fn race(case: &Case, bug: Option<Bug>) -> Result<(), TestCaseError> {
     for op in &case.during {
         match op {
             Op::Scrub(how) => r.scrub(how)?,
-            op => r.change(op),
+            op => {
+                r.change(op);
+                r.note_changes();
+            }
         }
         r.check_pin()?;
     }
@@ -988,14 +1044,13 @@ fn race(case: &Case, bug: Option<Bug>) -> Result<(), TestCaseError> {
     prop_assert!(r.done, "the pass ends");
 
     settle(&mut r.s);
-    let end = stored(&r.s);
-    let stable = |p: &Pos| start.get(p).is_some_and(|e| end.get(p) == Some(e));
-    for p in start.keys().filter(|p| stable(p)) {
+    r.note_changes();
+    for p in r.stable.keys() {
         prop_assert!(r.reads.contains_key(p), "{p:?} stayed and was not read");
         prop_assert_eq!(r.damaged.contains_key(p), r.found.contains(p), "{:?}", p);
     }
     for (blocks, skipped) in &r.skips {
-        let changed = blocks.iter().filter(|p| !stable(p)).count() as u64;
+        let changed = blocks.iter().filter(|p| !r.stable.contains_key(p)).count() as u64;
         prop_assert!(*skipped <= changed, "skipped a block that stayed");
     }
     prop_assert_eq!(r.decided, r.reads.len() as u64, "each block decided once");
@@ -1017,6 +1072,39 @@ proptest! {
     fn a_pass_racing_changes_finds_the_damage_and_nothing_else(case in case()) {
         race(&case, None)?;
     }
+}
+
+/// The untouched blocks of a cluster discarded and written again have the same entry: they changed
+/// all the same.
+#[test]
+fn the_race_knows_a_block_that_came_back_to_its_place() {
+    let step = || {
+        Op::Scrub(Scrub {
+            when: u32::MAX,
+            glitch: 0,
+            fail: false,
+        })
+    };
+    let case = Case {
+        cluster_size: 64 * KIB,
+        pipelined: false,
+        coalesce: false,
+        before: vec![Op::Write(0, 0, 1)],
+        damage: vec![],
+        during: vec![
+            step(),
+            Op::Discard(0, 0, 16),
+            step(),
+            Op::Checkpoint,
+            Op::Write(0, 0, 1),
+        ],
+        after: vec![Scrub {
+            when: u32::MAX,
+            glitch: 0,
+            fail: false,
+        }],
+    };
+    race(&case, None).unwrap();
 }
 
 #[test]
