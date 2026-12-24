@@ -238,3 +238,33 @@ intent or spec rule is narrowed.
   and the length and answers a request that is not a multiple of 4,096 as a read error
   (`InvalidInput`) with nothing read. It is not an assertion, so the test holds in a debug
   build and the reader thread does not panic.
+
+## Settled before implementation (2026-12-24)
+
+The code moved since the design's last review (#13, #15, #17, #45, #72, #83, #90). These points win over the design where they differ. No
+rule of the spec is narrowed.
+
+1. **The engine has a thread of its own** (#15), with or without devices: `Node::drive` in `flaminio-io/src/runtime.rs`. The design's two
+   drivers, the move of the engine at attach and detach, and "a gap with no drive" are gone. `ublk.rs` needs no change. The tests of a read
+   held across an attach and a detach stay.
+2. **A wake for the scrub alone does not tick the targets.** `drive` calls `turn` once `next_wakeup` is due, and a turn scans every request in
+   flight. A pass wakes up to 512 times a second at the default rate, 1,000 times in a sparse map. So `next_wakeup` includes the scrub's
+   `due` for the wait, and `drive` compares a wake-up without it to choose between `turn` and `flush`. `flush` runs the step too.
+3. **A queue thread runs no step.** `Node::pump` flushes on the I/O path. A scan or a plan there would delay the client's I/O, and the engine
+   thread is awake for `due` in any case. So the step is a call of `drive` and of `Engine::run`, after `turn` or `flush`, and of the handling of
+   `ScrubDone`, not of `flush` itself. This keeps the design's rule that after a step `due` is absent or later than now.
+4. **Pinned clusters cost the store's changes nothing.** `Store::guard` calls `Bitmap::unblock_all` at every change, which returns at once only
+   while nothing is blocked, and else clears the whole map. A pinned cluster that stays blocked must not make each change do that: once only
+   pinned clusters are blocked, the call does nothing. `Bitmap::free` and the report of free space count a pinned free cluster as blocked.
+5. **A quarantined clock** (#83) stops new work until the operator restarts the node. A pass starts no read then. The read that is out is
+   finished when it completes, so that its pin ends, and the pass ends `failed`, reason `quarantined`: one more fixed word. `scrub status` is
+   answered; `scrub start` is refused as the other commands are. The automatic pass does not start.
+6. **The poisoned store** is asked by `Store::is_poisoned` (#15). A pass ends failed at its next step, also with no read out.
+7. **A finding names the volume as `copies` prints it** (#13): the store's id in the text form that command uses, so that both can be compared.
+   The design's "32 hex digits" is read so. docs/lab.md's rule from a name to its id uses the same form.
+8. **The answer's cap:** the control socket cuts answers at 4,095 bytes. `scrub status` gets a cap of its own that holds 1,024 findings, as
+   `copies` has. A list cut short would not be valid JSON.
+9. **#74 has not landed.** The test of a node under its helper is added by #74.
+10. **The lab check** follows `scripts/checks/rebuild.sh` and `block-contracts.sh` as they are now for its guards, its run id, its restore and
+    its fakes. Full ISRs, epochs and replicas are read with `replicaRefs` and `isrRefs` (#90).
+11. **The feature boundary of the fixture** is reviewed before unit L, as settled at approval; the result is in report.md.
