@@ -630,3 +630,10 @@ mark, compared through the placement gate; a node's store UUID and generation.
 17. **A witness cannot be forgotten any more,** since it has no state and so is never Failed. It holds no replica, release or fence, so
     nothing waits for it. One that has the mark already can be forgotten again. A data node that is given the witness label while it
     has replicas cannot be failed or forgotten either: nothing refuses such a label, and it is an operator's error.
+18. **Reasons beyond S15's six.** A refusal that concerns the volume (`replica gate missing`), or a failure domain the rebuild does not
+    know, is reported as `no_destination` with its message. A volume whose records cannot be given is listed in
+    `unavailable_volumes`, the pass goes on, and no node counts as re-protected meanwhile. `rebuild-status` reads the records
+    only: refusals and back-offs are known to the owner, and are in its log.
+19. **After a takeover** the new owner cannot tell whether a standing maintenance target has started. If no lost replica of the volume
+    goes down for 5 minutes after the first sight, it asks another node, once, and the copy starts over. A drain begun over
+    a standing attach does the same (#17). It costs a copy, nothing else.
