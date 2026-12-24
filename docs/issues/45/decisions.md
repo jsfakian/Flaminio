@@ -666,3 +666,5 @@ mark, compared through the placement gate; a node's store UUID and generation.
     its key holds just what was sent. What the store does not confirm at all is logged as a warning, a heartbeat's transition too. Accepted: while the store refuses
     writes but serves reads, the observer's warning repeats each pass.
 32. **The lab check does not measure the link's rate:** docs/lab.md says so. Who runs it measures the link beside it.
+33. **`lost_replicas` leaves out the copy that a pending move was bringing to the failed node** (review, round 6, C1): the source still has the
+    replica, and `moves_to_node` counts the move. So a node gone for good reaches 0, and can be forgotten, though the move stays.

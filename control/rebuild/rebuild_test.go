@@ -227,6 +227,13 @@ func TestRebuildReportsAMoveToAFailedNode(t *testing.T) {
 	if n := rep.Nodes[0]; n.Reprotected || n.LostReplicas != 0 || n.MovesToNode != 1 {
 		t.Fatalf("%+v", n)
 	}
+	// Nor is its copy lost once the target has added it, before it was in sync.
+	l.place("v", 0, []string{"a", "b", "c"}, []string{"a", "b"})
+	rep = l.step(0)
+	l.wantBlocked(rep, `c destination_lost v[0]: destination "c" has failed`)
+	if n := rep.Nodes[0]; n.Reprotected || n.LostReplicas != 0 || len(n.LostByRedundancy) != 0 || n.MovesToNode != 1 {
+		t.Fatalf("%+v", n)
+	}
 	l.fail("b")
 	l.wantBlocked(l.step(0), `b destination_lost v[0]: destination "c" has failed`, `c destination_lost v[0]: destination "c" has failed`)
 }

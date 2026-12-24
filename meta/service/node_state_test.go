@@ -1091,28 +1091,39 @@ func TestResentWrites(t *testing.T) {
 	})
 }
 
-// Two runs mark a node, the other just before this one's write, and after a drain of the node: the
-// revision returned is the drain marker's.
+// Two runs mark a node, the other just before this one's write, and after a drain of the node, which
+// may have been draining before: the revision returned is the drain marker's.
 func TestForgetReturnsTheDrainRevision(t *testing.T) {
-	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
-		s := releaseFixture(t, store)
-		setStateNow(t, s, "b", actFail)
-		endLiveness(t, s, "b")
-		// The state is read after the mark and the drain marker.
-		during(t, store, nodeStateKey("b"), func() {
-			if _, err := s.DrainNode(adminContext(), &metav1.DrainNodeRequest{Node: "b", Draining: true}); err != nil {
-				t.Error(err)
+	for _, before := range []bool{false, true} {
+		interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+			s := releaseFixture(t, store)
+			setStateNow(t, s, "b", actFail)
+			endLiveness(t, s, "b")
+			drain := func(on bool) {
+				if _, err := s.DrainNode(adminContext(), &metav1.DrainNodeRequest{Node: "b", Draining: on}); err != nil {
+					t.Error(err)
+				}
 			}
-			if _, err := s.markForgotten(adminContext(), "b", "first", nil); err != nil {
-				t.Error(err)
+			if before {
+				drain(true)
+			}
+			// The state is read after the mark and the drain marker.
+			during(t, store, nodeStateKey("b"), func() {
+				if before {
+					drain(false)
+				}
+				drain(true)
+				if _, err := s.markForgotten(adminContext(), "b", "first", nil); err != nil {
+					t.Error(err)
+				}
+			})
+			got, err := s.markForgotten(adminContext(), "b", "second", nil)
+			ran(t, store)
+			if marker := revOf(t, s, drainKey("b")); err != nil || got != marker || marker == revOf(t, s, forgottenKey) {
+				t.Fatalf("draining before: %v: returned %d %v, the drain marker is at %d", before, got, err, marker)
 			}
 		})
-		got, err := s.markForgotten(adminContext(), "b", "second", nil)
-		ran(t, store)
-		if drain := revOf(t, s, drainKey("b")); err != nil || got != drain || drain == revOf(t, s, forgottenKey) {
-			t.Fatalf("returned %d %v, the drain marker is at %d", got, err, drain)
-		}
-	})
+	}
 }
 
 // A data node labelled a witness in LEGACY, where nothing refuses the label, has states once it has a

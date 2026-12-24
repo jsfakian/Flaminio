@@ -370,3 +370,11 @@ Reviewer: code-reviewer, on the fixes of round 4 (8b0af3ea..4c041612).
 - **R5-C2, Low:** forget could take another run's mark for the drain marker's revision, and name volumes as pending without need. Fixed.
 - **R5-C3, Low:** a heartbeat's transition that the store sent twice is not logged. Fixed.
 - **R5-C4, R5-C5, Nits:** a compare of the check without a test; `meta/kv`, not etcd's client, sends again. Fixed.
+
+### Review round 6 — 5c1e9f17
+
+Reviewer: code-reviewer, on the fixes of round 5 (4c041612..5c1e9f17).
+
+- **R6-C1, Medium:** the guide's rule still could not be met by a node that died while it received a copy: that copy counted as lost. Fixed in the
+  report, which counts it in `moves_to_node` only (decisions.md, item 33).
+- **R6-C2, Low:** the drain marker's revision could still be an old one if the node was draining before. Fixed: it is always read again.

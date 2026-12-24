@@ -172,11 +172,8 @@ func (s *Service) markForgotten(ctx context.Context, node, reason string, expect
 		if err != nil {
 			return 0, err
 		}
-		if ok && draining {
-			return drainRev, nil
-		}
 		if ok {
-			// Not rev: another run may have written the same mark, after a drain wrote the marker.
+			// Read again: if another run wrote the same mark, the marker may not be the one read or written here.
 			_, drainRev, err = s.drainMarkerPresent(ctx, node)
 			return drainRev, err
 		}
