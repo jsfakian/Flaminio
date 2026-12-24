@@ -733,3 +733,51 @@ Made after the approval of 2026-11-13, in round 8 of the batch's plan review (re
   for 3 s, the cache), the invariant, and the tests' S6, S17/S18 and simulator bullets.
 - **Follow-up, not a mechanism here:** `ChangeIsr` resends can pile up in the metadata client's
   unbounded queue when the service is slow; that exists today (reopened spec review 2).
+
+## Settled before implementation (2026-12-24)
+
+The plan was approved before #90, #84, #17 and #18 were built. Fitted to the code as it is now; where this section and
+the design differ, this section wins. The intent does not change: each of its eight wants is met, by what exists or by
+what is built here.
+
+**What #90, #17 and #18 already built, and this issue keeps as it is:**
+
+1. **S1, S2, S4: done.** `released_refs` (two at most a chunk), named by node and store UUID; `CheckMove` and
+   `ReplaceReplicaStore` refuse a released store and a chunk at the bound; `ListReleases` in pages of 64 chunk records.
+2. **S3: done but for the fence holders,** which are dropped (item 5). A confirmation names the listed revisions.
+3. **S6, S7, S11, S12, S15: done.** The node's data plane sweeps tombstones and releases; the CSI sweep is gone. S7's
+   rule is `flaminio_repl::release::may_delete`: a session that started after the listing, or a higher fence, keeps the
+   copy. It has no age limit (#90, "A release needs no age limit and no fence holder"); the simulator has the sweep.
+4. **S14: no `--delete-released`.** The option protected against metadata instances that drop `released`. Releases exist
+   only in identity mode `ACTIVE`, which an old instance or node cannot serve. The same holds for `forgotten`.
+   **S16: done:** `Progress.Held`, the drain's reasons.
+
+**What changes:**
+
+5. **S10 (the fence-only record) is not built: another mechanism already gives what it was for.** Its purpose: an older
+   target stays refused by a node that deleted its last chunk of the volume, also after a restart. Every session now
+   needs a grant, read from the metadata service when the `Hello` arrives, and `OpenReplicaGrant` refuses an epoch that is
+   not the volume's (`meta/service/grant.go`). A node that has no fence therefore refuses the older target too, and with
+   no metadata service it accepts nobody. So: no format change, no feature bit, no fence holders, and no "no rollback"
+   rule. **To be proven here by a test:** last chunk deleted, node restarted, the older target's `Hello` refused.
+   If that test cannot be made to pass, S10 is built as approved.
+6. **S9: a `Hello` creates no chunk already;** only the roles INITIAL, MOVE_DEST and REPLACEMENT_DEST do. What is missing
+   is its other half, "the session opens" when a named chunk is no longer held: `assignmentFor` refuses the whole grant,
+   so a stale target loses the node for every chunk. The grant gets a row of a new role, `ROLE_NOT_HELD`, for a chunk
+   whose record does not name the store. The replica gives such a chunk nothing and creates nothing; requests for it
+   are answered as S17 says.
+7. **S17, S18: built as approved, in terms of refs.** The record in `NotHeld` carries node and store UUID; "drops the
+   sender" and "keeps every other ISR member" compare refs. A request for a chunk whose role in the session is
+   `ROLE_NOT_HELD`, or that the node no longer holds, is answered; one that a held chunk's role forbids is dropped as today.
+8. **S19: built as approved,** with these changes: releases and tombstone rows are by store, so every store of the node
+   goes; `store-lifetime/<node>` stays (#90, S1); the node's own `io` calls that read its lifetime are refused through the
+   mark. It also ends #90's known limit, a release slot held by a store whose node is gone. Transactions stay within
+   `kv.IdentityTxnMaxBytes` and compare the gate, as `ConfirmRelease` does.
+9. **S8: the socket line is `copies [VOLUME]`:** `list` is taken, by the attached volumes (#84). No fence entries.
+10. **S13: as approved.** `vol-confirm`, `confirm.sh` and `flaminio-meta confirm` go; the checks that name them
+    (`drain-unattached.sh`, `rotation.sh`, `dirty-resync.sh`) wait for the sweeps instead.
+11. **S5: done by the tombstone's building;** a test proves that a store with only a release is named.
+
+The simulator's injected bugs of S17–S19 are built as designed; those of S9 and S10 (`hello_creates_at_fence`,
+`fence_lost_with_last_chunk`) become the test of item 5 and the sweep's existing ones. **The lab checks stay owed:** lab
+VMs cannot run the data plane (#83).
