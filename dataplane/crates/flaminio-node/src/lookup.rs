@@ -308,6 +308,11 @@ impl<R> Lookups<R> {
         // that asks for one chunk after the other has not each of them read for it.
         let asked = volume.waiters.iter().map(|w| w.lookup.chunk);
         let asked = asked.filter(|&c| c >= first).min().unwrap_or(first);
+        // Newer rows go before older ones, or a peer that goes on past the room gets no saving.
+        let new = rows.len() - (asked - first).min(rows.len() as u32) as usize;
+        if volume.records.len() + new > LOOKUP_WAITERS_PER_VOLUME {
+            volume.records.clear();
+        }
         for waiter in std::mem::take(&mut volume.waiters) {
             let chunk = waiter.lookup.chunk;
             let row = (chunk.checked_sub(first)).and_then(|i| rows.get(i as usize));
@@ -588,6 +593,23 @@ mod tests {
             ask(&mut l, now + LOOKUP_PAUSE, "v", chunk, 5);
             assert_eq!(read_name(l.start()), "v");
         }
+    }
+
+    /// A peer that asks for one chunk after the other, for more of them than are kept.
+    #[test]
+    fn a_full_cache_makes_room_for_newer_rows() {
+        let (mut l, now) = (Test::default(), Instant::now());
+        let mut reads = 0;
+        for i in 0..1000 {
+            ask(&mut l, now, "v", 2 * i, u64::from(i));
+            if l.start().is_some() {
+                reads += 1;
+                l.answered(now, &own(), whole("v", 2000));
+            }
+            assert_eq!(due(&mut l), [(u64::from(i), 2 * i)]);
+            assert!(l.volumes[&life("v")].records.len() <= LOOKUP_WAITERS_PER_VOLUME);
+        }
+        assert_eq!(reads, 4);
     }
 
     #[test]

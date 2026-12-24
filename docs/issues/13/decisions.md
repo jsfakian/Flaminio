@@ -859,3 +859,8 @@ VMs cannot run the data plane (#83).
 29. **A volume whose lookup answered nobody, or failed, is not read again for 500 ms** (R1-T3); one that is gone, for 3 s.
     A read also keeps the rows that nobody asked for yet, from the first one asked for on, up to 256 a volume (S17 kept
     only those asked for). This makes reads rarer; it is no limit in rate (R2-S3).
+30. **The node's two sweeps share one slot** (S6): one call at a time, in turns, tombstones and releases alike; a call that
+    stalls holds it until the client gives up, at 6 s. A node that serves no volume wakes for them too.
+31. **S17's "behind two calls" counts calls, it bounds no wait.** The client has four control workers with one call each: a
+    stalled sweep and a stalled lookup leave two, so a `ChangeIsr` waits for neither. It waits when all four are
+    stalled, by refreshes or heartbeats too, as before this issue.
