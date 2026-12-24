@@ -820,6 +820,7 @@ VMs cannot run the data plane (#83).
     - Reads from a member that another open drop names wait until a view settles the adoption.
     - The drop is sent again exactly as it was decided, in a request of its own, so that it cannot have the changes of
       other chunks refused. Lost members stay in it, by their old store; only a joiner whose store was lost is left out.
+      After an outage in which a member quoted many drops, they settle one round trip at a time (R3-S1, accepted).
     - Refused, with the service still at the old version: it can never be accepted, so the target is deposed with a reason
       (round 2, R2-S1). It never asks again after a refusal.
     - A join under way stays pending until a view settles the adoption, although the adopted record leaves the joiner out:

@@ -588,3 +588,9 @@ Round 1's findings are closed, and no path was found that formats a store with c
   into the volume's tombstone, and the id stays taken: only `forget` clears it.
 - **Four Nits,** all fixed: advice that did not cover an attached volume or a lost disk, a guard that did not stop a
   pasted block, a warning repeated at each poll, and a listing that raced a confirmation was not tried again.
+
+### Round 3, the core and the node — d10681f0 (security)
+
+Nothing Low or worse. R2-S1 and R2-S2 are closed; 24000 further simulated runs with a forging node, in three settings,
+had no failure.
+- **R3-S1 (Nit, accepted):** adopted drops go one a request, so many of them settle one after the other (decisions, 23).
