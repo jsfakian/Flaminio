@@ -159,6 +159,13 @@ type recorded struct {
 	charges map[string]domain.Charge // by node
 	blocked map[string]string        // nodes on which a damaged volume may have copies, with its id
 	claims  []string                 // volumes with a claim
+	largest map[string]largest       // by node
+}
+
+// largest is the largest single charge on a node: the one to blame if the sum overflows.
+type largest struct {
+	volume string
+	size   uint64
 }
 
 func (r *recorded) block(node, volume string) {
@@ -169,9 +176,12 @@ func (r *recorded) block(node, volume string) {
 
 // add counts a volume's charge on a node; one too large to be true blocks the node.
 func (r *recorded) add(node, volume string, c domain.Charge) {
+	if size := max(c.Bytes, c.Slots); size > r.largest[node].size {
+		r.largest[node] = largest{volume, size}
+	}
 	sum, err := r.charges[node].Add(c)
 	if err != nil {
-		r.block(node, volume)
+		r.block(node, r.largest[node].volume)
 		return
 	}
 	r.charges[node] = sum
@@ -207,7 +217,7 @@ func (s *Service) recordedCharges(ctx context.Context) (*recorded, error) {
 			after = next
 		}
 	}
-	r := &recorded{charges: map[string]domain.Charge{}, blocked: map[string]string{}}
+	r := &recorded{charges: map[string]domain.Charge{}, blocked: map[string]string{}, largest: map[string]largest{}}
 	var nodes []string
 	if err := each(prefix+"nodes/", func(e kv.Entry) error {
 		nodes = append(nodes, strings.TrimPrefix(e.Key, prefix+"nodes/"))

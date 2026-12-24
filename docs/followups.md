@@ -32,7 +32,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 
 **Limits of the capacity ledger (#72):**
 - A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
-  volumes are deleted: they stay charged until the node is forgotten, and each lost disk adds to them. Open: a way for an
+  volumes are deleted: they stay charged for as long as the node is in use, and each lost disk adds to them. Open: a way for an
   administrator to retire a lost store, which would also free the ids of the deleted volumes. Until then, a node whose ledger is above about half its budget cannot rebuild on a new disk in place
   (`ReplaceReplicaStore` answers `RESOURCE_EXHAUSTED`, and the target asks again every 2 s): drain it instead.
 - A copy deleted by hand gives nothing back until its volume is deleted and the node confirms that. A node that was forgotten keeps its charges,

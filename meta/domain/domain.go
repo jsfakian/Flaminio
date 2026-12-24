@@ -656,7 +656,7 @@ func Place(nodes []NodeLoad, room map[string]uint64, n int, replicas int, prefer
 	for _, d := range domains {
 		fit += d
 	}
-	if len(domains) >= replicas && fit < uint64(n)*uint64(replicas) {
+	if fit < uint64(n)*uint64(replicas) {
 		return nil, noRoom(replicas, level)
 	}
 	out, err := placeChunks(nodes, room, n, replicas, prefer, level, false)

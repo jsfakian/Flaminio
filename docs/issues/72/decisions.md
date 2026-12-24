@@ -180,7 +180,7 @@ store UUID and generation; the drain takes a refused destination out of its cand
    lost disk cannot confirm its releases, so its copies stay charged until the node is forgotten or their
    volumes are deleted. A node whose ledger is above about half its budget therefore cannot rebuild on a new disk in place;
    the chunks move to other nodes instead. **Worse than it was approved (review, R2-S2):** deleting the volumes gives nothing back
-   either, as a store that is gone can never confirm; only forgetting the node ends the charge. Goes to `docs/followups.md`.
+   either, as a store that is gone can never confirm; the charge lasts for as long as the node is in use. Goes to `docs/followups.md`.
 6. **S4: the rollback of a create that never finished writes no ledger (#90, #76):** it must work when etcd is out of
    space, where every write but a deletion is refused. It leaves the claim key. No store can hold a copy of a volume not
    published (no grant is given for one), so nothing has to be confirmed. A claim is **live** while the header is at the

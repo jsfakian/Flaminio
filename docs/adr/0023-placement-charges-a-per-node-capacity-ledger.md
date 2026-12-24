@@ -40,7 +40,7 @@ Placement counted replicas, not bytes, and no record held what a node had promis
 ## Consequences
 
 - A create may place on at most 110 nodes, for the size of its transaction.
-- The copies of a lost disk stay charged until the node is forgotten, even once their volumes are deleted: only the lost store
+- The copies of a lost disk stay charged for as long as the node is in use, even once their volumes are deleted: only the lost store
   could confirm them, and nothing else may release them. A way for an administrator to retire a lost store is open. A node whose ledger is above about half its budget
   cannot rebuild in place on a new disk.
 - Older metadata instances charge nothing: after an upgrade, `flaminio-meta capacity-init --all` runs once every instance is new.

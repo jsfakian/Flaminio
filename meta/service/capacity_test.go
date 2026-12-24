@@ -1195,7 +1195,7 @@ func TestInitAbsurdCharge(t *testing.T) {
 		}
 		writeTestOps(t, store, kv.Op{Key: domain.CapacityClaimKey("x"), Value: b})
 		r := initCapacity(t, s, true)
-		if a, b := rowOf(t, r, "a"), rowOf(t, r, "b"); a.BlockedBy == "" || a.Initialized || !b.Initialized {
+		if a, b := rowOf(t, r, "a"), rowOf(t, r, "b"); a.BlockedBy != "x" || a.Initialized || !b.Initialized {
 			t.Fatalf("%v", r)
 		}
 		wantLedgers(t, s, "a keeps its own", "a 1/1, b 1/1")
