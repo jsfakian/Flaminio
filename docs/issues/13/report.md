@@ -627,3 +627,8 @@ No Critical or High.
   enrollment could not tell, or a damaged one that was never moved, was not named.
 - **R5-4 (Low):** the guide's `make vol-delete` without a name would have deleted `vol1`.
 - **R5-5 to R5-7 (Low):** a displaced assertion; a damaged header is logged now; no test that a failing etcd fails the page.
+
+### Round 6, the same — 12e58c86 (code and security)
+
+Nothing Low or worse. **The review loop is clear.** Three Nits, fixed: a damaged record that is still valid JSON is
+named too, and two sentences of the guide.

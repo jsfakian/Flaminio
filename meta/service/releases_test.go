@@ -386,6 +386,7 @@ func TestListReleasesNamesWhatItLeavesOut(t *testing.T) {
 		for what, damage := range map[string]kv.Op{
 			"header":          {Key: volumeKey("p"), Value: []byte("not json")},
 			"chunk cut short": {Key: chunkKey("p", 0), Value: placed.Value[:10]},
+			"chunk emptied":   {Key: chunkKey("p", 0), Value: []byte("{}")},
 			"chunk":           {Key: chunkKey("p", 0), Value: bytes.Replace(placed.Value, []byte(`"isr_refs"`), []byte(`"isr_refz"`), 1)},
 		} {
 			writeTestOps(t, store, damage)

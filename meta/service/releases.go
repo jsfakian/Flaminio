@@ -75,9 +75,11 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 			continue
 		}
 		// Any store may hold what a record without its replicas, or an unreadable one, is about.
-		if admin && (unlocatedChunk(rec.Entry.Value) || !json.Valid(rec.Entry.Value)) {
-			leaveOut(id)
-			continue
+		if admin {
+			if _, err := domain.DecodeIdentityChunk(rec.Entry.Value, 5); err != nil || unlocatedChunk(rec.Entry.Value) {
+				leaveOut(id)
+				continue
+			}
 		}
 		// Most chunks release nothing: look for the store before decoding.
 		released := bytes.Contains(rec.Entry.Value, []byte(`"released_refs"`))

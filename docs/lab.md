@@ -782,8 +782,8 @@ start fl-c, but still waits for it if it has copies.
 store that each has now. One that waits for a store since formatted or lost is not listed, and its id stays taken.
 The metadata service logs every confirmation, with the node, the caller and its certificate: `deletion confirmed`,
 and `release confirmed` with the number of chunks. `flaminio-meta releases NODE` lists the chunks moved off a node
-whose copies its present store still has to delete, `{}` if there are none; volumes being created or deleted, or
-quarantined, are left out. A move that is refused says why in `reason`, for example `node fl-b releases chunk 3`.
+whose copies its present store still has to delete, `{}` if there are none; volumes that
+it cannot speak for are named in `leftOut` (see "Formatting a node's store"). A move that is refused says why in `reason`, for example `node fl-b releases chunk 3`.
 
 **What a node has on its disk:** `node.sh copies [VOLUME]` prints one line, `ok HASH:INDEX:FENCE ...`, a chunk copy
 each, and changes nothing. `HASH` stands for the volume; to see which are a volume's, name it:
@@ -836,7 +836,9 @@ places, and later the volumes' ids, would stay taken, and only `forget` would fr
    `releases` also names, in `leftOut`, the volumes with a copy there that it cannot speak for: being created or
    deleted, quarantined, or with a record that cannot be read. A volume whose records do not say which stores hold a
    copy is named for every node. Format nothing while one is named. A create under way ends by itself; only for a volume
-   whose deletion was cut short, delete it again: `VOL=<its id> make vol-delete` (without `VOL` it deletes `vol1`). A volume from before store identity can also name the node in `fencedRefs`
+   whose deletion was cut short, delete it again: `VOL=<its id> make vol-delete` (without `VOL` it deletes `vol1`).
+   For one that is quarantined or damaged nothing else ends it: delete it only if its data is not needed; its id may
+   stay taken. A volume from before store identity can also name the node in `fencedRefs`
    (`metactl get`): only its deletion, or `forget`, ends that.
 
    Both ask for the store that the node has now, and `releases` fails if none is known: stop there then. A
