@@ -287,7 +287,8 @@ impl ResyncObserver {
         }
     }
 
-    /// The counts of `chunk`'s round, if `round` is still the current one.
+    /// The counts of `chunk`'s round, if `round` is still the current one: the callers have checked,
+    /// this keeps a count from ever going to another round.
     fn counts(&mut self, chunk: ChunkIdx, round: u64) -> Option<&mut RoundCounts> {
         self.rounds
             .get_mut(chunk as usize)?
@@ -7669,6 +7670,26 @@ mod tests {
         b.down.clear();
         b.until("node 2 back", |b| in_every_isr(b, 2));
         assert_eq!(summary(&mut b, 2)[4..], [2, 1, 1]);
+    }
+
+    /// S2: a round aborted after the chunk joined is its last one: its plan is what counts.
+    #[test]
+    fn an_aborted_round_after_a_join_is_the_chunks_last_plan() {
+        use ResyncPlan::{Dirty, Whole};
+        let mut o = ResyncObserver::new(1);
+        for (plan, joined, last) in [
+            (Whole, false, None),
+            (Dirty, true, Some(Dirty)),
+            (Whole, false, Some(Whole)),
+        ] {
+            o.rounds[0] = Some(ResyncRound {
+                plan,
+                ..ResyncRound::with(RoundCounts::default(), None)
+            });
+            o.close(0, 0, joined);
+            assert_eq!(o.members[&0].joined.get(&0).copied(), last);
+        }
+        assert_eq!(o.members[&0].aborted, 2);
     }
 
     /// S3: a move's destination is a member like any other. Its source, out of the ISR, is no
