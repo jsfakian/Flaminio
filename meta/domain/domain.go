@@ -646,6 +646,15 @@ func Place(nodes []NodeLoad, room map[string]uint64, n int, replicas int, prefer
 	if !slices.ContainsFunc(nodes, func(x NodeLoad) bool { return x.ID == prefer }) || room[prefer] < uint64(n) {
 		prefer = ""
 	}
+	out, err := placeChunks(nodes, room, n, replicas, prefer, level, false)
+	if errors.Is(err, ErrCapacity) {
+		// By load, the nodes that others need as partners may fill first. By room, whatever fits is found.
+		return placeChunks(nodes, room, n, replicas, prefer, level, true)
+	}
+	return out, err
+}
+
+func placeChunks(nodes []NodeLoad, room map[string]uint64, n, replicas int, prefer string, level FailureDomain, byRoom bool) ([][]string, error) {
 	byID := map[string]int{}
 	for i, x := range nodes {
 		byID[x.ID] = i
@@ -657,7 +666,7 @@ func Place(nodes []NodeLoad, room map[string]uint64, n int, replicas int, prefer
 	}
 	out := make([][]string, 0, n)
 	for range n {
-		p, err := placeChunk(load, left, replicas, prefer, level)
+		p, err := placeChunk(load, left, replicas, prefer, level, byRoom)
 		if err != nil {
 			return nil, err
 		}
@@ -679,8 +688,16 @@ func Unlimited(nodes []NodeLoad) map[string]uint64 {
 	return room
 }
 
-// placeChunk chooses replicas distinct nodes with room left whose domains at level do not collide.
-func placeChunk(nodes []NodeLoad, left map[string]uint64, replicas int, prefer string, level FailureDomain) ([]string, error) {
+// placeChunk chooses replicas distinct nodes with room left whose domains at level do not collide: the
+// least loaded, or byRoom those of the domains with the most room left.
+func placeChunk(nodes []NodeLoad, left map[string]uint64, replicas int, prefer string, level FailureDomain, byRoom bool) ([]string, error) {
+	domainLeft := map[string]uint64{}
+	if byRoom {
+		for _, x := range nodes {
+			d := x.domainKey(level)
+			domainLeft[d] += min(left[x.ID], math.MaxUint32) // the sum cannot overflow
+		}
+	}
 	order := make([]int, len(nodes))
 	for i := range order {
 		order[i] = i
@@ -689,6 +706,9 @@ func placeChunk(nodes []NodeLoad, left map[string]uint64, replicas int, prefer s
 		i, j := order[a], order[b]
 		if (nodes[i].ID == prefer) != (nodes[j].ID == prefer) {
 			return nodes[i].ID == prefer
+		}
+		if di, dj := domainLeft[nodes[i].domainKey(level)], domainLeft[nodes[j].domainKey(level)]; di != dj {
+			return di > dj
 		}
 		if nodes[i].Replicas != nodes[j].Replicas {
 			return nodes[i].Replicas < nodes[j].Replicas

@@ -209,3 +209,7 @@ store UUID and generation; the drain takes a refused destination out of its cand
 
 **Unchanged:** the watermarks, the room rule, the one rule for initialization and releases, the CLI and its exit codes, the
 errors' texts, the upgrade order. Growth stays #70's.
+
+**For the tenancy plan (#90):** a create's admission compares seven records and a ledger for each node, one of the seven the
+claim's absence, which `docs/issues/90/budgets.md` does not count. Its four more compares would make 121 at 110 nodes, above 120: with tenancy
+the limit is 109 nodes, or one compare less.

@@ -637,6 +637,86 @@ func TestInterleavedAdmissions(t *testing.T) {
 	}
 }
 
+// A charge that lands between an operation's read of a ledger and its commit is neither lost nor hidden.
+func TestLedgerChangesUnderAnOperation(t *testing.T) {
+	ctx := context.Background()
+	for _, x := range []struct {
+		name, node string
+		prepare    func(t *testing.T, s *Service) (run func() error)
+		want       string
+	}{
+		{"move", "c", func(t *testing.T, s *Service) func() error {
+			return func() error {
+				r, err := moveChunk(ctx, s, "v", 0, "b", "c")
+				if err == nil && !r.Applied {
+					err = errors.New(r.Reason)
+				}
+				return err
+			}
+		}, "2/2"},
+		{"replacement", "b", func(t *testing.T, s *Service) func() error {
+			loseStore(t, s)
+			r := requestReplacement(t, s)
+			return func() error {
+				got, err := s.ReplaceReplicaStore(ctx, r)
+				if err == nil && !got.Applied {
+					err = errors.New(got.Reason)
+				}
+				return err
+			}
+		}, "3/3"},
+		{"release", "b", func(t *testing.T, s *Service) func() error {
+			carryOut(t, s, "v", "b", "c")
+			v := releaseList(t, s, "b", "").Volumes[0]
+			return func() error { return confirmRelease(s, "b", v) }
+		}, "1/1"},
+		{"deletion", "b", func(t *testing.T, s *Service) func() error {
+			if _, err := s.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+				t.Fatal(err)
+			}
+			return func() error { confirmListed(t, s, "b", "v"); return nil }
+		}, "1/1"},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+				s := releaseFixture(t, store)
+				run := x.prepare(t, s)
+				store.key = capacityKey(x.node)
+				raced := false
+				hook := func() {
+					raced = true
+					e, _, _ := store.KV.Get(ctx, capacityKey(x.node))
+					l, err := domain.DecodeLedger(e.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					l.Bytes, l.Slots = l.Bytes+mib, l.Slots+1
+					b, err := domain.EncodeLedger(l)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeTestOps(t, store.KV, kv.Op{Key: e.Key, Value: b})
+				}
+				store.hook.Store(&hook)
+				err := run()
+				store.hook.Store(nil)
+				if !raced {
+					t.Fatal("nothing raced")
+				}
+				if err != nil { // it may leave the retry to its caller
+					if code(err) != codes.Aborted {
+						t.Fatal(err)
+					}
+					if err := run(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantLedgers(t, s, "both charges", x.node+" "+x.want)
+			})
+		})
+	}
+}
+
 // A ledger that moves does not make a create plan its chunks again, and one that never stops ends it.
 func TestCreateContention(t *testing.T) {
 	inner := kv.NewMem(nil)
@@ -669,7 +749,7 @@ func TestCreateContention(t *testing.T) {
 	wantLedgers(t, s, "after both", "a 40/40")
 }
 
-// No order of creates, moves and deletions promises more than there is, or loses a byte.
+// No order of creates and deletions promises more than there is, or loses a byte.
 func TestConcurrentLedgers(t *testing.T) {
 	stores(t, func(t *testing.T, s *Service) {
 		ctx := context.Background()

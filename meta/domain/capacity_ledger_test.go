@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -193,6 +194,12 @@ func TestPlaceRoom(t *testing.T) {
 	if _, err := Place(flat[:1], nil, 1, 2, "", DomainNode, PolicyStrict); !errors.Is(err, ErrPlacement) {
 		t.Error("too few nodes:", err)
 	}
+	// New, empty nodes with little room beside a loaded one with much: it takes a copy of every chunk.
+	mixed := []NodeLoad{{ID: "a", Replicas: 100}, {ID: "b"}, {ID: "c"}}
+	p, err = Place(mixed, map[string]uint64{"a": 10, "b": 5, "c": 5}, 10, 2, "", DomainNode, PolicyStrict)
+	if got := count(p); err != nil || got["a"] != 10 || got["b"] != 5 || got["c"] != 5 {
+		t.Errorf("%v, %v", p, err)
+	}
 	// Preferred only with room for every chunk.
 	for chunks, want := range map[int]uint64{3: 3, 4: 2} {
 		p, err := Place(flat, map[string]uint64{"a": 9, "b": 3, "c": 9}, chunks, 1, "b", DomainNode, PolicyStrict)
@@ -218,6 +225,43 @@ func TestUnpricedRows(t *testing.T) {
 		r := TombstoneRefRow{Bytes: bytes, Slots: 4}
 		if r.Unpriced() != want || (r.Charge() == Charge{}) != want && bytes > 0 {
 			t.Errorf("%d bytes: unpriced %t, %+v", bytes, r.Unpriced(), r.Charge())
+		}
+	}
+}
+
+// Place finds a placement whenever there is one: each domain takes a chunk once, so n chunks fit if the
+// domains' rooms, each counted up to n, add up to n times the replicas.
+func TestPlaceFindsWhatFits(t *testing.T) {
+	r := rand.New(rand.NewPCG(72, 1))
+	for range 20_000 {
+		var nodes []NodeLoad
+		room, zones := map[string]uint64{}, map[string]uint64{}
+		for i := range 2 + r.IntN(5) {
+			x := NodeLoad{ID: string(rune('a' + i)), Zone: string(rune('1' + r.IntN(4))), Replicas: r.IntN(9)}
+			nodes = append(nodes, x)
+			room[x.ID] = r.Uint64N(6)
+			zones[x.Zone] += room[x.ID]
+		}
+		n, replicas := 1+r.IntN(6), 1+r.IntN(3)
+		if len(zones) < replicas {
+			continue
+		}
+		var sum uint64
+		for _, z := range zones {
+			sum += min(z, uint64(n))
+		}
+		fits := sum >= uint64(n*replicas)
+		p, err := Place(nodes, room, n, replicas, []string{"", "a"}[r.IntN(2)], DomainZone, PolicyStrict)
+		if fits != (err == nil) || !fits && !errors.Is(err, ErrCapacity) {
+			t.Fatalf("%d chunks, %d replicas, %+v, room %v: fits %t, %v %v", n, replicas, nodes, room, fits, p, err)
+		}
+		for _, chunk := range p {
+			for _, id := range chunk {
+				if room[id] == 0 {
+					t.Fatalf("%s is overfull: %v", id, p)
+				}
+				room[id]--
+			}
 		}
 	}
 }

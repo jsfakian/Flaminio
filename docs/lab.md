@@ -348,6 +348,8 @@ flaminio-meta enroll-store status --operation UUID
 is a JSON list of up to 16 `{"item": …, "evidenceDigest": …, "knownOriginal": true, "refs": …}`, in
 inventory order; it may take only the first of them, so continue after the printed
 `status.enrollCursor` items, with a new `--batch`.
+After `activate`, run `flaminio-meta capacity-init`: nodes registered earlier have no [capacity ledger](#capacity-72), and
+without one nothing is placed on them.
 `item` and `correct` inspect or repair a converted inventory row. `--active-profiles` defaults
 to `0` (ordinary). Profiles `1`, `2` and `4` refuse. A proven first-epoch-0 volume needs
 profile `3` and its enrolled legacy incarnation. An empty new cluster still inventories and

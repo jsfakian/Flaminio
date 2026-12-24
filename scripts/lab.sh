@@ -565,7 +565,7 @@ capacity_init() {
     meta_retry capacity-init || rc=$?
     ((rc != 255)) || lost "$VM_A"
     if ((rc == 1)) && [[ $META_ERR == *"identity mode is not active"* ]]; then
-        log "capacity ledgers: none yet, the identity mode is not ACTIVE. Once it is, nodes get theirs when they register"
+        log "capacity ledgers: none yet, the identity mode is not ACTIVE. If nodes are registered already, run make meta-up again once it is"
         return 0
     fi
     ((rc == 0 || rc == 2)) || meta_failed capacity-init "$META_ERR"
