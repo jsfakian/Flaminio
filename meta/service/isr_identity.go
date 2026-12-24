@@ -209,10 +209,6 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 		if err != nil {
 			return nil, errStatus(err)
 		}
-		sourceCmps, err := guard.moveSource(ctx, from.Node)
-		if err != nil {
-			return nil, errStatus(err)
-		}
 		life, _, lifeOK, err := s.readLifetime(ctx, to.Node)
 		if err != nil {
 			return nil, errStatus(err)
@@ -312,7 +308,7 @@ func (s *Service) moveIdentityReplica(ctx context.Context, r *metav1.MoveReplica
 				{Key: volumeKey(h.ID), Rev: hrev},
 				{Key: replicaGateKey(h.ID), Rev: grev},
 				{Key: identityModeKey(), Rev: modeRev},
-			}, append(nodeCmps, sourceCmps...)...),
+			}, nodeCmps...),
 			[]kv.Op{{Key: e.Key, Value: b}, gop, ledgerOp},
 		)
 		if err != nil {

@@ -333,16 +333,16 @@ func (s *Service) nodes(ctx context.Context) ([]*metav1.Node, error) {
 		if !found {
 			st = stateOf(kv.Entry{}, false)
 		}
-		if isWitness(rec.Labels) {
-			// It has no state, but maybe a record from before its label: with the revision, an action on it
-			// is refused for what the node is.
-			node.StateRevision = uint64(st.rev)
-		} else {
-			st.fill(node)
-		}
 		life, _, ok, err := s.readLifetime(ctx, id)
 		if err != nil {
 			return nil, err
+		}
+		if hasState(rec.Labels, ok) {
+			st.fill(node)
+		} else {
+			// With the revision of a record from before its label, an action on it is refused for what the
+			// node is.
+			node.StateRevision = uint64(st.rev)
 		}
 		report, reported := reportOf(value, life)
 		node.Capacity = capacityPB(ledgers[id], report, reported)

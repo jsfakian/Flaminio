@@ -16,15 +16,11 @@ import (
 	"github.com/flaminio/flaminio/meta/kv"
 )
 
-// txnGuard makes a request depend on something of its caller's: its transactions compare cmps too.
-// A nil one adds nothing.
+// txnGuard makes a request depend on something of its caller's. A nil one adds nothing.
 type txnGuard struct {
-	cmps []kv.Cmp
-	// source is asked in each attempt of a move, and returns what more its transaction compares.
-	source func(ctx context.Context, node string) (kv.Cmp, error)
-	// before is asked just before each transaction, refused after one that did not apply. An error
-	// ends the request.
-	before  func() error
+	// before is asked just before each transaction, and returns what more it compares; refused, after
+	// one that did not apply. An error ends the request.
+	before  func(context.Context) ([]kv.Cmp, error)
 	refused func(context.Context) error
 }
 
@@ -32,22 +28,15 @@ func (g *txnGuard) txnRev(ctx context.Context, store kv.KV, cmps []kv.Cmp, ops [
 	if g == nil {
 		return store.TxnRev(ctx, cmps, ops)
 	}
-	if err := g.before(); err != nil {
+	more, err := g.before(ctx)
+	if err != nil {
 		return 0, false, err
 	}
-	rev, ok, err := store.TxnRev(ctx, append(cmps, g.cmps...), ops)
+	rev, ok, err := store.TxnRev(ctx, append(cmps, more...), ops)
 	if err == nil && !ok {
 		err = g.refused(ctx)
 	}
 	return rev, ok, err
-}
-
-func (g *txnGuard) moveSource(ctx context.Context, node string) ([]kv.Cmp, error) {
-	if g == nil {
-		return nil, nil
-	}
-	c, err := g.source(ctx, node)
-	return []kv.Cmp{c}, err
 }
 
 // rebuildPort is the service as the rebuild calls it, in the process, for one ownership.
@@ -125,18 +114,29 @@ func (p *rebuildPort) ended() error {
 	return p.stale
 }
 
-func (p *rebuildPort) guard() *txnGuard {
+// guard makes a request depend on the ownership, on the policy, and on one of nodes being failed.
+func (p *rebuildPort) guard(nodes ...string) *txnGuard {
 	return &txnGuard{
-		cmps: []kv.Cmp{{Key: rebuildObserverKey, Rev: p.w.rev}, {Key: rebuildPolicyKey, Rev: p.policyRev}},
-		source: func(ctx context.Context, node string) (kv.Cmp, error) {
-			st, err := p.o.s.readNodeState(ctx, node)
-			if err == nil && st.State != domain.NodeFailed {
-				p.stale = fmt.Errorf("%w: node %q is not failed any more", rebuild.ErrStale, node)
-				err = p.stale
+		before: func(ctx context.Context) ([]kv.Cmp, error) {
+			if err := p.ended(); err != nil {
+				return nil, err
 			}
-			return kv.Cmp{Key: nodeStateKey(node), Rev: st.rev}, err
+			for _, node := range nodes {
+				st, err := p.o.s.readNodeState(ctx, node)
+				if err != nil {
+					return nil, err
+				}
+				if st.State == domain.NodeFailed {
+					return []kv.Cmp{
+						{Key: rebuildObserverKey, Rev: p.w.rev},
+						{Key: rebuildPolicyKey, Rev: p.policyRev},
+						{Key: nodeStateKey(node), Rev: st.rev},
+					}, nil
+				}
+			}
+			p.stale = fmt.Errorf("%w: none of the nodes %q is failed any more", rebuild.ErrStale, nodes)
+			return nil, p.stale
 		},
-		before: p.ended,
 		refused: func(ctx context.Context) error {
 			if !p.o.stillOwner(ctx, p.w) {
 				return p.ended()
@@ -179,12 +179,12 @@ func (p *rebuildPort) GetVolume(ctx context.Context, q *metav1.GetVolumeRequest,
 
 func (p *rebuildPort) MoveReplica(ctx context.Context, q *metav1.MoveReplicaRequest, _ ...grpc.CallOption) (*metav1.MoveReplicaResponse, error) {
 	return ownedCall(ctx, p, func(ctx context.Context, q *metav1.MoveReplicaRequest) (*metav1.MoveReplicaResponse, error) {
-		return p.o.s.moveIdentityReplica(ctx, q, p.guard())
+		return p.o.s.moveIdentityReplica(ctx, q, p.guard(q.GetFromRef().GetNode()))
 	}, q)
 }
 
 func (p *rebuildPort) AttachMaintenance(ctx context.Context, q *metav1.AttachMaintenanceRequest, _ ...grpc.CallOption) (*metav1.AttachMaintenanceResponse, error) {
 	return ownedCall(ctx, p, func(ctx context.Context, q *metav1.AttachMaintenanceRequest) (*metav1.AttachMaintenanceResponse, error) {
-		return p.o.s.attachMaintenance(ctx, q, p.guard())
+		return p.o.s.attachMaintenance(ctx, q, p.guard(rebuild.LostNodes(ctx)...))
 	}, q)
 }

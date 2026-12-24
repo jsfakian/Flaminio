@@ -330,3 +330,13 @@ Reviewers: code-reviewer (metadata service, store, clock), code-reviewer (rebuil
 - **R1-B3, Low:** no back-off when the pick after a refusal is a releasing node. Fixed.
 - **R1-B4, Low:** two new refusals without an injected bug. Three added.
 - **R1-B5, R1-B6, Nits:** a sentence on volumes being created; the check's measurement starts earlier. Fixed.
+
+### Review round 2 — 2397ab8f
+
+Reviewers: code-reviewer, security-reviewer, on the fixes of round 1 (b5f349fc..2397ab8f). All of round 1 is fixed.
+
+- **R2-S1, Low:** a node labelled a witness before the identity mode was ACTIVE never gets a state. Fixed: a node with a store has one.
+- **R2-S2, Low:** a policy change whose commit is not confirmed is not logged. Fixed.
+- **R2-C1, Low:** every attach lists all nodes first. Fixed: it reads and compares the state of the volume's failed nodes only, which
+  also closes the window left by round 1.
+- **R2-C2, R2-C3, Nits:** two comments. Fixed.

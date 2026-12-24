@@ -1,8 +1,11 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -222,7 +225,7 @@ func TestRebuildRequestsNeedTheOwnership(t *testing.T) {
 					var err error
 					if attach {
 						var r *metav1.AttachMaintenanceResponse
-						r, err = p.AttachMaintenance(ctx, &metav1.AttachMaintenanceRequest{Volume: "v", Node: "a"})
+						r, err = p.AttachMaintenance(rebuild.WithLostNodes(ctx, []string{"b"}), &metav1.AttachMaintenanceRequest{Volume: "v", Node: "a"})
 						applied = r.GetApplied()
 					} else {
 						ch := before.Chunks[0]
@@ -304,20 +307,23 @@ func TestRebuildStopsWithinAStep(t *testing.T) {
 	state := func(t *testing.T, l *observerLab) { // the record alone, which no other compare sees
 		writeTestOps(t, l.store, kv.Op{Key: nodeStateKey("b"), Delete: true})
 	}
+	attach := volumeKey("v") // no move writes the header
 	for _, x := range []struct {
 		name   string
 		chunks uint64
-		under  bool // the change comes under the first move's transaction, else right after it
+		under  string // the change comes under the first transaction on such a key, else after the first move
 		change func(*testing.T, *observerLab)
 		moves  int
 	}{
-		{"the policy off after the first move", 20, false, off, 1},
-		{"admitted after the first move", 20, false, admit, 1},
-		{"the policy off after the only move", 1, false, off, 1},
-		{"admitted after the only move", 1, false, admit, 1},
-		{"the policy off under the first move", 20, true, off, 0},
-		{"admitted under the first move", 20, true, admit, 0},
-		{"the state alone under the first move", 20, true, state, 0},
+		{"the policy off after the first move", 20, "", off, 1},
+		{"admitted after the first move", 20, "", admit, 1},
+		{"the policy off after the only move", 1, "", off, 1},
+		{"admitted after the only move", 1, "", admit, 1},
+		{"the policy off under the first move", 20, chunksPrefix, off, 0},
+		{"admitted under the first move", 20, chunksPrefix, admit, 0},
+		{"the state alone under the first move", 20, chunksPrefix, state, 0},
+		{"the policy off under the attach", 1, attach, off, 1},
+		{"admitted under the attach", 1, attach, admit, 1},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			rebuildBackends(t, func(t *testing.T, l *observerLab) {
@@ -332,11 +338,11 @@ func TestRebuildStopsWithinAStep(t *testing.T) {
 				o.tick(context.Background())
 				changed := false
 				k.txn = func(ops []kv.Op, call func() (int64, bool, error)) (int64, bool, error) {
-					if changed || !strings.HasPrefix(ops[0].Key, chunksPrefix) {
+					if changed || !slices.ContainsFunc(ops, func(op kv.Op) bool { return strings.HasPrefix(op.Key, cmp.Or(x.under, chunksPrefix)) }) {
 						return call()
 					}
 					changed = true
-					if x.under {
+					if x.under != "" {
 						x.change(t, l)
 						return call()
 					}
@@ -376,5 +382,94 @@ func TestRebuildStopsWithinAStep(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// S12: one of the volume's nodes still failed is enough for its attach, which compares that one.
+func TestRebuildAttachWhileANodeIsFailed(t *testing.T) {
+	for _, admitted := range []string{"b", "c"} {
+		rebuildBackends(t, func(t *testing.T, l *observerLab) {
+			addNodes(t, l.s, "c")
+			if _, err := create(l.s, "v", 1, 3, 1); err != nil {
+				t.Fatal(err)
+			}
+			addNodes(t, l.s, "d")
+			setStateNow(t, l.s, "b", actFail)
+			setStateNow(t, l.s, "c", actFail)
+			l.policy(600, true)
+			o, k := l.rebuilder("one")
+			o.tick(context.Background())
+			k.txn = func(ops []kv.Op, call func() (int64, bool, error)) (int64, bool, error) {
+				if slices.ContainsFunc(ops, func(op kv.Op) bool { return op.Key == volumeKey("v") }) {
+					k.txn = nil
+					setStateNow(t, l.s, admitted, actAdmit)
+				}
+				return call()
+			}
+			o.passed()
+			if v := l.volume(); k.txn != nil || !v.Maintenance || v.Chunks[0].MovingFromRef.GetNode() != "b" {
+				t.Fatalf("%s admitted: %v", admitted, v)
+			}
+		})
+	}
+}
+
+// countKV counts the reads.
+type countKV struct {
+	kv.KV
+	reads int
+}
+
+func (k *countKV) Get(ctx context.Context, key string) (kv.Entry, bool, error) {
+	k.reads++
+	return k.KV.Get(ctx, key)
+}
+
+func (k *countKV) GetBounded(ctx context.Context, key string, maxBytes int) (kv.Entry, bool, error) {
+	k.reads++
+	return k.KV.GetBounded(ctx, key, maxBytes)
+}
+
+func (k *countKV) List(ctx context.Context, prefix string) ([]kv.Entry, error) {
+	k.reads++
+	return k.KV.List(ctx, prefix)
+}
+
+func (k *countKV) ReadSet(ctx context.Context, keys []string) ([]kv.ReadResult, error) {
+	k.reads++
+	return k.KV.ReadSet(ctx, keys)
+}
+
+// The reads that each further volume costs a pass do not depend on the number of nodes.
+func TestRebuildReadsPerVolume(t *testing.T) {
+	reads := func(nodes, volumes int) int {
+		l := newObserverLab(t, "a", "b")
+		for i := range volumes {
+			if _, err := create(l.s, fmt.Sprintf("v%02d", i), 1, 2, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range nodes {
+			addNodes(t, l.s, fmt.Sprintf("n%02d", i))
+		}
+		setStateNow(t, l.s, "b", actFail)
+		l.policy(600, true)
+		k := &countKV{KV: l.store}
+		o := newObserver(New(k, Options{}), "one")
+		o.now, o.step = func() time.Duration { return l.at }, o.rebuildStep
+		o.tick(context.Background())
+		k.reads = 0
+		o.passed()
+		for i := range volumes {
+			r, err := l.s.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: fmt.Sprintf("v%02d", i)})
+			if err != nil || !r.Volume.Maintenance {
+				t.Fatalf("not attached: %v %v", r, err)
+			}
+		}
+		return k.reads
+	}
+	few, many := reads(2, 12)-reads(2, 2), reads(40, 12)-reads(40, 2)
+	if few != many {
+		t.Fatalf("10 more volumes cost %d reads with 4 nodes, %d with 42", few, many)
 	}
 }

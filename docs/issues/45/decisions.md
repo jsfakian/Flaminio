@@ -628,8 +628,7 @@ mark, compared through the placement gate; a node's store UUID and generation.
     on a key that exists could also renew this instance's own old lease and keep its lost ownership alive.
 16. **A reason is required** for Fail, Admit and Forget through `SetNodeState`: an empty one is refused.
 17. **A witness cannot be forgotten any more,** since it has no state and so is never Failed. It holds no replica, release or fence, so
-    nothing waits for it. One that has the mark already can be forgotten again. A data node that is given the witness label while it
-    has replicas cannot be failed or forgotten either: nothing refuses such a label, and it is an operator's error.
+    nothing waits for it. One that has the mark already can be forgotten again. What a witness is: item 25.
 18. **Reasons beyond S15's six.** A refusal that concerns the volume (`replica gate missing`), or a failure domain the rebuild does not
     know, is reported as `no_destination` with its message. A volume whose records cannot be given is listed in
     `unavailable_volumes`, the pass goes on, and no node counts as re-protected meanwhile. `rebuild-status` reads the records
@@ -650,11 +649,11 @@ mark, compared through the placement gate; a node's store UUID and generation.
     tests show that the data plane works against a service that sends them.
 25. **The witness label (review, S1).** A node's own certificate can write any label, so a node could leave the states by calling itself a
     witness, and nothing removes a label. So the label is refused, for every caller, on a node that has a store or a state
-    record. This replaces the last sentence of item 17.
+    record. And the label counts for the states only on a node without a store, so that a node labelled before the identity mode
+    was ACTIVE has states like any data node (round 2, S1). Placement leaves out every labelled node, as before.
 26. **Each request of the rebuild compares the policy too,** at the revision the pass read, and a move compares its source's state, which must be
     Failed (review, S2). So turning the policy off, or admitting the node, stops a step that is running.
-    Either ends the running step. What remains: an admit just before the commit of a maintenance attach. The attach then stands, and
-    ends as any other does.
+    Either ends the running step. A maintenance attach compares the state of one of the volume's failed nodes (round 2, C1).
 27. **A node admitted while it is not alive** waits from the owner's total at the first sight of the record, or from the record's
     origin if that is larger (review, A1). After a takeover right after the admit, the credit of one pass may count too much.
 28. **The step has a goroutine of its own,** one per ownership, so that a long one holds up neither the observation nor the clock (review, A4).

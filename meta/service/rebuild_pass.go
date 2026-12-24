@@ -55,7 +55,9 @@ func (o *observer) dataNodes(ctx context.Context) ([]listedNode, error) {
 			o.complain("node "+id, fmt.Errorf("its record cannot be read: %w", err))
 			continue
 		}
-		if isWitness(rec.Labels) {
+		if state, err := o.s.nodeHasState(ctx, id, rec.Labels); err != nil {
+			return nil, err
+		} else if !state {
 			continue
 		}
 		st, ok := stored[id]

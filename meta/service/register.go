@@ -236,7 +236,7 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 	actor, _, _ := callerFields(ctx)
 	next, changed := st.Heartbeat(time.Now().UnixMilli(), actor)
 	var rec nodeRecord
-	if json.Unmarshal(ne.Value, &rec) == nil && isWitness(rec.Labels) {
+	if json.Unmarshal(ne.Value, &rec) == nil && !hasState(rec.Labels, lifeOK) {
 		changed = false // it has no state
 	}
 	if changed {

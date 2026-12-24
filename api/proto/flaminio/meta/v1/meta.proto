@@ -197,7 +197,9 @@ message Node {
   // New volumes are not placed on a draining node.
   bool draining = 5;
   // Where the node's replicas should be, never which data is good (docs/issues/45). The state
-  // fields are the service's: ignored in a RegisterNode request. Unspecified for a witness.
+  // fields are the service's: ignored in a RegisterNode request. A witness, a node with the label
+  // flaminio.io/witness and no store, has no state: they are unset, but for state_revision if there
+  // is a record all the same.
   NodeState state = 6;
   // When the node entered the state, by the service's clock. 0: no state recorded.
   int64 state_since_unix_ms = 7;

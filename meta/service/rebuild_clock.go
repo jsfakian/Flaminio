@@ -64,7 +64,8 @@ type observer struct {
 	instance string
 	// now is the monotonic clock.
 	now func() time.Duration
-	// step runs the rebuild for the ownership w, after a pass that read the policy at policyRev, and on.
+	// step runs the rebuild for the ownership w, after a pass that found the policy on, at
+	// revision policyRev.
 	// ctx ends with the ownership.
 	step func(ctx context.Context, w *ownership, policyRev int64) error
 	// steps is the running steps: one, and those of former ownerships that have yet to end.

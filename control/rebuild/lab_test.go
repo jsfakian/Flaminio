@@ -38,6 +38,8 @@ type lab struct {
 	// Every call, and the requests among them ("v/0 b>d", "v @a").
 	calls int
 	asks  []string
+	// By volume, the lost nodes that its attaches named.
+	lost map[string][]string
 	// Runs before a request, and may answer it with an error; after: once it was made.
 	before, after func(req any) error
 }
@@ -46,7 +48,7 @@ func pass(any) error { return nil }
 
 func newLab(t *testing.T, nodes ...string) *lab {
 	t.Helper()
-	l := &lab{t: t, store: kv.NewMem(nil), now: time.Unix(1000, 0), owner: "one", before: pass, after: pass}
+	l := &lab{t: t, store: kv.NewMem(nil), now: time.Unix(1000, 0), owner: "one", before: pass, after: pass, lost: map[string][]string{}}
 	mode, err := domain.EncodeIdentityMode(domain.IdentityMode{Schema: domain.ModeSchema, Mode: domain.ModeActive, Generation: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +114,7 @@ func (p *port) MoveReplica(ctx context.Context, q *metav1.MoveReplicaRequest, _ 
 
 func (p *port) AttachMaintenance(ctx context.Context, q *metav1.AttachMaintenanceRequest, _ ...grpc.CallOption) (*metav1.AttachMaintenanceResponse, error) {
 	p.l.asks = append(p.l.asks, q.GetVolume()+" @"+q.GetNode())
+	p.l.lost[q.GetVolume()] = rebuild.LostNodes(ctx)
 	return call(p, ctx, p.l.svc.AttachMaintenance, q)
 }
 

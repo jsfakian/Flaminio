@@ -45,6 +45,20 @@ type Port interface {
 	AttachMaintenance(context.Context, *metav1.AttachMaintenanceRequest, ...grpc.CallOption) (*metav1.AttachMaintenanceResponse, error)
 }
 
+type lostNodesKey struct{}
+
+// WithLostNodes is the context of an AttachMaintenance for a volume that lost replicas on nodes.
+func WithLostNodes(ctx context.Context, nodes []string) context.Context {
+	return context.WithValue(ctx, lostNodesKey{}, nodes)
+}
+
+// LostNodes is, in the context of an AttachMaintenance, the nodes with the volume's lost replicas. A
+// Port that finds none of them failed any more answers ErrStale.
+func LostNodes(ctx context.Context) []string {
+	nodes, _ := ctx.Value(lostNodesKey{}).([]string)
+	return nodes
+}
+
 // ErrOwnershipLost is a Port's answer once this instance no longer owns the rebuild.
 var ErrOwnershipLost = errors.New("the ownership of the rebuild was lost")
 
@@ -238,11 +252,7 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 	w.Count(left, now)
 	v.target = p.plan(w, v, now, r.Stall)
 	if v.target.State == relocate.Due {
-		// The last use of what the step read may be long after its moves.
-		if err := p.stillLost(ctx, g, v); err != nil {
-			return err
-		}
-		v.target, err = w.Ask(ctx, g, v.GetId(), v.target.Node, now)
+		v.target, err = w.Ask(WithLostNodes(ctx, p.lostOn(v)), g, v.GetId(), v.target.Node, now)
 		switch {
 		case unreadable(err):
 			p.setUnavailable(v)
@@ -251,22 +261,6 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 		}
 	}
 	return nil
-}
-
-// stillLost returns ErrStale if every node on which the volume lost replicas was admitted since the
-// step read it.
-func (p *pass) stillLost(ctx context.Context, g *guard, v *volume) error {
-	nodes, err := g.ListNodes(ctx, &metav1.ListNodesRequest{})
-	if err != nil {
-		return fmt.Errorf("list nodes: %w", err)
-	}
-	for _, n := range nodes.GetNodes() {
-		if n.GetState() == metav1.NodeState_NODE_STATE_FAILED && slices.Contains(p.failed, n.GetId()) &&
-			slices.ContainsFunc(v.GetChunks(), func(ch *metav1.ChunkMeta) bool { return relocate.ReplicaOn(ch, n.GetId()) != nil }) {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: volume %s has no replica on a failed node any more", ErrStale, v.GetId())
 }
 
 func (r *Rebuilder) logBlocked(p *pass) {
@@ -491,6 +485,17 @@ func (p *pass) count(v *volume) int {
 		}
 	}
 	return n
+}
+
+// lostOn is the failed nodes that hold a replica of the volume.
+func (p *pass) lostOn(v *volume) []string {
+	var out []string
+	for _, node := range p.failed {
+		if slices.ContainsFunc(v.GetChunks(), func(ch *metav1.ChunkMeta) bool { return relocate.ReplicaOn(ch, node) != nil }) {
+			out = append(out, node)
+		}
+	}
+	return out
 }
 
 // askable reports whether a move of the lost replica may be asked, under the volume's failure

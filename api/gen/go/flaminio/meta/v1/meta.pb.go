@@ -553,7 +553,9 @@ type Node struct {
 	// New volumes are not placed on a draining node.
 	Draining bool `protobuf:"varint,5,opt,name=draining,proto3" json:"draining,omitempty"`
 	// Where the node's replicas should be, never which data is good (docs/issues/45). The state
-	// fields are the service's: ignored in a RegisterNode request. Unspecified for a witness.
+	// fields are the service's: ignored in a RegisterNode request. A witness, a node with the label
+	// flaminio.io/witness and no store, has no state: they are unset, but for state_revision if there
+	// is a record all the same.
 	State NodeState `protobuf:"varint,6,opt,name=state,proto3,enum=flaminio.meta.v1.NodeState" json:"state,omitempty"`
 	// When the node entered the state, by the service's clock. 0: no state recorded.
 	StateSinceUnixMs int64  `protobuf:"varint,7,opt,name=state_since_unix_ms,json=stateSinceUnixMs,proto3" json:"state_since_unix_ms,omitempty"`

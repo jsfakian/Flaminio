@@ -737,7 +737,7 @@ Every data node has a state. `flaminio-meta nodes` shows it, with since when, wh
 | missing | its heartbeat lapsed (10 s) | active at its next heartbeat; failed after the wait, if the policy is on |
 | failed | missing for longer than the wait, or declared by an administrator; it takes no new replica | only when an administrator admits it, even if it is back |
 
-Witnesses have none. A witness is registered with its label, without a store, before its first heartbeat: the
+Witnesses have none: nodes with the label and without a store. A witness is registered with its label, without a store, before its first heartbeat: the
 label is refused on a node that has a store or a state. A state says where replicas should be, never which data is good: a failed node that
 runs still serves the replicas it has ([protocol](replication-protocol.md#moves-off-a-failed-node) §7).
 While the policy is on, the metadata service requests a move of each replica off every failed node, and a
@@ -754,7 +754,8 @@ metactl forget NODE REASON                # a failed node gone for good: see "A 
 
 `metactl` stands for `flaminio-meta` with the administrator's connection flags. The reason is one
 argument of printable text, at most 256 bytes, and may not be empty. Every identity can read it. A command that is refused because the state or the policy changed
-meanwhile did nothing: look again, then repeat it.
+meanwhile did nothing: look again, then repeat it. After any other error, look first whether it took
+effect. For `rebuild-policy` and `forget` the service then logs who asked for what.
 
 - **Turn the policy on only once every metadata instance is new** (`rebuild-policy … on`). An older one
   knows no states, and may place replicas on a failed node. Nothing checks this.

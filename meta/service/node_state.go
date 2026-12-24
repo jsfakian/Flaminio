@@ -33,6 +33,21 @@ func isWitness(labels map[string]string) bool {
 	return ok
 }
 
+// hasState reports whether a node has a state: all but a witness, which is labelled one and has no
+// store. The label alone does not do: one put on a data node before the store identity was activated
+// is still there.
+func hasState(labels map[string]string, store bool) bool { return store || !isWitness(labels) }
+
+// nodeHasState reads whether a labelled node has a store. No compare is needed for one that has: the
+// record of a store is never removed.
+func (s *Service) nodeHasState(ctx context.Context, node string, labels map[string]string) (bool, error) {
+	if !isWitness(labels) {
+		return true, nil
+	}
+	_, store, err := s.kv.Get(ctx, storeLifetimeKey(node))
+	return hasState(labels, store), err
+}
+
 // storedState is a node's state as read, with its record's revision, 0 without one. If the record
 // cannot be read, err says why and the state is none: no transition but Fail applies to it.
 type storedState struct {
@@ -152,7 +167,7 @@ func (s *Service) changeNodeState(ctx context.Context, node string, decide trans
 	if err != nil {
 		return fail(err)
 	}
-	if err := checkDataNode(node, ne, ok); err != nil {
+	if err := s.checkDataNode(ctx, node, ne, ok); err != nil {
 		return fail(err)
 	}
 	forgotten, markRev, err := s.readForgotten(ctx)
@@ -201,7 +216,7 @@ func (s *Service) changeNodeState(ctx context.Context, node string, decide trans
 }
 
 // checkDataNode refuses a node that is not registered, and a witness, which has no state.
-func checkDataNode(node string, e kv.Entry, ok bool) error {
+func (s *Service) checkDataNode(ctx context.Context, node string, e kv.Entry, ok bool) error {
 	if !ok {
 		return fmt.Errorf("%w: node %q is not registered", domain.ErrNotFound, node)
 	}
@@ -209,7 +224,9 @@ func checkDataNode(node string, e kv.Entry, ok bool) error {
 	if err := json.Unmarshal(e.Value, &rec); err != nil {
 		return status.Errorf(codes.DataLoss, "node %q: %v", node, err)
 	}
-	if isWitness(rec.Labels) {
+	if state, err := s.nodeHasState(ctx, node, rec.Labels); err != nil {
+		return err
+	} else if !state {
 		return fmt.Errorf("%w: node %q is a witness: it has no state", domain.ErrInvalid, node)
 	}
 	return nil
@@ -359,13 +376,15 @@ func (s *Service) SetRebuildPolicy(ctx context.Context, r *metav1.SetRebuildPoli
 	rev, applied, err := s.kv.TxnRev(ctx,
 		[]kv.Cmp{{Key: identityModeKey(), Rev: modeRev}, {Key: rebuildPolicyKey, Rev: p.rev}},
 		[]kv.Op{{Key: rebuildPolicyKey, Value: b}})
+	caller, addr, serial := callerFields(ctx)
 	if err != nil {
+		slog.Warn("rebuild policy may have changed: the store did not confirm it", "caller", caller, "peer", addr, "serial", serial,
+			"wait_seconds", r.GetWaitSeconds(), "enabled", r.GetEnabled(), "expected_revision", p.rev, "err", err)
 		return nil, errStatus(err)
 	}
 	if !applied {
 		return nil, status.Error(codes.Aborted, "the rebuild policy changed meanwhile")
 	}
-	caller, addr, serial := callerFields(ctx)
 	slog.Info("rebuild policy changed", "caller", caller, "peer", addr, "serial", serial,
 		"wait_seconds", r.GetWaitSeconds(), "enabled", r.GetEnabled(), "revision", rev)
 	return &metav1.SetRebuildPolicyResponse{Revision: uint64(rev), WaitSeconds: r.GetWaitSeconds(), Enabled: r.GetEnabled()}, nil

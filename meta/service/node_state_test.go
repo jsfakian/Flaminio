@@ -709,6 +709,17 @@ func TestRebuildPolicy(t *testing.T) {
 		if _, err := set(0, 70, true); code(err) != codes.Aborted {
 			t.Fatalf("a stale revision: %v", err)
 		}
+		// An answer lost, committed: who set what is logged all the same.
+		lossy := New(&loseAnswerKV{KV: store, key: rebuildPolicyKey}, Options{TrustDomain: "lab"})
+		if _, err := lossy.SetRebuildPolicy(ctx, &metav1.SetRebuildPolicyRequest{ExpectedRevision: first, WaitSeconds: 75, Enabled: false}); code(err) != codes.Unavailable {
+			t.Fatalf("a lost answer: %v", err)
+		}
+		if l := log(); len(l) != 2 || l[1]["msg"] != "rebuild policy may have changed: the store did not confirm it" || l[1]["caller"] != pki.AdminID("lab", "ops") ||
+			l[1]["wait_seconds"] != 75.0 || l[1]["enabled"] != false || l[1]["expected_revision"] != float64(first) || l[1]["peer"] == nil || l[1]["serial"] == nil {
+			t.Fatalf("log: %v", l)
+		}
+		first = uint64(revOf(t, s, rebuildPolicyKey))
+		listed(75, false, first)
 		// Each compare: another policy, and another mode record, under the call.
 		var second uint64
 		during(t, store, rebuildPolicyKey, func() {
@@ -809,8 +820,8 @@ func TestNodeWithAStateBecomesNoWitness(t *testing.T) {
 	})
 }
 
-// A node that got the label before it was refused registers as before. Its record gives no state but
-// has a revision, with which each action says why it is refused.
+// A witness with a state record all the same: the record gives no state but has a revision, with which
+// each action says why it is refused. It registers as before.
 func TestWitnessWithAStateRecord(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		s := releaseFixture(t, store)
@@ -820,11 +831,8 @@ func TestWitnessWithAStateRecord(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeTestOps(t, store, kv.Op{Key: nodeKey("b"), Value: b})
-		if err := label(identityAgent("b"), s, "b", "", ""); err != nil {
-			t.Fatal(err)
-		}
-		if err := label(identityIO("b"), s, "b", "b:9", testStoreUUID("b")); err != nil {
+		writeTestOps(t, store, kv.Op{Key: nodeKey("b"), Value: b}, kv.Op{Key: storeLifetimeKey("b"), Delete: true})
+		if err := label(identityAgent("b"), s, "b", "b:9", ""); err != nil {
 			t.Fatal(err)
 		}
 		if n := wantState(t, s, "labelled", "b", stateNone); n.StateRevision != rev || n.StateReason != "" || n.Address != "b:9" {
@@ -969,4 +977,137 @@ func TestForgetLogsTheMark(t *testing.T) {
 			}
 		})
 	}
+}
+
+// loseAnswerKV commits the writes of key and says that they failed.
+type loseAnswerKV struct {
+	kv.KV
+	key string
+}
+
+func (k *loseAnswerKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (int64, bool, error) {
+	rev, ok, err := k.KV.TxnRev(ctx, cmps, ops)
+	if slices.ContainsFunc(ops, func(op kv.Op) bool { return op.Key == k.key }) {
+		return 0, false, errStore
+	}
+	return rev, ok, err
+}
+
+// A data node labelled a witness in LEGACY, where nothing refuses the label, has states once it has a
+// store: it fails, is rebuilt and is forgotten as any other. A witness labelled then has none.
+func TestLabelledDataNodeFromLegacy(t *testing.T) {
+	admin := adminContext()
+	e := beginEnrollment(t, func(s *Service, store kv.KV) {
+		if err := label(identityAgent("a"), s, "a", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := label(admin, s, "w", "w:1", ""); err != nil {
+			t.Fatal(err)
+		}
+		seedLegacyVolume(t, store, "v", "a", 1)
+	})
+	for _, item := range e.items {
+		b := bindItem(item, "a", true, "")
+		if item.SourceRevision == uint64(revOf(t, e.s, nodeKey("w"))) { // it has no store to observe
+			b = bindItem(item, "w", false, "a witness")
+		}
+		e.next++
+		r, err := e.s.EnrollStores(context.Background(), &metav1.EnrollStoresRequest{
+			Operation: e.op, InventoryGeneration: e.status.InventoryGeneration, ExpectedRevision: e.rev,
+			BatchId: bytes16(e.next), Bindings: []*metav1.EnrollmentBinding{b},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.rev = r.Revision
+	}
+	st, rev := verifyAll(t, e.s, e.op, e.rev)
+	if _, err := e.s.ActivateStoreIdentity(context.Background(), &metav1.ActivateStoreIdentityRequest{
+		Operation: e.op, InventoryGeneration: st.InventoryGeneration, ExpectedRevision: rev,
+		InventoryDigest: st.InventoryDigest, VerifyDigest: st.VerifyDigest, BinaryInventoryDigest: st.BinaryInventoryDigest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := e.s
+	if err := registerStore(identityIO("a"), s, "a", "a:1", nil); err != nil {
+		t.Fatal(err)
+	}
+	addNodes(t, s, "c")
+	initCapacity(t, s, true)
+	l := &observerLab{t: t, store: e.store, s: s}
+	l.policy(5, true)
+	o, _ := l.rebuilder("one")
+	witness := func(when string) {
+		t.Helper()
+		if _, err := s.NodeHeartbeat(admin, &metav1.NodeHeartbeatRequest{Node: "w"}); err != nil {
+			t.Fatal(err)
+		}
+		if n := wantState(t, s, when, "w", stateNone); n.StateRevision != 0 || !n.Alive {
+			t.Fatal(n)
+		}
+	}
+	l.run(o, 10, nil, "a", "c")
+	witness("alive")
+	if n := wantState(t, s, "alive", "a", stateActive); n.Labels[WitnessLabel] == "" || n.StateReason != "first heartbeat" {
+		t.Fatal(n)
+	}
+	endLiveness(t, s, "a")
+	endLiveness(t, s, "w")
+	o.passed()
+	wantState(t, s, "away", "a", stateMissing)
+	l.run(o, 60, func() bool { return nodeOf(t, s, "a").State == stateFailed }, "c")
+	wantState(t, s, "away for longer than the wait", "a", stateFailed)
+	setStateNow(t, s, "a", actAdmit)
+	setStateNow(t, s, "a", actFail)
+	// Its only copy is there: it is moved once the node answers.
+	l.run(o, 10, nil, "a", "c")
+	v := l.volume()
+	if ch := v.Chunks[0]; ch.MovingFromRef.GetNode() != "a" || ch.MovingToRef.GetNode() != "c" || !v.Maintenance {
+		t.Fatalf("not moved: %v", v)
+	}
+	for range 3 {
+		applyStep(t, s, moveStep(t, s))
+	}
+	if got := chunkNodes(l.volume().Chunks[0]); !slices.Equal(got, []string{"c"}) {
+		t.Fatalf("on %v", got)
+	}
+	endLiveness(t, s, "a")
+	if _, err := setState(s, "a", actForget, nodeOf(t, s, "a").StateRevision); err != nil {
+		t.Fatal(err)
+	}
+	witness("at the end")
+	if revOf(t, s, nodeStateKey("w")) != 0 {
+		t.Fatal("the witness got a state")
+	}
+}
+
+// A labelled node gets its first store under a heartbeat that takes it for a witness: the heartbeat is
+// refused, and the next one records its state.
+func TestWitnessGetsAStoreUnderAHeartbeat(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		s := newTestService(t, store, Options{})
+		if err := label(adminContext(), s, "a", "a:1", ""); err != nil {
+			t.Fatal(err)
+		}
+		life, _, err := domain.NextLifetime(nil, testStoreUUID("a"), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := domain.EncodeStoreLifetime(life)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The store alone: no other compare sees it.
+		during(t, store, nodeStateKey("a"), func() { writeTestOps(t, store.KV, kv.Op{Key: storeLifetimeKey("a"), Value: b}) })
+		if _, err := s.NodeHeartbeat(adminContext(), &metav1.NodeHeartbeatRequest{Node: "a"}); code(err) != codes.Aborted {
+			t.Fatalf("a store under a heartbeat: %v", err)
+		}
+		ran(t, store)
+		if err := beat(s, "a"); err != nil {
+			t.Fatal(err)
+		}
+		if n := wantState(t, s, "with a store", "a", stateActive); n.StateReason != "first heartbeat" {
+			t.Fatal(n)
+		}
+	})
 }

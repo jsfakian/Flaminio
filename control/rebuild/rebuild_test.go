@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -622,22 +623,29 @@ func TestRebuildStale(t *testing.T) {
 	}
 }
 
-// No attach is asked for a volume once the nodes it lost replicas on are admitted; one that is still
-// failed is enough.
-func TestRebuildAttachNeedsAFailedNode(t *testing.T) {
-	l := newLab(t, "a", "b", "c", "d")
-	l.volume("v", 1, "a", "b", "c")
+// An attach names the failed nodes that its volume lost replicas on: the service refuses it once none
+// of them is failed.
+func TestRebuildAttachNamesTheLostNodes(t *testing.T) {
+	l := newLab(t, "a", "b", "c", "d", "e")
+	l.volume("v", 2, "a", "b", "c")
 	l.volume("w", 1, "a", "b")
-	l.declare("b")
-	l.declare("c")
-	l.after = func(req any) error {
-		if q, move := req.(*metav1.MoveReplicaRequest); move && q.GetVolume() == "w" {
-			l.setState("b", metav1.NodeStateAction_NODE_STATE_ACTION_ADMIT)
-		}
-		return nil
+	l.volume("x", 1, "a", "d")
+	for _, n := range []string{"b", "c", "e"} {
+		l.declare(n)
 	}
-	_, err := l.r.Step(context.Background())
-	if !errors.Is(err, rebuild.ErrStale) || !slices.Equal(l.asks, []string{"v/0 b>d", "w/0 b>d", "v @a"}) {
-		t.Fatalf("asked %q: %v", l.asks, err)
+	l.step(0, "v/0 b>d", "v/1 b>d", "w/0 b>d", "v @a", "w @a")
+	if want := map[string][]string{"v": {"b", "c"}, "w": {"b"}}; !reflect.DeepEqual(l.lost, want) {
+		t.Fatalf("%v, want %v", l.lost, want)
+	}
+}
+
+// A failed node is rebuilt by its state, whatever its labels say.
+func TestRebuildOfALabelledNode(t *testing.T) {
+	l := newLab(t, "a", "b", "c")
+	l.volume("v", 1, "a", "b")
+	l.put(domain.NodeRecordKey("b"), []byte(`{"address":"b:1","labels":{"flaminio.io/witness":"true"}}`))
+	l.fail("b")
+	if rep := l.step(0, "v/0 b>c", "v @a"); len(rep.Nodes) != 1 || rep.Nodes[0].LostReplicas != 1 {
+		t.Fatalf("%+v", rep)
 	}
 }

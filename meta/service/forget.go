@@ -182,7 +182,7 @@ func (s *Service) markForgotten(ctx context.Context, node, reason string, expect
 
 // checkForgettable refuses a node that has not failed, or that is alive (docs/issues/45, S4).
 func (s *Service) checkForgettable(ctx context.Context, node string, record kv.Entry, st storedState) error {
-	if err := checkDataNode(node, record, true); err != nil {
+	if err := s.checkDataNode(ctx, node, record, true); err != nil {
 		return err
 	}
 	if st.err != nil {
