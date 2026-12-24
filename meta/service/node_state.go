@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -150,6 +151,21 @@ const (
 	transitionLost // something it compared changed: nothing written
 )
 
+// txnOf is a TxnRev that puts value at key and compares its revision. The store sends a transaction again
+// whose answer it lost: if that one had committed, the second is refused. A refusal is then taken for
+// a commit if key holds just this value.
+func (s *Service) txnOf(ctx context.Context, key string, value []byte, cmps []kv.Cmp, ops []kv.Op) (int64, bool, error) {
+	rev, applied, err := s.kv.TxnRev(ctx, cmps, ops)
+	if err != nil || applied {
+		return rev, applied, err
+	}
+	e, ok, err := s.kv.Get(ctx, key)
+	if err != nil || !ok || !bytes.Equal(e.Value, value) || slices.Contains(cmps, kv.Cmp{Key: key, Rev: e.Rev}) {
+		return 0, false, err
+	}
+	return e.Rev, true, nil
+}
+
 // changeNodeState tries a transition of a data node's state once. The view returned has the state
 // after it.
 func (s *Service) changeNodeState(ctx context.Context, node string, decide transition) (nodeView, transitionResult, error) {
@@ -203,10 +219,10 @@ func (s *Service) changeNodeState(ctx context.Context, node string, decide trans
 		cmps = append(cmps, kv.Cmp{Key: placementGateKey, Rev: gateRev})
 		ops = append(ops, bumpPlacementGateOp())
 	}
-	rev, applied, err := s.kv.TxnRev(ctx, cmps, ops)
+	rev, applied, err := s.txnOf(ctx, nodeStateKey(node), b, cmps, ops)
 	attrs := nodeStateAttrs(ctx, node, v.state, next)
 	if err != nil {
-		slog.Warn("node state may have changed: the store did not confirm it", append(attrs, "expected_revision", v.state.rev, "err", err)...)
+		warnNodeState(attrs, v.state.rev, err)
 		return fail(err)
 	}
 	if !applied {
@@ -236,6 +252,10 @@ func (s *Service) checkDataNode(ctx context.Context, node string, e kv.Entry, ok
 
 func logNodeState(attrs []any, rev int64) {
 	slog.Info("node state changed", append(attrs, "revision", rev)...)
+}
+
+func warnNodeState(attrs []any, expected int64, err error) {
+	slog.Warn("node state may have changed: the store did not confirm it", append(attrs, "expected_revision", expected, "err", err)...)
 }
 
 func nodeStateAttrs(ctx context.Context, node string, from storedState, to domain.NodeStateRecord) []any {
@@ -378,7 +398,7 @@ func (s *Service) SetRebuildPolicy(ctx context.Context, r *metav1.SetRebuildPoli
 	if uint64(p.rev) != r.GetExpectedRevision() {
 		return nil, status.Errorf(codes.Aborted, "the rebuild policy is at revision %d, not %d", p.rev, r.GetExpectedRevision())
 	}
-	rev, applied, err := s.kv.TxnRev(ctx,
+	rev, applied, err := s.txnOf(ctx, rebuildPolicyKey, b,
 		[]kv.Cmp{{Key: identityModeKey(), Rev: modeRev}, {Key: rebuildPolicyKey, Rev: p.rev}},
 		[]kv.Op{{Key: rebuildPolicyKey, Value: b}})
 	caller, addr, serial := callerFields(ctx)

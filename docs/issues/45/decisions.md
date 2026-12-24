@@ -661,3 +661,8 @@ mark, compared through the placement gate; a node's store UUID and generation.
     delay others' transitions and moves, through #78's gate: a follow-up.
 30. **Forgetting logs the mark** when it commits, and the summary at the end. If the store does not confirm the mark, a warning says that it may
     be written (review, S4).
+31. **A write that the store sent twice** (review, rounds 3 and 4): etcd's client sends a transaction again if it lost the answer, and the
+    second is refused if the first had committed. An administrator's write that is refused is taken for committed if its key holds just what
+    was sent. What the store does not confirm at all is logged as a warning, a heartbeat's transition too. Accepted: while the store refuses
+    writes but serves reads, the observer's warning repeats each pass.
+32. **The lab check does not measure the link's rate:** docs/lab.md says so. Who runs it measures the link beside it.

@@ -140,6 +140,10 @@ func (s *Service) markForgotten(ctx context.Context, node, reason string, expect
 			{Key: identityModeKey(), Rev: modeRev},
 		}
 		ops := []kv.Op{bumpPlacementGateOp()}
+		key, value := drainKey(node), []byte("1")
+		if !draining {
+			ops = append(ops, kv.Op{Key: key, Value: value})
+		}
 		if !marked {
 			if err := s.checkForgettable(ctx, node, ne, st); err != nil {
 				return 0, err
@@ -151,12 +155,10 @@ func (s *Service) markForgotten(ctx context.Context, node, reason string, expect
 			if err != nil {
 				return 0, err
 			}
-			ops = append(ops, kv.Op{Key: forgottenKey, Value: b})
+			key, value = forgottenKey, b
+			ops = append(ops, kv.Op{Key: key, Value: value})
 		}
-		if !draining {
-			ops = append(ops, kv.Op{Key: drainKey(node), Value: []byte("1")})
-		}
-		rev, ok, err := s.kv.TxnRev(ctx, cmps, ops)
+		rev, ok, err := s.txnOf(ctx, key, value, cmps, ops)
 		// The mark is for good: it is logged here, whatever becomes of the rest of the run.
 		if !marked && (ok || err != nil) {
 			caller, addr, serial := callerFields(ctx)

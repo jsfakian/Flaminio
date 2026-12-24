@@ -347,3 +347,17 @@ Reviewers: code-reviewer, security-reviewer, on the fixes of round 2 (2397ab8f..
 
 - **R3-C1, Low (R3-S1, Nit):** a fail or admit whose commit is not confirmed is not logged. Fixed, as for the policy.
 - **R3-C2, Nit:** a paragraph of the guide not wrapped. Fixed.
+
+### Review round 4 — 8b0af3ea
+
+Reviewer: code-reviewer, on the fix of round 3 (b5fa8216..8b0af3ea).
+
+- **R4I-C1, Low:** an administrator's write that committed is refused, and not logged, if the store's client sent it twice. Fixed for the
+  states, the policy and the forgotten mark (decisions.md, item 31).
+- **R4I-C2, Nit:** a heartbeat's transition that is not confirmed is not logged. Fixed.
+- **R4I-C3, Nit:** the observer's warning can repeat each pass. Accepted (item 31).
+
+### Conformance — 8b0af3ea: PASS
+
+Every rule S1 to S20, the invariant, the contracts, the ADR and the test list. Owed: `make rebuild-test`. Its notes: the log line of R4I-C2, two
+sentences of the guide and the link's rate (item 32), all settled.

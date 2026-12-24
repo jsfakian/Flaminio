@@ -755,9 +755,9 @@ metactl forget NODE REASON                # a failed node gone for good: see "A 
 
 `metactl` stands for `flaminio-meta` with the administrator's connection flags. The reason is one
 argument of printable text, at most 256 bytes, and may not be empty. Every identity can read it. A
-command that is refused because the state or the policy changed meanwhile did nothing: look again, then
-repeat it. After any other error, look first whether it took effect: the service logs who asked for what
-if the store did not confirm the change.
+command that is refused because the state or the policy changed meanwhile, or that fails otherwise: look
+at the state first, then repeat it if it is still needed. The service logs who asked for what, also if
+the store did not confirm the change.
 
 - **Turn the policy on only once every metadata instance is new** (`rebuild-policy … on`). An older one
   knows no states, and may place replicas on a failed node. Nothing checks this.
@@ -965,8 +965,8 @@ flaminio-meta forget NODE REASON          # there is no way back
   cleared.
 - *Rerun it* after an error, and while its answer names volumes in `pending`: those were being created.
 - Its replicas stay in the records until the [rebuild](#node-states-and-the-automatic-rebuild-45) or
-  `flaminio-meta drain NODE` moves them. Best wait with `forget` until `rebuild-status NODE` says
-  `reprotected`.
+  `flaminio-meta drain NODE` moves them. Forget it only once `rebuild-status NODE` says `reprotected`:
+  no record names it as a replica then.
 - It is never admitted again.
 - A witness has no state, so it cannot be forgotten. It holds no copy, so nothing waits for it.
 - A move already going to it is not cancelled, and cannot finish.

@@ -201,6 +201,16 @@ func TestNodeStates(t *testing.T) {
 			l[0]["node"] != "b" || l[0]["to"] != string(domain.NodeMissing) || l[0]["reason"] != "by hand" || l[0]["expected_revision"] != float64(rev) || l[0]["peer"] == nil || l[0]["serial"] == nil {
 			t.Fatalf("log: %v", l)
 		}
+		// A heartbeat's too: the node is missing now. The next one, active, changes nothing.
+		for _, want := range []int{1, 0} {
+			logged = len(log())
+			if err := beat(lossy, "b"); (err != nil) != (want == 1) {
+				t.Fatalf("a heartbeat whose answer is lost: %v", err)
+			}
+			if l := log()[logged:]; len(l) != want || want == 1 && (l[0]["msg"] != "node state may have changed: the store did not confirm it" || l[0]["to"] != string(domain.NodeActive)) {
+				t.Fatalf("log: %v", l)
+			}
+		}
 		after := records()
 		for k, rev := range before {
 			if after[k] != rev {
@@ -1001,6 +1011,64 @@ func (k *loseAnswerKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (
 		return 0, false, errStore
 	}
 	return rev, ok, err
+}
+
+// resendKV sends each write twice and gives the second answer, as etcd's client does if it loses the first.
+// between runs between the two.
+type resendKV struct {
+	kv.KV
+	between func()
+}
+
+func (k *resendKV) TxnRev(ctx context.Context, cmps []kv.Cmp, ops []kv.Op) (int64, bool, error) {
+	if _, _, err := k.KV.TxnRev(ctx, cmps, ops); err != nil {
+		return 0, false, err
+	}
+	if k.between != nil {
+		k.between()
+	}
+	return k.KV.TxnRev(ctx, cmps, ops)
+}
+
+// An administrator's write that committed is answered and logged as one, though its resend was refused.
+func TestResentAdministratorWrites(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		resend := &resendKV{KV: store}
+		again := New(resend, Options{TrustDomain: "lab"})
+		log := captureLog(t)
+		logged := func(msg string, rev int64) {
+			t.Helper()
+			l := slices.DeleteFunc(log(), func(r map[string]any) bool { return r["msg"] != msg })
+			if len(l) != 1 || l[0]["revision"] != float64(rev) || l[0]["caller"] != pki.AdminID("lab", "ops") {
+				t.Fatalf("%s at %d: log %v", msg, rev, l)
+			}
+		}
+		p, err := again.SetRebuildPolicy(adminContext(), &metav1.SetRebuildPolicyRequest{WaitSeconds: 60})
+		if err != nil || p.Revision != uint64(revOf(t, s, rebuildPolicyKey)) {
+			t.Fatalf("policy: %v %v", p, err)
+		}
+		logged("rebuild policy changed", int64(p.Revision))
+		// Another's policy came after it: not known to have been written.
+		resend.between = func() {
+			writeTestOps(t, store, kv.Op{Key: rebuildPolicyKey, Value: []byte(`{"schema":1,"wait_seconds":7,"enabled":false}`)})
+		}
+		if _, err := again.SetRebuildPolicy(adminContext(), &metav1.SetRebuildPolicyRequest{ExpectedRevision: p.Revision, WaitSeconds: 61}); code(err) != codes.Aborted {
+			t.Fatalf("another's policy: %v", err)
+		}
+		resend.between = nil
+
+		r, err := setState(again, "b", actFail, nodeOf(t, s, "b").StateRevision)
+		if err != nil || r.Node.State != stateFailed || r.Node.StateRevision != uint64(revOf(t, s, nodeStateKey("b"))) {
+			t.Fatalf("fail: %v %v", r, err)
+		}
+		logged("node state changed", int64(r.Node.StateRevision))
+		endLiveness(t, s, "b")
+		if _, err := setState(again, "b", actForget, r.Node.StateRevision); err != nil {
+			t.Fatalf("forget: %v", err)
+		}
+		logged("node marked forgotten", revOf(t, s, forgottenKey))
+	})
 }
 
 // A data node labelled a witness in LEGACY, where nothing refuses the label, has states once it has a

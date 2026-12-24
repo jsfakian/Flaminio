@@ -253,14 +253,18 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 		{Key: forgottenKey, Rev: markRev},
 		{Key: nodeStateKey(r.GetNode()), Rev: st.rev},
 	}, ops)
+	attrs := nodeStateAttrs(ctx, r.GetNode(), st, next)
 	if err != nil {
+		if changed {
+			warnNodeState(attrs, st.rev, err)
+		}
 		return nil, errStatus(err)
 	}
 	if !applied {
 		return nil, status.Error(codes.Aborted, "heartbeat raced another change of the node")
 	}
 	if changed {
-		logNodeState(nodeStateAttrs(ctx, r.GetNode(), st, next), rev)
+		logNodeState(attrs, rev)
 	}
 	return &metav1.NodeHeartbeatResponse{TtlSeconds: uint32(s.opts.TTL / time.Second)}, nil
 }
