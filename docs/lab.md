@@ -649,12 +649,15 @@ the bytes fl-b received and sent on the overlay in step 4; the target's own figu
 line `resync_summary` of fl-a's node log (planned, compared, copied and discarded blocks, chunks joined and
 how many from a dirty set, aborted rounds, time); and the wall time, which includes the node's start, and
 whose resolution is the polling's (0.5 s and the time of one query). Then the differences between the two kinds, in total and per GiB that fl-b held.
+Read the difference in bytes received with care: it is small by construction and follows the volume's holes, not the
+data held. The digests' cost is the difference in bytes sent.
 
 *A run fails* when a comparison fails; when the ISRs are not full 300 s after step 4 began, or the watch on them is lost;
 when the log has no summary, more than one, or one of another epoch; when
 a round was aborted, or fewer than 64 chunks joined; when other than the 128 MiB were copied; when a *same* run
 did not resync from the dirty set alone, or planned more than 128 MiB, or a *replaced* run used any dirty set; when fl-b received more than 160 MiB (the 128 and an allowance of 32), or
-less than 128; or when a counter or the clock went back. **Expect it to fail for now:** a chunk that joins
+less than 128; or when a counter or the clock went back. The check stops too when the UTC day or the binaries
+change between runs. **Expect it to fail for now:** a chunk that joins
 restarts fl-b's other resyncs, and the target counts those as aborted ([follow-ups](followups.md) §3, item 6).
 
 *It needs,* and refuses with nothing changed otherwise:
@@ -667,10 +670,10 @@ restarts fl-b's other resyncs, and the target counts those as aborted ([follow-u
   fl-b attached on fl-c or a physical node.
 
 Run it alone: it stops and starts both data planes, with the settings that `make node-up` would use, so
-give it the same variables if the nodes run with others. It formats nothing. However it ends, it starts
-the nodes it stopped and deletes its volume, `dirty-resync-…`, and only that; it never confirms a
+give it the same variables if the nodes run with others. It formats nothing. However it ends, it tries twice to
+start the nodes it stopped and to delete its volume, `dirty-resync-…`, and only that; it never confirms a
 deletion. What it cannot undo it names, with the command, on the terminal and in `restore.log`. While it cannot
-stop its own writes in a VM it neither detaches nor deletes the volume. The logs, the figures (`run-N.json`), the raw
+stop its own writes in a VM, it leaves that VM as it is and does not delete the volume. The logs, the figures (`run-N.json`), the raw
 counters (`run-N.counters`) and `summary.md` are in `.lab/dirty-resync/<run>/`. To keep the results, copy `summary.md` to
 `docs/benchmarks/<date>-dirty-resync.md` and the rest to `docs/benchmarks/data/<date>-dirty-resync/`.
 

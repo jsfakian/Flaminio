@@ -489,6 +489,8 @@ same_conditions
     while read -r line; do echo "- \`$line\`"; done <<<"$binaries"
     echo
     summarize "$logs/passed.jsonl"
+    printf '%s\n' "" "The difference in bytes received is small by construction (discards and requests) and follows the volume's holes," \
+        "not the data held. The digests' cost is the difference in bytes sent."
 } >"$logs/summary.md"
 cat "$logs/summary.md"
 trap - EXIT
