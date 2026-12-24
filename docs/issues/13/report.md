@@ -530,3 +530,11 @@ With more than the usual calls lost, some simulated runs never settle, also with
 of 8000 seeds at 30, 50 and 60 % loss; none at the usual 3 %). A chunk that is moving, with its ISR at the minimum, whose
 other replicas lose their stores, waits for ever: the replacement waits for the move, and the move cannot drop its source.
 The traced runs were with this change's code. `stuck()` in the simulator leaves out this state only. It has its own issue.
+
+### Round 1, the node — 12695364 (code)
+
+No Critical or High.
+- **R1-N1 (Medium):** no test where the target's own copy is the one that is gone.
+- **R1-N2, N3 (Low):** paged lookups had no engine test; a paged volume created again was read at each request.
+- **R1-N4 to N7 (Nits):** a high chunk may wait for low ones; one forgery that never arrived; three untested lines;
+  leftovers.
