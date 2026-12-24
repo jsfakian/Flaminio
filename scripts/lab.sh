@@ -2843,11 +2843,13 @@ meta_try() {
 
 # meta_try, retrying a transient error for at most 30 s.
 meta_retry() {
-    local rc start=$SECONDS
+    local rc raced start=$SECONDS
     while true; do
-        rc=0
+        rc=0 raced=0
         meta_try "$@" || rc=$?
-        if ((rc == 0 || rc == 255)) || ! transient "$META_ERR" || ((SECONDS - start >= 30)); then
+        # The listing of the tombstones gives up when one is confirmed meanwhile.
+        [[ $1 != tombstones || $META_ERR != *"code = Aborted"* ]] || raced=1
+        if ((rc == 0 || rc == 255)) || ! { ((raced)) || transient "$META_ERR"; } || ((SECONDS - start >= 30)); then
             return "$rc"
         fi
         sleep 2
@@ -2998,7 +3000,7 @@ pending_for() {
 # line a volume: "ID (deleted)", "ID (moved away)". Its data plane does it, while it runs. A store
 # formatted before that never confirms: the id, or the chunk's place for a release, stays taken. What
 # waits for an earlier store of NODE, gone already, is not counted, only told; if NODE's present
-# store is not known, everything is counted.
+# store is not known, everything is counted. OLD_TOLD=1: they were told already.
 owed_by() {
     local node=$1 but=${2:-} id ids rc=0 store out old=()
     meta_retry tombstones || rc=$?
@@ -3029,7 +3031,7 @@ owed_by() {
         [[ $out != *now* ]] || echo "$id (moved away)"
         [[ $out != *old* ]] || old+=("$id")
     done
-    ((${#old[@]} == 0)) || warn "copies of ${old[*]} wait for an earlier store of $node, which is gone: not counted (they clear only when the volume is deleted, or by flaminio-meta forget)"
+    ((${#old[@]} == 0)) || [[ -n ${OLD_TOLD:-} ]] || warn "copies of ${old[*]} wait for an earlier store of $node, which is gone: not counted (only flaminio-meta forget clears them; deleting the volume leaves its id taken: docs/lab.md)"
 }
 
 # --- Writes, by the rules of docs/performance-plan.md (W1–W3) ---
@@ -3065,14 +3067,15 @@ write_reset() {
 # its id is free, and their space; and nothing else left for that store to delete, of a volume deleted or
 # moved since the campaign's start.
 delete_wbench() {
-    local node=$1 owed start
+    local node=$1 owed start told=""
     delete_volume wbench "$node" || return
     start=$SECONDS
     while true; do
-        owed=$(owed_by "$node") || return
+        owed=$(OLD_TOLD=$told owed_by "$node") || return
+        told=1
         [[ -n $owed ]] || return 0
         ((SECONDS - start < ${TOMBSTONE_WAIT:-120})) ||
-            die "$node still has copies to delete after ${TOMBSTONE_WAIT:-120} s: ${owed//$'\n'/, }; formatted now, it could never confirm them. Its data plane deletes them while it runs. Then run again: ${RERUN:-the interrupted command}"
+            die "$node still has copies to delete after ${TOMBSTONE_WAIT:-120} s: ${owed//$'\n'/, }; formatted now, it could never confirm them. Its data plane deletes them while it runs, and a volume that is attached there once it is detached. Then run again: ${RERUN:-the interrupted command}"
         sleep 5
     done
 }
@@ -3375,7 +3378,7 @@ write_start() {
         esac
     done <<<"$owed"
     ((${#owing[@]} == 0)) ||
-        die "$node still has copies to delete: $(printf '%s, ' "${owing[@]}" | sed 's/, $//'); the campaign formats its disk, and it could then never confirm them. Its data plane deletes them within about 30 s while it runs (make node-up): run again after that"
+        die "$node still has copies to delete: $(printf '%s, ' "${owing[@]}" | sed 's/, $//'); the campaign formats its disk, and it could then never confirm them. Its data plane deletes them within about 30 s while it runs (make node-up), and a volume that is attached there once it is detached: run again after that. If its disk is lost, see docs/lab.md, \"Formatting a node's store\""
     if ((found)); then
         log "removing $VOL before the write campaign ($node's disk will be reset)"
         delete_volume "$VOL" "$node" || return

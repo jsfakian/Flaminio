@@ -580,3 +580,11 @@ Round 1's findings are closed. No Critical or High, and no bug beyond those of t
   reads other open drops block stay blocked after an adoption.
 - **R2-D3 (Low):** one injected bug was caught by a single seed. **R2-D4 (Nit):** the simulator excused a whole history
   where only what follows the takeover is at risk.
+
+### Round 2, the lab and the documents — 004f6493 (code and security)
+
+Round 1's findings are closed, and no path was found that formats a store with copies to delete.
+- **R2-L1 (Medium):** the guide and a warning said that deleting the volume clears a release of an earlier store. It moves
+  into the volume's tombstone, and the id stays taken: only `forget` clears it.
+- **Four Nits,** all fixed: advice that did not cover an attached volume or a lost disk, a guard that did not stop a
+  pasted block, a warning repeated at each poll, and a listing that raced a confirmation was not tried again.

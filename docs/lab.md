@@ -813,13 +813,15 @@ places, and later the volumes' ids, would stay taken, and only `forget` would fr
 2. with the node's data plane running, wait until neither of these prints anything about it:
 
    ```bash
-   store=$(metactl nodes | jq -r '.nodes[]? | select(.id == "NODE") | .storeUuid // ""'); echo "store: ${store:?not known: stop here}"
-   for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r --arg n NODE --arg s "$store" '.volume | select(any(.chunks[]; any(.releasedRefs[]?; .node == $n and .deviceUuid == $s))) | .id'; done
+   store=$(metactl nodes | jq -r '.nodes[]? | select(.id == "NODE") | .storeUuid // ""')
+   [[ -n $store ]] || echo "NODE's store is not known: stop here"
+   [[ -n $store ]] && for v in $(metactl volumes | jq -r '.ids[]?'); do metactl get "$v" | jq -r --arg n NODE --arg s "$store" '.volume | select(any(.chunks[]; any(.releasedRefs[]?; .node == $n and .deviceUuid == $s))) | .id'; done
    metactl tombstones NODE | jq -r '.tombstones[]?.volume'
    ```
    These ask for the store that the node has now. A `releasedRefs` entry of the node with another `deviceUuid` waits
-   for a store that is gone already: waiting does not help, and formatting again harms nothing. It clears only when
-   its volume is deleted, or by `forget`;
+   for a store that is gone already: waiting does not help, and formatting again harms nothing. Only `forget`
+   clears it, which retires the node's id. Deleting its volume does not: the volume's id then stays taken. The same holds
+   for a node whose disk is lost before this step;
 3. stop the node, start it with `FORMAT=1`, then `metactl undrain NODE`.
 
 ### Partition test (step 5)

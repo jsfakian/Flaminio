@@ -467,6 +467,10 @@ for store in s1 ""; do
 done
 run "copies in an earlier store: told, and the campaign goes on" 0 'echo s2 >"$w/store"; record z "[\"fl-a\"]"; released z fl-b; echo z >"$w/volumes"; write_start fl-b'
 said "copies of z wait for an earlier store of fl-b, which is gone: not counted"
+said "deleting the volume leaves its id taken"
+run "the listing of the tombstones raced a confirmation" 0 'printf "error Aborted\ngone\n" >"$w/polls"; write_start fl-b'
+run "copies in an earlier store, while a reset waits: told once" 0 'echo s2 >"$w/store"; record z "[\"fl-a\"]"; released z fl-b; echo z >"$w/volumes"; echo "v9 fl-b" >"$w/owes"; echo 3 >"$w/owes-for"; TOMBSTONE_WAIT=20; delete_wbench fl-b'
+[[ $(grep -c "wait for an earlier store" "$w/err") == 1 ]] || fail "told $(grep -c "wait for an earlier store" "$w/err") times"
 run "copies in an earlier store and in the present one" 1 'echo s2 >"$w/store"; record z "[\"fl-a\"]"; released z fl-b; released z fl-b s2; echo z >"$w/volumes"; write_start fl-b'
 run "a listing of the nodes that fails" 1 'echo Internal >"$w/nodes-errs"; record z "[\"fl-a\"]"; echo z >"$w/volumes"; write_start fl-b'
 said "nodes: .*code = Internal"
