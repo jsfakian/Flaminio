@@ -514,3 +514,12 @@ No Critical or High; for each race with the mark, the compare that closes it was
   it from undoing an unhold.
 - **R1-B3 (Low):** a published tombstone could go before its chunk records. **R1-B4 (Low):** `forget` had 30 s.
   **R1-B5 (Low):** a deletion failed when a node was forgotten during it. **R1-B6, B7 (Nits):** the help, the lab guide.
+
+### Round 1, the node — 12695364 (security)
+
+No Critical, High or Medium.
+- **R1-T1 (Low):** a target that lies about a volume's size left it on a node that holds nothing, which then refused
+  honest sessions until a restart.
+- **R1-T2 (Low, reachable before, easier now):** a grant answered late passed a newer fence held only in memory. An older
+  target could get a session, or leave a stray copy; its reads and writes were refused as stale.
+- **R1-T3 (Nit):** lookups are bounded in number, not in rate.
