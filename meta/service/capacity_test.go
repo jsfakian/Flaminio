@@ -855,6 +855,7 @@ func TestConcurrentLedgers(t *testing.T) {
 // S5: the largest create is one transaction on etcd.
 func TestCreateAtTheNodeLimit(t *testing.T) {
 	stores(t, func(t *testing.T, s *Service) {
+		s.opts.TTL = time.Minute // the first node must not lapse before the last is there
 		for i := range domain.MaxPlacementNodes + 1 {
 			addNodes(t, s, fmt.Sprintf("a-node-with-a-rather-long-name-%03d", i))
 		}
