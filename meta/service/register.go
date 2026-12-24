@@ -40,6 +40,10 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 		if _, err := s.ensurePlacementGate(ctx); err != nil {
 			return nil, errStatus(err)
 		}
+		markRev, err := s.refuseForgotten(ctx, n.GetId())
+		if err != nil {
+			return nil, err
+		}
 		e, ok, err := s.kv.Get(ctx, key)
 		if err != nil {
 			return nil, errStatus(err)
@@ -82,7 +86,7 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 				continue
 			}
 			applied, err := s.kv.Txn(ctx,
-				[]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}},
+				[]kv.Cmp{{Key: key, Rev: e.Rev}, {Key: placementGateKey, Rev: ge.Rev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}},
 				[]kv.Op{{Key: key, Value: b}, bumpPlacementGateOp()},
 			)
 			if err != nil {
@@ -121,6 +125,7 @@ func (s *Service) registerIdentityNode(ctx context.Context, n *metav1.Node) (*me
 			{Key: storeLifetimeKey(n.GetId()), Rev: lifeRev},
 			{Key: placementGateKey, Rev: ge.Rev},
 			{Key: identityModeKey(), Rev: modeRev},
+			{Key: forgottenKey, Rev: markRev},
 		}
 		ops := []kv.Op{
 			{Key: key, Value: nb},
@@ -154,6 +159,10 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 	if authenticated && caller.Component == "agent" {
 		return nil, status.Error(codes.PermissionDenied, "agents may not heartbeat")
 	}
+	markRev, err := s.refuseForgotten(ctx, r.GetNode())
+	if err != nil {
+		return nil, err
+	}
 	ne, nok, err := s.kv.Get(ctx, nodeKey(r.GetNode()))
 	if err != nil {
 		return nil, errStatus(err)
@@ -179,7 +188,7 @@ func (s *Service) heartbeatIdentity(ctx context.Context, r *metav1.NodeHeartbeat
 		}
 	}
 	applied, err := s.kv.Txn(ctx,
-		[]kv.Cmp{{Key: nodeKey(r.GetNode()), Rev: ne.Rev}, {Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev}, {Key: identityModeKey(), Rev: modeRev}},
+		[]kv.Cmp{{Key: nodeKey(r.GetNode()), Rev: ne.Rev}, {Key: storeLifetimeKey(r.GetNode()), Rev: lifeRev}, {Key: identityModeKey(), Rev: modeRev}, {Key: forgottenKey, Rev: markRev}},
 		[]kv.Op{{Key: aliveKey(r.GetNode()), Value: []byte("1"), TTL: s.opts.TTL}},
 	)
 	if err != nil {

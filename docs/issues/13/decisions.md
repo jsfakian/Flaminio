@@ -781,3 +781,20 @@ what is built here.
 The simulator's injected bugs of S17–S19 are built as designed; those of S9 and S10 (`hello_creates_at_fence`,
 `fence_lost_with_last_chunk`) become the test of item 5 and the sweep's existing ones. **The lab checks stay owed:** lab
 VMs cannot run the data plane (#83).
+
+**Settled while building** (each the choice that keeps today's behaviour or refuses):
+
+12. **Forgetting always bumps the placement gate,** also for a node that already drains: a drop or an undrain that read
+    the gate before could otherwise commit after the mark. The running drain keeps its generation.
+13. **`pending` names the volumes being created that were admitted before the drain marker** (`CheckDrain`'s rule). The
+    design's, those whose chunks release the node, is empty: a volume being created releases nothing.
+14. **A tombstone that enrollment quarantined is not cleared,** and its id stays taken: #90 did not record what it
+    deletes, and its list of nodes may be incomplete.
+15. **A move already going to a node when it is forgotten is not cancelled.** No move can be cancelled today (#90, known
+    limits), and the plan does not ask for it. A follow-up.
+16. **A normal attach on a forgotten node is not refused;** the plan does not list it, and the node cannot register.
+17. **A forgotten node's disk is reformatted before the machine comes back under a new id** (docs/lab.md): its old
+    copies stay on it.
+18. **Two of #90's injected bugs are caught in other scripted runs than before,** since S9's missing row now prevents
+    the harm where they were caught. `forget_without_mark` loses no data any more: `may_delete` keeps the copy. The
+    mark is still needed, so that no later drop or move names the node, and that is what its run checks.

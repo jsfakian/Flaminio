@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -81,6 +82,7 @@ func TestIdentityVectors(t *testing.T) {
 	var c domain.IdentityChunk
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 1<<20)
+	var forgotten []string
 	applied, refused, roles := map[string]int{}, map[string]int{}, map[string]int{}
 	for line := 1; sc.Scan(); line++ {
 		var x identityVector
@@ -90,6 +92,7 @@ func TestIdentityVectors(t *testing.T) {
 		ok := true
 		switch x.Op {
 		case "create":
+			forgotten = nil
 			h = domain.IdentityHeader{IdentitySchema: domain.IdentitySchema}
 			h.MinISR, h.Epoch, h.FirstEpoch = x.MinISR, 1, 1
 			c = domain.IdentityChunk{
@@ -104,17 +107,20 @@ func TestIdentityVectors(t *testing.T) {
 		case "lose":
 		case "move":
 			from, to := vectorRef(t, x.From), vectorRef(t, x.To)
-			if ok = domain.CheckIdentityMove(&c, from, to); ok {
+			if ok = !slices.Contains(forgotten, to.Node) && domain.CheckIdentityMove(&c, from, to); ok {
 				err = domain.ApplyIdentityMove(&c, from, to, vectorOperation(x.Operation))
 			}
 		case "replace":
 			from, to := vectorRef(t, x.From), vectorRef(t, x.To)
-			ok = domain.CheckReplace(&h, &c, from, to, vectorRef(t, x.Observed), x.Generation, x.ExpectedGeneration) == nil
+			ok = !slices.Contains(forgotten, to.Node) && domain.CheckReplace(&h, &c, from, to, vectorRef(t, x.Observed), x.Generation, x.ExpectedGeneration) == nil
 			if ok {
 				err = domain.ApplyReplace(&c, from, to, vectorOperation(x.Operation))
 			}
 		case "confirm":
 			ok = domain.ConfirmRelease(&c, vectorRef(t, x.From))
+		case "forget":
+			forgotten = append(forgotten, x.Node)
+			ok = domain.Forget(&c, x.Node)
 		case "change_isr":
 			change := domain.IdentityIsrChange{
 				ExpectedVer:           x.ExpectedVer,
@@ -128,6 +134,10 @@ func TestIdentityVectors(t *testing.T) {
 			if ok = domain.CheckIdentityIsrChange(&h, chunks, h.Epoch, changes); ok {
 				domain.ApplyIdentityIsrChange(chunks, changes)
 				c = chunks[0]
+				// As the service does: a drop releases no store of a forgotten node.
+				for _, node := range forgotten {
+					domain.Forget(&c, node)
+				}
 			}
 		case "attach":
 			h.Attach(x.Node)
@@ -203,7 +213,7 @@ func TestIdentityVectors(t *testing.T) {
 			t.Errorf("too few %s vectors: %d applied, %d refused", op, applied[op], refused[op])
 		}
 	}
-	for _, role := range []string{"INITIAL", "MEMBER", "REJOIN", "MOVE_DEST", "REPLACEMENT_DEST", ""} {
+	for _, role := range []string{"INITIAL", "MEMBER", "REJOIN", "MOVE_DEST", "REPLACEMENT_DEST", "NOT_HELD"} {
 		if roles[role] < 20 {
 			t.Errorf("too few grants of role %q: %d", role, roles[role])
 		}

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -200,6 +201,12 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 	if err != nil {
 		return err
 	}
+	// The rows leave out forgotten nodes. Each transaction that writes some compares the mark: those
+	// written before it are ForgetNode's to clear.
+	forgotten, markRev, err := s.readForgotten(ctx)
+	if err != nil {
+		return err
+	}
 	for root.Phase == domain.TombstoneBuilding && int(root.SourceCursor) < count {
 		i := uint32(root.SourceCursor)
 		ce, cok, err := s.kv.GetBounded(ctx, chunkKey(h.ID, i), domain.MaxIdentityChunkBytes)
@@ -247,7 +254,7 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 		if err != nil {
 			return status.Error(codes.DataLoss, err.Error())
 		}
-		refs := domain.CopyRefs(c, nil)
+		refs := withoutNodes(domain.CopyRefs(c, nil), forgotten)
 		charge, err := domain.ChunkCharge(h.ChunkBytes, 1, 1)
 		if err != nil {
 			return err
@@ -266,6 +273,7 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 			{Key: ce.Key, Rev: ce.Rev},
 			{Key: replicaGateKey(h.ID), Rev: grev},
 			{Key: identityModeKey(), Rev: modeRev},
+			{Key: forgottenKey, Rev: markRev},
 		}
 		ops := []kv.Op{gop}
 		newRefs := uint64(0)
@@ -338,6 +346,13 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 	count64 := uint64(count)
 	for root.Phase == domain.TombstoneBuilding && root.SourceCursor >= count64 && int(root.SourceCursor-count64) < len(h.FencedRefs) {
 		ref := h.FencedRefs[root.SourceCursor-count64]
+		if slices.Contains(forgotten, ref.Node) {
+			// No row: the next write of the root saves the cursor.
+			if err := domain.AdvanceTombstoneBuild(&root, 0); err != nil {
+				return err
+			}
+			continue
+		}
 		g, grev, _, err := s.readGate(ctx, h.ID)
 		if err != nil {
 			return err
@@ -351,6 +366,7 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 			{Key: rootKey, Rev: rootRev},
 			{Key: replicaGateKey(h.ID), Rev: grev},
 			{Key: identityModeKey(), Rev: modeRev},
+			{Key: forgottenKey, Rev: markRev},
 		}
 		ops := []kv.Op{gop}
 		newRefs := uint64(0)
@@ -424,7 +440,7 @@ func (s *Service) buildIdentityTombstone(ctx context.Context, h domain.IdentityH
 
 func (s *Service) publishIdentityTombstone(ctx context.Context, h domain.IdentityHeader, headerRev int64, root domain.TombstoneRoot, rootRev int64) error {
 	if root.Phase != domain.TombstoneBuilding {
-		return s.dropDeletedChunks(ctx, h.ID)
+		return s.endPublishedDeletion(ctx, h.ID, root)
 	}
 	if err := domain.PublishTombstone(&root); err != nil {
 		return err
@@ -455,7 +471,19 @@ func (s *Service) publishIdentityTombstone(ctx context.Context, h domain.Identit
 	if !ok {
 		return status.Error(codes.Aborted, "tombstone publish conflict")
 	}
-	return s.dropDeletedChunks(ctx, h.ID)
+	return s.endPublishedDeletion(ctx, h.ID, root)
+}
+
+// endPublishedDeletion drops the chunk records of a published tombstone's volume, then the tombstone
+// itself if no store has a copy to delete: every one that had is on a forgotten node.
+func (s *Service) endPublishedDeletion(ctx context.Context, id string, root domain.TombstoneRoot) error {
+	if err := s.dropDeletedChunks(ctx, id); err != nil {
+		return err
+	}
+	if root.PendingCount != 0 || !domain.TombstoneCleanupAuthority(root) {
+		return nil
+	}
+	return s.reclaimIdentityTombstone(ctx, id)
 }
 
 func (s *Service) dropDeletedChunks(ctx context.Context, id string) error {
@@ -574,6 +602,10 @@ func (s *Service) deleteDamagedIdentityVolume(ctx context.Context, id string, he
 	if err != nil {
 		return err
 	}
+	forgotten, markRev, err := s.readForgotten(ctx)
+	if err != nil {
+		return err
+	}
 	for i, ce := range entries {
 		if uint64(i) < root.SourceCursor {
 			continue
@@ -582,7 +614,7 @@ func (s *Service) deleteDamagedIdentityVolume(ctx context.Context, id string, he
 		if err != nil {
 			return status.Error(codes.DataLoss, err.Error())
 		}
-		refs := domain.CopyRefs(c, nil)
+		refs := withoutNodes(domain.CopyRefs(c, nil), forgotten)
 		g, grev, _, err = s.readGate(ctx, id)
 		if err != nil {
 			return err
@@ -597,6 +629,7 @@ func (s *Service) deleteDamagedIdentityVolume(ctx context.Context, id string, he
 			{Key: ce.Key, Rev: ce.Rev},
 			{Key: replicaGateKey(id), Rev: grev},
 			{Key: identityModeKey(), Rev: modeRev},
+			{Key: forgottenKey, Rev: markRev},
 		}
 		ops := []kv.Op{gop}
 		newRefs := uint64(0)
@@ -688,7 +721,7 @@ func (s *Service) deleteDamagedIdentityVolume(ctx context.Context, id string, he
 	if !ok {
 		return status.Error(codes.Aborted, "tombstone publish conflict")
 	}
-	return s.dropDeletedChunks(ctx, id)
+	return s.endPublishedDeletion(ctx, id, root)
 }
 
 func (s *Service) finishIdentityTombstone(ctx context.Context, id string) error {
@@ -701,7 +734,7 @@ func (s *Service) finishIdentityTombstone(ctx context.Context, id string) error 
 		return err
 	}
 	if root.Phase != domain.TombstoneBuilding {
-		return nil
+		return s.endPublishedDeletion(ctx, id, root)
 	}
 	he, hok, err := s.kv.GetBounded(ctx, volumeKey(id), domain.MaxIdentityHeaderBytes)
 	if err != nil {
@@ -752,6 +785,9 @@ func (s *Service) listIdentityTombstones(ctx context.Context, r *metav1.ListTomb
 	if !admin {
 		if !lifeOK || life.LastUUID == nil || *life.LastUUID != ref.DeviceUUID || life.Generation != gen {
 			return nil, status.Error(codes.FailedPrecondition, "observed store does not match")
+		}
+		if _, err := s.refuseForgotten(ctx, ref.Node); err != nil {
+			return nil, err
 		}
 	}
 	after := ""
@@ -979,6 +1015,11 @@ func (s *Service) confirmIdentityDeletion(ctx context.Context, r *metav1.Confirm
 		}
 		if !lifeOK || life.LastUUID == nil || *life.LastUUID != ref.DeviceUUID || life.Generation != r.GetObservedStoreGeneration() {
 			return nil, status.Error(codes.FailedPrecondition, "observed store does not match")
+		}
+		if caller, ok := callerOf(ctx); !ok || caller.Admin == "" {
+			if _, err := s.refuseForgotten(ctx, ref.Node); err != nil {
+				return nil, err
+			}
 		}
 		re, rok, err := s.kv.GetBounded(ctx, domain.TombstoneRootKey(r.GetVolume()), domain.MaxTombstoneRootBytes)
 		if err != nil {

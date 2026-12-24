@@ -16,6 +16,7 @@
 //	flaminio-meta [--server host:7400] drain <node> [timeout]     (default 30m; waits until done, or
 //	                  fails, naming the volumes, once every replica left has no destination)
 //	flaminio-meta [--server host:7400] undrain <node>
+//	flaminio-meta [--server host:7400] forget <node>     (a node gone for good, for good)
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
 //	flaminio-meta [--server host:7400] --trust-domain <td> confirm <volume> <node> --replicas-deleted
 //	flaminio-meta [--server host:7400] enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
@@ -261,7 +262,7 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|tombstones|confirm|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|tombstones|confirm|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
   confirm <volume> <node> --replicas-deleted: only through lab.sh vol-confirm, which checks on the
@@ -275,6 +276,11 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   move: refused if the volume's failure domain is strict and does not allow <to> (get shows it).
   drain: exits 1, naming the volumes, once no replica left on the node has a destination. A volume
   that no client holds is moved by a maintenance target, which the drain asks for.
+  forget: only for a node gone for good, and for good: there is no way back, and the id is never used
+  again (a machine that returns registers under a new one). No move, placement or registration to it
+  any more; its releases and tombstones are cleared. Its replicas stay until drained. Prints what it
+  cleared, and in "pending" the volumes being created: run it again once they are. After an error,
+  run it again too (docs/issues/13).
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -611,6 +617,13 @@ func client(args []string, stdout, stderr io.Writer) error {
 		if err = need(1); err == nil {
 			out, err = c.DrainNode(ctx, &metav1.DrainNodeRequest{Node: args[1], Draining: false})
 		}
+	case "forget":
+		// Exactly one node: there is no way back.
+		if len(args) != 2 {
+			err = errors.New("forget needs exactly one argument, a node gone for good")
+			break
+		}
+		out, err = c.ForgetNode(ctx, &metav1.ForgetNodeRequest{Node: args[1]})
 	case "tombstones":
 		// One node's, or every registered node's, each tombstone once, pending for the nodes
 		// among them that list it: the service answers for one store at a time.

@@ -439,7 +439,8 @@ func publish(t *testing.T, s *Service, node string) {
 	}
 }
 
-// Every transition compares the header and the mode; one that takes an epoch, the gate and the
+// Every transition compares the header and the mode, and all but an unhold the mark of the forgotten
+// nodes; one that takes an epoch, the gate and the
 // tombstone's absence too, and only it writes the gate. A gate that moved meanwhile, as by an ISR
 // change, is read again.
 func TestMaintenanceConditions(t *testing.T) {
@@ -457,9 +458,9 @@ func TestMaintenanceConditions(t *testing.T) {
 			call       func() bool
 		}{
 			{"unhold", []string{volume, mode}, []string{volume}, func() bool { return unhold(t, s, id, "a").Applied }},
-			{"attach", []string{volume, mode, gate, tomb}, []string{volume, gate}, func() bool { return maintain(t, s, id, "b").Applied }},
-			{"start", []string{volume, mode, gate, tomb}, []string{volume, gate}, func() bool { _, err := startMaintenance(s, id, "b"); return err == nil }},
-			{"end", []string{volume, mode}, []string{volume}, func() bool { return endMaintenance(t, s, id, "b", readHold(t, s, id).epoch) }},
+			{"attach", []string{volume, mode, forgottenKey, gate, tomb}, []string{volume, gate}, func() bool { return maintain(t, s, id, "b").Applied }},
+			{"start", []string{volume, mode, forgottenKey, gate, tomb}, []string{volume, gate}, func() bool { _, err := startMaintenance(s, id, "b"); return err == nil }},
+			{"end", []string{volume, mode, forgottenKey}, []string{volume}, func() bool { return endMaintenance(t, s, id, "b", readHold(t, s, id).epoch) }},
 		} {
 			before := readHold(t, s, id)
 			tries := 0
@@ -468,7 +469,7 @@ func TestMaintenanceConditions(t *testing.T) {
 				var compared, written []string
 				for _, c := range cmps {
 					compared = append(compared, c.Key)
-					if (c.Rev == 0) != (c.Key == tomb) {
+					if (c.Rev == 0) != (c.Key == tomb || c.Key == forgottenKey) {
 						t.Errorf("%s compares %s at %d", x.name, c.Key, c.Rev)
 					}
 				}

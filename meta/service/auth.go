@@ -62,7 +62,7 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 	var allowed bool
 	switch method {
 	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain", "PrepareVolumeUse",
-		"UnholdVolume", "AttachMaintenance":
+		"UnholdVolume", "AttachMaintenance", "ForgetNode":
 		allowed = admin
 	case "ReserveInitialization", "StartInitialization", "FinishInitialization":
 		r := req.(*metav1.InitializationRequest)

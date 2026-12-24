@@ -1,10 +1,13 @@
 package domain
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -334,5 +337,73 @@ func TestTombstoneRecordCaps(t *testing.T) {
 		if err := c.decode(append(full, ' ')); err == nil {
 			t.Fatalf("%s over its cap was decoded", c.name)
 		}
+	}
+}
+
+// TestForgetVectors replays the nodes that the Rust model forgets: each leaves the chunk's releases
+// at once, and no later drop releases a store of it again (docs/issues/13, S19).
+func TestForgetVectors(t *testing.T) {
+	f, err := os.Open("../testdata/isr-identity-vectors.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	type vector struct {
+		Op      string `json:"op"`
+		Node    string `json:"node"`
+		Applied bool   `json:"applied"`
+		After   struct {
+			Released []string `json:"released"`
+		} `json:"after"`
+	}
+	released := func(x vector) []ReplicaRef {
+		var refs []ReplicaRef
+		for _, name := range x.After.Released {
+			node, store, _ := strings.Cut(name, "/")
+			refs = append(refs, ReplicaRef{Node: node, DeviceUUID: store})
+		}
+		return refs
+	}
+	var before []ReplicaRef
+	var forgotten []string
+	took, none, later := 0, 0, 0
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<20)
+	for line := 1; sc.Scan(); line++ {
+		var x vector
+		if err := json.Unmarshal(sc.Bytes(), &x); err != nil {
+			t.Fatalf("line %d: %v", line, err)
+		}
+		after := released(x)
+		switch x.Op {
+		case "create":
+			forgotten = nil
+		case "forget":
+			c := IdentityChunk{IdentitySchema: IdentitySchema, ReleasedRefs: before}
+			if Forget(&c, x.Node) != x.Applied || !slices.Equal(c.ReleasedRefs, after) {
+				t.Fatalf("line %d: forgetting %s leaves %v of %v, the Rust model says %v", line, x.Node, c.ReleasedRefs, before, after)
+			}
+			forgotten = append(forgotten, x.Node)
+			if x.Applied {
+				took++
+			} else {
+				none++
+			}
+		}
+		if len(forgotten) > 0 {
+			later++
+		}
+		for _, r := range after {
+			if slices.Contains(forgotten, r.Node) {
+				t.Fatalf("line %d: %v of a forgotten node is released", line, r)
+			}
+		}
+		before = after
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if took < 20 || none < 5 || later < 500 {
+		t.Errorf("too few forgotten nodes: %d released, %d not, %d lines after one", took, none, later)
 	}
 }

@@ -42,6 +42,7 @@ const (
 	MetadataService_ConfirmDeletion_FullMethodName         = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
 	MetadataService_ListReleases_FullMethodName            = "/flaminio.meta.v1.MetadataService/ListReleases"
 	MetadataService_ConfirmRelease_FullMethodName          = "/flaminio.meta.v1.MetadataService/ConfirmRelease"
+	MetadataService_ForgetNode_FullMethodName              = "/flaminio.meta.v1.MetadataService/ForgetNode"
 	MetadataService_Attach_FullMethodName                  = "/flaminio.meta.v1.MetadataService/Attach"
 	MetadataService_PrepareVolumeUse_FullMethodName        = "/flaminio.meta.v1.MetadataService/PrepareVolumeUse"
 	MetadataService_ReserveInitialization_FullMethodName   = "/flaminio.meta.v1.MetadataService/ReserveInitialization"
@@ -124,6 +125,11 @@ type MetadataServiceClient interface {
 	// Confirms that this node has deleted the listed copies, at the revisions listed: all or none.
 	// Until then the chunk cannot move back to the store. Caller: that node's data plane.
 	ConfirmRelease(ctx context.Context, in *ConfirmReleaseRequest, opts ...grpc.CallOption) (*ConfirmReleaseResponse, error)
+	// Forgets a node that is gone for good, for good: marks it (from then on no move, placement,
+	// replacement, registration or maintenance attach to it, no release of its stores, and no
+	// tombstone that names them), then takes its stores out of every release, fence-holder list and
+	// tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
+	ForgetNode(ctx context.Context, in *ForgetNodeRequest, opts ...grpc.CallOption) (*ForgetNodeResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
@@ -199,7 +205,8 @@ type MetadataServiceClient interface {
 	CompleteInitialReplicas(ctx context.Context, in *CompleteInitialReplicasRequest, opts ...grpc.CallOption) (*CompleteInitialReplicasResponse, error)
 	// Opens a private bootstrap grant for one Hello attempt. Caller: that node's data plane.
 	OpenReplicaGrant(ctx context.Context, in *OpenReplicaGrantRequest, opts ...grpc.CallOption) (*OpenReplicaGrantResponse, error)
-	// Reads the next grant assignment page. Caller: that node's data plane.
+	// Reads the next grant assignment page: one row for each requested chunk, ROLE_NOT_HELD for one
+	// not assigned to the caller's store. Caller: that node's data plane.
 	ReadReplicaGrantPage(ctx context.Context, in *ReadReplicaGrantPageRequest, opts ...grpc.CallOption) (*ReadReplicaGrantPageResponse, error)
 	// Linearizes a complete grant. Caller: that node's data plane.
 	FinishReplicaGrant(ctx context.Context, in *FinishReplicaGrantRequest, opts ...grpc.CallOption) (*FinishReplicaGrantResponse, error)
@@ -368,6 +375,16 @@ func (c *metadataServiceClient) ConfirmRelease(ctx context.Context, in *ConfirmR
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ConfirmReleaseResponse)
 	err := c.cc.Invoke(ctx, MetadataService_ConfirmRelease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ForgetNode(ctx context.Context, in *ForgetNodeRequest, opts ...grpc.CallOption) (*ForgetNodeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ForgetNodeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ForgetNode_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -724,6 +741,11 @@ type MetadataServiceServer interface {
 	// Confirms that this node has deleted the listed copies, at the revisions listed: all or none.
 	// Until then the chunk cannot move back to the store. Caller: that node's data plane.
 	ConfirmRelease(context.Context, *ConfirmReleaseRequest) (*ConfirmReleaseResponse, error)
+	// Forgets a node that is gone for good, for good: marks it (from then on no move, placement,
+	// replacement, registration or maintenance attach to it, no release of its stores, and no
+	// tombstone that names them), then takes its stores out of every release, fence-holder list and
+	// tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
+	ForgetNode(context.Context, *ForgetNodeRequest) (*ForgetNodeResponse, error)
 	// Makes a node the volume's target under a new epoch, and issues its capability token.
 	// Caller: an administrator (the CSI controller, the failover controller); or, with
 	// only_if_target, the node's agent for itself.
@@ -799,7 +821,8 @@ type MetadataServiceServer interface {
 	CompleteInitialReplicas(context.Context, *CompleteInitialReplicasRequest) (*CompleteInitialReplicasResponse, error)
 	// Opens a private bootstrap grant for one Hello attempt. Caller: that node's data plane.
 	OpenReplicaGrant(context.Context, *OpenReplicaGrantRequest) (*OpenReplicaGrantResponse, error)
-	// Reads the next grant assignment page. Caller: that node's data plane.
+	// Reads the next grant assignment page: one row for each requested chunk, ROLE_NOT_HELD for one
+	// not assigned to the caller's store. Caller: that node's data plane.
 	ReadReplicaGrantPage(context.Context, *ReadReplicaGrantPageRequest) (*ReadReplicaGrantPageResponse, error)
 	// Linearizes a complete grant. Caller: that node's data plane.
 	FinishReplicaGrant(context.Context, *FinishReplicaGrantRequest) (*FinishReplicaGrantResponse, error)
@@ -875,6 +898,9 @@ func (UnimplementedMetadataServiceServer) ListReleases(context.Context, *ListRel
 }
 func (UnimplementedMetadataServiceServer) ConfirmRelease(context.Context, *ConfirmReleaseRequest) (*ConfirmReleaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ConfirmRelease not implemented")
+}
+func (UnimplementedMetadataServiceServer) ForgetNode(context.Context, *ForgetNodeRequest) (*ForgetNodeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ForgetNode not implemented")
 }
 func (UnimplementedMetadataServiceServer) Attach(context.Context, *AttachRequest) (*AttachResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Attach not implemented")
@@ -1235,6 +1261,24 @@ func _MetadataService_ConfirmRelease_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MetadataServiceServer).ConfirmRelease(ctx, req.(*ConfirmReleaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ForgetNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ForgetNodeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ForgetNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ForgetNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ForgetNode(ctx, req.(*ForgetNodeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1841,6 +1885,10 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ConfirmRelease",
 			Handler:    _MetadataService_ConfirmRelease_Handler,
+		},
+		{
+			MethodName: "ForgetNode",
+			Handler:    _MetadataService_ForgetNode_Handler,
 		},
 		{
 			MethodName: "Attach",

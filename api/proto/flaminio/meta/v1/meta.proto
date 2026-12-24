@@ -60,6 +60,11 @@ service MetadataService {
   // Confirms that this node has deleted the listed copies, at the revisions listed: all or none.
   // Until then the chunk cannot move back to the store. Caller: that node's data plane.
   rpc ConfirmRelease(ConfirmReleaseRequest) returns (ConfirmReleaseResponse);
+  // Forgets a node that is gone for good, for good: marks it (from then on no move, placement,
+  // replacement, registration or maintenance attach to it, no release of its stores, and no
+  // tombstone that names them), then takes its stores out of every release, fence-holder list and
+  // tombstone. Its replicas stay until moved off. Rerunnable. Caller: an administrator.
+  rpc ForgetNode(ForgetNodeRequest) returns (ForgetNodeResponse);
 
   // Makes a node the volume's target under a new epoch, and issues its capability token.
   // Caller: an administrator (the CSI controller, the failover controller); or, with
@@ -136,7 +141,8 @@ service MetadataService {
   rpc CompleteInitialReplicas(CompleteInitialReplicasRequest) returns (CompleteInitialReplicasResponse);
   // Opens a private bootstrap grant for one Hello attempt. Caller: that node's data plane.
   rpc OpenReplicaGrant(OpenReplicaGrantRequest) returns (OpenReplicaGrantResponse);
-  // Reads the next grant assignment page. Caller: that node's data plane.
+  // Reads the next grant assignment page: one row for each requested chunk, ROLE_NOT_HELD for one
+  // not assigned to the caller's store. Caller: that node's data plane.
   rpc ReadReplicaGrantPage(ReadReplicaGrantPageRequest) returns (ReadReplicaGrantPageResponse);
   // Linearizes a complete grant. Caller: that node's data plane.
   rpc FinishReplicaGrant(FinishReplicaGrantRequest) returns (FinishReplicaGrantResponse);
@@ -469,6 +475,20 @@ message ConfirmReleaseRequest {
 
 message ConfirmReleaseResponse {}
 
+message ForgetNodeRequest {
+  string node = 1;
+}
+
+message ForgetNodeResponse {
+  // Cleared by this run.
+  uint32 releases = 1;
+  uint32 fence_holds = 2;
+  uint32 tombstones = 3;
+  // Volumes still being created that were admitted before placement left the node out, so they may
+  // place replicas there: run again once they are created.
+  repeated string pending = 4;
+}
+
 message AttachRequest {
   string volume = 1;
   string node = 2;
@@ -759,6 +779,9 @@ enum Role {
   ROLE_MOVE_DEST = 3;
   ROLE_REPLACEMENT_DEST = 4;
   ROLE_REJOIN = 5;
+  // The chunk's record does not name the caller's store: the row gives it nothing, and has no
+  // operation.
+  ROLE_NOT_HELD = 6;
 }
 
 message SessionAssignment {

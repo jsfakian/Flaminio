@@ -646,6 +646,40 @@ func TestUnholdAndMaintain(t *testing.T) {
 	}
 }
 
+// forget takes exactly one node, prints what it cleared, and says that there is no way back
+// (docs/issues/13, S19).
+func TestForget(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	// Its one replica is on fl-a.
+	if err := f.create("v"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.run(admin, "delete", "v"); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.total()
+	for _, args := range [][]string{{"forget"}, {"forget", "fl-a", "fl-c"}} {
+		if _, _, err := f.run(admin, args...); err == nil || f.total() != calls {
+			t.Fatalf("%v: %v, %d calls", args, err, f.total()-calls)
+		}
+	}
+	out, _, err := f.run(admin, "forget", "fl-a")
+	var r struct{ Tombstones int }
+	if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.Tombstones != 1 {
+		t.Fatalf("forget: %q, %v", out, err)
+	}
+	if out, _, err = f.run(admin, "forget", "fl-a"); err != nil || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("forget again: %q, %v", out, err)
+	}
+	if _, _, err := f.run(admin, "undrain", "fl-a"); err == nil || !strings.Contains(err.Error(), "is forgotten") {
+		t.Fatalf("undrain: %v", err)
+	}
+	if !strings.Contains(usage, "|forget|") || !strings.Contains(usage, "gone for good, and for good") {
+		t.Fatal("the usage text does not say that forget is for good, for a node gone for good")
+	}
+}
+
 // S15 of docs/issues/16: a node's data plane, at the right address and signed by the same CA,
 // does not pass for the metadata service.
 func TestClientChecksMeta(t *testing.T) {

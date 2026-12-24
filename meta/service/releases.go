@@ -203,8 +203,12 @@ func (s *Service) ConfirmRelease(ctx context.Context, r *metav1.ConfirmReleaseRe
 	return nil, status.Error(codes.Aborted, "too much contention")
 }
 
-// requireObserved refuses a caller whose store is not the one its node last registered.
+// requireObserved refuses a caller whose store is not the one its node last registered, or whose
+// node is forgotten.
 func (s *Service) requireObserved(ctx context.Context, ref domain.ReplicaRef, generation uint64) (int64, error) {
+	if _, err := s.refuseForgotten(ctx, ref.Node); err != nil {
+		return 0, err
+	}
 	life, rev, ok, err := s.readLifetime(ctx, ref.Node)
 	if err != nil {
 		return 0, errStatus(err)

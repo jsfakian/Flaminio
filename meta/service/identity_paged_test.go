@@ -321,8 +321,8 @@ func TestLostStoreKeepsItsMembershipUntilReplaced(t *testing.T) {
 		if c := chunk(); !proto.Equal(c.IsrRefs[1], oldB) || !proto.Equal(c.ReplicaRefs[1], oldB) {
 			t.Fatalf("registration rewrote membership: %+v", c)
 		}
-		if _, err := role("b"); code(err) != codes.FailedPrecondition {
-			t.Fatalf("the new store stands for the lost one: %v", err)
+		if got, err := role("b"); err != nil || got != metav1.Role_ROLE_NOT_HELD {
+			t.Fatalf("the new store stands for the lost one: %v %v", got, err)
 		}
 		if isr(oldA, newB).GetApplied() {
 			t.Fatal("the new store joined the ISR in the lost one's place")
@@ -350,8 +350,8 @@ func TestLostStoreKeepsItsMembershipUntilReplaced(t *testing.T) {
 		if got, err := role("b"); err != nil || got != metav1.Role_ROLE_REPLACEMENT_DEST {
 			t.Fatalf("destination role: %v %v", got, err)
 		}
-		if _, err := role("a"); code(err) != codes.FailedPrecondition {
-			t.Fatalf("an empty store was granted the lost chunk: %v", err)
+		if got, err := role("a"); err != nil || got != metav1.Role_ROLE_NOT_HELD {
+			t.Fatalf("an empty store was granted the lost chunk: %v %v", got, err)
 		}
 		c := chunk()
 		if len(c.IsrRefs) != 1 || !proto.Equal(c.IsrRefs[0], oldA) {
