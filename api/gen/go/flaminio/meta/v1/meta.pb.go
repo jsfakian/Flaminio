@@ -2590,7 +2590,10 @@ type ListReleasesResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Volumes []*VolumeReleases      `protobuf:"bytes,1,rep,name=volumes,proto3" json:"volumes,omitempty"`
 	// Empty when the sweep is complete. A page may list nothing and still continue.
-	NextCursor    string `protobuf:"bytes,2,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
+	NextCursor string `protobuf:"bytes,2,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
+	// For administrators: volumes with a copy on the store, placed or released, that the listing cannot
+	// speak for: being created or deleted, quarantined, or with a record that cannot be read.
+	LeftOut       []string `protobuf:"bytes,3,rep,name=left_out,json=leftOut,proto3" json:"left_out,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2637,6 +2640,13 @@ func (x *ListReleasesResponse) GetNextCursor() string {
 		return x.NextCursor
 	}
 	return ""
+}
+
+func (x *ListReleasesResponse) GetLeftOut() []string {
+	if x != nil {
+		return x.LeftOut
+	}
+	return nil
 }
 
 type ConfirmReleaseRequest struct {
@@ -7646,11 +7656,12 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\x13ListReleasesRequest\x12.\n" +
 	"\x03ref\x18\x14 \x01(\v2\x1c.flaminio.meta.v1.ReplicaRefR\x03ref\x12:\n" +
 	"\x19observed_store_generation\x18\x15 \x01(\x04R\x17observedStoreGeneration\x12\x16\n" +
-	"\x06cursor\x18\x16 \x01(\tR\x06cursor\"s\n" +
+	"\x06cursor\x18\x16 \x01(\tR\x06cursor\"\x8e\x01\n" +
 	"\x14ListReleasesResponse\x12:\n" +
 	"\avolumes\x18\x01 \x03(\v2 .flaminio.meta.v1.VolumeReleasesR\avolumes\x12\x1f\n" +
 	"\vnext_cursor\x18\x02 \x01(\tR\n" +
-	"nextCursor\"\xa3\x02\n" +
+	"nextCursor\x12\x19\n" +
+	"\bleft_out\x18\x03 \x03(\tR\aleftOut\"\xa3\x02\n" +
 	"\x15ConfirmReleaseRequest\x12\x16\n" +
 	"\x06volume\x18\x01 \x01(\tR\x06volume\x126\n" +
 	"\x06chunks\x18\x03 \x03(\v2\x1e.flaminio.meta.v1.ChunkReleaseR\x06chunks\x12.\n" +

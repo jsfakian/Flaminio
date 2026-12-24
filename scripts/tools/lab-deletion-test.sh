@@ -587,6 +587,7 @@ run_on_vm() {
     local f=$w/copies/$1
     [[ ${2##*/} == node.sh && $3 == copies ]] || { deletion_run_on_vm "$@"; return; }
     [[ $4 == "$VOL" ]] || return 9
+    [[ -s $f ]] || return 3
     rec "copies $1 $(head -1 "$f")"
     head -1 "$f"
     [[ ($(head -1 "$f") != ok && ! -e $w/lies) || -e $w/unconfirmed ]] || jq -c 'del(.volume.chunks[].releasedRefs)' "$w/meta/$VOL" >"$w/x"
@@ -630,10 +631,13 @@ said "timed out after 120s waiting for fl-c to delete its copies of vol1"
 run "drain-test, fl-b's copies are not listed" 1 'lab_of_drains "ok" "ok"; cmd_drain_test'
 said "fl-b lists no copy of vol1"
 called "metactl drain" no
+run "drain-test, fl-b cannot list its copies" 1 'lab_of_drains "$held" "ok"; : >"$w/copies/fl-b"; cmd_drain_test'
+said "fl-b cannot list its copies of vol1"
+called "metactl drain" no
 run "drain-test, a copy of an earlier move" 1 'lab_of_drains "$held" "ok"; released vol1 fl-c; cmd_drain_test'
 said "timed out after 120s waiting for earlier moves' copies of vol1"
 called "metactl drain" no
-moves=$(sed -n '/^\[\[ -n $(copies_on_disk/,/^log "reading back/p' "$SCRIPTS/checks/resync.sh")
+moves=$(sed -n '/^have=$(copies_on_disk/,/^log "reading back/p' "$SCRIPTS/checks/resync.sh")
 [[ $moves == *"metactl"*" move "* ]] || { what="resync.sh" && fail "its moves are not found"; }
 rx() { echo 0; }
 lab_of_moves() { # FL-A'S LISTS
@@ -648,6 +652,9 @@ run "resync.sh, the source keeps its copies" 1 'FROM=fl-a; lab_of_moves "$held";
 said "timed out after 120s waiting for fl-a to delete its copies of vol1"
 run "resync.sh, the source's copies are not listed" 1 'FROM=fl-a; lab_of_moves ok; eval "$moves"'
 said "fl-a lists no copy of vol1"
+run "resync.sh, the source cannot list its copies" 1 'FROM=fl-a; lab_of_moves ok; : >"$w/copies/fl-a"; eval "$moves"'
+said "fl-a cannot list its copies of vol1"
+called "metactl move" no
 called "metactl move" no
 
 # --- resync.sh's cleanup: a volume that stays is told ---

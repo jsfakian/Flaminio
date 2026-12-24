@@ -3,6 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -33,7 +35,9 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 	if _, _, err := s.requireActive(ctx); err != nil {
 		return nil, err
 	}
-	if caller, ok := callerOf(ctx); !ok || caller.Admin == "" {
+	caller, ok := callerOf(ctx)
+	admin := ok && caller.Admin != ""
+	if !admin {
 		if _, err := s.requireObserved(ctx, ref, r.GetObservedStoreGeneration()); err != nil {
 			return nil, err
 		}
@@ -60,16 +64,27 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 	var volume string
 	var header *domain.IdentityHeader // of volume, unless its releases are not to be deleted
 	var listed *metav1.VolumeReleases
+	leaveOut := func(id string) {
+		if n := len(out.LeftOut); admin && (n == 0 || out.LeftOut[n-1] != id) {
+			out.LeftOut = append(out.LeftOut, id)
+		}
+	}
 	for _, rec := range records {
 		id, index, ok := parseChunkKey(rec.Entry.Key)
 		// Most chunks release nothing: look for the store before decoding.
-		if !rec.Found || !ok || !bytes.Contains(rec.Entry.Value, []byte(`"released_refs"`)) ||
-			!bytes.Contains(rec.Entry.Value, []byte(ref.DeviceUUID)) {
+		released := bytes.Contains(rec.Entry.Value, []byte(`"released_refs"`))
+		if !rec.Found || !ok || !released && !admin || !bytes.Contains(rec.Entry.Value, []byte(ref.DeviceUUID)) {
 			continue
 		}
 		if id != volume {
 			volume, header, listed = id, nil, nil
 			h, _, err := s.readIdentityHeader(ctx, id)
+			// One damaged header must not hold up the sweep of every other volume.
+			var syntax *json.SyntaxError
+			var typed *json.UnmarshalTypeError
+			if errors.As(err, &syntax) || errors.As(err, &typed) {
+				err = status.Error(codes.DataLoss, err.Error())
+			}
 			switch status.Code(errStatus(err)) {
 			case codes.OK:
 				// A volume being deleted has its copies deleted under its tombstone.
@@ -82,10 +97,18 @@ func (s *Service) ListReleases(ctx context.Context, r *metav1.ListReleasesReques
 			}
 		}
 		if header == nil {
+			leaveOut(id)
+			continue
+		}
+		if !released {
 			continue
 		}
 		c, err := domain.DecodeIdentityChunk(rec.Entry.Value, header.Replicas)
-		if err != nil || !domain.ConfirmRelease(&c, ref) {
+		if err != nil {
+			leaveOut(id)
+			continue
+		}
+		if !domain.ConfirmRelease(&c, ref) {
 			continue
 		}
 		if listed == nil {

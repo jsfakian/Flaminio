@@ -833,6 +833,11 @@ places, and later the volumes' ids, would stay taken, and only `forget` would fr
    metactl tombstones NODE
    ```
 
+   `releases` also names, in `leftOut`, the volumes with a copy there that it cannot speak for: being created or
+   deleted, quarantined, or with a record that cannot be read. Finish or repeat what is under way (`make vol-delete`), and
+   format nothing while one is named. A volume from before store identity can also name the node in `fencedRefs`
+   (`metactl get`): only its deletion, or `forget`, ends that.
+
    Both ask for the store that the node has now, and `releases` fails if none is known: stop there then. A
    `releasedRefs` entry of the node with another `deviceUuid` (`metactl get`) waits for a store that is gone already:
    waiting does not help, and formatting again harms nothing. Only `forget` clears it, which retires the node's id.

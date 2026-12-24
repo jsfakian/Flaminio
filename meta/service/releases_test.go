@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"math/big"
 	"net"
+	"slices"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -292,6 +293,68 @@ func TestListReleasesPages(t *testing.T) {
 		}
 		if !tombstoned(t, s, "b", "v") {
 			t.Fatal("the released copy is not on the tombstone")
+		}
+	})
+}
+
+// An administrator is told which volumes with a copy on the store the listing cannot speak for; a
+// node's sweep is not.
+func TestListReleasesNamesWhatItLeavesOut(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s := releaseFixture(t, store)
+		list := func(ctx context.Context, node string) *metav1.ListReleasesResponse {
+			t.Helper()
+			r, err := s.ListReleases(ctx, &metav1.ListReleasesRequest{Ref: refsOfNodes(node)[0], ObservedStoreGeneration: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+		admin := context.WithValue(context.Background(), identityKey{}, pki.Identity{TrustDomain: "lab", Admin: "ops"})
+		carryOut(t, s, "v", "b", "c")
+		if r := list(admin, "b"); len(r.Volumes) != 1 || len(r.LeftOut) != 0 {
+			t.Fatalf("healthy: %v", r)
+		}
+		key := volumeKey("v")
+		e, _, err := store.Get(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := func(f func(*domain.IdentityHeader)) []byte {
+			h := headerOf(t, s, "v")
+			f(&h)
+			b, err := domain.EncodeIdentityHeader(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		for what, header := range map[string][]byte{
+			"being deleted": change(func(h *domain.IdentityHeader) { h.Deleting = true }),
+			"damaged":       []byte("not json"),
+		} {
+			writeTestOps(t, store, kv.Op{Key: key, Value: header})
+			// c holds a placed copy, b a released one.
+			for _, node := range []string{"b", "c"} {
+				if r := list(admin, node); len(r.Volumes) != 0 || !slices.Equal(r.LeftOut, []string{"v"}) {
+					t.Fatalf("%s, on %s: %v", what, node, r)
+				}
+			}
+			if r := releaseList(t, s, "b", ""); len(r.Volumes) != 0 || len(r.LeftOut) != 0 {
+				t.Fatalf("%s, for the node: %v", what, r)
+			}
+			if r := list(admin, "e"); len(r.LeftOut) != 0 {
+				t.Fatalf("%s, on a node without a copy: %v", what, r)
+			}
+			writeTestOps(t, store, kv.Op{Key: key, Value: e.Value})
+		}
+		chunk, _, err := store.Get(context.Background(), chunkKey("v", 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestOps(t, store, kv.Op{Key: chunkKey("v", 0), Value: chunk.Value[:len(chunk.Value)-1]})
+		if r := list(admin, "b"); len(r.Volumes) != 0 || !slices.Equal(r.LeftOut, []string{"v"}) {
+			t.Fatalf("a damaged chunk record: %v", r)
 		}
 	})
 }

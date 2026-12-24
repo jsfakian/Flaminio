@@ -273,7 +273,8 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   volumes being created: run it again once they are. After an error, run it again too
   (docs/issues/13).
   releases: the chunks moved off <node> whose copies its present store has yet to delete, by volume;
-  {} if there are none. A volume being created or deleted, or quarantined, is left out.
+  {} if there are none. "leftOut" names the volumes with a copy there that it cannot speak for: being
+  created or deleted, quarantined, or with a record that cannot be read. Format no store with either.
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
 
@@ -345,6 +346,11 @@ func listReleases(ctx context.Context, c metav1.MetadataServiceClient, node stri
 				continue
 			}
 			all.Volumes = append(all.Volumes, v)
+		}
+		for _, id := range r.GetLeftOut() {
+			if n := len(all.LeftOut); n == 0 || all.LeftOut[n-1] != id {
+				all.LeftOut = append(all.LeftOut, id)
+			}
 		}
 		if cursor = r.GetNextCursor(); cursor == "" {
 			return all, nil

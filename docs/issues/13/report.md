@@ -611,3 +611,11 @@ All of it is built or corrected, none dropped (decisions, after item 4).
 ### Conformance, second run — b7cb9f96: PASS
 
 All ten gaps are closed. Left: Nits in the records, now written down, and the lab runs, which are owed.
+
+### Round 4, what the conformance check had asked for — b7cb9f96 (code and security)
+
+No Critical, High or Medium.
+- **R4-1 (Low):** the guide's wait before a store is formatted passed with a release of a quarantined or half deleted
+  volume. `releases` names such volumes now. Its test found that one damaged header failed the listing for all volumes, so
+  that the node deleted no released copy: fixed.
+- **Three Nits,** fixed: a comment, two checks that took a failed command for an empty list, a long line.

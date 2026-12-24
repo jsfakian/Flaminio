@@ -2,7 +2,8 @@
 # Lab check for follow-ups §3: a 16 GiB RF1 volume with 64 MiB written at the start of each of
 # its 64 chunks (4 GiB) on FROM, every chunk moved to TO, where it has no replica: a resync into
 # an empty replica. Fails if TO receives more than 4.5 GiB over the overlay, if FROM has not deleted
-# its copies 120 s after the moves (docs/issues/13), or if the data does not read back. FROM must have no volume attached; the check volume is deleted at the end.
+# its copies 120 s after the moves (docs/issues/13), or if the data does not read back. FROM must have
+# no volume attached; the check volume is deleted at the end.
 #   FROM=fl-a TO=fl-b scripts/checks/resync.sh
 set -euo pipefail
 # shellcheck source=../lib.sh
@@ -55,7 +56,8 @@ vssh "$FROM" "set -e; for _ in \$(seq 100); do [[ -b $dev ]] && break; sleep 0.1
         sudo dd if=/tmp/$VOL of=$dev bs=1M seek=\$((c * 256)) oflag=direct conv=notrunc status=none
     done"
 
-[[ -n $(copies_on_disk "$FROM") ]] || die "$FROM lists no copy of $VOL: an empty list after the moves would show nothing"
+have=$(copies_on_disk "$FROM") || die "$FROM cannot list its copies of $VOL"
+[[ -n $have ]] || die "$FROM lists no copy of $VOL: an empty list after the moves would show nothing"
 rx0=$(rx)
 start=$SECONDS
 for c in $(seq 0 $((CHUNKS - 1))); do metactl "$VM_A" "$VM_A" move "$VOL" "$c" "$FROM" "$TO" >/dev/null; done

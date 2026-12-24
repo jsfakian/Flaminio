@@ -2227,7 +2227,7 @@ left_nothing_on() {
 # its copies.
 cmd_drain_test() {
     valid_id "$VOL" || die "invalid volume id"
-    local load_pid rc=0 start dev
+    local load_pid rc=0 start dev have
     ensure_nodes
     ensure_node_c
     cmd_vol attach a
@@ -2235,7 +2235,8 @@ cmd_drain_test() {
     wait_isr_full
     log "$VOL: $(chunks_on "$VM_B") chunks on $VM_B, $(chunks_on "$VM_C") on $VM_C"
     wait_for "earlier moves' copies of $VOL to be deleted" 120 no_releases
-    [[ -n $(copies_on_disk "$VM_B") ]] || die "$VM_B lists no copy of $VOL: an empty list after the drain would show nothing"
+    have=$(copies_on_disk "$VM_B") || die "$VM_B cannot list its copies of $VOL"
+    [[ -n $have ]] || die "$VM_B lists no copy of $VOL: an empty list after the drain would show nothing"
 
     log "verified write load on $VM_A; draining $VM_B into $VM_C meanwhile"
     dev=$(node_device "$VM_A" "$VOL")

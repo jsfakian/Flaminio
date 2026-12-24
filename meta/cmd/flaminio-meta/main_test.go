@@ -555,6 +555,13 @@ func TestReleases(t *testing.T) {
 		len(r.Volumes[0].Chunks) != 2 || r.Volumes[0].Chunks[0].Chunk != 3 || r.Volumes[0].Chunks[1].Chunk != 69 {
 		t.Fatalf("releases: %q, %v", out, err)
 	}
+	// Its header damaged, the volume is named once, though its chunks fill two pages.
+	if ok, err := f.store.Txn(ctx, nil, []kv.Op{{Key: "/flaminio/v1/volumes/v", Value: []byte("not json")}}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if out, _, err = f.run(admin, "releases", "fl-s"); err != nil || strings.Join(strings.Fields(out), "") != `{"leftOut":["v"]}` {
+		t.Fatalf("a damaged volume: %q, %v", out, err)
+	}
 	for _, args := range [][]string{{"releases"}, {"releases", "fl-x"}} {
 		if _, _, err := f.run(admin, args...); err == nil {
 			t.Fatalf("%v succeeded", args)

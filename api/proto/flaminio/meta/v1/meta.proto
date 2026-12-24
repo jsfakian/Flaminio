@@ -461,6 +461,9 @@ message ListReleasesResponse {
   repeated VolumeReleases volumes = 1;
   // Empty when the sweep is complete. A page may list nothing and still continue.
   string next_cursor = 2;
+  // For administrators: volumes with a copy on the store, placed or released, that the listing cannot
+  // speak for: being created or deleted, quarantined, or with a record that cannot be read.
+  repeated string left_out = 3;
 }
 
 message ConfirmReleaseRequest {
