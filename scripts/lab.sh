@@ -926,7 +926,7 @@ cmd_node() {
 }
 
 # vol create|attach VM|detach VM|show|delete: the test volume, as the lab administrator. delete
-# deletes its replicas too, and waits for its tombstone to go (delete_volume). detach also records
+# waits until its nodes have deleted its copies and its tombstone is gone (delete_volume). detach also records
 # that no client holds the volume, so that a drain may move it (docs/issues/17).
 cmd_vol() {
     valid_id "$VOL" || die "invalid volume id"
@@ -2328,9 +2328,6 @@ cmd_domain_drain_test() {
     VOL=dz18b
     domain_volume bestEffort
     domain_drain "$VM_B" "$VM_C"
-    # Back, so that no replica on fl-c has to be deleted with the volume.
-    domain_drain "$VM_C" "$VM_B"
-    wait_for "$VM_C to delete its released copies of $VOL" 120 no_releases_on_c
     delete_volume "$VOL"
     zone_of_c ""
     trap - EXIT
@@ -2658,7 +2655,7 @@ bench_summary() {
         }' "$1"
 }
 
-# --- Deleting volumes, and confirming a deletion by hand (docs/issues/14) ---
+# --- Deleting volumes (docs/issues/14) ---
 
 # Every data node: the data VMs, and fl-c once it is created.
 data_vms() {
@@ -2864,7 +2861,7 @@ meta_failed() {
     die "$1: $2"
 }
 
-# volume_nodes VOLUME: where delete_volume detaches and deletes VOLUME. Every data VM, and the
+# volume_nodes VOLUME: where delete_volume detaches VOLUME, and which nodes must run. Every data VM, and the
 # physical nodes where it is attached, or has replicas or pending deletions; if it is on physical
 # nodes alone, only those: the VMs' nodes, which #83 refuses to start, hold nothing of it. With no
 # record and no tombstone, the physical members, if there are any, for the same reason.
@@ -2882,8 +2879,7 @@ volume_nodes() {
         meta_retry tombstones || rc=$?
         ((rc != 255)) || lost "$VM_A"
         ((rc == 0)) || meta_failed tombstones "$META_ERR"
-        nodes=$(jq -r --arg v "$vol" '[.tombstones // [] | .[] | select(.volume == $v) | .pending // [] | .[]] | unique | .[]' <<<"$META_OUT") ||
-            die "reading $vol's tombstone failed"
+        nodes=$(pending_for "$vol") || die "reading $vol's tombstone failed"
     fi
     for node in $nodes; do
         if is_phys "$node"; then
@@ -2903,11 +2899,11 @@ volume_nodes() {
     fi
 }
 
-# volume_step VOLUME NODE detach|delete: node.sh's, on a physical node with its containers checked.
-volume_step() {
-    local vol=$1 node=$2 action=$3 guarded=()
-    ! is_phys "$node" || guarded=(phys_checked "$node" "the $action of $vol")
-    ENV_VARS=$(guest_env "VOLUME=$vol") "${guarded[@]}" run_on_member "$node" "$SCRIPTS/guest/node.sh" "$action" </dev/null
+# volume_detach VOLUME NODE: node.sh detach, on a physical node with its containers checked.
+volume_detach() {
+    local vol=$1 node=$2 guarded=()
+    ! is_phys "$node" || guarded=(phys_checked "$node" "the detach of $vol")
+    ENV_VARS=$(guest_env "VOLUME=$vol") "${guarded[@]}" run_on_member "$node" "$SCRIPTS/guest/node.sh" detach </dev/null
 }
 
 # detach_all VOLUME [NODES]: detaches VOLUME on NODES (every data VM), and prints those whose node
@@ -2917,7 +2913,7 @@ detach_all() {
     [[ -n $nodes ]] || nodes=$(data_vms)
     for vm in $nodes; do
         rc=0
-        out=$(volume_step "$vol" "$vm" detach) || rc=$?
+        out=$(volume_detach "$vol" "$vm") || rc=$?
         case "$rc $out" in
             "0 detached" | "0 not attached") ;;
             "3 not running") echo "$vm" ;;
@@ -2927,41 +2923,17 @@ detach_all() {
     done
 }
 
-# detached_everywhere VOLUME: VOLUME is attached on no data node, and no stopped node's data plane
-# still runs.
-detached_everywhere() {
-    local vol=$1 vm out rc
-    for vm in $(data_vms); do
-        rc=0
-        out=$(ENV_VARS=$(guest_env "VOLUME=$vol") run_on_vm "$vm" "$SCRIPTS/guest/node.sh" detach) || rc=$?
-        case "$rc $out" in
-            "0 not attached") ;;
-            "3 not running")
-                rc=0
-                out=$(vssh "$vm" "pgrep -x flaminio-io || true") || rc=$?
-                ((rc != 255)) || lost "$vm"
-                ((rc == 0)) || die "$vm: looking for flaminio-io failed (exit $rc)"
-                [[ -z $out ]] || die "$vm: flaminio-node is not running, but flaminio-io is (${out//$'\n'/ }): stop it first"
-                ;;
-            "0 detached") die "$vol was attached on $vm: whatever attaches it must stop first" ;;
-            255*) lost "$vm" ;;
-            *) die "detach $vol on $vm: ${out:-exit $rc}" ;;
-        esac
-    done
-}
-
-# delete_volume VOLUME [FORMAT_NODE]: deletes VOLUME, then its replicas on its nodes (volume_nodes), and
-# waits for its tombstone to go (docs/issues/14, S5). It never confirms a deletion: each data
-# node's IO sweep does, and an operator, through vol-confirm, for a node without a sweep
-# (fl-c). A stopped node is started first, so that its replicas are deleted too: FORMAT_NODE (the
-# campaign's node, which the campaign formats anyway) with its store formatted, any other as it
-# is; a stopped physical node is refused. Callers run it before stopping or formatting a node: a
-# stopped node's sweep cannot delete.
-# It waits TOMBSTONE_WAIT seconds (120) for the IO sweeps. It exits 255 when ssh loses its
-# connection (a campaign resumes), 1 on any other stop, and when a server's containers cannot be
-# checked after a step (phys_checked); RERUN is the command to run again after a confirmation by hand.
+# delete_volume VOLUME [FORMAT_NODE]: deletes VOLUME, and waits TOMBSTONE_WAIT seconds (120) for its
+# tombstone to go: the data plane of each node that holds a copy, fl-c's too, sweeps it, deletes
+# the copies and confirms (docs/issues/13, S13). A stopped node is started first, as a stopped one does
+# not sweep; a stopped physical node is refused. FORMAT_NODE, the campaign's node, may have a raw disk: it
+# is started formatted, unless the tombstone waits for it: a formatted store could never confirm.
+# Callers run it before stopping or formatting a node.
+# It exits 255 when ssh loses its connection (a campaign resumes), 1 on any other stop, and when a
+# server's containers cannot be checked after a step (phys_checked); RERUN is the command to run
+# again after a stop.
 delete_volume() {
-    local vol=$1 format=${2:-} nodes stopped vm out rc start pending="" node
+    local vol=$1 format=${2:-} nodes stopped vm rc start pending=""
     valid_id "$vol" || die "'$vol' is not a volume id"
     nodes=$(volume_nodes "$vol") || return
     # Detached everywhere, before the metadata service forgets where it is attached.
@@ -2973,10 +2945,17 @@ delete_volume() {
     meta_retry delete "$vol" || rc=$?
     ((rc != 255)) || lost "$VM_A"
     ((rc == 0)) || [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "delete $vol" "$META_ERR"
+    if [[ -n $stopped ]]; then
+        rc=0
+        meta_retry tombstones || rc=$?
+        ((rc != 255)) || lost "$VM_A"
+        ((rc == 0)) || meta_failed tombstones "$META_ERR"
+        pending=$(pending_for "$vol") || die "reading $vol's tombstone failed"
+    fi
     for vm in $stopped; do
         log "$vm: its node is not running; starting it, to delete $vol's replicas there"
         rc=0
-        if [[ $vm == "$format" ]]; then
+        if [[ $vm == "$format" && " $pending " != *" $vm "* ]]; then
             FORMAT=1 cmd_node up "$vm" >/dev/null || rc=$?
         elif [[ $vm == "$VM_C" ]]; then
             FORMAT=0 ensure_node_c || rc=$?
@@ -2986,38 +2965,16 @@ delete_volume() {
         ((rc != 255)) || lost "$vm"
         ((rc == 0)) || die "starting $vm's node failed (exit $rc): fix it, then run again: ${RERUN:-the interrupted command}"
     done
-    # The id may have been created again meanwhile: its replicas are not this volume's.
-    rc=0
-    meta_retry get "$vol" || rc=$?
-    ((rc != 255)) || lost "$VM_A"
-    ((rc != 0)) || die "$vol exists again (created meanwhile): its replicas are left as they are"
-    [[ $META_ERR == *"code = NotFound"* ]] || meta_failed "get $vol" "$META_ERR"
-    for vm in $nodes; do
-        rc=0
-        out=$(volume_step "$vol" "$vm" delete) || rc=$?
-        ((rc != 255)) || lost "$vm"
-        [[ $rc == 0 && $out =~ ^deleted\ [0-9]+$ ]] || die "deleting $vol's replicas on $vm: ${out:-exit $rc}"
-        log "$vm: ${out#deleted } replicas of $vol deleted"
-    done
-    # The IO sweeps of fl-a and fl-b confirm; a node without one stops it at once.
     start=$SECONDS
     while true; do
         rc=0
         meta_try tombstones || rc=$?
         if ((rc == 0)); then
-            pending=$(jq -r --arg v "$vol" '[.tombstones // [] | .[] | select(.volume == $v) | .pending // [] | .[]] | join(" ")' <<<"$META_OUT") ||
-                die "reading the tombstones, waiting for $vol's to go, failed"
+            pending=$(pending_for "$vol") || die "reading the tombstones, waiting for $vol's to go, failed"
             [[ -n $pending ]] || {
                 log "$vol deleted: no tombstone left"
                 return 0
             }
-            for node in $pending; do
-                [[ " $(vms_of all) $(phys_members) " != *" $node "* ]] || continue
-                [[ $node == "$VM_C" ]] || die "$vol is pending for $node, which is not a data node with a sweep: no procedure applies"
-                die "$vol is pending for $node, which has no sweep: waiting cannot help. Its replicas there are deleted: confirm by hand, then run the interrupted command again:
-    scripts/lab.sh vol-confirm $vol $node
-    ${RERUN:-the interrupted command}"
-            done
         elif ((rc != 255)) && ! transient "$META_ERR"; then
             # Only a lost connection or a transient error is retried.
             meta_failed tombstones "$META_ERR"
@@ -3027,57 +2984,14 @@ delete_volume() {
     done
     ((rc != 255)) || lost "$VM_A"
     ((rc == 0)) || warn "the last listing of the tombstones failed: $META_ERR"
-    die "$vol still pending for ${pending:-(unknown: the last listing failed)} after ${TOMBSTONE_WAIT:-120} s: are the data nodes' IO sweeps running? (make node-up)"
+    die "$vol still pending for ${pending:-(unknown: the last listing failed)} after ${TOMBSTONE_WAIT:-120} s: a node deletes its copies, and confirms, only while its data plane runs.
+    Start it (make node-up; $VM_C: make data-node-up; a server: scripts/lab.sh phys node-up NODE), then run again: ${RERUN:-the interrupted command}
+    Only for a node gone for good, never for one that may come back: flaminio-meta forget NODE (docs/lab.md)"
 }
 
-# vol-confirm VOLUME NODE: confirms VOLUME's deletion for NODE, a data node without a sweep (fl-c),
-# by hand, as NODE's IO, once its replicas there are deleted (docs/issues/14, S7). It is the
-# only supported way to confirm by hand, run by an operator, with no campaign or vol command
-# running. It checks, in this order, and confirms nothing before its last step:
-#   1. NODE is one data node, not a metadata cluster member;
-#   2. NODE's tombstones list VOLUME (else there is nothing to do);
-#   3. nothing on NODE can sweep: the IO sweep is the confirmer, not CSI or the agent (confirm.sh check);
-#   4. VOLUME is attached nowhere, and no stopped node's data plane still runs;
-#   5. NODE's data plane is its flaminio-node unit, on the disk the claim policy calls ours; then
-#      NODE's replicas of VOLUME are deleted (confirm.sh delete);
-#   6. VOLUME is still attached nowhere;
-#   7. a second delete finds none, and NODE's IO confirms (confirm.sh confirm).
-cmd_vol_confirm() {
-    (($# == 2)) || die "usage: vol-confirm VOLUME NODE"
-    local vol=$1 node bin="$LOCAL_STATE_DIR/bin/flaminio-meta" here there env out rc
-    valid_id "$vol" || die "'$vol' is not a volume id"
-    node=$(vms_of "$2")
-    [[ $node != *" "* ]] || die "vol-confirm confirms for one node, not $2 ($node)"
-    [[ " $(vms_of cluster) " != *" $node "* ]] ||
-        die "$node is a metadata cluster member: vol-confirm is for a data node without a sweep ($VM_C)"
-    [[ " $(data_vms) " == *" $node "* ]] || die "$node is not a data node (make data-node-up)"
-    meta_build
-    here=$(sha256 <"$bin")
-    there=$(vssh "$node" "sha256sum /usr/local/bin/flaminio-meta 2>/dev/null | cut -d' ' -f1")
-    if [[ $here != "$there" ]]; then
-        log "$node: installing flaminio-meta"
-        vssh "$node" 'f=$(mktemp) && cat >"$f" && sudo install -m 755 "$f" /usr/local/bin/flaminio-meta; rc=$?; rm -f "$f"; exit $rc' <"$bin"
-    fi
-    env="VOLUME=$vol NODE=$node META=$(vmvar "$VM_A" WG):$META_PORT TRUST_DOMAIN=$TRUST_DOMAIN"
-    out=$(ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/confirm.sh" check)
-    if [[ $out == "not listed" ]]; then
-        log "$node's tombstones do not list $vol: nothing done"
-        return 0
-    fi
-    [[ $out == listed ]] || die "confirm.sh check on $node: $out"
-    detach_all "$vol" >/dev/null
-    detached_everywhere "$vol"
-    out=$(ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/confirm.sh" delete)
-    log "$node: ${out#deleted } replicas of $vol deleted"
-    detached_everywhere "$vol"
-    rc=0
-    out=$(ENV_VARS=$env run_on_vm "$node" "$SCRIPTS/guest/confirm.sh" confirm) || rc=$?
-    if ((rc == 255)); then
-        warn "$node may or may not have confirmed $vol: run vol-confirm again"
-        lost "$node"
-    fi
-    ((rc == 0)) || die "confirm.sh confirm on $node failed (exit $rc)"
-    log "confirmed $vol for $node: $(jq -c . <<<"$out")"
+# pending_for VOLUME: the nodes its tombstone waits for, from the listing in META_OUT.
+pending_for() {
+    jq -r --arg v "$1" '[.tombstones // [] | .[] | select(.volume == $v) | .pending // [] | .[]] | unique | join(" ")' <<<"$META_OUT"
 }
 
 # --- Writes, by the rules of docs/performance-plan.md (W1–W3) ---
@@ -3109,10 +3023,7 @@ write_reset() {
     return 0
 }
 
-# wbench deleted, with its replicas on every data node (delete_volume, NODE formatted if it is
-# stopped): a volume's replicas outlive its metadata. A new wbench starts above the old one's
-# epochs and drops its replicas where it opens a session (docs/issues/30); they are deleted here
-# to free their space on every node.
+# wbench deleted, with its copies on every data node (delete_volume): its id is free, and their space.
 delete_wbench() { delete_volume wbench "$1"; }
 
 # A freshly formatted store on NODE, and a new 16 GiB volume wbench (RF replicas, one on NODE)
@@ -3273,7 +3184,7 @@ cmd_bench_writes() {
     dir=${RESUME:-$LOCAL_STATE_DIR/bench/writes-rf$rf-q$queues-jobs$jobs-$(date +%Y%m%dT%H%M%S)}
     mkdir -p "$dir"
     raw=$(run_on_vm "$node" "$SCRIPTS/guest/bench-reads.sh" disk)
-    # What to run again after confirming a deletion by hand (delete_volume).
+    # What to run again after a deletion that did not end (delete_volume).
     local RERUN="RESUME=$dir make bench-writes (with the same settings)"
     write_start "$node"
     metactl "$VM_A" "$VM_A" undrain "$node" >/dev/null 2>&1 || true
@@ -3478,9 +3389,6 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   vol ACTION   the test volume \$VOL: create | attach VM (that node becomes its target) | detach VM (and
                unhold it, so that a drain may move it) | show | delete (its replicas too, on its nodes; waits
                for its tombstone to go)
-  vol-confirm VOLUME NODE  confirm VOLUME's deletion for NODE, a data node without a sweep ($VM_C), after
-               checking on NODE that nothing sweeps there and that its replicas are deleted: the
-               only supported way to confirm by hand
   node-fault   verified writes while $VM_B's node restarts; ISR restored; failover to $VM_B verified
                VOL, OTHER (optional second volume); SIZE and SEED retained through verification
   node-fault-both  node-fault twice, swapping VOL and VOL2 (vol2)
@@ -3547,7 +3455,6 @@ case "$cmd" in
     pki) cmd_pki "$@" ;;
     node) cmd_node "$@" ;;
     vol) cmd_vol "$@" ;;
-    vol-confirm) cmd_vol_confirm "$@" ;;
     node-fault) cmd_node_fault ;;
     node-fault-both) cmd_node_fault_both ;;
     multi-vol) cmd_multi_vol ;;

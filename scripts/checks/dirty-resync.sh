@@ -14,8 +14,8 @@
 # Three runs of each kind, alternating, on the same binaries and the same day. It prints medians and
 # spreads, and the differences; everything is kept in .lab/dirty-resync/<run>/.
 # It refuses, with nothing changed, unless fl-a and fl-b run the data plane with no volume attached and
-# are the only nodes that would take replicas; the lab's VMs cannot run it (#83). It formats no disk and
-# confirms no deletion. However it ends, it starts the nodes it stopped (with the settings of make
+# are the only nodes that would take replicas; the lab's VMs cannot run it (#83). It formats no
+# disk. However it ends, it starts the nodes it stopped (with the settings of make
 # node-up) and deletes its volume, and only that; what it cannot undo it names, with the command.
 #   scripts/checks/dirty-resync.sh
 set -euo pipefail
@@ -185,18 +185,11 @@ start_node() {
 }
 
 # With lab.sh's own deletion, but on fl-a and fl-b alone, where the volume's replicas were seen to be:
-# it would start fl-c's node too, if that is stopped. Exits ELSEWHERE if another node still has replicas:
-# delete_volume, which was not told of that node, would say that they are deleted and may be confirmed.
-ELSEWHERE=4
+# it would start fl-c's node too, if that is stopped. If fl-c has copies all the same, it times out.
 # shellcheck disable=SC2317 # through try; the functions in it from delete_volume
 delete_ours() {
     data_vms() { vms_of all; }
     phys_members() { :; }
-    die() {
-        [[ $* != "$ours is pending for "* ]] || exit "$ELSEWHERE"
-        warn "$*"
-        exit 1
-    }
     RERUN="VOL=$ours make vol-delete" delete_volume "$ours"
 }
 
@@ -217,10 +210,7 @@ put_back() {
         left+=("only once its reads and writes have ended, detach $ours, start the data planes and delete it, which is one command: VOL=$ours make vol-delete")
         return
     fi
-    try "delete $ours: VOL=$ours make vol-delete" delete_ours
-    rc=$?
-    ((rc != ELSEWHERE)) ||
-        left[-1]="$ours is deleted, but NOT its replicas on another node than $target and $member, which this check leaves alone. Do not confirm them yet: VOL=$ours make vol-delete deletes them, and then names the command that confirms it"
+    try "delete $ours, with its copies on every node: VOL=$ours make vol-delete" delete_ours
     ((${#left[@]} > 0)) || ours=""
 }
 

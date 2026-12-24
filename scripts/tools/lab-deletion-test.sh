@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Checks lab.sh's deletions and vol-confirm (docs/issues/14, S5-S7): delete_volume, the write
-# campaign's start, write_volume and its restore, and vol-confirm, extracted from lab.sh, against
-# fake VMs and a fake metadata service that record every call. Also what partition-test,
-# domain-drain-test and chaos put back when they are cut short. Run by `make lint`.
+# Checks lab.sh's deletions (docs/issues/14, S5-S6; docs/issues/13, S13): delete_volume, the write
+# campaign's start, write_volume and its restore, extracted from lab.sh, against fake VMs and a
+# fake metadata service that record every call. Also what partition-test, domain-drain-test and
+# chaos put back when they are cut short. Run by `make lint`.
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
     echo "lab-deletion-test: needs bash >= 4.4 (found $BASH_VERSION); skipped"
     exit 0
@@ -22,7 +22,7 @@ extract() {
         index($0, f) == 1 { on = 1; print; if ($0 ~ /}$/) on = 0; next }
         on { print; if ($0 == "}") on = 0 }' "$SCRIPTS/lab.sh"
 }
-for f in valid_id transient cmd_vol data_vms sha256 lost meta_try meta_retry meta_failed release_lab_volume volume_nodes volume_step detach_all detached_everywhere delete_volume cmd_vol_confirm \
+for f in valid_id transient cmd_vol data_vms lost meta_try meta_retry meta_failed release_lab_volume volume_nodes volume_detach detach_all delete_volume pending_for \
     delete_wbench write_volume write_start write_restore write_reset write_whole; do
     # shellcheck source=/dev/null
     source <(extract "$f")
@@ -41,13 +41,11 @@ n=0
 
 # The fake lab, in the case's directory $w:
 #   down/VM       VM's node is not running        lost/VM       ssh to VM loses its connection
-#   attached/VM   the volume attached on VM       sticky/VM     VM's attachment survives a detach
-#   io/VM         a flaminio-io process on VM     detach-fails/VM, clean-down/VM: node.sh fails
+#   attached/VM   the volume attached on VM       detach-fails/VM   node.sh detach fails
 #   meta/ID       volume ID's record (get)        volumes       the ids ListVolumes gives, in order
 #   polls         the tombstone listings, one a call, the last one repeated: gone, pending NODES...,
 #                 fail RC, unknown
-# and knobs: delete-err, recreate, start-fails, alive-after, placement, check, check-fails,
-# reattach, remote-hash. Every call goes to $w/calls.
+# and knobs: delete-err, start-fails, alive-after, placement. Every call goes to $w/calls.
 rec() { echo "$*" >>"$w/calls"; }
 
 run_on_vm() {
@@ -64,30 +62,12 @@ run_on_vm() {
                 return 3
             }
             if [[ $(cat "$w/attached/$vm" 2>/dev/null) == "$vol" ]]; then
-                [[ -e $w/sticky/$vm ]] || rm "$w/attached/$vm"
+                rm "$w/attached/$vm"
                 echo detached
             else
                 echo "not attached"
             fi
             ;;
-        "node.sh delete")
-            [[ ! -e $w/down/$vm && ! -e $w/clean-down/$vm ]] || {
-                echo "not running"
-                return 3
-            }
-            echo "deleted 1"
-            ;;
-        "confirm.sh check")
-            [[ ! -e $w/check-fails ]] || return 1
-            cat "$w/check" 2>/dev/null || echo listed
-            ;;
-        "confirm.sh delete")
-            [[ ! -e $w/reattach ]] || echo "$vol" >"$w/attached/$VM_A"
-            echo "deleted 2"
-            ;;
-        "confirm.sh confirm")
-            [[ ! -e $w/confirm-lost ]] || return 255
-            echo '{"volume":"v","nodes":["fl-a","fl-c"],"pending":["fl-a"]}' ;;
     esac
 }
 
@@ -97,13 +77,7 @@ vssh() {
     rec "vssh $vm $*"
     [[ ! -e $w/lost/$vm ]] || return 255
     case "$*" in
-        *"pgrep -x flaminio-io"*) cat "$w/io/$vm" 2>/dev/null || true ;;
-        *sha256sum*) cat "$w/remote-hash" 2>/dev/null || true ;;
         *"is-active --quiet flaminio-node"*) [[ -e $w/c-active ]] || return 3 ;;
-        *"install -m 755"*)
-            cat >/dev/null
-            rec "install $vm"
-            ;;
     esac
 }
 
@@ -127,7 +101,7 @@ metactl() {
                 echo "flaminio-meta: rpc error: code = NotFound desc = not found: volume \"$2\"" >&2
                 return 1
             }
-            [[ -e $w/recreate ]] || rm "$w/meta/$2"
+            rm "$w/meta/$2"
             ;;
         get)
             [[ -e $w/meta/$2 ]] || {
@@ -214,11 +188,6 @@ cmd_agent() {
 node_env() { echo "NODE=$1"; }
 run_on_host() { rec "run_on_host $*"; }
 host_drop_caches() { :; }
-meta_build() {
-    rec "meta_build"
-    mkdir -p "$LOCAL_STATE_DIR/bin"
-    echo flaminio-meta >"$LOCAL_STATE_DIR/bin/flaminio-meta"
-}
 sleep() { SECONDS=$((SECONDS + ${1%.*})); }
 
 # run WHAT RC CODE: runs CODE in a new fake lab where fl-c exists, every node runs, and the
@@ -226,7 +195,7 @@ sleep() { SECONDS=$((SECONDS + ${1%.*})); }
 run() {
     n=$((n + 1))
     w=$t/case.$n
-    mkdir -p "$w/down" "$w/lost" "$w/attached" "$w/sticky" "$w/io" "$w/meta" "$w/detach-fails" "$w/clean-down" \
+    mkdir -p "$w/down" "$w/lost" "$w/attached" "$w/meta" "$w/detach-fails" \
         "$LOCAL_STATE_DIR/$VM_C"
     touch "$LOCAL_STATE_DIR/$VM_C/created" "$w/calls" "$w/volumes"
     what=$1
@@ -267,6 +236,11 @@ said() {
     fi
 }
 
+fail() {
+    echo "FAIL: $what: $*"
+    failed=1
+}
+
 # A volume's record, its chunks' replicas as JSON arrays: record ID '["fl-a","fl-b"]' ...
 record() {
     local id=$1
@@ -274,12 +248,12 @@ record() {
     printf '%s\n' "$@" | jq -sc '{volume: {chunks: map({replicas: .})}}' >"$w/meta/$id"
 }
 
-# --- delete_volume (S5) ---
+# --- delete_volume (S5; docs/issues/13, S13) ---
 
-run "delete" 0 'record vol1 "[\"fl-a\",\"fl-b\"]"; echo fl-a >"$w/attached/fl-b"; echo vol1 >"$w/attached/fl-b"; delete_volume vol1'
+run "delete" 0 'record vol1 "[\"fl-a\",\"fl-b\"]"; echo vol1 >"$w/attached/fl-b"; printf "pending fl-a fl-b\npending fl-b\ngone\n" >"$w/polls"; TOMBSTONE_WAIT=9 delete_volume vol1'
 called "run_on_vm fl-c node.sh detach"
 called "metactl delete vol1"
-for vm in fl-a fl-b fl-c; do called "run_on_vm $vm node.sh delete"; done
+[[ $(tail -3 "$w/calls" | sort -u) == "metactl tombstones" ]] || fail "it did not wait for every sweep"
 called "cmd_node|ensure_node_c" no
 
 run "a detach that fails: no metadata delete" 1 'record vol1 "[\"fl-a\"]"; touch "$w/detach-fails/fl-b"; delete_volume vol1'
@@ -288,21 +262,26 @@ run "a lost connection at the detach: 255" 255 'record vol1 "[\"fl-a\"]"; touch 
 called "metactl delete" no
 said "fl-c: its VM may be off"
 run "a volume the metadata service does not know: NotFound goes on" 0 'delete_volume vol1'
-called "run_on_vm fl-a node.sh delete"
 run "the metadata delete fails" 1 'record vol1 "[\"fl-a\"]"; echo "flaminio-meta: rpc error: code = Unavailable" >"$w/delete-err"; delete_volume vol1'
-called "node.sh delete" no
+called "metactl tombstones" no
 said "code = Unavailable"
 
-run "the campaign's node stopped with a raw disk (delete_wbench): formatted, cleaned" 0 \
-    'record wbench "[\"fl-b\"]"; touch "$w/down/fl-b"; delete_wbench fl-b'
+run "the campaign's node stopped with a raw disk, wbench deleted before: formatted" 0 'touch "$w/down/fl-b"; delete_wbench fl-b'
 called "cmd_node up fl-b FORMAT=1"
-called "run_on_vm fl-b node.sh delete"
-run "the campaign's node stopped (the \$VOL removal): formatted, cleaned, the campaign goes on" 0 \
-    'record vol1 "[\"fl-b\",\"fl-a\"]"; echo vol1 >"$w/volumes"; touch "$w/down/fl-b"; write_start fl-b'
-called "cmd_node up fl-b FORMAT=1"
-called "run_on_vm fl-b node.sh delete"
+# A formatted store is another one, and could never confirm.
+run "the campaign's node stopped with copies of wbench: started as it is, to sweep them" 0 \
+    'record wbench "[\"fl-b\"]"; touch "$w/down/fl-b"; printf "pending fl-b\npending fl-b\ngone\n" >"$w/polls"; delete_wbench fl-b'
+called "cmd_node up fl-b FORMAT=0"
+called "FORMAT=1" no
+run "the campaign's node stopped (the \$VOL removal): as it is, the campaign goes on" 0 \
+    'record vol1 "[\"fl-b\",\"fl-a\"]"; echo vol1 >"$w/volumes"; touch "$w/down/fl-b"; printf "pending fl-a fl-b\ngone\n" >"$w/polls"; write_start fl-b'
+called "cmd_node up fl-b FORMAT=0"
+called "FORMAT=1" no
+run "a stopped node, and a listing that fails: it is not started" 1 \
+    'record wbench "[\"fl-b\"]"; touch "$w/down/fl-b"; echo "error Internal" >"$w/polls"; delete_wbench fl-b'
+called "cmd_node" no
 run "fl-c as the campaign's node, stopped: formatted, by the serial disk" 0 \
-    'record wbench "[\"fl-c\"]"; touch "$w/down/fl-c"; delete_wbench fl-c'
+    'touch "$w/down/fl-c"; delete_wbench fl-c'
 called "cmd_node up fl-c FORMAT=1"
 called "ensure_node_c" no
 run "another node stopped during a campaign: started as it is" 0 \
@@ -313,7 +292,6 @@ run "fl-c stopped during vol delete: started as it is" 0 'record vol1 "[\"fl-c\"
 called "ensure_node_c FORMAT=0"
 called "FORMAT=1" no
 run "a failed start" 1 'record vol1 "[\"fl-a\"]"; touch "$w/down/fl-a" "$w/start-fails"; RERUN="make vol-delete" delete_volume vol1'
-called "node.sh delete" no
 said "starting fl-a's node failed \(exit 1\): fix it, then run again: make vol-delete"
 run "fl-c's start, a lost connection: 255" 255 \
     'source <(extract ensure_node_c); touch "$w/lost/fl-c"; ensure_node_c'
@@ -321,7 +299,7 @@ called "node.sh up" no
 run "fl-c stopped, lost during its claim: 255" 255 \
     'source <(extract ensure_node_c); record vol1 "[\"fl-c\"]"; touch "$w/down/fl-c" "$w/claim-lost"; delete_volume vol1'
 said "lost the connection to fl-c"
-called "node.sh up|node.sh delete" no
+called "node.sh up" no
 run "fl-c's start, no disk claimed" 1 'source <(extract ensure_node_c); echo "error" >"$w/claim"; ensure_node_c'
 said "claimed no disk"
 called "node.sh up" no
@@ -329,30 +307,20 @@ run "fl-c's start" 0 'source <(extract ensure_node_c); ensure_node_c'
 called "run_on_vm fl-c node.sh up"
 run "fl-c's node running" 0 'source <(extract ensure_node_c); touch "$w/c-active"; ensure_node_c'
 called "node.sh up" no
-run "the volume found again before the clean" 1 'record vol1 "[\"fl-a\"]"; touch "$w/recreate"; delete_volume vol1'
-called "node.sh delete" no
-said "exists again"
-run "a node not running at the clean" 1 'record vol1 "[\"fl-a\"]"; touch "$w/clean-down/fl-a"; delete_volume vol1'
-said "fl-a: not running"
-called "metactl tombstones" no
-run "pending for fl-c: stops at once, with the procedure" 1 \
-    'record wbench "[\"fl-c\"]"; printf "pending fl-c fl-a\ngone\n" >"$w/polls"; RERUN="RESUME=/x make bench-writes" delete_wbench fl-b'
-said "pending for fl-c, which has no sweep"
-said "scripts/lab.sh vol-confirm wbench fl-c"
-said "RESUME=/x make bench-writes"
-[[ $(grep -c "metactl tombstones" "$w/calls") == 1 ]] || {
-    echo "FAIL: $what: it listed the tombstones more than once"
-    failed=1
-}
-run "pending for another node without a sweep: stops, no procedure" 1 \
-    'record vol1 "[\"fl-a\"]"; echo "pending fl-x" >"$w/polls"; delete_volume vol1'
-said "pending for fl-x"
-said "vol-confirm" no
+run "pending for fl-c: waited for as any node" 0 \
+    'record vol1 "[\"fl-c\"]"; printf "pending fl-c fl-a\npending fl-c\ngone\n" >"$w/polls"; TOMBSTONE_WAIT=9 delete_volume vol1'
+[[ $(grep -c "metactl tombstones" "$w/calls") == 3 ]] || fail "it did not wait for fl-c"
 run "a failed listing, then gone" 0 'record vol1 "[\"fl-a\"]"; printf "fail 1\ngone\n" >"$w/polls"; delete_volume vol1'
 run "a lost connection at a listing, then gone" 0 'record vol1 "[\"fl-a\"]"; printf "fail 255\ngone\n" >"$w/polls"; delete_volume vol1'
 run "the sweeps never confirm: time-out" 1 'record vol1 "[\"fl-a\"]"; echo "pending fl-a" >"$w/polls"; delete_volume vol1'
 said "pending for fl-a after 3 s"
 said "make node-up"
+said "gone for good, .*: flaminio-meta forget NODE"
+run "fl-c never confirms: time-out, named, with what to run again" 1 \
+    'record wbench "[\"fl-c\",\"fl-a\"]"; printf "pending fl-a fl-c\npending fl-c\n" >"$w/polls"; RERUN="RESUME=/x make bench-writes" delete_wbench fl-b'
+said "wbench still pending for fl-c after 3 s"
+said "fl-c: make data-node-up"
+said "then run again: RESUME=/x make bench-writes"
 for code in DeadlineExceeded Canceled; do
     run "a listing that fails with $code, then gone" 0 'record vol1 "[\"fl-a\"]"; printf "error '"$code"'\ngone\n" >"$w/polls"; delete_volume vol1'
     run "an alive poll that fails with $code, then alive" 0 'echo '"$code"' >"$w/nodes-errs"; write_volume fl-b 1'
@@ -396,16 +364,15 @@ run "on the physical nodes alone: no VM is asked" 0 \
 called "run_on_vm fl-" no
 for node in rhythm rhythm-backup; do
     called "run_on_vm $node node.sh detach"
-    called "run_on_vm $node node.sh delete"
 done
 run "deleted already, pending on a physical node: finished there" 0 \
     'touch "$w/down/fl-a"; echo vol1 >"$w/deleted"; printf "pending rhythm\ngone\n" >"$w/polls"; delete_volume vol1'
-called "run_on_vm rhythm node.sh delete"
+called "run_on_vm rhythm node.sh detach"
 called "run_on_vm fl-" no
 run "on a VM and a physical node: both kinds" 0 \
     'record vol1 "[\"fl-a\",\"rhythm\"]"; echo gone >"$w/polls"; delete_volume vol1'
-called "run_on_vm fl-a node.sh delete"
-called "run_on_vm rhythm node.sh delete"
+called "run_on_vm fl-a node.sh detach"
+called "run_on_vm rhythm node.sh detach"
 run "on VMs, with physical members: the VMs only" 0 'record vol1 "[\"fl-a\"]"; echo gone >"$w/polls"; delete_volume vol1'
 called "run_on_vm rhythm" no
 run "a stopped physical node that holds nothing of it" 0 \
@@ -443,10 +410,6 @@ run "the server is lost after a detach that succeeded: not a success" 1 \
     'touch "$w/phys-late"; record vol1 "[\"rhythm\"]"; delete_volume vol1'
 said "check them now"
 called "metactl delete" no
-run "a container restarts at the first delete: stops there" 1 \
-    'echo delete >"$w/restarts"; record vol1 "[\"rhythm\",\"rhythm-backup\"]"; delete_volume vol1'
-called "run_on_vm rhythm node.sh delete"
-called "run_on_vm rhythm-backup node.sh delete" no
 rm "$LOCAL_STATE_DIR/phys/rhythm-backup/member"
 run "attached on a physical node that is no member here: nothing deleted" 1 \
     'record vol1 "[\"rhythm\"]"; target vol1 rhythm-backup; delete_volume vol1'
@@ -455,14 +418,6 @@ called "metactl delete|node.sh" no
 rm -r "$LOCAL_STATE_DIR/phys"
 run "on physical nodes, with no member here: nothing deleted" 1 'record vol1 "[\"rhythm\"]"; delete_volume vol1'
 called "metactl delete|node.sh" no
-# The harness never confirms.
-for c in $(seq 1 "$n"); do
-    ! grep -qE "confirm" "$t/case.$c/calls" || {
-        echo "FAIL: case $c confirmed: $(grep -E confirm "$t/case.$c/calls" | head -1)"
-        failed=1
-    }
-done
-
 # --- The campaign's start, the restore, write_volume (S6) ---
 
 run "another volume on the campaign's node: stops before anything" 1 \
@@ -510,42 +465,11 @@ run "a chunk without a replica on the campaign's node" 1 \
     'echo "[[\"fl-b\",\"fl-a\"],[\"fl-a\",\"fl-c\"]]" >"$w/placement"; write_volume fl-b 2'
 called "attach_wbench" no
 
-# --- vol-confirm (S7) ---
-
-for node in c fl-c; do
-    run "vol-confirm v $node" 0 'cmd_vol_confirm v '"$node"
-    [[ $(grep -E "^(meta_build|install |run_on_vm .*(confirm.sh|node.sh detach))" "$w/calls" | sed 's/^run_on_vm //' | tr '\n' ';') == \
-        "meta_build;install fl-c;fl-c confirm.sh check;fl-a node.sh detach;fl-b node.sh detach;fl-c node.sh detach;fl-a node.sh detach;fl-b node.sh detach;fl-c node.sh detach;fl-c confirm.sh delete;fl-a node.sh detach;fl-b node.sh detach;fl-c node.sh detach;fl-c confirm.sh confirm;" ]] || {
-        echo "FAIL: $what: steps $(tr '\n' ';' <"$w/calls")"
-        failed=1
-    }
-done
-for node in a fl-a all cluster w fl-w nowhere; do
-    run "vol-confirm v $node: refused" 1 'cmd_vol_confirm v '"$node"
-    called "meta_build|install|confirm.sh|node.sh" no
-done
-run "vol-confirm, the same flaminio-meta there" 0 'echo flaminio-meta | sha256 >"$w/remote-hash"; cmd_vol_confirm v c'
-called "install" no
-run "vol-confirm, not listed" 0 'echo "not listed" >"$w/check"; cmd_vol_confirm v c'
-called "node.sh|confirm.sh delete|confirm.sh confirm" no
-run "vol-confirm, a sweep on the node" 1 'touch "$w/check-fails"; cmd_vol_confirm v c'
-called "node.sh|confirm.sh delete|confirm.sh confirm" no
-run "vol-confirm, still attached" 1 'echo v >"$w/attached/fl-b"; touch "$w/sticky/fl-b"; cmd_vol_confirm v c'
-called "confirm.sh delete|confirm.sh confirm" no
-run "vol-confirm, a stopped node's flaminio-io still runs" 1 'touch "$w/down/fl-a"; echo 4242 >"$w/io/fl-a"; cmd_vol_confirm v c'
-called "confirm.sh delete|confirm.sh confirm" no
-run "vol-confirm, a stopped node without flaminio-io" 0 'touch "$w/down/fl-a"; cmd_vol_confirm v c'
-run "vol-confirm, attached again after the delete" 1 'touch "$w/reattach"; cmd_vol_confirm v c'
-called "confirm.sh delete"
-called "confirm.sh confirm" no
-run "vol-confirm, a lost connection" 255 'touch "$w/lost/fl-b"; cmd_vol_confirm v c'
-called "confirm.sh delete|confirm.sh confirm" no
-
 run "a record jq cannot read: stops" 1 'echo "not json" >"$w/meta/x"; echo x >"$w/volumes"; write_start fl-b'
 said "reading x's record failed"
-# The resets delete wbench as the campaign's: a stopped campaign node starts formatted.
+# The resets delete wbench as the campaign's: a stopped campaign node that holds none starts formatted.
 for step in "write_reset fl-b raw 1" "write_whole fl-b flaminio 1" "write_restore fl-b"; do
-    run "$step: the campaign's node, stopped" 0 'record wbench "[\"fl-b\"]"; touch "$w/down/fl-b"; '"$step"
+    run "$step: the campaign's node, stopped" 0 'touch "$w/down/fl-b"; '"$step"
     [[ $(grep -m1 "cmd_node up fl-b" "$w/calls") == "cmd_node up fl-b FORMAT=1" ]] || {
         echo "FAIL: $what: the first start of fl-b is not formatted: $(grep -m1 "cmd_node up fl-b" "$w/calls")"
         failed=1
@@ -561,8 +485,6 @@ run "a metadata delete that fails with DeadlineExceeded once" 0 'record vol1 "[\
     echo "FAIL: $what: not retried"
     failed=1
 }
-run "vol-confirm, lost during the confirmation" 255 'touch "$w/confirm-lost"; cmd_vol_confirm v c'
-said "may or may not have confirmed v: run vol-confirm again"
 # Ids that are not ids go nowhere, in any deletion.
 for vol in "v x" "v;id" "v
 id" ""; do
@@ -593,15 +515,6 @@ run "release_lab_volume" 0 'touch "$w/down/fl-b"; release_lab_volume'
 called "metactl unhold vol1 fl-a"
 called "metactl unhold vol1 fl-b" no
 run "release_lab_volume, a failed unhold" 0 'echo x >"$w/unhold-err"; release_lab_volume'
-
-# Ids that are not ids go nowhere.
-for vol in "v;id" "v x" "" "-v" "$(printf "v%.0s" $(seq 129))"; do
-    run "vol-confirm '${vol:0:12}': refused" 1 'cmd_vol_confirm "'"$vol"'" c'
-    called "meta_build|install|confirm.sh|node.sh" no
-done
-run "vol-confirm, fl-c not created" 1 'rm "$LOCAL_STATE_DIR/fl-c/created"; cmd_vol_confirm v c'
-said "not a data node"
-called "meta_build|install|confirm.sh|node.sh" no
 
 # What an EXIT trap puts back: every step, though nothing reads the output any more (a Ctrl-C also ends a
 # `tee`), a Ctrl-C comes during its first step, and every step fails.
@@ -647,6 +560,14 @@ lost="" puts_back cmd_domain_drain_test 'quiet() { kill -INT $$; sleep 1; }; qui
 for what in "undrain fl-b by hand" "undrain fl-c by hand" "clear the zone of fl-c by hand"; do
     grep -q "$what" "$t/cmd_domain_drain_test.err" || {
         echo "FAIL: cmd_domain_drain_test does not say '$what'"
+        failed=1
+    }
+done
+
+# The harness leaves the copies, and their confirmation, to the nodes' sweeps.
+for c in $(seq 1 "$n"); do
+    ! grep -qE "confirm|node.sh delete" "$t/case.$c/calls" || {
+        echo "FAIL: case $c: $(grep -m1 -E "confirm|node.sh delete" "$t/case.$c/calls")"
         failed=1
     }
 done

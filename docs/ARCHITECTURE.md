@@ -568,6 +568,10 @@ The ISR is tracked **per chunk** and versioned (`isr_ver`).
   holds only an earlier volume's chunks, and deletes them before it opens the session: a volume
   created again neither adopts an earlier one's data nor is deposed by its fences. Volumes
   created before the first epoch was recorded have none, and keep version 1 tokens.
+- **Copies that are no longer needed are deleted by the node that has them.** A move, a replacement or a
+  deletion records the exact stores to clean; each node's data plane lists its own, deletes the copies and
+  confirms, and only then can the chunk return to that store, or the volume's id be used again. For a node gone
+  for good an administrator forgets it (docs/issues/13).
 
 ### 8.5 Leases: who may serve I/O
 

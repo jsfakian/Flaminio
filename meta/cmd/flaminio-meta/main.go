@@ -18,7 +18,6 @@
 //	flaminio-meta [--server host:7400] undrain <node>
 //	flaminio-meta [--server host:7400] forget <node>     (a node gone for good, for good)
 //	flaminio-meta [--server host:7400] tombstones [node]     (default: every registered node)
-//	flaminio-meta [--server host:7400] --trust-domain <td> confirm <volume> <node> --replicas-deleted
 //	flaminio-meta [--server host:7400] enroll-store begin|inventory|bind|item|correct|verify|activate|status --operation UUID ...
 //
 // Sizes take K, M, G and T suffixes (powers of 1024). Create, attach and ordinary mutation
@@ -32,13 +31,6 @@
 // for development only. The server watches the files of both pairs: a renewed one is used from
 // the next handshake, with no restart. The client takes --cert, --key and --ca, and accepts only
 // a server with a node's metadata service identity, in the trust domain of its own certificate.
-//
-// confirm records that node holds no replica of volume any more, as node's own IO or an
-// administrator (the certificate, in --trust-domain); --replicas-deleted asserts it. Its only
-// supported entry point is `lab.sh vol-confirm`, which checks on the node first, never a
-// command typed or taken from shell history. A wrong confirmation lets the id be created again
-// while the node still holds replicas: the new volume then serves the old one's data there, or
-// is deposed by them (docs/issues/14).
 package main
 
 import (
@@ -262,13 +254,9 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|tombstones|confirm|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|forget|tombstones|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
-  confirm <volume> <node> --replicas-deleted: only through lab.sh vol-confirm, which checks on the
-  node first; never typed by hand or taken from shell history. Confirm as the node's IO or an
-  administrator. A node confirmed while it still holds replicas keeps them, and a volume created
-  again with that name serves their data there, or is deposed by them (docs/issues/14).
   unhold: records that the client's attach on <node> has ended, so that a drain may move the volume:
   only once it is detached there. Without "applied" in the answer, nothing changed.
   maintain: makes <node> the volume's maintenance target, unless a client holds the volume (then the
@@ -284,75 +272,6 @@ const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|at
   (docs/issues/13).
   enroll-store: administrator maintenance that inventories, enrolls and activates store identity.
   Create, attach and replica sessions refuse until identity mode is ACTIVE.`
-
-// replicasDeleted is confirm's acknowledgement: the caller asserts that every replica of the
-// volume on the node is deleted.
-const replicasDeleted = "--replicas-deleted"
-
-// confirmArgs reads confirm's arguments: exactly two positionals, the volume and the node, and
-// the exact token --replicas-deleted once, before or after them. Anything else is refused.
-func confirmArgs(args []string) (volume, node string, err error) {
-	refuse := func(format string, a ...any) (string, string, error) {
-		return "", "", fmt.Errorf("confirm <volume> <node> %s: %s. %s asserts that every replica of the volume on the node is deleted: lab.sh vol-confirm checks that first, and is the only supported way to confirm",
-			replicasDeleted, fmt.Sprintf(format, a...), replicasDeleted)
-	}
-	var pos []string
-	tokens := 0
-	for _, a := range args {
-		switch {
-		case a == replicasDeleted:
-			tokens++
-		case strings.HasPrefix(a, "-"):
-			return refuse("unknown argument %q", a)
-		default:
-			pos = append(pos, a)
-		}
-	}
-	if tokens != 1 || len(pos) != 2 {
-		return refuse("%d positional arguments and %d %s, want 2 and 1", len(pos), tokens, replicasDeleted)
-	}
-	return pos[0], pos[1], nil
-}
-
-// cleanupIdentity is the identity in the client certificate, which must be node's IO or an
-// administrator in trustDomain: the leaf (the file's first certificate, as tls.LoadX509KeyPair
-// loads it) with exactly one URI SAN, read as pki.PeerIdentity reads a peer's. It is checked
-// before any call. Its validity dates and its chain to the CA are left to the server, which
-// verifies both.
-func cleanupIdentity(files pki.Files, trustDomain, node string) (pki.Identity, error) {
-	fail := func(format string, a ...any) (pki.Identity, error) {
-		return pki.Identity{}, fmt.Errorf("confirm for %s: %s: only %s's own IO or an administrator confirms, through lab.sh vol-confirm",
-			node, fmt.Sprintf(format, a...), node)
-	}
-	if trustDomain == "" {
-		return fail("no --trust-domain")
-	}
-	if files.Cert == "" {
-		return fail("no client certificate (--cert)")
-	}
-	pair, err := tls.LoadX509KeyPair(files.Cert, files.Key)
-	if err != nil {
-		return fail("%v", err)
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return fail("%v", err)
-	}
-	if len(leaf.URIs) != 1 {
-		return fail("the certificate has %d URI SANs, want 1", len(leaf.URIs))
-	}
-	id, err := pki.ParseID(leaf.URIs[0].String())
-	if err != nil {
-		return fail("%v", err)
-	}
-	if id.TrustDomain != trustDomain {
-		return fail("%s is in trust domain %q, want %q", id, id.TrustDomain, trustDomain)
-	}
-	if id.Admin == "" && (id.Component != "io" || id.Node != node) {
-		return fail("the certificate is %s", id)
-	}
-	return id, nil
-}
 
 func nodeStore(ctx context.Context, c metav1.MetadataServiceClient, node string) (string, uint64, error) {
 	l, err := c.ListNodes(ctx, &metav1.ListNodesRequest{})
@@ -426,16 +345,6 @@ func listIdentityTombstones(ctx context.Context, c metav1.MetadataServiceClient,
 	return nil, errors.New("tombstone list exceeded its page bound")
 }
 
-// pendingFor returns the tombstone of volume in a node's listing, if it lists it.
-func pendingFor(l *metav1.ListTombstonesResponse, volume string) *metav1.Tombstone {
-	for _, t := range l.GetTombstones() {
-		if t.GetVolume() == volume {
-			return t
-		}
-	}
-	return nil
-}
-
 func client(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("flaminio-meta", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -448,7 +357,6 @@ func client(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&files.Cert, "cert", "", "client certificate (none: plain-text connection)")
 	fs.StringVar(&files.Key, "key", "", "client key")
 	fs.StringVar(&files.CA, "ca", "", "CA bundle for the server's certificate")
-	trustDomain := fs.String("trust-domain", "", "trust domain of the client's identity (confirm only)")
 	nonceHex := fs.String("target-nonce", "", "64 lowercase hex characters from attach-challenge (attach only; put before command)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -474,18 +382,6 @@ func client(args []string, stdout, stderr io.Writer) error {
 		}
 		if nonceSet && argOr(args, 3, "") == "unless-target" {
 			return errors.New("--target-nonce cannot be combined with unless-target; a new epoch is required")
-		}
-	}
-	// confirm refuses before any call: its arguments, then the caller's identity.
-	var volume, node string
-	var identity pki.Identity
-	if args[0] == "confirm" {
-		var err error
-		if volume, node, err = confirmArgs(args[1:]); err != nil {
-			return err
-		}
-		if identity, err = cleanupIdentity(files, *trustDomain, node); err != nil {
-			return err
 		}
 	}
 	if files.Cert == "" && (files.Key != "" || files.CA != "") {
@@ -668,36 +564,6 @@ func client(args []string, stdout, stderr io.Writer) error {
 			return errors.New(enrollUsage)
 		}
 		return enrollStore(ctx, c, files, args[1:], stdout)
-	case "confirm":
-		// Read first: confirm only what the read shows pending for the node. The service's
-		// empty answer cannot say more, so what is printed comes from the read.
-		var uuid string
-		var gen uint64
-		if uuid, gen, err = nodeStore(ctx, c, node); err != nil {
-			break
-		}
-		var tombs []*metav1.Tombstone
-		if tombs, err = listIdentityTombstones(ctx, c, node, uuid, gen); err != nil {
-			break
-		}
-		t := pendingFor(&metav1.ListTombstonesResponse{Tombstones: tombs}, volume)
-		if t == nil {
-			fmt.Fprintf(stderr, "%s: %s is not pending for %s: nothing to confirm\n", identity, volume, node)
-			out = &metav1.Tombstone{}
-			break
-		}
-		fmt.Fprintf(stderr, "%s: confirming %s for %s: ref %s/%s first_epoch %d\n",
-			identity, volume, node, t.GetRef().GetNode(), t.GetRef().GetDeviceUuid(), t.GetFirstEpoch())
-		if _, err = c.ConfirmDeletion(ctx, &metav1.ConfirmDeletionRequest{
-			Volume: volume, Node: node, Ref: t.GetRef(), FirstEpoch: t.GetFirstEpoch(),
-			ObservedStoreGeneration: gen, ExpectedRootRevision: t.GetRootRevision(),
-			ExpectedRefRevision: t.GetRefRevision(), DeletionOperation: t.GetDeletionOperation(),
-			LegacyIncarnation: t.GetLegacyIncarnation(),
-		}); err != nil {
-			break
-		}
-		t.PendingRef = false
-		out = t
 	default:
 		err = fmt.Errorf("unknown command %q", args[0])
 	}

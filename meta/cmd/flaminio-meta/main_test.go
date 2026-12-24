@@ -3,18 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
-	"math/big"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -261,197 +255,21 @@ func TestTombstones(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied || out != "" {
 		t.Fatalf("an agent's listing of every node: %q %v", out, err)
 	}
-}
-
-// Every refusal of confirm comes before any call (docs/issues/14, S2): its arguments, then the
-// caller's identity, which must be the node's own IO or an administrator.
-func TestConfirmRefusals(t *testing.T) {
-	f := newFixture(t)
-	ioC := f.as("io-c", pki.NodeID(td, "fl-c", "io"))
-	refused := func(what string, id pki.Files, args ...string) {
-		t.Helper()
-		before := f.total()
-		out, _, err := f.run(id, args...)
-		if err == nil || !strings.Contains(err.Error(), "lab.sh vol-confirm") || out != "" || f.total() != before {
-			t.Fatalf("%s: %q %v, %d calls", what, out, err, f.total()-before)
-		}
-	}
-
-	for what, args := range map[string][]string{
-		"no token":          {"v", "fl-c"},
-		"=false":            {"v", "fl-c", "--replicas-deleted=false"},
-		"single dash":       {"v", "fl-c", "-replicas-deleted"},
-		"misspelt":          {"v", "fl-c", "--replica-deleted"},
-		"a third argument":  {"v", "fl-c", "x", "--replicas-deleted"},
-		"the token twice":   {"v", "--replicas-deleted", "fl-c", "--replicas-deleted"},
-		"-h":                {"v", "fl-c", "--replicas-deleted", "-h"},
-		"another flag":      {"--server", f.addr, "v", "fl-c", "--replicas-deleted"},
-		"no positional":     {"--replicas-deleted"},
-		"only the volume":   {"v", "--replicas-deleted"},
-		"an empty argument": {"v", "fl-c", "", "--replicas-deleted"},
-	} {
-		refused(what, ioC, append([]string{"--trust-domain", td, "confirm"}, args...)...)
-	}
-	if _, _, err := f.run(ioC, "--trust-domain", td, "confirm", "v", "fl-c"); !strings.Contains(err.Error(), "--replicas-deleted asserts that every replica") {
-		t.Fatalf("the refusal does not say what the token asserts: %v", err)
-	}
-
-	confirm := []string{"confirm", "v", "fl-c", "--replicas-deleted"}
-	withTD := append([]string{"--trust-domain", td}, confirm...)
-	refused("no certificate", pki.Files{}, withTD...)
-	refused("an empty --trust-domain", ioC, confirm...)
-	refused("the node's agent", f.as("agent-c", pki.NodeID(td, "fl-c", "agent")), withTD...)
-	refused("the node's meta", f.as("meta-c", pki.NodeID(td, "fl-c", "meta")), withTD...)
-	refused("another node's io", f.as("io-a", pki.NodeID(td, "fl-a", "io")), withTD...)
-	refused("another trust domain", f.as("other-c", pki.NodeID("other", "fl-c", "io")), withTD...)
-	refused("two URI SANs", f.twoSANs(), withTD...)
-	// The CA's certificate first, the node's IO second: the leaf is the first.
-	leafSecond := ioC
-	leafSecond.Cert = filepath.Join(f.dir, "leaf-second.crt")
-	ioPEM, err := os.ReadFile(ioC.Cert)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(leafSecond.Cert, append(f.ca.CertPEM(), ioPEM...), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	refused("a certificate file with the leaf second", leafSecond, withTD...)
-	if f.total() != 0 {
-		t.Fatalf("%d calls reached the service", f.total())
+	// Nobody confirms by hand: the node's sweep does (docs/issues/13, S13).
+	if _, _, err = f.run(f.as("admin", pki.AdminID(td, "lab")), "confirm", "v1", "fl-a"); err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("confirm: %v", err)
 	}
 }
 
-// twoSANs is a client certificate for fl-c's IO with a second URI SAN, fl-a's IO.
-func (f *fixture) twoSANs() pki.Files {
-	f.t.Helper()
-	key, csr, err := pki.NewKeyAndCSR()
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	block, _ := pem.Decode(csr)
-	req, err := x509.ParseCertificateRequest(block.Bytes)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	var uris []*url.URL
-	for _, id := range []string{pki.NodeID(td, "fl-c", "io"), pki.NodeID(td, "fl-a", "io")} {
-		u, _ := url.Parse(id)
-		uris = append(uris, u)
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "two"}, NotBefore: time.Now().Add(-time.Minute),
-		NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, URIs: uris,
-	}, f.ca.Cert, req.PublicKey, f.ca.Key)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	files := pki.Files{Cert: filepath.Join(f.dir, "two.crt"), Key: filepath.Join(f.dir, "two.key"), CA: filepath.Join(f.dir, "ca.crt")}
-	for path, b := range map[string][]byte{files.Cert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), files.Key: key} {
-		if err := os.WriteFile(path, b, 0o600); err != nil {
-			f.t.Fatal(err)
-		}
-	}
-	return files
-}
-
-// As the node's IO, confirm reads first, confirms only what the read shows pending for the
-// node, and prints what it read (docs/issues/14, S2).
-func TestConfirmAsTheNodesIO(t *testing.T) {
-	f := newFixture(t)
-	if _, err := f.svc.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{
-		Id: "v", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 2, MinIsr: 1, PreferNode: "fl-a",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.svc.CreateVolume(context.Background(), &metav1.CreateVolumeRequest{
-		Id: "w", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinIsr: 1, PreferNode: "fl-a",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.svc.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.svc.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "w"}); err != nil {
-		t.Fatal(err)
-	}
-	nodes, err := f.svc.ListNodes(context.Background(), &metav1.ListNodesRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	holder := ""
-	for _, n := range nodes.Nodes {
-		page, err := f.svc.ListTombstones(context.Background(), &metav1.ListTombstonesRequest{
-			Node: n.Id, Ref: &metav1.ReplicaRef{Node: n.Id, DeviceUuid: n.StoreUuid},
-			ObservedStoreGeneration: n.StoreGeneration, Limit: 32,
-		})
-		if err != nil {
-			continue
-		}
-		for _, tb := range page.Tombstones {
-			if tb.Volume == "v" && n.Id != "fl-a" {
-				holder = n.Id
-			}
-		}
-	}
-	if holder == "" {
-		t.Fatal("deleted RF2 volume has no second holder")
-	}
-	ioHolder := f.as("io-"+holder, pki.NodeID(td, holder, "io"))
-
-	// The token after the positionals.
-	out, errOut, err := f.run(ioHolder, "--trust-domain", td, "confirm", "v", holder, "--replicas-deleted")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got struct {
-		Volume string
-	}
-	if json.Unmarshal([]byte(out), &got) != nil || got.Volume != "v" {
-		t.Fatalf("stdout %q", out)
-	}
-	for _, want := range []string{pki.NodeID(td, holder, "io"), " v ", holder} {
-		if !strings.Contains(errOut, want) {
-			t.Fatalf("stderr %q does not say %q", errOut, want)
-		}
-	}
-	if f.count("ConfirmDeletion") != 1 {
-		t.Fatalf("calls %v", f.calls)
-	}
-	if err := f.create("v"); status.Code(err) != codes.AlreadyExists {
-		t.Fatalf("create while another replica is pending: %v", err)
-	}
-
-	// Nothing to confirm: again, an unknown volume, a node not on the tombstone.
-	for _, volume := range []string{"v", "nope", "w"} {
-		out, errOut, err := f.run(ioHolder, "--trust-domain", td, "confirm", volume, holder, "--replicas-deleted")
-		if err != nil || strings.TrimSpace(out) != "{}" || !strings.Contains(errOut, "nothing to confirm") {
-			t.Fatalf("%s: %q %q %v", volume, out, errOut, err)
-		}
-	}
-	if f.count("ConfirmDeletion") != 1 {
-		t.Fatalf("ConfirmDeletion called with nothing to confirm: %v", f.calls)
-	}
-
-	// The token before the positionals; the last confirmation frees the id.
-	out, _, err = f.run(f.as("io-a", pki.NodeID(td, "fl-a", "io")), "--trust-domain", td, "confirm", "--replicas-deleted", "v", "fl-a")
-	if err != nil || !strings.Contains(out, `"volume": "v"`) {
-		t.Fatalf("the last confirmation: %q %v", out, err)
-	}
-	if err := f.create("v"); err != nil {
-		t.Fatalf("create once every node confirmed: %v", err)
-	}
-}
-
-// The usage text names lab.sh vol-confirm; -h and a bad flag fail.
+// The usage text has every command, and no confirmation by hand; -h and a bad flag fail.
 func TestUsage(t *testing.T) {
 	var out, errOut bytes.Buffer
-	if err := client(nil, &out, &errOut); err == nil || !strings.Contains(errOut.String(), "lab.sh vol-confirm") ||
-		!strings.Contains(errOut.String(), "keeps them") {
+	if err := client(nil, &out, &errOut); err == nil || !strings.Contains(errOut.String(), "|tombstones|") ||
+		strings.Contains(errOut.String(), "confirm") {
 		t.Fatalf("usage: %v, %q", err, errOut.String())
 	}
 	errOut.Reset()
-	if err := client([]string{"-h"}, &out, &errOut); err == nil || !strings.Contains(errOut.String(), "lab.sh vol-confirm") {
+	if err := client([]string{"-h"}, &out, &errOut); err == nil || !strings.Contains(errOut.String(), "|tombstones|") {
 		t.Fatalf("-h: %v, %q", err, errOut.String())
 	}
 	if err := client([]string{"--bogus", "nodes"}, &out, &errOut); err == nil {

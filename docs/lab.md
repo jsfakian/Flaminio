@@ -619,15 +619,12 @@ volume exists, if fl-a, fl-b or fl-c is draining, or if another data node could 
 
 It formats nothing. Its own drains have a time limit that grows with `SIZE`, under 30 minutes. However
 it ends, it stops its drain, undrains fl-b and fl-c, starts the nodes again and deletes the volumes it
-made, `du17-…`, its pod's namespace and volume, and only those. After a failure it first moves their
-replicas off fl-c while a client holds them, so that no maintenance target is needed: its own volumes
-attached on fl-a, the pod's by the pod, started again if it was stopped. What it cannot restore it
-names, with the `vol-confirm` command if the pod's volume stays pending for fl-c, on the terminal and
-in `restore.log`, which also has the restore's steps. That file and the drains' progress are in
-`.lab/drain-unattached/<run>/`.
+made, `du17-…`, its pod's namespace and volume, and only those. What it cannot restore it
+names, with the command, on the terminal and in `restore.log`, which also has the restore's steps.
+That file and the drains' progress are in `.lab/drain-unattached/<run>/`.
 
-A drained node's chunks stay on its disk until replica garbage collection exists
-([follow-ups](followups.md) item 8).
+The nodes delete a drained node's old copies within about 30 s
+([Deleting volumes](#deleting-volumes-and-the-copies-they-leave)).
 
 #### Dirty-region resync (#44)
 
@@ -674,11 +671,29 @@ restarts fl-b's other resyncs, and the target counts those as aborted ([follow-u
 
 Run it alone: it stops and starts both data planes, with the settings that `make node-up` would use, so
 give it the same variables if the nodes run with others. It formats nothing. However it ends, it tries twice to
-start the nodes it stopped and to delete its volume, `dirty-resync-…`, and only that; it never confirms a
-deletion. What it cannot undo it names, with the command, on the terminal and in `restore.log`. While it cannot
+start the nodes it stopped and to delete its volume, `dirty-resync-…`, and only that: a copy on a node
+that it does not start, like fl-c, waits for that node. What it cannot undo it names, with the command, on the terminal and in `restore.log`. While it cannot
 stop its own writes in a VM, it leaves that VM as it is and does not delete the volume. The logs, the figures (`run-N.json`), the raw
 counters (`run-N.counters`) and `summary.md` are in `.lab/dirty-resync/<run>/`. To keep the results, copy `summary.md` to
 `docs/benchmarks/<date>-dirty-resync.md` and the rest to `docs/benchmarks/data/<date>-dirty-resync/`.
+
+#### Copies that moves and deletions leave (#13)
+
+`scripts/checks/releases.sh` checks that the nodes delete the copies that nothing needs any more. **It has not run:
+the run is owed.** As the resync check above, it is written for the lab's VMs, which cannot run the data plane since
+#83: there it refuses with that reason, before it changes anything. On a volume of its own (1 GiB in 4 chunks, RF 1,
+on fl-b, attached on fl-a), written with verified data:
+1. every chunk moves to fl-c. Within 300 s fl-b lists no copy of the volume, no record names one to delete, and the
+   data verifies;
+2. every chunk moves back to fl-b, with the same checks on fl-c;
+3. fl-b's data plane is stopped, and the volume deleted: the deletion stays pending for fl-b alone, and a create with
+   the same name is refused. Once fl-b's data plane runs again, its copies are gone within 60 s, and the deletion ends;
+4. a volume created again with the name reads zeros throughout.
+
+It refuses, with nothing changed, if any volume exists, if fl-a, fl-b or fl-c is draining or its data plane does not run
+or cannot list its copies, or if the store identity mode is not `ACTIVE`. It formats nothing. However it ends, it starts
+fl-b's data plane, with the settings that `make node-up` would use, and deletes its volume, `releases-…`, and only
+that. What it cannot undo it names, with the command, on the terminal and in `.lab/releases/<run>/restore.log`.
 
 #### Upgrading, and going back (docs/issues/17)
 
@@ -720,69 +735,74 @@ counters (`run-N.counters`) and `summary.md` are in `.lab/dirty-resync/<run>/`. 
 And only if this version has created no volume: the rule on recorded failure
 domains ("No rollback of the metadata service", above) holds too.
 
-### Deleting volumes, and fl-c's tombstones
+### Deleting volumes, and the copies they leave
 
 ```bash
-make meta-up                              # flaminio-meta with the tombstones and confirm commands
-make vol-delete                           # vol1, and its replicas on its nodes
-scripts/lab.sh vol-confirm wbench fl-c    # confirm a deletion for fl-c by hand, after checks there
+make vol-delete                           # vol1, and its replicas on every node
 ```
 
-A deleted volume leaves a tombstone of exact store refs. Each opened store confirms once it
-has deleted its replicas; the last confirmation removes the tombstone, and until then the
-volume's id cannot be created again. After activation, listing and confirmation are own-node
-IO or an administrator. The CSI node plugin authenticates as agent and does not sweep.
-- **Every running data node:** `flaminio-io node` lists the opened ReplicaRef, deletes local
-  replicas, and confirms with the listed revisions.
-- **fl-c,** when an operator must confirm by hand: `lab.sh vol-confirm`, the only supported
-  way to confirm by hand, as that node's IO.
+A deleted volume leaves a tombstone, which names each store that may hold copies of it. Every 5 s each
+running data node, fl-c included, lists the tombstones of its store, deletes those copies and confirms. The last
+confirmation removes the tombstone; until then the volume's id cannot be created again. A move, a drain or a
+replacement leaves a *release* in the chunk's record in the same way: the node that lost the chunk looks for those
+every 30 s. A node leaves a volume alone while it is attached there. Both need the identity mode `ACTIVE`.
+Nobody confirms by hand.
 
-The harness never confirms. `make vol-delete`, and the write campaign's deletions (wbench at
-every reset, vol1 at its start):
-1. detach the volume on its nodes (every data VM, or the physical nodes it is on), and delete it from the metadata service;
-2. start every one of those VMs' nodes that is not running (a stopped physical node refuses the deletion), and delete the volume's replicas on each. The
-   campaign's node starts with its store formatted (the campaign formats it anyway); any other
-   node as it is;
-3. stop at once when the volume is pending for fl-c, with the procedure: `vol-confirm`, then the
-   interrupted command again (`RESUME=<dir> make bench-writes`, or `make vol-delete`);
-4. otherwise wait, at most `TOMBSTONE_WAIT` seconds (120), for the sweeps to remove the
-   tombstone.
+`make vol-delete`, and the write campaign's deletions (wbench at every reset, vol1 at its start):
+1. detach the volume on its nodes (every data VM, or the physical nodes it is on), and delete it from the metadata
+   service;
+2. start every one of those VMs' nodes that is not running (a stopped physical node refuses the deletion), as it is.
+   Only the campaign's node starts with its store formatted (the campaign formats it anyway), and not while the
+   deletion waits for it: a new store cannot confirm for the old one;
+3. wait, at most `TOMBSTONE_WAIT` seconds (120), until no node is pending. After that they stop, and name the nodes
+   still pending: start those, then run the same command again (`RESUME=<dir> make bench-writes`, or
+   `make vol-delete`).
 
-So they need the new `flaminio-meta` (`make meta-up`), identity mode `ACTIVE`, and each data
-node's `flaminio-io node` (`make node-up`, and `make data-node-up` once for fl-c). A campaign
-of RF 1 on fl-b never stops for fl-c. One that places wbench or vol1 on fl-c (RF 2, or
-`NODE=c`) stops at every deletion until an operator runs `vol-confirm`. A campaign also stops at
-its start when a volume other than wbench and vol1 has a replica on its node, whose disk every
-reset formats.
+A campaign also stops at its start when a volume other than wbench and vol1 has a replica on its node, whose disk
+every reset formats.
 
 fl-c counts as a data node only when the checkout that runs the lab has `.lab/fl-c/created`,
 which `make data-node-up` writes. A new checkout or worktree of a lab where fl-c exists needs it
-written by hand (`mkdir -p .lab/fl-c && touch .lab/fl-c/created`): without it, deletions skip
-fl-c, and `vol-confirm` refuses it.
+written by hand (`mkdir -p .lab/fl-c && touch .lab/fl-c/created`): without it, a deletion does not
+start fl-c, but still waits for it if it has copies.
 
-**`lab.sh vol-confirm VOLUME NODE`,** run with no campaign or `vol` command running, confirms
-only when all of these hold, checked in this order:
-1. NODE is one data node, not a metadata cluster member;
-2. NODE's tombstones list the volume (otherwise there is nothing to do);
-3. nothing on NODE matches `confirm.sh`'s no-sweep check: no kubelet or k3s,
-   whose nodes run the IO that confirms by itself;
-4. the volume is attached nowhere, and no stopped node's data plane still runs;
-5. NODE's data plane is its `flaminio-node` unit, on the disk the claim policy calls ours; then
-   its replicas of the volume are deleted;
-6. the volume is still attached nowhere, and a second delete finds no replica;
-7. NODE's own IO confirms, and finds the volume still pending.
+`flaminio-meta tombstones [node]` lists the tombstones pending for one node, or for every registered node, by the
+store that each has now. One that waits for a store since formatted or lost is not listed, and its id stays taken.
+The metadata service logs every confirmation.
 
-A wrong confirmation is worse than a blocked id: a node confirmed while it still holds replicas
-keeps them. A volume created again with that name drops them at its first session there
-([#30](https://github.com/jsfakian/Flaminio/issues/30)); until then they hold space, and the old
-volume's tokens still open sessions on them. A volume created by an old metadata service (a
-rolling upgrade, a downgrade) is still deposed by them.
+**What a node has on its disk:** `node.sh copies [VOLUME]` prints one line, `ok HASH:INDEX:FENCE ...`, a chunk copy
+each, and changes nothing. `HASH` stands for the volume; to see which are a volume's, name it:
 
-`flaminio-meta tombstones [node]` lists the tombstones pending for one node, or for every
-registered node that has an observed store. `flaminio-meta confirm VOLUME NODE --replicas-deleted`
-is `vol-confirm`'s last step: it refuses any caller but NODE's own IO or an administrator,
-before any call. The metadata service logs every new confirmation: who, from where, with which
-certificate. A new same-node disk cannot confirm an unplugged old disk's deletion.
+```bash
+bash -c 'source scripts/lab.sh help >/dev/null; run_on_vm fl-c "$SCRIPTS/guest/node.sh" copies vol1'
+```
+
+**A node gone for good** never confirms, so the ids of volumes deleted with a copy on it stay taken, and chunks
+released from it may not move. An administrator then forgets it (docs/issues/13):
+
+```bash
+flaminio-meta forget NODE                 # there is no way back
+```
+
+- *Only for a node that never comes back,* with its disk. For one that may, wait: its sweep does the rest.
+- *For good:* the id is never used again, and nothing is placed on it or moved to it. Its releases and tombstones are
+  cleared.
+- *Rerun it* after an error, and while its answer names volumes in `pending`: those were being created.
+- Its replicas stay in the records until `flaminio-meta drain NODE` moves them.
+- A move already going to it is not cancelled, and cannot finish.
+- *If the machine does return,* reformat its disk first, then let it register under a new id: its old copies are
+  still on the disk.
+
+**Copies that no record names,** from before the releases, are deleted by no sweep. By hand, only for a volume that
+no longer exists: `flaminio-meta get VOLUME` answers `NotFound`, `flaminio-meta tombstones` does not name it, and
+`copies VOLUME` on the node lists copies. Then, on that node:
+
+```bash
+bash -c 'source scripts/lab.sh help >/dev/null; ENV_VARS="VOLUME=oldvol" run_on_vm fl-c "$SCRIPTS/guest/node.sh" delete'
+```
+
+It deletes every copy of that volume on the node, whatever the records say, so never run it for a volume that exists.
+Copies whose volume's name is not known can only go with the store: drain the node, then format it.
 
 ### Partition test (step 5)
 
@@ -1279,6 +1299,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
 | `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |
+| `scripts/checks/releases.sh` | lab | not run yet; refused on the lab VMs (#83) | [the copies that moves and deletions leave](#copies-that-moves-and-deletions-leave-13) are deleted, and a volume created again reads zeros |
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |

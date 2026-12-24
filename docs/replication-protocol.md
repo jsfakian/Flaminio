@@ -25,7 +25,7 @@ lease confirmation or a write acknowledgement. A reusable node name is not repli
 Ordinary mutations, Attach and replica sessions require identity mode `ACTIVE`. A new or
 existing database starts in `LEGACY`. Enrollment is administrator maintenance. Snapshot
 and root identity profiles are not implemented: requesting them refuses before allocation.
-#13 retained-fence cleanup, #51 catch-up, #58 roots and #72 capacity accounting are not
+#51 catch-up, #58 roots and #72 capacity accounting are not
 implemented here.
 
 Write versions are `(epoch, seq)`. `seq` restarts at 0 in each epoch and increases with every
@@ -541,7 +541,22 @@ copies, and confirms them. A confirmation names the revision of each chunk's rec
 listing, with the exact store, its generation and the volume's first epoch. One listed before a
 later change to the chunk is refused, so a copy that was placed there
 again is never confirmed away. A chunk with two unconfirmed releases cannot move or be replaced
-again until one is confirmed; a store that is gone never confirms (#13).
+again until one is confirmed.
+
+A node keeps no fence for a volume of which it deleted the last copy. An older target is refused there all the same:
+every session needs a grant, and the metadata service grants none for an epoch that is not the volume's.
+
+A target may miss that its own drop committed, and still name a store whose copy is gone. Its session there opens all
+the same: the grant marks each chunk whose record does not name the store (`ROLE_NOT_HELD`), and the replica creates
+nothing for it. A request for such a chunk is answered `NotHeld`, with the chunk's record. The target adopts that
+record only if it drops the sender, keeps every other ISR member and equals a change that the target proposed and
+that is still open. It then sends that change again before any other of the chunk, since the record may be one that has
+not committed yet. Any other `NotHeld` fails the session, or, from a store that the target's view no longer names, only
+the request.
+
+A store that is gone never confirms. For a node gone for good, an administrator's `ForgetNode` clears the releases and
+tombstone rows of all its stores, and marks the node: no later move, placement or registration names it
+(docs/issues/13).
 
 ## 8. Timing assumptions
 

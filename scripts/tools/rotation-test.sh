@@ -50,7 +50,7 @@ cp "$scripts/lab.conf" "$scripts/lib.sh" "$t/repo/scripts/"
 #                   the metadata service answers its expired pair; meta-down: it does not answer at all
 #   fails-renew-c   the one renewal of fl-c fails; restarts-c: and its node restarted
 #   fails-issue     VM: no pair can be issued there by hand once the check has failed
-#   stays           fl-c does not confirm a deletion by itself
+#   stays           fl-c deletes no copy
 #   int=PATTERN     a Ctrl-C (SIGINT, to the check itself) arrives during the first such call, which
 #                   does not fail: only the signal can end the check
 #   int-again=PATTERN  another, during the first such call of the restore
@@ -120,7 +120,6 @@ if [[ $1 != help ]]; then
                 command sleep 0.05
             done
             ;;
-        "vol-confirm "*) rm -f "$STATE/volumes/$2" ;;
         "node-fault "* | "partition "* | "csi test" | "meta-smoke "*)
             [[ ! -e $STATE/pod || $1 == partition || $1 == csi ]] || { echo "mounted: unmount it first"; exit 1; }
             for vm in fl-a fl-b; do restarted $vm flaminio-node; done
@@ -439,11 +438,13 @@ in_order "^create rot16-[0-9]+-c$" "^load fl-a .*-c$" "^lab pki renew a b w CERT
     "^lab pki renew c CERT_LIFE=30m EVERY= " "^delete_volume rot16-[0-9]+-c$" "^lab pki renew CERT_LIFE= EVERY= FORCE=1$"
 said "fl-c came back"
 restored
-check "deletions that fl-c does not confirm" 0 stays
-called "^lab vol-confirm pvc-1 fl-c "
-restored
 
 # Failures.
+check "a pod's volume whose copy on fl-c stays" 1 stays
+said "timed out after 180s waiting for pvc-1 to be deleted everywhere"
+said "by hand; if only its volume pvc-1 is left, start the nodes that metactl tombstones names"
+expire=c check "an expiry volume whose copy on fl-c stays" 1 stays
+said "-c by hand: VOL=rot16-"
 check "a process that picks nothing up" 1 deaf-at-first
 uncalled " 30m$|^lab pki renew|^apply"
 in_order "^warned$" "^node down fl-b$" "^node up fl-b$"

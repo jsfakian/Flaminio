@@ -68,7 +68,7 @@ for i in $(seq 1 "$CYCLES"); do
     kubectl_lab wait --for=delete "pv/$pv" --timeout=300s >/dev/null 2>&1 || true
     ((i % 10 == 0)) && log "$i cycles in $((SECONDS - start)) s"
 done
-# The node plugins sweep deleted volumes every 5 s.
+# The nodes' data planes sweep deleted volumes every 5 s.
 sleep 30
 after=$(store)
 log "after:  $(tr '\n' ';' <<<"$after")"

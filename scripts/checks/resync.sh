@@ -23,11 +23,12 @@ control() { # VM COMMAND
 s = socket.socket(socket.AF_UNIX); s.settimeout(600); s.connect(\"/run/flaminio/node.sock\")
 s.sendall((sys.argv[1] + \"\\n\").encode()); print(s.makefile().readline().strip())' '$2'"
 }
+swept() { metactl "$VM_A" "$VM_A" tombstones | jq -e --arg v "$VOL" 'all(.tombstones[]?; .volume != $v)'; }
 cleanup() {
     control "$FROM" "detach $VOL" >/dev/null 2>&1 || true
     metactl "$VM_A" "$VM_A" delete "$VOL" >/dev/null 2>&1 || true
-    # A move leaves the source's replica behind (follow-ups §13): delete it on both nodes.
-    for vm in "$FROM" "$TO"; do control "$vm" "delete $VOL" >/dev/null 2>&1 || true; done
+    # Its nodes delete the copies.
+    (wait_for "$VOL to be deleted on its nodes" 120 swept) || warn "$VOL is still pending (flaminio-meta tombstones)"
 }
 trap cleanup EXIT
 
