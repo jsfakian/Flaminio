@@ -547,3 +547,12 @@ Round 1's findings on it are closed. No Critical or High.
 - **R2-B2 (Medium), B3 (Low):** no test that a deletion tried again leaves a new volume of the same name alone, nor of
   a name that is the prefix of another.
 - **R2-B4, B5 (Nits):** what item 25 leaves out; the cost of the check at ordinary deletions.
+
+### Round 2, the core and the node — 68e9ab47 (security)
+
+Round 1's security findings are closed for what they described. No Critical or High.
+- **R2-S1 (Medium):** the adopted drop was sent again without a destination whose store was lost: refused for ever,
+  without a pause, holding up the volume's other changes.
+- **R2-S2 (Low):** a quoted drop could end another node's pending join, which then came back without the writes
+  acknowledged meanwhile.
+- **R2-S3, S4 (Nits):** answered lookups have no limit in rate; a log line called the record committed.
