@@ -515,3 +515,9 @@ replicas ([lab guide](lab.md#node-states-and-the-automatic-rebuild-45),
    compromised node can delay other nodes' transitions, moves and creations. It breaks nothing: what loses is
    tried again. To do: a limit of a node's changed registrations, or no bump for labels that placement does
    not read.
+8. **A large volume from before the identity records is neither rebuilt nor drained.** Enrollment marks a volume `paged_legacy`
+   when it has more chunks than one full answer holds. Such a volume is healthy and attaches, but `GetVolume` refuses it, and
+   the drain and the rebuild read volumes with that call alone. They list it as unavailable, and its replicas on the
+   node stay where they are: after a failure it keeps fewer copies until somebody moves them by hand. To do: read it with
+   `ReadIdentityVolumePage`, as `flaminio-meta stores` does. *Done when* a drain and a rebuild move such a volume in a test.
+   Volumes created since are never paged.
