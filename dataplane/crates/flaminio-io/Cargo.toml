@@ -36,5 +36,9 @@ futures-lite = "2"
 futures-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
+# The lab's corruption fixture (docs/issues/46). In no other build: scripts/tools/fixture-feature-lint.sh.
+[features]
+lab-tools = ["flaminio-node/lab-tools"]
+
 [lints]
 workspace = true

@@ -413,5 +413,7 @@ impl<D: BlockDevice> Store<D> {
     }
 }
 
+#[cfg(feature = "lab-tools")]
+mod lease;
 #[cfg(test)]
 mod tests;

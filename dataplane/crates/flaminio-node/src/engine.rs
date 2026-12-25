@@ -523,6 +523,13 @@ pub enum Input {
     ScrubStatus {
         reply: mpsc::Sender<ScrubStatus>,
     },
+    /// The lab's corruption fixture. Under a quarantined clock it gives no lease, and answers the
+    /// rest.
+    #[cfg(feature = "lab-tools")]
+    Fixture {
+        ask: crate::fixture::FixtureAsk,
+        reply: mpsc::Sender<Result<crate::fixture::FixtureAnswer, String>>,
+    },
     /// Test only: drop every request from other nodes' targets until this instant.
     #[doc(hidden)]
     Deafen {
@@ -2126,6 +2133,11 @@ impl<D: BlockDevice> Engine<D> {
             Input::ListCopies { volume, reply } => {
                 let _ = reply.send(self.service.copies(volume.as_deref()));
             }
+            #[cfg(feature = "lab-tools")]
+            Input::Fixture { ask, reply } => {
+                let store = self.service.store_mut();
+                let _ = reply.send(crate::fixture::answer(store, ask, false));
+            }
             _ => {}
         }
         true
@@ -2418,6 +2430,11 @@ impl<D: BlockDevice> Engine<D> {
                     disk: flaminio_format::Uuid(self.service.store_id()),
                     scrub: self.scrub.as_ref().map(Scrub::report),
                 });
+            }
+            #[cfg(feature = "lab-tools")]
+            Input::Fixture { ask, reply } => {
+                let store = self.service.store_mut();
+                let _ = reply.send(crate::fixture::answer(store, ask, true));
             }
             Input::Deafen { until } => self.deaf_until = Some(until),
             Input::Detach { volume, generation } => self.detach(&volume, generation),

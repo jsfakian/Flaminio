@@ -14,6 +14,8 @@
 
 pub mod clock;
 pub mod engine;
+#[cfg(feature = "lab-tools")]
+pub mod fixture;
 mod lookup;
 pub mod net;
 pub mod replica;

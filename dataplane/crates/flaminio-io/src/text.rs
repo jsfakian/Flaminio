@@ -298,6 +298,21 @@ pub fn decode_base64url(text: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
+/// A lease of the lab's fixture: the process's instance, in 16 hex digits as `scrub status` prints
+/// it, and the lease's number in that process.
+#[cfg(feature = "lab-tools")]
+pub fn parse_lease(s: &str) -> Option<(u64, u64)> {
+    let (instance, number) = s.split_once('-')?;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if instance.len() != 16 || !instance.bytes().all(hex) {
+        return None;
+    }
+    Some((
+        u64::from_str_radix(instance, 16).ok()?,
+        decimal_u64(number)?,
+    ))
+}
+
 /// Decode one bounded socket command. This validates text and arity only; attach proof
 /// verification, fresh clock observations and registry admission remain with the caller.
 pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
@@ -410,6 +425,16 @@ pub fn decode_control(bytes: &[u8]) -> Result<Vec<&str>, String> {
                         && s.parse::<u64>().is_ok()
                 })
         }
+        // A build without the fixture refuses these lines as it does any unknown one: the lab
+        // tells the two builds apart by that.
+        #[cfg(feature = "lab-tools")]
+        ["fixture", "status"] => true,
+        #[cfg(feature = "lab-tools")]
+        ["fixture", "pin", volume, chunk, block] => {
+            valid_volume(volume) && decimal_u64(chunk).is_some() && decimal_u64(block).is_some()
+        }
+        #[cfg(feature = "lab-tools")]
+        ["fixture", "check" | "release", lease] => parse_lease(lease).is_some(),
         _ => false,
     };
     if !valid {
@@ -517,6 +542,55 @@ mod tests {
             "scrub status status",
             "scrubstart",
             "Scrub start",
+        ] {
+            let error = decode_control(format!("{line}\n").as_bytes()).unwrap_err();
+            assert_eq!(error, "invalid command arguments", "{line}");
+        }
+    }
+
+    #[test]
+    fn fixture_lines_are_of_the_labs_build_alone() {
+        let max = u64::MAX;
+        for line in [
+            "fixture status".to_string(),
+            "fixture pin scrub-1-0123abcd 0 0".into(),
+            format!("fixture pin v {max} {max}"),
+            "fixture check 00000000000000a7-1".into(),
+            format!("fixture release ffffffffffffffff-{max}"),
+        ] {
+            let bytes = format!("{line}\n");
+            let got = decode_control(bytes.as_bytes());
+            if cfg!(feature = "lab-tools") {
+                assert_eq!(got, Ok(line.split(' ').collect()), "{line}");
+            } else {
+                assert_eq!(got, Err("invalid command arguments".into()), "{line}");
+            }
+        }
+        for line in [
+            "fixture".to_string(),
+            "fixture status 1".into(),
+            "fixture Status".into(),
+            "fixture pin".into(),
+            "fixture pin v 0".into(),
+            "fixture pin v 0 0 0".into(),
+            "fixture pin ../v 0 0".into(),
+            "fixture pin v -1 0".into(),
+            "fixture pin v 0 +1".into(),
+            "fixture pin v 00 0".into(),
+            "fixture pin v 0x1 0".into(),
+            format!("fixture pin v 0 {max}0"),
+            "fixture check".into(),
+            "fixture check 1".into(),
+            "fixture check 00000000000000a7".into(),
+            "fixture check 00000000000000a7-".into(),
+            "fixture check 00000000000000a7-1-1".into(),
+            "fixture check 00000000000000A7-1".into(),
+            "fixture check 0000000000000a7-1".into(),
+            "fixture check +0000000000000a7-1".into(),
+            "fixture check 00000000000000a7-+1".into(),
+            "fixture check 00000000000000a7-1 1".into(),
+            "fixture release".into(),
+            "fixture release x-1".into(),
         ] {
             let error = decode_control(format!("{line}\n").as_bytes()).unwrap_err();
             assert_eq!(error, "invalid command arguments", "{line}");

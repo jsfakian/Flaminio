@@ -220,8 +220,10 @@ cmd_provision() {
 }
 
 # Copies the working tree (tracked and untracked, minus ignored files) into ~/flaminio, keeping
-# the VM's build cache, then builds.
-cmd_deploy() {
+# the VM's build cache, then builds. With `1` as its second argument, it then builds flaminio-io
+# again, with the corruption fixture of the scrub's lab check (docs/issues/46). Only the `deploy`
+# command passes it. flaminio-io alone: the other programs would get the store's part of it.
+cmd_deploy() { # [VMS] [FIXTURE]
     local vm
     for vm in $(vms_of "${1:-all}"); do
         log "deploying working tree to $vm"
@@ -232,6 +234,9 @@ cmd_deploy() {
                 find ~/flaminio/dataplane -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
                 tar -xzf - -C ~/flaminio 2>/dev/null'
         run_on_vm "$vm" "$SCRIPTS/guest/build.sh"
+        [[ ${2:-} == 1 ]] || continue
+        run_on_vm "$vm" "$SCRIPTS/guest/build.sh" -p flaminio-io --features flaminio-io/lab-tools
+        warn "$vm: A FIXTURE BUILD OF flaminio-io IS INSTALLED (LAB_TOOLS=1): its control socket can pin stored blocks for the scrub check's damage. Not for measurements. It runs from the node's next start; make deploy without LAB_TOOLS replaces it"
     done
 }
 
@@ -240,9 +245,11 @@ cmd_deploy() {
 cmd_lint() {
     local vm
     vm=$(vms_of "${1:-a}")
-    log "clippy on $vm (Linux-only code included)"
+    log "clippy on $vm (Linux-only code included), without and with the lab's fixture"
     vssh "$vm" '$HOME/.cargo/bin/rustup component add clippy >/dev/null 2>&1; cd $HOME/flaminio/dataplane &&
-        $HOME/.cargo/bin/cargo clippy --release --all-targets --message-format=short -- -D warnings 2>&1 |
+        { $HOME/.cargo/bin/cargo clippy --release --all-targets --message-format=short -- -D warnings &&
+        $HOME/.cargo/bin/cargo clippy --release --all-targets --message-format=short --features flaminio-io/lab-tools -p flaminio-store -p flaminio-node -p flaminio-io -- -D warnings
+        } 2>&1 |
         grep -E "^(crates|error|warning)" | grep -v "could not compile" | sort -u; exit ${PIPESTATUS[0]}'
 }
 
@@ -3492,7 +3499,7 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   status       VM state, kernel, ublk, data disk
   destroy      delete VMs and disks (CONFIRM=yes)
   provision    toolchain and kernel modules in the VMs
-  deploy       copy the working tree to VMs and build (release)
+  deploy       copy the working tree to VMs and build (release; LAB_TOOLS=1: flaminio-io with the lab's fixture)
   test         cargo test --release in a VM (PROPTEST_CASES=N)
   lint         clippy (warnings are errors) in a VM, including Linux-only code
   bench-raw    fio baseline on the raw data disk (RUNTIME=s, JOBS=regex, default reads only)
@@ -3561,7 +3568,7 @@ case "$cmd" in
     status) cmd_status "$@" ;;
     destroy) cmd_destroy "$@" ;;
     provision) cmd_provision "$@" ;;
-    deploy) cmd_deploy "$@" ;;
+    deploy) cmd_deploy "${1:-all}" "${LAB_TOOLS:-}" ;;
     test) cmd_test "$@" ;;
     lint) cmd_lint "$@" ;;
     bench-raw) cmd_bench_raw "$@" ;;

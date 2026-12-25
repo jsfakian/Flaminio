@@ -9,6 +9,10 @@ use flaminio_node::scrub::{
 };
 use flaminio_store::{BlockDevice, ScrubFindingKind};
 
+#[cfg(feature = "lab-tools")]
+#[path = "fixture.rs"]
+mod fixture;
+
 /// Keeps the reads for the test to answer, or not.
 #[derive(Clone, Default)]
 struct Held(Arc<Mutex<Vec<ScrubRead>>>);

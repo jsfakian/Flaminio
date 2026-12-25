@@ -548,7 +548,7 @@ fn a_block_changed_between_its_two_reads_is_skipped_unread() {
         change(&mut s);
         let next = s.next_scrub(&mut cursor).unwrap();
         assert!(matches!(next, ScrubNext::Skipped), "{what}: {next:?}");
-        assert!(s.state.pinned().is_none());
+        assert_eq!(s.state.pinned().into_iter().flatten().next(), None);
         assert!(matches!(s.next_scrub(&mut cursor), Ok(ScrubNext::Done)));
     }
 }
@@ -630,7 +630,7 @@ fn a_pinned_cluster_is_not_reused_and_no_other_is_held() {
     write(&mut s, 0, 0, 16, 1);
     let mut cursor = s.start_scrub().unwrap();
     let t = ticket(&mut s, &mut cursor);
-    let pinned = s.state.pinned().unwrap();
+    let pinned = s.state.pinned()[0].unwrap();
     let free = s.state.data.free();
     for id in 2..20 {
         free_first_cluster(&mut s, id);
@@ -654,7 +654,7 @@ fn a_dropped_pin_does_not_end_a_client_reads_quarantine() {
     write(&mut s, 0, 0, 16, 1);
     let mut cursor = s.start_scrub().unwrap();
     let t = ticket(&mut s, &mut cursor);
-    let pinned = s.state.pinned().unwrap();
+    let pinned = s.state.pinned()[0].unwrap();
     let mut buf = vec![0; 16 * BLOCK_SIZE];
     let plan = s.plan_read(key(0), 0, &mut buf, 1).unwrap();
     free_first_cluster(&mut s, 2);
@@ -677,7 +677,7 @@ fn a_client_reads_end_does_not_drop_the_pin() {
     write(&mut s, 0, 0, 16, 1);
     let mut cursor = s.start_scrub().unwrap();
     let _t = ticket(&mut s, &mut cursor);
-    let pinned = s.state.pinned().unwrap();
+    let pinned = s.state.pinned()[0].unwrap();
     let mut buf = vec![0; 16 * BLOCK_SIZE];
     let plan = s.plan_read(key(0), 0, &mut buf, 1).unwrap();
     free_first_cluster(&mut s, 2);
@@ -690,6 +690,9 @@ fn a_client_reads_end_does_not_drop_the_pin() {
         assert_eq!(s.stats().data_quarantined, 0);
     }
 }
+
+#[cfg(feature = "lab-tools")]
+mod lease;
 
 #[test]
 fn debug_output_has_no_checksum() {

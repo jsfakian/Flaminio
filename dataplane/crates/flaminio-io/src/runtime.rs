@@ -1926,6 +1926,34 @@ mod tests {
         stop(&node, engine);
     }
 
+    /// Through the real engine, healthy and in quarantine.
+    #[cfg(feature = "lab-tools")]
+    #[test]
+    fn the_fixture_answers_from_the_engine() {
+        let (node, inputs) = live_node();
+        let worker = node.clone();
+        let engine = std::thread::spawn(move || worker.drive(inputs));
+        assert_eq!(ask(&node, "fixture status"), "ok none");
+        let refused = "error: v: not a volume of the scrub check";
+        assert_eq!(ask(&node, "fixture pin v 0 0"), refused);
+        let absent = ask(&node, "fixture pin scrub-1-0123abcd 0 0");
+        assert!(
+            absent.starts_with("error: scrub-1-0123abcd: no such chunk "),
+            "{absent}"
+        );
+        node.runtime
+            .clock
+            .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+        assert_eq!(ask(&node, "fixture status"), "ok none");
+        let refused = "error: clock quarantined; operator restart required";
+        assert_eq!(ask(&node, "fixture pin v 0 0"), refused);
+        for command in ["check", "release"] {
+            let line = format!("fixture {command} 0000000000000007-1");
+            assert_eq!(ask(&node, &line), "error: no such lease");
+        }
+        stop(&node, engine);
+    }
+
     #[test]
     fn an_error_text_stays_out_of_the_status() {
         const TEXT: &str = "a \"quoted\" \\ text\nof two lines";

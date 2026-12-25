@@ -81,17 +81,23 @@ impl Bitmap {
         self.quarantined
     }
 
-    /// Ends the quarantine: unblocks every bit but `pinned`. Called at every change of the
-    /// store, so it returns at once while nothing else is blocked.
-    pub(crate) fn unblock_all(&mut self, pinned: Option<u64>) {
+    /// Ends the quarantine: unblocks every bit but those in `pinned`. Called at every change of
+    /// the store, so it returns at once while nothing else is blocked.
+    pub(crate) fn unblock_all<const N: usize>(&mut self, mut pinned: [Option<u64>; N]) {
         self.quarantined = 0;
-        let kept = pinned.filter(|&p| self.blocked[(p / 64) as usize] & (1 << (p % 64)) != 0);
-        if self.blocked_count == u64::from(kept.is_some()) {
+        for i in 0..N {
+            // A bit pinned twice is blocked once.
+            pinned[i] = pinned[i].filter(|&p| {
+                self.blocked[(p / 64) as usize] & (1 << (p % 64)) != 0
+                    && !pinned[..i].contains(&Some(p))
+            });
+        }
+        if self.blocked_count == pinned.iter().flatten().count() as u64 {
             return;
         }
         self.blocked.fill(0);
         self.blocked_count = 0;
-        if let Some(p) = kept {
+        for p in pinned.into_iter().flatten() {
             self.block(p, false);
         }
     }
@@ -201,7 +207,7 @@ mod tests {
         assert_eq!(b.alloc_run(8), Some((2, 6)));
         assert_eq!(b.alloc_run(1), None);
         assert!(!b.get(0), "blocked bits stay free in the persisted bitmap");
-        b.unblock_all(None);
+        b.unblock_all([None]);
         assert_eq!(b.alloc_run(8), Some((0, 2)));
     }
 
@@ -211,16 +217,37 @@ mod tests {
         b.block(0, true);
         b.block(3, true);
         assert_eq!((b.quarantined(), b.free()), (2, 6), "3 is both");
-        b.unblock_all(Some(3));
+        b.unblock_all([Some(3)]);
         assert_eq!((b.quarantined(), b.free()), (0, 7), "3 is only pinned");
         assert_eq!(b.alloc_run(8), Some((0, 3)));
         assert_eq!(b.alloc_run(8), Some((4, 4)));
         assert_eq!(b.alloc_run(1), None);
-        b.unblock_all(Some(3));
+        b.unblock_all([Some(3)]);
         assert_eq!(b.blocked_count, 1);
-        b.unblock_all(Some(5));
+        b.unblock_all([Some(5)]);
         assert_eq!(b.blocked_count, 0, "a pin blocks nothing by itself");
         assert_eq!(b.alloc_run(8), Some((3, 1)));
+    }
+
+    #[test]
+    fn two_pins_block_their_bits_and_count_one_bit_once() {
+        let mut b = Bitmap::new(8);
+        for i in [1, 3, 6] {
+            b.block(i, true);
+        }
+        b.unblock_all([Some(3), Some(6)]);
+        assert_eq!((b.quarantined(), b.free()), (0, 6));
+        b.unblock_all([Some(3), Some(3)]);
+        assert_eq!(b.free(), 7);
+        b.unblock_all([Some(3), Some(3)]);
+        assert_eq!(b.free(), 7, "nor does it add up");
+        b.block(5, true);
+        b.unblock_all([Some(3), Some(3)]);
+        assert_eq!(b.free(), 7, "5 is back");
+        b.unblock_all([None, Some(3)]);
+        assert_eq!(b.free(), 7, "either pin holds it");
+        b.unblock_all([None, None]);
+        assert_eq!(b.free(), 8);
     }
 
     #[test]

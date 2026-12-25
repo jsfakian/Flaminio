@@ -58,7 +58,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test test-fixture crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -66,10 +66,14 @@ build: ## Build the data plane (debug) and the Go services
 release: ## Build the data plane (release)
 	cd $(DATAPLANE) && $(CARGO) build --release
 
-test: ## Run all tests (Rust and Go, and the fuzz regression inputs)
+test: ## Run all tests (Rust, with and without the lab's fixture, and Go, and the fuzz regression inputs)
 	cd $(DATAPLANE) && $(CARGO) test
+	$(MAKE) --no-print-directory test-fixture
 	$(GO) test ./...
 	$(MAKE) --no-print-directory fuzz-regressions
+
+test-fixture: ## Tests of the three crates that have the lab's corruption fixture (#46), built with it
+	cd $(DATAPLANE) && $(CARGO) test --locked --features flaminio-io/lab-tools -p flaminio-store -p flaminio-node -p flaminio-io
 
 crash-test: ## Long crash-consistency campaign (CASES=50000)
 	cd $(DATAPLANE) && PROPTEST_CASES=$(CASES) $(CARGO) test --release -p flaminio-store --test crash_consistency
@@ -104,12 +108,16 @@ csi-admission-test: ## Opt-in, local Docker: the CSI admission policy on a real 
 
 lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellcheck, actionlint
 	cd $(DATAPLANE) && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) fmt --check
+	cd $(DATAPLANE) && $(CARGO) clippy --all-targets --features flaminio-io/lab-tools -p flaminio-store -p flaminio-node -p flaminio-io -- -D warnings
 	cd $(DATAPLANE)/fuzz && $(CARGO) clippy --all-targets --all-features -- -D warnings && $(CARGO) fmt --check
 	$(GO) vet ./...
 	@test -z "$$(gofmt -l api meta pkg control)" || { echo "gofmt needed:"; gofmt -l api meta pkg control; exit 1; }
 	$(BUF) lint
 	@if command -v shellcheck >/dev/null; then shellcheck -x $(SHELL_SCRIPTS) && echo "shellcheck: ok"; \
 	 else echo "shellcheck not installed (brew install shellcheck); skipped"; fi
+	@bash scripts/tools/fixture-feature-lint.sh .
+	@bash scripts/tools/fixture-feature-lint-test.sh
+	@bash scripts/tools/deploy-test.sh
 	@bash scripts/tools/bench-reference-test.sh
 	@bash scripts/tools/bench-ab-harness-test.sh
 	@bash scripts/tools/multi-volume-test.sh
@@ -523,8 +531,9 @@ lab-test: ## Every lab test, in order: overlay, metadata, node fault, partition,
 ##@ Lab: build, test, benchmark
 
 .PHONY: deploy vm-lint vm-test vm-crash-test bench-raw bench-store
-deploy: ## Copy the working tree to the VMs and build (release)
-	$(LAB) deploy $(VM)
+# As a part of lab-up it takes no LAB_TOOLS: a fixture build is only ever asked for by name.
+deploy: ## Copy the working tree to the VMs and build (release; LAB_TOOLS=1: flaminio-io with the lab's corruption fixture, until the next deploy)
+	LAB_TOOLS='$(if $(filter deploy,$(MAKECMDGOALS)),$(LAB_TOOLS))' $(LAB) deploy $(VM)
 
 vm-lint: ## clippy inside a VM: also checks the Linux-only code (io_uring, ublk)
 	$(LAB) lint $(if $(filter all,$(VM)),a,$(VM))

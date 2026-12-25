@@ -29,6 +29,9 @@
 //! quarantined clock: a pass needs no epoch. On a buffered store, start and stop answer
 //! `error: scrub unavailable`. A start or stop that is not answered in time may still happen.
 //!
+//! The lab's build alone has the `fixture` lines (docs/issues/46, S11), described at `fixture`
+//! below. Any other build refuses them as unknown.
+//!
 //! The socket is root-only (mode 0600): an attach hands out the volume. This is what the CSI
 //! node plugin will drive.
 
@@ -208,6 +211,8 @@ pub(crate) fn serve(
         ["scrub", "start"] => scrub(runtime, |reply| Input::ScrubStart { reply }, SCRUB_LIMIT),
         ["scrub", "stop"] => scrub(runtime, |reply| Input::ScrubStop { reply }, SCRUB_LIMIT),
         ["scrub", "status"] => scrub_status(runtime, SCRUB_LIMIT, STATUS_BYTES),
+        #[cfg(feature = "lab-tools")]
+        ["fixture", rest @ ..] => fixture(runtime, rest, SCRUB_LIMIT),
         [command, volume, ..] if ["attach", "detach", "detach-device", "detach-device-v2", "delete", "status", "copies", "device-info", "device-info-v2", "attach-readonly", "readonly-device-info", "detach-readonly"].contains(command) => format!("error: {volume}: invalid {command} arguments"),
         _ => "error: usage: attach VOLUME TOKEN HANDOFF [MS] | detach VOLUME | detach-device VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ | detach-device-v2 VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH LID MAJ:MIN DISKSEQ | delete VOLUME | status [VOLUME] | device-info VOLUME | device-info-v2 VOLUME | list | copies [VOLUME] | maintenance [end VOLUME] | scrub start|stop|status | clock-status | attach-challenge | attach-operation VOLUME OP REPLICA_TOKEN HANDOFF | attachment-status VOLUME OP | attachment-status-v2 VOLUME OP | attach-init VOLUME OP INITIALIZER_TICKET REPLICA_TOKEN HANDOFF | initialization-status VOLUME OP | attach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ KEY | readonly-device-info VOLUME MAJ:MIN | detach-readonly VOLUME BOOT_UUID INSTANCE GEN FIRST_EPOCH MAJ:MIN DISKSEQ".into(),
     }
@@ -489,6 +494,62 @@ fn scrub_status(runtime: &Runtime, limit: Duration, max: usize) -> String {
         Ok(json) if json.len() <= max => format!("ok {json}"),
         Ok(_) => format!("error: the status takes over {max} bytes"),
         Err(e) => format!("error: status: {e}"),
+    }
+}
+
+/// The lab's corruption fixture: one lease on a stored block, whose cluster is not reused
+/// meanwhile. Under a quarantined clock, `pin` alone is refused.
+///
+/// ```text
+/// fixture status                  ->  ok none | ok LEASE
+/// fixture pin VOLUME CHUNK BLOCK  ->  ok LEASE DISK-UUID VOLUME-ID OFFSET   (or: error ...)
+/// fixture check LEASE             ->  ok unchanged | ok changed | error: no such lease
+/// fixture release LEASE           ->  the same, and the lease ends
+/// ```
+#[cfg(feature = "lab-tools")]
+fn fixture(runtime: &Runtime, words: &[&str], limit: Duration) -> String {
+    use flaminio_io::text::{decimal_u64, parse_lease};
+    use flaminio_node::fixture::{FixtureAnswer, FixtureAsk};
+    let ask = match words {
+        ["status"] => Some(FixtureAsk::Status),
+        ["pin", volume, chunk, block] => {
+            decimal_u64(chunk)
+                .zip(decimal_u64(block))
+                .map(|(chunk, block)| FixtureAsk::Pin {
+                    volume: volume.to_string(),
+                    chunk,
+                    block,
+                })
+        }
+        [command, lease] => match parse_lease(lease) {
+            // Of a process before this one: its number may be that of a lease held now.
+            Some((instance, _)) if instance != runtime.instance => {
+                return "error: no such lease".into();
+            }
+            Some((_, id)) if *command == "check" => Some(FixtureAsk::Check(id)),
+            Some((_, id)) if *command == "release" => Some(FixtureAsk::Release(id)),
+            _ => None,
+        },
+        _ => None,
+    };
+    // `decode_control` lets no such line through.
+    let Some(ask) = ask else {
+        return "error: invalid command arguments".into();
+    };
+    let lease = |id: u64| format!("{:016x}-{id}", runtime.instance);
+    match ask_scrub(runtime, |reply| Input::Fixture { ask, reply }, limit) {
+        Ok(Ok(FixtureAnswer::Held(None))) => "ok none".into(),
+        Ok(Ok(FixtureAnswer::Held(Some(id)))) => format!("ok {}", lease(id)),
+        Ok(Ok(FixtureAnswer::Pinned {
+            lease: id,
+            disk,
+            volume,
+            offset,
+        })) => format!("ok {} {disk} {volume} {offset}", lease(id)),
+        Ok(Ok(FixtureAnswer::Changed(false))) => "ok unchanged".into(),
+        Ok(Ok(FixtureAnswer::Changed(true))) => "ok changed".into(),
+        Ok(Err(why)) => format!("error: {why}"),
+        Err(e) => e,
     }
 }
 
@@ -1098,6 +1159,8 @@ mod tests {
                     Input::ScrubStart { .. } => "start",
                     Input::ScrubStop { .. } => "stop",
                     Input::ScrubStatus { .. } => "status",
+                    #[cfg(feature = "lab-tools")]
+                    Input::Fixture { .. } => "fixture",
                     _ => "other",
                 });
                 engine(input);
@@ -1139,8 +1202,6 @@ mod tests {
         }
     }
 
-    /// The lab tells a build without the fixture by this exact answer (docs/issues/46,
-    /// decisions, 12).
     #[test]
     fn malformed_scrub_lines_reach_no_engine() {
         for line in [
@@ -1150,11 +1211,108 @@ mod tests {
             "scrub status v",
             "scrub begin",
             "scrub Status",
-            "fixture status",
+            "fixture",
+            "fixture status 1",
+            "fixture pin scrub-1-0123abcd 0 x",
+            "fixture check 1",
+            "fixture drop 0000000000000001-1",
         ] {
             let (answer, asked) = ask_scrub_line(line, |_| {});
             assert_eq!(answer, "error: invalid command arguments", "{line}");
             assert!(asked.is_empty(), "{line}: {asked:?}");
+        }
+    }
+
+    /// The lab tells a build without the fixture by this exact answer (docs/issues/46,
+    /// decisions, 12).
+    #[cfg(not(feature = "lab-tools"))]
+    #[test]
+    fn a_build_without_the_fixture_refuses_its_lines() {
+        for line in [
+            "fixture status",
+            "fixture pin scrub-1-0123abcd 0 0",
+            "fixture check 0000000000000001-1",
+            "fixture release 0000000000000001-1",
+        ] {
+            let (answer, asked) = ask_scrub_line(line, |_| {});
+            assert_eq!(answer, "error: invalid command arguments", "{line}");
+            assert!(asked.is_empty(), "{line}: {asked:?}");
+        }
+    }
+
+    #[cfg(feature = "lab-tools")]
+    #[test]
+    fn fixture_answers_are_exact() {
+        use flaminio_format::Uuid;
+        use flaminio_node::fixture::{FixtureAnswer::*, FixtureAsk};
+        let pin = FixtureAsk::Pin {
+            volume: "scrub-1-0123abcd".into(),
+            chunk: 2,
+            block: 3,
+        };
+        let pinned = Pinned {
+            lease: 4,
+            disk: Uuid([1; 16]),
+            volume: Uuid([2; 16]),
+            offset: 8192,
+        };
+        // The instance of the tests' runtime.
+        const ID: &str = "0000000000000001";
+        for (line, ask, answer, expected) in [
+            (
+                "status",
+                FixtureAsk::Status,
+                Ok(Held(None)),
+                "ok none".to_string(),
+            ),
+            (
+                "status",
+                FixtureAsk::Status,
+                Ok(Held(Some(4))),
+                format!("ok {ID}-4"),
+            ),
+            (
+                "pin scrub-1-0123abcd 2 3",
+                pin.clone(),
+                Ok(pinned),
+                format!(
+                    "ok {ID}-4 01010101-0101-0101-0101-010101010101 02020202-0202-0202-0202-020202020202 8192"
+                ),
+            ),
+            (
+                "pin scrub-1-0123abcd 2 3",
+                pin,
+                Err("why".into()),
+                "error: why".into(),
+            ),
+            (
+                "check 0000000000000001-4",
+                FixtureAsk::Check(4),
+                Ok(Changed(false)),
+                "ok unchanged".into(),
+            ),
+            (
+                "release 0000000000000001-4",
+                FixtureAsk::Release(4),
+                Ok(Changed(true)),
+                "ok changed".into(),
+            ),
+        ] {
+            let engine = move |input| {
+                let Input::Fixture { ask: got, reply } = input else {
+                    panic!("not the fixture's");
+                };
+                assert_eq!(got, ask);
+                reply.send(answer.clone()).unwrap();
+            };
+            let got = ask_scrub_line(&format!("fixture {line}"), engine);
+            assert_eq!(got, (expected, vec!["fixture"]), "{line}");
+        }
+        // A lease of another process, by a number that may be held here.
+        for command in ["check", "release"] {
+            let line = format!("fixture {command} 0000000000000002-4");
+            let got = ask_scrub_line(&line, |_| {});
+            assert_eq!(got, ("error: no such lease".into(), vec![]));
         }
     }
 

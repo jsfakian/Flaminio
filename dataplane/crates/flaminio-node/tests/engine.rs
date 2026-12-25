@@ -1190,6 +1190,18 @@ fn hand_driven(
     timing: Timing,
     heartbeat: Option<Duration>,
 ) -> (Engine<MemDevice>, mpsc::Receiver<Input>) {
+    hand_driven_on(store(), name, files, token_key, model, timing, heartbeat)
+}
+
+fn hand_driven_on(
+    store: Store<MemDevice>,
+    name: &str,
+    files: &Files,
+    token_key: TokenKey,
+    model: Arc<Mutex<Model>>,
+    timing: Timing,
+    heartbeat: Option<Duration>,
+) -> (Engine<MemDevice>, mpsc::Receiver<Input>) {
     let listener = TcpListener::bind((LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel::<Input>();
@@ -1219,7 +1231,7 @@ fn hand_driven(
         inbox: tx,
     });
     (
-        Engine::new(cfg, ReplicaService::new(store()), net, meta, clock, NONCE),
+        Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE),
         rx,
     )
 }

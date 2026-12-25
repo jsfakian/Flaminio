@@ -169,7 +169,16 @@ pub(crate) struct State {
     pub checkpoint_slot: PageSlot,
     /// The scrub's read that is out. Never persisted.
     pub watch: Option<Watch>,
+    /// The lab's lease on a block. Never persisted.
+    #[cfg(feature = "lab-tools")]
+    pub lease: Option<Watch>,
+    /// How many leases there were: the last one's number.
+    #[cfg(feature = "lab-tools")]
+    pub leases: u64,
 }
+
+/// What can pin a data cluster: the scrub's read, and in the lab's build the lease.
+const HOLDERS: usize = 1 + cfg!(feature = "lab-tools") as usize;
 
 impl State {
     pub(crate) fn new(layout: Layout) -> Self {
@@ -189,6 +198,10 @@ impl State {
             checkpoint_seq: 0,
             checkpoint_slot: PageSlot::default(),
             watch: None,
+            #[cfg(feature = "lab-tools")]
+            lease: None,
+            #[cfg(feature = "lab-tools")]
+            leases: 0,
             layout,
         }
     }
@@ -227,10 +240,16 @@ impl State {
         }
     }
 
-    /// The data cluster a read outside the store may still be targeting, beside those of
-    /// `Store::plan_read`: it is not reused, however often the store checkpoints meanwhile.
-    pub(crate) fn pinned(&self) -> Option<u64> {
-        self.watch.as_ref().map(|w| w.at.phys)
+    /// The data clusters that something outside the store may still be targeting, beside those
+    /// of `Store::plan_read`, one for each holder: they are not reused, however often the store
+    /// checkpoints meanwhile. Two holders may name the same one.
+    pub(crate) fn pinned(&self) -> [Option<u64>; HOLDERS] {
+        [
+            &self.watch,
+            #[cfg(feature = "lab-tools")]
+            &self.lease,
+        ]
+        .map(|w| w.as_ref().map(|w| w.at.phys))
     }
 
     pub(crate) fn map_pages_per_chunk(&self, chunk_size: u64) -> usize {
@@ -270,7 +289,7 @@ impl State {
         let pinned = self.pinned();
         for q in std::mem::take(&mut self.pending_data) {
             self.data.set(q, false);
-            if quarantine || pinned == Some(q) {
+            if quarantine || pinned.contains(&Some(q)) {
                 self.data.block(q, quarantine);
             }
         }
@@ -285,7 +304,12 @@ impl State {
         &mut self,
         rec: &Record<'r>,
     ) -> Result<Vec<(u64, &'r [u8])>, StoreError> {
-        if let Some(w) = &mut self.watch {
+        let watches = [
+            &mut self.watch,
+            #[cfg(feature = "lab-tools")]
+            &mut self.lease,
+        ];
+        for w in watches.into_iter().flatten() {
             let top = self.chunks[w.at.chunk.slot as usize]
                 .as_ref()
                 .is_some_and(|c| c.layers.len() == w.at.layer + 1);
