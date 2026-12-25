@@ -253,4 +253,10 @@ Reviewer: code-reviewer. No safety problem. 1 Medium, 3 Low, 2 Nits, all fixed i
 - **P1-2, Low:** a refusal of a later page, such as a quarantined chunk, was replaced by "paged volume". The page's own is given.
 - **P1-3, Low:** the follow-up still called the gap open.
 - **P1-4, Low:** a volume being copied would often be unavailable, since each change started its read again. The read goes on now.
-- **P1-5, Nit:** a damaged volume ended the drain's step. It is passed over, as in the rebuild. **P1-6, Nit:** a comment.
+- **P1-5, Nit:** a damaged volume ended the drain's step. It was passed over then; undone by P2-1. **P1-6, Nit:** a comment.
+
+**Round 2** — `c1e3064d..49581729`, the same reviewer. P1-1 to P1-4 and P1-6 are closed.
+
+- **P2-1, Medium:** the fix of P1-5 let a drain succeed over a volume with missing chunk records, which `CheckDrain` cannot count: the node may hold
+  the copy. **Fixed:** undone. The drain ends with the error, for paged volumes too, and a test of `Run` holds it.
+- **P2-2, Nit:** item 32 did not say why the rebuild's report is safe. **Fixed.**

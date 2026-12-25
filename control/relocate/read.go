@@ -22,15 +22,6 @@ const (
 	pageTries  = 5
 )
 
-// Unreadable reports an answer that concerns one volume, whose records the service cannot give.
-func Unreadable(err error) bool {
-	switch status.Code(err) {
-	case codes.FailedPrecondition, codes.DataLoss, codes.Internal:
-		return true
-	}
-	return false
-}
-
 // ReadVolume reads a volume with its chunks: by pages if it is paged_legacy, too large for one reply.
 func ReadVolume(ctx context.Context, c VolumeReader, id string) (*metav1.Volume, error) {
 	g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})

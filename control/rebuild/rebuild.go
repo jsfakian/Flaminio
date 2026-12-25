@@ -207,7 +207,7 @@ func (r *Rebuilder) move(ctx context.Context, g *guard, p *pass, l lostReplica) 
 	case errors.Is(err, relocate.ErrVolumeGone):
 		p.drop(v)
 		return nil
-	case relocate.Unreadable(err):
+	case unreadable(err):
 		p.setUnavailable(v)
 		return nil
 	case status.Code(err) == codes.NotFound: // the destination: the next pass lists it no more
@@ -233,7 +233,7 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 	case status.Code(err) == codes.NotFound:
 		p.drop(v)
 		return nil
-	case relocate.Unreadable(err):
+	case unreadable(err):
 		p.setUnavailable(v)
 		return nil
 	case err != nil:
@@ -254,7 +254,7 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 	if v.target.State == relocate.Due {
 		v.target, err = w.Ask(WithLostNodes(ctx, p.lostOn(v)), g, v.GetId(), v.target.Node, now)
 		switch {
-		case relocate.Unreadable(err):
+		case unreadable(err):
 			p.setUnavailable(v)
 		case err != nil:
 			return fmt.Errorf("maintenance attach of volume %s: %w", v.GetId(), err)
@@ -347,6 +347,15 @@ func refusalText(reason string, err error) string {
 	return reason
 }
 
+// unreadable reports an answer that concerns one volume, whose records the service cannot give.
+func unreadable(err error) bool {
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.DataLoss, codes.Internal:
+		return true
+	}
+	return false
+}
+
 // pass is what one step read, and what became of it.
 type pass struct {
 	nodes  map[string]*metav1.Node
@@ -401,7 +410,7 @@ func read(ctx context.Context, c Reader) (*pass, error) {
 		v, err := relocate.ReadVolume(ctx, c, id)
 		switch {
 		case status.Code(err) == codes.NotFound: // deleted since it was listed
-		case relocate.Unreadable(err):
+		case unreadable(err):
 			p.unavailable = append(p.unavailable, id)
 		case err != nil:
 			return nil, fmt.Errorf("volume %s: %w", id, err)

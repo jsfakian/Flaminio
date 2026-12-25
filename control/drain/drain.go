@@ -197,7 +197,9 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 		if status.Code(err) == codes.NotFound {
 			continue // deleted since it was listed
 		}
-		if relocate.Unreadable(err) {
+		// Damaged records are no such refusal: CheckDrain counts the records that exist, so nothing else
+		// would tell that a missing one may name the node.
+		if status.Code(err) == codes.FailedPrecondition {
 			p.Unavailable = append(p.Unavailable, id)
 			if rec := dr.volumes[id]; rec != nil {
 				records[id] = rec
@@ -221,7 +223,7 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 				rec = &relocate.Watch{}
 			}
 			vp.Volumes, err = dr.maintain(ctx, v.GetId(), rec, vp.BlockedVolumes, d)
-			unavailable := relocate.Unreadable(err)
+			unavailable := status.Code(err) == codes.FailedPrecondition
 			if len(vp.Volumes) > 0 || unavailable {
 				records[v.GetId()] = rec
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -83,17 +84,20 @@ func TestDrainPassesOverAPagedVolumeThatChanges(t *testing.T) {
 	}
 }
 
-// A volume with a damaged record is unavailable, and holds up no other.
-func TestDrainPassesOverADamagedVolume(t *testing.T) {
-	l := newLab(t, "a", "b", "d")
-	l.volume("p", 2, "a", "b")
-	l.volume("v", 1, "a", "b")
-	l.paged("p")
-	if ok, err := l.store.Txn(t.Context(), nil, []kv.Op{{Key: "/flaminio/v1/chunks/p/00000001", Delete: true}}); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	l.mark("b", true)
-	if p, err := l.d.Step(t.Context()); err != nil || !slices.Equal(p.Unavailable, []string{"p"}) || p.Moving != 1 {
-		t.Fatalf("%+v %v", p, err)
+// A volume that lacks a chunk's record ends the drain with an error: the node may hold that chunk, and
+// CheckDrain cannot count it.
+func TestDrainFailsOnAMissingChunkRecord(t *testing.T) {
+	for _, paged := range []bool{false, true} {
+		l := newLab(t, "a", "b", "d")
+		l.volume("p", 1, "a", "b")
+		if paged {
+			l.paged("p")
+		}
+		if ok, err := l.store.Txn(t.Context(), nil, []kv.Op{{Key: "/flaminio/v1/chunks/p/00000000", Delete: true}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if err := Run(t.Context(), l.c, "b", time.Millisecond, func(Progress) {}); status.Code(err) != codes.DataLoss && status.Code(err) != codes.Internal {
+			t.Fatalf("paged %v: the drain ended with %v", paged, err)
+		}
 	}
 }
