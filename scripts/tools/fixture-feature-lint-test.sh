@@ -78,6 +78,7 @@ doctored "a workflow" .github/workflows/ci.yml "      - run: cargo test --featur
 doctored "a file with bytes that are no text" tool.bin "$(printf '\001\377')$name"
 doctored "the condition in another crate" "$crates/flaminio-bench/src/main.rs" "#[cfg(feature = \"$name\")]"
 doctored "a build script" "$crates/flaminio-io/build.rs" "println!(\"cargo:rustc-cfg=feature=\\\"$name\\\"\");"
+doctored "a wider condition" "$crates/flaminio-io/src/x.rs" "#[cfg(any(feature = \"$name\", unix))]"
 doctored "a source with more than the condition" "$crates/flaminio-io/src/x.rs" "#[cfg(feature = \"$name\")] // $name"
 
 # A line of the list a second time, or on another file, or no more.

@@ -238,3 +238,9 @@ Reviewer: code-reviewer. Unit B's findings are closed. No defect in the daemon.
 - **C1-1, Medium:** no test showed that the two flags reach the engine. `a_pass_reads_the_medium_and_a_buffered_store_has_none` reads both from
   the status now, and fails when the defaults are used instead.
 - **C1-2, Nit:** the usage text read as if `--buffered` refused the flags. Reworded.
+
+### Unit L, round 1, with the fixes before it — f15a756c
+
+Reviewer: code-reviewer. SA1-1, C1-1 and C1-2 are closed. Nothing Low or worse.
+
+- **L1-1, Nit:** the lint let a condition such as `any(feature, unix)` pass. Fixed: it takes only the three plain forms; its test has the case.

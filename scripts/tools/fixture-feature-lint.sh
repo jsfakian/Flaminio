@@ -57,7 +57,10 @@ while IFS= read -r hit; do
     case $file in
         "$crates"/flaminio-store/src/*.rs | "$crates"/flaminio-node/src/*.rs | "$crates"/flaminio-io/src/*.rs | \
             "$crates"/flaminio-store/tests/*.rs | "$crates"/flaminio-node/tests/*.rs | "$crates"/flaminio-io/tests/*.rs)
-            rest=${text//'feature = "lab-tools"'/}
+            # The whole condition: any(...) around it would let other builds in.
+            rest=${text//'cfg(feature = "lab-tools")'/}
+            rest=${rest//'cfg(not(feature = "lab-tools"))'/}
+            rest=${rest//'cfg!(feature = "lab-tools")'/}
             [[ $rest == *lab-tools* || $rest == *--all-features* ]] || ok=1
             ;;
     esac
