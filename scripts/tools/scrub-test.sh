@@ -581,6 +581,24 @@ part_restore() {
     exits 1
     over
 
+    # Cut off after its conclusion, with all or a part of what was saved still there: the same again.
+    for word in all lease block; do
+        what="restore: cut off while it cleans up, $word left"
+        damaged
+        cp -a "$s/fl-b/lib/saved/$run" "$s/kept"
+        guest restore && printed restored
+        mkdir -p "$s/fl-b/lib/saved/$run"
+        if [[ $word == all ]]; then cp -a "$s/kept/." "$s/fl-b/lib/saved/$run"; else cp -a "$s/kept/$word" "$s/fl-b/lib/saved/$run"; fi
+        : >"$s/calls"
+        guest restore
+        exits 0
+        printed restored
+        uncalled fixture
+        disk good
+        [[ ! -e $s/fl-b/lib/saved/$run ]] || fail "what was saved stays"
+        over
+    done
+
     # While a corrupt still runs, though what started it is gone: nothing is asked or written.
     what="restore during a corrupt that hangs"
     fresh "fl-b.rules=check|1|stall"

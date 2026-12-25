@@ -260,3 +260,10 @@ Reviewer: code-reviewer. No safety problem. 1 Medium, 3 Low, 2 Nits, all fixed i
 - **P2-1, Medium:** the fix of P1-5 let a drain succeed over a volume with missing chunk records, which `CheckDrain` cannot count: the node may hold
   the copy. **Fixed:** undone. The drain ends with the error, for paged volumes too, and a test of `Run` holds it.
 - **P2-2, Nit:** item 32 did not say why the rebuild's report is safe. **Fixed.**
+
+### Units L and S, security round 1 — 8bb23389..c1e3064d
+
+Reviewer: security-reviewer. No hole. SA1-1 and L1-1 stay closed.
+
+- **SL-1, Low:** a restore cut off while it deleted what it had saved did not repeat its conclusion, or failed for good. Nothing wrong was written.
+  **Fixed:** the conclusion is read first and written in one step, and `lease` goes first; `scrub-test.sh` has three such states.

@@ -183,10 +183,14 @@ def corrupt():
     print("corrupted", given[0].removeprefix("ok "))
 
 
+# The conclusion stands before anything saved goes, and "lease" goes first: one that is cut off here is only repeated.
 def conclude(word):
-    with open(ended, "w") as f:
+    with open(f"{ended}.new", "w") as f:
         f.write(word)
+    os.rename(f"{ended}.new", ended)
     if os.path.isdir(mine):
+        if os.path.exists(f"{mine}/lease"):
+            os.unlink(f"{mine}/lease")
         shutil.rmtree(mine)
     print(word)
     sys.exit(0)
@@ -209,10 +213,10 @@ def settle(lease, answer):
 
 
 def restore():
+    if os.path.exists(ended):
+        with open(ended) as f:
+            conclude(f.read())
     if not os.path.exists(f"{mine}/lease"):
-        if os.path.exists(ended):
-            with open(ended) as f:
-                conclude(f.read() or "nothing")
         others = [r for r in runs() if r != run]
         if others:
             stop(f"another run saved a block here: {others}")
