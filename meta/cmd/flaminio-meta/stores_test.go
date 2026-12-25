@@ -232,37 +232,3 @@ func TestEnrollStore(t *testing.T) {
 		t.Fatalf("stores of an enrolled volume: %s %v", out, err)
 	}
 }
-
-// pagedClient serves one volume in pages of one chunk, and refuses the first reads of page
-// refused, as when the volume changes meanwhile.
-type pagedClient struct {
-	metav1.MetadataServiceClient
-	refused  uint32
-	refusals int
-}
-
-func (c *pagedClient) GetVolume(context.Context, *metav1.GetVolumeRequest, ...grpc.CallOption) (*metav1.GetVolumeResponse, error) {
-	return nil, status.Error(codes.FailedPrecondition, "paged volume")
-}
-
-func (c *pagedClient) ReadIdentityVolumePage(_ context.Context, r *metav1.ReadIdentityVolumePageRequest, _ ...grpc.CallOption) (*metav1.ReadIdentityVolumePageResponse, error) {
-	if r.NextChunk == c.refused && c.refusals > 0 {
-		c.refusals--
-		return nil, status.Error(codes.Aborted, "page predicates changed")
-	}
-	page := &metav1.ReadIdentityVolumePageResponse{Header: &metav1.Volume{FirstEpoch: 1}, NextChunk: r.NextChunk + 1, Complete: r.NextChunk == 2}
-	page.Chunks = append(page.Chunks, &metav1.IndexedChunk{Index: r.NextChunk, Chunk: &metav1.ChunkMeta{IsrVer: uint64(r.NextChunk)}})
-	return page, nil
-}
-
-func TestReadChunksStartsAgainWhenTheVolumeChanges(t *testing.T) {
-	for refused := range uint32(3) {
-		chunks, err := readChunks(context.Background(), &pagedClient{refused: refused, refusals: 2}, "v")
-		if err != nil || len(chunks) != 3 || chunks[2].IsrVer != 2 {
-			t.Fatalf("page %d: %v %v", refused, chunks, err)
-		}
-		if _, err := readChunks(context.Background(), &pagedClient{refused: refused, refusals: 100}, "v"); status.Code(err) != codes.Aborted {
-			t.Fatalf("a volume that never settles: %v", err)
-		}
-	}
-}

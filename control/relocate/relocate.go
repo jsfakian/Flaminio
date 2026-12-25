@@ -25,7 +25,7 @@ const WitnessLabel = "flaminio.io/witness"
 
 // Client is the part of the metadata service that requests need.
 type Client interface {
-	GetVolume(context.Context, *metav1.GetVolumeRequest, ...grpc.CallOption) (*metav1.GetVolumeResponse, error)
+	VolumeReader
 	MoveReplica(context.Context, *metav1.MoveReplicaRequest, ...grpc.CallOption) (*metav1.MoveReplicaResponse, error)
 	AttachMaintenance(context.Context, *metav1.AttachMaintenanceRequest, ...grpc.CallOption) (*metav1.AttachMaintenanceResponse, error)
 }
@@ -302,7 +302,7 @@ func (d *Destinations) Propose(ctx context.Context, c Client, v *metav1.Volume, 
 		switch status.Code(err) {
 		case codes.NotFound:
 			// The volume deleted since it was listed, or the destination gone: tell which.
-			switch _, gerr := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: v.GetId()}); status.Code(gerr) {
+			switch _, gerr := ReadVolume(ctx, c, v.GetId()); status.Code(gerr) {
 			case codes.NotFound:
 				return Outcome{}, ErrVolumeGone
 			case codes.OK:

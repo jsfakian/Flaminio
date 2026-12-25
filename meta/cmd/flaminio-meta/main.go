@@ -75,6 +75,7 @@ import (
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/control/drain"
 	"github.com/flaminio/flaminio/control/rebuild"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
 	"github.com/flaminio/flaminio/pkg/captoken"
@@ -402,11 +403,10 @@ func rebuildStatus(ctx context.Context, c metav1.MetadataServiceClient, args []s
 
 // requestMove asks for a move of the chunk's replica between two nodes, by the stores they have.
 func requestMove(ctx context.Context, c metav1.MetadataServiceClient, volume string, chunk uint32, from, to string) (*metav1.MoveReplicaResponse, error) {
-	g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: volume})
+	v, err := relocate.ReadVolume(ctx, c, volume)
 	if err != nil {
 		return nil, err
 	}
-	v := g.GetVolume()
 	if uint64(chunk) >= uint64(len(v.GetChunks())) {
 		return nil, fmt.Errorf("%s has %d chunks, no chunk %d", volume, len(v.GetChunks()), chunk)
 	}

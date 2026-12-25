@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 )
@@ -100,11 +101,11 @@ func (l *lab) unhold(volume, node string) {
 
 func (l *lab) get(volume string) *metav1.Volume {
 	l.t.Helper()
-	g, err := l.c.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: volume})
+	v, err := relocate.ReadVolume(context.Background(), l.c, volume)
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	return g.GetVolume()
+	return v
 }
 
 // start is the maintenance node taking its epoch.

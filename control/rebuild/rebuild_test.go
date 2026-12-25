@@ -527,6 +527,7 @@ func TestRebuildOwnershipLost(t *testing.T) {
 		for _, v := range []string{"v", "w"} {
 			l.volume(v, 1, "a", "b")
 		}
+		l.paged("w")
 		l.fail("b")
 		l.calls = 0
 		l.before = func(any) error {

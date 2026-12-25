@@ -34,7 +34,7 @@ const (
 type Reader interface {
 	ListNodes(context.Context, *metav1.ListNodesRequest, ...grpc.CallOption) (*metav1.ListNodesResponse, error)
 	ListVolumes(context.Context, *metav1.ListVolumesRequest, ...grpc.CallOption) (*metav1.ListVolumesResponse, error)
-	GetVolume(context.Context, *metav1.GetVolumeRequest, ...grpc.CallOption) (*metav1.GetVolumeResponse, error)
+	relocate.VolumeReader
 }
 
 // Port is what the rebuild needs of the metadata service. A MetadataServiceClient is one. Any call
@@ -228,7 +228,7 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 		return nil
 	}
 	// Read again: with the moves just requested, and what others did meanwhile.
-	a, err := g.GetVolume(ctx, &metav1.GetVolumeRequest{Id: v.GetId()})
+	a, err := relocate.ReadVolume(ctx, g, v.GetId())
 	switch {
 	case status.Code(err) == codes.NotFound:
 		p.drop(v)
@@ -239,7 +239,7 @@ func (r *Rebuilder) maintain(ctx context.Context, g *guard, p *pass, v *volume) 
 	case err != nil:
 		return fmt.Errorf("volume %s: %w", v.GetId(), err)
 	}
-	v.Volume = a.GetVolume()
+	v.Volume = a
 	left := p.count(v)
 	if left == 0 {
 		return nil
@@ -320,6 +320,10 @@ func (g *guard) ListVolumes(ctx context.Context, q *metav1.ListVolumesRequest, o
 
 func (g *guard) GetVolume(ctx context.Context, q *metav1.GetVolumeRequest, opts ...grpc.CallOption) (*metav1.GetVolumeResponse, error) {
 	return call(ctx, g, g.Port.GetVolume, q, opts)
+}
+
+func (g *guard) ReadIdentityVolumePage(ctx context.Context, q *metav1.ReadIdentityVolumePageRequest, opts ...grpc.CallOption) (*metav1.ReadIdentityVolumePageResponse, error) {
+	return call(ctx, g, g.Port.ReadIdentityVolumePage, q, opts)
 }
 
 func (g *guard) MoveReplica(ctx context.Context, q *metav1.MoveReplicaRequest, opts ...grpc.CallOption) (*metav1.MoveReplicaResponse, error) {
@@ -403,18 +407,18 @@ func read(ctx context.Context, c Reader) (*pass, error) {
 	}
 	var vols []*metav1.Volume
 	for _, id := range slices.Sorted(slices.Values(ids.GetIds())) {
-		g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
+		v, err := relocate.ReadVolume(ctx, c, id)
 		switch {
 		case status.Code(err) == codes.NotFound: // deleted since it was listed
 		case unreadable(err):
 			p.unavailable = append(p.unavailable, id)
 		case err != nil:
 			return nil, fmt.Errorf("volume %s: %w", id, err)
-		case g.GetVolume().GetIdentitySchema() != 2:
+		case v.GetIdentitySchema() != 2:
 			return nil, status.Error(codes.FailedPrecondition, "the rebuild requires identity membership")
 		default:
-			vols = append(vols, g.GetVolume())
-			p.vols = append(p.vols, &volume{Volume: g.GetVolume(), blocks: map[int]block{}})
+			vols = append(vols, v)
+			p.vols = append(p.vols, &volume{Volume: v, blocks: map[int]block{}})
 		}
 	}
 	p.d = relocate.NewDestinations(nodes.GetNodes(), vols, relocate.Active)

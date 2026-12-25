@@ -193,7 +193,7 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 	var vols []*metav1.Volume
 	records := map[string]*relocate.Watch{}
 	for _, id := range ids.GetIds() {
-		g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
+		v, err := relocate.ReadVolume(ctx, c, id)
 		if status.Code(err) == codes.NotFound {
 			continue // deleted since it was listed
 		}
@@ -207,7 +207,6 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 		if err != nil {
 			return p, err
 		}
-		v := g.GetVolume()
 		if v.GetIdentitySchema() != 2 {
 			return p, status.Error(codes.FailedPrecondition, "drain requires identity membership")
 		}
@@ -257,14 +256,14 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 // is due (docs/issues/17, S15 to S17). It reports nothing once no replica is left there.
 func (dr *Drainer) maintain(ctx context.Context, id string, rec *relocate.Watch, blocked []BlockedVolume, d *relocate.Destinations) ([]VolumeState, error) {
 	// Read again: with the moves just requested, and what others did meanwhile.
-	g, err := dr.c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
+	v, err := relocate.ReadVolume(ctx, dr.c, id)
 	if status.Code(err) == codes.NotFound {
 		return nil, relocate.ErrVolumeGone
 	}
 	if err != nil {
 		return nil, err
 	}
-	v, now := g.GetVolume(), dr.Now()
+	now := dr.Now()
 	left := 0
 	for _, ch := range v.GetChunks() {
 		if relocate.ReplicaOn(ch, dr.node) != nil {

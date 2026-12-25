@@ -932,3 +932,67 @@ func TestRebuildStatus(t *testing.T) {
 		t.Fatal("the usage text does not explain it")
 	}
 }
+
+// move takes a chunk of a volume that is read by pages.
+func TestMoveOfAPagedVolume(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	run := func(args ...string) string {
+		t.Helper()
+		out, _, err := f.run(admin, args...)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out
+	}
+	edit := func(key string, change func([]byte) ([]byte, error)) {
+		t.Helper()
+		e, ok, err := f.store.Get(context.Background(), key)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		b, err := change(e.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.store.Txn(context.Background(), nil, []kv.Op{{Key: key, Value: b}}); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	run("create", "v", "2M", "2", "1", "1M")
+	edit("/flaminio/v1/volumes/v", func(b []byte) ([]byte, error) {
+		h, err := domain.DecodeIdentityHeader(b)
+		h.PagedLegacy, h.FirstEpoch, h.LegacyIncarnation = true, 0, testStoreUUID("incarnation")
+		if err != nil {
+			return nil, err
+		}
+		return domain.EncodeIdentityHeader(h)
+	})
+	var from, to string
+	edit("/flaminio/v1/chunks/v/00000001", func(b []byte) ([]byte, error) {
+		ch, err := domain.DecodeIdentityChunk(b, 2)
+		if err != nil {
+			return nil, err
+		}
+		ch.InitialPendingRefs = nil // as once its nodes have created it
+		from = ch.ReplicaRefs[1].Node
+		for _, n := range []string{"fl-a", "fl-b", "fl-c", "fl-d"} {
+			if n != ch.ReplicaRefs[0].Node && n != from {
+				to = n
+			}
+		}
+		return domain.EncodeIdentityChunk(ch)
+	})
+	if _, _, err := f.run(admin, "get", "v"); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("a paged volume read whole: %v", err)
+	}
+	if _, _, err := f.run(admin, "move", "v", "2", from, to); err == nil || !strings.Contains(err.Error(), "v has 2 chunks, no chunk 2") {
+		t.Fatalf("move of a chunk it has not: %v", err)
+	}
+	if out := run("move", "v", "1", from, to); !strings.Contains(out, `"applied": true`) {
+		t.Fatalf("move: %s", out)
+	}
+	if out := run("stores", "v"); strings.Contains(out, "unreadable") || !strings.Contains(out, `"chunk":1`) {
+		t.Fatalf("stores: %s", out)
+	}
+}
