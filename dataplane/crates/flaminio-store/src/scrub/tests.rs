@@ -307,6 +307,15 @@ fn a_cluster_unmapped_between_two_of_its_reads_does_not_shift_the_next() {
     assert_eq!((sum.checked, sum.skipped), (64, 0));
 }
 
+/// Damage with valid checksums: opening a store does not look for it, `fsck` does.
+#[test]
+fn a_cluster_named_twice_does_not_fail_the_start_of_a_pass() {
+    let mut s = store(64 * KIB);
+    write(&mut s, 0, 0, 16, 1);
+    s.state.pending_data.extend([first_cluster(&s); 2]);
+    assert_eq!(s.start_scrub().unwrap().blocks_left(), 0);
+}
+
 #[test]
 fn one_ticket_is_out_at_a_time() {
     let mut s = store(64 * KIB);

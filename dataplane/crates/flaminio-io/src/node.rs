@@ -86,7 +86,7 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
       --max-maintenance N  maintenance targets at a time, 0 to 16 (default 2; 0: none): a drain's
                           moves of volumes that no client holds, without a device
       --scrub-rate-mib N   a scrub pass reads and checks every stored block of the disk, at no
-                           more than N MiB/s, 1 to 1024 (default 32). Not with --buffered
+                           more than N MiB/s, 1 to 1024 (default 32). A --buffered node runs none
       --scrub-period-hours N|off
                            a pass starts by itself N hours after the start, and N hours after
                            each pass ended, 1 to 87600 (default 336); off: on request only
@@ -905,7 +905,13 @@ mod tests {
             eprintln!("skipped, no direct I/O here: {e}");
             return;
         }
-        let mut c = parse(&args(&["--scrub-period-hours", "off"])).unwrap();
+        let mut c = parse(&args(&[
+            "--scrub-period-hours",
+            "off",
+            "--scrub-rate-mib",
+            "64",
+        ]))
+        .unwrap();
         c.listen = Some("127.0.0.1:0".parse().unwrap());
         c.pki = dir.clone();
         c.state_dir = dir.join("state");
@@ -990,6 +996,9 @@ mod tests {
                 assert_eq!(ask("scrub stop"), "error: scrub unavailable");
             } else {
                 assert_eq!(status()["state"], "idle");
+                // The flags, not the defaults.
+                assert_eq!(status()["rate_mib"], 64);
+                assert!(status()["next_start"].is_null());
                 assert_eq!(ask("scrub start"), "ok started 1");
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while status()["last"].is_null() {

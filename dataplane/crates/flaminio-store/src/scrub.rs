@@ -301,7 +301,8 @@ impl<D: BlockDevice> Store<D> {
             };
             Some((chunk, c.layers.len()))
         });
-        let clusters = state.data.ones() - state.pending_data.len() as u64;
+        // An estimate, so no fault of the map may fail it: a damaged one can name a cluster twice.
+        let clusters = (state.data.ones()).saturating_sub(state.pending_data.len() as u64);
         Ok(ScrubCursor {
             chunks: chunks.collect(),
             layer: 0,

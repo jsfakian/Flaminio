@@ -223,3 +223,18 @@ Reviewer: code-reviewer. Unit A's findings are closed. No defect in the driver. 
 - **B1-2, Low:** nothing tested the stop of a quarantined node during a pass. `a_quarantined_clock_does_not_stop_a_pass` does now: it fails
   without the call.
 - **B1-3, Nit:** the disk's totals left out the running pass, though S9 says "since the node started". They have its blocks and findings now.
+
+### Units A to C, security, round 1 — 8bb23389
+
+Reviewer: security-reviewer. Range from 577c5211. One finding:
+
+- **SA1-1, Low:** a map that names a cluster twice, with valid checksums, made the estimate of what is left underflow. A debug build ended, a
+  release build showed a wrong number. Fixed: it saturates; `a_cluster_named_twice_does_not_fail_the_start_of_a_pass`.
+
+### Unit C, round 1, with unit B's fixes — 8bb23389
+
+Reviewer: code-reviewer. Unit B's findings are closed. No defect in the daemon.
+
+- **C1-1, Medium:** no test showed that the two flags reach the engine. `a_pass_reads_the_medium_and_a_buffered_store_has_none` reads both from
+  the status now, and fails when the defaults are used instead.
+- **C1-2, Nit:** the usage text read as if `--buffered` refused the flags. Reworded.
