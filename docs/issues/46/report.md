@@ -244,3 +244,13 @@ Reviewer: code-reviewer. Unit B's findings are closed. No defect in the daemon.
 Reviewer: code-reviewer. SA1-1, C1-1 and C1-2 are closed. Nothing Low or worse.
 
 - **L1-1, Nit:** the lint let a condition such as `any(feature, unix)` pass. Fixed: it takes only the three plain forms; its test has the case.
+
+### Paged volumes (decisions, item 32), round 1 — 5085c5eb
+
+Reviewer: code-reviewer. No safety problem. 1 Medium, 3 Low, 2 Nits, all fixed in the next commit on them.
+
+- **P1-1, Medium:** `flaminio-meta move` read a large volume under a limit of 30 s. It has 30 minutes now, as `stores`.
+- **P1-2, Low:** a refusal of a later page, such as a quarantined chunk, was replaced by "paged volume". The page's own is given.
+- **P1-3, Low:** the follow-up still called the gap open.
+- **P1-4, Low:** a volume being copied would often be unavailable, since each change started its read again. The read goes on now.
+- **P1-5, Nit:** a damaged volume ended the drain's step. It is passed over, as in the rebuild. **P1-6, Nit:** a comment.

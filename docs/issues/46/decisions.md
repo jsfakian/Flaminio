@@ -318,3 +318,9 @@ From unit S (2026-12-25), where the lab's side differs from the design:
 30. **The check refuses while a node outside the data VMs takes replicas:** the volume's second replica could go there, where there is no fixture.
 31. **After a Ctrl-C the check puts the block back and starts no pass:** a pass over the whole disk takes minutes. It says so. After a failure it does
     run the pass (S11, step 5).
+
+From the user (2026-12-25):
+
+32. **The gap of paged volumes is closed here** (follow-ups §20, item 8), though it is no part of scrubbing: the user asked for it in this issue. The drain,
+    the rebuild and `flaminio-meta move` read such a volume by pages (`relocate.ReadVolume`). A read goes on after a change of the volume, so its chunks
+    may be of different moments. That is safe: each move compares its own chunk, and `CheckDrain` decides on the end of a drain.

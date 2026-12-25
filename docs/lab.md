@@ -598,7 +598,8 @@ block devices and applies the claim policy:
    show pending creations (earlier hidden reservations) and incoming moves; a zero visible
    replica count alone never finishes the drain.
    It also counts unavailable (quarantined) volumes: their replicas cannot move, so a drain of a
-   node that holds or may hold one waits until the volume is corrected.
+   node that holds or may hold one waits until the volume is corrected. A very large volume from before the
+   identity records is read by pages, and can be listed for a step or two while it changes fast.
 
 **Blocked chunks.** A chunk that no node may take is blocked: the drain moves the rest, tries it
 again at every step, and shows it in its progress, with the reason for each volume's first one:
@@ -865,7 +866,8 @@ more), the replicas left by the number of in-sync copies on active nodes (`lost_
 pending off it and to it, and the blocked chunks by reason. A volume being created is not counted, in
 `reprotected` either, until it exists. It fails for a node that is not failed. It reads the records
 only: a request that the service refused is in the log of the metadata instance that made it. A volume in
-`unavailable_volumes` could not be read, and no node counts as re-protected meanwhile. The reasons:
+`unavailable_volumes` could not be read, and no node counts as re-protected meanwhile. One that is read by pages
+(very large, from before the identity records) may be there only because it changes fast: ask again. The reasons:
 
 | Reason | What to do |
 |---|---|
