@@ -517,7 +517,8 @@ replicas ([lab guide](lab.md#node-states-and-the-automatic-rebuild-45),
    not read.
 8. **A large volume from before the identity records is neither rebuilt nor drained.** Enrollment marks a volume `paged_legacy`
    when it has more chunks than one full answer holds. Such a volume is healthy and attaches, but `GetVolume` refuses it, and
-   the drain and the rebuild read volumes with that call alone. They list it as unavailable, and its replicas on the
-   node stay where they are: after a failure it keeps fewer copies until somebody moves them by hand. To do: read it with
-   `ReadIdentityVolumePage`, as `flaminio-meta stores` does. *Done when* a drain and a rebuild move such a volume in a test.
+   the drain, the rebuild and `flaminio-meta move` read volumes with that call alone. The first two list it as unavailable,
+   and its replicas on the node stay where they are: after a failure it keeps fewer copies, and no command moves them. To do:
+   read it with `ReadIdentityVolumePage`, as `flaminio-meta stores` does. *Done when* a drain, a rebuild and `move` move
+   such a volume in a test.
    Volumes created since are never paged.
