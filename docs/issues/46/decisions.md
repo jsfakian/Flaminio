@@ -299,3 +299,22 @@ From that review (F1-1 to F1-14):
     the last, 1,024 each. An answer over the cap is an error.
 22. **Guard 2** names the unit's main process, its executable and its `--device`: `confirm.sh` is gone. `SCRUB_LIMIT` is 10 s, as `COPIES_LIMIT`:
     an attach no longer leaves the engine undriven (#15).
+
+From unit S (2026-12-25), where the lab's side differs from the design:
+
+23. **One program holds the lock, passes the guards and writes** (items 15, 19). It runs as root and holds the lock itself: a lock of the shell
+    that starts it would end with that shell, or be closed by `sudo`.
+24. **What comes late damages nothing.** A corrupt that a killed ssh started may first run after the restore. So a restore leaves the run's id and its
+    conclusion in `/run`, and a corrupt of that run then refuses. A restore that is run again gives the same conclusion.
+25. **The order of a restore:** it asks about the lease first, and passes guards 1 to 4 only if the block is unchanged. After a restart it so concludes
+    `not-restored` also where a guard would stop it, and the artifact does not stay for good.
+26. **No answer concludes nothing:** the artifact stays, and the restore can be run again. The check tries three times.
+27. **`inspect`'s exit status does not count.** It prints the superblock first, which is all that guards 3 and 4 read, and goes on to metadata that a
+    running node changes under it.
+28. **A pass has a limit after all** (R2-N3): one whose counts do not change for 300 s ends the check. A pass that ran already is waited for, and
+    another started: it may be past the block.
+29. **`scrub-build` can be told which nodes to ask,** and a node that does not run fails it. By default it asks them all, but the lab's VMs cannot run
+    the data plane (#83), so a measurement on the physical nodes names those.
+30. **The check refuses while a node outside the data VMs takes replicas:** the volume's second replica could go there, where there is no fixture.
+31. **After a Ctrl-C the check puts the block back and starts no pass:** a pass over the whole disk takes minutes. It says so. After a failure it does
+    run the pass (S11, step 5).

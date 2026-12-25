@@ -910,7 +910,8 @@ node_env() {
         "FLUSH_COALESCE=${FLUSH_COALESCE:-}" "SYNC_COMMITS=${SYNC_COMMITS:-0}" "PIPELINED_COMMITS=${PIPELINED_COMMITS:-0}" \
         "FIRST_FIT=${FIRST_FIT:-0}" "DEFER_TASKRUN=${DEFER_TASKRUN:-0}" \
         "CLOCK_CONTRACT=${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}" "STATE_DIR=${STATE_DIR:-/var/lib/flaminio}" \
-        "MAX_VOLUMES=${MAX_VOLUMES:-8}" "MAX_MAINTENANCE=${MAX_MAINTENANCE:-}" "FLAMINIO_IO=$io"
+        "MAX_VOLUMES=${MAX_VOLUMES:-8}" "MAX_MAINTENANCE=${MAX_MAINTENANCE:-}" \
+        "SCRUB_RATE_MIB=${SCRUB_RATE_MIB:-}" "SCRUB_PERIOD_HOURS=${SCRUB_PERIOD_HOURS:-}" "FLAMINIO_IO=$io"
 }
 
 node_device() {
@@ -958,6 +959,63 @@ cmd_node() {
             *) die "usage: node up|down|status [VM]" ;;
         esac
     done
+}
+
+# scrub_nodes [SELECTOR...]: VMs (vms_of) and physical nodes by their names, each once.
+scrub_nodes() {
+    local arg vms all=""
+    for arg; do
+        if is_phys "$arg"; then
+            all+=" $arg"
+        else
+            vms=$(vms_of "$arg") || return
+            all+=" $vms"
+        fi
+    done
+    tr ' ' '\n' <<<"$all" | awk 'NF && !seen[$0]++'
+}
+
+# node_ask NODE ARGS...: node.sh ARGS on a VM or a physical node, where it changes nothing: no guard of its
+# containers.
+node_ask() {
+    local env=""
+    ! is_phys "$1" || env=$(guest_env PHYS_NODE=1)
+    ENV_VARS=$env run_on_member "$1" "$SCRIPTS/guest/node.sh" "${@:2}" </dev/null
+}
+
+# cmd_scrub start|stop|status [NODE...] (docs/issues/46): the pass over a node's own disk. Prints the
+# node's answer, or its status as JSON.
+cmd_scrub() {
+    local action=$1 nodes node out rc=0
+    shift
+    nodes=$(scrub_nodes "${@:-all}") || return
+    for node in $nodes; do
+        log "$node"
+        out=$(node_ask "$node" scrub "$action") || { warn "$node: scrub $action failed: ${out:-above}"; rc=1; continue; }
+        if [[ $action == status ]]; then jq . <<<"${out#ok }" || rc=1; else echo "${out#ok }"; fi
+    done
+    return "$rc"
+}
+
+# scrub-build [NODE...]: every data node runs the build that is installed there, and it is a default one.
+# For a measurement: the lab's fixture must not be in what is measured.
+cmd_scrub_build() {
+    local nodes node out rc=0
+    nodes=$(data_vms) || return
+    if (($# > 0)); then
+        nodes=$(scrub_nodes "$@") || return
+    else
+        nodes+=" $(phys_members)"
+    fi
+    for node in $nodes; do
+        if out=$(node_ask "$node" default-build) && [[ $out == "default build" ]]; then
+            echo "$node: $out"
+        else
+            warn "$node: ${out:-not shown to run a default build (above)}"
+            rc=1
+        fi
+    done
+    ((rc == 0)) || die "not every node runs a default build: nothing measured now counts"
 }
 
 # vol create|attach VM|detach VM|show|delete: the test volume, as the lab administrator. delete
@@ -3537,6 +3595,13 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
                firewall (ufw) | node-up | node-down
   agent ACTION [VM]  node agent: disks (the claim policy's verdict on each device) | claim (default VM c)
   data-node-up fl-c, a third data node: VM, overlay, identities, build, disk claimed by the agent, node
+  scrub-start|scrub-stop|scrub-status [NODE...]  the pass that checks a disk's stored blocks (docs/issues/46):
+               a, b, c or a physical node's name (default: a and b); the status is JSON. For node up:
+               SCRUB_RATE_MIB (32), SCRUB_PERIOD_HOURS (336, or off)
+  scrub-build [NODE...]  before a measurement: each data node, or those named, runs its installed build,
+               without the lab's corruption fixture
+  scrub-check  a block damaged on a replica's disk is found by a scrub and put back: TARGET (a), CONFIRM=yes;
+               RESTORE=run after a run that was killed. Needs LAB_TOOLS=1 make deploy; then VOL=run vol delete
   drain-test   verified writes while $VM_B is drained into $VM_C; $VM_C alone then serves every byte
   domain-drain-test  drains of $VM_B keep a zone/strict volume's zones, or fail; needs no other volume (docs/issues/18)
   rebuild-test  automatic rebuild: $VM_B stopped, then declared failed, under verified writes; each node alone then
@@ -3603,6 +3668,9 @@ case "$cmd" in
     drain-test) cmd_drain_test ;;
     domain-drain-test) cmd_domain_drain_test ;;
     rebuild-test) cmd_rebuild_test "$@" ;;
+    scrub-start | scrub-stop | scrub-status) cmd_scrub "${cmd#scrub-}" "$@" ;;
+    scrub-build) cmd_scrub_build "$@" ;;
+    scrub-check) "$SCRIPTS/checks/scrub.sh" "$@" ;;
     k8s) cmd_k8s "$@" ;;
     kubectl) kubectl_lab "$@" ;;
     phys) cmd_phys "$@" ;;

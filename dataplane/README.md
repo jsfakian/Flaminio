@@ -54,6 +54,32 @@ Explicit cleanup remains available; no automatic migration is added. These bound
 reserve distributed resources or certify scale. See [issue #80](../docs/issues/80/spec.md)
 and [ADR 0018](../docs/adr/0018-admit-only-representable-volume-geometries.md).
 
+## Scrub passes
+
+`flaminio-io node` reads every stored block of its own disk from time to time and compares it with its checksum
+([issue #46](../docs/issues/46/spec.md)). A pass only reads, past the page cache, one read at a time. It finds, and
+repairs nothing.
+
+| Flag | Default | |
+|---|---|---|
+| `--scrub-rate-mib N` | 32 | at most N MiB read in a second, 1 to 1,024 |
+| `--scrub-period-hours N\|off` | 336 | the time from the node's start, and from the end of a pass, to the next one, 1 to 87,600. A restart begins it again |
+
+On the control socket (local, root only):
+
+| Line | Answer |
+|---|---|
+| `scrub start` | `ok started PASS`, or `ok already-running PASS` |
+| `scrub stop` | `ok stopping PASS`: it ends once its read is back; or `ok idle` |
+| `scrub status` | `ok JSON`, one line of up to about 330 KB: the running and the last pass with their findings, and the sums since the start |
+
+A start or a stop that is not answered within 10 s may still happen. Findings are kept in memory: a restart forgets
+them. A node with `--buffered` runs no pass. The fields, and the rule from a volume's name to the id in a finding, are
+in the [lab guide](../docs/lab.md#scrub-passes-46).
+
+The cargo feature that adds the `fixture` lines, for the lab's check, is only in the build of
+`LAB_TOOLS=1 make deploy`; a lint keeps it out of every other.
+
 ## Crash consistency
 
 `flaminio-store`'s `crash_consistency` test runs random workloads on a simulated device with a

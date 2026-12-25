@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # A phase-1 node in a lab VM: flaminio-io node as the systemd service "flaminio-node".
-# Usage: node.sh clock-check | challenge | up | down | status | list | copies | attach | device | volume-status | maintenance | logs | detach | delete
+# Usage: node.sh clock-check | challenge | up | down | status | list | copies | attach | device | volume-status | maintenance |
+#        scrub | default-build | logs | detach | delete
 #   up      NODE, LISTEN, META, TRUST_DOMAIN; CLOCK_CONTRACT selects the operator file;
 #           FORMAT=1 reformats the data disk; DEVICE overrides the disk the agent claimed;
 #           ZERO_COPY=1 serves local reads
-#           without copies (and without checksum verification)
+#           without copies (and without checksum verification); SCRUB_RATE_MIB (1 to 1024) and
+#           SCRUB_PERIOD_HOURS (1 to 87600, or off) set the scrub's rate and period (docs/issues/46)
 #   attach  VOLUME, NODE, META: obtain a process-bound handoff as this node's agent;
 #           through its control socket (no restart); prints the allocated device path
 #   list    prints the control socket's line of the volumes attached here
 #   copies [VOLUME]  prints the control socket's line of the chunk copies on this node's store, or of
 #           those of one volume: "ok HASH:INDEX:FENCE ...", HASH standing for the volume (docs/issues/13)
 #   maintenance  prints the control socket's line of the maintenance targets here (docs/issues/17)
+#   scrub start|stop|status  prints the control socket's line: "ok started N", "ok already-running N",
+#           "ok stopping N", "ok idle", or "ok JSON" for the status
+#   default-build  prints "default build" if the flaminio-io that runs is the installed one, without the
+#           lab's corruption fixture; "not running" (exit 3)
 #   detach  VOLUME; prints one line: "detached" or "not attached" (exit 0), "not running" (exit 3)
 #   delete  VOLUME; prints one line: "deleted <n>" (exit 0), "not running" (exit 3)
 # detach and delete stop with exit 1 on anything else; their log goes to stderr.
@@ -57,10 +63,18 @@ down() {
     log "flaminio-node stopped"
 }
 
+# up_to VALUE MAX: a whole number from 1 to MAX.
+up_to() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]] && (($1 <= $2)); }
+
 up() {
     : "${NODE:?}" "${LISTEN:?}" "${META:?}" "${TRUST_DOMAIN:?}"
     [[ -x $bin ]] || die "flaminio-io not built; run make deploy"
     [[ -z ${ATTACH:-} && -z ${TOKEN:-} ]] || die "legacy startup ATTACH/TOKEN refused; start unattached, then node.sh attach"
+    # Before the node that runs is stopped.
+    up_to "${SCRUB_RATE_MIB:-1}" 1024 ||
+        die "SCRUB_RATE_MIB must be 1 to 1024, not '$SCRUB_RATE_MIB'"
+    [[ ${SCRUB_PERIOD_HOURS:-off} == off ]] || up_to "$SCRUB_PERIOD_HOURS" 87600 ||
+        die "SCRUB_PERIOD_HOURS must be 1 to 87600, or off, not '$SCRUB_PERIOD_HOURS'"
     clock_preflight >/dev/null
     sudo modprobe ublk_drv
     systemctl is-active --quiet "$unit" && down
@@ -69,6 +83,8 @@ up() {
         --state-dir "${STATE_DIR:-/var/lib/flaminio}" --max-volumes "${MAX_VOLUMES:-8}"
         --clock-contract "${CLOCK_CONTRACT:-/etc/flaminio/clock-contract.json}")
     [[ -n ${MAX_MAINTENANCE:-} ]] && args+=(--max-maintenance "$MAX_MAINTENANCE")
+    [[ -n ${SCRUB_RATE_MIB:-} ]] && args+=(--scrub-rate-mib "$SCRUB_RATE_MIB")
+    [[ -n ${SCRUB_PERIOD_HOURS:-} ]] && args+=(--scrub-period-hours "$SCRUB_PERIOD_HOURS")
     [[ ${FORMAT:-0} == 1 ]] && args+=(--format --force)
     # Zero copy: local reads unverified, for measuring (docs/performance-plan.md).
     [[ ${ZERO_COPY:-0} == 1 ]] && args+=(--zero-copy)
@@ -171,6 +187,33 @@ copies() {
     printf '%s\n' "$answer"
 }
 
+# The pass that checks this disk's stored blocks (docs/issues/46).
+scrub() {
+    [[ ${1:-} =~ ^(start|stop|status)$ ]] || die "usage: node.sh scrub start|stop|status"
+    running
+    local answer
+    answer=$(control "scrub $1") || answer=""
+    case $answer in
+        "ok "*) printf '%s\n' "$answer" ;;
+        "" | "error: no answer"*) die "scrub $1: no answer: a start or a stop may still have happened" ;;
+        *) die "scrub $1: $answer" ;;
+    esac
+}
+
+# For a measurement: what runs here is the installed flaminio-io, and it has no fixture. A fixture build
+# that is installed runs only from the node's next start, so the answer alone would not show it.
+default_build() {
+    running
+    local pid answer proc=/proc
+    [[ ${FLAMINIO_SCRIPT_TEST:-0} != 1 ]] || proc=${PROC_ROOT:-$proc} bin=${IO_BIN:-$bin}
+    pid=$(systemctl show -p MainPID --value "$unit")
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || die "$unit has no main process"
+    sudo cmp -s "$proc/$pid/exe" "$bin" || die "what runs is not the installed $bin: start the node again (another build was installed since, or it runs an archived one)"
+    answer=$(control "fixture status") || die "the node does not answer"
+    [[ $answer == "error: invalid command arguments" ]] || die "no default build: fixture status says '$answer' (make deploy without LAB_TOOLS, then start the node again)"
+    echo "default build"
+}
+
 status() {
     echo "  flaminio-node: $(systemctl is-active "$unit" 2>/dev/null)"
     if systemctl is-active --quiet "$unit"; then control list; fi
@@ -190,7 +233,9 @@ case "${1:-status}" in
     list) running; control list ;;
     copies) copies "${2:-}" ;;
     maintenance) running; control maintenance ;;
+    scrub) scrub "${2:-}" ;;
+    default-build) default_build ;;
     detach) detach ;;
     delete) delete ;;
-    *) die "usage: node.sh clock-check|challenge|up|down|status|list|copies|attach|device|volume-status|maintenance|logs|detach|delete" ;;
+    *) die "usage: node.sh clock-check|challenge|up|down|status|list|copies|attach|device|volume-status|maintenance|scrub|default-build|logs|detach|delete" ;;
 esac

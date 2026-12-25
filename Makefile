@@ -131,6 +131,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/releases-test.sh
 	@bash scripts/tools/capacity-test.sh
 	@bash scripts/tools/rebuild-test.sh
+	@bash scripts/tools/scrub-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -296,7 +297,7 @@ net-check: ## End-to-end check: fl-a -> rhythm-backup -> fl-b
 ##@ Lab: metadata (phase 1; VM=w is the witness, VM=cluster all three)
 
 .PHONY: node-up node-down node-status vol-create vol-attach vol-show vol-delete node-fault node-fault-both multi-vol
-node-up: ## Phase-1 nodes (MAX_VOLUMES=8, MAX_MAINTENANCE=2, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
+node-up: ## Phase-1 nodes (MAX_VOLUMES=8, MAX_MAINTENANCE=2, SCRUB_RATE_MIB=32, SCRUB_PERIOD_HOURS=336 or off, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
 	FORMAT=$(or $(FORMAT),0) $(LAB) node up $(VM)
 
 node-down: ## Stop the phase-1 nodes
@@ -353,6 +354,22 @@ capacity-check: ## Creates and a move charge the nodes' capacity ledgers and sto
 .PHONY: rebuild-test
 rebuild-test: ## Automatic rebuild: fl-b stopped, then declared failed, under verified writes; each node alone then serves every byte (no other volume may exist)
 	$(LAB) rebuild-test
+
+.PHONY: scrub-start scrub-stop scrub-status scrub-build scrub-check
+scrub-start: ## Start a scrub pass: a node reads and checks every stored block of its own disk (VM=a|b|c or a physical node; default a and b)
+	$(LAB) scrub-start $(VM)
+
+scrub-stop: ## Stop the scrub pass that runs (VM as above)
+	$(LAB) scrub-stop $(VM)
+
+scrub-status: ## The scrub's running and last pass, with their findings, as JSON (VM as above)
+	$(LAB) scrub-status $(VM)
+
+scrub-build: ## Before a measurement: every data node, or VM="a rhythm", runs its installed build, without the lab's corruption fixture
+	$(LAB) scrub-build $(filter-out all,$(VM))
+
+scrub-check: ## A block damaged on a replica's disk is found by a scrub, and put back (TARGET=a|b|c CONFIRM=yes; needs LAB_TOOLS=1 make deploy); RESTORE=<run> after a killed run; then VOL=<run> make vol-delete
+	TARGET='$(TARGET)' RESTORE='$(RESTORE)' CONFIRM='$(CONFIRM)' $(LAB) scrub-check
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

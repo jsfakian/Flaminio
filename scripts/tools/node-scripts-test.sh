@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Checks scripts/guest/node.sh offline: its detach, delete, list, copies and maintenance. It runs as
+# Checks scripts/guest/node.sh offline: its detach, delete, list, copies and maintenance, and the scrub's
+# settings of its up (docs/issues/46; the rest of the scrub: scrub-test.sh). It runs as
 # run_on_vm runs it, common.sh first, with sudo and systemctl stubbed, and the control socket
 # answered by a fake server. Run by `make lint`.
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
@@ -145,6 +146,33 @@ detach w"; do
         fresh && vol=$bad guest node.sh "$step" && want "node.sh $step, the volume '$bad'" 1 ""
         logged "node.sh $step, the volume '$bad'" socket.log . no
     done
+done
+# node.sh up: the scrub's settings reach the daemon, and a bad one stops before anything is stopped or started.
+mkdir -p "$t/home/flaminio/dataplane/target/release"
+cat >"$t/bin/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >"$STATE/started"
+echo active >"$STATE/active"
+STUB
+printf '#!/usr/bin/env bash\n' | tee "$t/bin/modprobe" >"$t/home/flaminio/dataplane/target/release/flaminio-io"
+printf '#!/usr/bin/env bash\necho serving replicas\n' >"$t/bin/journalctl"
+chmod +x "$t/bin"/* "$t/home/flaminio/dataplane/target/release/flaminio-io"
+up() { # RATE PERIOD
+    fresh
+    echo inactive >"$s/active"
+    HOME="$t/home" NODE=fl-a LISTEN=x META=x TRUST_DOMAIN=x DEVICE=/dev/x SCRUB_RATE_MIB=$1 SCRUB_PERIOD_HOURS=$2 guest node.sh up
+}
+up "" "" && want "up" 0 ""
+logged "up" started "^--quiet --unit=flaminio-node .* node --device /dev/x"
+logged "up" started scrub no
+for set in "1 1" "1024 87600" "64 off"; do
+    up "${set% *}" "${set#* }" && want "up, the scrub '$set'" 0 ""
+    logged "up, the scrub '$set'" started " --scrub-rate-mib ${set% *} --scrub-period-hours ${set#* }( |$)"
+done
+for set in "0 1" "1025 1" "01 1" "off 1" "1.5 1" "9999999999999999999999 1" "1 0" "1 87601" "1 on" "1 -1" "1 08" "1;id 1"; do
+    up "${set% *}" "${set#* }" && want "up, the scrub '$set'" 1 ""
+    grep -q "must be 1 to" "$t/err" || { echo "FAIL: up, the scrub '$set': $(tail -1 "$t/err")"; failed=1; }
+    logged "up, the scrub '$set'" started . no
 done
 ((failed == 0)) || exit 1
 echo "node-scripts-test: ok"

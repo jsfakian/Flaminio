@@ -8,7 +8,7 @@ same command.
 
 | Workflow | When | Jobs (each one `make` target) |
 |---|---|---|
-| [CI](../.github/workflows/ci.yml) | every pull request and push to `main` | `lint`; Rust tests (`cargo test --locked`, then `fuzz-regressions`); `race`; `hygiene`; `contracts`; `sim`; `sanitize QUICK=1` |
+| [CI](../.github/workflows/ci.yml) | every pull request and push to `main` | `lint`; Rust tests (`cargo test --locked`, then `test-fixture` and `fuzz-regressions`); `race`; `hygiene`; `contracts`; `sim`; `sanitize QUICK=1` |
 | [Nightly](../.github/workflows/nightly.yml) | 01:00 UTC, and by hand | simulation of 200 000 seeds starting from a new one each day; `crash-test`; `race COUNT=20`; `sanitize`; `miri`; `hygiene` |
 | [Fuzz](../.github/workflows/fuzz.yml) | Saturdays 02:00 UTC, and by hand | `fuzz`, 10 minutes per target; the corpus carries over between runs as an artifact; failing inputs are kept and reported (see [Fuzzing](#fuzzing)) |
 | [Dependabot](../.github/dependabot.yml) | weekly | one pull request each for Cargo (the data plane, and the fuzz crate's own lockfile), Go modules and GitHub Actions |
@@ -19,6 +19,8 @@ What the targets check:
   every script, and actionlint on the workflows.
   Hermetic script checks cover multi-volume isolation, A/B ordering/adapters and measurement
   report validation without running lab workloads.
+- **`test-fixture`:** the tests of the three crates that have the lab's corruption fixture (#46), built with
+  it. `lint` has a clippy run with it too, and a check that no other build enables it.
 - **`hygiene`:** cargo-deny (known vulnerabilities, unmaintained crates, licenses, duplicate
   versions, crate sources; policy in [`dataplane/deny.toml`](../dataplane/deny.toml) for the data
   plane, and in [`dataplane/fuzz/deny.toml`](../dataplane/fuzz/deny.toml), a copy with the
