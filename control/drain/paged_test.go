@@ -82,3 +82,18 @@ func TestDrainPassesOverAPagedVolumeThatChanges(t *testing.T) {
 		t.Fatalf("%+v %v", p, err)
 	}
 }
+
+// A volume with a damaged record is unavailable, and holds up no other.
+func TestDrainPassesOverADamagedVolume(t *testing.T) {
+	l := newLab(t, "a", "b", "d")
+	l.volume("p", 2, "a", "b")
+	l.volume("v", 1, "a", "b")
+	l.paged("p")
+	if ok, err := l.store.Txn(t.Context(), nil, []kv.Op{{Key: "/flaminio/v1/chunks/p/00000001", Delete: true}}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	l.mark("b", true)
+	if p, err := l.d.Step(t.Context()); err != nil || !slices.Equal(p.Unavailable, []string{"p"}) || p.Moving != 1 {
+		t.Fatalf("%+v %v", p, err)
+	}
+}

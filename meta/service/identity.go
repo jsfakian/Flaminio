@@ -237,6 +237,7 @@ func (s *Service) readIdentityVolumeView(ctx context.Context, id string, expecte
 			return h, nil, 0, err
 		}
 		if h.PagedLegacy {
+			// Clients know such a volume by the word "paged".
 			return h, nil, rev, status.Error(codes.FailedPrecondition, "paged volume requires ReadIdentityVolumePage and AttachIdentityVolume")
 		}
 		entries, err := s.kv.List(ctx, chunkPrefix(id))

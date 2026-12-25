@@ -197,7 +197,7 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 		if status.Code(err) == codes.NotFound {
 			continue // deleted since it was listed
 		}
-		if status.Code(err) == codes.FailedPrecondition {
+		if relocate.Unreadable(err) {
 			p.Unavailable = append(p.Unavailable, id)
 			if rec := dr.volumes[id]; rec != nil {
 				records[id] = rec
@@ -221,7 +221,7 @@ func (dr *Drainer) Step(ctx context.Context) (Progress, error) {
 				rec = &relocate.Watch{}
 			}
 			vp.Volumes, err = dr.maintain(ctx, v.GetId(), rec, vp.BlockedVolumes, d)
-			unavailable := status.Code(err) == codes.FailedPrecondition
+			unavailable := relocate.Unreadable(err)
 			if len(vp.Volumes) > 0 || unavailable {
 				records[v.GetId()] = rec
 			}

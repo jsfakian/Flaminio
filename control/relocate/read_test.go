@@ -1,6 +1,7 @@
 package relocate
 
 import (
+	"cmp"
 	"context"
 	"testing"
 
@@ -64,12 +65,18 @@ func TestReadVolume(t *testing.T) {
 		text  string // of the error
 		reads int
 	}{
-		"whole":                      {reads: 0},
-		"paged":                      {whole: paged, reads: 3},
-		"changed at the first page":  {whole: paged, edit: changed(0, 2), reads: 5},
-		"changed at the last page":   {whole: paged, edit: changed(2, 4), reads: 15},
-		"changed each time":          {whole: paged, edit: changed(1, 100), code: codes.FailedPrecondition, text: `volume "v" changed during each of 5 reads of its pages`, reads: 10},
-		"quarantined":                {whole: status.Error(codes.FailedPrecondition, "volume is quarantined"), edit: fail(codes.FailedPrecondition), code: codes.FailedPrecondition, text: "volume is quarantined", reads: 1},
+		"whole":                     {reads: 0},
+		"paged":                     {whole: paged, reads: 3},
+		"changed at the first page": {whole: paged, edit: changed(0, 4), reads: 7},
+		// Each refusal costs the first page again, and none of the chunks read.
+		"changed at the last page": {whole: paged, edit: changed(2, 4), reads: 11},
+		"changed three times at two pages": {whole: paged, edit: func() func(int, *request, *response) error {
+			second, third := changed(1, 3), changed(2, 3)
+			return func(n int, r *request, p *response) error { return cmp.Or(second(n, r, p), third(n, r, p)) }
+		}(), reads: 15},
+		"changed each time":          {whole: paged, edit: changed(1, 100), code: codes.FailedPrecondition, text: `volume "v" changed at each of 5 reads of its chunks from 1 on`, reads: 10},
+		"quarantined":                {whole: status.Error(codes.FailedPrecondition, "volume is quarantined"), code: codes.FailedPrecondition, text: "volume is quarantined"},
+		"a chunk of it quarantined":  {whole: paged, edit: fail(codes.FailedPrecondition), code: codes.FailedPrecondition, text: "page", reads: 1},
 		"a service without pages":    {whole: paged, edit: fail(codes.Unimplemented), code: codes.FailedPrecondition, text: "paged volume", reads: 1},
 		"deleted before its pages":   {whole: paged, edit: fail(codes.NotFound), code: codes.NotFound, text: "page", reads: 1},
 		"damaged":                    {whole: paged, edit: fail(codes.DataLoss), code: codes.DataLoss, text: "page", reads: 1},
@@ -94,5 +101,40 @@ func TestReadVolume(t *testing.T) {
 				t.Fatalf("%v", v)
 			}
 		})
+	}
+}
+
+// Chunks read before a change are kept, unless it is another volume by then.
+func TestReadVolumeGoesOnAfterAChange(t *testing.T) {
+	for _, anew := range []bool{false, true} {
+		changed := false
+		c := &pages{whole: status.Error(codes.FailedPrecondition, "paged volume")}
+		c.edit = func(_ int, r *metav1.ReadIdentityVolumePageRequest, p *metav1.ReadIdentityVolumePageResponse) error {
+			if r.NextChunk == 2 && !changed {
+				changed = true
+				return status.Error(codes.Aborted, "page predicates changed")
+			}
+			if changed {
+				p.Header.Epoch = 9
+				p.Chunks[0].Chunk.IsrVer += 10
+				if anew {
+					p.Header.LegacyIncarnation = []byte{1}
+				}
+			}
+			return nil
+		}
+		v, err := ReadVolume(t.Context(), c, "v")
+		want := []uint64{0, 1, 12}
+		if anew {
+			want = []uint64{10, 11, 12}
+		}
+		if err != nil || v.Epoch != 9 || len(v.Chunks) != 3 {
+			t.Fatal(v, err)
+		}
+		for i, ch := range v.Chunks {
+			if ch.IsrVer != want[i] {
+				t.Errorf("anew %v: chunk %d of version %d", anew, i, ch.IsrVer)
+			}
+		}
 	}
 }
