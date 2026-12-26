@@ -448,3 +448,7 @@ two texts themselves, and is told of both.
 33. **A recovered chunk lies inside its own recorded size** (DS1-2), besides the largest one of point 16.
 34. **One call grows one volume** (GS1-1). `ExpandVolume` keeps the first epoch of its first read, and answers `Aborted` if a later read finds another:
     the volume was deleted and created again. The gap between the CSI controller's read and its call stays: CSI's volume names are not reused.
+35. **A growth that finds no nodes is `ResourceExhausted`** (G1-3), like one without room, with the same text as before. As `FailedPrecondition` the
+    resizer would take it for "in use" (point 27) and not ask again while a pod uses the claim, even once the nodes are back. The flag, the identity mode,
+    a missing first epoch and a missing gate stay `FailedPrecondition`. Creations answer as before.
+36. **Point 9 holds in the CSI controller too** (G1-2): a repeated `CreateVolume` whose volume has grown above the request's limit is `AlreadyExists`.

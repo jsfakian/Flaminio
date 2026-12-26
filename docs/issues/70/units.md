@@ -55,7 +55,7 @@ message ExpandVolumeResponse { Volume volume = 1; }
 | already large enough: the volume, no write | OK |
 | no recorded first epoch: `volume V has no recorded first epoch: it cannot grow yet` (question 1, option A) | `FailedPrecondition` |
 | the new size fails `AdmitIdentity` | `InvalidArgument` |
-| no placement; no room | `FailedPrecondition`; `ResourceExhausted` |
+| no placement; no room (point 35) | `ResourceExhausted` |
 | 32 lost races for one step | `Aborted` |
 
 Steps already committed stay in every case.
