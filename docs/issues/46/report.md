@@ -267,3 +267,10 @@ Reviewer: security-reviewer. No hole. SA1-1 and L1-1 stay closed.
 
 - **SL-1, Low:** a restore cut off while it deleted what it had saved did not repeat its conclusion, or failed for good. Nothing wrong was written.
   **Fixed:** the conclusion is read first and written in one step, and `lease` goes first; `scrub-test.sh` has three such states.
+
+### Paged volumes, round 3 — 071723b8
+
+The same reviewer. P2-1 and P2-2 are closed; nothing is wrong in the commit itself.
+
+- **P3-1, Low:** older code of the service, reached by the drain now: a volume deleted while a page of it was read was reported as lost data.
+  **Fixed:** the page checks first whether the volume changed (`meta/service/paged.go`), with a test on both stores.

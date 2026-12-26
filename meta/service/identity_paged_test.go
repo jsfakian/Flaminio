@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/kv/kvtest"
@@ -152,6 +153,32 @@ func TestPagedIdentityReadAndAttach(t *testing.T) {
 			Volume: "small", Node: "a", AcceptedIdentityProfile: "identity-v4", UseProfile: metav1.UseProfile_USE_PROFILE_RAW,
 		}); code(err) != codes.FailedPrecondition {
 			t.Fatalf("paged attach of an ordinary volume: %v", err)
+		}
+	})
+}
+
+// A volume deleted while a page of it is read has changed: it has lost no data.
+func TestPagedReadOfAVolumeDeletedMeanwhile(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		s, _ := keyedService(t, store)
+		addNodes(t, s, "a", "b")
+		pagedVolume(t, s, "p", testStoreUUID("incarnation"))
+		deleted := false
+		k := &observerKV{KV: store, bounded: func(key string, call func() (kv.Entry, bool, error)) (kv.Entry, bool, error) {
+			if key == chunkKey("p", 5) && !deleted {
+				deleted = true
+				if _, err := s.DeleteVolume(bg, &metav1.DeleteVolumeRequest{Id: "p"}); err != nil {
+					t.Error(err)
+				}
+			}
+			return call()
+		}}
+		reader := New(k, Options{})
+		if _, err := reader.ReadIdentityVolumePage(bg, &metav1.ReadIdentityVolumePageRequest{Volume: "p", Limit: 128}); !deleted || code(err) != codes.Aborted {
+			t.Fatalf("deleted %v: %v", deleted, err)
+		}
+		if _, err := relocate.ReadVolume(bg, pagedReader{reader}, "p"); code(err) != codes.NotFound {
+			t.Fatalf("read again: %v", err)
 		}
 	})
 }
