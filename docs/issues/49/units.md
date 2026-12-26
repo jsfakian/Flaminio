@@ -156,6 +156,9 @@ If the ledger cannot be written, `inject` does nothing and fails; `heal` acts al
 - something left: `not undone: <kind> on <vm>: make chaos-heal RUN_DIR=<dir>`;
 - the end: `OK: <n> rounds, <f> faults confirmed and healed; <ops> operations on 4 blocks are linearizable (seed <s>, <dir>)`.
 
+**Settled while building.** `Seal` reads every frame and refuses any name in the directory that starts with `segment-` and is not one of 1..n: a file that is
+still being collected needs another name, and a run whose `seal` fails is undecided. A header names 1 to 16 blocks. No write has the id 0.
+
 ## Tests
 
 The design's table holds, with the points above. By unit, what is new or moves:
