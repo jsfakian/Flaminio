@@ -172,3 +172,12 @@ Reviewer: security-reviewer. No way past fencing, the lease, the membership or t
 - **SG-1, Low:** S3's bound on changes does not hold with lapses, as S4 has them. The text is corrected, and a test holds the real bound (decisions, item 19).
 - **SG-2, Nit:** each call of `withhold` looked for samples in every lost chunk again. It looks in the newly lost ones only.
 - `make hygiene` found a doc link to a private item, fixed.
+
+**Round 2** — `3a72d875..2fa0839c`, the same reviewer: SG-1 and SG-2 are closed, nothing is left.
+
+### Code round 3 — 3a72d875..2fa0839c
+
+The same reviewer. A2-1 and the Nit are closed; the trimming and the corrected bound are right. 1 Low, fixed.
+
+- **A3-1, Low:** no test withheld a second chunk from a node that had one withheld already. `a_lost_store_leaves_the_samples` does, and fails with the
+  fault put in.

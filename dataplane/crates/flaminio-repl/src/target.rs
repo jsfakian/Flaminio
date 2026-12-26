@@ -9376,6 +9376,11 @@ mod tests {
         assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [1, 1, 0]);
         b.write_at(0, 1, 43);
         assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [2, 2, 0]);
+        // The other chunk, found lost later.
+        b.write_at(1, 0, 44);
+        assert_eq!(b.samples_in_flight(), 1);
+        b.t.withhold(3, [0, 1].into());
+        assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [3, 3, 0]);
 
         let mut b = Bench::judging(&[1, 2], 2);
         b.hold.insert(2, is_write);
