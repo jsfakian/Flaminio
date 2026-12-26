@@ -204,6 +204,11 @@ guest_here() { # VM SCRIPT ARGS...
     local script=$2 d=$CASE/$1 copy=$CASE/$1/script.$BASHPID
     shift 2
     cat "$SCRIPTS/guest/common.sh" "$script" >"$copy"
+    # Once, no file can be written past 100 KiB: the disk's block, but what is saved can.
+    if [[ -e $d/no-write && $(<"$d/no-write") == "$1" ]]; then
+        rm "$d/no-write"
+        ulimit -S -f 100
+    fi
     eval "env ${ENV_VARS:-} PATH=$BIN:\$PATH STATE=$d FLAMINIO_SCRIPT_TEST=1 CONTROL_SOCKET=$d/sock PROC_ROOT=$d/proc IO_BIN=$d/bin/flaminio-io \
         PHYS_IO_BIN=$d/bin/flaminio-io ROOT_UID=$(id -u) SAVED_DIR=$d/lib/saved WORK_DIR=$d/work DISK_TOOL=$BIN/flaminio-disk PATIENCE=1 \
         bash $copy $(guest_env "$@")"
@@ -581,6 +586,38 @@ part_restore() {
     exits 1
     over
 
+    what="corrupt: the disk's write fails"
+    fresh fl-b.no-write=corrupt
+    guest corrupt
+    exits 1
+    printed ""
+    said "the write of 4096 bytes at offset $offset of $s/fl-b/disk failed"
+    saved || fail "the restore would not know that the block may be wrong"
+    guest restore && printed restored
+    disk good
+    over
+    what="restore: the disk's write fails"
+    damaged fl-b.no-write=restore
+    guest restore
+    exits 1
+    printed ""
+    said "the write of 4096 bytes at offset $offset of $s/fl-b/disk failed"
+    saved || fail "the saved block is gone"
+    guest restore && printed restored
+    disk good
+    over
+    what="corrupt: the disk's read fails"
+    fresh
+    truncate -s "$offset" "$s/fl-b/disk"
+    guest corrupt
+    exits 1
+    said "cannot read the block at $offset: nothing written"
+    ! saved || fail "a block that was not read is saved"
+    [[ $(wc -c <"$s/fl-b/disk") -eq $offset ]] || fail "it wrote"
+    guest restore && printed nothing
+    guest state && printed none
+    over
+
     # Cut off after its conclusion, with all or a part of what was saved still there: the same again.
     for word in all lease block; do
         what="restore: cut off while it cleans up, $word left"
@@ -906,6 +943,14 @@ part_undone() {
     unsaid "OK:"
     disk bad
     [[ $(grep -c "^fl-b restore" "$s/calls") == 1 ]] || fail "it tried again after the node had concluded"
+    check "a disk that takes no write" fl-b.no-write=corrupt
+    exits 1
+    said "the block was not damaged as it was to be"
+    said "the saved block is back"
+    disk good
+    check "a restore whose first write fails" fl-b.no-write=restore
+    exits 0
+    disk good
     check "a restore that settles nothing at first" "fl-b.rules=check|3|mute"
     exits 0
     disk good

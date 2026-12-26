@@ -274,3 +274,11 @@ The same reviewer. P2-1 and P2-2 are closed; nothing is wrong in the commit itse
 
 - **P3-1, Low:** older code of the service, reached by the drain now: a volume deleted while a page of it was read was reported as lost data.
   **Fixed:** the page checks first whether the volume changed (`meta/service/paged.go`), with a test on both stores.
+
+**Round 4** — `25276dac`, the same reviewer: P3-1 is closed, nothing left.
+
+### Conformance — 7aadd0e1
+
+S1 to S12 are implemented as decided; the lab run of S11 and the measurement of S7 are owed. One FAIL, Low: no test made the raw write or read of the
+lab check fail. **Fixed:** `scrub-test.sh` has both, for the program and for the whole check (the flush: decisions, item 33). The docs now say in each
+place that the check and the measurement are owed. `make test`, `race`, `contracts`, `hygiene`, `sim`, `sanitize QUICK=1` and `meta-interop` passed at 7aadd0e1.

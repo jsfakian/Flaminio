@@ -509,8 +509,9 @@ printf 'flaminio-volume:%s' vol1 | sha256sum | sed -E 's/^(.{8})(.{4})(.{4})(.{4
    targets do not ask by themselves;
 2. start the nodes with `SCRUB_PERIOD_HOURS=off`, so that no pass starts by itself;
 3. then the [performance plan](performance-plan.md)'s rules: fio's 4K QD32 and 1M reads and writes on vol1, three
-   interleaved runs with and without a pass, on the target's node and then on the other replica's. The default
-   rate stays if the results with a pass are within 10%.
+   interleaved runs with and without a pass, on the target's node and then on the other replica's. Record the pass's
+   rate and length, the throughput and p99 of fio, the binaries' hashes and the raw logs. The default rate stays if the
+   results with a pass are within 10%.
 
 **`make scrub-check TARGET=a CONFIRM=yes`** shows that a pass finds a damaged block, and nothing else. **It has not
 run: the run is owed, and no result exists.** The lab's VMs cannot run the data plane since #83: there it refuses with

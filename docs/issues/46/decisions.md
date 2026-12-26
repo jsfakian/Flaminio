@@ -325,3 +325,10 @@ From the user (2026-12-25):
     the rebuild and `flaminio-meta move` read such a volume by pages (`relocate.ReadVolume`). A read goes on after a change of the volume, so its chunks
     may be of different moments. That is safe: each move compares its own chunk, and `CheckDrain` decides on the end of a drain. The rebuild's
     `reprotected` holds too: while a node is failed, no chunk that does not name it can start to.
+
+From the conformance check (2026-12-26):
+
+33. **A failed flush of the raw write has no test of its own.** `scrub-test.sh` makes the write and the read of the disk fail; a flush that fails takes the
+    same path as the write, and no fake can cause it on a file.
+34. **The reason `shutdown` is for a node that is stopped in an orderly way,** which only tests do today: `systemctl stop` ends the process, and with it the
+    pass. Nothing of a pass outlives a node, so nothing is lost.

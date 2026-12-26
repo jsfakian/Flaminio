@@ -74,8 +74,9 @@ On the control socket (local, root only):
 | `scrub status` | `ok JSON`, one line of up to about 330 KB: the running and the last pass with their findings, and the sums since the start |
 
 A start or a stop that is not answered within 10 s may still happen. Findings are kept in memory: a restart forgets
-them. A node with `--buffered` runs no pass. The fields, and the rule from a volume's name to the id in a finding, are
-in the [lab guide](../docs/lab.md#scrub-passes-46).
+them. A node with `--buffered` runs no pass. What a pass costs the clients has not been measured, nor the default
+rate. The fields, and the rule from a volume's name to the id in a finding, are in the [lab
+guide](../docs/lab.md#scrub-passes-46).
 
 The cargo feature that adds the `fixture` lines, for the lab's check, is only in the build of
 `LAB_TOOLS=1 make deploy`; a lint keeps it out of every other.

@@ -900,7 +900,8 @@ hard watermark. New volumes may not. Alerts fire well before any write can see E
 - **NVMe PI / metadata** is used when the device supports it, so the device itself also verifies.
 - **Scrubbing:** a background full pass over every disk (default every 14 days, throttled).
   **Built (#46, step 1):** each node reads the stored blocks of its own disk, verifies their
-  checksums, and reports those that fail, in memory only. **Not built:** the comparison of per-chunk
+  checksums, and reports those that fail, in memory only; its lab check and measurement are owed.
+  **Not built:** the comparison of per-chunk
   digests across replicas; the repair of mismatches from the ISR majority and good checksum, after a
   scrub or a read; media-error counts that feed disk health; findings and a schedule that outlive a
   restart; a schedule across nodes (§5.5).
