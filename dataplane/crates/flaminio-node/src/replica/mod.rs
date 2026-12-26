@@ -137,6 +137,7 @@ pub struct ChunkCopy {
 #[derive(Debug)]
 struct Vol {
     id: VolumeId,
+    /// That of the latest session here, or the largest that a chunk recorded.
     size: u64,
     chunk_size: u64,
     chunks: BTreeSet<u32>,
@@ -255,32 +256,36 @@ impl<D: BlockDevice> ReplicaService<D> {
                 if chunks.len() > budget as usize {
                     return Err("too many chunks");
                 }
-                let geometry =
-                    flaminio_repl::geometry::validate_scalar(shape.volume_size, shape.chunk_size)
-                        .map_err(|e| e.0)?;
-                if chunks
-                    .iter()
-                    .any(|c| c.volume_size != shape.volume_size || c.chunk_size != shape.chunk_size)
-                {
+                if chunks.iter().any(|c| c.chunk_size != shape.chunk_size) {
                     return Err("inconsistent stored volume geometry");
                 }
+                // Each chunk recorded the volume's size when it was created: the largest is the
+                // latest, but every one must be a size that a volume can have.
+                let mut size = 0;
+                for c in &chunks {
+                    flaminio_repl::geometry::validate_scalar(c.volume_size, c.chunk_size)
+                        .map_err(|e| e.0)?;
+                    size = size.max(c.volume_size);
+                }
+                let geometry = flaminio_repl::geometry::validate_scalar(size, shape.chunk_size)
+                    .map_err(|e| e.0)?;
                 if chunks
                     .iter()
                     .any(|c| c.key.index >= u64::from(geometry.chunks))
                 {
                     return Err("chunk index outside stored volume");
                 }
-                Ok(geometry)
+                Ok((size, geometry))
             })();
-            let geometry = match inventory {
-                Ok(geometry) => geometry,
+            let (size, geometry) = match inventory {
+                Ok(inventory) => inventory,
                 Err(reason) => {
                     eprintln!("flaminio-node: volume {uuid:?} unsupported on this node: {reason}");
                     s.unsupported.insert(uuid, reason);
                     continue;
                 }
             };
-            let id = s.vol_id(uuid, shape.volume_size, shape.chunk_size);
+            let id = s.vol_id(uuid, size, shape.chunk_size);
             for c in chunks {
                 let index = c.key.index as u32; // The complete inventory was checked above.
                 let blocks = geometry.blocks_per_chunk;
@@ -484,7 +489,7 @@ impl<D: BlockDevice> ReplicaService<D> {
         if let Some(reason) = self.unsupported.get(&uuid) {
             return Err(format!("volume unsupported on this node: {reason}"));
         }
-        if let Some(v) = self.other_geometry(uuid, first_epoch, size, chunk_size) {
+        if let Some(v) = self.other_geometry(uuid, first_epoch, epoch, size, chunk_size) {
             return Err(format!(
                 "volume exists here with {} bytes in {}-byte chunks",
                 v.size, v.chunk_size
@@ -532,19 +537,23 @@ impl<D: BlockDevice> ReplicaService<D> {
         Ok(self.drive_store(id, actions))
     }
 
-    /// The volume, if chunks of it are here in another geometry. Only they bind it: neither the
-    /// token nor the grant says that a Hello's is right.
+    /// The volume, if chunks of it are here in a geometry that the Hello's cannot follow. Only
+    /// they bind it: neither the token nor the grant says that a Hello's is right. A volume grows
+    /// and never shrinks, so a smaller size is an older target's: below the fence, its answer is
+    /// `Stale`.
     fn other_geometry(
         &self,
         uuid: Uuid,
         first_epoch: u64,
+        epoch: u64,
         size: u64,
         chunk_size: u64,
     ) -> Option<&Vol> {
         self.vols.get(&uuid).filter(|v| {
+            let fence = self.core.fenced(v.id);
             !v.chunks.is_empty()
-                && (first_epoch == 0 || self.core.fenced(v.id) >= first_epoch)
-                && (v.chunk_size != chunk_size || v.size != size)
+                && (first_epoch == 0 || fence >= first_epoch)
+                && (v.chunk_size != chunk_size || (size < v.size && epoch >= fence))
         })
     }
 
@@ -586,25 +595,54 @@ impl<D: BlockDevice> ReplicaService<D> {
         let Some(a) = self.attempts.get(&id) else {
             return Vec::new();
         };
-        let (uuid, size, chunk_size) = (a.uuid, a.size, a.chunk_size);
+        let (first, epoch) = (a.hello.first_epoch, a.hello.epoch);
         // A volume with no chunk here has its fence in memory only.
         let fence = (self.volume_fence(&a.volume)).max(self.core.fenced(a.vol));
         // Another Hello may have created chunks since this one began.
-        let other = self.other_geometry(uuid, a.hello.first_epoch, size, chunk_size);
-        let refused = other.is_some();
+        let other = self.other_geometry(a.uuid, first, epoch, a.size, a.chunk_size);
+        if other.is_some() {
+            return self.refuse_attempt(id, "geometry");
+        }
         let Some(attempt) = self.attempts.get_mut(&id) else {
             return Vec::new();
         };
-        if refused {
-            let mut actions = attempt.boot.cancel(id, "geometry");
-            actions.push(BootstrapAction::Refused {
-                id,
-                reason: "geometry",
-            });
-            return actions;
-        }
+        // This decides only: nothing is cleaned up or fenced before `drive_store`.
         let actions = attempt.boot.grant_finished(id, proof, fence);
+        let authorized = matches!(
+            attempt.boot.state(),
+            BootstrapState::Cleaning | BootstrapState::Fencing
+        );
+        if authorized && !self.has_room(id) {
+            return self.refuse_attempt(id, "slots");
+        }
         self.drive_store(id, actions)
+    }
+
+    /// True if the chunks that the attempt's grant creates fit here, once its cleanup has freed
+    /// the slots of an earlier volume's copies.
+    fn has_room(&self, id: BootstrapId) -> bool {
+        let Some(a) = self.attempts.get(&id) else {
+            return false;
+        };
+        let kept = held_after_cleanup(&self.store, a.uuid, a.hello.first_epoch);
+        let freed = held_after_cleanup(&self.store, a.uuid, 0).len() - kept.len();
+        let rows = a.boot.allowed().iter();
+        let created = rows
+            .filter(|row| row.role.creates_empty() && !kept.contains(&row.chunk))
+            .count();
+        let used = self.store.stats().chunks - freed;
+        created == 0
+            || (used + created) as u64 <= self.store.superblock().layout.chunk_slots
+                && kept.len() + created <= self.core.budget() as usize
+    }
+
+    fn refuse_attempt(&mut self, id: BootstrapId, reason: &'static str) -> Vec<BootstrapAction> {
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Vec::new();
+        };
+        let mut actions = attempt.boot.cancel(id, reason);
+        actions.push(BootstrapAction::Refused { id, reason });
+        actions
     }
 
     pub fn initial_completed(
@@ -756,6 +794,10 @@ impl<D: BlockDevice> ReplicaService<D> {
                                 reason: "superseded",
                             });
                             continue;
+                        }
+                        // The fence and every copy are durable: the volume has this size here now.
+                        if let Some(v) = self.vols.get_mut(&attempt.uuid) {
+                            (v.size, v.chunk_size) = (attempt.size, attempt.chunk_size);
                         }
                         self.core.raise_fence(vol, session.epoch);
                         let blocks = (attempt.chunk_size / BLOCK as u64) as Block;
