@@ -189,3 +189,9 @@ medians out, as units.md had it. **Fixed:** every line has them. Nits: the lab g
 (decisions, item 20); the correction of S3's bound (item 19) is to be named in the pull request.
 
 **Round 2** — `2fa0839c..b4538c8a`, the same checker: PASS for S1 to S15 and the invariant. A Nit, fixed: the lab check's fake still wrote the old line of a lapse.
+
+### CI
+
+The sanitizers failed on `a_pass_and_a_finding_change_nothing`, a test of #46: on main it fails 47 times in 160 runs under load. It attached the volume before
+the second node had its registration's answer; that node refused the session, and with the test's timeouts the target did not try again. The test waits
+for the answer now: no failure in 480 runs. The product tries again after its request timeout of 3 s.
