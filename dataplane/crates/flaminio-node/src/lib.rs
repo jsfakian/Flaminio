@@ -18,7 +18,6 @@ pub mod engine;
 pub mod fixture;
 mod lookup;
 pub mod net;
-#[allow(dead_code)] // Until the engine uses it (#75).
 mod qos;
 pub mod replica;
 pub mod scrub;

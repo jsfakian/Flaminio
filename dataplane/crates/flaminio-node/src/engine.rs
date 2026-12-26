@@ -54,6 +54,7 @@ use smol::channel;
 
 use crate::lookup::{Lookups, VolumeLife, Waiter};
 use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
+use crate::qos::{Gate, Policy};
 use crate::replica::{
     ChunkCopy, Committed, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
 };
@@ -233,6 +234,16 @@ pub enum Io {
         /// aligned, so the local store writes it as is.
         data: Bytes,
     },
+}
+
+impl Io {
+    /// Its byte offset and length.
+    fn range(&self) -> (u64, u64) {
+        match self {
+            Io::Read { offset, len } | Io::ReadDirect { offset, len } => (*offset, *len),
+            Io::Write { offset, data } => (*offset, data.len() as u64),
+        }
+    }
 }
 
 /// A client read admitted on the fast path ([`Engine::try_fast_read`]): every piece is on the
@@ -861,9 +872,19 @@ struct TargetRt {
     gone: bool,
     /// When a suspicion of each kind was last logged, by node.
     suspected: BTreeMap<(NodeId, &'static str), Instant>,
+    /// The volume's limits, and the client requests that wait for credit in front of `sm`. None:
+    /// unlimited.
+    qos: Option<Gate<(u64, Io)>>,
 }
 
 impl TargetRt {
+    /// The client operations that a target which ends leaves: those in flight, then the held.
+    fn unanswered(&mut self) -> Vec<u64> {
+        let held = self.qos.as_mut().map(Gate::drain).unwrap_or_default();
+        let held = held.into_iter().map(|(op, _)| op);
+        self.ops.keys().copied().chain(held).collect()
+    }
+
     /// A move is pending on a chunk, a replacement included, as far as the target knows.
     fn has_work(&self) -> bool {
         self.view.has_work() || self.members.rows().iter().any(|r| r.moving.is_some())
@@ -1110,6 +1131,15 @@ pub(crate) const PAGE_ROWS: usize = 128;
 /// A volume has a page for every [`PAGE_ROWS`] chunks, so this bounds its read too. The client
 /// refuses a larger reply already.
 const PAGE_BYTES: usize = flaminio_metaclient::VOLUME_PAGE_BYTES;
+
+/// The one way that the data plane reads a volume: the metadata service refuses a limited volume
+/// to a caller that does not say it enforces the limits.
+pub(crate) fn get_volume(id: &str) -> pb::GetVolumeRequest {
+    pb::GetVolumeRequest {
+        id: id.to_string(),
+        enforces_qos: true,
+    }
+}
 
 pub(crate) fn page_request(
     volume: &str,
@@ -1676,6 +1706,14 @@ pub struct Engine<D: BlockDevice> {
     next_bootstrap: u64,
     peer_stores: BTreeMap<String, ([u8; 16], u64, Option<SocketAddr>)>,
     targets: BTreeMap<String, TargetRt>,
+    /// The volumes with held requests ([`TargetRt::qos`]). One whose target ended goes at the
+    /// next [`Self::release_held`].
+    held: BTreeSet<String>,
+    /// When the first of them is covered: in the clock's microseconds, which are exact, and for
+    /// the driver.
+    qos_due: Option<(u64, Instant)>,
+    /// That instant became earlier: the driver arms a timer for it.
+    qos_timer: Option<Instant>,
     attaching: BTreeMap<String, Attaching>,
     /// Validated targets whose first output is held until the driver's durable mark.
     prepared: BTreeMap<String, TargetRt>,
@@ -1821,6 +1859,9 @@ impl<D: BlockDevice> Engine<D> {
             next_bootstrap: 1,
             peer_stores: BTreeMap::new(),
             targets: BTreeMap::new(),
+            held: BTreeSet::new(),
+            qos_due: None,
+            qos_timer: None,
             attaching: BTreeMap::new(),
             prepared: BTreeMap::new(),
             pending_attached: BTreeMap::new(),
@@ -2023,6 +2064,9 @@ impl<D: BlockDevice> Engine<D> {
         self.sweep_busy = false;
         self.tombstone_confirm = None;
         self.release_confirms.clear();
+        self.held.clear();
+        self.qos_due = None;
+        self.qos_timer = None;
         // Keep device work and its buffers alive. Poll/settle only work already submitted;
         // no queued network or client request is admitted after the gate closes.
         let permitted: BTreeSet<u64> = self
@@ -2093,10 +2137,10 @@ impl<D: BlockDevice> Engine<D> {
                 self.maintenance_ended(volume, generation, epoch, End::Detached, why);
                 continue;
             }
-            for op in rt.ops.keys() {
+            for op in rt.unanswered() {
                 self.out.push(Output::Done {
                     generation: rt.generation,
-                    op: *op,
+                    op,
                     result: Err(IoError::ClockQuarantined),
                     permit: None,
                 });
@@ -2201,10 +2245,11 @@ impl<D: BlockDevice> Engine<D> {
     }
 
     /// The next time the engine has work, if no input arrives before: [`Engine::turn`] at
-    /// [`Engine::next_turn`], [`Engine::scrub_step`] at [`Engine::scrub_due`].
+    /// [`Engine::next_turn`], [`Engine::scrub_step`] at [`Engine::scrub_due`], and
+    /// [`Engine::flush`] at [`Engine::qos_due`].
     pub fn next_wakeup(&self) -> Instant {
-        let turn = self.next_turn();
-        self.scrub_due().map_or(turn, |due| turn.min(due))
+        let others = self.scrub_due().into_iter().chain(self.qos_due());
+        others.fold(self.next_turn(), Instant::min)
     }
 
     /// The next time [`Engine::turn`] has work. A wake for the scrub alone needs no turn, which
@@ -2326,10 +2371,7 @@ impl<D: BlockDevice> Engine<D> {
             },
         );
         self.meta_call(
-            Call::GetVolume(pb::GetVolumeRequest {
-                id: volume.clone(),
-                ..Default::default()
-            }),
+            Call::GetVolume(get_volume(&volume)),
             MetaWait::Attach {
                 volume: volume.clone(),
                 part: 0,
@@ -2567,6 +2609,7 @@ impl<D: BlockDevice> Engine<D> {
             }
             self.drain(now, &v);
         }
+        self.release_held(now);
         self.flush_local(now);
         self.lookups.prune(now);
         self.lookup_turn(now);
@@ -2828,9 +2871,56 @@ impl<D: BlockDevice> Engine<D> {
             self.finish_quarantined_io(now);
             return;
         }
+        self.release_held(now);
         self.flush_local(now);
         self.lookup_turn(now);
         self.fail_store_targets();
+    }
+
+    /// Hands the held requests that are covered by now to their targets, and finds when the next
+    /// one is.
+    fn release_held(&mut self, now: Instant) {
+        if self.held.is_empty() {
+            return;
+        }
+        let Some(sample) = self.sample() else {
+            return;
+        };
+        let us = sample.elapsed_us();
+        for volume in self.held.clone() {
+            // Looked up each time: a release can end any target.
+            while let Some(rt) = self.targets.get_mut(&volume)
+                && let Some((op, io)) = rt.qos.as_mut().and_then(|gate| gate.release(us))
+            {
+                Self::start_io(rt, &mut self.next_sub, us, op, io);
+                self.drain(now, &volume);
+            }
+        }
+        let mut first: Option<u64> = None;
+        self.held.retain(|volume| {
+            let gate = self.targets.get_mut(volume).and_then(|rt| rt.qos.as_mut());
+            let due = gate.and_then(|gate| gate.due(us));
+            first = first.into_iter().chain(due).min();
+            due.is_some()
+        });
+        let due = first.map(|at| (at, now + Duration::from_micros(at.saturating_sub(us))));
+        if let Some((at, instant)) = due
+            && self.qos_due.is_none_or(|(before, _)| at < before)
+        {
+            self.qos_timer = Some(instant);
+        }
+        self.qos_due = due;
+    }
+
+    /// When [`Engine::flush`] can release the first held request. None: no request is held.
+    pub fn qos_due(&self) -> Option<Instant> {
+        self.qos_due.map(|(_, at)| at)
+    }
+
+    /// [`Engine::qos_due`], once each time it becomes earlier: the thread that waits for it may be
+    /// waiting for longer.
+    pub fn take_qos_timer(&mut self) -> Option<Instant> {
+        self.qos_timer.take()
     }
 
     /// Goes on with the scrub pass, if it is due: at most one read is issued, or a bounded part
@@ -4601,6 +4691,21 @@ impl<D: BlockDevice> Engine<D> {
                 sm.set_pending_initial(i as u32, chunk.initial_pending_refs.len() as u32);
             }
         }
+        let qos = match &v.qos {
+            Some(q) if a.kind == Kind::Client => {
+                let policy = Policy {
+                    iops: q.iops,
+                    bytes_per_second: q.bytes_per_second,
+                    burst_iops: q.burst_iops,
+                    burst_bytes: q.burst_bytes,
+                };
+                let checked = policy.check();
+                checked.map_err(|rule| format!("unusable QoS policy: {rule}"))?;
+                policy.limited().then(|| Gate::new(&policy, us))
+            }
+            // A maintenance target serves no client.
+            _ => None,
+        };
         let mut rt = TargetRt {
             sm,
             view,
@@ -4629,6 +4734,7 @@ impl<D: BlockDevice> Engine<D> {
             deposed_reported: false,
             gone: false,
             suspected: BTreeMap::new(),
+            qos,
         };
         if identity {
             let rows = v.chunks.iter().map(|c| rt.row(c)).collect();
@@ -4663,10 +4769,7 @@ impl<D: BlockDevice> Engine<D> {
             });
             return;
         };
-        let (offset, len) = match &io {
-            Io::Read { offset, len } | Io::ReadDirect { offset, len } => (*offset, *len),
-            Io::Write { offset, data } => (*offset, data.len() as u64),
-        };
+        let (offset, len) = io.range();
         let b = BLOCK as u64;
         if len == 0
             || !offset.is_multiple_of(b)
@@ -4681,6 +4784,25 @@ impl<D: BlockDevice> Engine<D> {
             });
             return;
         }
+        let (op, io) = match &mut rt.qos {
+            None => (op, io),
+            Some(gate) => match gate.offer(us, len, (op, io)) {
+                Some(admitted) => admitted,
+                None => {
+                    self.held.insert(volume.to_string());
+                    return;
+                }
+            },
+        };
+        Self::start_io(rt, &mut self.next_sub, us, op, io);
+        self.drain(now, volume);
+    }
+
+    /// Gives the target a valid request that the limits admitted, split at chunk boundaries. The
+    /// caller drains the target.
+    fn start_io(rt: &mut TargetRt, next_sub: &mut u64, us: u64, op: u64, io: Io) {
+        let b = BLOCK as u64;
+        let (offset, len) = io.range();
         let mut pieces = Vec::new();
         let mut off = offset;
         while off < offset + len {
@@ -4706,8 +4828,8 @@ impl<D: BlockDevice> Engine<D> {
             },
         );
         for (chunk, ext, at, n) in pieces {
-            let sub = self.next_sub;
-            self.next_sub += 1;
+            let sub = *next_sub;
+            *next_sub += 1;
             rt.subs.insert(sub, (op, at, n));
             let kind = match &io {
                 Io::Read { .. } | Io::ReadDirect { .. } => Op::Read { chunk, ext },
@@ -4719,7 +4841,6 @@ impl<D: BlockDevice> Engine<D> {
             };
             rt.sm.submit(us, sub, kind);
         }
-        self.drain(now, volume);
     }
 
     /// Routes a target's outputs. Not reentrant: routing can produce replies that make the
@@ -4836,10 +4957,7 @@ impl<D: BlockDevice> Engine<D> {
                         );
                     } else {
                         self.meta_call(
-                            Call::GetVolume(pb::GetVolumeRequest {
-                                id: volume.to_string(),
-                                ..Default::default()
-                            }),
+                            Call::GetVolume(get_volume(volume)),
                             MetaWait::Refresh {
                                 volume: volume.to_string(),
                                 generation,
@@ -4956,12 +5074,20 @@ impl<D: BlockDevice> Engine<D> {
                     self.net.send(NetCommand::Close { key: *key });
                 }
             }
+            let ended = self.targets.remove(volume);
+            for op in ended.map(|mut rt| rt.unanswered()).unwrap_or_default() {
+                self.out.push(Output::Done {
+                    generation,
+                    op,
+                    result: Err(IoError::Deposed),
+                    permit: None,
+                });
+            }
             self.out.push(Output::Deposed {
                 volume: volume.to_string(),
                 generation,
             });
             self.pending_attached.remove(volume);
-            self.targets.remove(volume);
         }
     }
 
@@ -5064,17 +5190,17 @@ impl<D: BlockDevice> Engine<D> {
             .is_some_and(|rt| rt.generation == generation)
         {
             self.cancel_local_hellos(volume);
-            let rt = self.targets.remove(volume).expect("target");
+            let mut rt = self.targets.remove(volume).expect("target");
             for s in rt.sessions.values() {
                 self.end_local_session(volume, s);
                 if let Sess::Remote { key, .. } = s {
                     self.net.send(NetCommand::Close { key: *key });
                 }
             }
-            for op in rt.ops.keys() {
+            for op in rt.unanswered() {
                 self.out.push(Output::Done {
                     generation,
-                    op: *op,
+                    op,
                     result: Err(error.clone()),
                     permit: None,
                 });
@@ -5319,10 +5445,7 @@ impl<D: BlockDevice> Engine<D> {
             let node = self.cfg.node.clone();
             match o {
                 MOut::Get(volume) => self.meta_call(
-                    Call::GetVolume(pb::GetVolumeRequest {
-                        id: volume.clone(),
-                        ..Default::default()
-                    }),
+                    Call::GetVolume(get_volume(&volume)),
                     MetaWait::MaintenanceView {
                         attempt: self.maintainer.attempt(&volume).unwrap_or(0),
                         volume,
@@ -6506,6 +6629,13 @@ impl<D: BlockDevice> Engine<D> {
         {
             return None;
         }
+        // Not covered, or behind held requests: it waits in the queue. Refused below, it costs
+        // nothing here.
+        if let Some(gate) = &mut rt.qos
+            && !gate.covers(us, len)
+        {
+            return None;
+        }
         let Some(Sess::Local {
             session,
             sref: Some(sref),
@@ -6562,6 +6692,9 @@ impl<D: BlockDevice> Engine<D> {
             }
             self.drain(now, volume);
             return None;
+        }
+        if let Some(gate) = &mut rt.qos {
+            gate.take(us, len);
         }
         Some(FastLocal {
             pieces,
@@ -7129,6 +7262,7 @@ mod metadata_tests {
                     deposed_reported: false,
                     gone: false,
                     suspected: BTreeMap::new(),
+                    qos: None,
                     members: Membership::default(),
                     identity: false,
                     replace_busy: false,
@@ -9813,6 +9947,139 @@ mod metadata_tests {
         f.engine.turn();
         assert!(!f.engine.clock.status().is_healthy());
         assert!(f.engine.lookups.is_empty(), "kept through a fault");
+    }
+
+    /// #75, S5: the metadata service refuses a limited volume to a read that does not say so.
+    #[test]
+    fn every_read_of_a_volume_declares_the_limits() {
+        let mut f = Fixture::new(1);
+        f.engine.meta_waits.clear();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        f.engine.meta = Box::new(RecMeta(calls.clone()));
+        // The refresh, of "v".
+        let refresh = 2 * Timing::default().refresh + 2 * Timing::default().meta_timeout;
+        f.clock.0.fetch_add(refresh, Ordering::SeqCst);
+        f.engine.turn();
+        f.engine.handle(Input::Attach {
+            volume: "attach".into(),
+            proof: verified(&signed("attach", 7, None)),
+            generation: 2,
+            kind: Kind::Client,
+        });
+        let entry = pb::MaintenanceEntry {
+            volume: "maintenance".into(),
+            epoch: 7,
+        };
+        let listed = pb::ListMaintenanceResponse {
+            entries: vec![entry],
+        };
+        f.engine
+            .on_maintenance_list(Answer::ListMaintenance(listed));
+        let session = hold_w(&mut f, 1, 7);
+        let life = VolumeLife {
+            name: "lookup".into(),
+            first_epoch: 1,
+            legacy_incarnation: [0; 16],
+        };
+        let waiter = Waiter {
+            route: LocalFrom::Conn(90),
+            lookup: Lookup {
+                session,
+                req: 5,
+                chunk: 1,
+            },
+        };
+        f.engine.lookups.ask(Instant::now(), life, waiter);
+        f.engine.flush();
+        let calls = calls.lock().unwrap();
+        let reads: BTreeMap<&str, bool> = (calls.iter())
+            .filter_map(|c| match c {
+                Call::GetVolume(r) => Some((r.id.as_str(), r.enforces_qos)),
+                _ => None,
+            })
+            .collect();
+        let want = ["attach", "lookup", "maintenance", "v"].map(|id| (id, true));
+        assert_eq!(reads, want.into());
+    }
+
+    /// Three writes held on "v", at 1 a second, whose credit has come.
+    fn held_and_covered() -> Fixture {
+        let mut f = Fixture::new(1);
+        f.engine.out.clear();
+        let policy = Policy {
+            iops: 1,
+            burst_iops: 3,
+            ..Default::default()
+        };
+        let now = f.clock.0.load(Ordering::SeqCst);
+        f.engine.targets.get_mut("v").unwrap().qos = Some(Gate::new(&policy, now));
+        for op in 1..=3 {
+            f.engine.handle(Input::Io {
+                volume: "v".into(),
+                generation: 1,
+                op,
+                io: Io::Write {
+                    offset: op * 4096,
+                    data: vec![1; 4096].into(),
+                },
+            });
+        }
+        assert!(f.engine.held.contains("v") && f.engine.out.is_empty());
+        f.clock.0.fetch_add(3_000_000, Ordering::SeqCst);
+        f
+    }
+
+    fn answers(f: &mut Fixture) -> Vec<(u64, Result<(), IoError>)> {
+        let answer = |o| match o {
+            Output::Done { op, result, .. } => Some((op, result.map(|_| ()))),
+            _ => None,
+        };
+        f.engine
+            .take_output()
+            .into_iter()
+            .filter_map(answer)
+            .collect()
+    }
+
+    /// #75: the first released request finds its target deposed, and ends it.
+    #[test]
+    fn a_release_into_a_deposed_target_answers_every_request() {
+        let mut f = held_and_covered();
+        let us = f.clock.0.load(Ordering::SeqCst);
+        let rt = f.engine.targets.get_mut("v").unwrap();
+        rt.sm
+            .on_meta(us, f.refresh_req, &MetaReply::NotFound { vol: 0 });
+        assert!(rt.sm.is_deposed());
+        f.engine.flush();
+        assert!(f.engine.targets.is_empty() && f.engine.held.is_empty());
+        assert_eq!(f.engine.qos_due(), None);
+        let want = [1, 2, 3].map(|op| (op, Err(IoError::Deposed)));
+        assert_eq!(answers(&mut f), want);
+    }
+
+    /// #75: wherever the clock fails, each request is answered once, whether it was released.
+    #[test]
+    fn a_clock_fault_during_a_release_answers_every_request() {
+        let mut faults = 0;
+        for reads in 0.. {
+            let mut f = held_and_covered();
+            f.clock.fail_after(reads);
+            f.engine.flush();
+            let mut got = answers(&mut f);
+            if f.engine.clock.status().is_healthy() {
+                assert!(got.is_empty() && f.engine.held.is_empty());
+                assert_eq!(f.engine.targets["v"].ops.len(), 3);
+                break;
+            }
+            faults += 1;
+            got.sort_by_key(|(op, _)| *op);
+            let want = [1, 2, 3].map(|op| (op, Err(IoError::ClockQuarantined)));
+            assert_eq!(got, want, "after {reads} reads");
+            assert!(f.engine.held.is_empty() && f.engine.qos_due().is_none());
+            f.engine.flush();
+            assert!(answers(&mut f).is_empty() && f.engine.qos_due().is_none());
+        }
+        assert!(faults > 3, "no fault between the releases");
     }
 
     /// A peer that does the same again and again gets a line a minute, one kind apart from another.

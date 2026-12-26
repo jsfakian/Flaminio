@@ -30,6 +30,7 @@ struct WaitObservation {
     /// This round called `turn`, not `flush`.
     turned: bool,
     scrub_due: Option<Instant>,
+    qos_due: Option<Instant>,
 }
 #[cfg(test)]
 struct WaitObserver<D: BlockDevice> {
@@ -1230,7 +1231,9 @@ impl<D: BlockDevice> Node<D> {
         let (outputs, wakes) = {
             let mut core = self.core.lock().expect("engine");
             core.flush();
-            if core.take_gather_timer().is_some() {
+            let gather = core.take_gather_timer();
+            let qos = core.take_qos_timer();
+            if gather.is_some() || qos.is_some() {
                 self.eventfd.signal();
             }
             core.outputs(origin)
@@ -1406,6 +1409,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                     metrics.lateness = metrics.lateness.max(lateness);
                 }
                 core.take_gather_timer();
+                core.take_qos_timer();
                 let next = if self.runtime.clock.status().is_healthy() {
                     core.next_turn().min(turn)
                 } else {
@@ -1417,7 +1421,9 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                     Instant::now()
                 } else {
                     // A pass goes on in quarantine too: it needs no clock but the process's own.
-                    core.scrub_due().map_or(next, |due| next.min(due))
+                    // Nothing is held in quarantine.
+                    let others = core.scrub_due().into_iter().chain(core.qos_due());
+                    others.fold(next, Instant::min)
                 };
                 let outputs = core.outputs(None);
                 #[cfg(test)]
@@ -1435,6 +1441,7 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                     pending_io: !core.no_routes(),
                     turned: sent >= due,
                     scrub_due: core.scrub_due(),
+                    qos_due: core.qos_due(),
                 };
                 (outputs, next, stop)
             };
@@ -1850,6 +1857,85 @@ mod tests {
         }
     }
 
+    /// "v" at 500 requests a second. The clock stands still at the attach, so a request waits
+    /// for 2 ms of it.
+    fn limited_node() -> (Arc<Node<flaminio_store::MemDevice>>, mpsc::Receiver<Input>) {
+        let mut fixture = Fixture::unattached(None);
+        fixture.metadata.lock().unwrap().qos = Some(flaminio_metaclient::pb::QosPolicy {
+            iops: 500,
+            ..Default::default()
+        });
+        fixture.engine.handle(Input::Attach {
+            kind: flaminio_node::engine::Kind::Client,
+            generation: 1,
+            volume: "v".into(),
+            proof: fixture.proof.clone(),
+        });
+        let attached = |o: &Output| matches!(o, Output::Attached { .. });
+        assert!(fixture.drain().iter().any(attached));
+        node_of(fixture)
+    }
+
+    fn submit_read(node: &Node<flaminio_store::MemDevice>) -> smol::channel::Receiver<Event> {
+        let (tx, rx) = smol::channel::unbounded();
+        node.core.lock().unwrap().submit(
+            1,
+            "v".into(),
+            flaminio_node::engine::Io::Read {
+                offset: 0,
+                len: 4096,
+            },
+            tx,
+            Arc::new(EventFd::new().unwrap()),
+        );
+        rx
+    }
+
+    /// #75: with a request held, the engine's thread sleeps no longer than to its credit.
+    #[test]
+    fn the_engine_thread_wakes_for_a_held_request() {
+        let (node, inputs) = limited_node();
+        let answer = submit_read(&node);
+        let (seen, waits) = mpsc::channel();
+        *node.waiting.lock().unwrap() = Some(WaitObserver {
+            sample_flushes: |_| 0,
+            before_wait: Box::new(move |planned| {
+                let _ = seen.send(planned);
+                planned.next
+            }),
+        });
+        let worker = node.clone();
+        let engine = std::thread::spawn(move || worker.drive(inputs));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            // A turn each 10 ms, or the credit, whichever comes first.
+            let wait = waits.recv_timeout(deadline - Instant::now()).unwrap();
+            let due = wait.qos_due.expect("a request is held");
+            assert!(wait.next <= due, "sleeps past the credit");
+            if wait.next == due {
+                break;
+            }
+        }
+        assert!(answer.try_recv().is_err());
+        stop(&node, engine);
+    }
+
+    /// #75: a queue's thread that holds a request wakes the engine's, once for each new deadline.
+    #[test]
+    fn a_pump_signals_an_earlier_qos_deadline() {
+        let (node, _inputs) = limited_node();
+        let pumped = || {
+            std::thread::scope(|s| s.spawn(|| node.pump(None)).join().unwrap());
+            node.eventfd.drain()
+        };
+        pumped();
+        assert!(!pumped(), "a signal without a held request");
+        let _first = submit_read(&node);
+        assert!(pumped(), "the engine's thread sleeps on");
+        let _second = submit_read(&node);
+        assert!(!pumped(), "the deadline is the same");
+    }
+
     #[test]
     fn a_queue_threads_pump_runs_no_scrub_step() {
         let (node, _inputs, reads) = scrub_node(1024, true, None);
@@ -1998,7 +2084,10 @@ mod tests {
     }
 
     fn live_node() -> (Arc<Node<flaminio_store::MemDevice>>, mpsc::Receiver<Input>) {
-        let fixture = Fixture::new();
+        node_of(Fixture::new())
+    }
+
+    fn node_of(fixture: Fixture) -> (Arc<Node<flaminio_store::MemDevice>>, mpsc::Receiver<Input>) {
         let fd = Arc::new(EventFd::new().unwrap());
         let wake = {
             let fd = fd.clone();
