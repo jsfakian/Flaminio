@@ -72,6 +72,9 @@ func (s *Service) createIdentityVolume(ctx context.Context, spec domain.Spec) (*
 	if v, err := s.resumeOrRefuse(ctx, spec.ID, cs); err != nil || v != nil {
 		return v, err
 	}
+	if spec.QoS.Limited() && !s.opts.QoS {
+		return nil, status.Error(codes.FailedPrecondition, "qos: limits are off on this metadata service")
+	}
 	for attempt := range retries {
 		if attempt > 0 {
 			if err := backoff(ctx, attempt); err != nil {

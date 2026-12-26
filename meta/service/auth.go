@@ -41,7 +41,8 @@ func callerOf(ctx context.Context) (pki.Identity, bool) {
 
 // Authorize is the gRPC interceptor that authenticates the caller from its TLS certificate and
 // applies each method's caller rule (see meta.proto). ChangeIsr's rule, that the caller is the
-// volume's current target, needs the volume, so the method checks it itself.
+// volume's current target, needs the volume, so the method checks it itself; so does GetVolume, which
+// refuses a limited volume to an io caller that does not enforce limits.
 func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	if s.opts.TrustDomain == "" {
 		return handler(ctx, req)

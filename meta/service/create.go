@@ -298,7 +298,7 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 	if h.Creating {
 		if h.CreateOperation == "" || h.CreateSpec == nil {
 			// Legacy creating claim: incompatible with adoption; may finish via rollback then fresh admit.
-			if want.UseProfile == domain.UseProfileUnknown && want.ScalarEqual(domain.CreateSpec{
+			if want.UseProfile == domain.UseProfileUnknown && !want.QoS.Limited() && want.ScalarEqual(domain.CreateSpec{
 				SizeBytes: h.SizeBytes, ChunkBytes: h.ChunkBytes, Replicas: h.Replicas, MinISR: h.MinISR,
 			}) {
 				if err := s.finishLegacyCreate(ctx, id, e.Rev, h, want); err != nil {
@@ -321,7 +321,7 @@ func (s *Service) resumeOrRefuse(ctx context.Context, id string, want domain.Cre
 		if !h.CreateSpec.Equal(want) {
 			return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
 		}
-	} else if want.UseProfile != domain.UseProfileUnknown || !want.ScalarEqual(domain.CreateSpec{
+	} else if want.UseProfile != domain.UseProfileUnknown || want.QoS.Limited() || !want.ScalarEqual(domain.CreateSpec{
 		SizeBytes: h.SizeBytes, ChunkBytes: h.ChunkBytes, Replicas: h.Replicas, MinISR: h.MinISR,
 	}) {
 		return nil, fmt.Errorf("%w: volume %q", domain.ErrExists, id)
