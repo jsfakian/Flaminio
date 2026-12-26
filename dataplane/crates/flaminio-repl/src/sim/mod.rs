@@ -27,6 +27,7 @@
 
 pub mod check;
 pub mod create_recovery;
+pub mod history;
 mod holds;
 #[cfg(test)]
 pub mod identity;
