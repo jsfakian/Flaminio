@@ -123,6 +123,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/multi-volume-test.sh
 	@python3 scripts/tools/measurement-reports-test.py
 	@bash scripts/tools/node-scripts-test.sh
+	@bash scripts/tools/meta-flags-test.sh
 	@bash scripts/tools/clock-handoff-test.sh
 	@bash scripts/tools/lab-deletion-test.sh
 	@bash scripts/tools/block-contracts-test.sh
@@ -133,6 +134,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/rebuild-test.sh
 	@bash scripts/tools/scrub-test.sh
 	@bash scripts/tools/gray-failure-test.sh
+	@bash scripts/tools/csi-expand-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -403,7 +405,7 @@ bench-ab: ## Physical-host A/B campaign (A=rev B=rev): reads, then reset-disk wr
 partition-test: ## fl-a (the target) cut off the overlay, fl-b takes over: no stale reads, no lost writes (HOLD=30 s)
 	HOLD=$(or $(HOLD),30) $(LAB) partition
 
-.PHONY: pki-issue pki-renew rotation-test mesh-up mesh-down mesh-check etcd-up etcd-down etcd-status meta-up meta-down meta-status meta-smoke cluster-up
+.PHONY: pki-issue pki-renew rotation-test mesh-up mesh-down mesh-check etcd-up etcd-down etcd-status meta-up meta-flags meta-down meta-status meta-smoke cluster-up
 cluster-up: ## fl-w, overlay, identities, etcd and the metadata service on a, b and w
 	$(LAB) create w
 	$(LAB) provision w
@@ -442,6 +444,9 @@ etcd-status: ## etcd member status
 
 meta-up: ## Build flaminio-meta for Linux and run it on each VM (identity mode starts LEGACY until enroll-store activate)
 	$(LAB) meta up $(if $(filter-out all,$(VM)),$(VM),cluster)
+
+meta-flags: ## Restart the metadata service with a flag on or off, one instance at a time (VOLUME_EXPANSION=0|1, META_WAIT=60 s for each; lab only: a data plane rollback then cannot serve grown volumes)
+	VOLUME_EXPANSION='$(VOLUME_EXPANSION)' $(LAB) meta flags $(if $(filter-out all,$(VM)),$(VM),cluster)
 
 meta-down: ## Stop the metadata service
 	$(LAB) meta down $(if $(filter-out all,$(VM)),$(VM),cluster)
@@ -482,7 +487,7 @@ k8s-tunnel: ## Forward 127.0.0.1:16443 to the API server (foreground; KUBECONFIG
 kubectl: ## kubectl on fl-w, no tunnel needed: make kubectl ARGS='get pods -A'
 	$(LAB) kubectl $(ARGS)
 
-.PHONY: csi-deploy csi-status csi-logs csi-test csi-failover csi-undeploy
+.PHONY: csi-deploy csi-status csi-logs csi-test csi-expand csi-failover csi-undeploy
 csi-deploy: ## Inventories, image, rbac.yaml, install check, admission.yaml, driver.yaml, live install check (needs node-up)
 	$(LAB) csi deploy
 
@@ -494,6 +499,9 @@ csi-logs: ## Recent logs of the CSI controller and node plugins
 
 csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies its data; then readonly raw block on its first node (KEEP=1 keeps them; CSI_TEST_NODES="rhythm rhythm-backup": on those two Nodes)
 	KEEP=$(KEEP) CSI_TEST_NODES="$(CSI_TEST_NODES)" $(LAB) csi test
+
+csi-expand: ## A block and an ext4 claim grow from 4 to 6 GiB while no pod uses them, then move to the other node with their data (CSI_TEST_NODES="rhythm rhythm-backup"; needs make meta-flags VOLUME_EXPANSION=1)
+	CSI_TEST_NODES='$(CSI_TEST_NODES)' scripts/checks/csi-expand.sh
 
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate
 	KEEP=$(KEEP) $(LAB) csi failover

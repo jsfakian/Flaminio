@@ -137,6 +137,7 @@ All of it is idempotent, and everything Flaminio-specific is named or tagged `fl
 | `pki-issue` | In the VMs: keys and certificates in `/etc/flaminio/pki`, `/etc/flaminio/meta-pki` and `/etc/flaminio/agent-pki`, the lock `/etc/flaminio/.pki.lock`, the system group `flaminio-meta-pki`. On the workstation: the two lab CAs and the token key in `.lab/pki` | Delete the directories, the lock and the group |
 | `etcd-up` | In the VMs: etcd in `/usr/local/bin`, `flaminio-etcd.service`, data in `/var/lib/flaminio-etcd` | `make etcd-down`; `lab.sh etcd wipe cluster` with `CONFIRM=yes` deletes the data |
 | `meta-up` | In the VMs: `/usr/local/bin/flaminio-meta`, `flaminio-meta.service` | `make meta-down` |
+| `meta-flags` | In the VMs: `/etc/flaminio/meta-flags`, which `meta-up` keeps | `make meta-flags VOLUME_EXPANSION=0` |
 | `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io keyring and apt pin (its apt source only while the packages install), and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
 
 `net-setup` makes the tagged rules exactly the configured set: it removes every `flaminio-lab`
@@ -1342,6 +1343,7 @@ make node-up                      # the data plane on fl-a and fl-b (outside Kub
 make csi-deploy                   # inventories, image, rbac.yaml, install check, admission policy, driver, live check
 make csi-status                   # pods, StorageClass, PVs, VolumeAttachments
 make csi-test                     # a PVC is written on one node, then verified on the other; then readonly raw block
+make csi-expand                   # claims grow and keep their data (#70, below); needs CSI_TEST_NODES and make meta-flags
 make csi-failover                 # refused on lab VMs (issue #82): no supported shutdown authority
 make csi-logs
 make csi-undeploy                 # the test namespaces, the driver, then the admission policy
@@ -1482,6 +1484,51 @@ Upgrade metadata admission before CSI/nodes and pause creates while admission ve
 mixed. Unsupported existing volumes are refused without automatic migration or deletion.
 Local chunk-slot exhaustion is a resource error even when geometry fits; freeing/reclaiming
 space is separate from choosing supported geometry.
+
+#### Growing volumes (#70)
+
+The metadata service grows a volume only if it runs with `--volume-expansion`, which is off by default:
+
+```bash
+make meta-up                                             # the unit that reads the flags, and a binary that knows them
+make meta-flags VOLUME_EXPANSION=1                       # on each instance (VM=w: on that one); 0 turns it off
+CSI_TEST_NODES="rhythm rhythm-backup" make csi-expand
+```
+
+**Turn it on in the lab only.** A new chunk serves once every one of its copies has been made, at the attach after the
+growth, and until then a copy cannot be placed on another node. If a node of one new chunk is down or full then, the I/O
+to that chunk waits until the node is back; if the node is gone for good, for ever. An ext4 volume then does not mount,
+so its old data cannot be read either. Outside the lab the flag stays off until such a copy can be placed again, which
+is a follow-up ([decisions](issues/70/decisions.md), "For the user", 2). Before it goes on, every data plane must be of
+this version; after a growth, an older data plane cannot serve the volume, so do not go back to one.
+
+`make meta-flags` writes `/etc/flaminio/meta-flags`, which `make meta-up` keeps, and restarts the instances one at a
+time. It stops at the first that does not answer within `META_WAIT` (60 s), and says how to undo it. An instance whose
+binary does not know the flag, or whose unit is from before the flags, is refused before anything changes on it: it would
+only crash and be started again. An answer does not show that the flag is on; `make csi-expand` does.
+
+While the flag is off, a claim that is made larger waits. The resizer takes the refusal for "in use" and does not ask
+again while a pod uses the claim. Once the flag is on, the claim grows after its pod has stopped.
+
+**`make csi-expand`** (`scripts/checks/csi-expand.sh`) checks it. **It has not run: the run is owed,** and so are those of
+`make meta-flags` and `make csi-mount-test` with the growth of a mounted ext4. It needs `CSI_TEST_NODES`, since the lab's
+VMs cannot attach a volume (#83), and `make csi-deploy` of this version, for the resizer. It takes about 15 minutes; this
+is an estimate, never measured.
+1. Through each metadata instance, a volume of 1 MiB is created, grown to 2 MiB and deleted
+   (`csi-expand-probe-<vm>-<time>-<random>`). An instance without the flag, or an older one, stops the check, which names it.
+2. Raw block (`deploy/lab/csi-expand-block.yaml`): a pod with a claim of 4 GiB, and 64 MiB of random data at the start
+   of its device. The pod stops, the claim grows to 6 GiB, and the pod starts again. The volume's record, the claim and
+   the device must have 6 GiB; 64 MiB are written past the old end; old and added data must have their SHA-256 sums.
+   Then its node is cordoned and the pod deleted: on the other node, size and data are checked again.
+3. ext4 (`deploy/lab/csi-test.yaml`): the same. The filesystem must have grown by 90% of the 2 GiB or more, and takes
+   a file larger than all that was free before.
+
+It refuses, with nothing changed, while the namespace `flaminio-test` exists (`KEEP=1 make csi-test` leaves one), while a
+probe of another run does, and unless both nodes are Ready and not cordoned. However it ends, a Ctrl-C included, it uncordons
+the node that it cordoned, and deletes what this run made, and only that: its probes, and the namespace `flaminio-test`,
+which carries the run's id as a label, with its claim and volume. It formats no disk. What it cannot undo it names, with the command, on the
+terminal and in `.lab/csi-expand/<run>/restore.log`. After a `kill -9`, uncordon the node and delete the namespace by hand.
+A power failure of a node with a grown volume is not tested: `make csi-failover` refuses to run (#82).
 
 ### Phase-1 benchmark and chaos run (step 8)
 
@@ -1674,7 +1721,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make sim` | workstation | 5 min | 20,000 simulated runs of the replication protocol (`SEEDS`), then every injected bug must be caught |
 | `make meta-interop` | workstation | 1 min | the Rust metadata client against the Go service, over mutual TLS |
 | `make check` | workstation | 10 min | all of the above, plus `make lint` |
-| `make csi-mount-test` | workstation, root (sudo), physical host | a few minutes | the CSI image's own blkid/mkfs.ext4/mount on disposable ext4 and raw loops: stage, publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup; and readonly raw block on real read-only ublk devices that a local flaminio-io serves (it loads `ublk_drv`): every write path refused, `O_DIRECT` coherence, plugin crashes, nothing left. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
+| `make csi-mount-test` | workstation, root (sudo), physical host | a few minutes | the CSI image's own blkid/mkfs.ext4/resize2fs/mount on disposable ext4 and raw loops: stage, growth of one of two mounted stages (#70, not run yet), publish, readonly and writable writes, refused busy/stacked/child unmounts, injected tool failures, native unmount and complete cleanup; and readonly raw block on real read-only ublk devices that a local flaminio-io serves (it loads `ublk_drv`): every write path refused, `O_DIRECT` coherence, plugin crashes, nothing left. Opt-in, not in `make test`, `make check` or CI; never on lab VMs |
 | `make csi-admission-test` | workstation, Docker | 1 min (after the first image pull) | the CSI node plugin's admission policy (`deploy/csi/admission.yaml`) on a real kube-apiserver v1.35.0 in Docker: each denial per container class, the node plugin's exemption and its forgeries, mirror Pods, exempt agents, missing and non-canonical parameters, type checking, and `scripts/csi-install-check.py` before and after the install. Opt-in, not in `make test`, `make check` or CI; never the lab |
 | `make vm-test` | fl-a | 5 min | the test suite on Linux, including io_uring and ublk |
 | `make meta-smoke` | lab | 2 min | metadata through etcd member loss; refusal of unauthenticated callers |
@@ -1699,6 +1746,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
+| `make csi-expand` | lab | not run yet; about 15 min (an estimate); the lab VMs cannot (#83) | [claims grow](#growing-volumes-70) from 4 to 6 GiB while no pod uses them, as raw block and ext4, and keep their old and added data on both of `CSI_TEST_NODES` (needs `make meta-flags VOLUME_EXPANSION=1`) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

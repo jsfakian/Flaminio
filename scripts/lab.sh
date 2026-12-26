@@ -544,10 +544,32 @@ meta_build() {
     (cd "$REPO_ROOT" && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$LOCAL_STATE_DIR/bin/flaminio-meta" ./meta/cmd/flaminio-meta)
 }
 
-# meta up|down|status [VM selector, default cluster]: builds flaminio-meta for Linux here, and
+# How long an instance may take to answer after its restart by `meta flags`, in s.
+: "${META_WAIT:=60}"
+
+# meta flags [VM selector]: VOLUME_EXPANSION=0|1 on each metadata instance, one at a time. It stops at the first that
+# does not answer after its restart. An answer shows no flag: a check does what the flag allows, through each instance.
+meta_flags() {
+    local vm vms
+    [[ ${VOLUME_EXPANSION:-} =~ ^[01]$ ]] || die "usage: make meta-flags VOLUME_EXPANSION=0|1 [VM=a|b|w]"
+    [[ $META_WAIT =~ ^[1-9][0-9]{0,3}$ ]] || die "META_WAIT must be 1 to 9999 seconds"
+    vms=$(vms_of "${1:-cluster}") || return
+    for vm in $vms; do
+        ENV_VARS="VOLUME_EXPANSION=$VOLUME_EXPANSION" run_on_vm "$vm" "$SCRIPTS/guest/meta.sh" flags ||
+            die "$vm: setting its flags failed (above). No VM after it was touched"
+        (wait_for "the metadata service on $vm" "$META_WAIT" metactl "$VM_A" "$vm" nodes) ||
+            die "the metadata service on $vm does not answer. No VM after it was touched. Its log: scripts/lab.sh exec $vm sudo journalctl -n 30 -u flaminio-meta. To undo: make meta-flags VOLUME_EXPANSION=0 VM=$vm"
+    done
+}
+
+# meta up|flags|down|status [VM selector, default cluster]: builds flaminio-meta for Linux here, and
 # runs it on each VM against the whole etcd cluster.
 cmd_meta() {
     local action=${1:-status} vm bin="$LOCAL_STATE_DIR/bin/flaminio-meta"
+    if [[ $action == flags ]]; then
+        meta_flags "${2:-cluster}"
+        return
+    fi
     if [[ $action == up ]]; then
         meta_build
     fi
@@ -559,7 +581,7 @@ cmd_meta() {
                     run_on_vm "$vm" "$SCRIPTS/guest/meta.sh" up
                 ;;
             down | status) run_on_vm "$vm" "$SCRIPTS/guest/meta.sh" "$action" ;;
-            *) die "usage: meta up|down|status [VM]" ;;
+            *) die "usage: meta up|flags|down|status [VM]" ;;
         esac
     done
     # Not for one instance: until all are new, an old one's changes would be missing from the ledgers.
@@ -3573,7 +3595,8 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   net-check    end-to-end check: $VM_A -> $HOST_B -> $VM_B
   mesh ACTION  WireGuard overlay between a, b and w: up | down | status | check
   etcd ACTION [VM]  metadata etcd (default: all three): up | down | status | wipe (CONFIRM=yes)
-  meta ACTION [VM]  metadata service (default: all three): up | down | status
+  meta ACTION [VM]  metadata service (default: all three): up | down | status | flags (VOLUME_EXPANSION=0|1, one
+               instance at a time, waiting META_WAIT=60 s for each)
   meta-smoke   end-to-end metadata check: etcd member loss, and refusal of unauthenticated callers
   node ACTION [VM]  phase-1 nodes (replicas only): up (FORMAT=1 reformats) | down | status
   vol ACTION   the test volume \$VOL: create | attach VM (that node becomes its target) | detach VM (and
