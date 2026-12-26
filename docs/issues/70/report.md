@@ -601,3 +601,18 @@ Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, fixed.
 - **G1-1, Medium:** no test held that a step reads the placement gate before the nodes. One does, and fails with the two swapped.
 - **G1-2, Low:** a repeated creation of a grown volume was `Internal`, not `AlreadyExists` (point 36). **G1-3, Low:** the resizer took missing nodes for "in use" (point 35).
 - **Nits:** the RPC's comment on the size; the time limit of `expand`.
+
+### Round 2 — 474cbd24 and 0bf6cc04..384acd03
+
+- **Security,** the same reviewer, both sides and, new to it, the lab scripts: DS1-1, DS1-2 and GS1-1 are closed. No finding: clear.
+- **Code, data plane,** the same reviewer: D1-1 to D1-4 are closed, and point 37 is right. 1 Nit, fixed: no test held that a fenced-off Hello of a false size gets
+  `fence`. Clear.
+- **Code, Go side,** the same reviewer: G1-1 to G1-5 and GS1-1 are closed. Clear.
+
+### Lab check and docs, code round 1 — 0bf6cc04..384acd03
+
+Reviewer: code-reviewer. The check deletes and uncordons only its own, and does not pass with a volume that did not grow or with damaged data. 2 Mediums, 1 Low, 2 Nits, fixed.
+
+- **L1-1, Medium:** the test did not show that the restore runs twice. **L1-2, Medium:** three guards of the check had no test, one of them for somebody else's cordon.
+- **L1-3, Low:** the table of follow-ups still had growth as open, and no row for §23.
+- **Nits:** a description printed twice; the README on raw block.

@@ -189,7 +189,7 @@ publish it anywhere.
   run yet).
 - Volumes can grow while no pod uses them, as raw block and ext4, once every metadata instance runs with
   `--volume-expansion`. It is off by default. **Leave it off outside the lab:** if one node of a new chunk is down or full at the next
-  attach, the volume does not mount until that node is back, or never if it is gone
+  attach, I/O to that chunk waits and an ext4 volume does not mount until that node is back, or never if it is gone
   ([growing volumes](docs/lab.md#growing-volumes-70); `make csi-expand`, not run yet). After a growth, an older data plane cannot
   serve the volume.
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
