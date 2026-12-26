@@ -170,6 +170,10 @@ still being collected needs another name, and a run whose `seal` fails is undeci
 - **Kinds:** the first read that contradicts what was answered before it decides. Two overlapping acknowledged writes, one read and then the other, are a `stale_read`, though one
   was lost. A `resurfaced_write` needs a newer write acknowledged in the next segment.
 
+- **The client** takes at most 4 blocks. After Stop, or a failure before `kill-ready`, it ends within 30 s, final reads included. It writes no Checkpoint for a read of foreign content.
+  If it ends with a call still in the device, the history stays locked until that call ends: `end` refuses until then. `end` also refuses a second End.
+- **A `Device`** gets memory aligned to 4096 bytes: one that wraps another passes that buffer on.
+
 ## Tests
 
 The design's table holds, with the points above. By unit, what is new or moves:
