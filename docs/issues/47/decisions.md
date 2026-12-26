@@ -266,3 +266,7 @@ rule of the spec is narrowed.
     admitted (#83).
 13. **The thresholds** are on by default with the values settled at approval. The floor and `k` stay provisional: the pull request and
     `docs/followups.md` say that they were not measured, and that they must be before a rollout.
+14. **`chaos.sh slow off` ends the fault first and its timer last** (review L1-1). The design's order, the timer first, left a fault without a
+    timer if the delete failed or the script died between the two. `off` fails unless `tc` shows a link without netem. `on` keeps the order.
+15. **The lab check attaches its volume again after the set-up:** the moves and the first write may make a node slow, and the design assumes a
+    target without a history. Its timer gets `AccuracySec=1s`: by default a timer may be a minute late, more than the margin.

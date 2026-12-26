@@ -37,12 +37,17 @@ stub() {
     chmod +x "$t/bin/$1"
 }
 # In a VM, whose files are in STATE. The calls that change the VM go to `guest-calls`.
-stub sudo 'exec "$@"'
+# `dies`: the script dies after its next call.
+stub sudo '[[ -e $STATE/dies ]] || exec "$@"
+rm "${STATE:?}/dies"
+"$@"
+kill -KILL "$PPID"'
 stub tc 'echo "tc $*" >>"$STATE/guest-calls"
 case "$*" in
     "qdisc del dev wg0 root")
         [[ ! -e $STATE/stuck && $(<"$STATE/qdisc") != "qdisc noqueue "* ]] || { echo "Error: Cannot delete qdisc with handle of zero." >&2; exit 2; }
         echo "qdisc noqueue 0: root refcnt 2" >"$STATE/qdisc" ;;
+    "qdisc show dev wg0") [[ ! -e $STATE/no-show ]] || exit 1; cat "$STATE/qdisc" ;;
     "qdisc add dev wg0 root netem delay "?*)
         [[ $(<"$STATE/qdisc") == "qdisc noqueue "* ]] || { echo "Error: Exclusivity flag on, cannot modify." >&2; exit 2; }
         echo "qdisc netem 8001: root refcnt 2 limit 1000 delay ${*##* }" >"$STATE/qdisc" ;;
@@ -69,7 +74,8 @@ while [[ $1 == --* ]]; do
 done
 { echo $(($(<"$CASE/clock") + (after + late) * 1000)); printf "%q " "$@"; echo; } >"$STATE/timer"'
 # The load runs until the clock says that it is over, or until it is stopped.
-stub fio 'for arg; do
+stub fio 'echo "$*" >>"$CASE/fio-calls"
+for arg; do
     case $arg in --output=*) out=${arg#*=} ;; --write_lat_log=*) lat=${arg#*=} ;; --runtime=*) runtime=${arg#*=} ;; esac
 done
 status=0 errors="0 0"
@@ -105,7 +111,8 @@ exit "$status"'
 #   mute           "NODE FIRST LAST": its readings of those seconds of the fault do not come
 #   write-ms       the writes' latency during the fault, in ms (101)
 #   no-read        no read completes during the fault
-#   no-lead        both nodes send the reads
+#   sends          "A B": what the node that serves the reads and the other send in each second before the fault, in bytes
+#   reads-until    no read completes after that second of the recovery
 cat >"$t/world.sh" <<'WORLD'
 : "${CASE:?}"
 judge() { # NODE TEXT [EPOCH]
@@ -132,6 +139,7 @@ tick() {
         for node in fl-a fl-b; do
             if [[ -e $CASE/$node/timer ]] && { read -r value; read -r command; } <"$CASE/$node/timer" && ((clock >= value)); then
                 rm "${CASE:?}/$node/timer"
+                echo "the timer fires" >>"$CASE/$node/guest-calls"
                 (export STATE="$CASE/$node" CASE PATH="$BIN:$PATH"; eval "$command")
             fi
             read -r value <"$CASE/$node/qdisc"
@@ -165,7 +173,8 @@ tick() {
         echo "$healthy $fault $recovery" >"$CASE/seconds"
         for node in fl-a fl-b; do
             bytes=200000
-            if [[ $node == "$serving" || -e $CASE/no-lead ]]; then bytes=50000000; [[ $node != "$slow" ]] || bytes=5000000; fi
+            if [[ $node == "$serving" ]]; then bytes=50000000; [[ $node != "$slow" ]] || bytes=5000000; fi
+            if ((fault == 0)) && knob sends; then if [[ $node == "$serving" ]]; then bytes=${value% *}; else bytes=${value#* }; fi; fi
             read -r total <"$CASE/$node/sent"
             total=$((total + bytes))
             echo "$total" >"$CASE/$node/sent"
@@ -176,7 +185,7 @@ tick() {
         if [[ -e $CASE/fio ]]; then
             total=900000
             [[ -z $slow || $serving != "$slow" ]] || total=101000000
-            [[ -n $slow && -e $CASE/no-read ]] || echo "$((clock + 3600000)), $total, 0, 0, 0" >>"$CASE/lat.1"
+            [[ -n $slow && -e $CASE/no-read ]] || { knob reads-until && ((recovery > value)); } || echo "$((clock + 3600000)), $total, 0, 0, 0" >>"$CASE/lat.1"
             total=1500000
             if [[ -n $slow ]]; then total=101000000; ! knob write-ms || total=${value}000000; fi
             echo "$((clock + 3600000)), $total, 1, 0, 0" >>"$CASE/lat.2"
@@ -192,7 +201,9 @@ WORLD
 #   fail=PATTERN, fail-all=PATTERN       the first call that matches fails; each one
 #   no-answer=PATTERN                    the first such call is done, but its answer is lost
 #   int=PATTERN, int-again=PATTERN       a Ctrl-C arrives during the first such call; and another, during the first after it
+#   int-load                             a Ctrl-C arrives as soon as the load runs, before the check has its process id
 #   busy                                 the load cannot be stopped
+#   late-fault                           a cut-off slow on adds its fault only while the volume is deleted
 cat >>"$t/repo/scripts/lib.sh" <<'FAKES'
 # The scripts source this: $$ is the check's own pid.
 source "$WORLD"
@@ -209,6 +220,14 @@ act() {
     ! matches fail "$*" || { rm "${CASE:?}/fail"; echo "failed: $*" >&2; return 1; }
     ! matches fail-all "$*" || { echo "failed: $*" >&2; return 1; }
 }
+int_load() {
+    [[ $BASH_COMMAND == 'load_pid=$!' ]] || return 0
+    spin test -e "$CASE/fio"
+    rm "${CASE:?}/int-load"
+    trap - DEBUG
+    kill -INT $$
+}
+[[ ! -e $CASE/int-load ]] || trap int_load DEBUG
 answered() { ! matches no-answer "$*" || { rm "${CASE:?}/no-answer"; return 255; }; }
 # spin CMD...: until CMD, for at most 20 s of the real time.
 spin() {
@@ -253,7 +272,13 @@ run_on_vm() {
     esac
 }
 run_on_phys() { run_on_vm "$@"; }
-run_detached() { act "$1 ${2##*/} ${*:3} $ENV_VARS" && guest_here "$@"; }
+run_detached() {
+    local rc=0
+    echo "$BASHPID" >"$CASE/loader"
+    { act "$1 ${2##*/} ${*:3} $ENV_VARS" && guest_here "$@"; } || rc=$?
+    [[ $3 != load ]] || touch "$CASE/load-returned"
+    return "$rc"
+}
 vssh() {
     local vm=$1 command=$2
     ! away "$vm" || return 255
@@ -295,7 +320,9 @@ meta() {
             ;;
         delete)
             [[ -e $CASE/chunks ]] || { echo "$c" >&2; return 1; }
-            act "metactl $*" && rm "${CASE:?}/chunks"
+            act "metactl $*" || return
+            rm "${CASE:?}/chunks"
+            [[ ! -e $CASE/late-fault ]] || { rm "${CASE:?}/late-fault"; echo "qdisc netem 8001: root" >"$CASE/fl-a/qdisc"; }
             ;;
         *) act "metactl $*" && echo '{"volume":{"epoch":"7"}}' ;;
     esac
@@ -356,6 +383,7 @@ restored() {
         [[ ! -e $s/$node/attached ]] || fail "the volume is still attached on $node"
     done
     [[ ! -e $s/fio ]] || fail "the load still runs"
+    [[ ! -e $s/loader ]] || ! kill -0 "$(<"$s/loader")" 2>/dev/null || fail "the check still waits for the load"
     [[ ! -e $s/chunks ]] || fail "the volume is still there"
     ! grep -E "^metactl " "$s/calls" | grep -qvE "^metactl [a-z]+ $(cat "$s/volume" 2>/dev/null || echo gray-)" || fail "it touched another volume"
     unsaid "not undone"
@@ -368,7 +396,7 @@ world() { (export CASE=$s BIN=$t/bin logs=$s; source "$t/world.sh"; tick "$1"); 
 
 stop="systemctl stop flaminio-chaos-unslow.timer flaminio-chaos-unslow.service;"
 stop+="systemctl reset-failed flaminio-chaos-unslow.timer flaminio-chaos-unslow.service;"
-del="tc qdisc del dev wg0 root;" add="tc qdisc add dev wg0 root netem delay 100ms;"
+del="tc qdisc del dev wg0 root;" add="tc qdisc add dev wg0 root netem delay 100ms;" show="tc qdisc show dev wg0;"
 # slow WANT-RC CALLS ARGS...: `chaos.sh slow ARGS` exits with that and calls just that, in that order.
 slow() {
     local want=$1 calls=$2 got=""
@@ -407,14 +435,26 @@ part_chaos() {
     link netem
     [[ ! -e $s/fl-b/timer ]] || fail "an earlier timer would end the fault"
     fresh fl-b.timer=x link.fl-b="qdisc netem 8001: root"
-    slow 0 "$stop$del" off
+    slow 0 "$del$show$stop" off
     link noqueue
     [[ ! -e $s/fl-b/timer ]] || fail "the timer is left"
     fresh
-    slow 0 "$stop$del" off
+    slow 0 "$del$show$stop" off
     fresh link.fl-b="qdisc netem 8001: root"
-    slow 0 "$stop$del"
+    slow 0 "$del$show$stop"
     link noqueue
+    # A fault that is not shown to be over keeps its timer.
+    for word in stuck no-show qdisc=; do
+        fresh fl-b.timer=x link.fl-b="qdisc netem 8001: root" "fl-b.$word"
+        [[ $word != qdisc= ]] || touch "$s/fl-b/stuck"
+        slow 1 "$del$show" off
+        said "the fault is not shown to be over"
+        [[ -e $s/fl-b/timer ]] || fail "($word) it stopped the timer"
+    done
+    fresh fl-b.timer=x link.fl-b="qdisc netem 8001: root" fl-b.dies
+    slow 137 "$del" off
+    link noqueue
+    [[ -e $s/fl-b/timer ]] || fail "it stopped the timer first"
     # The timer ends the fault by itself.
     fresh old
     slow 0 "$stop$del${arm/N/50}$add" on 100ms 50
@@ -422,6 +462,29 @@ part_chaos() {
     link netem
     world 2
     link noqueue
+}
+
+# --- The load, as run_detached runs it ---
+
+fill="--filename=/dev/ublkb3 --ioengine=io_uring --direct=1 --output-format=json --output=/tmp/V.json --name=fill --rw=write --bs=1m --iodepth=8"
+load="--filename=/dev/ublkb3 --ioengine=io_uring --direct=1 --output-format=json --output=/tmp/V.json --time_based --runtime=150 --randrepeat=0 --bs=16k --iodepth=4"
+load+=" --write_lat_log=/tmp/V --log_avg_msec=1000 --log_unix_epoch=1 --name=reads --rw=randread --name=writes --rw=randwrite"
+# no_load MESSAGE LOG ARGS...: it refuses, and no fio runs.
+no_load() {
+    what="gray-failure.sh ${*:3} with LOG='$2'"
+    fresh
+    rc=0
+    env "CASE=$s" "BIN=$t/bin" "WORLD=$t/world.sh" "LOCAL_STATE_DIR=$s/lab" bash -c 'cd "$CASE" || exit 9; source "$1/scripts/lib.sh"; ENV_VARS=$(guest_env DEV=/dev/ublkb3 "LOG=$2")
+        guest_here fl-c "$1/scripts/guest/gray-failure.sh" "${@:3}"' _ "$t/repo" "${@:2}" >"$s/out" 2>"$s/err" </dev/null || rc=$?
+    exits 1
+    said "$1"
+    [[ ! -e $s/fio-calls ]] || fail "fio ran: $(<"$s/fio-calls")"
+}
+part_load() {
+    local word
+    for word in "" V /etc/V /tmp/ /tmp/a/../b "/tmp/a b" "/tmp/a;id"; do no_load "LOG must be a name in /tmp" "$word" fill; done
+    for word in "" 0 05 5s 10000 "5 5"; do no_load "SECONDS must be 1 to 9999" /tmp/V load "$word"; done
+    no_load "usage: gray-failure.sh" /tmp/V x
 }
 
 # --- The check ---
@@ -517,7 +580,7 @@ check() {
     while (($# > 0)) && [[ $1 != -- ]]; do knobs+=("$1"); shift; done
     fresh ${knobs[@]+"${knobs[@]}"}
     run "${@:2}"
-    [[ ! -e $s/fail && ! -e $s/no-answer && ! -e $s/int && ! -e $s/int-again ]] || fail "a call that was to come never came"
+    [[ ! -e $s/fail && ! -e $s/no-answer && ! -e $s/int && ! -e $s/int-again && ! -e $s/int-load ]] || fail "a call that was to come never came"
 }
 # broken WHAT MESSAGE KNOB... [-- VAR=VALUE...]: it fails, and leaves nothing.
 broken() {
@@ -544,6 +607,8 @@ part_passes() {
     want+="fl-a chaos.sh slow off;detach fl-c;metactl delete V;"
     got=$(sed "s/$(<"$s/volume")/V/g" "$s/calls" | tr '\n' ';')
     [[ $got == "$want" ]] || fail "it did: $got"
+    got=$(sed "s/$(<"$s/volume")/V/g; s|$s/fl-c||g" "$s/fio-calls")
+    [[ $got == "$fill"$'\n'"$load" ]] || fail "fio ran with: $got"
     # The other way round, by names, with the reads on the second, at the limit.
     check "with other nodes named" serving=fl-b move=12 back=12 "during=9 cat other-volume >>fl-c/log" \
         "other-volume=flaminio-node: vol1: latency of fl-a at epoch 7: not slow: samples 9, behind 9, late 9 us, median (estimate) 9 us, others 9 us
@@ -569,8 +634,23 @@ part_verdict_reads2() {
     broken "the build from before, taken for the new one" "the reads did not move" old
     broken "readings with a gap" "the readings of the bytes that fl-b sent have a gap" "mute=fl-b 9 16"
     broken "a node whose count starts again" "the count of the bytes that fl-b sent went back" "during=12 echo 0 >fl-b/sent"
-    broken "reads from both nodes" "cannot tell which node serves the reads" no-lead
+}
+part_thresholds() {
+    broken "reads from both nodes, 2 to 1" "cannot tell which node serves the reads" "sends=50000000 25000000"
     uncalled "chaos.sh slow on"
+    broken "too little sent, 9 to 1" "cannot tell which node serves the reads" "sends=900000 100000"
+    uncalled "chaos.sh slow on"
+    broken "a load whose log ends before the last phase" "the reads ended before the last phase did" reads-until=15
+}
+part_between() {
+    broken "a Ctrl-C between the load's start and its process id" "restoring after a failure" int-load
+    called "^fl-c stop-load"
+    # The real one would ask for the end of a stopped load for ever.
+    [[ ! -e $s/load-returned ]] || fail "it did not end its own wait for the load"
+    broken "a fault that comes late" "fl-a was not slowed" "fail=chaos.sh slow on" late-fault
+    # The link is clear, but the timer is left.
+    broken "an end of the fault that is cut off" "restoring after a failure" "during=10 touch fl-a/dies; kill -INT \$\$"
+    [[ $(grep -c "^fl-a chaos.sh slow off" "$s/calls") == 2 ]] || fail "it did not end the timer"
 }
 part_verdict_log() {
     broken "a third judgement" "has 3: " "after=15 judge fl-a 'slow for at least 2 windows'"
@@ -685,7 +765,7 @@ part_left() {
     # What cannot be undone is named, and the rest is still done.
     check "a node that is gone, with the fault on it" "during=10 touch lost.fl-a; kill -INT \$\$"
     exits 1
-    said "not undone: wg0 of fl-a may still be slow. A timer there ends it 50 s after it began"
+    said "not undone: wg0 of fl-a may still be slow. A timer there tries to end it 50 s after it began"
     said "scripts/lab.sh exec fl-a sudo tc qdisc del dev wg0 root"
     v=$(<"$s/volume")
     said "not undone: delete $v, with its copies on every node: VOL=$v make vol-delete"
@@ -694,6 +774,8 @@ part_left() {
     check "a fault that never ends" "during=10 touch fl-a/stuck; kill -INT \$\$"
     exits 1
     said "not undone: wg0 of fl-a may still be slow"
+    # The first slow off left it.
+    grep -q "^the timer fires" "$s/fl-a/guest-calls" || fail "it stopped the timer of a fault that goes on"
     unsaid "not undone: delete"
     unsaid "restored:"
     [[ ! -e $s/chunks ]] || fail "the volume is still there"
@@ -716,7 +798,7 @@ part_left() {
 
 # At the same time, each with cases of its own. PARTS: only these.
 pids=()
-for part in ${PARTS:-chaos usage refusals refusals2 passes verdict_reads verdict_reads2 verdict_log verdict_log2 verdict_volume verdict_io failures failures2 ctrl_c ctrl_c2 killed left}; do
+for part in ${PARTS:-chaos load thresholds between usage refusals refusals2 passes verdict_reads verdict_reads2 verdict_log verdict_log2 verdict_volume verdict_io failures failures2 ctrl_c ctrl_c2 killed left}; do
     ("part_$part"; exit "$failed") &
     pids+=($!)
 done

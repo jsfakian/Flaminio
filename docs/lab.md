@@ -638,7 +638,7 @@ On a volume of its own (4 GiB in 16 chunks, RF 2, `gray-…`), attached on TARGE
 - **However it ends, it ends the fault first,** then stops the load and deletes its volume, and only that. What it could not
   undo it names, with the command.
 - **If it is killed,** a timer on the slowed node ends the fault: 50 s after it began, 30 s later than the check would
-  have. The volume stays: once the load has ended (150 s at most), `VOL=<run> make vol-delete`. The next run names it.
+  have. The volume stays: once no fio runs on TARGET, `VOL=<run> make vol-delete`. The next run names it.
 
 ### A third data node, and drains (step 6)
 

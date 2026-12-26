@@ -136,3 +136,22 @@ Reviewed commit d12ebf8. Nothing of Low or worse. One Nit: a SECONDS of `0` pass
 batch's rule for Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+### Unit A, code round 1 — b071fde8
+
+Reviewer: code-reviewer. No wrong behaviour, and the invariant holds. 3 Mediums and 1 Low, each a rule that no test held.
+
+- **A1-1, Medium:** a node over by late time alone is not unjudged. **A1-2, Medium:** an acknowledgement between a window's end and a late tick.
+  **A1-3, Medium:** late time is cut at the window's start. **A1-4, Low:** the share of late time at its exact bounds. Tests are added with unit B.
+- **Nits:** what the count of refused fast reads means is said in its doc. One allocation more for each write stays: its sets of members allocate too.
+
+### Unit L, code round 1 — c579bc4b
+
+Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, all fixed.
+
+- **L1-1, Medium:** `chaos.sh slow off` stopped the node's timer before it knew that the fault was gone. It confirms that first now, and fails, with the
+  timer left, if it cannot (decisions, item 14).
+- **L1-2, Low:** no test held fio's command line. **L1-3, Low:** nor the thresholds that choose the node to slow. Both have tests.
+- **Nits:** the load is noted before it starts; how long a killed run's load may go on.

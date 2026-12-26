@@ -17,7 +17,8 @@
 # latency to compare with. The check takes the lab over: it needs CONFIRM=yes. It refuses, with nothing changed, where a
 # clock is not admitted (the lab's VMs, #83), while anything is attached on a data node, while the overlay's interface
 # has a qdisc, and after an earlier run that left its volume. A timer on the slowed node ends the fault at most 30 s
-# late even if the check is killed; its volume then stays. What it could not undo it names, with the command.
+# late even if the check is killed; its volume then stays, to be deleted once no fio runs on TARGET. What the check could
+# not undo it names, with the command.
 # Logs: .lab/gray-failure/<run>/.
 #   make gray-failure-check TARGET=c REPLICAS="a b" MODE=before|after CONFIRM=yes
 set -euo pipefail
@@ -40,8 +41,9 @@ logs="$LOCAL_STATE_DIR/gray-failure/$run"
 target="" one="" two="" # the nodes: the target's, and the replicas'
 slowed="" other=""      # of the replicas': the one that served the reads, and the other
 dev=""
-load_pid="" readings=() # processes here
+load_pid=""
 created=0 loaded=0 slowing=0
+ended=0  # whether the fault was ended by this put_back
 left=() # what could not be undone, with its command
 
 admin() { metactl "$VM_A" "$VM_A" "$@"; }
@@ -81,7 +83,7 @@ refuse_unless_ready() {
         out=$(admin "$out" | jq -er 'if type == "object" then . else error("not an object") end
             | [(.ids // [])[], (.tombstones // [])[].volume] | join("\n")') || die "cannot list the volumes and tombstones"
         while IFS= read -r id; do
-            [[ ! $id =~ $run_pattern ]] || die "an earlier run left the volume $id: once its load has ended (after $LOAD s at most), VOL=$id make vol-delete"
+            [[ ! $id =~ $run_pattern ]] || die "an earlier run left the volume $id: once no fio runs on the node that was its TARGET, VOL=$id make vol-delete"
         done <<<"$out"
     done
     # What another volume does would be in the bytes sent, and the fault would slow it.
@@ -99,7 +101,7 @@ refuse_unless_ready() {
         # The fault replaces the interface's qdisc, and its end leaves none.
         out=$(link "$vm") || die "$vm: cannot read the qdisc of wg0"
         [[ $out == "qdisc noqueue "* && $out != *$'\n'* ]] ||
-            die "$vm: wg0 has a qdisc already: ${out:-no answer}. An earlier run's fault ends by itself within $FAULT s; otherwise: scripts/lab.sh exec $vm sudo tc qdisc del dev wg0 root"
+            die "$vm: wg0 has a qdisc already: ${out:-no answer}. The fault of an earlier run of this check ends by itself within $FAULT s; otherwise: scripts/lab.sh exec $vm sudo tc qdisc del dev wg0 root"
     done
 }
 
@@ -138,17 +140,18 @@ link_clear() {
 }
 
 # shellcheck disable=SC2317 # through try
-fault_over() { link_clear || { end_fault && link_clear; }; }
+fault_over() { { ((ended == 1)) && link_clear; } || { end_fault && link_clear; }; }
 
 # Ends the run. What is left to do is in `left`. While the load may still write, the volume is not deleted. Needs
 # errexit off, and never in a condition: errexit would be off in its steps.
 put_back() {
     local pid rc=0
-    left=()
+    left=() ended=0
     # First, and looked at again in the end.
-    ((slowing == 0)) || (set -e; end_fault)
-    for pid in $load_pid "${readings[@]}"; do end_job "$pid"; done
-    load_pid="" readings=()
+    if ((slowing == 1)) && (end_fault); then ended=1; fi
+    # The load's and the readings', also one whose id a signal kept from being noted.
+    for pid in $(jobs -p); do end_job "$pid"; done
+    load_pid=""
     if ((loaded == 1)); then
         try "stop the run's load on $target: scripts/lab.sh exec $target sudo pkill -x fio" stop_load
         rc=$?
@@ -163,7 +166,7 @@ put_back() {
         ((rc != 0)) || created=0
     fi
     if ((slowing == 1)); then
-        try "wg0 of $slowed may still be slow. A timer there ends it $FAULT s after it began; to look: scripts/lab.sh exec $slowed tc qdisc show dev wg0; to end it: scripts/lab.sh exec $slowed sudo tc qdisc del dev wg0 root" fault_over
+        try "wg0 of $slowed may still be slow. A timer there tries to end it $FAULT s after it began; to look: scripts/lab.sh exec $slowed tc qdisc show dev wg0; to end it: scripts/lab.sh exec $slowed sudo tc qdisc del dev wg0 root" fault_over
         rc=$?
         ((rc != 0)) || slowing=0
     fi
@@ -266,7 +269,6 @@ journal() {
 read_sent() {
     vssh "$1" "for _ in \$(seq $((LOAD + 300))); do echo \"\$(date +%s%3N) \$(cat /sys/class/net/wg0/statistics/tx_bytes)\" || exit; sleep 1; done" \
         </dev/null >"$logs/sent.$1" 2>>"$logs/sent.log" &
-    readings+=($!)
 }
 
 loading() { kill -0 "$load_pid" 2>/dev/null || die "the load on $run ended early (an I/O error?): $logs/load.log"; }
@@ -440,9 +442,10 @@ done
 log "2. healthy: reads and writes for $PHASE s"
 read_sent "$one"
 read_sent "$two"
+# Before it is: a signal may come between.
+loaded=1
 guest load "$LOAD" >>"$logs/load.log" 2>&1 &
 load_pid=$!
-loaded=1
 start=$SECONDS
 until vssh "$target" "pgrep -x fio" </dev/null >/dev/null 2>&1; do
     loading
@@ -472,7 +475,7 @@ loading
 
 log "4. recovery: $PHASE s"
 off=$(now)
-end_fault || die "the fault on $slowed did not end"
+end_fault || die "the fault on $slowed did not end, or that cannot be shown"
 recovery=$(now)
 sleep "$PHASE"
 end=$(now)
