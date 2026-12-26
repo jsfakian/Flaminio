@@ -615,7 +615,10 @@ Reviewer: code-reviewer. The check deletes and uncordons only its own, and does 
 
 - **L1-1, Medium:** the test did not show that the restore runs twice. **L1-2, Medium:** three guards of the check had no test, one of them for somebody else's cordon.
 - **L1-3, Low:** the table of follow-ups still had growth as open, and no row for §23.
-- **Nits:** a description printed twice; the README on raw block.
+- **Nits:** the README on raw block; a description printed twice, which was a misreading: it is there once.
+
+**Round 3** — `384acd03..3a79892d`, the same reviewer, with the documents and the test of the data plane's Nit: all closed, nothing is left: clear. The implementer also removed
+the check's other guards one by one, and gave those that no test held one, but for four that another check covers.
 
 ### Conformance, round 1 — a245428f..384acd03
 
