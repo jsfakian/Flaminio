@@ -1498,9 +1498,22 @@ CSI_TEST_NODES="rhythm rhythm-backup" make csi-expand
 **Turn it on in the lab only.** A new chunk serves once every one of its copies has been made, at the attach after the
 growth, and until then a copy cannot be placed on another node. If a node of one new chunk is down or full then, the I/O
 to that chunk waits until the node is back; if the node is gone for good, for ever. An ext4 volume then does not mount,
-so its old data cannot be read either. Outside the lab the flag stays off until such a copy can be placed again, which
-is a follow-up ([decisions](issues/70/decisions.md), "For the user", 2). Before it goes on, every data plane must be of
-this version; after a growth, an older data plane cannot serve the volume, so do not go back to one.
+so its old data cannot be read either. **The whole node waits with it:** the step that hangs on the device (`blkid`, `mount`, `resize2fs`,
+`umount`) holds the CSI node plugin's one lock, so no other volume on that node is staged, published, grown or
+unmounted until it ends. Outside the lab the flag stays off until such a copy can be placed again, which
+is a follow-up ([decisions](issues/70/decisions.md), "For the user", 2). Before it goes on, every metadata instance and
+every data plane must be of this version; after a growth, an older data plane cannot serve the volume, so do not go back to one. Take the flag away before you go back to an older metadata service: it does
+not know the flag, and would not start.
+
+**To grow a volume,** offline only, raw block or ext4:
+1. Stop its pod, and wait until the volume is detached: no `kubectl get volumeattachment` row names its PV.
+2. Raise the claim's `spec.resources.requests.storage`. The size is rounded up to whole chunks of the volume (256 MiB by
+   default), so the PV can become a little larger than asked. `flaminio-meta expand <volume> <size>` does not round: it
+   refuses a size that is not whole chunks. No volume shrinks.
+3. Start the pod. The device has the new size from this attach on, and an ext4 filesystem grows before the pod starts.
+
+A claim raised while its pod runs changes the volume's record only: the device keeps its size, and the kubelet reports
+"unstage and stage it again (offline expansion)". Stop the pod, wait for the detach, and start it again.
 
 `make meta-flags` writes `/etc/flaminio/meta-flags`, which `make meta-up` keeps, and restarts the instances one at a
 time. It stops at the first that does not answer within `META_WAIT` (60 s), and says how to undo it. An instance whose

@@ -616,3 +616,12 @@ Reviewer: code-reviewer. The check deletes and uncordons only its own, and does 
 - **L1-1, Medium:** the test did not show that the restore runs twice. **L1-2, Medium:** three guards of the check had no test, one of them for somebody else's cordon.
 - **L1-3, Low:** the table of follow-ups still had growth as open, and no row for §23.
 - **Nits:** a description printed twice; the README on raw block.
+
+### Conformance, round 1 — a245428f..384acd03
+
+S1 to S8 and the invariant: PASS, with S2 and S6 as the two answers changed them; all lab and root runs owed. **S9: FAIL,** its docs. All fixed:
+
+- **2 Mediums:** the docs for operators did not say that nothing shrinks, how a size is rounded, or how to stage again; nor that a hung ext4 step holds up every
+  volume of the node.
+- **Lows:** the upgrade note on the second rollout and on removing the flag; no simulator check for two refusals (settled, point 37); this report had no round 2 yet.
+- **Nits:** ADR 0025 on a grant of an older service, fixed. A growth's placement on a preferred node without room has no test of its own: the code is a creation's.

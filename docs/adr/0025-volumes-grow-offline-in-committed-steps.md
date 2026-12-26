@@ -21,7 +21,8 @@ a live ublk device. A large growth does not fit in one etcd transaction.
   them. So the growth is offline: the device takes the new size when an attach creates it.
 - **New chunks start as those of a new volume.** Each copy is an initial one, on an exact store, under an operation of its step. A chunk
   serves once every copy is earned, and until then its ISR and its placement do not change.
-- **A replica's known size rises only by a Hello that its fence accepts,** and never above the committed size, which the grant states. A replica without
+- **A replica's known size rises only by a Hello that its fence accepts,** and never above the committed size, which the grant states (an older
+  metadata service states none, and then nothing is checked). A replica without
   room for the new chunks refuses before its fence moves.
 - **A chunk's descriptor keeps the size of its creation.** The bytes of the format are unchanged. The metadata service has the volume's size.
 - **Growth is off by default.** The metadata service refuses it without `--volume-expansion`.
@@ -39,7 +40,8 @@ a live ublk device. A large growth does not fit in one etcd transaction.
 - The controller's success changes metadata only. The device and the filesystem grow when the volume is staged again. Online growth and XFS
   need decisions of their own.
 - **One missing node stops a new chunk.** If a node of a new chunk is down or full at the attach after a growth, the I/O to that chunk waits
-  for it, for ever if it is gone. An ext4 volume then does not mount, and its old data, though safe, cannot be read. The flag stays off outside
+  for it, for ever if it is gone. An ext4 volume then does not mount, and its old data, though safe, cannot be read. The step
+  that hangs holds the node plugin's lock, so the other volumes of that node are not staged or unmounted either. The flag stays off outside
   the lab until a pending initial copy can be placed again.
 - A volume without a recorded first epoch does not grow: a replica could not tell its own copy from one that an earlier volume of the name left.
 - The largest volume is that of the identity records' bound: 2364 chunks with RF 2, which is 591 GiB with chunks of 256 MiB. Volumes read
