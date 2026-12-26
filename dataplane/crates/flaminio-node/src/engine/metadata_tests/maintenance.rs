@@ -975,10 +975,7 @@ fn a_maintenance_target_judges_its_nodes() {
         let end = (start / WINDOW + 1) * WINDOW;
         n.f.clock.0.store(end, Ordering::Relaxed);
         // Whatever drives the engine wakes in time to close a window, with no I/O either.
-        for kind in [Kind::Client, Kind::Maintenance] {
-            n.f.engine.targets.get_mut("v").unwrap().kind = kind;
-            assert!(n.f.engine.next_turn() <= Instant::now() + Duration::from_millis(10));
-        }
+        assert!(n.f.engine.next_turn() <= Instant::now() + Duration::from_millis(10));
         n.f.engine.turn();
         let report = n.f.engine.targets["v"].sm.latency(end + 1);
         assert_eq!(report.window_age_us, judged.then_some(1));

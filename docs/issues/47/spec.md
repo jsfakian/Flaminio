@@ -79,7 +79,9 @@ length after it last stopped being slow. When it becomes slow again within that 
 hold is twice its last one, up to the cap. So a node whose latency follows the reads (slow
 while it serves them, quick once they have left) changes less and less often: each time in a
 row it stays slow at least twice as long, and once its hold is at the cap it changes at most
-twice in any span of the cap's length.
+twice in any span of the cap's length. A lapse (S4) ends a hold early: with writes in bursts, a
+node changes at most twice in the lapse's length and one window (corrected after the security
+review, SG-1; decisions, item 19).
 
 **S4. Lapse.** A slow node unjudged for the lapse (a set number of windows in a row) stops being
 slow, whatever its hold: without writes there is no evidence either way, and reads return to

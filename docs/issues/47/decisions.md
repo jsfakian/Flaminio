@@ -148,7 +148,8 @@ and no risk is accepted.
 - **A member removed within the window leaves no sample** (R1-C2). It is no usable member
   then, so no read is preferred to it; its judgement is what it was.
 - **Changes are bounded, not excluded** (R1-C3, R1-S3). Before its hold reaches the cap a node
-  can change up to 11 times in 64 windows; at the cap, twice per 64 windows (5 min 20 s). A
+  can change up to 11 times in 64 windows; at the cap, twice per 64 windows (5 min 20 s), and
+  with writes in bursts, whose lapses end the hold, twice per 4 windows (20 s) (item 19 below). A
   node that recovered for good stays slow for the rest of its hold: reads prefer the others
   for up to 5 min 20 s longer. While it is held, if the chunk's other usable members turn
   slow, every usable member is slow and reads return to today's order, which may be the node
@@ -274,3 +275,7 @@ rule of the spec is narrowed.
     time. The design's "known times" would compare a time after the end with an age at the end.
 17. **The others' median in the log** is over all times of the other members in the window. The judgement uses each write's own median (S2).
 18. **`Engine::new` can fail:** a refused latency configuration ends the start, not an attach later.
+19. **The bound on changes holds without a lapse only** (SG-1). S3 said that a node at the cap changes at most twice in the cap's length; S4 says that
+    a lapse ends a slow judgement whatever its hold. Both cannot hold: a client that writes in bursts, a window long and three windows apart,
+    makes a slow node change twice in every four windows. S4 stays, as approved with Q3: without writes there is no evidence. S3's sentence and
+    the named risk are corrected, and a test holds the bound. Each change still gets its log line (S12): about two in 20 s for such a node of a volume.

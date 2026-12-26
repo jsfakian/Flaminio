@@ -64,6 +64,8 @@ struct Two {
     local_reads: usize,
     /// Requests that fl-b acknowledged: writes, once the attach is done.
     acks: u64,
+    /// fl-b's acknowledgements wait here.
+    held: Option<Vec<Input>>,
     /// The session with fl-b.
     open: bool,
     buf: Vec<u8>,
@@ -162,6 +164,7 @@ impl Two {
             reads: Vec::new(),
             local_reads: 0,
             acks: 0,
+            held: None,
             open: false,
             buf: vec![0; BLOCK as usize],
             done: BTreeSet::new(),
@@ -215,6 +218,18 @@ impl Two {
     /// One turn, after the inputs that arrived.
     fn turn(&mut self) {
         while let Ok(i) = self.rx.try_recv() {
+            if let Some(held) = &mut self.held
+                && matches!(
+                    &i,
+                    Input::Net(NetEvent::Reply {
+                        frame: Frame::Ok { .. },
+                        ..
+                    })
+                )
+            {
+                held.push(i);
+                continue;
+            }
             match &i {
                 Input::Net(NetEvent::Lost { .. }) => self.open = false,
                 Input::Net(NetEvent::Reply { frame, .. }) => match frame {
@@ -396,6 +411,33 @@ fn reads_leave_a_slow_local_device_and_return() {
 
     t.quick_window();
     assert_eq!(t.logged(), [QUICK]);
+    assert!(t.reads_fast(READ) && t.read_locally());
+}
+
+/// S12: the line names the node that is slow, not the target's. The local reads stay.
+#[test]
+fn a_slow_peer_is_named_in_the_log() {
+    let mut t = Two::new("latency-peer");
+    t.held = Some(Vec::new());
+    for i in 0..WRITES {
+        let data = pattern(7, BLOCK).into();
+        let offset = i * BLOCK;
+        t.submit(Io::Write { offset, data });
+    }
+    t.until("fl-b's acknowledgements", |t| {
+        t.held.as_ref().unwrap().len() as u64 == WRITES
+    });
+    // fl-a's own commits take turns, not time.
+    for _ in 0..4 * WRITES {
+        t.turn();
+    }
+    t.pass(20 * MS);
+    for i in t.held.take().unwrap() {
+        t.engine.handle(i);
+    }
+    t.end_writes();
+    t.end_window();
+    assert_eq!(t.logged(), [SLOW.replace("fl-a", "fl-b")]);
     assert!(t.reads_fast(READ) && t.read_locally());
 }
 

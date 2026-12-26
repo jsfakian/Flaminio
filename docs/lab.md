@@ -590,7 +590,8 @@ scripts/lab.sh exec fl-a "sudo journalctl -u flaminio-node -o cat | grep ': late
 - The figures are those of the window that decided: the writes counted, how many the node was behind on, how long it was
   late, and the median times of the node and of the others. A median is an estimate: never below the true one, and less than
   a quarter above it. A figure without a sample is `-`.
-- `unjudged_lapse`: the writes stopped. Nothing shows that the node is quick again.
+- `unjudged_lapse`: the writes stopped. Nothing shows that the node is quick again. A volume that is written in bursts can
+  log a slow node and its lapse again and again, about twice in 20 s.
 - **It names a node, not a disk.** The target cannot tell a slow disk from a slow link.
 - **A slow link at the target's own node looks like slow peers.** The local replica is served in the process, so every
   other node is late against it. With two replicas, one of them local, the log names the healthy remote node; with three,

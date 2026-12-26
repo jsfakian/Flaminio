@@ -1,6 +1,6 @@
 //! Gray failure: which of a target's nodes acknowledge writes late (docs/issues/47).
 //!
-//! Each write to two or more ISR members is a [`Sample`]: a member is compared with the others on
+//! Each write to two or more ISR members is a `Sample`: a member is compared with the others on
 //! the same write. The target's timer closes a window at a time, and judges each node by it. A
 //! slow node is asked last for reads; nothing else reads a judgement.
 
@@ -951,6 +951,25 @@ mod tests {
             (c.median_us_estimate, c.peer_median_us_estimate),
             (None, None)
         );
+    }
+
+    /// Writes that come in bursts: the lapse ends each hold, so the hold does not bound the
+    /// changes. Two for each lapse and burst do.
+    #[test]
+    fn bursts_of_late_writes_change_a_node_once_a_burst_and_once_a_lapse() {
+        let mut b = Bench::new(LatencyConfig::default());
+        for _ in 0..32 {
+            b.changes.clear();
+            b.window(100);
+            for _ in 0..3 {
+                assert!(b.slow());
+                let end = b.j.window_end();
+                b.tick(end);
+            }
+            let changes: Vec<_> = b.changes.iter().map(|c| (c.slow, c.lapsed)).collect();
+            assert_eq!(changes, [(true, false), (false, true)]);
+        }
+        assert_eq!(b.changes[0].hold_windows, 64);
     }
 
     #[test]

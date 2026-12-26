@@ -1749,15 +1749,17 @@ impl<P: Clone + Debug> Target<P> {
     /// failed, whatever its session: the new store confirms no lease, serves no read and counts as
     /// fenced for none of them.
     pub fn withhold(&mut self, n: NodeId, chunks: BTreeSet<ChunkIdx>) {
-        if chunks.is_empty() {
-            self.withheld.remove(&n);
-        } else {
+        let before = self.withheld.remove(&n).unwrap_or_default();
+        if !chunks.is_empty() {
             self.withheld.insert(n, chunks);
         }
         for i in 0..self.chunks.len() {
             if self.lost(i, n) {
                 self.chunks[i].fenced.remove(&n);
-                self.trim_samples(i);
+                // Since it was withheld, no sample of the chunk names it.
+                if !before.contains(&(i as ChunkIdx)) {
+                    self.trim_samples(i);
+                }
             }
         }
     }

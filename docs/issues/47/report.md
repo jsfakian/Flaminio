@@ -157,3 +157,18 @@ Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, all fixed.
 - **Nits:** the load is noted before it starts; how long a killed run's load may go on.
 
 **Round 2** — `c579bc4b..87762544`, the same reviewer. All five are closed, nothing Low or worse is left: unit L is clear.
+
+### Unit B and the tests for A1, code round 2 — 7e5357fc..3a72d875
+
+Reviewer: code-reviewer. A1-1 to A1-4 are closed: each fault put back fails a test. No wrong behaviour. 1 Low, 1 Nit, fixed.
+
+- **A2-1, Low:** no engine test had a line that names another node than the target's own. `a_slow_peer_is_named_in_the_log` does, and fails with the
+  wrong name put in. **Nit:** a loop in the maintenance target's test that could not differ.
+
+### Security, round 1 — 25848498..3a72d875
+
+Reviewer: security-reviewer. No way past fencing, the lease, the membership or the end of a fast read. 1 Low, 1 Nit, fixed.
+
+- **SG-1, Low:** S3's bound on changes does not hold with lapses, as S4 has them. The text is corrected, and a test holds the real bound (decisions, item 19).
+- **SG-2, Nit:** each call of `withhold` looked for samples in every lost chunk again. It looks in the newly lost ones only.
+- `make hygiene` found a doc link to a private item, fixed.
