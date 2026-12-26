@@ -110,8 +110,8 @@ put_back() {
 told() {
     case $2 in
         restored) tell "$1: the saved block is back. Nothing else repaired it" ;;
-        nothing) tell "$1: $run damaged nothing here" ;;
-        not-restored) tell "$1: the block was NOT put back (why: above, or $logs/restore.log). It stays wrong until $run is deleted" ;;
+        nothing) tell "$1: there is nothing of $run to put back here" ;;
+        not-restored) tell "$1: the block was NOT put back (why: ${why:-$logs/restore.log}). It stays wrong until $run is deleted" ;;
         *) tell "$1: NOT KNOWN whether the block is back. Run: make scrub-check RESTORE=$run CONFIRM=yes" ;;
     esac
     [[ $2 == restored || $2 == nothing ]]
@@ -137,6 +137,8 @@ restore() {
         wait "$load_pid" 2>/dev/null
         vssh "$target" "sudo systemctl stop 'flaminio-write-load-*'" || tell "fio may still write to $run on $target"
     fi
+    # First: a Ctrl-C during the pass below ends this script.
+    ((created == 0)) || tell "delete the check's volume in the end: VOL=$run make vol-delete"
     if ((damaged == 1)); then
         tell "putting the block back on $corrupt"
         outcome=$(put_back "$corrupt")
@@ -149,7 +151,6 @@ restore() {
             if (clean "$corrupt"); then tell "a pass on $corrupt found nothing"; else tell "a pass on $corrupt did not show that: $logs/restore.log"; fi
         fi
     fi
-    ((created == 0)) || tell "delete the check's volume: VOL=$run make vol-delete"
 }
 
 interrupted() {
@@ -253,7 +254,7 @@ usage="usage: make scrub-check TARGET=a|b|c CONFIRM=yes, or RESTORE=<run> CONFIR
 exec 3>/dev/null </dev/null
 
 if [[ -n ${RESTORE:-} ]]; then
-    run=$RESTORE logs="$LOCAL_STATE_DIR/scrub/$RESTORE" rc=0
+    run=$RESTORE logs="$LOCAL_STATE_DIR/scrub/$RESTORE" rc=0 why=above
     mkdir -p "$logs"
     vms=$(data_vms)
     for vm in $vms; do
@@ -320,6 +321,7 @@ out=$(sessions) || die "cannot read $target's log"
 log "5. the saved block goes back"
 outcome=$(put_back "$corrupt") || outcome=""
 [[ -z $outcome ]] || damaged=0
+why=above
 told "$corrupt" "$outcome" || die "the block may still be wrong on $corrupt"
 [[ $outcome == restored ]] || die "$corrupt had nothing to put back"
 clean "$corrupt"

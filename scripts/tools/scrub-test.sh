@@ -210,7 +210,7 @@ guest_here() { # VM SCRIPT ARGS...
         ulimit -S -f 100
     fi
     eval "env ${ENV_VARS:-} PATH=$BIN:\$PATH STATE=$d FLAMINIO_SCRIPT_TEST=1 CONTROL_SOCKET=$d/sock PROC_ROOT=$d/proc IO_BIN=$d/bin/flaminio-io \
-        PHYS_IO_BIN=$d/bin/flaminio-io ROOT_UID=$(id -u) SAVED_DIR=$d/lib/saved WORK_DIR=$d/work DISK_TOOL=$BIN/flaminio-disk PATIENCE=1 \
+        PHYS_IO_BIN=$d/bin/flaminio-io ROOT_UID=$(id -u) SAVED_DIR=$d/lib/saved WORK_DIR=$d/work DISK_TOOL=$BIN/flaminio-disk PATIENCE=1 KIND=$(cat "$d/kind" 2>/dev/null) \
         bash $copy $(guest_env "$@")"
 }
 run_on_vm() {
@@ -240,7 +240,8 @@ vssh() {
     local out
     case $2 in
         *flaminio-meta*) ;;
-        *) act "$1 $2"; return ;;
+        # Not a bare return: in a trap that is the status from before the trap.
+        *) act "$1 $2"; return $? ;;
     esac
     eval "set -- ${2##*ca.crt }"
     case $1 in
@@ -442,9 +443,10 @@ check|2|=ok unchanged"
         exits 0
         over
     done
+    stopped "what is no block device" "is no block device: nothing written" fl-b.kind=block
     # Guard 5: the lease.
     stopped "a block that changed" "the block is not as it was (ok changed): nothing written" "fl-b.rules=check|1|change"
-    saved || fail "$what: the restore would not know that a lease was held"
+    ! saved || fail "$what: a block is saved that needs no restore"
     stopped "a node that restarted" "the block is not as it was (error: no such lease): nothing written" "fl-b.rules=check|1|restart"
     stopped "a node that does not answer" "(None): nothing written" "fl-b.rules=check|1|mute"
     # What cannot be told apart after the write.
@@ -636,6 +638,26 @@ part_restore() {
         over
     done
 
+    # Cut off in the middle of the removal, and the machine starts anew: /run is empty, and "lease" is gone.
+    what="restore: cut off in the removal, before a reboot"
+    damaged
+    mkdir "$s/fl-b/lib/saved/$run"/{1..50}
+    touch "$s/fl-b/lib/saved/$run"/{1..50}/x
+    chmod 500 "$s/fl-b/lib/saved/$run"/{1..50}
+    guest restore
+    if ((EUID != 0)); then # root removes them
+        exits 1
+        ! saved || fail "the lease did not go first"
+        chmod 700 "$s/fl-b/lib/saved/$run"/{1..50} 2>/dev/null
+    fi
+    rm -r "$s/fl-b/work"
+    guest restore
+    exits 0
+    printed nothing
+    disk good
+    [[ ! -e $s/fl-b/lib/saved/$run ]] || fail "what was saved stays"
+    over
+
     # While a corrupt still runs, though what started it is gone: nothing is asked or written.
     what="restore during a corrupt that hangs"
     fresh "fl-b.rules=check|1|stall"
@@ -811,6 +833,8 @@ part_refusals() {
         'nodes={"nodes":[{"id":"fl-a","state":"NODE_STATE_ACTIVE","alive":true},{"id":"rhythm","state":"NODE_STATE_ACTIVE","alive":true}]}'
     refused "a node that is not alive" "a node is not active and alive" \
         'nodes={"nodes":[{"id":"fl-a","state":"NODE_STATE_ACTIVE","alive":true},{"id":"fl-b","state":"NODE_STATE_MISSING"}]}'
+    refused "a node that failed, and is alive" "a node is not active and alive" \
+        'nodes={"nodes":[{"id":"fl-a","state":"NODE_STATE_ACTIVE","alive":true},{"id":"fl-b","state":"NODE_STATE_FAILED","alive":true}]}'
     refused "one node only" "fl-a and another data node must take replicas" \
         'nodes={"nodes":[{"id":"fl-a","state":"NODE_STATE_ACTIVE","alive":true},{"id":"fl-b","state":"NODE_STATE_ACTIVE","alive":true,"draining":true}]}'
     what="the check: a block saved by an earlier run, and something else"
@@ -898,6 +922,8 @@ scrub status|5|=error: no answer within 10 s"
 part_failures() {
     broken "a pass that is not complete" "to find that block, and nothing else" "fl-b.result=failed"
     called "^fl-a sudo systemctl stop 'flaminio-write-load-\*'"
+    unsaid "fio may still write"
+    awk '/make vol-delete/ {told = 1} /must now find nothing/ {exit !told}' "$s/err" || fail "a Ctrl-C in the last pass would hide how the volume is deleted"
     broken "a pass that finds nothing" "to find that block, and nothing else" "fl-b.findings=[]"
     broken "a pass that finds another block" "to find that block, and nothing else" \
         "fl-b.findings=[{\"volume\":\"$volume\",\"chunk\":0,\"layer\":0,\"block\":1,\"kind\":\"mismatch\"}]"
@@ -909,6 +935,7 @@ part_failures() {
     broken "a pass that goes no further" "went no further for 300 s" $'then=^fl-b corrupt\ntouch fl-b/stuck'
     broken "a pass that cannot be started" "no pass started" "fl-b.rules=scrub start|1|=error: scrub unavailable"
     said "a pass on fl-b found nothing"
+    broken "a pass on the target that was stopped" "fl-a: the pass was to end complete, with no finding" fl-a.result=stopped
     broken "a finding on the target" "fl-a: the pass was to end complete, with no finding" \
         "fl-a.findings=[{\"volume\":\"$uuid\",\"chunk\":3,\"layer\":0,\"block\":0,\"kind\":\"unreadable\"}]"
 }
@@ -943,6 +970,16 @@ part_undone() {
     unsaid "OK:"
     disk bad
     [[ $(grep -c "^fl-b restore" "$s/calls") == 1 ]] || fail "it tried again after the node had concluded"
+    check "a block that changed before the damage" "fl-b.rules=check|1|change"
+    exits 1
+    said "nothing written"
+    said "there is nothing of $(id) to put back here"
+    unsaid "NOT put back"
+    disk good
+    check "a restore that finds nothing" $'then=^fl-b restore\nrm -r fl-b/lib/saved/*'
+    exits 1
+    said "fl-b had nothing to put back"
+    unsaid "OK:"
     check "a disk that takes no write" fl-b.no-write=corrupt
     exits 1
     said "the block was not damaged as it was to be"
@@ -966,7 +1003,7 @@ part_undone() {
     guest corrupt && disk bad
     lab CONFIRM=yes RESTORE="$run" -- scrub-check
     exits 0
-    said "fl-a: $run damaged nothing here"
+    said "fl-a: there is nothing of $run to put back here"
     said "fl-b: the saved block is back"
     said "VOL=$run make vol-delete"
     called "^fl-b: scrub start"

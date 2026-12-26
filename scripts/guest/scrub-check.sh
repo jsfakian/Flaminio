@@ -7,14 +7,14 @@
 #   corrupt  RUN: leases block 0 of its chunk 0, saves the block, flips one bit of it on the disk. Prints
 #            "corrupted LEASE DISK-UUID VOLUME-ID OFFSET"
 #   restore  RUN: writes the saved block back if the node's lease says that the block is as it was. Prints "restored",
-#            "not-restored" (nothing was written, or it was in vain; why is on stderr), or "nothing" (RUN damaged
-#            nothing here). The same again if it is run again. RUN's corrupt does nothing afterwards
+#            "not-restored" (nothing was written, or it was in vain; why is on stderr), or "nothing" (there is
+#            nothing of RUN to put back here). The same again if it is run again. RUN's corrupt does nothing afterwards
 # Any other end is exit 1: then nothing is settled, what was saved is kept, and restore can be run again.
 # corrupt and restore hold one lock from before their first question to the node: a killed ssh ends neither.
 saved=/var/lib/flaminio/scrub-check work=/run/flaminio-scrub-check proc=/proc kind=block patience=60
 sock=/run/flaminio/node.sock disktool=$HOME/flaminio/dataplane/target/release/flaminio-disk
 if [[ ${FLAMINIO_SCRIPT_TEST:-0} == 1 ]]; then
-    saved=$SAVED_DIR work=$WORK_DIR proc=$PROC_ROOT kind=file patience=${PATIENCE:-$patience}
+    saved=$SAVED_DIR work=$WORK_DIR proc=$PROC_ROOT kind=${KIND:-file} patience=${PATIENCE:-$patience}
     sock=$CONTROL_SOCKET disktool=$DISK_TOOL
 fi
 
@@ -153,6 +153,13 @@ def save(data, target):
         sync(path)
 
 
+# "lease" goes first: without it, there is nothing to put back.
+def discard():
+    if os.path.exists(f"{mine}/lease"):
+        os.unlink(f"{mine}/lease")
+    shutil.rmtree(mine)
+
+
 def runs():
     return sorted(os.listdir(saved)) if os.path.isdir(saved) else []
 
@@ -176,6 +183,7 @@ def corrupt():
     save(data, answer.removeprefix("ok "))
     written, answer = put(fd, bytes([data[0] ^ 1]) + data[1:], offset, lease, "check")
     if not written:
+        discard()
         stop(f"the block is not as it was ({answer}): nothing written")
     if answer != "ok unchanged":
         stray(offset, answer)
@@ -183,15 +191,13 @@ def corrupt():
     print("corrupted", given[0].removeprefix("ok "))
 
 
-# The conclusion stands before anything saved goes, and "lease" goes first: one that is cut off here is only repeated.
+# The conclusion stands before anything saved goes: one that is cut off here is only repeated.
 def conclude(word):
     with open(f"{ended}.new", "w") as f:
         f.write(word)
     os.rename(f"{ended}.new", ended)
     if os.path.isdir(mine):
-        if os.path.exists(f"{mine}/lease"):
-            os.unlink(f"{mine}/lease")
-        shutil.rmtree(mine)
+        discard()
     print(word)
     sys.exit(0)
 

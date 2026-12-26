@@ -282,3 +282,14 @@ The same reviewer. P2-1 and P2-2 are closed; nothing is wrong in the commit itse
 S1 to S12 are implemented as decided; the lab run of S11 and the measurement of S7 are owed. One FAIL, Low: no test made the raw write or read of the
 lab check fail. **Fixed:** `scrub-test.sh` has both, for the program and for the whole check (the flush: decisions, item 33). The docs now say in each
 place that the check and the measurement are owed. `make test`, `race`, `contracts`, `hygiene`, `sim`, `sanitize QUICK=1` and `meta-interop` passed at 7aadd0e1.
+
+### Unit S, code round 1 — c1e3064d and 7aadd0e1
+
+Reviewer: code-reviewer. No write to a wrong place, and no false pass. 1 Medium, 5 Lows, 4 Nits, all fixed.
+
+- **S1-1, Medium:** no test held that the later passes must end `complete`. **S1-5, Low:** nor that a failed node which is alive is refused, nor that the last
+  restore must put something back. **S1-6, Low:** nor that `lease` goes first in the removal. Each has a test now, checked with the fault put in.
+- **S1-2, Low:** after a corrupt that wrote nothing, the check said that the block stays wrong. What was saved is dropped then, and the restore says so.
+- **S1-3, Low:** a Ctrl-C in the last pass hid the command that deletes the volume. It comes first now.
+- **S1-4, Low:** the guide left the fixture build on fl-c.
+- **Nits:** where the reason of a failed restore is; a stub's exit status; the restore's words after a reboot; the block-device guard is tested.

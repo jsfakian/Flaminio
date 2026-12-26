@@ -531,7 +531,9 @@ LAB_TOOLS=1 make deploy                    # flaminio-io with the lab's fixture;
 make node-down && make node-up             # it runs from the node's next start. fl-c too: VM=c, not data-node-up
 make scrub-check TARGET=a CONFIRM=yes      # a pass reads the whole disk: it runs two on one node, one on the other
 VOL=<run> make vol-delete                  # <run>: the id that the check prints
-make deploy && make node-down && make node-up && make scrub-build       # back to a default build
+make deploy && make node-down && make node-up       # back to a default build
+make deploy VM=c && make node-down VM=c && make node-up VM=c       # fl-c too, if there is one
+make scrub-build                           # every node runs the default build again
 ```
 
 - **It refuses, with nothing changed:** a default build; a clock that is not admitted; anything attached on
@@ -550,7 +552,7 @@ make deploy && make node-down && make node-up && make scrub-build       # back t
   VOL=<run> make vol-delete
   ```
 
-  It says for each node whether the block is back, was not put back, or was never damaged there. What was saved is
+  It says for each node whether the block is back, was not put back, or that there is nothing to put back there. What was saved is
   on the node, in `/var/lib/flaminio/scrub-check/<run>`, until then.
 - Its logs are in `.lab/scrub/<run>/`.
 
