@@ -166,7 +166,8 @@ still being collected needs another name, and a run whose `seal` fails is undeci
 - **`kill-at`** gives up after 10 s without a write in flight, and refuses a home directory that is a link.
 
 - **The checker** also refuses, as undecided: a time after the End's, an Issued before its Invoke, a Return before its Issued. "Before" and "after" of the opening and last operations hold strictly, in the
-  file's order and by the clock: a test's fake clock must move. A violation in one block counts for more than an undecided other; a malformed or incomplete run is always undecided.
+  file's order and by the clock: a test's fake clock must move. The search has 3,000,000 states for the whole run, about
+  eight times what the largest honest run takes; once they are spent, only foreign content is still found. A violation in one block counts for more than an undecided other; a malformed or incomplete run is always undecided.
 - **Kinds:** the first read that contradicts what was answered before it decides. Two overlapping acknowledged writes, one read and then the other, are a `stale_read`, though one
   was lost. A `resurfaced_write` needs a newer write acknowledged in the next segment.
 
