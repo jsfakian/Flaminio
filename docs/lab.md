@@ -1601,6 +1601,10 @@ either, and would not start with it.
   takes 17 minutes. The node plugin does one thing at a time, so until then no other volume of that node is staged, published
   or removed. Low byte limits suit raw block volumes, or pods that sync before they stop. Any `sync` of the whole host waits for
   those writes too, that of a shutdown included. A memory limit for the pod bounds what it can leave in the page cache.
+- **A read-only device may stop slowly.** The read-only devices of a raw block volume (#79) share its limits. One stops once the reads that it still has
+  were served in their turn, so at a low limit an unpublish can fail with `the device did not stop within 30 s`. The kubelet repeats
+  it, and it succeeds once they are done; each try holds up the node's other volumes for up to 30 s. A new such device can wait in the same way.
+- **A small burst can keep a volume below its rate:** credit above the burst is lost while the data plane is busy with something else.
 - **Below about 7 requests/s, slow replicas are not found** ([Slow replicas](#slow-replicas-gray-failure-47)): a volume with
   fewer than 32 writes in 5 s is not judged.
 

@@ -614,6 +614,7 @@ A StorageClass limits the requests and bytes per second of its volumes ([lab gui
    ADR 0026 names the kernel that kept a request for longer than its timeout.
 3. **A lock for each volume in the CSI node plugin.** It handles one request at a time, so a slow format, mount or unmount of a limited volume holds
    up every other volume of the node: 17 minutes for 1 GiB at 1 MiB/s. The ownership rules of #79 rest on that one lock, so it needs a plan of its own.
+   A read-only device that stops holds the same lock, up to 30 s for each try, while its reads wait for their turn.
 4. **The first format under a low request limit.** `mkfs.ext4` can be cut by the kubelet's 2 minutes, and the volume is then spoiled. The guide asks for
    100 requests/s or more. An attach that only formats could go without limits.
 5. **A volume that an older metadata instance made without its limits** is left for an administrator to delete. Software could do it with a delete that

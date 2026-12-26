@@ -330,7 +330,10 @@ impl Limited {
     /// How many requests the volume's credit admits now: writes of a block, all answered.
     fn credit(&mut self) -> usize {
         let before = self.done.len();
-        while self.engine.qos_due().is_none() && self.done.len() < 100 {
+        for _ in 0..100 {
+            if self.engine.qos_due().is_some() {
+                break;
+            }
             self.write(0, BLOCK);
             self.settle();
         }

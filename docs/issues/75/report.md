@@ -543,3 +543,15 @@ Reviewer: code-reviewer. 4 Lows, 4 Nits.
 - **G1-1, Low:** GS1-1. **G1-2, Low:** the spec's tests still asked for the delete. **G1-3, Low:** guards of the check's undoing without a test. **G1-4, Low:** what the check
   changes was not listed whole. All fixed.
 - **Nits:** a comparison and a guard without a test, and the ADR's confirmation: fixed. `sameQoS` is there twice, in two programs: left, it is four numbers.
+
+### Security round 1 — the engine, a064de95; and round 2 for ab4e313a
+
+The same reviewer. No finding in the engine. GS1-1, GS1-3 and GS1-4 are closed.
+
+### Code round 1 — the engine, a064de95
+
+Reviewer: code-reviewer. The invariant holds, and each request is answered once. 1 Low, 2 Nits.
+
+- **E1-1, Low:** a read-only device stops only after the reads held for it, so an unpublish may take several tries. Accepted and in the docs, like the slow unmount: letting
+  such reads pass would break S2's bound.
+- **Nits:** an allocation on each flush while a request is held; a test's loop without a bound. Fixed.

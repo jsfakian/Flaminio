@@ -2887,22 +2887,24 @@ impl<D: BlockDevice> Engine<D> {
             return;
         };
         let us = sample.elapsed_us();
-        for volume in self.held.clone() {
+        let mut held = std::mem::take(&mut self.held);
+        for volume in &held {
             // Looked up each time: a release can end any target.
-            while let Some(rt) = self.targets.get_mut(&volume)
+            while let Some(rt) = self.targets.get_mut(volume)
                 && let Some((op, io)) = rt.qos.as_mut().and_then(|gate| gate.release(us))
             {
                 Self::start_io(rt, &mut self.next_sub, us, op, io);
-                self.drain(now, &volume);
+                self.drain(now, volume);
             }
         }
         let mut first: Option<u64> = None;
-        self.held.retain(|volume| {
+        held.retain(|volume| {
             let gate = self.targets.get_mut(volume).and_then(|rt| rt.qos.as_mut());
             let due = gate.and_then(|gate| gate.due(us));
             first = first.into_iter().chain(due).min();
             due.is_some()
         });
+        self.held = held;
         let due = first.map(|at| (at, now + Duration::from_micros(at.saturating_sub(us))));
         if let Some((at, instant)) = due
             && self.qos_due.is_none_or(|(before, _)| at < before)
