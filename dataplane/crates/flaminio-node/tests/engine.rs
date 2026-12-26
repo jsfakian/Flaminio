@@ -348,6 +348,8 @@ impl MetaPort for FakeMeta {
                         replica_gate: 1,
                         profile: open.profile,
                         legacy_incarnation: open.legacy_incarnation.clone(),
+                        size_bytes: m.volume.as_ref().map_or(0, |v| v.size_bytes),
+                        chunk_bytes: m.volume.as_ref().map_or(0, |v| v.chunk_bytes),
                     }),
                 })
             }

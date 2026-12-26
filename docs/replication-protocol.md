@@ -97,10 +97,17 @@ or version of an earlier chunk.
 - **A volume without a recorded first epoch does not grow:** a replica could not tell an initial copy
   from one that an earlier volume of the name left.
 - **A replica's known size** of a volume that it holds chunks of rises only with a Hello that its
-  fence accepts, once the chunks and the fence of that session are durable. After a restart it is the
-  largest size that its chunks recorded. A smaller size is refused, unless the Hello is below the
+  fence accepts and whose size is at most the volume's committed one, once the chunks and the fence of
+  that session are durable. The grant's proof states the committed size (§3): a target's word is not
+  enough, as a false size would refuse every honest target after it. After a restart the known size is
+  the largest that its chunks recorded; a chunk outside its own recorded size makes the volume
+  unsupported there. A smaller size is refused, unless the Hello is below the
   fence: that one gets `Stale`, whatever its size, and changes no size, chunk or fence. Another chunk
   size is refused at any epoch, below the fence too (`volume exists here`).
+- **A replica without room** for the chunks that a session's grant would create refuses the session
+  (`slots`) before any cleanup, fence or creation. Slots that the cleanup would free count as free. To
+  the target it is a member that does not answer. A target whose own node refuses for that still
+  completes its attach, without a local session, and goes on trying that node.
 
 Metadata responses preserve a coherent read point for their header and chunk records:
 
@@ -147,6 +154,10 @@ selects the profile from the volume's first epoch.
   first epoch, epoch, exact ref and each chunk's role before any cleanup, fence or create.
   A missing or changed identity, an unsupported profile, an incomplete grant or a metadata
   outage refuses the session. A higher durable fence still answers `Stale`.
+  - The finished grant's proof states the volume's **committed size and chunk size**, of the header
+    that the finish found unchanged. A Hello with a larger size or another chunk size is refused
+    (`size`) before any cleanup, fence or create; a smaller size is a target attached before a growth.
+    0, from an older metadata service, is not checked.
   - A **MEMBER** grant never creates a missing chunk.
   - A chunk whose record does not name this store has a row of its own in the grant,
     **ROLE_NOT_HELD** (docs/issues/13): the replica creates nothing for it and reports no row,

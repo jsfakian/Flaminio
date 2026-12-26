@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -28,8 +29,9 @@ func (s *Service) ExpandVolume(ctx context.Context, r *metav1.ExpandVolumeReques
 	}
 	// Only a hint of the placement: read once, then kept up with this call's own steps.
 	var load map[string]int
+	var firstEpoch uint64 // of the volume this call grows, once read
 	for {
-		v, err := s.growOnce(ctx, r.GetId(), r.GetSizeBytes(), &load)
+		v, err := s.growOnce(ctx, r.GetId(), r.GetSizeBytes(), &load, &firstEpoch)
 		if err != nil {
 			return nil, errStatus(err)
 		}
@@ -40,8 +42,9 @@ func (s *Service) ExpandVolume(ctx context.Context, r *metav1.ExpandVolumeReques
 }
 
 // growOnce commits one step towards size. It returns the volume, without a write, once it is large
-// enough.
-func (s *Service) growOnce(ctx context.Context, id string, size uint64, load *map[string]int) (*metav1.Volume, error) {
+// enough. A volume with another first epoch than *firstEpoch is a later one of the name: not the
+// caller's to grow.
+func (s *Service) growOnce(ctx context.Context, id string, size uint64, load *map[string]int, firstEpoch *uint64) (*metav1.Volume, error) {
 	for attempt := range retries {
 		if attempt > 0 {
 			if err := backoff(ctx, attempt); err != nil {
@@ -59,6 +62,12 @@ func (s *Service) growOnce(ctx context.Context, id string, size uint64, load *ma
 		if err != nil {
 			return nil, err
 		}
+		if *firstEpoch == 0 {
+			*firstEpoch = h.FirstEpoch
+		}
+		if h.FirstEpoch != *firstEpoch {
+			return nil, errRecreated(id)
+		}
 		if h.SizeBytes >= size {
 			if h.PagedLegacy { // its chunks do not fit in one answer
 				return identityVolumePB(h, nil), nil
@@ -66,6 +75,9 @@ func (s *Service) growOnce(ctx context.Context, id string, size uint64, load *ma
 			h, chunks, _, err := s.readIdentityVolume(ctx, id)
 			if err != nil {
 				return nil, err
+			}
+			if h.FirstEpoch != *firstEpoch {
+				return nil, errRecreated(id)
 			}
 			return identityVolumePB(h, chunks), nil
 		}
@@ -110,6 +122,11 @@ func (s *Service) growOnce(ctx context.Context, id string, size uint64, load *ma
 		placed, err := placeChunks(nodes, *load, min(int(want)-first, growStep), domain.Spec{
 			ChunkBytes: h.ChunkBytes, Replicas: h.Replicas, PreferNode: h.Target, Domain: level, Policy: policy,
 		})
+		if errors.Is(err, domain.ErrPlacement) {
+			// The CSI resizer takes FailedPrecondition for "in use", and does not ask again while a pod
+			// uses the claim, even once the nodes are back.
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -172,6 +189,10 @@ func (s *Service) growOnce(ctx context.Context, id string, size uint64, load *ma
 		return nil, nil
 	}
 	return nil, status.Error(codes.Aborted, "too much contention")
+}
+
+func errRecreated(id string) error {
+	return status.Errorf(codes.Aborted, "volume %s was deleted and created again during the request", id)
 }
 
 // stepThatFits returns the longest prefix of a placement that fits in one transaction, as the chunks

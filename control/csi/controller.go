@@ -299,8 +299,12 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if _, err := geometry.Admit(v.GetSizeBytes(), v.GetChunkBytes(), v.GetReplicas(), v.GetMinIsr()); err != nil {
 		return nil, status.Errorf(codes.Internal, "metadata returned unsupported geometry: %v", err)
 	}
-	if v.GetSizeBytes() > math.MaxInt64 || v.GetSizeBytes() < uint64(required) || limit > 0 && v.GetSizeBytes() > uint64(limit) {
+	if v.GetSizeBytes() > math.MaxInt64 || v.GetSizeBytes() < uint64(required) {
 		return nil, status.Error(codes.Internal, "metadata returned capacity outside the signed range")
+	}
+	// A repeated creation finds the volume as it is now, and it may have grown.
+	if limit > 0 && v.GetSizeBytes() > uint64(limit) {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s exists with %d bytes, above the limit of %d", req.GetName(), v.GetSizeBytes(), limit)
 	}
 	// No accessible topology: the volume is reachable from every node, so its pods can move
 	// anywhere (CSI: unset means equally accessible from all nodes).

@@ -112,7 +112,8 @@ type MetadataServiceClient interface {
 	GetVolume(ctx context.Context, in *GetVolumeRequest, opts ...grpc.CallOption) (*GetVolumeResponse, error)
 	// Caller: any authenticated identity.
 	ListVolumes(ctx context.Context, in *ListVolumesRequest, opts ...grpc.CallOption) (*ListVolumesResponse, error)
-	// Grows a volume to at least size_bytes by whole chunks; never shrinks. Caller: an administrator.
+	// Grows a volume to at least size_bytes; never shrinks. To grow, size_bytes must be a whole number
+	// of the volume's chunks: any other is INVALID_ARGUMENT. Caller: an administrator.
 	ExpandVolume(ctx context.Context, in *ExpandVolumeRequest, opts ...grpc.CallOption) (*ExpandVolumeResponse, error)
 	// Deletes a volume. The caller makes sure that no target serves it any more. The volume's
 	// metadata is removed at once; a tombstone remains until every node that held its chunks
@@ -780,7 +781,8 @@ type MetadataServiceServer interface {
 	GetVolume(context.Context, *GetVolumeRequest) (*GetVolumeResponse, error)
 	// Caller: any authenticated identity.
 	ListVolumes(context.Context, *ListVolumesRequest) (*ListVolumesResponse, error)
-	// Grows a volume to at least size_bytes by whole chunks; never shrinks. Caller: an administrator.
+	// Grows a volume to at least size_bytes; never shrinks. To grow, size_bytes must be a whole number
+	// of the volume's chunks: any other is INVALID_ARGUMENT. Caller: an administrator.
 	ExpandVolume(context.Context, *ExpandVolumeRequest) (*ExpandVolumeResponse, error)
 	// Deletes a volume. The caller makes sure that no target serves it any more. The volume's
 	// metadata is removed at once; a tombstone remains until every node that held its chunks

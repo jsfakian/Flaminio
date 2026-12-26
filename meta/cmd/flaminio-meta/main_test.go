@@ -1087,7 +1087,7 @@ func TestMoveOfAPagedVolume(t *testing.T) {
 }
 
 func TestTimeLimit(t *testing.T) {
-	for command, want := range map[string]time.Duration{"get": 30 * time.Second, "drain": 30 * time.Minute, "move": 30 * time.Minute, "stores": 30 * time.Minute} {
+	for command, want := range map[string]time.Duration{"get": 30 * time.Second, "drain": 30 * time.Minute, "move": 30 * time.Minute, "stores": 30 * time.Minute, "expand": 30 * time.Minute} {
 		if got := timeLimit(command); got != want {
 			t.Errorf("%s: %v", command, got)
 		}

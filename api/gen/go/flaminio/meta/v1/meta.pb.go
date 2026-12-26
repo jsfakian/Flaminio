@@ -6290,8 +6290,12 @@ type ReplicaGrantProof struct {
 	ReplicaGate       uint64                 `protobuf:"varint,6,opt,name=replica_gate,json=replicaGate,proto3" json:"replica_gate,omitempty"`
 	Profile           uint32                 `protobuf:"varint,7,opt,name=profile,proto3" json:"profile,omitempty"`
 	LegacyIncarnation []byte                 `protobuf:"bytes,8,opt,name=legacy_incarnation,json=legacyIncarnation,proto3" json:"legacy_incarnation,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The volume's committed size. A replica refuses a session of a larger one. 0: not stated.
+	SizeBytes uint64 `protobuf:"varint,9,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	// The volume's chunk size. A replica refuses a session of another one. 0: not stated.
+	ChunkBytes    uint64 `protobuf:"varint,10,opt,name=chunk_bytes,json=chunkBytes,proto3" json:"chunk_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReplicaGrantProof) Reset() {
@@ -6378,6 +6382,20 @@ func (x *ReplicaGrantProof) GetLegacyIncarnation() []byte {
 		return x.LegacyIncarnation
 	}
 	return nil
+}
+
+func (x *ReplicaGrantProof) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+func (x *ReplicaGrantProof) GetChunkBytes() uint64 {
+	if x != nil {
+		return x.ChunkBytes
+	}
+	return 0
 }
 
 type OpenReplicaGrantRequest struct {
@@ -8854,7 +8872,7 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\rchunk_version\x18\x05 \x01(\x04R\fchunkVersion\x12/\n" +
 	"\x13snapshot_generation\x18\x06 \x01(\x04R\x12snapshotGeneration\x12&\n" +
 	"\x0froot_set_digest\x18\a \x01(\fR\rrootSetDigest\x122\n" +
-	"\x15pending_initial_count\x18\b \x01(\rR\x13pendingInitialCount\"\xb5\x02\n" +
+	"\x15pending_initial_count\x18\b \x01(\rR\x13pendingInitialCount\"\xf5\x02\n" +
 	"\x11ReplicaGrantProof\x12\x14\n" +
 	"\x05grant\x18\x01 \x01(\fR\x05grant\x12%\n" +
 	"\x0erequest_digest\x18\x02 \x01(\fR\rrequestDigest\x12\x1f\n" +
@@ -8864,7 +8882,12 @@ const file_flaminio_meta_v1_meta_proto_rawDesc = "" +
 	"\x11snapshot_revision\x18\x05 \x01(\x04R\x10snapshotRevision\x12!\n" +
 	"\freplica_gate\x18\x06 \x01(\x04R\vreplicaGate\x12\x18\n" +
 	"\aprofile\x18\a \x01(\rR\aprofile\x12-\n" +
-	"\x12legacy_incarnation\x18\b \x01(\fR\x11legacyIncarnation\"\xd7\x02\n" +
+	"\x12legacy_incarnation\x18\b \x01(\fR\x11legacyIncarnation\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\t \x01(\x04R\tsizeBytes\x12\x1f\n" +
+	"\vchunk_bytes\x18\n" +
+	" \x01(\x04R\n" +
+	"chunkBytes\"\xd7\x02\n" +
 	"\x17OpenReplicaGrantRequest\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x1d\n" +
 	"\n" +

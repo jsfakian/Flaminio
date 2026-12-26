@@ -90,6 +90,14 @@ pub struct HelloAttempt {
     pub receiver_node: String,
 }
 
+/// A volume's geometry in the metadata that a grant's proof is of. 0: not stated, by an older
+/// service.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Committed {
+    pub size: u64,
+    pub chunk_size: u64,
+}
+
 /// The outcome of [`ReplicaService::admit_read`].
 #[derive(Debug)]
 pub enum Admit {
@@ -137,7 +145,7 @@ pub struct ChunkCopy {
 #[derive(Debug)]
 struct Vol {
     id: VolumeId,
-    /// That of the latest session here, or the largest that a chunk recorded.
+    /// That of the latest Ready session here, or the largest that a chunk recorded.
     size: u64,
     chunk_size: u64,
     chunks: BTreeSet<u32>,
@@ -263,18 +271,15 @@ impl<D: BlockDevice> ReplicaService<D> {
                 // latest, but every one must be a size that a volume can have.
                 let mut size = 0;
                 for c in &chunks {
-                    flaminio_repl::geometry::validate_scalar(c.volume_size, c.chunk_size)
+                    let own = flaminio_repl::geometry::validate_scalar(c.volume_size, c.chunk_size)
                         .map_err(|e| e.0)?;
+                    if c.key.index >= u64::from(own.chunks) {
+                        return Err("chunk index outside stored volume");
+                    }
                     size = size.max(c.volume_size);
                 }
                 let geometry = flaminio_repl::geometry::validate_scalar(size, shape.chunk_size)
                     .map_err(|e| e.0)?;
-                if chunks
-                    .iter()
-                    .any(|c| c.key.index >= u64::from(geometry.chunks))
-                {
-                    return Err("chunk index outside stored volume");
-                }
                 Ok((size, geometry))
             })();
             let (size, geometry) = match inventory {
@@ -538,8 +543,8 @@ impl<D: BlockDevice> ReplicaService<D> {
     }
 
     /// The volume, if chunks of it are here in a geometry that the Hello's cannot follow. Only
-    /// they bind it: neither the token nor the grant says that a Hello's is right. A volume grows
-    /// and never shrinks, so a smaller size is an older target's: below the fence, its answer is
+    /// they bind it: the token says nothing of it, and the grant may not state it. A volume
+    /// grows and never shrinks, so a smaller size is an older target's: below the fence, its answer is
     /// `Stale`.
     fn other_geometry(
         &self,
@@ -591,15 +596,17 @@ impl<D: BlockDevice> ReplicaService<D> {
         &mut self,
         id: BootstrapId,
         proof: ReplicaGrantProof,
+        committed: Committed,
     ) -> Vec<BootstrapAction> {
         let Some(a) = self.attempts.get(&id) else {
             return Vec::new();
         };
         let (first, epoch) = (a.hello.first_epoch, a.hello.epoch);
+        let (size, chunk_size) = (a.size, a.chunk_size);
         // A volume with no chunk here has its fence in memory only.
         let fence = (self.volume_fence(&a.volume)).max(self.core.fenced(a.vol));
         // Another Hello may have created chunks since this one began.
-        let other = self.other_geometry(a.uuid, first, epoch, a.size, a.chunk_size);
+        let other = self.other_geometry(a.uuid, first, epoch, size, chunk_size);
         if other.is_some() {
             return self.refuse_attempt(id, "geometry");
         }
@@ -612,6 +619,12 @@ impl<D: BlockDevice> ReplicaService<D> {
             attempt.boot.state(),
             BootstrapState::Cleaning | BootstrapState::Fencing
         );
+        // The Hello's geometry is the target's own word: a false one would bind every later Hello.
+        let false_size = committed.size != 0 && size > committed.size;
+        let false_chunk = committed.chunk_size != 0 && chunk_size != committed.chunk_size;
+        if authorized && (false_size || false_chunk) {
+            return self.refuse_attempt(id, "size");
+        }
         if authorized && !self.has_room(id) {
             return self.refuse_attempt(id, "slots");
         }
@@ -1174,7 +1187,7 @@ impl<D: BlockDevice> ReplicaService<D> {
                         profile: attempt.hello.profile,
                         legacy_incarnation: attempt.hello.legacy_incarnation,
                     };
-                    actions.extend(self.grant_finished(id, proof));
+                    actions.extend(self.grant_finished(id, proof, Committed::default()));
                 }
                 BootstrapAction::CompleteInitialReplicas { id, action, .. } => {
                     actions.extend(self.initial_completed(id, action, true));

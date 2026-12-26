@@ -277,6 +277,8 @@ impl MetaPort for Meta {
                         replica_gate: 1,
                         profile: open.profile,
                         legacy_incarnation: open.legacy_incarnation,
+                        size_bytes: 0,
+                        chunk_bytes: 0,
                     }),
                 })
             }

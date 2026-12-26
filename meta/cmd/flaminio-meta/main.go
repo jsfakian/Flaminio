@@ -415,10 +415,10 @@ func rebuildStatus(ctx context.Context, c metav1.MetadataServiceClient, args []s
 }
 
 // timeLimit is how long a command may take: long for those that wait, or that read all the chunks of a
-// large volume or of every one.
+// large volume or of every one, or that commit in steps.
 func timeLimit(command string) time.Duration {
 	switch command {
-	case "drain", "forget", "releases", "rebuild-status", "capacity-init", "move", "stores":
+	case "drain", "forget", "releases", "rebuild-status", "capacity-init", "move", "stores", "expand":
 		return 30 * time.Minute
 	}
 	return 30 * time.Second

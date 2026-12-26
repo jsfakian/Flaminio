@@ -1368,9 +1368,21 @@ fn assignment(
 fn drive_local(
     s: &mut ReplicaService<MemDevice>,
     id: flaminio_repl::types::BootstrapId,
+    actions: Vec<flaminio_repl::replica::BootstrapAction>,
+    rows: Vec<flaminio_repl::msg::SessionAssignment>,
+    epoch: u64,
+) -> Result<(SessionRef, Frame), String> {
+    drive_sized(s, id, actions, rows, epoch, Committed::default())
+}
+
+/// [`drive_local`] with a grant that states the volume's committed geometry.
+fn drive_sized(
+    s: &mut ReplicaService<MemDevice>,
+    id: flaminio_repl::types::BootstrapId,
     mut actions: Vec<flaminio_repl::replica::BootstrapAction>,
     rows: Vec<flaminio_repl::msg::SessionAssignment>,
     epoch: u64,
+    committed: Committed,
 ) -> Result<(SessionRef, Frame), String> {
     let grant = [1u8; 32];
     let digest = [2u8; 32];
@@ -1424,6 +1436,7 @@ fn drive_local(
                         profile: hello.profile,
                         legacy_incarnation: hello.legacy_incarnation,
                     },
+                    committed,
                 ));
             }
             flaminio_repl::replica::BootstrapAction::CompleteInitialReplicas {
@@ -1966,9 +1979,22 @@ fn begin_grown(
     h: Grown,
     chunks: &[u32],
 ) -> Result<(BootstrapId, Vec<BootstrapAction>), String> {
+    begin_chunked(s, h, CHUNK, chunks)
+}
+
+fn begin_chunked(
+    s: &mut ReplicaService<MemDevice>,
+    h: Grown,
+    chunk_size: u64,
+    chunks: &[u32],
+) -> Result<(BootstrapId, Vec<BootstrapAction>), String> {
     s.set_store_generation(1);
     let id = boot_id(h.epoch * 100 + h.session);
-    let size = h.count * CHUNK;
+    let size = h.count * chunk_size;
+    let (profile, lid) = match h.first {
+        0 => (Profile::LegacyOrdinary, [4; 16]),
+        _ => (Profile::Ordinary, [0; 16]),
+    };
     if !h.remote {
         return s
             .begin_local_hello(
@@ -1979,11 +2005,11 @@ fn begin_grown(
                 h.first,
                 "pvc-1",
                 size,
-                CHUNK,
+                chunk_size,
                 chunks,
                 h.epoch,
                 h.first,
-                [0; 16],
+                lid,
                 "fl-b",
                 &[],
             )
@@ -1995,7 +2021,7 @@ fn begin_grown(
         epoch: h.epoch,
         session: h.session,
         first_epoch: h.first,
-        profile: Profile::Ordinary,
+        profile,
         mode: 0,
         claims: flaminio_net::token::IdentityClaims {
             volume: "pvc-1".into(),
@@ -2003,11 +2029,11 @@ fn begin_grown(
             node: "fl-a".into(),
             issued_at: 0,
             first_epoch: h.first,
-            legacy_incarnation: [0; 16],
-            version: 2,
+            legacy_incarnation: lid,
+            version: if h.first == 0 { 3 } else { 2 },
         },
         size,
-        chunk_size: CHUNK,
+        chunk_size,
         chunks: chunks.to_vec(),
         receiver_node: "fl-b".into(),
         store: s.store_id(),
@@ -2247,6 +2273,8 @@ fn recovery_takes_the_largest_size_and_refuses_damaged_ones() {
     }
     let whole = "volume size must be a positive whole number of chunks";
     for (bad, why) in [
+        // Inside the largest size, but not inside its own.
+        ((4, CHUNK, 4 * CHUNK), "chunk index outside stored volume"),
         ((6, CHUNK, 6 * CHUNK), "chunk index outside stored volume"),
         (
             (1 << 32, CHUNK, 6 * CHUNK),
@@ -2327,13 +2355,45 @@ fn a_full_replica_refuses_before_its_fence_moves() {
                 open_grown(&mut s, h, &rows(Role::Initial)[..3]).unwrap_err(),
                 "initial_complete_reopen"
             );
+            // Its completion was lost: the copy is held, and the same grant needs no more room.
             let h = Grown {
                 session: 5,
+                ..large
+            };
+            assert_eq!(
+                open_grown(&mut s, h, &rows(Role::Initial)[..3]).unwrap_err(),
+                "initial_complete_reopen"
+            );
+            let h = Grown {
+                session: 6,
                 ..large
             };
             open_grown(&mut s, h, &rows(Role::Member)[..3]).unwrap();
             assert_eq!(known(&s), 6);
         }
+
+        // A volume without a first epoch has no cleanup: its fence comes first.
+        let mut s = ReplicaService::new(store_with_chunks(&[("pvc-1", &[0, 1])], 3));
+        fill(&mut s, 1);
+        let before = s.store().chunks();
+        let mutations = s.store().device().mutations();
+        let legacy = Grown {
+            remote,
+            first: 0,
+            epoch: 5,
+            session: 1,
+            count: 6,
+        };
+        let refused = open_grown(&mut s, legacy, &rows(Role::MoveDest));
+        assert_eq!(refused.unwrap_err(), "slots");
+        assert_eq!(s.store().chunks(), before);
+        assert_eq!(s.store().device().mutations(), mutations);
+        assert_eq!(s.core.fenced(s.vols[&volume_uuid("pvc-1")].id), 3);
+        let legacy = Grown {
+            session: 2,
+            ..legacy
+        };
+        open_grown(&mut s, legacy, &rows(Role::MoveDest)[..3]).unwrap();
     }
 }
 
@@ -2385,5 +2445,126 @@ fn an_earlier_volumes_copies_count_as_free_slots() {
         );
         assert_eq!(s.volume_fence("pvc-1"), 21);
         assert_eq!(s.store().chunks().len(), before.len());
+    }
+}
+
+/// A target's word is not enough for a size: a false one would refuse every honest target after it,
+/// and a chunk created by its session would keep it over a restart.
+#[test]
+fn a_size_beyond_the_committed_one_is_refused_before_anything_changes() {
+    let committed = |s: &mut ReplicaService<MemDevice>, h: Grown, rows: &[(u32, Role)], size| {
+        let chunks: Vec<_> = rows.iter().map(|row| row.0).collect();
+        let (id, actions) = begin_grown(s, h, &chunks)?;
+        let store = s.store_id();
+        let rows = rows.iter().map(|&(c, role)| assignment(c, role, store));
+        let stated = Committed {
+            size: size * CHUNK,
+            chunk_size: CHUNK,
+        };
+        drive_sized(s, id, actions, rows.collect(), h.epoch, stated).map(|(sess, _)| sess)
+    };
+    let members = [(0, Role::Member), (1, Role::Member)];
+    for remote in [false, true] {
+        for created in [
+            None,
+            Some(Role::Initial),
+            Some(Role::MoveDest),
+            Some(Role::ReplacementDest),
+        ] {
+            let mut s = service();
+            let small = Grown { remote, ..SMALL };
+            let sess = before_growth(&mut s, small);
+            let before = s.store().chunks();
+            let mutations = s.store().device().mutations();
+            let mut rows = members.to_vec();
+            rows.extend(created.map(|role| (2, role)));
+            for (session, count) in [(1, 5), (2, 65_536)] {
+                let lie = Grown {
+                    epoch: 4,
+                    session,
+                    count,
+                    ..small
+                };
+                let refused = committed(&mut s, lie, &rows, 4);
+                assert_eq!(refused.unwrap_err(), "size", "{created:?} {count}");
+            }
+            // One of a later volume of the name does not run the cleanup either.
+            let lie = Grown {
+                first: 20,
+                epoch: 21,
+                count: 5,
+                ..small
+            };
+            let refused = committed(&mut s, lie, &[(0, Role::Initial)], 4);
+            assert_eq!(refused.unwrap_err(), "size");
+            assert_eq!(s.store().chunks(), before);
+            assert_eq!(s.store().device().mutations(), mutations);
+            assert_eq!(known(&s), 4);
+            assert_eq!(s.fenced_epoch(sess), 3);
+            assert!(s.session_current(sess));
+
+            // Honest targets: before a growth, one attached before it, and at the exact size.
+            let honest = Grown { epoch: 5, ..small };
+            committed(&mut s, honest, &members, 4).unwrap();
+            let mut s = restart(s);
+            assert_eq!(known(&s), 4);
+            let older = Grown { epoch: 6, ..small };
+            committed(&mut s, older, &members, 6).unwrap();
+            let large = Grown {
+                epoch: 7,
+                count: 6,
+                ..small
+            };
+            committed(&mut s, large, &members, 6).unwrap();
+            assert_eq!(known(&s), 6);
+            // A metadata service from before the growth states no size.
+            let large = Grown { epoch: 8, ..large };
+            committed(&mut s, large, &members, 0).unwrap();
+        }
+    }
+}
+
+/// The volume's first chunk here gives it its geometry: that one is checked too.
+#[test]
+fn a_false_geometry_does_not_create_the_first_chunk() {
+    let lies = [(65_536, CHUNK), (2, 2 * CHUNK), (8, CHUNK / 2)];
+    for (remote, role, (count, chunk_size)) in [false, true].into_iter().flat_map(|remote| {
+        [Role::Initial, Role::MoveDest]
+            .into_iter()
+            .flat_map(move |role| lies.map(|lie| (remote, role, lie)))
+    }) {
+        let mut s = service();
+        let mutations = s.store().device().mutations();
+        let lie = Grown {
+            remote,
+            count,
+            ..SMALL
+        };
+        let rows = vec![assignment(0, role, s.store_id())];
+        let (id, actions) = begin_chunked(&mut s, lie, chunk_size, &[0]).unwrap();
+        let stated = Committed {
+            size: 4 * CHUNK,
+            chunk_size: CHUNK,
+        };
+        let refused = drive_sized(&mut s, id, actions, rows, 3, stated);
+        assert_eq!(
+            refused.unwrap_err(),
+            "size",
+            "{role:?} {count} {chunk_size}"
+        );
+        assert!(s.store().chunks().is_empty());
+        assert_eq!(s.store().device().mutations(), mutations);
+        let vol = &s.vols[&volume_uuid("pvc-1")];
+        assert!(vol.chunks.is_empty());
+        assert_eq!(s.core.fenced(vol.id), 0);
+        before_growth(
+            &mut s,
+            Grown {
+                remote,
+                epoch: 4,
+                ..SMALL
+            },
+        );
+        assert_eq!(known(&s), 4);
     }
 }

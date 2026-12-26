@@ -49,6 +49,8 @@ type grantRecord struct {
 	chunks     []uint32
 	snapshot   kv.Snapshot
 	headerRev  int64
+	sizeBytes  uint64 // of the header at headerRev, as chunkBytes
+	chunkBytes uint64
 	nodeRev    int64
 	gateRev    int64
 	modeRev    int64
@@ -238,7 +240,7 @@ func (s *Service) OpenReplicaGrant(ctx context.Context, r *metav1.OpenReplicaGra
 		node: r.GetNode(), uuid: r.GetStoreUuid(), generation: r.GetStoreGeneration(),
 		volume: r.GetVolume(), firstEpoch: r.GetFirstEpoch(), lid: append([]byte(nil), r.GetLegacyIncarnation()...),
 		epoch: r.GetEpoch(), session: r.GetSession(), profile: r.GetProfile(), chunks: chunks,
-		snapshot: snap, headerRev: he.Rev, nodeRev: ne.Rev, gateRev: ge.Rev, modeRev: modeRev,
+		snapshot: snap, headerRev: he.Rev, sizeBytes: h.SizeBytes, chunkBytes: h.ChunkBytes, nodeRev: ne.Rev, gateRev: ge.Rev, modeRev: modeRev,
 		gateGen: gate.Generation, digest: digest, deadline: time.Now().Add(grantTTL),
 		bytes: 1024 + len(chunks)*512,
 	}
@@ -469,7 +471,7 @@ func (s *Service) FinishReplicaGrant(ctx context.Context, r *metav1.FinishReplic
 	proof := &metav1.ReplicaGrantProof{
 		Grant: g.id, RequestDigest: g.digest[:], FloorEpoch: g.epoch, StoreGeneration: g.generation,
 		SnapshotRevision: uint64(g.snapshot.Revision), ReplicaGate: g.gateGen, Profile: g.profile,
-		LegacyIncarnation: append([]byte(nil), g.lid...),
+		LegacyIncarnation: append([]byte(nil), g.lid...), SizeBytes: g.sizeBytes, ChunkBytes: g.chunkBytes,
 	}
 	g.finished = proof
 	return &metav1.FinishReplicaGrantResponse{Proof: proto.Clone(proof).(*metav1.ReplicaGrantProof)}, nil

@@ -55,7 +55,7 @@ use smol::channel;
 use crate::lookup::{Lookups, VolumeLife, Waiter};
 use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
 use crate::replica::{
-    ChunkCopy, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
+    ChunkCopy, Committed, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
 };
 use crate::scrub::{Scrub, ScrubAnswer, ScrubConfig, ScrubReader, ScrubStatus};
 use flaminio_repl::msg::ReplicaGrantProof;
@@ -6256,6 +6256,10 @@ impl<D: BlockDevice> Engine<D> {
                 profile,
                 legacy_incarnation: lid,
             },
+            Committed {
+                size: proof.size_bytes,
+                chunk_size: proof.chunk_bytes,
+            },
         );
         self.drive_bootstrap(now, id, actions, None);
     }
@@ -7319,6 +7323,8 @@ mod metadata_tests {
                             replica_gate: 1,
                             profile: 0,
                             legacy_incarnation: Vec::new(),
+                            size_bytes: self.volume.size_bytes,
+                            chunk_bytes: self.volume.chunk_bytes,
                         }),
                     })
                 }
@@ -7699,6 +7705,7 @@ mod metadata_tests {
             (GRANT_CHANGED, false),
             (INITIAL_REOPEN, false),
             ("geometry", false),
+            ("size", false),
             ("grant", false),
             ("initial", false),
             ("fence", false),
@@ -7717,6 +7724,48 @@ mod metadata_tests {
                     if volume == "v" && *size == 2 << 20)
             };
             assert_eq!(out.iter().any(attached), published, "{reason}");
+        }
+    }
+
+    /// The committed size of the grant reaches the replica, and its refusal ends the Hello.
+    #[test]
+    fn a_session_of_another_size_than_the_committed_is_refused_for_good() {
+        for (committed, chunk, opened) in [
+            (1 << 20, 1 << 20, false),
+            (2 << 20, 2 << 20, false),
+            (2 << 20, 1 << 20, true),
+            (0, 0, true),
+        ] {
+            let mut f = Fixture::new(1);
+            let chunks = f.engine.service.store().chunks();
+            (f.volume.size_bytes, f.volume.chunk_bytes) = (committed, chunk);
+            f.engine
+                .pending_attached
+                .insert("v".into(), (1, 7, 2 << 20));
+            f.engine.take_output();
+            f.engine.retry_hello(Instant::now(), "v", 0);
+            assert_eq!(f.engine.pending_hello.len(), 1);
+            for _ in 0..3 {
+                let waiting = |w: &MetaWait| {
+                    matches!(
+                        w,
+                        MetaWait::OpenGrant { .. }
+                            | MetaWait::GrantPage { .. }
+                            | MetaWait::FinishGrant { .. }
+                    )
+                };
+                let id = f.engine.meta_waits.iter().find(|(_, w)| waiting(w));
+                let id = *id.expect("the grant goes on").0;
+                let answer = f.grant_answer(id);
+                f.engine.handle(Input::Meta { id, answer });
+            }
+            let kept = f.engine.service.store().chunks() == chunks;
+            assert_eq!(kept, !opened, "{committed} {chunk}");
+            if !opened {
+                assert!(f.engine.pending_hello.is_empty(), "sent again at once");
+                let out = f.engine.take_output();
+                assert!(!out.iter().any(|o| matches!(o, Output::Attached { .. })));
+            }
         }
     }
 

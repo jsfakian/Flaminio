@@ -213,7 +213,7 @@ func TestExpandSteps(t *testing.T) {
 			}
 			return ok, err
 		})
-		if _, err := expandTo(s, "v", 151); code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "0 live nodes") {
+		if _, err := expandTo(s, "v", 151); code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), "0 live nodes") {
 			t.Fatal(err)
 		}
 		if complete(t, s, 65); commits != 1 {
@@ -290,17 +290,17 @@ func TestExpandRefusals(t *testing.T) {
 		{"no gate", func(t *testing.T, s *Service) {
 			writeTestOps(t, s.kv, kv.Op{Key: replicaGateKey("v"), Delete: true})
 		}, "v", 4 * mib, codes.FailedPrecondition, "replica gate missing"},
-		{"no placement", func(t *testing.T, s *Service) { drainNode(t, s, "b", true) }, "v", 4 * mib, codes.FailedPrecondition, "1 live nodes, 2 replicas"},
+		{"no placement", func(t *testing.T, s *Service) { drainNode(t, s, "b", true) }, "v", 4 * mib, codes.ResourceExhausted, "1 live nodes, 2 replicas"},
 		{"a failed node", func(t *testing.T, s *Service) {
 			setStateNow(t, s, "b", metav1.NodeStateAction_NODE_STATE_ACTION_FAIL)
-		}, "v", 4 * mib, codes.FailedPrecondition, "; failed: b"},
-		{"no report", func(t *testing.T, s *Service) { report(t, s, "b", nil) }, "v", 4 * mib, codes.FailedPrecondition, "; no capacity report: b"},
+		}, "v", 4 * mib, codes.ResourceExhausted, "; failed: b"},
+		{"no report", func(t *testing.T, s *Service) { report(t, s, "b", nil) }, "v", 4 * mib, codes.ResourceExhausted, "; no capacity report: b"},
 		{"no ledger", func(t *testing.T, s *Service) {
 			writeTestOps(t, s.kv, kv.Op{Key: capacityKey("b"), Delete: true})
-		}, "v", 4 * mib, codes.FailedPrecondition, "; no readable capacity ledger (flaminio-meta capacity-init): b"},
+		}, "v", 4 * mib, codes.ResourceExhausted, "; no readable capacity ledger (flaminio-meta capacity-init): b"},
 		{"a ledger being initialized", func(t *testing.T, s *Service) {
 			writeTestOps(t, s.kv, kv.Op{Key: capacityKey("b"), Value: []byte(`{"schema":1,"init":true}`)})
-		}, "v", 4 * mib, codes.FailedPrecondition, "; no readable capacity ledger (flaminio-meta capacity-init): b"},
+		}, "v", 4 * mib, codes.ResourceExhausted, "; no readable capacity ledger (flaminio-meta capacity-init): b"},
 		{"no bytes", func(t *testing.T, s *Service) { report(t, s, "b", sized(3)) }, "v", 4 * mib, codes.ResourceExhausted, "not enough capacity"},
 		{"no slots", func(t *testing.T, s *Service) {
 			report(t, s, "b", &metav1.CapacityReport{DataBytes: 1 << 40, Slots: 4})
@@ -612,6 +612,86 @@ func TestExpandRacesADeletionBetweenSteps(t *testing.T) {
 	})
 }
 
+// Point 34: a volume of the name that is created during a request is not the one it grows.
+func TestExpandRacesARecreation(t *testing.T) {
+	backends(t, func(t *testing.T, store kv.KV) {
+		for _, x := range []struct {
+			name string
+			want uint64
+			at   int  // the step that the recreation races
+			late bool // it comes after that step's commit
+		}{
+			{"before the first commit", 100, 1, false},
+			{"between two steps", 100, 1, true},
+			{"before the second commit", 100, 2, false},
+			{"after the last step", 60, 1, true},
+		} {
+			t.Run(x.name, func(t *testing.T) {
+				s := expandable(t, wiped(t, store))
+				addNodes(t, s, "a", "b")
+				if _, err := create(s, "v", 2, 2, 1); err != nil {
+					t.Fatal(err)
+				}
+				var before map[string]string
+				recreate := func() {
+					o := New(store, s.opts)
+					if _, err := o.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+						t.Fatal(err)
+					}
+					confirmListed(t, o, "a", "v")
+					confirmListed(t, o, "b", "v")
+					if _, err := create(o, "v", 2, 2, 1); err != nil {
+						t.Fatal(err)
+					}
+					before = dump(t, store)
+				}
+				s.kv = stepsOf(store, "v", func(n int, cmps []kv.Cmp, ops []kv.Op) (bool, error) {
+					if n == x.at && !x.late {
+						recreate()
+					}
+					ok, err := store.Txn(context.Background(), cmps, ops)
+					if n == x.at && x.late {
+						recreate()
+					}
+					return ok, err
+				})
+				if _, err := expandTo(s, "v", x.want); code(err) != codes.Aborted || !strings.Contains(err.Error(), "created again") {
+					t.Fatal(err)
+				}
+				if before == nil || !reflect.DeepEqual(before, dump(t, store)) {
+					t.Fatal("the request changed the later volume")
+				}
+				complete(t, s, 2)
+			})
+		}
+	})
+}
+
+// Point 34: nor is it answered as the volume that was large enough.
+func TestExpandAnswersNoLaterVolume(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		s := expandable(t, store)
+		addNodes(t, s, "a", "b")
+		if _, err := create(s, "v", 4, 2, 1); err != nil {
+			t.Fatal(err)
+		}
+		during(t, store, volumeKey("v"), func() {
+			if _, err := s.DeleteVolume(context.Background(), &metav1.DeleteVolumeRequest{Id: "v"}); err != nil {
+				t.Fatal(err)
+			}
+			confirmListed(t, s, "a", "v")
+			confirmListed(t, s, "b", "v")
+			if _, err := create(s, "v", 2, 2, 1); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if v, err := expandTo(s, "v", 4); code(err) != codes.Aborted {
+			t.Fatal(v.GetSizeBytes(), err)
+		}
+		ran(t, store)
+	})
+}
+
 // A node that fills up after the placement is not charged over its room: the step places again.
 func TestExpandRoomGoneBeforeTheCharge(t *testing.T) {
 	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
@@ -632,6 +712,30 @@ func TestExpandRoomGoneBeforeTheCharge(t *testing.T) {
 		}
 		if ran(t, store); !reflect.DeepEqual(before, dump(t, store)) {
 			t.Fatal("a refused growth wrote something")
+		}
+	})
+}
+
+// A drain mark that lands after the nodes were read is not missed: the gate is read before them.
+func TestExpandMarkAfterTheNodesAreRead(t *testing.T) {
+	interleaveStores(t, func(t *testing.T, store *interleaveKV) {
+		s := expandable(t, store)
+		addNodes(t, s, "a", "b")
+		if _, err := create(s, "v", 1, 2, 1); err != nil {
+			t.Fatal(err)
+		}
+		addNodes(t, s, "c")
+		store.prefix = prefix + "drain/" // the last list of the nodes
+		hook := func() { drainNode(t, New(store.KV, s.opts), "c", true) }
+		store.hook.Store(&hook)
+		if _, err := expandTo(s, "v", 6); err != nil {
+			t.Fatal(err)
+		}
+		ran(t, store)
+		for i, c := range getVolume(t, s, "v").Chunks {
+			if slices.Contains(chunkNodes(c), "c") {
+				t.Fatalf("chunk %d on the draining node: %v", i, chunkNodes(c))
+			}
 		}
 	})
 }
@@ -657,11 +761,15 @@ func TestExpandConcurrently(t *testing.T) {
 	})
 }
 
-// Point 3: a grant that is being read when a step commits does not finish over it.
+// Points 3, 32: a grant that is being read when a step commits does not finish over it. A proof states
+// the size that its grant was read at.
 func TestExpandEndsAnOpenGrant(t *testing.T) {
 	backends(t, func(t *testing.T, store kv.KV) {
 		s, token, vol, _ := grantFixture(t, store)
 		s.opts.VolumeExpansion = true
+		if p := finishGrant(t, s, "a", openGrant(t, s, token, vol, "a", []uint32{0})); p.SizeBytes != mib || p.ChunkBytes != mib {
+			t.Fatalf("%d bytes in chunks of %d before the growth", p.SizeBytes, p.ChunkBytes)
+		}
 		open := openGrant(t, s, token, vol, "a", []uint32{0})
 		ctx := identityIO("a")
 		if _, err := s.ReadReplicaGrantPage(ctx, &metav1.ReadReplicaGrantPageRequest{Grant: open.Grant}); err != nil {
@@ -673,7 +781,9 @@ func TestExpandEndsAnOpenGrant(t *testing.T) {
 		if _, err := s.FinishReplicaGrant(ctx, &metav1.FinishReplicaGrantRequest{Grant: open.Grant, RequestDigest: open.RequestDigest}); code(err) != codes.Aborted || !strings.Contains(err.Error(), "grant authority changed") {
 			t.Fatal(err)
 		}
-		finishGrant(t, s, "a", openGrant(t, s, token, getVolume(t, s, "g"), "a", []uint32{0}))
+		if p := finishGrant(t, s, "a", openGrant(t, s, token, getVolume(t, s, "g"), "a", []uint32{0})); p.SizeBytes != 3*mib || p.ChunkBytes != mib {
+			t.Fatalf("%d bytes in chunks of %d after the growth", p.SizeBytes, p.ChunkBytes)
+		}
 	})
 }
 
