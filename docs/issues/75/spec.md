@@ -61,8 +61,9 @@ data plane runs this version; operators ensure it:
   existing id still answers that it exists, so a retry matches); the switch gates creates only,
   never how an existing limited volume is read. Operators turn it on,
   on every instance, in a second rollout once all instances and data planes run this version.
-  Nothing enforces that order. Once a limited volume exists, an older metadata instance serves
-  it unlimited and erases its policy for good on its next attach, whatever the switch: rolling
+  Nothing enforces that order. Once a limited volume exists, an older metadata instance cannot
+  read it (*corrected 2026-12-26: since #90 it refuses the volume, where it served it unlimited and
+  erased its policy; [decisions](decisions.md), point 10*), whatever the switch: rolling
   back is unsupported, and the only safe rollback deletes the limited volumes first;
 - while instances are mixed, the CSI controller deletes a volume it has just created whose
   stored policy differs from the request (an older instance dropped it), and fails the create;

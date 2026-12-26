@@ -1,7 +1,7 @@
 # Issue #75: Per-volume QoS limits (first step) — design
 
-[Spec](spec.md). Settled choices: [decisions](decisions.md). Approved 2026-11-13; not
-implemented. The step: [intent](intent.md).
+[Spec](spec.md). Settled choices: [decisions](decisions.md), whose "Settled before implementation"
+wins over this text; [units](units.md). Approved 2026-11-13; not implemented. The step: [intent](intent.md).
 
 The facts it starts from:
 - **One volume per node, one engine.** The daemon serves one attached volume
