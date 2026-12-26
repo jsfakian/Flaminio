@@ -84,10 +84,11 @@ set_flags() { # RC VM [NAME=VALUE...]
     run "${@:3}" "$scripts/lab.sh" meta flags "$2"
     [[ $rc == "$1" ]] || fail "exit $rc, want $1: $(tail -2 "$s/err")"
 }
-up() { # VM: as lab.sh runs it, once the binary is there
-    run "LISTEN=l" "ETCD=e" "TRUST_DOMAIN=lab" "VM=$s/$1" "HOME=$s/$1/home" \
-        bash <(cat "$scripts/guest/common.sh" "$scripts/guest/meta.sh" | sed "s#/etc/flaminio#$s/$1/etc#g; s#/etc/systemd/system#$s/$1#g; s#/usr/local/bin#$s/$1/bin#g") up
+guest() { # VM ACTION [NAME=VALUE...]: meta.sh, as lab.sh runs it
+    run "${@:3}" "VM=$s/$1" "HOME=$s/$1/home" \
+        bash <(cat "$scripts/guest/common.sh" "$scripts/guest/meta.sh" | sed "s#/etc/flaminio#$s/$1/etc#g; s#/etc/systemd/system#$s/$1#g; s#/usr/local/bin#$s/$1/bin#g") "$2"
 }
+up() { guest "$1" up LISTEN=l ETCD=e TRUST_DOMAIN=lab; } # VM: once the binary is there
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -2 "$s/err")"; }
 file() { [[ $(cat "$s/$1/etc/meta-flags" 2>/dev/null) == "$2" ]] || fail "the flags of $1: '$(cat "$s/$1/etc/meta-flags" 2>/dev/null)', want '$2'"; }
 serves() { [[ $(tail -1 "$s/$1/served" 2>/dev/null) == "serves:$2" ]] || fail "$1 serves '$(tail -1 "$s/$1/served" 2>/dev/null)', want '$2'"; }
@@ -149,6 +150,14 @@ for name in VOLUME_EXPANSION QOS; do
         said "$name must be 0 or 1"
         [[ ! -s $s/calls ]] || fail "reached a VM"
     done
+done
+for values in "VOLUME_EXPANSION= QOS=" "VOLUME_EXPANSION= QOS=2" "VOLUME_EXPANSION=10 QOS=1" "VOLUME_EXPANSION=1 QOS=x"; do
+    fresh "meta.sh flags with $values"
+    read -ra words <<<"$values"
+    guest 0 flags "${words[@]}"
+    [[ $rc == 1 ]] || fail "exit $rc, want 1"
+    said "VOLUME_EXPANSION and QOS must be 0 or 1"
+    untouched 0
 done
 fresh "a wait that is none"
 META_WAIT='a[$(id)]' flags 1 1

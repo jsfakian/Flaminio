@@ -48,6 +48,7 @@ metadata:
 spec:
   nodeSelector: {kubernetes.io/hostname: {{NODE}}}
   restartPolicy: Never
+  automountServiceAccountToken: false
   containers:
     - name: fio
       image: {{FIO_IMAGE}}

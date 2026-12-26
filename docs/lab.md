@@ -138,7 +138,7 @@ All of it is idempotent, and everything Flaminio-specific is named or tagged `fl
 | `etcd-up` | In the VMs: etcd in `/usr/local/bin`, `flaminio-etcd.service`, data in `/var/lib/flaminio-etcd` | `make etcd-down`; `lab.sh etcd wipe cluster` with `CONFIRM=yes` deletes the data |
 | `meta-up` | In the VMs: `/usr/local/bin/flaminio-meta`, `flaminio-meta.service` | `make meta-down` |
 | `meta-flags` | In the VMs: `/etc/flaminio/meta-flags`, which `meta-up` keeps | `make meta-flags VOLUME_EXPANSION=0 QOS=0` |
-| `qos-check` | In the containerd of the first of `CSI_TEST_NODES`: the image `flaminio/fio`, which stays | `phys-down` |
+| `qos-check` | If the first of `CSI_TEST_NODES` has no fio image: in its containerd, the image `docker.io/flaminio/fio:<FIO_VERSION>`; in fl-a, `~/fio-static/<FIO_VERSION>/`, where fio is built. On the workstation: the runs' logs in `.lab/qos-check/`, with `fio` and `fio-image.tar` if the import failed, and the checks of the node's containers in `.lab/phys/<node>/docker.log` | The image: `phys-down`, or on the node `sudo /opt/flaminio-k8s/bin/ctr --address /run/flaminio-containerd/containerd.sock -n k8s.io images rm <image>`. The rest: delete it |
 | `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io keyring and apt pin (its apt source only while the packages install), and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
 
 `net-setup` makes the tagged rules exactly the configured set: it removes every `flaminio-lab`
@@ -1610,8 +1610,9 @@ either, and would not start with it.
 above. It takes about 5 minutes; this is an estimate, never measured.
 1. Through each metadata instance, a volume of 1 MiB with limits is created and deleted (`qos-probe-<vm>-<time>-<random>`).
    An instance without the flag, or an older one, stops the check, which names it.
-2. The first node gets fio's image from fl-a, if it has none. Its Docker containers are checked before and after, as for
-   everything that `phys-up` does. The image stays.
+2. If the first node has no fio image, it gets one, which stays. fio is built in fl-a, and the image on the workstation: an
+   import takes every image that an archive names, so a node that runs other containers takes none from a VM. Its Docker
+   containers are checked before and after, as for everything that `phys-up` does.
 3. `deploy/lab/qos-check.yaml`: a pod on the first node with a raw block claim of 1 GiB, 200 requests/s and 1 MiB/s. fio reads
    4 KiB blocks for 60 s, 32 at a time, then writes 1 MiB blocks for 90 s, 64 at a time.
 4. It passes if the volume's record has these limits, and both jobs ran their time without an error. Over its T seconds, the

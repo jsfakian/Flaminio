@@ -39,7 +39,7 @@ stub() {
 }
 stub ip <<<""
 # shellcheck disable=SC2016 # expanded by the stub
-stub ssh <<<'export AT=${*: -2:1}; exec bash -c "${*: -1}"'
+stub ssh <<<'export AT=${*: -2:1} HOME=$STATE/home; [[ $* != *"cat ~/fio-static/"* || ! -e $STATE/no-copy ]] || exit 1; exec bash -c "${*: -1}"'
 # shellcheck disable=SC2016
 stub sudo <<<'cmd=${1##*/}; shift; exec "$cmd" "$@"'
 # The knobs, files of the case:
@@ -48,7 +48,8 @@ stub sudo <<<'cmd=${1##*/}; shift; exec "$cmd" "$@"'
 #   panic=N, no-panic, no-journal, no-facts, bad-facts   what the node says of kernel.hung_task_panic, its log, time and kernel
 #   off, old, forgets, deaf  this metadata instance (fl-a, fl-b, fl-w) refuses limits; drops them, which metactl reports,
 #                            or an older one does not; or deletes nothing
-#   image                    the node has fio's image; no-images, no-export, no-import: containerd fails
+#   image                    the node has fio's image; no-images, no-import: containerd fails
+#   no-build, no-copy, no-crane   fio is not built on fl-a, or not copied; or its image is not made
 #   other-limits, no-get     the claim's volume has other limits, or cannot be read
 #   read, write              ERROR REQUESTS BYTES MS LONGEST_NS of fio's job; empty: no JSON
 #   fio-fails, pending       fio, or the pod's start, fails; no-logs, no-volume: they cannot be read
@@ -57,6 +58,8 @@ stub sudo <<<'cmd=${1##*/}; shift; exec "$cmd" "$@"'
 #   stuck=KIND               a namespace or storageclass that is not deleted
 #   volume-stays, tombstone  the volume, or a copy of it, outlives its claim
 #   int=PATTERN              a Ctrl-C comes during the first such call
+#   gone=PATTERN             the terminal goes away during it: who writes to it then gets a SIGPIPE
+#   no-log                   restore.log cannot be written
 #   late                     the namespace and the StorageClass are made only after the call for them was cut off
 cat >"$t/world.sh" <<'WORLD'
 : "${STATE:?}"
@@ -66,6 +69,12 @@ rec() {
     if [[ -e int && $* =~ $(<int) ]]; then
         rm int
         kill -INT "$(<pid)" || touch unsent
+    fi
+    if [[ -e gone && $* =~ $(<gone) ]]; then
+        rm gone
+        kill -PIPE "$(<reader)"
+        # Its end of the pipe is closed once it is a zombie, or no more.
+        while [[ $(ps -o stat= -p "$(<reader)") == [!Z]* ]]; do command sleep 0.01; done
     fi
 }
 knob() { [[ -e $1 && $(<"$1") == "$2" ]]; }
@@ -93,7 +102,7 @@ case $1 in
         echo "${10}" >"volumes/$2"
         if knob old "$vm" || knob forgets "$vm"; then echo >"volumes/$2"; fi
         show "$2"
-        ! knob old "$vm" || { echo "flaminio-meta: volume $2 was created without its QoS policy (an older metadata instance)" >&2; exit 1; } ;;
+        ! knob old "$vm" || { echo "flaminio-meta: volume $2 exists with another QoS policy than asked for. If an older metadata instance created it just now: upgrade every instance, then delete it, but only if nothing uses it" >&2; exit 1; } ;;
     delete) ! knob deaf "$vm" || rpc Unavailable "no leader"; [[ -e volumes/$2 ]] || rpc NotFound "no $2"; rm "volumes/$2" ;;
     *) exit 9 ;;
 esac
@@ -103,6 +112,8 @@ stub kubectl <<'KUBECTL'
 shift # --kubeconfig
 rec "kubectl $*"
 named() { [[ -e namespace && " $* " == *" -n $(<run) "* ]] || { echo "not in the run's namespace: $*" >&2; exit 1; }; }
+# there FILE CMD...: as kubectl, an error if there is no such object, unless told to ignore that.
+there() { [[ ! -e $1 ]] || return 0; [[ " $* " == *" --ignore-not-found "* ]] && return 1; echo "Error from server (NotFound)" >&2; exit 1; }
 field() { sed -n "s/^ *$1: \"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" manifest; }
 case "$1 $2" in
     "get node") jq -n --argjson c "$(knob cordoned "$3" && echo true || echo false)" --arg r "$(knob not-ready "$3" && echo Unknown || echo True)" \
@@ -111,6 +122,7 @@ case "$1 $2" in
     "get deployment") jq -n --argjson r "$([[ -e no-controller ]] && echo 0 || echo 1)" '{status: {readyReplicas: $r}}' ;;
     "apply -f")
         cat >manifest
+        [[ ! -e no-log ]] || mkdir "lab/qos-check/$(<run)/restore.log"
         [[ ! -e late ]] || exit 1
         ! grep '{{' manifest >&2 || exit 9
         # Both are of the run, by name and label.
@@ -127,12 +139,12 @@ case "$1 $2" in
     "logs -n") named "$@"; [[ ! -e no-logs ]] || exit 1; cat log ;;
     "get pvc") named "$@"; [[ ! -e no-volume ]] || exit 1; echo pvc-1 ;;
     "get pv") [[ $3 == pvc-1 ]] && echo pvc-1 ;;
-    "delete namespace") [[ $3 == "$(<run)" ]] || exit 9; ! knob stuck namespace || exit 1; [[ -e volume-stays ]] || rm -f volumes/pvc-1; rm -f namespace ;;
-    "delete storageclass") [[ $3 == "$(<run)" ]] || exit 9; ! knob stuck storageclass || exit 1; rm -f class ;;
+    "delete namespace") [[ $3 == "$(<run)" ]] || exit 9; there namespace "$@" || exit 0; ! knob stuck namespace || exit 1; [[ -e volume-stays ]] || rm -f volumes/pvc-1; rm -f namespace ;;
+    "delete storageclass") [[ $3 == "$(<run)" ]] || exit 9; there class "$@" || exit 0; ! knob stuck storageclass || exit 1; rm -f class ;;
     *) echo "kubectl stub: $*" >&2; exit 9 ;;
 esac
 KUBECTL
-# On the first node, and for the image on fl-a.
+# On the first node.
 stub sysctl <<'SYSCTL'
 . "$BIN/../world.sh"
 [[ $AT == rhythm && ! -e no-panic ]] || exit 1
@@ -173,12 +185,26 @@ rec "ctr $AT $*"
 tag=docker.io/flaminio/fio:fio-3.41
 case "$AT $3 $4" in
     "rhythm images ls") [[ ! -e no-images ]] || exit 1; echo "$tag-other"; [[ ! -e image ]] || echo "$tag" ;;
-    "rhythm images import") [[ $(cat) == "the image" && ! -e no-import ]] || exit 1; touch image ;;
+    "rhythm images import") cat >imported; [[ ! -e no-import ]] || exit 1; touch image ;;
     *" images ls") echo "$tag" ;;
-    *" images export") [[ "$5 $6" == "- $tag" ]] || exit 9; echo "the image"; [[ ! -e no-export ]] || exit 1 ;;
+    *" images export") echo "an archive of a VM" ;;
     *) exit 9 ;;
 esac
 CTR
+# In fl-a, where fio is there once it was built.
+stub git <<<'exit 1'
+stub file <<<'echo "ELF, static"'
+# On the workstation: crane, which makes the image of a layer, and names it.
+stub go <<'GO'
+. "$BIN/../world.sh"
+rec "go $*"
+[[ -z ${AT:-} && "$1 $3" == "run append" && ! -e no-crane ]] || exit 1
+while (($# > 1)); do
+    case $1 in -f) layer=$2 ;; -t) tag=$2 ;; -o) out=$2 ;; esac
+    shift
+done
+echo "made here: $tag with $(tar -xOf "$layer" usr/local/bin/fio)" >"$out"
+GO
 # In the pod. The device is 259:10, which stat prints in hexadecimal.
 # shellcheck disable=SC2016
 stub pod/stat <<<'[[ $1 == -c && $3 == /dev/flaminio ]] || exit 9; case $2 in %t) echo 103 ;; %T) echo a ;; *) exit 9 ;; esac'
@@ -200,20 +226,30 @@ check() {
     local knob want=$2
     what=$1 s=$(mktemp -d "$t/case.XXXXXX")
     shift 2
-    mkdir -p "$s/volumes" "$s/disk/ublkb7" "$s/sys"
+    mkdir -p "$s/lab" "$s/home/fio-static/fio-3.41" "$s/volumes" "$s/disk/ublkb7" "$s/sys"
     ln -s ../disk/ublkb7 "$s/sys/259:10"
     echo 42 >"$s/disk/ublkb7/diskseq"
     echo "0 12050 49356800 60160 900000000" >"$s/read"
     echo "0 154 161480704 154000 64000000000" >"$s/write"
     touch "$s/calls" "$s/volumes/other"
+    echo "fio of fl-a" >"$s/home/fio-static/fio-3.41/fio"
+    chmod +x "$s/home/fio-static/fio-3.41/fio"
+    echo 1 >"$s/home/fio-static/fio-3.41/commit"
     for knob; do if [[ $knob == *=* ]]; then echo "${knob#*=}" >"$s/${knob%%=*}"; else echo x >"$s/$knob"; fi; done
     if [[ -e $s/no-device ]]; then rm "$s/sys/259:10"; fi
+    if [[ -e $s/no-build ]]; then rm "$s/home/fio-static/fio-3.41/fio"; fi
+    # What is written goes on to a reader, which `gone` ends.
+    : >"$s/err"
+    mkfifo "$s/pipe"
+    cat "$s/pipe" >"$s/err" &
+    echo $! >"$s/reader"
     rc=0
     # timeout also undoes an ignored SIGINT, which bash could not trap.
     env "PATH=$t/bin:$PATH" "BIN=$t/bin" "BASH_ENV=$t/env" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" "CSI_TEST_NODES=${nodes-rhythm rhythm-backup}" \
-        timeout 60 bash -c 'echo $$ >"$STATE/pid"; exec "$0" "$@"' "$scripts/checks/qos-check.sh" ${ARG:+"$ARG"} >"$s/out" 2>"$s/err" || rc=$?
+        timeout 60 bash -c 'echo $$ >"$STATE/pid"; exec "$0" "$@"' "$scripts/checks/qos-check.sh" ${ARG:+"$ARG"} >"$s/out" 2>"$s/pipe" || rc=$?
+    wait "$(<"$s/reader")" 2>/dev/null
     [[ $rc == "$want" ]] || fail "exit $rc, want $want: $(tail -2 "$s/err")"
-    [[ ! -e $s/int && ! -e $s/unsent ]] || fail "the Ctrl-C did not arrive"
+    [[ ! -e $s/int && ! -e $s/unsent && ! -e $s/gone ]] || fail "the Ctrl-C, or the loss of the terminal, did not come"
 }
 said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -3 "$s/err")"; }
 unsaid() { ! grep -qF -- "$1" "$s/err" || fail "said '$1'"; }
@@ -294,7 +330,7 @@ check "a node without the time" 1 bad-facts
 refused "the time and the kernel of rhythm cannot be read: 'soon"
 ) &
 (
-check "all is well" 0
+check "all is well" 0 "lab/fio-image.tar=an old archive"
 said "OK: a volume with 200 requests/s and 1 MiB/s kept to both on rhythm (Linux 6.8.0-fake)"
 unsaid restoring
 clean
@@ -307,8 +343,12 @@ done
 called "^fio .*--filename=/dev/flaminio --rw=randread --bs=4k --iodepth=32 --time_based --runtime=60 .*--direct=1"
 called "^fio .*--filename=/dev/flaminio --rw=write --bs=1m --iodepth=64 --time_based --runtime=90 .*--direct=1"
 called "^ctr rhythm .* images import -"
+# The node takes an archive made here, whatever a VM or an earlier run has.
+[[ $(<"$s/imported") == "made here: docker.io/flaminio/fio:fio-3.41 with fio of fl-a" ]] || fail "the node imported '$(<"$s/imported")'"
+uncalled "^ctr [^r]"
+[[ -z $(find "$s/lab/qos-check" -name 'fio-image.tar' -o -name fio) ]] || fail "the archive or the program is left"
 check "a node that has the image" 0 image
-uncalled "^ctr .*(export|import)"
+uncalled "^ctr .*(export|import)|^go"
 check "both jobs at the least that passes, and lines of another device" 0 "read=0 11400 46694400 60000 900000000" \
     "write=0 86 89653248 90000 30000000000" $'kernel=I/O error, dev ublkb70, sector 0\nublkb7: a line of no error'
 said "OK:"
@@ -331,7 +371,10 @@ called "^meta fl-b delete qos-probe-fl-a-"
 ) &
 (
 fails "a node whose images cannot be read" "cannot list the images on rhythm" no-images
-fails "an image that cannot be taken from fl-a" "cannot take docker.io/flaminio/fio:fio-3.41 from fl-a" no-export
+fails "fio that is not built" "cannot build fio on fl-a" no-build
+fails "fio that is not copied" "cannot copy fio from fl-a" no-copy
+uncalled "^go"
+fails "an image that is not made" "cannot make fio's image" no-crane
 uncalled "^ctr rhythm .*import"
 fails "an image that is not imported" "rhythm: the import of fio's image failed" no-import
 uncalled "^kubectl apply"
@@ -413,6 +456,17 @@ for ats in "^meta fl-b create|^meta fl-w delete|^ctr rhythm .*import" "^kubectl 
 (
 fails "a Ctrl-C, and the namespace is made after it" "restoring after a failure" "int=^kubectl apply" late
 [[ ! -e $s/late ]] || fail "the namespace was never made"
+# The check meets the loss when it says that fio did not end; or, after a call that fails, first in the restore.
+for knob in pending late; do
+    check "a terminal that goes away ($knob)" 1 "gone=^kubectl apply" $knob
+    [[ $(grep -c "restoring after a failure" "$s"/lab/qos-check/*/restore.log) == 1 ]] || fail "not one restore"
+    [[ $(grep -c "restored: no namespace" "$s"/lab/qos-check/*/restore.log) == 1 ]] || fail "the restore did not end once"
+    clean
+done
+check "a terminal that goes away, and no log" 1 "gone=^kubectl apply" no-log
+clean
+called "^meta fl-a get pvc-1" # the step after one that writes
+fails "a log that cannot be written" "restoring after a failure" fio-fails no-log
 check "a Ctrl-C before the claim's volume is known, which outlives the claim" 1 "int=^kubectl apply" volume-stays
 said "not undone: the claim's volume pvc-1 is not gone"
 ) &

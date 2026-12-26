@@ -4,7 +4,7 @@
 # physical nodes (the lab's VMs cannot attach a volume, #83); fio runs on the first:
 #   1. a volume of 1 MiB with limits is created and deleted through each metadata instance: one that runs without --qos,
 #      or is older, stops the check;
-#   2. the first node gets fio's image, if it has none;
+#   2. the first node gets fio's image, if it has none: made here, with the program from fl-a;
 #   3. deploy/lab/qos-check.yaml: a raw block claim of 1 GiB with 200 requests/s and 1 MiB/s. fio reads 4 KiB blocks for
 #      60 s, then writes 1 MiB blocks for 90 s, 64 at a time;
 #   4. the volume's record has the limits; both jobs ran without an error at the rate of their limit; a write waited for
@@ -170,14 +170,20 @@ probe_instances() {
     done
 }
 
-# fio's image, from fl-a to the first node: `fio_image` brings it to the VMs only. Not in a condition (phys_guarded).
+# fio's image, on the first node. containerd takes every image that an archive names, in place of the node's own, and the
+# CSI driver there is privileged: so the archive is made here, and a VM gives only the program, which runs in a pod
+# without privileges. Not in a condition (phys_guarded).
 image_on_node() {
-    local tar="$LOCAL_STATE_DIR/fio-image.tar" images
-    image=$(fio_image)
+    local images
+    image=docker.io/flaminio/fio:$FIO_VERSION
     images=$(on_node "$PHYS_CTR -n k8s.io images ls -q") || die "cannot list the images on $node"
     ! grep -qxF -- "$image" <<<"$images" || return 0
-    vssh "$VM_A" "$(ctr_cmd) -n k8s.io images export - $image" >"$tar" || die "cannot take $image from $VM_A"
-    phys_guarded "$node" "the import of fio's image" phys_ssh "$node" "$PHYS_CTR -n k8s.io images import -" <"$tar" >/dev/null
+    ENV_VARS="FIO_VERSION=$FIO_VERSION" run_on_vm "$VM_A" "$SCRIPTS/guest/fio-static.sh" >/dev/null || die "cannot build fio on $VM_A"
+    # In this run's directory: no archive of another run or version is taken for it.
+    vssh "$VM_A" "cat ~/fio-static/$FIO_VERSION/fio" >"$logs/fio" || die "cannot copy fio from $VM_A"
+    "$SCRIPTS/dev/image.sh" "$logs/fio-image.tar" "$image" "$logs/fio" >&2 || die "cannot make fio's image"
+    phys_guarded "$node" "the import of fio's image" phys_ssh "$node" "$PHYS_CTR -n k8s.io images import -" <"$logs/fio-image.tar" >/dev/null
+    rm "$logs/fio" "$logs/fio-image.tar"
     log "$node: imported $image"
 }
 
