@@ -1,6 +1,6 @@
 # Issue #75: QoS, background scheduling and performance gates — specification
 
-[Intent](intent.md). [Design](design.md). Approved 2026-11-13; not implemented. This
+[Intent](intent.md). [Design](design.md). Approved 2026-11-13. Implemented 2026-12-26, off by default; the lab runs are owed. This
 specification covers the issue's first step only, per-volume limits; the
 [intent](intent.md#what-stays-open) lists the steps that stay open.
 

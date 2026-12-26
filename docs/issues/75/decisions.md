@@ -379,3 +379,9 @@ Recommendation: A. It needs mixed instances and the switch on too early, or a St
 **Answers (2026-12-26),** taken under the user's standing instruction to go with the recommendations; the user has not reviewed their text. **1: A,** keep the rule,
 and document `qosIops` of 100 or more for a filesystem. **2: A,** accept the wait and document it; a lock per volume in the node plugin is a follow-up.
 **3: A,** never delete.
+
+**From the reviews (2026-12-26),** settled by the orchestrator:
+
+- **A read-only device stops only after the reads held for it** (E1-1): accepted and documented, like question 2. Letting such reads pass without credit would break S2's bound.
+- **`sameQoS` stays twice,** in the CSI controller and in `flaminio-meta`: it compares four numbers.
+- **The probes' names end in random hex,** not in lab.sh's process id: two runs cannot meet.

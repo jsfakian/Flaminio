@@ -220,6 +220,11 @@ mod tests {
             (policy(0, MIB, 0, MIB), Ok(())),
             (policy(max, max, max, max), Ok(())),
             (policy(0, 0, 1, 0), Err("burst_iops needs iops")),
+            (policy(0, MIB, 1, 0), Err("burst_iops needs iops")),
+            (
+                policy(1, 0, 0, MIB),
+                Err("burst_bytes needs bytes_per_second"),
+            ),
             (
                 policy(0, 0, 0, 1),
                 Err("burst_bytes needs bytes_per_second"),

@@ -566,3 +566,14 @@ The same reviewer. GS1-2 and GS1-5 are closed. 1 Low, fixed.
 ### Code round 2 — 510e268f..06ba0c56
 
 The same reviewer. G1-1 to G1-4 and E1-1 to E1-3 are closed, and the documents hold against the engine. 1 Nit, fixed: the design still had the old text of `flaminio-meta create`.
+
+### Conformance round 1 — 09d758e2..06ba0c56
+
+Reviewer: conformance-checker. FAIL on documents and records only: the invariant and S1 to S5 hold, with S4's and S5's lab runs owed. 4 Lows, 6 Nits.
+
+- **D1, D2, D4, Low:** open steps missing in followups; help texts of the Makefile; two choices missing in decisions.md. **D3, Low:** no test of the lab check where no instance
+  deletes the probe. All fixed.
+- **Nits:** the ADR on a fast read that is charged again, the status lines, two rows of the Rust rule table, the claim that waits for the tombstone: fixed. The probes' names:
+  recorded. `held` drops an ended volume at the next release, with no effect: left.
+
+Where the spec as approved is not met: S5, the CSI controller deletes nothing; and an older instance refuses a limited volume, where S5 said that it serves it.

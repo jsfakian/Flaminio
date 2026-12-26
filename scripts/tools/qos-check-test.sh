@@ -103,7 +103,7 @@ case $1 in
         if knob old "$vm" || knob forgets "$vm"; then echo >"volumes/$2"; fi
         show "$2"
         ! knob old "$vm" || { echo "flaminio-meta: volume $2 exists with another QoS policy than asked for. If an older metadata instance created it just now: upgrade every instance, then delete it, but only if nothing uses it" >&2; exit 1; } ;;
-    delete) ! knob deaf "$vm" || rpc Unavailable "no leader"; [[ -e volumes/$2 ]] || rpc NotFound "no $2"; rm "volumes/$2" ;;
+    delete) ! { knob deaf "$vm" || knob deaf all; } || rpc Unavailable "no leader"; [[ -e volumes/$2 ]] || rpc NotFound "no $2"; rm "volumes/$2" ;;
     *) exit 9 ;;
 esac
 META
@@ -368,6 +368,11 @@ uncalled "^meta fl-w create"
 fails "an older instance and an older client" "the metadata service on fl-a did not store the limits of qos-probe-fl-a-" forgets=fl-a
 fails "an instance that deletes nothing" "the metadata service on fl-a did not delete qos-probe-fl-a-" deaf=fl-a
 called "^meta fl-b delete qos-probe-fl-a-"
+check "no instance that deletes" 1 deaf=all
+said "not undone: delete qos-probe-fl-a-"
+called "^meta fl-w delete qos-probe-fl-a-"
+uncalled "^kubectl apply"
+unsaid "restored: no namespace"
 ) &
 (
 fails "a node whose images cannot be read" "cannot list the images on rhythm" no-images

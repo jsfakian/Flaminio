@@ -443,10 +443,10 @@ etcd-down: ## Stop etcd members
 etcd-status: ## etcd member status
 	$(LAB) etcd status $(if $(filter-out all,$(VM)),$(VM),cluster)
 
-meta-up: ## Build flaminio-meta for Linux and run it on each VM (identity mode starts LEGACY until enroll-store activate)
+meta-up: ## Build flaminio-meta for Linux and run it on each VM (identity mode starts LEGACY until enroll-store activate; keeps the flags of meta-flags)
 	$(LAB) meta up $(if $(filter-out all,$(VM)),$(VM),cluster)
 
-meta-flags: ## Restart the metadata service with a flag on or off, one instance at a time (VOLUME_EXPANSION=0|1, QOS=0|1, one that is not given stays; META_WAIT=60 s for each; lab only: after a rollback, grown and limited volumes cannot be served)
+meta-flags: ## Restart the metadata service with a flag on or off, one instance at a time (VOLUME_EXPANSION=0|1, QOS=0|1, one that is not given stays; META_WAIT=60 s for each; turn one on only once every metadata instance and data plane runs this version, which nothing checks; lab only: after a rollback, grown and limited volumes cannot be served)
 	VOLUME_EXPANSION='$(VOLUME_EXPANSION)' QOS='$(QOS)' $(LAB) meta flags $(if $(filter-out all,$(VM)),$(VM),cluster)
 
 meta-down: ## Stop the metadata service

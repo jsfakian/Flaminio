@@ -620,4 +620,5 @@ A StorageClass limits the requests and bytes per second of its volumes ([lab gui
 5. **A volume that an older metadata instance made without its limits** is left for an administrator to delete. Software could do it with a delete that
    compares the first epoch and the target, as a new call.
 6. **Open in #75:** changing a volume's limits, and overrides by a claim, which need ceilings for tenants; fair scheduling of rebuild, scrub
-   and backup against client I/O; benchmarks of competing volumes; performance gates on fixed hardware.
+   and backup against client I/O, with bounded queues, memory reservations and priority for fencing and lease traffic; benchmarks of
+   competing volumes; performance gates on fixed hardware; comparisons across RF, encryption (#50), raw devices and peer systems, with #84.
