@@ -1,5 +1,5 @@
 # Flaminio CSI driver: namespace, service accounts and the permissions of the Kubernetes
-# sidecars (external-provisioner, external-attacher, node-driver-registrar). The CSI node
+# sidecars (external-provisioner, external-attacher, external-resizer, node-driver-registrar). The CSI node
 # plugin also reads its Node's zone/rack labels for failure-domain placement; other Flaminio
 # containers talk to the metadata service with their own identities (mutual TLS).
 apiVersion: v1
@@ -50,6 +50,16 @@ rules:
   - apiGroups: [storage.k8s.io]
     resources: [volumeattachments/status]
     verbs: [patch]
+  # external-resizer: also persistentvolumes, persistentvolumeclaims and events, above
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattributesclasses]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

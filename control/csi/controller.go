@@ -40,7 +40,13 @@ func (i Identity) GetPluginCapabilities(context.Context, *csi.GetPluginCapabilit
 	// (WaitForFirstConsumer), so that node gets a replica of every chunk.
 	caps := []*csi.PluginCapability{{Type: &csi.PluginCapability_Service_{
 		Service: &csi.PluginCapability_Service{Type: csi.PluginCapability_Service_VOLUME_ACCESSIBILITY_CONSTRAINTS},
-	}}}
+	}}, {
+		// A device takes its volume's new size only when the volume is staged again. Advertised
+		// also while the metadata service refuses growth: its refusal names the flag to set.
+		Type: &csi.PluginCapability_VolumeExpansion_{
+			VolumeExpansion: &csi.PluginCapability_VolumeExpansion{Type: csi.PluginCapability_VolumeExpansion_OFFLINE},
+		},
+	}}
 	if i.Controller {
 		caps = append(caps, &csi.PluginCapability{Type: &csi.PluginCapability_Service_{
 			Service: &csi.PluginCapability_Service{Type: csi.PluginCapability_Service_CONTROLLER_SERVICE},
@@ -99,6 +105,7 @@ func (c *Controller) ControllerGetCapabilities(context.Context, *csi.ControllerG
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
 		csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME,
 		csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
+		csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
 	} {
 		caps = append(caps, &csi.ControllerServiceCapability{Type: &csi.ControllerServiceCapability_Rpc{
 			Rpc: &csi.ControllerServiceCapability_RPC{Type: t},
@@ -195,6 +202,27 @@ func parseQuantity(s string) (uint64, error) {
 	return strconv.ParseUint(s, 10, 64)
 }
 
+// signedRange returns a capacity range's bounds, zero for one that is not set.
+func signedRange(r *csi.CapacityRange) (required, limit int64, err error) {
+	required, limit = r.GetRequiredBytes(), r.GetLimitBytes()
+	if required < 0 || limit < 0 || limit > 0 && required > limit {
+		return 0, 0, status.Error(codes.InvalidArgument, "invalid signed capacity range")
+	}
+	return required, limit, nil
+}
+
+// wholeChunks rounds required, which is not negative, up to whole chunks.
+func wholeChunks(required int64, chunk uint64) (uint64, error) {
+	n := uint64(required) / chunk
+	if uint64(required)%chunk != 0 {
+		n++
+	}
+	if n > math.MaxInt64/chunk {
+		return 0, status.Error(codes.OutOfRange, "capacity rounded to chunks overflows int64")
+	}
+	return n * chunk, nil
+}
+
 func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "no name")
@@ -210,20 +238,15 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if err != nil {
 		return nil, err
 	}
-	required, limit := req.GetCapacityRange().GetRequiredBytes(), req.GetCapacityRange().GetLimitBytes()
-	if required < 0 || limit < 0 || limit > 0 && required > limit {
-		return nil, status.Error(codes.InvalidArgument, "invalid signed capacity range")
+	required, limit, err := signedRange(req.GetCapacityRange())
+	if err != nil {
+		return nil, err
 	}
 	var size uint64
 	if required > 0 {
-		n := uint64(required) / p.chunk
-		if uint64(required)%p.chunk != 0 {
-			n++
+		if size, err = wholeChunks(required, p.chunk); err != nil {
+			return nil, err
 		}
-		if n > math.MaxInt64/p.chunk {
-			return nil, status.Error(codes.OutOfRange, "capacity rounded to chunks overflows int64")
-		}
-		size = n * p.chunk
 	} else {
 		size = defaultSize
 		if limit > 0 && uint64(limit) < size {
@@ -276,8 +299,12 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	if _, err := geometry.Admit(v.GetSizeBytes(), v.GetChunkBytes(), v.GetReplicas(), v.GetMinIsr()); err != nil {
 		return nil, status.Errorf(codes.Internal, "metadata returned unsupported geometry: %v", err)
 	}
-	if v.GetSizeBytes() > math.MaxInt64 || v.GetSizeBytes() < uint64(required) || limit > 0 && v.GetSizeBytes() > uint64(limit) {
+	if v.GetSizeBytes() > math.MaxInt64 || v.GetSizeBytes() < uint64(required) {
 		return nil, status.Error(codes.Internal, "metadata returned capacity outside the signed range")
+	}
+	// A repeated creation finds the volume as it is now, and it may have grown.
+	if limit > 0 && v.GetSizeBytes() > uint64(limit) {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s exists with %d bytes, above the limit of %d", req.GetName(), v.GetSizeBytes(), limit)
 	}
 	// No accessible topology: the volume is reachable from every node, so its pods can move
 	// anywhere (CSI: unset means equally accessible from all nodes).
@@ -295,6 +322,62 @@ func (c *Controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 		return nil, err
 	}
 	return &csi.DeleteVolumeResponse{}, nil
+}
+
+// ControllerExpandVolume grows a volume to at least the required size, by whole chunks, whether
+// or not it is attached: a running target keeps the size it attached with. A repeated call goes
+// on from the size that is committed (docs/issues/70, S1, S4, S8).
+func (c *Controller) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+	id := req.GetVolumeId()
+	if id == "" || req.GetCapacityRange() == nil {
+		return nil, status.Error(codes.InvalidArgument, "volume id and capacity range are required")
+	}
+	required, limit, err := signedRange(req.GetCapacityRange())
+	if err != nil {
+		return nil, err
+	}
+	if vc := req.GetVolumeCapability(); vc != nil { // optional
+		if _, _, err := normalizeCapability(vc, false); err != nil {
+			return nil, err
+		}
+	}
+	v, err := c.Meta.GetVolumePastOlder(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := geometry.Parameters(v.GetChunkBytes(), v.GetReplicas(), v.GetMinIsr()); err != nil || v.GetId() != id {
+		return nil, status.Error(codes.Internal, "metadata returned another volume or unsupported geometry")
+	}
+	if v.GetSizeBytes() < uint64(required) {
+		size, err := wholeChunks(required, v.GetChunkBytes())
+		if err != nil {
+			return nil, err
+		}
+		if limit > 0 && size > uint64(limit) {
+			return nil, status.Error(codes.OutOfRange, "capacity range contains no whole-chunk volume")
+		}
+		if _, err := domain.AdmitIdentity(size, v.GetChunkBytes(), v.GetReplicas(), v.GetMinIsr()); err != nil {
+			return nil, status.Errorf(codes.OutOfRange, "unsupported capacity: %v", err)
+		}
+		v, err = c.Meta.ExpandVolume(ctx, id, size)
+		if status.Code(err) == codes.Unimplemented {
+			return nil, status.Error(codes.FailedPrecondition, "the metadata service has no ExpandVolume: upgrade it")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if v.GetId() != id || v.GetSizeBytes() < size {
+			return nil, status.Error(codes.Internal, "metadata returned another volume or a smaller size")
+		}
+	}
+	// Another request may have grown the volume further, so this holds after a growth too.
+	if limit > 0 && v.GetSizeBytes() > uint64(limit) {
+		return nil, status.Errorf(codes.OutOfRange, "volume %s is %d bytes, above the limit %d: volumes do not shrink", id, v.GetSizeBytes(), limit)
+	}
+	if v.GetSizeBytes() > math.MaxInt64 {
+		return nil, status.Error(codes.Internal, "metadata returned a capacity above int64")
+	}
+	return &csi.ControllerExpandVolumeResponse{CapacityBytes: int64(v.GetSizeBytes()), NodeExpansionRequired: true}, nil
 }
 
 // ControllerPublishVolume makes the node the volume's target in the metadata service, which

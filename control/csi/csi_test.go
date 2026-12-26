@@ -235,7 +235,8 @@ type geometryMetaFake struct {
 	checked               *metav1.CheckCreateVolumeRequest
 	createCode, checkCode codes.Code
 	actual                uint64
-	dropProfile           bool // reply without the request's create profile
+	grown                 uint64 // the size of a volume that a repeated create finds, if set
+	dropProfile           bool   // reply without the request's create profile
 }
 
 func (f *geometryMetaFake) profile(r *metav1.CreateVolumeRequest) metav1.UseProfile {
@@ -251,7 +252,11 @@ func (f *geometryMetaFake) CreateVolume(_ context.Context, r *metav1.CreateVolum
 	if f.createCode != codes.OK {
 		return nil, status.Error(f.createCode, "fake create")
 	}
-	return &metav1.CreateVolumeResponse{Volume: &metav1.Volume{Id: r.Id, SizeBytes: r.SizeBytes, ChunkBytes: r.ChunkBytes, Replicas: r.Replicas, MinIsr: r.MinIsr, UseProfile: f.profile(r)}}, nil
+	size := r.SizeBytes
+	if f.grown != 0 {
+		size = f.grown
+	}
+	return &metav1.CreateVolumeResponse{Volume: &metav1.Volume{Id: r.Id, SizeBytes: size, ChunkBytes: r.ChunkBytes, Replicas: r.Replicas, MinIsr: r.MinIsr, UseProfile: f.profile(r)}}, nil
 }
 func (f *geometryMetaFake) CheckCreateVolume(_ context.Context, r *metav1.CheckCreateVolumeRequest) (*metav1.CheckCreateVolumeResponse, error) {
 	f.checks++
@@ -314,6 +319,35 @@ func TestGeometryCapacityRanges(t *testing.T) {
 	}
 }
 
+// The metadata service answers a repeated create of the same volume with its present size
+// (docs/issues/70, point 36).
+func TestCreateFindsAGrownVolume(t *testing.T) {
+	for _, x := range []struct {
+		name         string
+		grown, limit uint64
+		want         codes.Code
+	}{
+		{"within the limit", 5 << 20, 5 << 20, codes.OK},
+		{"no limit", 5 << 20, 0, codes.OK},
+		{"above the limit", 6 << 20, 5 << 20, codes.AlreadyExists},
+		{"below the request", 1 << 20, 5 << 20, codes.Internal},
+		{"above int64", 1 << 63, 5 << 20, codes.Internal},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			c := &Controller{Meta: serveMeta(t, &geometryMetaFake{grown: x.grown})}
+			got, err := c.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+				Name: "v", VolumeCapabilities: []*csi.VolumeCapability{blockCap()},
+				CapacityRange: &csi.CapacityRange{RequiredBytes: 2 << 20, LimitBytes: int64(x.limit)},
+				Parameters:    map[string]string{ParamChunkSize: "1Mi", ParamReplicas: "1"},
+			})
+			wantCode(t, x.name, err, x.want)
+			if err == nil && got.Volume.CapacityBytes != int64(x.grown) {
+				t.Fatalf("answered %d bytes", got.Volume.CapacityBytes)
+			}
+		})
+	}
+}
+
 func TestGeometryAuthoritativeRetry(t *testing.T) {
 	for _, x := range []struct {
 		name   string
@@ -323,7 +357,8 @@ func TestGeometryAuthoritativeRetry(t *testing.T) {
 	}{
 		{"larger-current", codes.OK, 4 << 20, codes.OK}, {"identity-conflict", codes.AlreadyExists, 0, codes.AlreadyExists},
 		{"missing-rpc", codes.Unimplemented, 0, codes.FailedPrecondition}, {"in-progress", codes.Aborted, 0, codes.Aborted},
-		{"corrupt-identity", codes.DataLoss, 0, codes.DataLoss}, {"bad-returned-range", codes.OK, 8 << 20, codes.Internal},
+		{"corrupt-identity", codes.DataLoss, 0, codes.DataLoss}, {"above-limit", codes.OK, 8 << 20, codes.AlreadyExists},
+		{"below-required", codes.OK, 1 << 20, codes.Internal},
 		{"bad-returned-signed", codes.OK, ^uint64(0), codes.Internal},
 	} {
 		t.Run(x.name, func(t *testing.T) {

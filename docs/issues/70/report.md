@@ -566,3 +566,68 @@ Reviewers: r70b10 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the nine units of [units.md](units.md), 7baa33bf to 959ac0e6. While it was built, one gap was closed in the simulator (bc8b9b75): its checks knew one role a
+node, and passed over a grant that mixes MEMBER and INITIAL rows, which every grant after a growth does.
+
+### Security round 1 — data plane, a245428f..474cbd24
+
+Reviewer: security-reviewer. No write acknowledged that is not durable, no fence moved wrongly, no copy without its grant. 1 Medium, 1 Nit, fixed.
+
+- **DS1-1, Medium:** a faulty target could claim a false size, and every honest target after it was then refused, after a restart too. The grant states the
+  committed size and chunk size now (decisions, point 32). The false chunk size was possible before #70 already; the implementer found it with this fix.
+- **DS1-2, Nit:** recovery took a chunk outside its own recorded size (point 33).
+
+### Code round 1 — data plane, the same range
+
+Reviewer: code-reviewer. No wrong behaviour but DS1-1 again (D1-3). 1 Medium, 4 Lows, 1 Nit.
+
+- **D1-1, Medium,** and **D1-2, Low:** no test held that a held copy costs no slot, nor the slot check of a volume with first epoch 0. Both have one.
+- **D1-4, Low:** two rules were missing in the protocol's text. **D1-5, Low:** no simulator check for the replica's refusals: settled, with the reason (point 37).
+- **Nit:** a comment.
+
+### Security round 1 — Go side, a245428f..0bf6cc04
+
+Reviewer: security-reviewer. 1 Low, fixed.
+
+- **GS1-1, Low:** a call could go on into a new volume of the same name (point 34).
+
+### Code round 1 — Go side, the same range
+
+Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, fixed.
+
+- **G1-1, Medium:** no test held that a step reads the placement gate before the nodes. One does, and fails with the two swapped.
+- **G1-2, Low:** a repeated creation of a grown volume was `Internal`, not `AlreadyExists` (point 36). **G1-3, Low:** the resizer took missing nodes for "in use" (point 35).
+- **Nits:** the RPC's comment on the size; the time limit of `expand`.
+
+### Round 2 — 474cbd24 and 0bf6cc04..384acd03
+
+- **Security,** the same reviewer, both sides and, new to it, the lab scripts: DS1-1, DS1-2 and GS1-1 are closed. No finding: clear.
+- **Code, data plane,** the same reviewer: D1-1 to D1-4 are closed, and point 37 is right. 1 Nit, fixed: no test held that a fenced-off Hello of a false size gets
+  `fence`. Clear.
+- **Code, Go side,** the same reviewer: G1-1 to G1-5 and GS1-1 are closed. Clear.
+
+### Lab check and docs, code round 1 — 0bf6cc04..384acd03
+
+Reviewer: code-reviewer. The check deletes and uncordons only its own, and does not pass with a volume that did not grow or with damaged data. 2 Mediums, 1 Low, 2 Nits, fixed.
+
+- **L1-1, Medium:** the test did not show that the restore runs twice. **L1-2, Medium:** three guards of the check had no test, one of them for somebody else's cordon.
+- **L1-3, Low:** the table of follow-ups still had growth as open, and no row for §23.
+- **Nits:** the README on raw block; a description printed twice, which was a misreading: it is there once.
+
+**Round 3** — `384acd03..3a79892d`, the same reviewer, with the documents and the test of the data plane's Nit: all closed, nothing is left: clear. The implementer also removed
+the check's other guards one by one, and gave those that no test held one, but for four that another check covers.
+
+### Conformance, round 1 — a245428f..384acd03
+
+S1 to S8 and the invariant: PASS, with S2 and S6 as the two answers changed them; all lab and root runs owed. **S9: FAIL,** its docs. All fixed:
+
+- **2 Mediums:** the docs for operators did not say that nothing shrinks, how a size is rounded, or how to stage again; nor that a hung ext4 step holds up every
+  volume of the node.
+- **Lows:** the upgrade note on the second rollout and on removing the flag; no simulator check for two refusals (settled, point 37); this report had no round 2 yet.
+- **Nits:** ADR 0025 on a grant of an older service, fixed. A growth's placement on a preferred node without room has no test of its own: the code is a creation's.
+
+**Round 2** — `384acd03..cacbc112`, the same checker: PASS for S1 to S9 and the invariant. 1 Low and 3 Nits in the new text, fixed: the steps to grow a volume left out
+the wait for the PV's new size.

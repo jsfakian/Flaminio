@@ -606,6 +606,12 @@ pub struct ReplicaGrantProof {
     pub profile: u32,
     #[prost(bytes = "vec", tag = "8")]
     pub legacy_incarnation: Vec<u8>,
+    /// The volume's committed size; 0 from a service that does not state it.
+    #[prost(uint64, tag = "9")]
+    pub size_bytes: u64,
+    /// The volume's chunk size; 0 likewise.
+    #[prost(uint64, tag = "10")]
+    pub chunk_bytes: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -129,7 +131,7 @@ func serveFixtureAs(t *testing.T, store kv.KV, serverID string) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.svc = service.New(f.store, service.Options{TrustDomain: td})
+	f.svc = service.New(f.store, service.Options{TrustDomain: td, VolumeExpansion: true})
 	count := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		f.mu.Lock()
 		if r, ok := req.(*metav1.CreateVolumeRequest); ok {
@@ -422,6 +424,93 @@ func TestFailureDomainCommands(t *testing.T) {
 	}
 	if !strings.Contains(usage, "drain: exits 1") || !strings.Contains(usage, "move: refused if") {
 		t.Fatal("the usage text does not say how move and drain fail")
+	}
+}
+
+// expand prints the grown volume as get does, never shrinks it, and sends no request for arguments that
+// it cannot read (docs/issues/70).
+func TestExpand(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	if err := f.create("v"); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []string{"3M", "3145728", "2M"} {
+		out, _, err := f.run(admin, "expand", "v", size)
+		if err != nil {
+			t.Fatalf("%s: %v", size, err)
+		}
+		get, _, err := f.run(admin, "get", "v")
+		if err != nil || out != get || !strings.Contains(out, `"sizeBytes": "3145728"`) {
+			t.Fatalf("%s: expand printed %s, get %s, %v", size, out, get, err)
+		}
+	}
+	calls := f.total()
+	for _, args := range [][]string{{"v"}, {"v", "4M", "more"}, {"v", "4Mi"}, {"v", "-1"}, {"v", ""}, {"v", "16777216T"}} {
+		if out, _, err := f.run(admin, append([]string{"expand"}, args...)...); err == nil || out != "" || f.total() != calls {
+			t.Fatalf("%q: %q, %v", args, out, err)
+		}
+	}
+	for want, args := range map[codes.Code][]string{
+		codes.InvalidArgument: {"expand", "../v", "4M"}, codes.NotFound: {"expand", "none", "4M"},
+	} {
+		if out, _, err := f.run(admin, args...); status.Code(err) != want || out != "" {
+			t.Fatalf("%q: %q, %v", args, out, err)
+		}
+	}
+	if _, _, err := f.run(f.as("agent-a", pki.NodeID(td, "fl-a", "agent")), "expand", "v", "4M"); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("an agent: %v", err)
+	}
+	if !strings.Contains(usage, "|expand|") {
+		t.Fatal("the usage text does not name expand")
+	}
+}
+
+// serve refuses growth unless it runs with --volume-expansion, whose usage text says what it asks for.
+func TestServeVolumeExpansion(t *testing.T) {
+	for _, x := range []struct {
+		flags []string
+		want  string
+	}{
+		{nil, "volume expansion is off: run flaminio-meta serve with --volume-expansion"},
+		{[]string{"--volume-expansion"}, "identity mode is not active"}, // the next check, on an empty store
+	} {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := lis.Addr().String()
+		lis.Close()
+		done := make(chan error, 1)
+		go func() {
+			done <- serve(append([]string{"--insecure", "--store", "memory", "--listen", addr}, x.flags...))
+		}()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err = metav1.NewMetadataServiceClient(conn).ExpandVolume(ctx, &metav1.ExpandVolumeRequest{Id: "v", SizeBytes: 1 << 20}, grpc.WaitForReady(true))
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), x.want) {
+			t.Fatalf("%v: %v", x.flags, err)
+		}
+		// It serves, so it takes the signal as a clean stop.
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, part := range []string{
+		"every data plane node", "before a metadata rollback", "data plane rollback after a growth is unsupported",
+		"off outside the lab until a pending initial copy can be placed again", "one missing node of a new chunk stops the volume",
+	} {
+		if !strings.Contains(volumeExpansionUsage, part) {
+			t.Errorf("the flag's usage text lacks %q", part)
+		}
 	}
 }
 
@@ -998,7 +1087,7 @@ func TestMoveOfAPagedVolume(t *testing.T) {
 }
 
 func TestTimeLimit(t *testing.T) {
-	for command, want := range map[string]time.Duration{"get": 30 * time.Second, "drain": 30 * time.Minute, "move": 30 * time.Minute, "stores": 30 * time.Minute} {
+	for command, want := range map[string]time.Duration{"get": 30 * time.Second, "drain": 30 * time.Minute, "move": 30 * time.Minute, "stores": 30 * time.Minute, "expand": 30 * time.Minute} {
 		if got := timeLimit(command); got != want {
 			t.Errorf("%s: %v", command, got)
 		}

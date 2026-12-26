@@ -43,6 +43,9 @@ service MetadataService {
   rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse);
   // Caller: any authenticated identity.
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
+  // Grows a volume to at least size_bytes; never shrinks. To grow, size_bytes must be a whole number
+  // of the volume's chunks: any other is INVALID_ARGUMENT. Caller: an administrator.
+  rpc ExpandVolume(ExpandVolumeRequest) returns (ExpandVolumeResponse);
   // Deletes a volume. The caller makes sure that no target serves it any more. The volume's
   // metadata is removed at once; a tombstone remains until every node that held its chunks
   // confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
@@ -518,6 +521,15 @@ message ListVolumesResponse {
   repeated string ids = 1;
 }
 
+message ExpandVolumeRequest {
+  string id = 1;
+  uint64 size_bytes = 2;
+}
+
+message ExpandVolumeResponse {
+  Volume volume = 1;
+}
+
 message DeleteVolumeRequest {
   string id = 1;
 }
@@ -949,6 +961,10 @@ message ReplicaGrantProof {
   uint64 replica_gate = 6;
   uint32 profile = 7;
   bytes legacy_incarnation = 8;
+  // The volume's committed size. A replica refuses a session of a larger one. 0: not stated.
+  uint64 size_bytes = 9;
+  // The volume's chunk size. A replica refuses a session of another one. 0: not stated.
+  uint64 chunk_bytes = 10;
 }
 
 message OpenReplicaGrantRequest {

@@ -25,6 +25,8 @@ type Options struct {
 	TrustDomain string
 	// Signs capability tokens. Nil: Attach issues none.
 	TokenKey ed25519.PrivateKey
+	// ExpandVolume grows volumes. Off, it refuses every request.
+	VolumeExpansion bool
 }
 
 type identityKey struct{}
@@ -62,7 +64,7 @@ func (s *Service) Authorize(ctx context.Context, req any, info *grpc.UnaryServer
 	var allowed bool
 	switch method {
 	case "CreateVolume", "CheckCreateVolume", "DeleteVolume", "MoveReplica", "DrainNode", "CheckDrain", "PrepareVolumeUse",
-		"UnholdVolume", "AttachMaintenance", "ForgetNode", "SetNodeState", "SetRebuildPolicy", "InitCapacity":
+		"UnholdVolume", "AttachMaintenance", "ForgetNode", "SetNodeState", "SetRebuildPolicy", "InitCapacity", "ExpandVolume":
 		allowed = admin
 	case "ReserveInitialization", "StartInitialization", "FinishInitialization":
 		r := req.(*metav1.InitializationRequest)

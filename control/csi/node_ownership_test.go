@@ -269,6 +269,14 @@ func (o *seamOps) formatHeldExt4(ctx context.Context, s *qualifiedSession, pin *
 	return o.p.do("ops.format", func() error { return o.lifecycleOps.formatHeldExt4(ctx, s, pin, expected) })
 }
 
+func (o *seamOps) heldDeviceSize(pin *devicePin, expected DeviceIdentity) (uint64, error) {
+	return seamCall(o.p, "ops.size", func() (uint64, error) { return o.lifecycleOps.heldDeviceSize(pin, expected) })
+}
+
+func (o *seamOps) growHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error {
+	return o.p.do("ops.grow", func() error { return o.lifecycleOps.growHeldExt4(ctx, s, pin, expected) })
+}
+
 func (o *seamOps) mountStage(ctx context.Context, s *qualifiedSession, stage *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
 	o.readonly = append(o.readonly, readonly)
 	return seamCall(o.p, "ops.mount", func() (mountEvidence, error) {
@@ -366,7 +374,7 @@ func (s *seamHarness) mutations(mark int) []string {
 		switch {
 		case strings.HasPrefix(name, "state."), name == "meta.attach", name == "meta.reserve", name == "meta.start",
 			name == "meta.finish", name == "dp.attach", name == "dp.attach-init", name == "dp.detach", name == "dp.attach-ro", name == "dp.detach-ro",
-			name == "ops.format", name == "ops.mount", name == "ops.bind", name == "ops.unmount", name == "ops.pin":
+			name == "ops.format", name == "ops.grow", name == "ops.mount", name == "ops.bind", name == "ops.unmount", name == "ops.pin":
 			out = append(out, e)
 		}
 	}
@@ -1935,7 +1943,7 @@ func TestNodeLifecycleOnlyFromQualifiedStartup(t *testing.T) {
 // package or the command builds a CreateVolumeRequest without an explicit create profile or
 // an AttachRequest that is not the node's operation-bound OnlyIfTarget attach; the
 // Controller reaches the metadata service only through GetVolume, CreateVolume,
-// CheckCreateVolume, DeleteVolume, PrepareVolumeUse and UnholdVolume; and no production code sends the
+// CheckCreateVolume, DeleteVolume, ExpandVolume, PrepareVolumeUse and UnholdVolume; and no production code sends the
 // daemon's name-only attach, detach or device-info line. The wire tests check the requests
 // the existing paths send; this catches a new path that bypasses them. By design it
 // matches the literal `Meta` selector (c.Meta.X) and exact counts: an alias of the client or
@@ -1946,7 +1954,7 @@ func TestNoUnprofiledCreateOrNameOnlyAttachInProduction(t *testing.T) {
 		t.Fatal(err)
 	}
 	files = append(files, "../cmd/flaminio-csi/main.go")
-	allowed := map[string]bool{"GetVolume": true, "GetVolumePastOlder": true, "UnholdVolume": true, "CreateVolume": true, "CheckCreateVolume": true, "DeleteVolume": true, "PrepareVolumeUse": true}
+	allowed := map[string]bool{"GetVolume": true, "GetVolumePastOlder": true, "UnholdVolume": true, "CreateVolume": true, "CheckCreateVolume": true, "DeleteVolume": true, "ExpandVolume": true, "PrepareVolumeUse": true}
 	fset := token.NewFileSet()
 	creates, attaches, prepares := 0, 0, 0
 	for _, name := range files {

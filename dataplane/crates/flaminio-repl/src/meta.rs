@@ -38,6 +38,18 @@ pub struct ChunkMeta {
     pub moving: Option<(NodeId, NodeId)>,
 }
 
+impl ChunkMeta {
+    /// A new chunk: every replica is in the ISR.
+    fn new(replicas: Vec<NodeId>) -> Self {
+        Self {
+            isr: replicas.iter().copied().collect(),
+            replicas,
+            isr_ver: 0,
+            moving: None,
+        }
+    }
+}
+
 /// What a volume's record says besides its target (docs/issues/17). A held volume has no mark, so
 /// a record with a target that predates the marks is held.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -250,15 +262,7 @@ impl Metadata {
         blocks_per_chunk: Block,
         placement: Vec<Vec<NodeId>>,
     ) {
-        let chunks = placement
-            .into_iter()
-            .map(|replicas| ChunkMeta {
-                isr: replicas.iter().copied().collect(),
-                replicas,
-                isr_ver: 0,
-                moving: None,
-            })
-            .collect();
+        let chunks = placement.into_iter().map(ChunkMeta::new).collect();
         self.volumes.insert(
             vol,
             VolumeMeta {
@@ -270,6 +274,16 @@ impl Metadata {
                 chunks,
             },
         );
+    }
+
+    /// Appends chunks to a volume (docs/issues/70). It changes no epoch, target or earlier chunk:
+    /// a target serves the new ones from the next attach. False if there is no such volume.
+    pub fn grow(&mut self, vol: VolumeId, placement: Vec<Vec<NodeId>>) -> bool {
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            return false;
+        };
+        v.chunks.extend(placement.into_iter().map(ChunkMeta::new));
+        true
     }
 
     pub fn volume(&self, vol: VolumeId) -> Option<&VolumeMeta> {
@@ -476,6 +490,23 @@ impl IdentityChunk {
             }),
             pending_initial: self.initial_pending.len() as u32,
             released: self.released.len(),
+        }
+    }
+
+    /// A new chunk: every replica is in the ISR, with its initial copy pending.
+    fn new(refs: Vec<ReplicaRef>, operation: OperationId) -> Self {
+        Self {
+            isr_refs: refs.clone(),
+            replica_refs: refs.clone(),
+            isr_ver: 0,
+            moving_from: None,
+            moving_to: None,
+            move_operation: [0; 16],
+            replacement: false,
+            initial_pending: refs,
+            initial_operation: operation,
+            released: Vec::new(),
+            revision: 1,
         }
     }
 
@@ -696,22 +727,13 @@ impl IdentityMetadata {
         }
         let chunks = placement
             .into_iter()
-            .map(|refs| IdentityChunk {
-                isr_refs: refs.clone(),
-                replica_refs: refs.clone(),
-                isr_ver: 0,
-                moving_from: None,
-                moving_to: None,
-                move_operation: [0; 16],
-                replacement: false,
-                initial_pending: if profile.legacy() { Vec::new() } else { refs },
-                initial_operation: if profile.legacy() {
-                    [0; 16]
-                } else {
-                    initial_operation
-                },
-                released: Vec::new(),
-                revision: 1,
+            .map(|refs| {
+                let mut c = IdentityChunk::new(refs, initial_operation);
+                if profile.legacy() {
+                    c.initial_pending.clear();
+                    c.initial_operation = [0; 16];
+                }
+                c
             })
             .collect();
         self.volumes.insert(
@@ -731,6 +753,27 @@ impl IdentityMetadata {
         );
         self.revision = self.revision.saturating_add(1);
         Ok(())
+    }
+
+    /// One growth step (docs/issues/70): appends chunks whose copies are all initial, under an
+    /// operation of their own. The gate moves, so a grant opened before it does not finish.
+    pub fn grow(
+        &mut self,
+        vol: VolumeId,
+        placement: Vec<Vec<ReplicaRef>>,
+        operation: OperationId,
+    ) -> Result<(), &'static str> {
+        if placement.iter().flatten().any(|r| self.failed(r.node)) {
+            return Err("failed");
+        }
+        let v = self.volumes.get_mut(&vol).ok_or("volume")?;
+        if v.first_epoch == 0 {
+            return Err("legacy");
+        }
+        let new = placement.into_iter();
+        v.chunks
+            .extend(new.map(|refs| IdentityChunk::new(refs, operation)));
+        self.bump_gate(vol)
     }
 
     pub fn volume(&self, vol: VolumeId) -> Option<&IdentityVolume> {
@@ -1255,6 +1298,20 @@ mod tests {
         assert_eq!(complete(&all), (Err("rows"), many));
         assert_eq!(complete(&[]), (Err("rows"), many));
         assert_eq!(complete(&all[1..]), (Ok(many - 1), 1));
+    }
+
+    #[test]
+    fn a_growth_is_refused_on_a_failed_node_and_without_a_first_epoch() {
+        let (mut m, [a, _, c]) = three_nodes();
+        let before = m.volume(1).unwrap().clone();
+        m.node_transition(2, NodeTransition::Fail).unwrap();
+        assert_eq!(m.grow(1, vec![vec![a, c]], [8; 16]), Err("failed"));
+        assert_eq!(m.volume(1), Some(&before));
+        let legacy = vec![vec![a]];
+        m.create_volume(2, 0, 1, Profile::LegacyOrdinary, legacy.clone(), [0; 16])
+            .unwrap();
+        assert_eq!(m.grow(2, legacy, [8; 16]), Err("legacy"));
+        assert_eq!(m.volume(2).unwrap().chunks.len(), 1);
     }
 
     #[test]

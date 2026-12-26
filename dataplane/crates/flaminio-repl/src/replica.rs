@@ -425,6 +425,10 @@ pub struct Bugs {
     pub identity_alias: bool,
     /// Admit client read/write/repair while initial copies are still pending.
     pub admit_pending_io: bool,
+    /// Complete initial copies of several operations in one request.
+    pub mix_initial_operations: bool,
+    /// Create a chunk that a MEMBER grant names and the store lacks.
+    pub create_missing_member: bool,
 }
 
 /// The protocol rules of a replica node.
@@ -1367,15 +1371,23 @@ impl Bootstrap {
         let Some(session) = self.session else {
             return self.refuse(id, "session");
         };
+        #[cfg(test)]
+        let recreate = self.bugs.create_missing_member;
+        #[cfg(not(test))]
+        let recreate = false;
+        let earned = |row: &SessionAssignment| matches!(row.role, Role::Member | Role::Rejoin);
         for row in &self.rows {
-            if matches!(row.role, Role::Member | Role::Rejoin) && !self.held.contains(&row.chunk) {
+            if earned(row) && !self.held.contains(&row.chunk) && !recreate {
                 return self.refuse(id, "missing_member");
             }
         }
         if let Some(row) = self
             .rows
             .iter()
-            .find(|row| row.role.creates_empty() && !self.held.contains(&row.chunk))
+            .find(|row| {
+                (row.role.creates_empty() || recreate && earned(row))
+                    && !self.held.contains(&row.chunk)
+            })
             .copied()
         {
             let action = self.action_id();
@@ -1433,21 +1445,29 @@ impl Bootstrap {
         }]
     }
 
-    /// The next batch of INITIAL rows to complete, none when all were sent.
+    /// The next batch of INITIAL rows to complete, none when all were sent. A request names one
+    /// operation, and each step that grew the volume has its own.
     fn complete_initial(
         &mut self,
         id: BootstrapId,
         session: SessionRef,
     ) -> Option<BootstrapAction> {
-        let batch: Vec<_> = self
+        let mut left = self
             .rows
             .iter()
             .filter(|row| row.role == Role::Initial)
             .skip(self.completing)
+            .peekable();
+        let operation = left.peek()?.operation;
+        #[cfg(test)]
+        let mix = self.bugs.mix_initial_operations;
+        #[cfg(not(test))]
+        let mix = false;
+        let batch: Vec<_> = left
+            .take_while(|row| row.operation == operation || mix)
             .take(MAX_INITIAL_PER_REQUEST)
             .copied()
             .collect();
-        let operation = batch.first()?.operation;
         self.completing += batch.len();
         Some(BootstrapAction::CompleteInitialReplicas {
             id,

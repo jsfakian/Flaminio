@@ -1,0 +1,62 @@
+# Raw block workload of make csi-expand (docs/issues/70): one pod with a 4 GiB Block claim, on either of two Nodes.
+# scripts/checks/csi-expand.sh fills the placeholders NODE_A and NODE_B (between double underscores below), grows the
+# claim while no pod runs, and writes and reads the device with exec. The names are those of csi-test.yaml, so that
+# the check finds both workloads in the same way.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: flaminio-test
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: data
+  namespace: flaminio-test
+spec:
+  serviceName: data
+  replicas: 1
+  selector:
+    matchLabels: {app: data}
+  template:
+    metadata:
+      labels: {app: data}
+    spec:
+      terminationGracePeriodSeconds: 5
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchFields:
+                  - {key: metadata.name, operator: In, values: [__NODE_A__]}
+              - matchFields:
+                  - {key: metadata.name, operator: In, values: [__NODE_B__]}
+      # Root, without capabilities: the device belongs to root.
+      securityContext:
+        runAsUser: 0
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: data
+          image: busybox:1.37
+          command: [sleep, "2147483647"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeDevices:
+            - {name: data, devicePath: /dev/flaminio}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOncePod]
+        volumeMode: Block
+        storageClassName: flaminio
+        resources:
+          requests: {storage: 4Gi}

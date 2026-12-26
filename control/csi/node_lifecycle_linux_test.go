@@ -35,7 +35,10 @@ type fakeKernel struct {
 	probes, formats, mountCalls, binds, unmounts, pinsOpen int
 	formatErr                                              error
 	unverified, busy, holder                               bool
-	effects                                                []string
+	// grown are the devices whose filesystem grew; sizeAfterGrow, if set, is their size then.
+	grown         []DeviceIdentity
+	sizeAfterGrow uint64
+	effects       []string
 	// blocks are the read-only ublk devices by /dev path (the fake daemon's);
 	// volumeState is every volume device's read-only flag and geometry.
 	blocks      map[string]fakeBlock
@@ -197,6 +200,19 @@ func (k *fakeKernel) formatHeldExt4(_ context.Context, _ *qualifiedSession, _ *d
 		return k.formatErr
 	}
 	k.content[id.Volume] = probeExt4
+	return nil
+}
+
+func (k *fakeKernel) heldDeviceSize(pin *devicePin, expected DeviceIdentity) (uint64, error) {
+	return HostMounter{}.heldDeviceSize(pin, expected)
+}
+
+func (k *fakeKernel) growHeldExt4(_ context.Context, _ *qualifiedSession, pin *devicePin, id DeviceIdentity) error {
+	k.effects = append(k.effects, "grow")
+	k.grown = append(k.grown, id)
+	if k.sizeAfterGrow != 0 {
+		pin.fd.(*fakeDev).state.size = k.sizeAfterGrow
+	}
 	return nil
 }
 

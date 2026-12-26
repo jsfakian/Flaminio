@@ -1368,9 +1368,21 @@ fn assignment(
 fn drive_local(
     s: &mut ReplicaService<MemDevice>,
     id: flaminio_repl::types::BootstrapId,
+    actions: Vec<flaminio_repl::replica::BootstrapAction>,
+    rows: Vec<flaminio_repl::msg::SessionAssignment>,
+    epoch: u64,
+) -> Result<(SessionRef, Frame), String> {
+    drive_sized(s, id, actions, rows, epoch, Committed::default())
+}
+
+/// [`drive_local`] with a grant that states the volume's committed geometry.
+fn drive_sized(
+    s: &mut ReplicaService<MemDevice>,
+    id: flaminio_repl::types::BootstrapId,
     mut actions: Vec<flaminio_repl::replica::BootstrapAction>,
     rows: Vec<flaminio_repl::msg::SessionAssignment>,
     epoch: u64,
+    committed: Committed,
 ) -> Result<(SessionRef, Frame), String> {
     let grant = [1u8; 32];
     let digest = [2u8; 32];
@@ -1424,6 +1436,7 @@ fn drive_local(
                         profile: hello.profile,
                         legacy_incarnation: hello.legacy_incarnation,
                     },
+                    committed,
                 ));
             }
             flaminio_repl::replica::BootstrapAction::CompleteInitialReplicas {
@@ -1907,18 +1920,18 @@ fn a_volume_with_no_chunk_here_has_no_geometry_yet() {
     assert_eq!(go(1, 3, 8, NotHeld), Ok(()));
     assert_eq!(go(2, 4, 4, NotHeld), Ok(()));
     // Of two that are under way at once, the one that creates the first chunk binds the other.
-    let (late, late_actions) = begin(&mut s, 3, 5, 8, 1).unwrap();
-    let (id, actions) = begin(&mut s, 4, 5, 4, 0).unwrap();
+    let (late, late_actions) = begin(&mut s, 3, 5, 4, 1).unwrap();
+    let (id, actions) = begin(&mut s, 4, 5, 8, 0).unwrap();
     let rows = vec![assignment(0, MoveDest, store)];
     drive_local(&mut s, id, actions, rows, 5).unwrap();
     let rows = vec![assignment(1, MoveDest, store)];
     let refused = drive_local(&mut s, late, late_actions, rows, 5);
     assert_eq!(refused.unwrap_err(), "geometry");
-    let why = begin(&mut s, 5, 6, 8, 0).unwrap_err();
-    assert!(why.contains("16777216 bytes"), "{why}");
+    let why = begin(&mut s, 5, 6, 4, 0).unwrap_err();
+    assert!(why.contains("33554432 bytes"), "{why}");
     let held: Vec<_> = s.copies(None).iter().map(|c| c.index).collect();
     assert_eq!(held, [0]);
-    assert_eq!(s.vols[&volume_uuid("pvc-1")].size, 4 * CHUNK);
+    assert_eq!(s.vols[&volume_uuid("pvc-1")].size, 8 * CHUNK);
 }
 
 /// A grant of an older target that comes after a newer one's session, on a node with no chunk of
@@ -1947,5 +1960,617 @@ fn a_late_grant_does_not_pass_a_fence_in_memory() {
         assert_eq!(s.copies(None), [], "{role:?} {dropped}: created a chunk");
         assert_eq!(s.session_current(sref), !dropped, "{role:?}");
         assert_eq!(s.core.session_identity(sref.vol).is_some(), !dropped);
+    }
+}
+
+/// A Hello of `pvc-1` for the growth tests, by the paths of production.
+#[derive(Clone, Copy)]
+struct Grown {
+    remote: bool,
+    first: u64,
+    epoch: u64,
+    session: u64,
+    /// The volume's size, in chunks.
+    count: u64,
+}
+
+fn begin_grown(
+    s: &mut ReplicaService<MemDevice>,
+    h: Grown,
+    chunks: &[u32],
+) -> Result<(BootstrapId, Vec<BootstrapAction>), String> {
+    begin_chunked(s, h, CHUNK, chunks)
+}
+
+fn begin_chunked(
+    s: &mut ReplicaService<MemDevice>,
+    h: Grown,
+    chunk_size: u64,
+    chunks: &[u32],
+) -> Result<(BootstrapId, Vec<BootstrapAction>), String> {
+    s.set_store_generation(1);
+    let id = boot_id(h.epoch * 100 + h.session);
+    let size = h.count * chunk_size;
+    let (profile, lid) = match h.first {
+        0 => (Profile::LegacyOrdinary, [4; 16]),
+        _ => (Profile::Ordinary, [0; 16]),
+    };
+    if !h.remote {
+        return s
+            .begin_local_hello(
+                id,
+                1,
+                h.epoch,
+                h.session,
+                h.first,
+                "pvc-1",
+                size,
+                chunk_size,
+                chunks,
+                h.epoch,
+                h.first,
+                lid,
+                "fl-b",
+                &[],
+            )
+            .map(|actions| (id, actions));
+    }
+    let hello = AcceptedIdentity {
+        peer_node: "fl-a".into(),
+        req: 1,
+        epoch: h.epoch,
+        session: h.session,
+        first_epoch: h.first,
+        profile,
+        mode: 0,
+        claims: flaminio_net::token::IdentityClaims {
+            volume: "pvc-1".into(),
+            epoch: h.epoch,
+            node: "fl-a".into(),
+            issued_at: 0,
+            first_epoch: h.first,
+            legacy_incarnation: lid,
+            version: if h.first == 0 { 3 } else { 2 },
+        },
+        size,
+        chunk_size,
+        chunks: chunks.to_vec(),
+        receiver_node: "fl-b".into(),
+        store: s.store_id(),
+        store_generation: 1,
+        volume: "pvc-1".into(),
+        token: vec![],
+    };
+    s.begin_remote_hello(&hello, id, 0, 1)
+        .map(|actions| (id, actions))
+}
+
+fn finish_grown(
+    s: &mut ReplicaService<MemDevice>,
+    h: Grown,
+    (id, actions): (BootstrapId, Vec<BootstrapAction>),
+    rows: &[(u32, Role)],
+) -> Result<SessionRef, String> {
+    let store = s.store_id();
+    let rows = rows.iter().map(|&(c, role)| assignment(c, role, store));
+    drive_local(s, id, actions, rows.collect(), h.epoch).map(|(session, _)| session)
+}
+
+fn open_grown(
+    s: &mut ReplicaService<MemDevice>,
+    h: Grown,
+    rows: &[(u32, Role)],
+) -> Result<SessionRef, String> {
+    let chunks: Vec<_> = rows.iter().map(|row| row.0).collect();
+    let begun = begin_grown(s, h, &chunks)?;
+    finish_grown(s, h, begun, rows)
+}
+
+/// The size of `pvc-1` that the replica knows, in chunks.
+fn known(s: &ReplicaService<MemDevice>) -> u64 {
+    s.vols[&volume_uuid("pvc-1")].size / CHUNK
+}
+
+/// `pvc-1` with 4 chunks at epoch 3, two of them here and earned.
+fn before_growth(s: &mut ReplicaService<MemDevice>, h: Grown) -> SessionRef {
+    let initial = [(0, Role::Initial), (1, Role::Initial)];
+    assert_eq!(
+        open_grown(s, h, &initial).unwrap_err(),
+        "initial_complete_reopen"
+    );
+    let h = Grown { session: 2, ..h };
+    open_grown(s, h, &[(0, Role::Member), (1, Role::Member)]).unwrap()
+}
+
+const SMALL: Grown = Grown {
+    remote: false,
+    first: 1,
+    epoch: 3,
+    session: 1,
+    count: 4,
+};
+
+/// Fills the store with another volume's chunks, but for `free` slots.
+fn fill(s: &mut ReplicaService<MemDevice>, free: u64) {
+    let slots = s.store.superblock().layout.chunk_slots;
+    let used = s.store.chunks().len() as u64;
+    for index in 0..slots - used - free {
+        let key = ChunkKey {
+            volume: volume_uuid("other"),
+            index,
+        };
+        s.store.create_chunk(key, CHUNK, slots * CHUNK, 1).unwrap();
+    }
+}
+
+#[test]
+fn a_larger_hello_raises_the_size_once_its_copies_are_durable() {
+    for remote in [false, true] {
+        let mut s = service();
+        let small = Grown { remote, ..SMALL };
+        let sess = before_growth(&mut s, small);
+        let r = s.handle(&[(sess, write(sess, 2, 1, 0, &[7], 1))]);
+        assert_eq!(r, [Reply::Send(Frame::Ok { req: 2 })]);
+
+        let large = Grown {
+            epoch: 5,
+            count: 6,
+            ..small
+        };
+        let suffix = |role| [(0, Role::Member), (1, Role::Member), (5, role)];
+        assert_eq!(
+            open_grown(&mut s, large, &suffix(Role::Initial)).unwrap_err(),
+            "initial_complete_reopen"
+        );
+        assert_eq!(known(&s), 4, "no session has this size yet");
+        let large = Grown {
+            session: 2,
+            ..large
+        };
+        let sess = open_grown(&mut s, large, &suffix(Role::Member)).unwrap();
+        assert_eq!(known(&s), 6);
+        assert_eq!(chunks_of(&s), [(0, 5), (1, 5), (5, 5)]);
+        let r = s.handle(&[
+            (sess, write(sess, 3, 5, 0, &[8], 1)),
+            (sess, read(4, 1, 0, 1)),
+        ]);
+        assert_eq!(blocks(&r[1]), [7], "the old data stays");
+
+        // The chunks recorded different sizes, and the replica still knows the larger one.
+        let mut s = restart(s);
+        assert!(s.unsupported.is_empty());
+        assert_eq!(known(&s), 6);
+        for epoch in [5, 6] {
+            let h = Grown {
+                epoch,
+                session: 3,
+                ..small
+            };
+            let why = begin_grown(&mut s, h, &[0, 1]).unwrap_err();
+            assert!(why.contains("exists here with 25165824 bytes"), "{why}");
+        }
+        let h = Grown { epoch: 4, ..small };
+        let stale = open_grown(&mut s, h, &[(0, Role::Member), (1, Role::Member)]);
+        assert_eq!(stale.unwrap_err(), "stale", "the target before the growth");
+        assert_eq!(chunks_of(&s), [(0, 5), (1, 5), (5, 5)]);
+        let h = Grown { epoch: 6, ..large };
+        let sess = open_grown(&mut s, h, &suffix(Role::Member)).unwrap();
+        let r = s.handle(&[(sess, read(5, 5, 0, 1)), (sess, read(6, 1, 0, 1))]);
+        assert_eq!((blocks(&r[0]), blocks(&r[1])), (vec![8], vec![7]));
+    }
+}
+
+#[test]
+fn a_stale_larger_hello_changes_nothing() {
+    for remote in [false, true] {
+        let mut s = service();
+        let small = Grown { remote, ..SMALL };
+        let sess = before_growth(&mut s, small);
+        let before = s.store().chunks();
+        let mutations = s.store().device().mutations();
+        let h = Grown {
+            epoch: 2,
+            count: 6,
+            ..small
+        };
+        let rows = [(0, Role::Member), (1, Role::Member), (5, Role::Initial)];
+        assert_eq!(open_grown(&mut s, h, &rows).unwrap_err(), "stale");
+        assert_eq!(known(&s), 4);
+        assert_eq!(s.store().chunks(), before);
+        assert_eq!(s.store().device().mutations(), mutations);
+        assert_eq!(s.fenced_epoch(sess), 3);
+        assert!(s.session_current(sess));
+    }
+}
+
+#[test]
+fn a_superseded_larger_hello_does_not_raise_the_size() {
+    let mut s = service();
+    before_growth(&mut s, SMALL);
+    let rows = [(0, Role::Member), (1, Role::Member)];
+    let old = Grown {
+        session: 5,
+        count: 6,
+        ..SMALL
+    };
+    let begun = begin_grown(&mut s, old, &[0, 1]).unwrap();
+    let new = Grown {
+        session: 6,
+        ..SMALL
+    };
+    let sess = open_grown(&mut s, new, &rows).unwrap();
+    let late = finish_grown(&mut s, old, begun, &rows);
+    assert_eq!(late.unwrap_err(), "superseded");
+    assert_eq!(known(&s), 4);
+    assert!(s.session_current(sess));
+}
+
+#[test]
+fn a_failed_creation_keeps_the_old_size() {
+    let large = Grown {
+        epoch: 5,
+        count: 6,
+        ..SMALL
+    };
+    let rows = |role| [(0, Role::Member), (1, Role::Member), (4, role), (5, role)];
+    // What the fence and the first new chunk write, so that the second one's creation fails.
+    let mut measure = service();
+    before_growth(&mut measure, SMALL);
+    let before = measure.store().device().mutations();
+    open_grown(&mut measure, large, &rows(Role::Initial)[..3]).unwrap_err();
+    let first = measure.store().device().mutations() - before;
+
+    let mut s = service();
+    before_growth(&mut s, SMALL);
+    s.store().device().fail_after(Some(first));
+    let failed = open_grown(&mut s, large, &rows(Role::Initial));
+    assert_eq!(failed.unwrap_err(), "create");
+    assert_eq!(known(&s), 4);
+    s.store().device().fail_after(None);
+
+    let mut s = restart(s);
+    assert_eq!(chunks_of(&s), [(0, 5), (1, 5), (4, 5)]);
+    let old = Grown { epoch: 4, ..SMALL };
+    let stale = open_grown(&mut s, old, &[(0, Role::Member), (1, Role::Member)]);
+    assert_eq!(stale.unwrap_err(), "stale");
+    let again = Grown {
+        session: 2,
+        ..large
+    };
+    assert_eq!(
+        open_grown(&mut s, again, &rows(Role::Initial)).unwrap_err(),
+        "initial_complete_reopen"
+    );
+    let again = Grown {
+        session: 3,
+        ..large
+    };
+    open_grown(&mut s, again, &rows(Role::Member)).unwrap();
+    assert_eq!(known(&s), 6);
+    assert_eq!(chunks_of(&s), [(0, 5), (1, 5), (4, 5), (5, 5)]);
+}
+
+#[test]
+fn recovery_takes_the_largest_size_and_refuses_damaged_ones() {
+    let open = |chunks: &[(u64, u64, u64)]| {
+        let mut store = store_on(formatted());
+        for &(index, chunk_size, size) in chunks {
+            let key = ChunkKey {
+                volume: volume_uuid("pvc-1"),
+                index,
+            };
+            store.create_chunk(key, chunk_size, size, 3).unwrap();
+        }
+        ReplicaService::new(store)
+    };
+    let small = (0, CHUNK, 4 * CHUNK);
+    let large = (5, CHUNK, 6 * CHUNK);
+    for chunks in [[small, large], [large, small]] {
+        let s = open(&chunks);
+        assert!(s.unsupported.is_empty());
+        assert_eq!(known(&s), 6);
+        assert_eq!(s.vols[&volume_uuid("pvc-1")].chunks, BTreeSet::from([0, 5]));
+    }
+    let whole = "volume size must be a positive whole number of chunks";
+    for (bad, why) in [
+        // Inside the largest size, but not inside its own.
+        ((4, CHUNK, 4 * CHUNK), "chunk index outside stored volume"),
+        ((6, CHUNK, 6 * CHUNK), "chunk index outside stored volume"),
+        (
+            (1 << 32, CHUNK, 6 * CHUNK),
+            "chunk index outside stored volume",
+        ),
+        (
+            (1, 2 * CHUNK, 6 * CHUNK),
+            "inconsistent stored volume geometry",
+        ),
+        ((1, CHUNK, 0), whole),
+        ((1, CHUNK, CHUNK + 4096), whole),
+        (
+            (1, CHUNK, 65_537 * CHUNK),
+            "volume exceeds the 65,536 chunk limit",
+        ),
+    ] {
+        for chunks in [[large, bad], [bad, large]] {
+            let mut s = open(&chunks);
+            let before = s.store().chunks();
+            assert_eq!(
+                s.unsupported.get(&volume_uuid("pvc-1")),
+                Some(&why),
+                "{bad:?}"
+            );
+            let h = Grown {
+                epoch: 5,
+                count: 6,
+                ..SMALL
+            };
+            assert!(begin_grown(&mut s, h, &[0]).is_err(), "{bad:?}");
+            assert_eq!(s.store().chunks(), before);
+        }
+    }
+}
+
+#[test]
+fn a_full_replica_refuses_before_its_fence_moves() {
+    let rows = |role| [(0, Role::Member), (1, Role::Member), (4, role), (5, role)];
+    for remote in [false, true] {
+        // Room for one of the two new chunks: in the store's slots, then in the volume's budget.
+        for budget in [UNCERTAINTY_BUDGET, 3] {
+            let mut s = ReplicaService::with_budget(store_on(formatted()), budget);
+            let small = Grown { remote, ..SMALL };
+            let sess = before_growth(&mut s, small);
+            if budget == UNCERTAINTY_BUDGET {
+                fill(&mut s, 1);
+            }
+            let before = s.store().chunks();
+            let mutations = s.store().device().mutations();
+            let large = Grown {
+                epoch: 5,
+                count: 6,
+                ..small
+            };
+            for (session, role) in [Role::Initial, Role::MoveDest, Role::ReplacementDest]
+                .into_iter()
+                .enumerate()
+            {
+                let h = Grown {
+                    session: session as u64 + 1,
+                    ..large
+                };
+                let refused = open_grown(&mut s, h, &rows(role));
+                assert_eq!(refused.unwrap_err(), "slots", "{role:?}");
+            }
+            assert_eq!(s.store().chunks(), before, "no chunk or fence changed");
+            assert_eq!(s.store().device().mutations(), mutations);
+            assert_eq!(known(&s), 4);
+            assert_eq!(s.fenced_epoch(sess), 3);
+            assert!(s.session_current(sess), "the older session still serves");
+
+            // What fits is taken: one new chunk uses the last slot, then none is needed.
+            let h = Grown {
+                session: 4,
+                ..large
+            };
+            assert_eq!(
+                open_grown(&mut s, h, &rows(Role::Initial)[..3]).unwrap_err(),
+                "initial_complete_reopen"
+            );
+            // Its completion was lost: the copy is held, and the same grant needs no more room.
+            let h = Grown {
+                session: 5,
+                ..large
+            };
+            assert_eq!(
+                open_grown(&mut s, h, &rows(Role::Initial)[..3]).unwrap_err(),
+                "initial_complete_reopen"
+            );
+            let h = Grown {
+                session: 6,
+                ..large
+            };
+            open_grown(&mut s, h, &rows(Role::Member)[..3]).unwrap();
+            assert_eq!(known(&s), 6);
+        }
+
+        // A volume without a first epoch has no cleanup: its fence comes first.
+        let mut s = ReplicaService::new(store_with_chunks(&[("pvc-1", &[0, 1])], 3));
+        fill(&mut s, 1);
+        let before = s.store().chunks();
+        let mutations = s.store().device().mutations();
+        let legacy = Grown {
+            remote,
+            first: 0,
+            epoch: 5,
+            session: 1,
+            count: 6,
+        };
+        let refused = open_grown(&mut s, legacy, &rows(Role::MoveDest));
+        assert_eq!(refused.unwrap_err(), "slots");
+        assert_eq!(s.store().chunks(), before);
+        assert_eq!(s.store().device().mutations(), mutations);
+        assert_eq!(s.core.fenced(s.vols[&volume_uuid("pvc-1")].id), 3);
+        let legacy = Grown {
+            session: 2,
+            ..legacy
+        };
+        open_grown(&mut s, legacy, &rows(Role::MoveDest)[..3]).unwrap();
+    }
+}
+
+/// An attempt that a newer target fenced off is refused for that, whatever room there is: the
+/// engine treats `slots` as a member that is merely missing. So is one of a false size.
+#[test]
+fn a_fenced_off_hello_is_not_refused_for_slots_or_size() {
+    let mut s = service();
+    before_growth(&mut s, SMALL);
+    fill(&mut s, 0);
+    let old = Grown {
+        epoch: 4,
+        count: 6,
+        ..SMALL
+    };
+    let begun = begin_grown(&mut s, old, &[0, 1, 5]).unwrap();
+    let members = [(0, Role::Member), (1, Role::Member)];
+    open_grown(&mut s, Grown { epoch: 5, ..old }, &members).unwrap();
+    let rows = [(0, Role::Member), (1, Role::Member), (5, Role::Initial)];
+    let store = s.store_id();
+    let rows = rows.map(|(c, role)| assignment(c, role, store)).to_vec();
+    let stated = Committed {
+        size: 5 * CHUNK,
+        chunk_size: CHUNK,
+    };
+    let late = drive_sized(&mut s, begun.0, begun.1, rows, old.epoch, stated);
+    assert_eq!(late.unwrap_err(), "fence");
+}
+
+#[test]
+fn an_earlier_volumes_copies_count_as_free_slots() {
+    let initial = [(0, Role::Initial), (1, Role::Initial), (2, Role::Initial)];
+    for remote in [false, true] {
+        let mut s = service();
+        let small = Grown { remote, ..SMALL };
+        before_growth(&mut s, small);
+        fill(&mut s, 0);
+        let before = s.store().chunks();
+        let mutations = s.store().device().mutations();
+        let new = Grown {
+            first: 20,
+            epoch: 21,
+            ..small
+        };
+        // The cleanup would free two slots: three chunks do not fit, and it does not run.
+        let refused = open_grown(&mut s, new, &initial);
+        assert_eq!(refused.unwrap_err(), "slots");
+        assert_eq!(s.store().chunks(), before);
+        assert_eq!(s.store().device().mutations(), mutations);
+
+        let new = Grown { session: 2, ..new };
+        assert_eq!(
+            open_grown(&mut s, new, &initial[..2]).unwrap_err(),
+            "initial_complete_reopen"
+        );
+        assert_eq!(s.volume_fence("pvc-1"), 21);
+        assert_eq!(s.store().chunks().len(), before.len());
+    }
+}
+
+/// A target's word is not enough for a size: a false one would refuse every honest target after it,
+/// and a chunk created by its session would keep it over a restart.
+#[test]
+fn a_size_beyond_the_committed_one_is_refused_before_anything_changes() {
+    let committed = |s: &mut ReplicaService<MemDevice>, h: Grown, rows: &[(u32, Role)], size| {
+        let chunks: Vec<_> = rows.iter().map(|row| row.0).collect();
+        let (id, actions) = begin_grown(s, h, &chunks)?;
+        let store = s.store_id();
+        let rows = rows.iter().map(|&(c, role)| assignment(c, role, store));
+        let stated = Committed {
+            size: size * CHUNK,
+            chunk_size: CHUNK,
+        };
+        drive_sized(s, id, actions, rows.collect(), h.epoch, stated).map(|(sess, _)| sess)
+    };
+    let members = [(0, Role::Member), (1, Role::Member)];
+    for remote in [false, true] {
+        for created in [
+            None,
+            Some(Role::Initial),
+            Some(Role::MoveDest),
+            Some(Role::ReplacementDest),
+        ] {
+            let mut s = service();
+            let small = Grown { remote, ..SMALL };
+            let sess = before_growth(&mut s, small);
+            let before = s.store().chunks();
+            let mutations = s.store().device().mutations();
+            let mut rows = members.to_vec();
+            rows.extend(created.map(|role| (2, role)));
+            for (session, count) in [(1, 5), (2, 65_536)] {
+                let lie = Grown {
+                    epoch: 4,
+                    session,
+                    count,
+                    ..small
+                };
+                let refused = committed(&mut s, lie, &rows, 4);
+                assert_eq!(refused.unwrap_err(), "size", "{created:?} {count}");
+            }
+            // One of a later volume of the name does not run the cleanup either.
+            let lie = Grown {
+                first: 20,
+                epoch: 21,
+                count: 5,
+                ..small
+            };
+            let refused = committed(&mut s, lie, &[(0, Role::Initial)], 4);
+            assert_eq!(refused.unwrap_err(), "size");
+            assert_eq!(s.store().chunks(), before);
+            assert_eq!(s.store().device().mutations(), mutations);
+            assert_eq!(known(&s), 4);
+            assert_eq!(s.fenced_epoch(sess), 3);
+            assert!(s.session_current(sess));
+
+            // Honest targets: before a growth, one attached before it, and at the exact size.
+            let honest = Grown { epoch: 5, ..small };
+            committed(&mut s, honest, &members, 4).unwrap();
+            let mut s = restart(s);
+            assert_eq!(known(&s), 4);
+            let older = Grown { epoch: 6, ..small };
+            committed(&mut s, older, &members, 6).unwrap();
+            let large = Grown {
+                epoch: 7,
+                count: 6,
+                ..small
+            };
+            committed(&mut s, large, &members, 6).unwrap();
+            assert_eq!(known(&s), 6);
+            // A metadata service from before the growth states no size.
+            let large = Grown { epoch: 8, ..large };
+            committed(&mut s, large, &members, 0).unwrap();
+        }
+    }
+}
+
+/// The volume's first chunk here gives it its geometry: that one is checked too.
+#[test]
+fn a_false_geometry_does_not_create_the_first_chunk() {
+    let lies = [(65_536, CHUNK), (2, 2 * CHUNK), (8, CHUNK / 2)];
+    for (remote, role, (count, chunk_size)) in [false, true].into_iter().flat_map(|remote| {
+        [Role::Initial, Role::MoveDest]
+            .into_iter()
+            .flat_map(move |role| lies.map(|lie| (remote, role, lie)))
+    }) {
+        let mut s = service();
+        let mutations = s.store().device().mutations();
+        let lie = Grown {
+            remote,
+            count,
+            ..SMALL
+        };
+        let rows = vec![assignment(0, role, s.store_id())];
+        let (id, actions) = begin_chunked(&mut s, lie, chunk_size, &[0]).unwrap();
+        let stated = Committed {
+            size: 4 * CHUNK,
+            chunk_size: CHUNK,
+        };
+        let refused = drive_sized(&mut s, id, actions, rows, 3, stated);
+        assert_eq!(
+            refused.unwrap_err(),
+            "size",
+            "{role:?} {count} {chunk_size}"
+        );
+        assert!(s.store().chunks().is_empty());
+        assert_eq!(s.store().device().mutations(), mutations);
+        let vol = &s.vols[&volume_uuid("pvc-1")];
+        assert!(vol.chunks.is_empty());
+        assert_eq!(s.core.fenced(vol.id), 0);
+        before_growth(
+            &mut s,
+            Grown {
+                remote,
+                epoch: 4,
+                ..SMALL
+            },
+        );
+        assert_eq!(known(&s), 4);
     }
 }

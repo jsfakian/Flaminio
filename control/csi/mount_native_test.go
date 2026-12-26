@@ -141,6 +141,7 @@ func TestToolArgumentsUseInheritedDescriptorsAfterDoubleDash(t *testing.T) {
 	}{
 		{blkidArgs(), []string{"-p", "-o", "export", "--", "/proc/self/fd/3"}, 1},
 		{mkfsArgs(), []string{"-q", "-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard", "--", "/proc/self/fd/3"}, 1},
+		{resizeArgs(), []string{"--", "/proc/self/fd/3"}, 1},
 		{mountArgs("ro,nodev,nosuid"), []string{"--no-canonicalize", "--internal-only", "--no-mtab", "-t", "ext4", "-o", "ro,nodev,nosuid", "--", "/proc/self/fd/3", "/proc/self/fd/4"}, 2},
 	} {
 		if !slices.Equal(c.got, c.want) {
@@ -167,6 +168,7 @@ func TestToolEnvironmentIsExactPerTool(t *testing.T) {
 	for tool, want := range map[string][]string{
 		toolBlkid:    base,
 		toolMkfsExt4: base,
+		toolResize:   base,
 		toolMount:    append(slices.Clone(base), "LIBMOUNT_FORCE_MOUNT2=always"),
 	} {
 		if got := toolEnv(tool); !slices.Equal(got, want) {
@@ -622,4 +624,32 @@ func TestNativeAccessMatrixAgreesWithAnIndependentKernelModel(t *testing.T) {
 	if checked == 0 {
 		t.Fatal("matrix accepted nothing")
 	}
+}
+
+// The device's size comes from the held descriptor, and only while that is the expected
+// device; a device without a size has no answer.
+func TestHeldDeviceSizeReadsTheVerifiedDescriptor(t *testing.T) {
+	expected := fixtureIdentity("v")
+	pinOf := func(fs *fixtureDeviceFS, size uint64) *devicePin {
+		return &devicePin{path: expected.Device, rdev: expected.Rdev, fd: sizedDevice{&fixtureOpenDevice{fs: fs}, size}}
+	}
+	if size, err := (HostMounter{}).heldDeviceSize(pinOf(newFixtureDeviceFS(), 7<<20), expected); err != nil || size != 7<<20 {
+		t.Fatalf("size %d %v", size, err)
+	}
+	other := newFixtureDeviceFS()
+	other.seq++
+	for name, pin := range map[string]*devicePin{"nil": nil, "another lifetime": pinOf(other, 7<<20), "no size": pinOf(newFixtureDeviceFS(), 0)} {
+		if size, err := (HostMounter{}).heldDeviceSize(pin, expected); err == nil || size != 0 {
+			t.Fatalf("%s: size %d %v", name, size, err)
+		}
+	}
+}
+
+type sizedDevice struct {
+	*fixtureOpenDevice
+	size uint64
+}
+
+func (d sizedDevice) blockState() (blockState, error) {
+	return blockState{size: d.size, logicalBlockSize: 4096}, nil
 }

@@ -298,3 +298,163 @@ The user decided on 2026-11-13: "For all open questions go with the recommendati
   Accepted under this instruction (the plan's current text).
 - **The other changes made after approval** (rounds 2 to 9, listed under Changed after approval):
   accepted as the plan now states them. Accepted under this instruction (the plan's current text).
+
+## Settled before implementation (2026-12-26)
+
+The code moved since the design's last review (#13, #15, #17, #18, #45, #46, #47, #72, #77, #78, #79, #80, #83, #90). These points win over
+the design where they differ. Where a rule of the spec cannot hold as written, it is under "For the user" below, not here. The code was read, not run.
+Kubelet v1.35.0, external-resizer v2.3.1 and e2fsprogs v1.47.2 were read at their upstream tags.
+
+**Metadata**
+
+1. **References by name.** The design's line numbers are old. Volumes are created by `createIdentityAttempt`, not by `NewVolume`.
+2. **Suffix chunks are identity chunks** (#90). `PlaceRefs` gives exact stores and `NewIdentityChunk(refs, operation)` builds the record: every
+   replica in the ISR and in `initial_pending_refs`, version 0. Each step draws one new operation id (`newOperationID`). With the plain form
+   that the design names, a replica would get no INITIAL grant and never create the chunk.
+3. **The step's compares and writes.** It compares `volumes/<id>`, `placement-gate`, `replica-gate/<id>`, `identity-mode` and each used node's
+   ledger. It writes the k chunks, the header (`EncodeIdentityHeader`), the bumped replica gate (`bumpGateOp`) and the ledgers. "Two compares
+   suffice" is no longer true: a grant that is being read must not finish over a header that changed. `requireActive` runs first: before
+   activation, growth is `FailedPrecondition`.
+4. **The bounds of a step.** 1 + k + 1 + D writes, at most 120 (`kv.MaxTxnOps`), so 64 chunks fit with up to 54 nodes. k shrinks to the longest
+   prefix of the placement that fits, also in bytes: `kv.CheckTxnBudget` with `kv.IdentityTxnMaxBytes`.
+5. **Admission is `domain.AdmitIdentity`,** #90's bound for "new create/growth geometry", which is tighter than #80's: 2955 chunks at RF 1, 2364
+   at RF 2, 1970 at RF 3. With 256 MiB chunks and RF 2 a volume grows to 591 GiB at most. The docs say so. `ControllerExpandVolume` checks
+   it too, or a size between the two bounds would come back as `InvalidArgument` where S1 wants `OutOfRange`.
+6. **Volumes read by pages never grow.** `PagedLegacy` is set exactly where `AdmitIdentity` fails, so any larger size fails it too. No page code
+   changes.
+7. **One placement for creates and growth.** The candidates, the room and the refusals of `planIdentityPlacement` move into a function that both
+   call, with the count of chunks, the preferred node (`h.Target`) and the load as arguments. It leaves out failed nodes (#45), those whose
+   state cannot be read, and those without a report or ledger (#72), and it names them. The load is read once per call, as the design says.
+8. **The charge** is `chargeCreation` without the claim: the step publishes its chunks itself, so no `capacity-claims` record is written. The
+   soft watermark (80%) and the check of the room again before the commit stay. The refusal is `ResourceExhausted` with the text of a create.
+9. **`CreateSpec` in the header keeps the size of the creation.** A step changes `SizeBytes` alone. A repeated CSI `CreateVolume` then goes
+   through `CheckCreateVolume` with its range: a grown size beyond its limit is `AlreadyExists`, as for any other volume of that name.
+10. **Beside other work.** Attach, ISR changes, moves, replacements, holds and the use states compare the header or the replica gate, so one of
+    the two reads again. A grant that a step crosses ends with `GRANT_CHANGED`, and its Hello is repeated, 4 times at once and then after
+    the reconnect delay. Deletion reads the chunk count from the header it marked, so it names each suffix copy; it releases their charge.
+11. **Suffix chunks do not move before their first attach.** The service refuses ISR changes, moves and replacements of a chunk with pending
+    initial copies. A drain or a rebuild of a node that holds such a copy waits for that attach, as it does for a volume that was never
+    attached. A maintenance target (#17) that starts for another chunk earns them too.
+12. **#73 has not landed.** Not built: `no-role`, `wrong-kind`, `unassigned`, the `inactiveRules` race, the quota charge, its compares, the role row
+    and `TestExpandChargesQuota`. #73 is the second lander and adds them. Until then S2's and S4's sentences on tenancy have no code.
+
+**Data plane**
+
+13. **Completing initial copies.** `Bootstrap::complete_initial` sends up to 32 rows under the first row's operation, and the service takes one
+    operation per request. A volume grown before its first attach, or twice between two attaches, has rows of several operations: the
+    request is refused each time, and the volume never serves. A batch takes consecutive rows of one operation only. This gets a simulator
+    check and an injected bug (`mix_initial_operations`).
+14. **The refresh.** Today `valid_refresh` refuses a grown view without a word: no panic, but the target adopts no move and no ISR from it any
+    more. It must take a same-epoch view that is larger by whole chunks, with the count that its size gives. The engine then merges only the
+    attached chunks: past them the non-identity path indexes out of bounds, and names of suffix nodes would enter the node table. So
+    the engine does not hand the whole reply to the core, as the design has it. `apply_view` still takes only its own chunks.
+15. **A replica's known size.** `other_geometry` runs before the core sees the epoch. It gets the epoch, and refuses another chunk size, or a
+    smaller size at an epoch not below the fence. A Hello below the fence goes on to `Bootstrap`, which answers `Stale`. The size rises in
+    `drive_store`'s `FencedIdentity` arm, after the check for a newer session: there the copies are durable.
+16. **Recovery.** `with_budget` marks a volume unsupported for good when two chunks recorded different sizes. It must take the largest, and check
+    chunk indexes against that. Without this, a grown volume does not survive a restart of its node.
+17. **No slot check exists in the real path.** `preflight_chunks` is called only by the tests' `hello()`. In production the fence is durable
+    before the creation fails, which S6 forbids. The check goes into `grant_finished`, before `Bootstrap` cleans or fences: the rows whose role
+    creates a chunk and that are not held, against the free slots and `can_add_chunk`'s budget. Slots of an earlier volume's copies, which
+    the cleanup would free, count as free. The refusal's reason is `slots`.
+18. **The target's own node is full.** `Attached` waits for the local session (`pending_attached`). A local refusal for slots would keep it back
+    until the attach times out, where S6 says that the attach succeeds. `fail_hello` publishes it on that one reason. The target then runs
+    without a local session, as one on a node without replicas does.
+19. **Scrub, latency, maintenance, the device.** None of them compares a volume's chunk count with the attached one: no change. `Maintainer`
+    looks for moves in the whole record, and a suffix chunk has none before it is earned. The read-only device of a raw block publication
+    (ADR 0022) takes the attached size, like the volume's own.
+20. **The simulator.** `Config::random` draws nothing new: named seeds stay valid. Growth gets its own constructor, `Config::growth(seed)`, as
+    `Config::maintenance` has. `drop_grown_view` stays as designed. The operations of point 13 are checked in `sim/identity.rs`, which runs
+    `Bootstrap`; `sim/mod.rs` does not.
+
+**CSI**
+
+21. **`Mounter` is gone.** `NodeExpandVolume` goes through #79's `nodeLifecycle`, under `Node.mu`, in the order of `publishOwned`: `begin`, `admit`,
+    the stage's record, `liveDevice`, then `readyMount` for a filesystem. The size comes from the pin's `blockState`. `resize2fs` is a new
+    fixed tool, `/usr/sbin/resize2fs`, beside `blkid`, `mkfs.ext4` and `mount`. The names are in [units](units.md).
+22. **The operand must be `/proc/self/fd/3`.** The stage was mounted from that name, so each ext4 stage has it as its source in
+    `/proc/mounts`. `resize2fs` compares names, then checks that the mount is on the operand's device: it passes over the other volumes'
+    stages. With the device on another descriptor it would find no mount. The root test mounts two stages and grows one.
+23. **`volume_path` of a block volume is no kubelet template.** Kubelet sends the device path there, and the stage in `staging_target_path`. With a
+    staging path, the stage's record decides and `volume_path` is only required to be set. Without one, `volume_path` must be a recorded path.
+24. **The capability** is compared with the stage's record as normalized. Kubelet builds both from the same fields of the PV, so they match.
+25. **A refused node expansion does not block the pod.** On `FailedPrecondition` kubelet mounts the volume and does not try again on that node
+    until the volume is mounted anew. This suits "device too small".
+26. **The resizer.** `registry.k8s.io/sig-storage/csi-resizer:v2.3.1`, with the attacher's arguments. Its `--timeout` also bounds
+    `ControllerExpandVolume`. RBAC beyond the design's: `pods` get, and `volumeattributesclasses` get, list, watch, as upstream's own file has.
+27. **While the flag is off** the resizer takes the refusal (`FailedPrecondition`) for "in use": it does not ask again while a pod uses the claim. After
+    the flag is turned on, the claim grows once its pod has stopped. The docs say so.
+
+**Lab**
+
+28. **#75 has not landed, so #70 brings the flag mechanism** of its design ("Lab flags of the metadata service"): `/etc/flaminio/meta-flags`, `meta.sh
+    flags`, `lab.sh meta flags`, `make meta-flags`, `META_WAIT`, with `VOLUME_EXPANSION` only. `QOS` is left to #75.
+29. **The check is a script of its own,** `scripts/checks/csi-expand.sh`, with fakes in `scripts/tools/csi-expand-test.sh`, as the later checks are. It
+    takes `CSI_TEST_NODES`: the lab's VMs cannot attach a volume (#83), so it needs the physical nodes.
+30. **`make csi-failover` refuses to run** (#82), so the check cannot end with it. It moves the pod to the other node instead, by a cordon and a
+    deletion, as `csi-test` does. A power failure of a node with a grown volume stays untested in the lab, and is owed with #82 or #49.
+31. **Owed runs, none authorized:** `make csi-mount-test` (root; `resize2fs` on real mounts), `make meta-flags` and `make csi-expand`. Nothing here shows
+    that the image has `/usr/sbin/resize2fs`, or that the resizer's image can be pulled.
+
+**The ADR** is 0025: 0024 is taken. [The proposal](adr-proposal.md) must change first:
+- a step also compares the replica gate and the identity mode, and charges the ledger of ADR 0023;
+- suffix chunks are initial copies (#90), and serve once every one of them is earned. "Refuses the session, like any failed replica" is wrong
+  for them;
+- the ceiling is #90's, and paged volumes do not grow;
+- the quota is #73's to add, and the notes on review rounds go;
+- the answers to the two questions below.
+
+### For the user
+
+**1. Volumes without a recorded first epoch cannot grow "the same way" (S2).** These are the volumes enrolled from before #90. The service, the
+replica and the model all refuse to create an initial copy for them (`legacy chunks are already earned`, `legacy_initial`). There is a
+reason: a replica cannot tell a copy left by an earlier volume of that name from one of its own, so it could adopt old data in a new chunk.
+- **A. Refuse them for now:** `FailedPrecondition`, `volume V has no recorded first epoch: it cannot grow yet`. Small and safe. S2's sentence and
+  `TestExpandLegacy` become a refusal.
+- **B. Allow it,** with the operation of each creation recorded on disk, so that a replica knows its own copy. That changes the format and
+  the protocol, and needs an ADR.
+
+Recommendation: A, with B as its own issue. Such volumes can be copied to a new one meanwhile.
+
+**2. One missing replica stops the new chunks, and can stop the volume (S6).** S6 lets a suffix chunk serve as soon as one of its replicas accepts
+the session, and applies the member-failure rules to the rest. Since #90 a chunk serves only once **every** initial copy is earned, and until
+then its ISR cannot change and its copies cannot move. So if one node of a suffix chunk is down, or out of slots, at the attach after a growth,
+that chunk's I/O waits until the node is back. If the node is gone for good, it waits for ever, and the rebuild (#45) cannot help.
+- **The old data is affected too.** NodeStage's `blkid -p` reads the end of the device, which is in the last suffix chunk. An ext4 volume then does
+  not stage at all, and holds the node plugin's lock. No write is lost, but none can be read. A shrink does not exist.
+- **The window is long:** from the growth to the next attach, which may be months for an offline growth.
+- **This is wider than the node-wide wait accepted on 2026-11-13,** which needed every replica of a chunk to refuse.
+- **A. Accept it,** and document it. A volume that was created and never attached has the same limit today, but holds no data yet.
+- **B. Let a pending initial copy be placed again** on another node. No client write is served while a copy is pending, so the chunk is
+  empty and nothing can be lost. It is a new transition in `meta/domain` and `flaminio-repl`, with a simulator check and an injected bug, and
+  the drain and the rebuild would use it.
+
+Recommendation: B as its own issue, since it also mends new volumes. Build #70 now under #90's rule, and keep `--volume-expansion` off outside the
+lab until B has landed. The docs of #70 state the wait as it is.
+
+**Answers (2026-12-26).** Taken under the user's standing instruction to go with the recommendations for open questions; the user has not reviewed these
+two texts themselves, and is told of both.
+1. **A:** growth of a volume without a recorded first epoch is refused. B is a follow-up.
+2. **#90's rule holds,** and `--volume-expansion` stays off outside the lab until a pending initial copy can be placed again (B, a follow-up that must
+   land first). The flag's usage text, the ADR and the docs say so.
+
+**After review round 1** (they win over the points above):
+
+32. **The grant states the volume's committed size** (DS1-1). Point 15 let a replica take any larger size that a target sent, and nothing checked it: a
+    faulty target could claim a false size, and every honest target after it would then be refused, after a restart too. `ReplicaGrantProof` gets
+    `size_bytes`, from the header that the grant's finish compares. `grant_finished` refuses a Hello with a larger size (reason `size`), before any
+    cleanup, fence or creation. The proof states `chunk_bytes` too, which must be the Hello's: on a node without a chunk of the volume a false one did
+    the same harm, before #70 already. A smaller, older attached size stays legal, as in point 15. Zero comes from an older metadata service and is
+    not checked: a metadata rollback after a growth stays possible with the flag removed.
+33. **A recovered chunk lies inside its own recorded size** (DS1-2), besides the largest one of point 16.
+34. **One call grows one volume** (GS1-1). `ExpandVolume` keeps the first epoch of its first read, and answers `Aborted` if a later read finds another:
+    the volume was deleted and created again. The gap between the CSI controller's read and its call stays: CSI's volume names are not reused.
+35. **A growth that finds no nodes is `ResourceExhausted`** (G1-3), like one without room, with the same text as before. As `FailedPrecondition` the
+    resizer would take it for "in use" (point 27) and not ask again while a pod uses the claim, even once the nodes are back. The flag, the identity mode,
+    a missing first epoch and a missing gate stay `FailedPrecondition`. Creations answer as before.
+36. **Point 9 holds in the CSI controller too** (G1-2): a repeated `CreateVolume` whose volume has grown above the request's limit is `AlreadyExists`.
+37. **Points 15 to 17 have no simulator check** (D1-5), and stay in `flaminio-node`. They only refuse: a replica that takes no part is an unreachable
+    one, which the simulator has. What safety needs of them, that nothing is created or fenced without its grant and that a new copy waits for all
+    initial ones, is in `flaminio-repl` and checked there. The tests of `flaminio-node` hold the rest, each shown by a mutation. The same holds for the refusal of point 32.
+    That a target serves no chunk added after its attach has no injected bug either: it makes its list of chunks once, at the attach, and every
+    session names chunks of that list only, so serving another would be new code, not a rule left out. A unit test and the engine's growth tests hold it.

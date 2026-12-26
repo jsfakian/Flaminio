@@ -12,6 +12,9 @@ func (HostMounter) probeHeldDevice(context.Context, *qualifiedSession, *devicePi
 func (HostMounter) formatHeldExt4(context.Context, *qualifiedSession, *devicePin, DeviceIdentity) error {
 	return errLinuxPaths
 }
+func (HostMounter) growHeldExt4(context.Context, *qualifiedSession, *devicePin, DeviceIdentity) error {
+	return errLinuxPaths
+}
 func (HostMounter) mountStage(context.Context, *qualifiedSession, *pinnedPath, *devicePin, DeviceIdentity, ownerCapability, bool) (mountEvidence, error) {
 	return mountEvidence{}, errLinuxPaths
 }

@@ -22,19 +22,20 @@
 # 2. As root, in a private mount namespace (its internal entry point refuses to run in PID
 #    1's): unpacks the image onto its own tmpfs, binds /dev, binds /sys read-only, mounts
 #    /proc, and chroots there, so every tool the plugin runs is the image's own
-#    /usr/sbin/blkid, /usr/sbin/mkfs.ext4 and /usr/bin/mount (79-U5c-2). /dev and /proc in
-#    the chroot are the host's: its loop devices (losetup, /dev/loop-control) and its
-#    processes, with a writable /proc/sys. The tests need them for loop devices and mount
-#    operations; none touches a host device node other than the loops it attaches, nor a
-#    sysctl (79-U7b-13). There it
+#    /usr/sbin/blkid, /usr/sbin/mkfs.ext4, /usr/sbin/resize2fs and /usr/bin/mount (79-U5c-2).
+#    /dev and /proc in the chroot are the host's: its loop devices (losetup,
+#    /dev/loop-control) and its processes, with a writable /proc/sys. The tests need them for
+#    loop devices and mount operations; none touches a host device node other than the loops
+#    it attaches, nor a sysctl (79-U7b-13). There it
 #    - logs the image digest, the kernel and the tools' versions;
 #    - mounts a tmpfs through an inherited fd 4 with LIBMOUNT_FORCE_MOUNT2=always, the
 #      operands the plugin passes, and checks that it lands on the directory fd 4 names;
 #    - runs the root-gated control/csi tests (FLAMINIO_CSI_ROOT_LOOP_TEST=1,
 #      FLAMINIO_CSI_PATH_ROOT_TEST=1) on disposable ext4 and raw loops: probe and mkfs through
-#      inherited descriptors, stage and publish, writable and readonly writes, raw-block writes,
-#      busy, stacked and child mounts refused, injected tool failures, and native umount2
-#      unpublish/unstage after the mount-root descriptors close. With
+#      inherited descriptors, growth of one of two mounted ext4 stages, stage and publish,
+#      writable and readonly writes, raw-block writes, busy, stacked and child mounts refused,
+#      injected tool failures, and native umount2 unpublish/unstage after the mount-root
+#      descriptors close. With
 #      FLAMINIO_CSI_ROOT_UBLK_TEST naming the image's copy of flaminio-io, the readonly
 #      raw-block tests start it on an owned loop (a physical host's clock contract, its own
 #      control socket, /run records in the private tmpfs) against an in-process metadata
@@ -51,6 +52,7 @@ set -euo pipefail
 REQUIRED_TESTS=(
     TestRootNativeMountLifecycleOnLoops
     TestRootNativeMountRefusalsAndInjectedFailuresOnLoops
+    TestRootGrowsMountedExt4OnLoops
     TestRootSnapshotFindsLoopBlockBindAndRefusesDiskseqMismatch
     TestHostMounterRootLoopIdentityComparisons
     TestRootPathsCreatePinAndOriginalWitness
@@ -63,7 +65,7 @@ REQUIRED_TESTS=(
 )
 RUN='^(TestRoot|TestHostMounterRoot)'
 # The plugin's fixed tool paths in the image (79-U5c-2).
-TOOLS=(/usr/sbin/blkid /usr/sbin/mkfs.ext4 /usr/bin/mount)
+TOOLS=(/usr/sbin/blkid /usr/sbin/mkfs.ext4 /usr/sbin/resize2fs /usr/bin/mount)
 
 die() {
     echo "csi-mount-test: $*" >&2
@@ -132,6 +134,7 @@ inside() {
     log "image os: $(sed -n 's/^PRETTY_NAME=//p' "$ROOTFS/etc/os-release")"
     log "blkid: $(in_image /usr/sbin/blkid -V 2>&1 | head -1)"
     log "mkfs.ext4: $(in_image /usr/sbin/mkfs.ext4 -V 2>&1 | head -1)"
+    log "resize2fs: $(in_image /usr/sbin/resize2fs 2>&1 | head -1)" # no version option: its usage starts with it
     log "mount: $(in_image /usr/bin/mount -V 2>&1 | head -1)"
     log "losetup: $(in_image losetup -V 2>&1 | head -1)"
     log "image packages: $(awk '/^Package: (mount|util-linux|libmount1|libblkid1|e2fsprogs)$/ { p = $2 }

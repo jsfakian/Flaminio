@@ -160,6 +160,8 @@ pub struct Bugs {
     pub not_held_is_final: bool,
     /// Prefer among the chunk's replicas with an open session, not among its usable members.
     pub prefer_open_replicas: bool,
+    /// Ignore a view with more chunks than the target attached with.
+    pub drop_grown_view: bool,
 }
 
 /// What the target counted, for the simulator's reports (docs/issues/11).
@@ -1622,7 +1624,11 @@ impl<P: Clone + Debug> Target<P> {
                     self.depose();
                     return;
                 }
-                if view.epoch == self.epoch {
+                #[cfg(test)]
+                let dropped = self.bugs.drop_grown_view && view.chunks.len() > self.chunks.len();
+                #[cfg(not(test))]
+                let dropped = false;
+                if view.epoch == self.epoch && !dropped {
                     self.apply_view(now, view);
                 }
             }
@@ -3801,7 +3807,8 @@ impl<P: Clone + Debug> Target<P> {
         }
     }
 
-    /// Adopts the metadata service's view of our own epoch: our changes that were applied.
+    /// Adopts the metadata service's view of our own epoch: our changes that were applied. The
+    /// volume may have grown since this target attached: the chunks added are the next one's.
     fn apply_view(&mut self, now: Time, view: &VolumeMeta) {
         // Another change of ours, sent earlier, was committed in place of the drop that a member
         // quoted: that member is in the ISR for good, and may lack writes acknowledged since.
@@ -3820,7 +3827,7 @@ impl<P: Clone + Debug> Target<P> {
             self.depose();
             return;
         }
-        for (i, m) in view.chunks.iter().enumerate() {
+        for (i, m) in view.chunks.iter().take(self.chunks.len()).enumerate() {
             self.apply_chunk(now, i, m, false);
         }
         self.after_view(now);
@@ -4006,6 +4013,14 @@ impl<P: Clone + Debug> Target<P> {
             && s.is_some_and(|s| {
                 s.id == session && matches!(s.inflight.get(&req), Some((_, ReqKind::Hello)))
             })
+    }
+
+    /// The version and the requested move that the target knows of each chunk it attached with, for
+    /// the simulator's checks.
+    pub(crate) fn chunk_records(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (u64, Option<(NodeId, NodeId)>)> {
+        self.chunks.iter().map(|c| (c.isr_ver, c.moving))
     }
 
     /// The rounds being counted, for the simulator's checks.
@@ -4345,6 +4360,34 @@ mod tests {
                 body,
             },
         );
+    }
+
+    /// A view of a grown volume changes the chunks the target attached with, and adds none
+    /// (docs/issues/70). Its new nodes get no session.
+    #[test]
+    fn a_grown_view_changes_the_attached_chunks_only() {
+        let mut b = Bench::new(&[1, 2], 1);
+        assert!(b.meta.grow(VOL, vec![vec![1, 9], vec![2, 9]]));
+        b.replicas
+            .insert(3, Replica::with_chunk_size_and_budget(BLOCKS, 8));
+        b.request_move(2, 3);
+        b.until("moved", |b| b.t.chunks[0].replicas == [1, 3]);
+        b.until("settled", |b| b.t.is_settled());
+        assert_eq!(b.isr(), [1, 3].into());
+        assert_eq!(b.t.chunks.len(), 1);
+        assert!(!b.t.peers.contains_key(&9));
+        assert_eq!(b.meta.volume(VOL).unwrap().chunks.len(), 3);
+        assert!(!b.t.is_deposed());
+        // The next target serves them all.
+        b.replicas.insert(9, Replica::with_chunk_size(BLOCKS));
+        for (node, chunk) in [(1, 1), (9, 1), (2, 2), (9, 2)] {
+            let r = b.replicas.get_mut(&node).unwrap();
+            r.create_chunk(VOL, chunk, BLOCKS).unwrap();
+        }
+        b.restart(1);
+        b.until("settled", |b| b.t.is_settled());
+        let write = b.write_at(2, 0, 5);
+        assert_eq!(b.done.get(&write), Some(&OpResult::Written));
     }
 
     #[test]

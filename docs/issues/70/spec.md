@@ -1,7 +1,8 @@
 # Issue #70: CSI volume expansion and XFS support — specification
 
 Why: [intent](intent.md). Settled choices: [decisions](decisions.md). How: [design](design.md).
-**Accepted 2026-11-13 ([decisions](decisions.md)); not implemented.** Changed after approval;
+**Accepted 2026-11-13 ([decisions](decisions.md)); implemented 2026-12-26,** with two rules changed by #90 (S2's legacy volumes, S6's wait: decisions, "For
+the user") and #73's parts left to #73. Changed after approval;
 Settled 2026-11-13 (user's instruction): accepted (see decisions.md): S2's last five sentences
 (rounds 4 to 9); S4's sentence on #73's roles (round 6); S6's third sentence (round 2) and its
 last two (rounds 2 to 5), which describe the node-wide wait (the design's Risks); S9 (round 3);

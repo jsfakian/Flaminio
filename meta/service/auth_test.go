@@ -386,6 +386,26 @@ func TestAuthorization(t *testing.T) {
 		_, err = c.SetRebuildPolicy(ctx, &metav1.SetRebuildPolicyRequest{WaitSeconds: 1, Enabled: true})
 		expect(who+" sets the policy", err, codes.PermissionDenied)
 	}
+	// Only an administrator grows a volume (docs/issues/70, S4).
+	expand := &metav1.ExpandVolumeRequest{Id: "v", SizeBytes: 1 << 40}
+	for who, c := range map[string]metav1.MetadataServiceClient{
+		"a data plane": nodeA, "another data plane": nodeB, "an agent": agentA, "another agent": agentB,
+		"a metadata service": metaA, "an unknown component": as("expander", pki.NodeID(td, "fl-a", "reader")),
+	} {
+		_, err = c.ExpandVolume(ctx, expand)
+		expect(who+" grows a volume", err, codes.PermissionDenied)
+	}
+	_, err = foreign.ExpandVolume(ctx, expand)
+	expect("another trust domain's administrator grows a volume", err, codes.Unauthenticated)
+	reached := false
+	_, err = svc.Authorize(ctx, expand, &grpc.UnaryServerInfo{FullMethod: metav1.MetadataService_ExpandVolume_FullMethodName}, func(context.Context, any) (any, error) { reached = true; return nil, nil })
+	expect("a caller without an identity grows a volume", err, codes.Unauthenticated)
+	if reached {
+		t.Fatal("a growth without an identity reached the handler")
+	}
+	if _, err = admin.ExpandVolume(ctx, expand); code(err) == codes.PermissionDenied || code(err) == codes.Unauthenticated {
+		t.Fatalf("an administrator's growth refused by auth: %v", err)
+	}
 	_, err = agentA.NodeHeartbeat(ctx, &metav1.NodeHeartbeatRequest{Node: "fl-a", StoreUuid: testStoreUUID("fl-a"), StoreGeneration: 1})
 	expect("an agent heartbeats", err, codes.PermissionDenied)
 	failed, err := admin.SetNodeState(ctx, &metav1.SetNodeStateRequest{

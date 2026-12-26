@@ -103,6 +103,30 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 	if err != nil {
 		return nil, 0, err
 	}
+	h := domain.Header{ID: spec.ID, SizeBytes: spec.SizeBytes, ChunkBytes: spec.ChunkBytes, Replicas: spec.Replicas, MinISR: spec.MinISR}
+	count, err := h.ChunkCount()
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
+	}
+	placed, err := placeChunks(nodes, load, count, spec)
+	if err != nil {
+		return nil, 0, err
+	}
+	used := map[string]struct{}{}
+	for _, refs := range placed {
+		for _, r := range refs {
+			used[r.Node] = struct{}{}
+		}
+	}
+	if len(used) > domain.MaxPlacementNodes {
+		return nil, 0, status.Errorf(codes.FailedPrecondition, "placement uses %d nodes, at most %d", len(used), domain.MaxPlacementNodes)
+	}
+	return placed, gateRev, nil
+}
+
+// placeChunks places count new chunks of a volume with spec's parameters, for a creation or a growth
+// step, on the nodes that may take a copy and have room for it. An error names the nodes left out.
+func placeChunks(nodes []*metav1.Node, load map[string]int, count int, spec domain.Spec) ([][]domain.ReplicaRef, error) {
 	var candidates []domain.ObservedStore
 	var taking, failed, unreadable, unreported, unledgered []*metav1.Node
 	for _, n := range nodes {
@@ -129,11 +153,6 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 			})
 		}
 	}
-	h := domain.Header{ID: spec.ID, SizeBytes: spec.SizeBytes, ChunkBytes: spec.ChunkBytes, Replicas: spec.Replicas, MinISR: spec.MinISR}
-	count, err := h.ChunkCount()
-	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %v", domain.ErrInvalid, err)
-	}
 	room, full, left := creationRoom(taking, unreported, unledgered, spec.ChunkBytes)
 	if len(failed) > 0 {
 		left += "; failed: " + nodeIDs(failed)
@@ -144,22 +163,11 @@ func (s *Service) planIdentityPlacement(ctx context.Context, spec domain.Spec) (
 	placed, err := domain.PlaceRefs(candidates, room, count, int(spec.Replicas), spec.PreferNode, spec.Domain, spec.Policy)
 	switch {
 	case errors.Is(err, domain.ErrCapacity):
-		return nil, 0, fmt.Errorf("%w%s%s", err, full, left)
+		return nil, fmt.Errorf("%w%s%s", err, full, left)
 	case errors.Is(err, domain.ErrPlacement):
-		return nil, 0, fmt.Errorf("%w%s", err, left)
-	case err != nil:
-		return nil, 0, err
+		return nil, fmt.Errorf("%w%s", err, left)
 	}
-	used := map[string]struct{}{}
-	for _, refs := range placed {
-		for _, r := range refs {
-			used[r.Node] = struct{}{}
-		}
-	}
-	if len(used) > domain.MaxPlacementNodes {
-		return nil, 0, status.Errorf(codes.FailedPrecondition, "placement uses %d nodes, at most %d", len(used), domain.MaxPlacementNodes)
-	}
-	return placed, gateRev, nil
+	return placed, err
 }
 
 func (s *Service) createIdentityAttempt(ctx context.Context, spec domain.Spec, cs domain.CreateSpec) (*domain.Volume, error) {

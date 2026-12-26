@@ -48,6 +48,8 @@ type lifecycleOps interface {
 	SnapshotDeviceUses(s *qualifiedSession, pin *devicePin, expected DeviceIdentity) (DeviceUseSnapshot, error)
 	probeHeldDevice(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) (probeClass, error)
 	formatHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error
+	heldDeviceSize(pin *devicePin, expected DeviceIdentity) (uint64, error)
+	growHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error
 	mountStage(ctx context.Context, s *qualifiedSession, stage *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error)
 	bindFilesystemPublication(s *qualifiedSession, target, stage *pinnedPath, stageMount mountEvidence, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error)
 	// bindBlockPublication binds the held volume device or, for a readonly publication
@@ -185,7 +187,7 @@ func mappingStatus(kind volumePathKind, err error) error {
 
 // admit, under Node.mu after begin, makes the request's paths the session's exact
 // mappings (a live API read for a path to adopt, 79-U7a-3) and requires each of them: a
-// path without one is InvalidArgument in all four RPCs (79-U6b-6); an API failure is
+// path without one is InvalidArgument in every volume RPC (79-U6b-6); an API failure is
 // Unavailable.
 func (l *nodeLifecycle) admit(ctx context.Context, volume string, paths ...pathAdmission) error {
 	if l.session.qualified() == nil && l.session.profile.mapper != nil {

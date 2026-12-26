@@ -37,6 +37,7 @@ const (
 	MetadataService_CheckCreateVolume_FullMethodName       = "/flaminio.meta.v1.MetadataService/CheckCreateVolume"
 	MetadataService_GetVolume_FullMethodName               = "/flaminio.meta.v1.MetadataService/GetVolume"
 	MetadataService_ListVolumes_FullMethodName             = "/flaminio.meta.v1.MetadataService/ListVolumes"
+	MetadataService_ExpandVolume_FullMethodName            = "/flaminio.meta.v1.MetadataService/ExpandVolume"
 	MetadataService_DeleteVolume_FullMethodName            = "/flaminio.meta.v1.MetadataService/DeleteVolume"
 	MetadataService_ListTombstones_FullMethodName          = "/flaminio.meta.v1.MetadataService/ListTombstones"
 	MetadataService_ConfirmDeletion_FullMethodName         = "/flaminio.meta.v1.MetadataService/ConfirmDeletion"
@@ -111,6 +112,9 @@ type MetadataServiceClient interface {
 	GetVolume(ctx context.Context, in *GetVolumeRequest, opts ...grpc.CallOption) (*GetVolumeResponse, error)
 	// Caller: any authenticated identity.
 	ListVolumes(ctx context.Context, in *ListVolumesRequest, opts ...grpc.CallOption) (*ListVolumesResponse, error)
+	// Grows a volume to at least size_bytes; never shrinks. To grow, size_bytes must be a whole number
+	// of the volume's chunks: any other is INVALID_ARGUMENT. Caller: an administrator.
+	ExpandVolume(ctx context.Context, in *ExpandVolumeRequest, opts ...grpc.CallOption) (*ExpandVolumeResponse, error)
 	// Deletes a volume. The caller makes sure that no target serves it any more. The volume's
 	// metadata is removed at once; a tombstone remains until every node that held its chunks
 	// confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
@@ -338,6 +342,16 @@ func (c *metadataServiceClient) ListVolumes(ctx context.Context, in *ListVolumes
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListVolumesResponse)
 	err := c.cc.Invoke(ctx, MetadataService_ListVolumes_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) ExpandVolume(ctx context.Context, in *ExpandVolumeRequest, opts ...grpc.CallOption) (*ExpandVolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExpandVolumeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ExpandVolume_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -767,6 +781,9 @@ type MetadataServiceServer interface {
 	GetVolume(context.Context, *GetVolumeRequest) (*GetVolumeResponse, error)
 	// Caller: any authenticated identity.
 	ListVolumes(context.Context, *ListVolumesRequest) (*ListVolumesResponse, error)
+	// Grows a volume to at least size_bytes; never shrinks. To grow, size_bytes must be a whole number
+	// of the volume's chunks: any other is INVALID_ARGUMENT. Caller: an administrator.
+	ExpandVolume(context.Context, *ExpandVolumeRequest) (*ExpandVolumeResponse, error)
 	// Deletes a volume. The caller makes sure that no target serves it any more. The volume's
 	// metadata is removed at once; a tombstone remains until every node that held its chunks
 	// confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
@@ -936,6 +953,9 @@ func (UnimplementedMetadataServiceServer) GetVolume(context.Context, *GetVolumeR
 }
 func (UnimplementedMetadataServiceServer) ListVolumes(context.Context, *ListVolumesRequest) (*ListVolumesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListVolumes not implemented")
+}
+func (UnimplementedMetadataServiceServer) ExpandVolume(context.Context, *ExpandVolumeRequest) (*ExpandVolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExpandVolume not implemented")
 }
 func (UnimplementedMetadataServiceServer) DeleteVolume(context.Context, *DeleteVolumeRequest) (*DeleteVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteVolume not implemented")
@@ -1233,6 +1253,24 @@ func _MetadataService_ListVolumes_Handler(srv interface{}, ctx context.Context, 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MetadataServiceServer).ListVolumes(ctx, req.(*ListVolumesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_ExpandVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExpandVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ExpandVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ExpandVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ExpandVolume(ctx, req.(*ExpandVolumeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1981,6 +2019,10 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListVolumes",
 			Handler:    _MetadataService_ListVolumes_Handler,
+		},
+		{
+			MethodName: "ExpandVolume",
+			Handler:    _MetadataService_ExpandVolume_Handler,
 		},
 		{
 			MethodName: "DeleteVolume",

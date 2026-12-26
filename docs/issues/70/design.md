@@ -1,10 +1,12 @@
 # Issue #70: CSI volume expansion and XFS support — design
 
 How the [spec](spec.md) is built: the offline raw block and ext4 step. [Decisions](decisions.md)
-record the review's choices and the user's approval of 2026-11-13; nothing is implemented. Review
+record the review's choices and the user's approval of 2026-11-13, and what was fitted to the code before
+implementation: they win. **Implemented 2026-12-26, off by default. All lab runs are owed.** Review
 rounds 2 to 9 came after the approval. Settled 2026-11-13 (user's instruction): accepted (see
 decisions.md); among them, the node-wide wait (Risks), the charges and #72 as an ordering
-prerequisite (Metadata growth). New architecture: [ADR](adr-proposal.md).
+prerequisite (Metadata growth). New architecture:
+[ADR 0025](../../adr/0025-volumes-grow-offline-in-committed-steps.md), from the [proposal](adr-proposal.md).
 
 **Prerequisites** (plans read at these commits; none implemented): #18 `a736df6`
 (`Header.Placement()`); #77 `8a2233b` (validated `readVolume`, Attach pinned to its revision);

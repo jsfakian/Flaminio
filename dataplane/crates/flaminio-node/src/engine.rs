@@ -55,7 +55,7 @@ use smol::channel;
 use crate::lookup::{Lookups, VolumeLife, Waiter};
 use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
 use crate::replica::{
-    ChunkCopy, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
+    ChunkCopy, Committed, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
 };
 use crate::scrub::{Scrub, ScrubAnswer, ScrubConfig, ScrubReader, ScrubStatus};
 use flaminio_repl::msg::ReplicaGrantProof;
@@ -816,6 +816,9 @@ const INITIAL_REOPEN: &str = "initial_complete_reopen";
 /// After that the refusal counts as any other: the request timeout fails the session. The replica
 /// chooses the reason, so without a bound a faulty one would stay in the ISR and block writes.
 const HELLO_RETRIES: u32 = 4;
+/// The refusal of a Hello whose grant creates more chunks than the node has room for. It comes
+/// before any cleanup, fence or creation.
+const NO_SLOTS: &str = "slots";
 
 struct TargetRt {
     sm: Target<Payload>,
@@ -917,16 +920,19 @@ impl TargetRt {
             .is_some_and(|last| NodeId::try_from(last).is_ok())
     }
 
+    /// The volume may have grown since the attach (docs/issues/70), which changes no epoch:
+    /// [`validate_volume`] checks that its size is whole chunks, with a record for each.
     fn valid_refresh(&self, volume: &str, v: &pb::Volume) -> bool {
+        let grown = v.epoch == self.view.epoch && v.size_bytes > self.size;
         validate_volume(volume, v).is_ok()
-            && v.size_bytes == self.size
+            && (v.size_bytes == self.size || grown)
             && v.chunk_bytes == self.chunk_size
             && v.replicas as usize == self.replica_count
             && v.min_isr as usize == self.view.min_isr
-            && v.chunks.len() == self.view.chunks.len()
             && valid_node_name(&v.target)
             && (v.epoch != self.view.epoch || v.target == self.nodes[self.local as usize])
-            && self.valid_chunks(&v.chunks)
+            && (v.chunks.get(..self.view.chunks.len()))
+                .is_some_and(|attached| self.valid_chunks(attached))
     }
 
     /// The exact stores of a chunk record that [`TargetRt::valid_chunks`] accepted.
@@ -4389,7 +4395,9 @@ impl<D: BlockDevice> Engine<D> {
         }
         if v.epoch == rt.view.epoch {
             rt.members.retry_refused();
-            for (i, new) in v.chunks.iter().enumerate() {
+            // Chunks added since the attach are the next target's: no name of theirs enters here.
+            let attached = rt.view.chunks.len();
+            for (i, new) in v.chunks.iter().take(attached).enumerate() {
                 rt.merge_chunk(i, new);
             }
         }
@@ -6248,6 +6256,10 @@ impl<D: BlockDevice> Engine<D> {
                 profile,
                 legacy_incarnation: lid,
             },
+            Committed {
+                size: proof.size_bytes,
+                chunk_size: proof.chunk_bytes,
+            },
         );
         self.drive_bootstrap(now, id, actions, None);
     }
@@ -6427,6 +6439,17 @@ impl<D: BlockDevice> Engine<D> {
                     && let Some(local) = self.targets.get(&volume).map(|rt| rt.local)
                 {
                     self.retry_refused_hello(now, &volume, local);
+                } else if reason == NO_SLOTS
+                    && let Some((generation, epoch, size)) = self.pending_attached.remove(&volume)
+                {
+                    // The volume grew beyond this node's room. The target serves from its other
+                    // members, as on a node without replicas, and goes on trying this one.
+                    self.out.push(Output::Attached {
+                        volume,
+                        generation,
+                        epoch,
+                        size,
+                    });
                 }
             }
         }
@@ -7300,6 +7323,8 @@ mod metadata_tests {
                             replica_gate: 1,
                             profile: 0,
                             legacy_incarnation: Vec::new(),
+                            size_bytes: self.volume.size_bytes,
+                            chunk_bytes: self.volume.chunk_bytes,
                         }),
                     })
                 }
@@ -7561,6 +7586,189 @@ mod metadata_tests {
         assert!(f.engine.targets["v"].sm.accepts_meta_reply(f.refresh_req));
     }
 
+    /// The volume grew by a chunk on fl-a and fl-z since the attach, and chunk 0's record changed:
+    /// it moves to a node that no earlier view named.
+    fn grown(f: &Fixture) -> pb::Volume {
+        let mut v = f.volume.clone();
+        v.chunks = f.shrunk(4);
+        v.chunks[0].moving_from = "fl-b".into();
+        v.chunks[0].moving_to = "fl-c".into();
+        let new = ["fl-a", "fl-z"].map(String::from).to_vec();
+        v.chunks.push(pb::ChunkMeta {
+            replicas: new.clone(),
+            isr: new,
+            ..Default::default()
+        });
+        v.size_bytes += v.chunk_bytes;
+        v
+    }
+
+    /// The target takes the changes of its own chunks, and nothing of the one it does not serve.
+    #[test]
+    fn a_prefix_change_that_comes_with_a_grown_view_is_adopted() {
+        for identity in [false, true] {
+            let mut f = Fixture::new(7);
+            let mut v = grown(&f);
+            if identity {
+                f.identity();
+                (v.identity_schema, v.first_epoch) = (2, 1);
+                for c in &mut v.chunks {
+                    c.identity_schema = 2;
+                    c.replica_refs = c.replicas.drain(..).map(|n| store_of(&n, 81)).collect();
+                    c.isr_refs = c.isr.drain(..).map(|n| store_of(&n, 81)).collect();
+                }
+                let c = &mut v.chunks[0];
+                c.moving_from_ref = Some(store_of(&std::mem::take(&mut c.moving_from), 81));
+                c.moving_to_ref = Some(store_of(&std::mem::take(&mut c.moving_to), 81));
+                c.move_operation = vec![8; 16];
+                c.move_kind = pb::MoveKind::Move as i32;
+                v.chunks[2].initial_pending_refs = v.chunks[2].replica_refs.clone();
+                v.chunks[2].initial_operation = vec![9; 16];
+            }
+            f.refresh(v);
+            let rt = &f.engine.targets["v"];
+            assert!(!rt.sm.accepts_meta_reply(f.refresh_req), "not taken");
+            assert!(!rt.sm.is_deposed());
+            assert_eq!((rt.size, rt.view.chunks.len()), (2 << 20, 2));
+            assert_eq!(rt.members.rows().len(), if identity { 2 } else { 0 });
+            assert_eq!(rt.nodes, ["fl-a", "fl-b", "fl-c"]);
+            for c in &rt.view.chunks {
+                assert_eq!((c.isr_ver, &c.isr), (4, &[0].into()));
+            }
+            assert_eq!(rt.view.chunks[0].moving, Some((1, 2)));
+        }
+    }
+
+    /// Each view carries a change of chunk 0 that would be adopted, with a new name.
+    #[test]
+    fn a_malformed_refresh_is_refused() {
+        type Case = (&'static str, fn(&mut pb::Volume));
+        let cases: [Case; 13] = [
+            ("an earlier epoch", |v| v.epoch = 6),
+            ("another target", |v| v.target = "fl-b".into()),
+            ("a smaller size", |v| {
+                v.chunks.truncate(1);
+                v.size_bytes = 1 << 20;
+            }),
+            ("part of a chunk", |v| v.size_bytes += BLOCK as u64),
+            ("a record missing", |v| v.size_bytes += 1 << 20),
+            ("a record too many", |v| {
+                v.chunks.push(v.chunks[2].clone());
+            }),
+            ("records without a size", |v| v.size_bytes = 2 << 20),
+            ("larger chunks", |v| {
+                v.chunks.pop();
+                v.chunk_bytes = 2 << 20;
+                v.size_bytes = 4 << 20;
+            }),
+            ("another replica count", |v| {
+                v.replicas = 3;
+                for c in &mut v.chunks {
+                    c.replicas.push("fl-d".into());
+                }
+            }),
+            ("another minimum ISR", |v| {
+                v.min_isr = 2;
+                for c in &mut v.chunks {
+                    c.isr = c.replicas.clone();
+                }
+            }),
+            ("a bad name in the new chunk", |v| {
+                v.chunks[2].replicas[1] = "bad\nnode".into();
+            }),
+            ("a new chunk without an ISR", |v| v.chunks[2].isr.clear()),
+            ("too large", |v| {
+                v.chunks.resize(3882, v.chunks[2].clone());
+                v.size_bytes = 3882 << 20;
+            }),
+        ];
+        for (case, change) in cases {
+            let mut f = Fixture::new(7);
+            let before = f.engine.targets["v"].view.clone();
+            let mut v = grown(&f);
+            change(&mut v);
+            f.refresh(v);
+            let rt = &f.engine.targets["v"];
+            assert_eq!((&rt.view, rt.size), (&before, 2 << 20), "{case}");
+            assert_eq!(rt.nodes, ["fl-a", "fl-b"], "{case}");
+            assert!(rt.sm.accepts_meta_reply(f.refresh_req), "{case}");
+            let listed = waiting(&f, |w| matches!(w, MetaWait::Nodes { .. }));
+            assert!(listed.is_none(), "{case}");
+        }
+    }
+
+    /// An attach waits for the local session, but not on a node without room for the volume.
+    #[test]
+    fn only_a_refusal_for_slots_publishes_the_attach() {
+        for (reason, published) in [
+            (NO_SLOTS, true),
+            (GRANT_CHANGED, false),
+            (INITIAL_REOPEN, false),
+            ("geometry", false),
+            ("size", false),
+            ("grant", false),
+            ("initial", false),
+            ("fence", false),
+            ("stale", false),
+        ] {
+            let mut f = Fixture::new(1);
+            f.engine.retry_hello(Instant::now(), "v", 0);
+            f.engine
+                .pending_attached
+                .insert("v".into(), (1, 7, 2 << 20));
+            let id = *f.engine.pending_hello.keys().next().unwrap();
+            f.engine.fail_hello(Instant::now(), id, reason);
+            let out = f.engine.take_output();
+            let attached = |o: &Output| {
+                matches!(o, Output::Attached { volume, generation: 1, epoch: 7, size }
+                    if volume == "v" && *size == 2 << 20)
+            };
+            assert_eq!(out.iter().any(attached), published, "{reason}");
+        }
+    }
+
+    /// The committed size of the grant reaches the replica, and its refusal ends the Hello.
+    #[test]
+    fn a_session_of_another_size_than_the_committed_is_refused_for_good() {
+        for (committed, chunk, opened) in [
+            (1 << 20, 1 << 20, false),
+            (2 << 20, 2 << 20, false),
+            (2 << 20, 1 << 20, true),
+            (0, 0, true),
+        ] {
+            let mut f = Fixture::new(1);
+            let chunks = f.engine.service.store().chunks();
+            (f.volume.size_bytes, f.volume.chunk_bytes) = (committed, chunk);
+            f.engine
+                .pending_attached
+                .insert("v".into(), (1, 7, 2 << 20));
+            f.engine.take_output();
+            f.engine.retry_hello(Instant::now(), "v", 0);
+            assert_eq!(f.engine.pending_hello.len(), 1);
+            for _ in 0..3 {
+                let waiting = |w: &MetaWait| {
+                    matches!(
+                        w,
+                        MetaWait::OpenGrant { .. }
+                            | MetaWait::GrantPage { .. }
+                            | MetaWait::FinishGrant { .. }
+                    )
+                };
+                let id = f.engine.meta_waits.iter().find(|(_, w)| waiting(w));
+                let id = *id.expect("the grant goes on").0;
+                let answer = f.grant_answer(id);
+                f.engine.handle(Input::Meta { id, answer });
+            }
+            let kept = f.engine.service.store().chunks() == chunks;
+            assert_eq!(kept, !opened, "{committed} {chunk}");
+            if !opened {
+                assert!(f.engine.pending_hello.is_empty(), "sent again at once");
+                let out = f.engine.take_output();
+                assert!(!out.iter().any(|o| matches!(o, Output::Attached { .. })));
+            }
+        }
+    }
+
     /// The first row introduces a legal new peer; a bad later row must not leave that
     /// peer in the runtime map before the complete payload has been validated.
     fn malformed_memberships(base: &[pb::ChunkMeta]) -> Vec<(&'static str, Vec<pb::ChunkMeta>)> {
@@ -7765,8 +7973,8 @@ mod metadata_tests {
             let mut v = f.volume.clone();
             match case {
                 0 => {
-                    v.size_bytes *= 2;
-                    v.chunks.extend(v.chunks.clone());
+                    v.size_bytes /= 2;
+                    v.chunks.pop();
                 }
                 1 => {
                     v.chunk_bytes *= 2;
