@@ -155,3 +155,5 @@ Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, all fixed.
   timer left, if it cannot (decisions, item 14).
 - **L1-2, Low:** no test held fio's command line. **L1-3, Low:** nor the thresholds that choose the node to slow. Both have tests.
 - **Nits:** the load is noted before it starts; how long a killed run's load may go on.
+
+**Round 2** — `c579bc4b..87762544`, the same reviewer. All five are closed, nothing Low or worse is left: unit L is clear.
