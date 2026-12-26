@@ -177,6 +177,10 @@ func (p *rebuildPort) GetVolume(ctx context.Context, q *metav1.GetVolumeRequest,
 	return ownedCall(ctx, p, p.o.s.GetVolume, q)
 }
 
+func (p *rebuildPort) ReadIdentityVolumePage(ctx context.Context, q *metav1.ReadIdentityVolumePageRequest, _ ...grpc.CallOption) (*metav1.ReadIdentityVolumePageResponse, error) {
+	return ownedCall(ctx, p, p.o.s.ReadIdentityVolumePage, q)
+}
+
 func (p *rebuildPort) MoveReplica(ctx context.Context, q *metav1.MoveReplicaRequest, _ ...grpc.CallOption) (*metav1.MoveReplicaResponse, error) {
 	return ownedCall(ctx, p, func(ctx context.Context, q *metav1.MoveReplicaRequest) (*metav1.MoveReplicaResponse, error) {
 		return p.o.s.moveIdentityReplica(ctx, q, p.guard(q.GetFromRef().GetNode()))

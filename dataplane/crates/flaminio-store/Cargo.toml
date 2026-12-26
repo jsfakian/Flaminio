@@ -16,5 +16,9 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
+# The lab's corruption fixture (docs/issues/46). In no other build: scripts/tools/fixture-feature-lint.sh.
+[features]
+lab-tools = []
+
 [lints]
 workspace = true

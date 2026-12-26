@@ -238,3 +238,97 @@ intent or spec rule is narrowed.
   and the length and answers a request that is not a multiple of 4,096 as a read error
   (`InvalidInput`) with nothing read. It is not an assertion, so the test holds in a debug
   build and the reader thread does not panic.
+
+## Settled before implementation (2026-12-24)
+
+The code moved since the design's last review (#13, #15, #17, #45, #72, #83, #90). These points win over the design where they differ. No
+rule of the spec is narrowed.
+
+1. **The engine has a thread of its own** (#15), with or without devices: `Node::drive` in `flaminio-io/src/runtime.rs`. The design's two
+   drivers, the move of the engine at attach and detach, and "a gap with no drive" are gone. `ublk.rs` needs no change. The tests of a read
+   held across an attach and a detach stay.
+2. **A wake for the scrub alone does not tick the targets.** `drive` calls `turn` once `next_wakeup` is due, and a turn scans every request in
+   flight. A pass wakes up to 512 times a second at the default rate, 1,000 times in a sparse map. So `next_wakeup` includes the scrub's
+   `due` for the wait, and `drive` compares a wake-up without it to choose between `turn` and `flush`. `flush` runs the step too.
+3. **A queue thread runs no step.** `Node::pump` flushes on the I/O path. A scan or a plan there would delay the client's I/O, and the engine
+   thread is awake for `due` in any case. So the step is a call of `drive` and of `Engine::run`, after `turn` or `flush`, and of the handling of
+   `ScrubDone`, not of `flush` itself. This keeps the design's rule that after a step `due` is absent or later than now.
+4. **Pinned clusters cost the store's changes nothing.** `Store::guard` calls `Bitmap::unblock_all` at every change, which returns at once only
+   while nothing is blocked, and else clears the whole map. A pinned cluster that stays blocked must not make each change do that: once only
+   pinned clusters are blocked, the call does nothing. `Bitmap::free` and the report of free space count a pinned free cluster as blocked.
+5. **A quarantined clock** (#83) does not stop a pass. A pass reads the node's own disk: it needs no epoch, no token and no metadata, and its
+   times are of the process's own `Instant`. So S5 and S8 hold as they are. The engine handles the scrub's inputs before it refuses others for
+   the quarantine, and `drive` waits for the scrub's `due` then too. (This point first ended the pass there, which narrowed both rules:
+   review F1-8.)
+6. **The poisoned store** is asked by `Store::is_poisoned` (#15). A pass ends failed at its next step, also with no read out.
+7. **A finding names the volume as `copies` prints it** (#13): the store's id in the text form that command uses, so that both can be compared.
+   The design's "32 hex digits" is read so. docs/lab.md's rule from a name to its id uses the same form.
+8. **The answer's cap:** the control socket cuts answers at 4,095 bytes. `scrub status` gets a cap of its own that holds 1,024 findings, as
+   `copies` has. A list cut short would not be valid JSON.
+9. **#74 has not landed.** The test of a node under its helper is added by #74.
+10. **The lab check** follows `scripts/checks/rebuild.sh` and `block-contracts.sh` as they are now for its guards, its run id, its restore and
+    its fakes. Full ISRs, epochs and replicas are read with `replicaRefs` and `isrRefs` (#90).
+11. **The feature boundary of the fixture** is reviewed before unit L, as settled at approval; the result is in report.md.
+
+From that review (F1-1 to F1-14):
+
+12. **The socket's grammar** starts in `flaminio_io::text::decode_control`, which refuses an unknown command with `error: invalid command
+    arguments`. Unit C adds the three `scrub` lines there, with seeds for the fuzz target `control_request`. A malformed `scrub` line gets that
+    same answer. Unit L adds the `fixture` lines there under the feature. **"The socket's usage error" of the design is this exact answer:**
+    `scrub-build` and the check compare against it, and take nothing else for a default build.
+13. **`scrub-build` checks what runs and what is installed:** the running process must be the binary on disk (`/proc/PID/exe`), else a fixture
+    build that waits for a restart would pass. The physical nodes are asked too: S7's measurement runs there.
+14. **A fixture build is `flaminio-io` alone** (`-p flaminio-io`): built with the workspace, `flaminio-bench` and `flaminio-disk` would get
+    the store's feature. `lab.sh data-node-up` and every other caller of the deploy ignore `LAB_TOOLS`: only `make deploy` takes it.
+15. **`corrupt` and `restore` exclude each other** on the node by one lock, held for the whole run and taken before the first `fixture` line. A
+    killed ssh does not end what runs on the VM. `restore` waits for it a bounded time, then fails with nothing written.
+16. **The check runs on the lab's VMs,** as `rebuild.sh` does, and refuses before any change where the clock is not admitted. So its first run is
+    owed, like that of `make rebuild-test` (#83). The physical nodes get no fixture build: that would need a review of its own.
+17. **The fixture under a quarantined clock:** `fixture status`, `check` and `release` answer from memory, so that a block can be restored;
+    `fixture pin` is refused.
+18. **The lint reads every tracked file** but Markdown, not three places only: a cargo alias or a Dockerfile could enable the feature as well.
+    Allowed are the three declarations, `feature = "lab-tools"` in the sources of the three crates, the design's build lines, and the lint. The
+    fuzz workspace's `--all-features` is allowed by its text.
+19. **The raw write** is made by one small program that opens the device, asks `fixture check`, writes, and asks again. **The pin ends with the
+    process:** if the node restarts between the question and the write, the cluster may be another volume's by then. Any second answer but
+    `ok unchanged` is reported as a possible stray write, with its offset. The design's risk text is wrong there. Risk named: it needs a restart
+    and a reuse of the cluster within that moment.
+20. **Pinned clusters are not in the reported quarantined bytes** (#72), which the heartbeat sends and placement uses: a pass changes no metadata
+    (S6). They are still not free to allocate.
+21. **`scrub status`** is written with `serde_json`, which `flaminio-io` has by now. Its cap holds the findings of two passes, the running one and
+    the last, 1,024 each. An answer over the cap is an error.
+22. **Guard 2** names the unit's main process, its executable and its `--device`: `confirm.sh` is gone. `SCRUB_LIMIT` is 10 s, as `COPIES_LIMIT`:
+    an attach no longer leaves the engine undriven (#15).
+
+From unit S (2026-12-25), where the lab's side differs from the design:
+
+23. **One program holds the lock, passes the guards and writes** (items 15, 19). It runs as root and holds the lock itself: a lock of the shell
+    that starts it would end with that shell, or be closed by `sudo`.
+24. **What comes late damages nothing.** A corrupt that a killed ssh started may first run after the restore. So a restore leaves the run's id and its
+    conclusion in `/run`, and a corrupt of that run then refuses. A restore that is run again gives the same conclusion.
+25. **The order of a restore:** it asks about the lease first, and passes guards 1 to 4 only if the block is unchanged. After a restart it so concludes
+    `not-restored` also where a guard would stop it, and the artifact does not stay for good.
+26. **No answer concludes nothing:** the artifact stays, and the restore can be run again. The check tries three times.
+27. **`inspect`'s exit status does not count.** It prints the superblock first, which is all that guards 3 and 4 read, and goes on to metadata that a
+    running node changes under it.
+28. **A pass has a limit after all** (R2-N3): one whose counts do not change for 300 s ends the check. A pass that ran already is waited for, and
+    another started: it may be past the block.
+29. **`scrub-build` can be told which nodes to ask,** and a node that does not run fails it. By default it asks them all, but the lab's VMs cannot run
+    the data plane (#83), so a measurement on the physical nodes names those.
+30. **The check refuses while a node outside the data VMs takes replicas:** the volume's second replica could go there, where there is no fixture.
+31. **After a Ctrl-C the check puts the block back and starts no pass:** a pass over the whole disk takes minutes. It says so. After a failure it does
+    run the pass (S11, step 5).
+
+From the user (2026-12-25):
+
+32. **The gap of paged volumes is closed here** (follow-ups §20, item 8), though it is no part of scrubbing: the user asked for it in this issue. The drain,
+    the rebuild and `flaminio-meta move` read such a volume by pages (`relocate.ReadVolume`). A read goes on after a change of the volume, so its chunks
+    may be of different moments. That is safe: each move compares its own chunk, and `CheckDrain` decides on the end of a drain. The rebuild's
+    `reprotected` holds too: while a node is failed, no chunk that does not name it can start to.
+
+From the conformance check (2026-12-26):
+
+33. **A failed flush of the raw write has no test of its own.** `scrub-test.sh` makes the write and the read of the disk fail; a flush that fails takes the
+    same path as the write, and no fake can cause it on a file.
+34. **The reason `shutdown` is for a node that is stopped in an orderly way,** which only tests do today: `systemctl stop` ends the process, and with it the
+    pass. Nothing of a pass outlives a node, so nothing is lost.

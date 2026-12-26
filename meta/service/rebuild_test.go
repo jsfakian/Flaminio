@@ -11,8 +11,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc"
+
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/control/rebuild"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/kv"
 )
 
@@ -251,6 +254,9 @@ func TestRebuildRequestsNeedTheOwnership(t *testing.T) {
 					if _, err := p.ListNodes(ctx, &metav1.ListNodesRequest{}); !errors.Is(err, rebuild.ErrOwnershipLost) || len(k.reads) != 0 {
 						t.Fatalf("a call after it: %v, %v", err, k.reads)
 					}
+					if _, err := p.ReadIdentityVolumePage(ctx, &metav1.ReadIdentityVolumePageRequest{Volume: "v", Limit: 1}); !errors.Is(err, rebuild.ErrOwnershipLost) || len(k.reads) != 0 {
+						t.Fatalf("a page after it: %v, %v", err, k.reads)
+					}
 				})
 			})
 		}
@@ -472,4 +478,47 @@ func TestRebuildReadsPerVolume(t *testing.T) {
 	if few != many {
 		t.Fatalf("10 more volumes cost %d reads with 4 nodes, %d with 42", few, many)
 	}
+}
+
+// A volume that is read by pages is rebuilt too, by the service that owns the rebuild.
+func TestRebuildOfAPagedVolume(t *testing.T) {
+	rebuildBackends(t, func(t *testing.T, l *observerLab) {
+		legacy := testStoreUUID("incarnation")
+		pagedVolume(t, l.s, "p", legacy)
+		addNodes(t, l.s, "c")
+		setStateNow(t, l.s, "b", actFail)
+		l.policy(60, true)
+		o, _ := l.rebuilder("one")
+		moved := func() bool {
+			h, _, err := l.s.readIdentityHeader(bg, "p")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return h.Maintenance() && h.Target == "a"
+		}
+		l.run(o, 30, moved, "a", "c")
+		if !moved() {
+			t.Fatal("no maintenance attach")
+		}
+		v, err := relocate.ReadVolume(bg, pagedReader{l.s}, "p")
+		if err != nil || len(v.Chunks) != pagedChunks {
+			t.Fatalf("%d chunks, %v", len(v.GetChunks()), err)
+		}
+		for i, ch := range v.Chunks {
+			if ch.MovingFromRef.GetNode() != "b" || ch.MovingToRef.GetNode() != "c" {
+				t.Fatalf("chunk %d: %v", i, ch)
+			}
+		}
+	})
+}
+
+// pagedReader is the service as a client reads it.
+type pagedReader struct{ s *Service }
+
+func (r pagedReader) GetVolume(ctx context.Context, q *metav1.GetVolumeRequest, _ ...grpc.CallOption) (*metav1.GetVolumeResponse, error) {
+	return r.s.GetVolume(ctx, q)
+}
+
+func (r pagedReader) ReadIdentityVolumePage(ctx context.Context, q *metav1.ReadIdentityVolumePageRequest, _ ...grpc.CallOption) (*metav1.ReadIdentityVolumePageResponse, error) {
+	return r.s.ReadIdentityVolumePage(ctx, q)
 }

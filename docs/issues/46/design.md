@@ -1,6 +1,7 @@
 # Issue #46: A local read-only scrub pass — design
 
-Approved 2026-11-13; not implemented. Changed after approval by the plan review's rounds 1 to
+Approved 2026-11-13. Implemented 2026-12-26 (decisions.md, "Settled before implementation", wins over this text); its lab
+run and measurement are owed. Changed after approval by the plan review's rounds 1 to
 4: see [decisions](decisions.md).
 [Spec](spec.md), [intent](intent.md).
 This implements step 1 and node-local counts only; **#46 stays open** for comparison, repair,

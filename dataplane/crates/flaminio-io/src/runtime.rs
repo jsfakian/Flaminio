@@ -27,6 +27,9 @@ struct WaitObservation {
     sampled: Instant,
     flushes: u64,
     pending_io: bool,
+    /// This round called `turn`, not `flush`.
+    turned: bool,
+    scrub_due: Option<Instant>,
 }
 #[cfg(test)]
 struct WaitObserver<D: BlockDevice> {
@@ -1381,8 +1384,9 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                 }
                 let sent = Instant::now();
                 let healthy = self.runtime.clock.status().is_healthy();
+                // A wake for the scrub alone takes no turn, which looks at every request in flight.
                 let due = if healthy {
-                    core.next_wakeup().min(turn)
+                    core.next_turn().min(turn)
                 } else {
                     turn
                 };
@@ -1393,20 +1397,27 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                 } else {
                     core.flush();
                 }
+                // Here, and not in `pump`: a scan or a plan would delay a queue thread's I/O.
+                // Afterwards `scrub_due` is later than this, so waiting for it cannot spin.
+                core.scrub_step(Instant::now());
                 {
                     let mut metrics = self.runtime.metrics.lock().expect("metrics");
                     metrics.lock_wait = metrics.lock_wait.max(acquired - start);
                     metrics.lateness = metrics.lateness.max(lateness);
                 }
                 core.take_gather_timer();
-                let next = if count == 64 {
-                    Instant::now()
-                } else if self.runtime.clock.status().is_healthy() {
-                    core.next_wakeup().min(turn)
+                let next = if self.runtime.clock.status().is_healthy() {
+                    core.next_turn().min(turn)
                 } else {
                     // Quarantine retains only already-submitted work; old maintenance
                     // deadlines can no longer advance and must not cause a busy loop.
                     turn
+                };
+                let next = if count == 64 {
+                    Instant::now()
+                } else {
+                    // A pass goes on in quarantine too: it needs no clock but the process's own.
+                    core.scrub_due().map_or(next, |due| next.min(due))
                 };
                 let outputs = core.outputs(None);
                 #[cfg(test)]
@@ -1422,6 +1433,8 @@ impl<D: BlockDevice + Send + 'static> Node<D> {
                         .as_ref()
                         .map_or(0, |observer| (observer.sample_flushes)(&core)),
                     pending_io: !core.no_routes(),
+                    turned: sent >= due,
+                    scrub_due: core.scrub_due(),
                 };
                 (outputs, next, stop)
             };
@@ -1662,6 +1675,307 @@ mod tests {
             .unwrap()
             .unwrap();
         worker.join().unwrap();
+    }
+
+    /// Answers each read at once, from the engine's own thread, with the checksum of 0x55 blocks,
+    /// or with `error`. While `hold`, it keeps the reads instead.
+    struct ScrubDisk {
+        sender: mpsc::Sender<Input>,
+        wake: Wake,
+        reads: Arc<Mutex<Vec<u64>>>,
+        hold: bool,
+        error: Option<&'static str>,
+    }
+    impl flaminio_node::scrub::ScrubReader for ScrubDisk {
+        fn submit(&self, read: flaminio_node::scrub::ScrubRead) {
+            self.reads.lock().unwrap().push(read.id);
+            if self.hold {
+                return;
+            }
+            let crc = flaminio_format::checksum::crc32c(&[0x55; 4096]);
+            let result = match self.error {
+                Some(e) => Err(std::io::Error::other(e)),
+                None => Ok(vec![crc; read.len / 4096]),
+            };
+            let id = read.id;
+            let _ = self.sender.send(Input::ScrubDone { id, result });
+            (self.wake)();
+        }
+    }
+
+    /// A live node whose volume is written whole, 512 blocks, with a scrub at `rate` MiB/s.
+    /// The ids of the reads, as they are issued.
+    #[allow(clippy::type_complexity)]
+    fn scrub_node(
+        rate: u64,
+        hold: bool,
+        error: Option<&'static str>,
+    ) -> (
+        Arc<Node<flaminio_store::MemDevice>>,
+        mpsc::Receiver<Input>,
+        Arc<Mutex<Vec<u64>>>,
+    ) {
+        use flaminio_node::scrub::ScrubConfig;
+        let (node, inputs) = live_node();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut core = node.core.lock().unwrap();
+        let (tx, rx) = smol::channel::unbounded();
+        for offset in [0, 1 << 20] {
+            core.submit(
+                1,
+                "v".into(),
+                flaminio_node::engine::Io::Write {
+                    offset,
+                    data: vec![0x55; 1 << 20].into(),
+                },
+                tx.clone(),
+                Arc::new(EventFd::new().unwrap()),
+            );
+        }
+        while !core.no_routes() {
+            core.turn();
+            core.outputs(None);
+        }
+        while let Ok(event) = rx.try_recv() {
+            assert!(matches!(event, Event::Done(Ok(None))));
+        }
+        let disk = ScrubDisk {
+            sender: node.runtime.sender.clone(),
+            wake: node.runtime.wake.clone(),
+            reads: reads.clone(),
+            hold,
+            error,
+        };
+        let cfg = ScrubConfig::new(rate, None).unwrap();
+        core.enable_scrub(Box::new(disk), cfg, Instant::now());
+        drop(core);
+        (node, inputs, reads)
+    }
+
+    /// One line on the node's control socket, and its answer.
+    fn ask(node: &Node<flaminio_store::MemDevice>, line: &str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let clock = crate::control::ClockControl {
+            domain: node.runtime.clock.clone(),
+            nonce: NONCE,
+            key: crate::test_support::token_key(),
+        };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        writeln!(client, "{line}").unwrap();
+        let (ctl, _requests) = mpsc::channel();
+        crate::control::serve(server, &ctl, &node.runtime, &clock);
+        let mut answer = String::new();
+        BufReader::new(client).read_line(&mut answer).unwrap();
+        answer.strip_suffix('\n').unwrap().to_string()
+    }
+
+    fn scrub_status(node: &Node<flaminio_store::MemDevice>) -> serde_json::Value {
+        let answer = ask(node, "scrub status");
+        serde_json::from_str(answer.strip_prefix("ok ").unwrap()).unwrap()
+    }
+
+    /// Asks for the status until the last pass is `pass`.
+    fn scrub_ended(node: &Node<flaminio_store::MemDevice>, pass: u64) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = scrub_status(node);
+            if status["last"]["pass"] == pass {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the pass does not end: {status}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stop(
+        node: &Node<flaminio_store::MemDevice>,
+        engine: std::thread::JoinHandle<std::io::Result<()>>,
+    ) {
+        node.runtime.send(Input::Stop);
+        engine.join().unwrap().unwrap();
+    }
+
+    /// The real engine thread with nothing else to do, healthy and in quarantine: it waits no
+    /// longer than to the scrub's `due`, and its wakes for the scrub alone take no turn.
+    #[test]
+    fn an_idle_engine_thread_wakes_for_the_scrub_without_a_turn() {
+        for quarantined in [false, true] {
+            // 32 reads of 64 KiB, one each 2 ms.
+            let (node, inputs, reads) = scrub_node(32, false, None);
+            if quarantined {
+                node.runtime
+                    .clock
+                    .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+            }
+            let waits = Arc::new(Mutex::new(Vec::new()));
+            let seen = waits.clone();
+            *node.waiting.lock().unwrap() = Some(WaitObserver {
+                sample_flushes: |_| 0,
+                before_wait: Box::new(move |planned| {
+                    seen.lock().unwrap().push(planned);
+                    planned.next
+                }),
+            });
+            let started = Instant::now();
+            node.runtime.send(Input::ScrubStart {
+                reply: mpsc::channel().0,
+            });
+            let worker = node.clone();
+            let engine = std::thread::spawn(move || worker.drive(inputs));
+            let deadline = started + Duration::from_secs(20);
+            while reads.lock().unwrap().len() < 32 {
+                assert!(Instant::now() < deadline, "quarantined={quarantined}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let status = scrub_ended(&node, 1);
+            stop(&node, engine);
+            let elapsed = started.elapsed();
+            assert_eq!(status["last"]["result"], "complete");
+            assert_eq!(status["last"]["checked_blocks"], 512);
+            assert_eq!(status["last"]["mismatches"], 0);
+
+            let waits = waits.lock().unwrap();
+            let due: Vec<_> = waits.iter().filter(|w| w.scrub_due.is_some()).collect();
+            assert!(!due.is_empty(), "the pass never waited for its rate");
+            for wait in due {
+                assert!(wait.next <= wait.scrub_due.unwrap(), "sleeps past `due`");
+            }
+            // A turn each 10 ms, whatever the scrub does.
+            let turns = waits.iter().filter(|w| w.turned).count() as u128;
+            assert!(
+                turns <= elapsed.as_millis() / 10 + 1,
+                "{turns} turns in {elapsed:?}, quarantined={quarantined}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_queue_threads_pump_runs_no_scrub_step() {
+        let (node, _inputs, reads) = scrub_node(1024, true, None);
+        node.core.lock().unwrap().handle(Input::ScrubStart {
+            reply: mpsc::channel().0,
+        });
+        for _ in 0..3 {
+            node.pump(None);
+        }
+        assert!(reads.lock().unwrap().is_empty(), "read from a queue thread");
+        node.core.lock().unwrap().scrub_step(Instant::now());
+        assert_eq!(reads.lock().unwrap().len(), 1, "the pass was due");
+    }
+
+    #[test]
+    fn a_held_read_stops_neither_the_socket_nor_client_io() {
+        let (node, inputs, reads) = scrub_node(1024, true, None);
+        let worker = node.clone();
+        let engine = std::thread::spawn(move || worker.drive(inputs));
+        assert_eq!(ask(&node, "scrub stop"), "ok idle");
+        assert_eq!(scrub_status(&node)["state"], "idle");
+        assert_eq!(ask(&node, "scrub start"), "ok started 1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while reads.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "no read");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (tx, rx) = smol::channel::unbounded();
+        for i in 0..8 {
+            node.core.lock().unwrap().submit(
+                1,
+                "v".into(),
+                flaminio_node::engine::Io::Write {
+                    offset: i * 4096,
+                    data: vec![0x66; 4096].into(),
+                },
+                tx.clone(),
+                Arc::new(EventFd::new().unwrap()),
+            );
+            node.pump(None);
+            let event = loop {
+                assert!(Instant::now() < deadline, "write {i} is not answered");
+                match rx.try_recv() {
+                    Ok(event) => break event,
+                    Err(_) => std::thread::sleep(Duration::from_micros(200)),
+                }
+            };
+            assert!(matches!(event, Event::Done(Ok(None))));
+        }
+        assert_eq!(ask(&node, "scrub start"), "ok already-running 1");
+        assert_eq!(ask(&node, "scrub stop"), "ok stopping 1");
+        // It ends once the read is back.
+        let status = scrub_status(&node);
+        assert_eq!(status["state"], "running");
+        assert_eq!(status["generation"], "0000000000000007");
+        assert!(status["last"].is_null());
+        let id = reads.lock().unwrap()[0];
+        node.runtime.send(Input::ScrubDone {
+            id,
+            result: Err(std::io::Error::other("late")),
+        });
+        let status = scrub_ended(&node, 1);
+        assert_eq!(status["last"]["result"], "stopped");
+        assert_eq!(status["last"]["reason"], "operator");
+        assert_eq!(reads.lock().unwrap().len(), 1, "a read after the stop");
+
+        // A pass needs no clock, so the socket's three requests work in quarantine.
+        node.runtime
+            .clock
+            .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+        assert_eq!(ask(&node, "scrub start"), "ok started 2");
+        assert_eq!(scrub_status(&node)["running"]["pass"], 2);
+        assert_eq!(ask(&node, "scrub stop"), "ok stopping 2");
+        stop(&node, engine);
+    }
+
+    /// Through the real engine, healthy and in quarantine.
+    #[cfg(feature = "lab-tools")]
+    #[test]
+    fn the_fixture_answers_from_the_engine() {
+        let (node, inputs) = live_node();
+        let worker = node.clone();
+        let engine = std::thread::spawn(move || worker.drive(inputs));
+        assert_eq!(ask(&node, "fixture status"), "ok none");
+        let refused = "error: v: not a volume of the scrub check";
+        assert_eq!(ask(&node, "fixture pin v 0 0"), refused);
+        let absent = ask(&node, "fixture pin scrub-1-0123abcd 0 0");
+        assert!(
+            absent.starts_with("error: scrub-1-0123abcd: no such chunk "),
+            "{absent}"
+        );
+        node.runtime
+            .clock
+            .quarantine(flaminio_node::clock::ClockFault::SampleFailed);
+        assert_eq!(ask(&node, "fixture status"), "ok none");
+        let refused = "error: clock quarantined; operator restart required";
+        assert_eq!(ask(&node, "fixture pin v 0 0"), refused);
+        for command in ["check", "release"] {
+            let line = format!("fixture {command} 0000000000000007-1");
+            assert_eq!(ask(&node, &line), "error: no such lease");
+        }
+        stop(&node, engine);
+    }
+
+    #[test]
+    fn an_error_text_stays_out_of_the_status() {
+        const TEXT: &str = "a \"quoted\" \\ text\nof two lines";
+        let (node, inputs, _) = scrub_node(1024, false, Some(TEXT));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lines = log.clone();
+        node.core
+            .lock()
+            .unwrap()
+            .set_log(Box::new(move |l| lines.lock().unwrap().push(l.to_string())));
+        let worker = node.clone();
+        let engine = std::thread::spawn(move || worker.drive(inputs));
+        assert_eq!(ask(&node, "scrub start"), "ok started 1");
+        let status = scrub_ended(&node, 1);
+        stop(&node, engine);
+        assert_eq!(status["last"]["result"], "complete");
+        assert_eq!(status["last"]["unreadable"], 512);
+        assert_eq!(status["last"]["findings"][511]["kind"], "unreadable");
+        assert!(!status.to_string().contains("quoted"));
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|l| l.contains("quoted")));
+        assert!(log.iter().all(|l| !l.contains('\n')), "a log line is cut");
     }
 
     fn held(id: u32) -> HeldDevice {

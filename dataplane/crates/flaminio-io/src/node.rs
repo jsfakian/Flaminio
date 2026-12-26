@@ -11,11 +11,12 @@
 //! with or without devices; queue threads submit and flush I/O under the same engine mutex.
 //! Network, metadata and commit events wake the input thread through its node-wide eventfd.
 
+use std::fs::File;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flaminio_metaclient::MetaClient;
 use flaminio_net::frame::ALPN_V4;
@@ -24,6 +25,7 @@ use flaminio_net::token::TokenKey;
 use flaminio_node::engine::{Engine, EngineConfig, Input, Output};
 use flaminio_node::net::{self, NetConfig, ServerSide};
 use flaminio_node::replica::ReplicaService;
+use flaminio_node::scrub::ScrubConfig;
 use flaminio_repl::types::Timing;
 use flaminio_store::{Allocation, BlockDevice, Store, StoreConfig};
 
@@ -83,6 +85,11 @@ usage: flaminio-io node --device PATH --node NAME --listen IP:PORT --meta IP:POR
                           depth × --io-buf per queue (64 MiB by default), virtual until touched
       --max-maintenance N  maintenance targets at a time, 0 to 16 (default 2; 0: none): a drain's
                           moves of volumes that no client holds, without a device
+      --scrub-rate-mib N   a scrub pass reads and checks every stored block of the disk, at no
+                           more than N MiB/s, 1 to 1024 (default 32). A --buffered node runs none
+      --scrub-period-hours N|off
+                           a pass starts by itself N hours after the start, and N hours after
+                           each pass ended, 1 to 87600 (default 336); off: on request only
       --control PATH       control socket for attach and detach (default /run/flaminio/node.sock)
       --enroll-operation UUID
                            maintenance: observe the opened store for this enrollment and exit.
@@ -113,6 +120,7 @@ pub(crate) struct NodeConfig {
     pub max_volumes: usize,
     pub max_maintenance: usize,
     pub control: PathBuf,
+    pub scrub: ScrubConfig,
     pub zero_copy: bool,
     pub no_verify: bool,
     pub queues: u16,
@@ -151,6 +159,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         max_volumes: 8,
         max_maintenance: 2,
         control: PathBuf::from("/run/flaminio/node.sock"),
+        scrub: ScrubConfig::default(),
         zero_copy: false,
         no_verify: false,
         queues: 1,
@@ -164,6 +173,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
         defer_taskrun: false,
         enroll_operation: None,
     };
+    let (mut scrub_rate, mut scrub_period) = (32, Some(336));
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || {
@@ -197,6 +207,15 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
                 c.max_maintenance = value()?.parse().map_err(|_| "invalid --max-maintenance")?
             }
             "--control" => c.control = value()?.into(),
+            "--scrub-rate-mib" => {
+                scrub_rate = value()?.parse().map_err(|_| "invalid --scrub-rate-mib")?
+            }
+            "--scrub-period-hours" => {
+                scrub_period = match value()?.as_str() {
+                    "off" => None,
+                    hours => Some(hours.parse().map_err(|_| "invalid --scrub-period-hours")?),
+                }
+            }
             "--zero-copy" => c.zero_copy = true,
             "--no-verify" => c.no_verify = true,
             "--poll-us" => c.poll_us = value()?.parse().map_err(|_| "invalid --poll-us")?,
@@ -259,6 +278,7 @@ fn parse(args: &[String]) -> Result<NodeConfig, String> {
     if c.max_maintenance > 16 {
         return Err("--max-maintenance must be 0 to 16".into());
     }
+    c.scrub = ScrubConfig::new(scrub_rate, scrub_period)?;
     if c.id < -1 || c.id > 1048575 {
         return Err("--id must be -1 or 0 to 1048575".into());
     }
@@ -339,12 +359,13 @@ fn meta_config(c: &NodeConfig, tls: Arc<ClientConfig>) -> flaminio_metaclient::C
 }
 
 /// Starts everything but the engine's own thread: store, replica service, network thread,
-/// metadata client.
+/// metadata client and, given the store's `medium` to read from, the scrub's reader.
 pub(crate) fn build<D: BlockDevice + 'static>(
     c: &NodeConfig,
     dev: D,
     wake: Wake,
     admission: &crate::clock::Admission,
+    medium: Option<File>,
 ) -> Result<Parts<D>, String> {
     let marks = crate::epochs::RunMarks::open(&c.state_dir)?;
     format_if_asked(&dev, &c.device, c.format, c.force)?;
@@ -401,7 +422,7 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     )
     .map_err(|e| format!("network thread: {e}"))?;
 
-    let (meta_tx, meta_wake) = (Mutex::new(tx.clone()), wake);
+    let (meta_tx, meta_wake) = (Mutex::new(tx.clone()), wake.clone());
     let mut meta_clock = admission.domain.observer();
     let meta = MetaClient::spawn_guarded(
         meta_config(c, tls.meta),
@@ -443,6 +464,14 @@ pub(crate) fn build<D: BlockDevice + 'static>(
         admission.nonce,
     );
     engine.load_run_marks(marks.snapshot())?;
+    match medium {
+        Some(medium) => {
+            let reader = crate::scrub_io::Reader::spawn(medium, tx.clone(), wake)
+                .map_err(|e| format!("scrub thread: {e}"))?;
+            engine.enable_scrub(Box::new(reader), c.scrub, Instant::now());
+        }
+        None => eprintln!("flaminio-io: no scrub: the store does not bypass the page cache"),
+    }
     Ok(Parts {
         engine,
         inputs: rx,
@@ -482,6 +511,19 @@ pub(crate) fn log_output(o: &Output) {
     }
 }
 
+/// What a scrub pass reads: a duplicate of the store's descriptor, taken before the store has the
+/// device. None for a buffered one: a pass checks the medium, not the page cache.
+#[cfg(target_os = "linux")]
+fn medium(dev: &flaminio_uring::UringDevice) -> Result<Option<File>, String> {
+    if !dev.is_direct() {
+        return Ok(None);
+    }
+    let fd = dev
+        .try_clone_fd()
+        .map_err(|e| format!("scrub descriptor: {e}"))?;
+    Ok(Some(File::from(fd)))
+}
+
 pub fn main(args: &[String]) -> Result<(), String> {
     let c = parse(args)?;
     // Admission and CSPRNG challenge precede opening the storage device or any listener.
@@ -498,7 +540,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         if c.enroll_operation.is_some() {
             return observe_enrollment(&c, dev);
         }
-        let parts = build(&c, dev, wake, &admission)?;
+        let medium = medium(&dev)?;
+        let parts = build(&c, dev, wake, &admission, medium)?;
         crate::ublk::serve_node(&c, parts, efd, admission.nonce)
     }
     #[cfg(not(target_os = "linux"))]
@@ -511,7 +554,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         if c.enroll_operation.is_some() {
             return observe_enrollment(&c, dev);
         }
-        serve_replicas(build(&c, dev, Arc::new(|| {}), &admission)?)
+        serve_replicas(build(&c, dev, Arc::new(|| {}), &admission, None)?)
     }
 }
 
@@ -677,18 +720,16 @@ mod tests {
         )
     }
 
-    /// Every configuration of the node presents a renewed pair, though its log is broken.
-    #[test]
-    fn the_node_presents_a_renewed_pair_everywhere() {
+    /// Makes a CA in `dir`. What it returns installs a pair at a name's files, and returns its
+    /// certificate.
+    fn pki(dir: &std::path::Path) -> impl Fn(&str) -> Vec<u8> + use<> {
         use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
-        let dir = std::env::temp_dir().join(format!("flaminio-node-tls-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_path_buf();
         let mut ca = CertificateParams::new(vec![]).unwrap();
         ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
         std::fs::write(dir.join("ca.crt"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
-        // Installs a pair at `name`'s files, and returns its certificate.
-        let install = |name: &str| {
+        move |name: &str| {
             let mut p = CertificateParams::new(vec![]).unwrap();
             p.subject_alt_names = vec![
                 SanType::URI("spiffe://td/flaminio/node/n1/io".try_into().unwrap()),
@@ -705,7 +746,15 @@ mod tests {
             std::fs::write(dir.join(format!("{name}.crt")), cert.pem()).unwrap();
             std::fs::write(dir.join(format!("{name}.key")), key.serialize_pem()).unwrap();
             cert.der().to_vec()
-        };
+        }
+    }
+
+    /// Every configuration of the node presents a renewed pair, though its log is broken.
+    #[test]
+    fn the_node_presents_a_renewed_pair_everywhere() {
+        let dir = std::env::temp_dir().join(format!("flaminio-node-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let install = pki(&dir);
         let first = install("io");
         install("peer");
         let peer = Files {
@@ -794,6 +843,186 @@ mod tests {
         let e = parse(&args(&["--max-maintenance", "17"])).err().unwrap();
         assert_eq!(e, "--max-maintenance must be 0 to 16");
         assert!(parse(&args(&["--max-maintenance"])).is_err());
+    }
+
+    #[test]
+    fn scrub_flags_are_bounded() {
+        let scrub = |extra: &[&str]| parse(&args(extra)).map(|c| c.scrub);
+        assert_eq!(scrub(&[]), Ok(ScrubConfig::default()));
+        for (rate, period, hours) in [
+            ("1", "1", Some(1)),
+            ("1024", "87600", Some(87_600)),
+            ("7", "off", None),
+        ] {
+            let got = scrub(&["--scrub-rate-mib", rate, "--scrub-period-hours", period]);
+            assert_eq!(
+                got,
+                Ok(ScrubConfig::new(rate.parse().unwrap(), hours).unwrap())
+            );
+        }
+        // Each alone leaves the other's default.
+        let got = scrub(&["--scrub-period-hours", "off"]);
+        assert_eq!(got, Ok(ScrubConfig::new(32, None).unwrap()));
+        for (flag, values) in [
+            ("--scrub-rate-mib", ["0", "1025", "off", "-1", "", "1.5"]),
+            (
+                "--scrub-period-hours",
+                ["0", "87601", "OFF", "-1", "", "14d"],
+            ),
+        ] {
+            for value in values {
+                assert!(scrub(&[flag, value]).is_err(), "{flag} {value:?}");
+            }
+            assert!(scrub(&[flag]).is_err());
+            assert!(USAGE.contains(flag));
+        }
+    }
+
+    /// `build` on a real file and the real engine thread. A pass finds the block that was damaged
+    /// under the store, reading the medium; a buffered store has no scrub.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pass_reads_the_medium_and_a_buffered_store_has_none() {
+        use crate::runtime::{Node, Runtime};
+        use crate::test_support::{Clock, NONCE, token_key};
+        use flaminio_node::clock::{ClockDomain, ClockQualification};
+        use flaminio_store::ChunkKey;
+        use flaminio_uring::{EventFd, UringDevice};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("flaminio-node-scrub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        pki(&dir)("io");
+        let token = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        std::fs::write(dir.join("token.pub"), token.public_key_pem()).unwrap();
+        let disk = dir.join("disk");
+        File::create(&disk)
+            .and_then(|f| f.set_len(256 << 20))
+            .unwrap();
+        if let Err(e) = UringDevice::open(&disk, true) {
+            std::fs::remove_dir_all(dir).unwrap();
+            eprintln!("skipped, no direct I/O here: {e}");
+            return;
+        }
+        let mut c = parse(&args(&[
+            "--scrub-period-hours",
+            "off",
+            "--scrub-rate-mib",
+            "64",
+        ]))
+        .unwrap();
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.pki = dir.clone();
+        c.state_dir = dir.join("state");
+        c.device = disk.to_str().unwrap().into();
+
+        // 64 stored blocks. The first one is then overwritten behind the store's back.
+        let dev = UringDevice::open(&disk, true).unwrap();
+        format_if_asked(&dev, &c.device, true, false).unwrap();
+        let mut store = Store::open(dev, StoreConfig::default()).unwrap();
+        let key = ChunkKey {
+            volume: flaminio_node::volume_uuid("v"),
+            index: 0,
+        };
+        store.create_chunk(key, 1 << 20, 1 << 20, 1).unwrap();
+        store.write(key, 0, &[0x5A; 256 << 10], 1, 1).unwrap();
+        // Else the recovery would find the damage, and drop the write.
+        store.checkpoint().unwrap();
+        drop(store);
+        let dev = UringDevice::open(&disk, true).unwrap();
+        let mut block = flaminio_uring::AlignedBuf::zeroed(4096);
+        let at = (0..256 << 20)
+            .step_by(4096)
+            .find(|&at| {
+                dev.read_at(at, &mut block).unwrap();
+                block.iter().all(|&b| b == 0x5A)
+            })
+            .expect("the stored data");
+        dev.write_at(at, &flaminio_uring::AlignedBuf::copy_of(&[1; 4096]))
+            .unwrap();
+        drop(dev);
+
+        for buffered in [false, true] {
+            let dev = UringDevice::open(&disk, !buffered).unwrap();
+            let efd = Arc::new(EventFd::new().unwrap());
+            let signal = efd.clone();
+            let wake: Wake = Arc::new(move || signal.signal());
+            let domain = ClockDomain::new(
+                Arc::new(Clock::default()),
+                ClockQualification::new(1, 1, 1000).unwrap(),
+            );
+            let admission = crate::clock::Admission {
+                domain: Arc::new(domain.unwrap()),
+                nonce: NONCE,
+            };
+            let medium = medium(&dev).unwrap();
+            assert_eq!(medium.is_none(), buffered);
+            let parts = build(&c, dev, wake.clone(), &admission, medium).unwrap();
+            let runtime = Runtime::new(
+                admission.domain.clone(),
+                parts.sender,
+                wake,
+                "01234567-89ab-cdef-0123-456789abcdef".into(),
+                1,
+                "n1".into(),
+                8,
+                Default::default(),
+                0,
+            );
+            let node = Arc::new(Node::new(parts.engine, runtime.clone(), efd));
+            let engine = std::thread::spawn(move || node.drive(parts.inputs));
+            let clock = crate::control::ClockControl {
+                domain: admission.domain.clone(),
+                nonce: NONCE,
+                key: token_key(),
+            };
+            let ask = |line: &str| {
+                let (mut client, server) = UnixStream::pair().unwrap();
+                writeln!(client, "{line}").unwrap();
+                crate::control::serve(server, &mpsc::channel().0, &runtime, &clock);
+                let mut answer = String::new();
+                BufReader::new(client).read_line(&mut answer).unwrap();
+                answer.trim_end().to_string()
+            };
+            let status = || -> serde_json::Value {
+                let answer = ask("scrub status");
+                serde_json::from_str(answer.strip_prefix("ok ").unwrap()).unwrap()
+            };
+            if buffered {
+                assert_eq!(status()["state"], "unavailable");
+                assert_eq!(status()["reason"], "buffered");
+                assert_eq!(ask("scrub start"), "error: scrub unavailable");
+                assert_eq!(ask("scrub stop"), "error: scrub unavailable");
+            } else {
+                assert_eq!(status()["state"], "idle");
+                // The flags, not the defaults.
+                assert_eq!(status()["rate_mib"], 64);
+                assert!(status()["next_start"].is_null());
+                assert_eq!(ask("scrub start"), "ok started 1");
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while status()["last"].is_null() {
+                    assert!(Instant::now() < deadline, "the pass does not end");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let last = &status()["last"];
+                assert_eq!(last["result"], "complete");
+                assert_eq!(
+                    (&last["checked_blocks"], &last["mismatches"]),
+                    (&63.into(), &1.into())
+                );
+                let finding = &last["findings"][0];
+                assert_eq!(finding["volume"], key.volume.to_string());
+                assert_eq!(
+                    (&finding["chunk"], &finding["block"]),
+                    (&0.into(), &0.into())
+                );
+                assert_eq!(finding["kind"], "mismatch");
+            }
+            runtime.send(Input::Stop);
+            engine.join().unwrap().unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

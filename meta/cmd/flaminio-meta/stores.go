@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/domain"
 )
 
@@ -73,44 +74,6 @@ func chunkReport(present map[string]domain.ReplicaRef, generations map[string]ui
 	return r
 }
 
-// readChunks reads a volume's chunks. Pages are of one revision: a change to a large volume starts
-// its reading again, a few times.
-func readChunks(ctx context.Context, c metav1.MetadataServiceClient, id string) (chunks []*metav1.ChunkMeta, err error) {
-	for range 5 {
-		if chunks, err = readChunksOnce(ctx, c, id); status.Code(err) != codes.Aborted {
-			break
-		}
-	}
-	return chunks, err
-}
-
-func readChunksOnce(ctx context.Context, c metav1.MetadataServiceClient, id string) ([]*metav1.ChunkMeta, error) {
-	v, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: id})
-	if err == nil {
-		return v.GetVolume().GetChunks(), nil
-	}
-	var chunks []*metav1.ChunkMeta
-	r := &metav1.ReadIdentityVolumePageRequest{Volume: id, Limit: 128}
-	for {
-		page, pageErr := c.ReadIdentityVolumePage(ctx, r)
-		if pageErr != nil && len(chunks) == 0 && status.Code(pageErr) != codes.Aborted {
-			return nil, err
-		}
-		if pageErr != nil {
-			return nil, pageErr
-		}
-		for _, ch := range page.GetChunks() {
-			chunks = append(chunks, ch.GetChunk())
-		}
-		if page.GetComplete() {
-			return chunks, nil
-		}
-		h := page.GetHeader()
-		r.FirstEpoch, r.LegacyIncarnation, r.NextChunk = h.GetFirstEpoch(), h.GetLegacyIncarnation(), page.GetNextChunk()
-		r.ExpectedHeaderRevision, r.ExpectedReplicaGateRevision = page.GetHeaderRevision(), page.GetReplicaGateRevision()
-	}
-}
-
 // reportStores writes one JSON line for each volume and chunk with something to report.
 func reportStores(ctx context.Context, c metav1.MetadataServiceClient, only string, out io.Writer) error {
 	nodes, err := c.ListNodes(ctx, &metav1.ListNodesRequest{})
@@ -132,7 +95,7 @@ func reportStores(ctx context.Context, c metav1.MetadataServiceClient, only stri
 	}
 	enc := json.NewEncoder(out)
 	for _, id := range ids {
-		chunks, err := readChunks(ctx, c, id)
+		v, err := relocate.ReadVolume(ctx, c, id)
 		switch status.Code(err) {
 		case codes.OK:
 		case codes.FailedPrecondition, codes.DataLoss, codes.Aborted:
@@ -148,7 +111,7 @@ func reportStores(ctx context.Context, c metav1.MetadataServiceClient, only stri
 		default:
 			return err
 		}
-		for i, ch := range chunks {
+		for i, ch := range v.GetChunks() {
 			if r := chunkReport(present, generations, ch); r != nil {
 				n := uint32(i)
 				r.Volume, r.Chunk = id, &n

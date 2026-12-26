@@ -75,6 +75,7 @@ import (
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/control/drain"
 	"github.com/flaminio/flaminio/control/rebuild"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
 	"github.com/flaminio/flaminio/pkg/captoken"
@@ -400,13 +401,22 @@ func rebuildStatus(ctx context.Context, c metav1.MetadataServiceClient, args []s
 	return err
 }
 
+// timeLimit is how long a command may take: long for those that wait, or that read all the chunks of a
+// large volume or of every one.
+func timeLimit(command string) time.Duration {
+	switch command {
+	case "drain", "forget", "releases", "rebuild-status", "capacity-init", "move", "stores":
+		return 30 * time.Minute
+	}
+	return 30 * time.Second
+}
+
 // requestMove asks for a move of the chunk's replica between two nodes, by the stores they have.
 func requestMove(ctx context.Context, c metav1.MetadataServiceClient, volume string, chunk uint32, from, to string) (*metav1.MoveReplicaResponse, error) {
-	g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: volume})
+	v, err := relocate.ReadVolume(ctx, c, volume)
 	if err != nil {
 		return nil, err
 	}
-	v := g.GetVolume()
 	if uint64(chunk) >= uint64(len(v.GetChunks())) {
 		return nil, fmt.Errorf("%s has %d chunks, no chunk %d", volume, len(v.GetChunks()), chunk)
 	}
@@ -546,13 +556,10 @@ func client(args []string, stdout, stderr io.Writer) error {
 	}
 	defer conn.Close()
 	c := metav1.NewMetadataServiceClient(conn)
-	timeout := 30 * time.Second
-	if args[0] == "drain" || args[0] == "forget" || args[0] == "releases" || args[0] == "rebuild-status" || args[0] == "capacity-init" { // the last four read every volume's chunks
-		timeout = 30 * time.Minute
-		if args[0] == "drain" && len(args) > 2 {
-			if timeout, err = time.ParseDuration(args[2]); err != nil {
-				return err
-			}
+	timeout := timeLimit(args[0])
+	if args[0] == "drain" && len(args) > 2 {
+		if timeout, err = time.ParseDuration(args[2]); err != nil {
+			return err
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

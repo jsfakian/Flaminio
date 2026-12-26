@@ -123,6 +123,12 @@ for arg in --randseed=7411 --size=4M --log_avg_msec=1000 --log_unix_epoch=1; do
     if ! rg -qx -- "$arg" "$t/write.args" || ! rg -qx -- "$arg" "$t/fio.args"; then fail "load changed $arg"; fi
 done
 rg -qx -- --verify_only "$t/fio.args" || fail "verify-only was not retained"
+rg -qx -- --offset=0 "$t/fio.args" || fail "the whole range does not start at 0"
+DEV=/dev/ublkb17 SIZE=4M OFFSET=64M LOG="$t/fio-three" bash "$t/load" >/dev/null
+rg -qx -- --offset=64M "$t/fio.args" || fail "OFFSET does not reach fio"
+for bad in x -1 '1;id' 064M; do
+    if DEV=/dev/ublkb17 SIZE=4M OFFSET=$bad LOG="$t/fio-bad" bash "$t/load" >/dev/null 2>&1; then fail "OFFSET $bad"; fi
+done
 ! rg -q -- '--runtime|--time_based|--io_size' "$t/fio.args" || fail "finite size was cut off"
 [[ -f $t/fio-one.json && -f $t/fio-two.json && -f $t/fio-one.times ]] || fail "outputs collide"
 echo 'multi-volume-test: ids, device paths, quoted env, recorded mount guards, cleanup order, archive boundary and finite verification pass'

@@ -182,3 +182,118 @@ Reviewers: plan-reviewer (design-code and design-security, one agent).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+### Review of the fixture's boundary and of the fitted plan — 135d14ca
+
+Reviewer: plan-reviewer. The fixture is clear to build under F1-1 to F1-4, which are settled in decisions.md, items 12 to 16.
+
+- **F1-1, Medium:** the refusal that the design relies on does not exist any more. Item 12.
+- **F1-2, Medium:** `scrub-build` could pass with a fixture binary installed. Items 13, 14.
+- **F1-3, Medium:** the damage and the restore could run at once. Item 15.
+- **F1-4, Medium:** the lab's VMs do not run the data plane now. Item 16.
+- **F1-5, Low:** the fixture under a quarantined clock. Item 17.
+- **F1-6, Low:** the lint missed cargo aliases and Dockerfiles. Item 18.
+- **F1-7, Low:** the pin does not outlive the process. Item 19.
+- **F1-8, Low:** item 5 narrowed the spec. Changed: the pass goes on.
+- **F1-9, Low:** a pinned cluster showed in the heartbeat's figures. Item 20.
+- **F1-10, Low; F1-11 to F1-13, Nits:** items 21 and 22. **F1-14, Nit:** a fixture build stays in `target/debug` after its tests. Accepted: nothing
+  uses that path.
+
+### Unit A, round 1 — 23acb6cf
+
+Reviewer: code-reviewer. No finding in the product code: no false finding, missed block, reuse of a cluster or wrong count. Four on the tests:
+
+- **A1-1, Medium:** no test had an absent map page. Fixed: `data_behind_absent_map_pages_is_checked`.
+- **A1-2, Medium:** no test had a changed block whose read fails. Fixed: `a_block_deleted_while_its_read_fails_is_skipped`.
+- **A1-3, Low:** nor a cluster unmapped between two of its reads. Fixed: `a_cluster_unmapped_between_two_of_its_reads_does_not_shift_the_next`.
+- **A1-4, Low:** the race test could fail on correct code, for a block that came back to its place. Fixed: it compares after every change;
+  `the_race_knows_a_block_that_came_back_to_its_place`.
+- **A1-5, Nit:** the estimate of what is left can be 0 before the end. Said in its comment.
+
+The reviewer's change to the code for each of A1-1 to A1-3 now fails the test named, and that one alone.
+
+### Unit B, round 1, with unit A's fixes — 1847fbdf
+
+Reviewer: code-reviewer. Unit A's findings are closed. No defect in the driver. Three points, all fixed:
+
+- **B1-1, Low:** no test read as a client while a pass's read is held. `held_reads_hold_neither_the_target_nor_a_replica` does now, and
+  compares the bytes.
+- **B1-2, Low:** nothing tested the stop of a quarantined node during a pass. `a_quarantined_clock_does_not_stop_a_pass` does now: it fails
+  without the call.
+- **B1-3, Nit:** the disk's totals left out the running pass, though S9 says "since the node started". They have its blocks and findings now.
+
+### Units A to C, security, round 1 — 8bb23389
+
+Reviewer: security-reviewer. Range from 577c5211. One finding:
+
+- **SA1-1, Low:** a map that names a cluster twice, with valid checksums, made the estimate of what is left underflow. A debug build ended, a
+  release build showed a wrong number. Fixed: it saturates; `a_cluster_named_twice_does_not_fail_the_start_of_a_pass`.
+
+### Unit C, round 1, with unit B's fixes — 8bb23389
+
+Reviewer: code-reviewer. Unit B's findings are closed. No defect in the daemon.
+
+- **C1-1, Medium:** no test showed that the two flags reach the engine. `a_pass_reads_the_medium_and_a_buffered_store_has_none` reads both from
+  the status now, and fails when the defaults are used instead.
+- **C1-2, Nit:** the usage text read as if `--buffered` refused the flags. Reworded.
+
+### Unit L, round 1, with the fixes before it — f15a756c
+
+Reviewer: code-reviewer. SA1-1, C1-1 and C1-2 are closed. Nothing Low or worse.
+
+- **L1-1, Nit:** the lint let a condition such as `any(feature, unix)` pass. Fixed: it takes only the three plain forms; its test has the case.
+
+### Paged volumes (decisions, item 32), round 1 — 5085c5eb
+
+Reviewer: code-reviewer. No safety problem. 1 Medium, 3 Low, 2 Nits, all fixed in the next commit on them.
+
+- **P1-1, Medium:** `flaminio-meta move` read a large volume under a limit of 30 s. It has 30 minutes now, as `stores`.
+- **P1-2, Low:** a refusal of a later page, such as a quarantined chunk, was replaced by "paged volume". The page's own is given.
+- **P1-3, Low:** the follow-up still called the gap open.
+- **P1-4, Low:** a volume being copied would often be unavailable, since each change started its read again. The read goes on now.
+- **P1-5, Nit:** a damaged volume ended the drain's step. It was passed over then; undone by P2-1. **P1-6, Nit:** a comment.
+
+**Round 2** — `c1e3064d..49581729`, the same reviewer. P1-1 to P1-4 and P1-6 are closed.
+
+- **P2-1, Medium:** the fix of P1-5 let a drain succeed over a volume with missing chunk records, which `CheckDrain` cannot count: the node may hold
+  the copy. **Fixed:** undone. The drain ends with the error, for paged volumes too, and a test of `Run` holds it.
+- **P2-2, Nit:** item 32 did not say why the rebuild's report is safe. **Fixed.**
+
+### Units L and S, security round 1 — 8bb23389..c1e3064d
+
+Reviewer: security-reviewer. No hole. SA1-1 and L1-1 stay closed.
+
+- **SL-1, Low:** a restore cut off while it deleted what it had saved did not repeat its conclusion, or failed for good. Nothing wrong was written.
+  **Fixed:** the conclusion is read first and written in one step, and `lease` goes first; `scrub-test.sh` has three such states.
+
+### Paged volumes, round 3 — 071723b8
+
+The same reviewer. P2-1 and P2-2 are closed; nothing is wrong in the commit itself.
+
+- **P3-1, Low:** older code of the service, reached by the drain now: a volume deleted while a page of it was read was reported as lost data.
+  **Fixed:** the page checks first whether the volume changed (`meta/service/paged.go`), with a test on both stores.
+
+**Round 4** — `25276dac`, the same reviewer: P3-1 is closed, nothing left.
+
+### Conformance — 7aadd0e1
+
+S1 to S12 are implemented as decided; the lab run of S11 and the measurement of S7 are owed. One FAIL, Low: no test made the raw write or read of the
+lab check fail. **Fixed:** `scrub-test.sh` has both, for the program and for the whole check (the flush: decisions, item 33). The docs now say in each
+place that the check and the measurement are owed. `make test`, `race`, `contracts`, `hygiene`, `sim`, `sanitize QUICK=1` and `meta-interop` passed at 7aadd0e1.
+
+### Unit S, code round 1 — c1e3064d and 7aadd0e1
+
+Reviewer: code-reviewer. No write to a wrong place, and no false pass. 1 Medium, 5 Lows, 4 Nits, all fixed.
+
+- **S1-1, Medium:** no test held that the later passes must end `complete`. **S1-5, Low:** nor that a failed node which is alive is refused, nor that the last
+  restore must put something back. **S1-6, Low:** nor that `lease` goes first in the removal. Each has a test now, checked with the fault put in.
+- **S1-2, Low:** after a corrupt that wrote nothing, the check said that the block stays wrong. What was saved is dropped then, and the restore says so.
+- **S1-3, Low:** a Ctrl-C in the last pass hid the command that deletes the volume. It comes first now.
+- **S1-4, Low:** the guide left the fixture build on fl-c.
+- **Nits:** where the reason of a failed restore is; a stub's exit status; the restore's words after a reboot; the block-device guard is tested.
+
+**Round 2** — `7aadd0e1..18f8f287`, the same reviewer. All ten are closed.
+
+- **S2-1, Low:** a restore after a failed step 5 named the wrong place for its reason. **S2-2, Nit:** the script's header. **Fixed,** with a test.

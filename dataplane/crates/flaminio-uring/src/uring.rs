@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -218,6 +218,12 @@ impl UringDevice {
     /// Whether the device bypasses the page cache.
     pub fn is_direct(&self) -> bool {
         self.direct
+    }
+
+    /// Another descriptor of the open device, with the same `O_DIRECT` mode, for reads at an
+    /// offset by another thread. The exclusive claim on a block device lasts until both are closed.
+    pub fn try_clone_fd(&self) -> io::Result<OwnedFd> {
+        self.file.as_fd().try_clone_to_owned()
     }
 
     fn needs_bounce(&self, data: &[u8]) -> bool {
@@ -1032,6 +1038,33 @@ mod tests {
             let mut one = vec![0u8; 4096];
             dev.read_at(4096, &mut one).unwrap();
             assert!(one.iter().all(|&x| x == 0xEE));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cloned_descriptor_reads_what_the_device_holds() {
+        use std::os::unix::fs::FileExt;
+        for direct in [false, true] {
+            let (dev, path) = temp_device(1 << 20, direct);
+            let clone = File::from(dev.try_clone_fd().unwrap());
+            dev.write_at(8192, &AlignedBuf::copy_of(&[7; 4096]))
+                .unwrap();
+            let mut buf = AlignedBuf::zeroed(4096);
+            clone.read_exact_at(&mut buf, 8192).unwrap();
+            assert!(buf.iter().all(|&b| b == 7));
+            let flags = |fd: RawFd| {
+                std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+                    .unwrap()
+                    .lines()
+                    .find(|l| l.starts_with("flags:"))
+                    .map(|l| i32::from_str_radix(l[6..].trim(), 8).unwrap())
+                    .unwrap()
+            };
+            assert_eq!(flags(clone.as_raw_fd()) & libc::O_DIRECT != 0, direct);
+            // It is a descriptor of its own: the device's end does not close it.
+            drop(dev);
+            clone.read_exact_at(&mut buf, 8192).unwrap();
             std::fs::remove_file(path).unwrap();
         }
     }

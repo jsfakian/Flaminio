@@ -70,6 +70,20 @@ func (s *Service) ReadIdentityVolumePage(ctx context.Context, r *metav1.ReadIden
 	out := &metav1.ReadIdentityVolumePageResponse{
 		Header: identityVolumePB(h, nil), HeaderRevision: hrev, ReplicaGateRevision: grev,
 	}
+	unchanged := func() error {
+		ok, err := s.kv.Check(ctx, []kv.Cmp{
+			{Key: volumeKey(h.ID), Rev: hrev},
+			{Key: replicaGateKey(h.ID), Rev: grev},
+			{Key: identityModeKey(), Rev: modeRev},
+		})
+		if err != nil {
+			return errStatus(err)
+		}
+		if !ok {
+			return status.Error(codes.Aborted, "page predicates changed")
+		}
+		return nil
+	}
 	end := min(int(r.GetNextChunk())+int(r.GetLimit()), count)
 	for i := int(r.GetNextChunk()); i < end; i++ {
 		e, found, err := s.kv.GetBounded(ctx, chunkKey(h.ID, uint32(i)), domain.MaxIdentityChunkBytes)
@@ -77,6 +91,9 @@ func (s *Service) ReadIdentityVolumePage(ctx context.Context, r *metav1.ReadIden
 			return nil, errStatus(err)
 		}
 		if !found {
+			if err := unchanged(); err != nil {
+				return nil, err // deleted meanwhile
+			}
 			return nil, status.Errorf(codes.DataLoss, "volume %q: chunk %d missing", h.ID, i)
 		}
 		c, err := domain.DecodeIdentityChunk(e.Value, h.Replicas)
@@ -90,16 +107,8 @@ func (s *Service) ReadIdentityVolumePage(ctx context.Context, r *metav1.ReadIden
 	}
 	out.NextChunk = uint32(end)
 	out.Complete = end == count
-	ok, err = s.kv.Check(ctx, []kv.Cmp{
-		{Key: volumeKey(h.ID), Rev: hrev},
-		{Key: replicaGateKey(h.ID), Rev: grev},
-		{Key: identityModeKey(), Rev: modeRev},
-	})
-	if err != nil {
-		return nil, errStatus(err)
-	}
-	if !ok {
-		return nil, status.Error(codes.Aborted, "page predicates changed")
+	if err := unchanged(); err != nil {
+		return nil, err
 	}
 	_ = g
 	if err := checkIdentityReply(out, identityPageBound()); err != nil {

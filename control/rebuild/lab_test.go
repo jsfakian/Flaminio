@@ -18,6 +18,7 @@ import (
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
 	"github.com/flaminio/flaminio/control/rebuild"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
@@ -105,6 +106,10 @@ func (p *port) ListVolumes(ctx context.Context, q *metav1.ListVolumesRequest, _ 
 
 func (p *port) GetVolume(ctx context.Context, q *metav1.GetVolumeRequest, _ ...grpc.CallOption) (*metav1.GetVolumeResponse, error) {
 	return call(p, ctx, p.l.svc.GetVolume, q)
+}
+
+func (p *port) ReadIdentityVolumePage(ctx context.Context, q *metav1.ReadIdentityVolumePageRequest, _ ...grpc.CallOption) (*metav1.ReadIdentityVolumePageResponse, error) {
+	return call(p, ctx, p.l.svc.ReadIdentityVolumePage, q)
 }
 
 func (p *port) MoveReplica(ctx context.Context, q *metav1.MoveReplicaRequest, _ ...grpc.CallOption) (*metav1.MoveReplicaResponse, error) {
@@ -293,8 +298,8 @@ func clearMove(c *domain.IdentityChunk) {
 
 func (l *lab) get(volume string) *metav1.Volume {
 	l.t.Helper()
-	g, err := l.svc.GetVolume(context.Background(), &metav1.GetVolumeRequest{Id: volume})
-	return ok(l, g, err).GetVolume()
+	v, err := relocate.ReadVolume(context.Background(), &port{l, l.owner}, volume)
+	return ok(l, v, err)
 }
 
 func (l *lab) attach(volume, node string) {

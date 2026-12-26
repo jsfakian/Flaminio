@@ -56,6 +56,7 @@ use crate::net::{ConnId, Key, Net, NetCommand, NetEvent};
 use crate::replica::{
     ChunkCopy, Lookup, ReplicaService, Reply, SessionRef, assignment_from_pb, bytes32,
 };
+use crate::scrub::{Scrub, ScrubAnswer, ScrubConfig, ScrubReader, ScrubStatus};
 use flaminio_repl::msg::ReplicaGrantProof;
 use flaminio_repl::replica::{BootstrapAction, GrantPage};
 use flaminio_repl::types::{BootstrapId, Profile as IdentityProfile};
@@ -506,6 +507,29 @@ pub enum Input {
         volume: Option<String>,
         reply: mpsc::Sender<Vec<ChunkCopy>>,
     },
+    /// The scrub reader's answer to read `id`: the CRC-32C of each block, or the error.
+    ScrubDone {
+        id: u64,
+        result: std::io::Result<Vec<u32>>,
+    },
+    /// Start a pass over this node's disk, unless one runs.
+    ScrubStart {
+        reply: mpsc::Sender<ScrubAnswer>,
+    },
+    /// Stop the running pass. The answer does not wait for its end.
+    ScrubStop {
+        reply: mpsc::Sender<ScrubAnswer>,
+    },
+    ScrubStatus {
+        reply: mpsc::Sender<ScrubStatus>,
+    },
+    /// The lab's corruption fixture. Under a quarantined clock it gives no lease, and answers the
+    /// rest.
+    #[cfg(feature = "lab-tools")]
+    Fixture {
+        ask: crate::fixture::FixtureAsk,
+        reply: mpsc::Sender<Result<crate::fixture::FixtureAnswer, String>>,
+    },
     /// Test only: drop every request from other nodes' targets until this instant.
     #[doc(hidden)]
     Deafen {
@@ -538,6 +562,19 @@ pub enum Input {
     /// Nothing: wakes the engine's driver.
     Nop,
     Stop,
+}
+
+impl Input {
+    /// Whether it is about the scrub pass, which a quarantined clock does not stop.
+    fn is_scrub(&self) -> bool {
+        matches!(
+            self,
+            Self::ScrubDone { .. }
+                | Self::ScrubStart { .. }
+                | Self::ScrubStop { .. }
+                | Self::ScrubStatus { .. }
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -1647,7 +1684,9 @@ pub struct Engine<D: BlockDevice> {
     /// Large writes the frontend is copying in (zero copy) and has not handed over yet
     /// (docs/issues/10, S4).
     arrivals: BTreeMap<u64, Arc<AtomicUsize>>,
-    /// Where the resync summaries of every volume go ([`Self::set_log`]).
+    /// The scrub passes. None: the node has no reader for them.
+    scrub: Option<Scrub>,
+    /// Where the resync summaries of every volume and the scrub's lines go ([`Self::set_log`]).
     log: Box<dyn FnMut(&str) + Send>,
     /// The read-only frontends of each live attachment generation, by readonly device key, each
     /// with its own stop. Detaching the generation stops them all (issue #79, readonly block).
@@ -1769,6 +1808,7 @@ impl<D: BlockDevice> Engine<D> {
             // Through the setter, below, so that the replica service and the store hold too.
             commit_target_bytes: 0,
             arrivals: BTreeMap::new(),
+            scrub: None,
             log: Box::new(|line| eprintln!("{line}")),
             readonly: BTreeMap::new(),
             cluster_size: 0,
@@ -2057,6 +2097,7 @@ impl<D: BlockDevice> Engine<D> {
         match input {
             Input::Stop => {
                 self.settle_local(Instant::now());
+                self.shutdown_scrub();
                 return false;
             }
             Input::Detach { volume, generation } => self.detach(&volume, generation),
@@ -2092,6 +2133,11 @@ impl<D: BlockDevice> Engine<D> {
             Input::ListCopies { volume, reply } => {
                 let _ = reply.send(self.service.copies(volume.as_deref()));
             }
+            #[cfg(feature = "lab-tools")]
+            Input::Fixture { ask, reply } => {
+                let store = self.service.store_mut();
+                let _ = reply.send(crate::fixture::answer(store, ask, false));
+            }
             _ => {}
         }
         true
@@ -2121,8 +2167,16 @@ impl<D: BlockDevice> Engine<D> {
         std::mem::take(&mut self.out)
     }
 
-    /// The next time [`Engine::turn`] has work, if no input arrives before.
+    /// The next time the engine has work, if no input arrives before: [`Engine::turn`] at
+    /// [`Engine::next_turn`], [`Engine::scrub_step`] at [`Engine::scrub_due`].
     pub fn next_wakeup(&self) -> Instant {
+        let turn = self.next_turn();
+        self.scrub_due().map_or(turn, |due| turn.min(due))
+    }
+
+    /// The next time [`Engine::turn`] has work. A wake for the scrub alone needs no turn, which
+    /// looks at every request in flight.
+    pub fn next_turn(&self) -> Instant {
         let mut t = self.next_heartbeat;
         if self.registration == Registration::Needed {
             t = t.min(self.next_register);
@@ -2259,7 +2313,7 @@ impl<D: BlockDevice> Engine<D> {
     /// Handles one input. Returns false on [`Input::Stop`].
     pub fn handle(&mut self, input: Input) -> bool {
         let now = Instant::now();
-        if !self.admit() {
+        if !input.is_scrub() && !self.admit() {
             return self.reject_quarantined(input);
         }
         self.fail_store_targets();
@@ -2353,6 +2407,35 @@ impl<D: BlockDevice> Engine<D> {
             Input::ListCopies { volume, reply } => {
                 let _ = reply.send(self.service.copies(volume.as_deref()));
             }
+            Input::ScrubDone { id, result } => {
+                if let Some(scrub) = &mut self.scrub {
+                    scrub.done(self.service.store_mut(), now, id, &result, &mut *self.log);
+                }
+                self.scrub_step(now);
+            }
+            Input::ScrubStart { reply } => {
+                let _ = reply.send(match &mut self.scrub {
+                    Some(scrub) => scrub.start(self.service.store(), now, &mut *self.log),
+                    None => ScrubAnswer::Unavailable,
+                });
+            }
+            Input::ScrubStop { reply } => {
+                let _ = reply.send(match &mut self.scrub {
+                    Some(scrub) => scrub.stop(now, &mut *self.log),
+                    None => ScrubAnswer::Unavailable,
+                });
+            }
+            Input::ScrubStatus { reply } => {
+                let _ = reply.send(ScrubStatus {
+                    disk: flaminio_format::Uuid(self.service.store_id()),
+                    scrub: self.scrub.as_ref().map(Scrub::report),
+                });
+            }
+            #[cfg(feature = "lab-tools")]
+            Input::Fixture { ask, reply } => {
+                let store = self.service.store_mut();
+                let _ = reply.send(crate::fixture::answer(store, ask, true));
+            }
             Input::Deafen { until } => self.deaf_until = Some(until),
             Input::Detach { volume, generation } => self.detach(&volume, generation),
             Input::DetachMaintenance {
@@ -2392,6 +2475,7 @@ impl<D: BlockDevice> Engine<D> {
             Input::Nop => {}
             Input::Stop => {
                 self.settle_local(now);
+                self.shutdown_scrub();
                 return false;
             }
         }
@@ -2713,10 +2797,32 @@ impl<D: BlockDevice> Engine<D> {
         self.fail_store_targets();
     }
 
+    /// Goes on with the scrub pass, if it is due: at most one read is issued, or a bounded part
+    /// of the map scanned. For the thread that waits on [`Engine::next_wakeup`], after its turn
+    /// or flush, and not for one that serves client I/O.
+    pub fn scrub_step(&mut self, now: Instant) {
+        if let Some(scrub) = &mut self.scrub {
+            scrub.step(self.service.store_mut(), now, &mut *self.log);
+        }
+    }
+
+    /// When [`Engine::scrub_step`] has work. None while a pass's read is out, whose answer brings
+    /// the next, and with no pass to come.
+    pub fn scrub_due(&self) -> Option<Instant> {
+        self.scrub.as_ref().and_then(Scrub::due)
+    }
+
+    fn shutdown_scrub(&mut self) {
+        if let Some(scrub) = &mut self.scrub {
+            scrub.shutdown(Instant::now(), &mut *self.log);
+        }
+    }
+
     /// Runs the engine on this thread until [`Input::Stop`] or until every sender is gone.
     pub fn run(mut self, inputs: mpsc::Receiver<Input>, mut outputs: impl FnMut(Output)) -> Self {
         loop {
             self.turn();
+            self.scrub_step(Instant::now());
             for mut o in self.take_output() {
                 if let Output::Done { permit, .. } = &mut o
                     && let Some(p) = permit.take()
@@ -2943,7 +3049,15 @@ impl<D: BlockDevice> Engine<D> {
         self.arrivals.remove(&generation);
     }
 
-    /// Sends the log lines of resync summaries ([`resync_summary_line`]) to `sink`, not stderr.
+    /// Lets this node run scrub passes over its disk, through `reader`: on request, and by the
+    /// period of `cfg`, first one period after `now`. For when the engine is built. Without it
+    /// the scrub is unavailable: a pass must read the medium, which a buffered store cannot.
+    pub fn enable_scrub(&mut self, reader: Box<dyn ScrubReader>, cfg: ScrubConfig, now: Instant) {
+        self.scrub = Some(Scrub::new(reader, cfg, now, &mut *self.log));
+    }
+
+    /// Sends the log lines of resync summaries ([`resync_summary_line`]) and of the scrub to
+    /// `sink`, not stderr.
     pub fn set_log(&mut self, sink: Box<dyn FnMut(&str) + Send>) {
         self.log = sink;
     }

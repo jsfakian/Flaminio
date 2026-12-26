@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	metav1 "github.com/flaminio/flaminio/api/gen/go/flaminio/meta/v1"
+	"github.com/flaminio/flaminio/control/relocate"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
 	"github.com/flaminio/flaminio/meta/service"
@@ -166,11 +167,11 @@ func nodeNames(refs []*metav1.ReplicaRef) []string {
 func completeMoves(t *testing.T, c metav1.MetadataServiceClient, vol string) {
 	t.Helper()
 	ctx := context.Background()
-	g, err := c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: vol})
+	v, err := relocate.ReadVolume(ctx, c, vol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, ch := range g.GetVolume().GetChunks() {
+	for i, ch := range v.GetChunks() {
 		from, to := ch.GetMovingFromRef().GetNode(), ch.GetMovingToRef().GetNode()
 		if from == "" {
 			continue
@@ -186,7 +187,7 @@ func completeMoves(t *testing.T, c metav1.MetadataServiceClient, vol string) {
 			{ExpectedVer: ver + 2, NewIsrRefs: refsOf(final), ChangeReplicas: true, NewReplicaRefs: refsOf(dropped), ExpectedMoveOperation: ch.GetMoveOperation()},
 		} {
 			step.Chunk = uint32(i)
-			r, err := c.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: vol, Epoch: g.GetVolume().GetEpoch(), Changes: []*metav1.IsrChange{step}})
+			r, err := c.ChangeIsr(ctx, &metav1.ChangeIsrRequest{Volume: vol, Epoch: v.GetEpoch(), Changes: []*metav1.IsrChange{step}})
 			if err != nil || !r.GetApplied() {
 				t.Fatalf("chunk %d step %+v: %v %v", i, step, r, err)
 			}

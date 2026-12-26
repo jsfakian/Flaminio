@@ -30,6 +30,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 18 | CSI mount ownership checks not yet run | The admission policy on a real API server, `make csi-mount-test` in the shipped image, and a deployment on qualified nodes | Before release of #79 | [#79](https://github.com/jsfakian/Flaminio/issues/79) |
 | 19 | Capacity that placement knows | Built, first step: a ledger of what each node has promised, charged by creates, moves and replacements and refused beyond the watermarks. `make capacity-check` has not run yet. Open: a policy for each device class, with overcommit and the 90% watermark for moves by choice; an error for writes, and what a target does, when space runs out; a reserve for the largest failure domain ([#45](https://github.com/jsfakian/Flaminio/issues/45)); rebalancing; locality; alerts and metrics; several disks per node; measured operating limits; growth ([#70](https://github.com/jsfakian/Flaminio/issues/70)); retiring a lost store. Limits below | A run on hosts that can attach a volume | [#72](https://github.com/jsfakian/Flaminio/issues/72) |
 | 20 | Replacing the replicas of a failed node | Built, first step: node states, a wait that the service's outages do not count in, and moves that the metadata service requests; off by default. `make rebuild-test` has not run yet | A run on hosts that can attach a volume, then the open steps in §20 | [#45](https://github.com/jsfakian/Flaminio/issues/45) |
+| 21 | Scrubbing and repair | Built, first step: each node reads its disk's stored blocks and reports those that do not match their checksums. Nothing is repaired. `make scrub-check` has not run yet, and what a pass costs is not measured | A run on hosts that can run the fixture build, and the measurement, then the open steps in §21 | [#46](https://github.com/jsfakian/Flaminio/issues/46) |
 
 **Limits of the capacity ledger (#72):**
 - A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
@@ -515,3 +516,34 @@ replicas ([lab guide](lab.md#node-states-and-the-automatic-rebuild-45),
    compromised node can delay other nodes' transitions, moves and creations. It breaks nothing: what loses is
    tried again. To do: a limit of a node's changed registrations, or no bump for labels that placement does
    not read.
+8. **Done (#46): a large volume from before the identity records is drained, rebuilt and moved.** Enrollment marks a volume
+   `paged_legacy` when it has more chunks than one full answer holds, and `GetVolume` refuses it. The drain, the rebuild,
+   `flaminio-meta move` and `stores` read it with `ReadIdentityVolumePage`. Volumes created since are never paged. No
+   lab has one: this is shown by tests only.
+
+## 21. Scrubbing and repair
+
+Each node reads the stored blocks of its own disk every 14 days and reports the bad ones
+([lab guide](lab.md#scrub-passes-46), [spec](issues/46/spec.md)). A bad block is found, and stays bad.
+
+**Steps:**
+1. **Done (docs/issues/46): the pass, its status and its lab check.**
+2. **Left: two lab runs.** Neither has been done.
+   - `make scrub-check`. It runs on the data VMs, which cannot run the data plane since #83, and the physical nodes
+     get no fixture build without a review of its own. *Done when* it passes on a lab whose clock is admitted.
+   - The measurement: fio with and without a pass, and a pass's rate and length
+     ([procedure](lab.md#scrub-passes-46)). *Done when* it is recorded in `docs/benchmarks/`, and the default of
+     32 MiB/s is kept (within 10%) or lowered.
+3. **Open in #46,** in this order:
+   - comparing the chunks' digests across replicas: it finds copies that differ though each matches its checksum. A
+     digest does not tell blocks apart that differ under equal CRC-32C values (#44);
+   - the repair: a write under the volume's epoch, by its target, from an in-sync replica whose data verifies. It
+     must never put an older value over a newer one: a new safety rule, with its simulator check and injected bug.
+     A volume that no client holds needs a maintenance target for it;
+   - the same repair when a client's read finds a mismatch. Until then, a bad block read through the replica
+     service still costs that replica its place in the ISR, and the resync leaves the block bad;
+   - counts of bad blocks in a disk's health;
+   - the metadata pages and the journal, which are checked at recovery only.
+4. **Findings and the last pass's time do not outlive a restart.** Keeping them is a change of the on-disk format.
+   Until then a node restarted within its period runs no pass by itself.
+5. **No schedule across nodes:** two replicas of one chunk may be read at the same time, and during a rebuild.

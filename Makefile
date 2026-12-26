@@ -58,7 +58,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test test-fixture crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -66,10 +66,14 @@ build: ## Build the data plane (debug) and the Go services
 release: ## Build the data plane (release)
 	cd $(DATAPLANE) && $(CARGO) build --release
 
-test: ## Run all tests (Rust and Go, and the fuzz regression inputs)
+test: ## Run all tests (Rust, with and without the lab's fixture, and Go, and the fuzz regression inputs)
 	cd $(DATAPLANE) && $(CARGO) test
+	$(MAKE) --no-print-directory test-fixture
 	$(GO) test ./...
 	$(MAKE) --no-print-directory fuzz-regressions
+
+test-fixture: ## Tests of the three crates that have the lab's corruption fixture (#46), built with it
+	cd $(DATAPLANE) && $(CARGO) test --locked --features flaminio-io/lab-tools -p flaminio-store -p flaminio-node -p flaminio-io
 
 crash-test: ## Long crash-consistency campaign (CASES=50000)
 	cd $(DATAPLANE) && PROPTEST_CASES=$(CASES) $(CARGO) test --release -p flaminio-store --test crash_consistency
@@ -104,12 +108,16 @@ csi-admission-test: ## Opt-in, local Docker: the CSI admission policy on a real 
 
 lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellcheck, actionlint
 	cd $(DATAPLANE) && $(CARGO) clippy --all-targets -- -D warnings && $(CARGO) fmt --check
+	cd $(DATAPLANE) && $(CARGO) clippy --all-targets --features flaminio-io/lab-tools -p flaminio-store -p flaminio-node -p flaminio-io -- -D warnings
 	cd $(DATAPLANE)/fuzz && $(CARGO) clippy --all-targets --all-features -- -D warnings && $(CARGO) fmt --check
 	$(GO) vet ./...
 	@test -z "$$(gofmt -l api meta pkg control)" || { echo "gofmt needed:"; gofmt -l api meta pkg control; exit 1; }
 	$(BUF) lint
 	@if command -v shellcheck >/dev/null; then shellcheck -x $(SHELL_SCRIPTS) && echo "shellcheck: ok"; \
 	 else echo "shellcheck not installed (brew install shellcheck); skipped"; fi
+	@bash scripts/tools/fixture-feature-lint.sh .
+	@bash scripts/tools/fixture-feature-lint-test.sh
+	@bash scripts/tools/deploy-test.sh
 	@bash scripts/tools/bench-reference-test.sh
 	@bash scripts/tools/bench-ab-harness-test.sh
 	@bash scripts/tools/multi-volume-test.sh
@@ -123,6 +131,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/releases-test.sh
 	@bash scripts/tools/capacity-test.sh
 	@bash scripts/tools/rebuild-test.sh
+	@bash scripts/tools/scrub-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -288,7 +297,7 @@ net-check: ## End-to-end check: fl-a -> rhythm-backup -> fl-b
 ##@ Lab: metadata (phase 1; VM=w is the witness, VM=cluster all three)
 
 .PHONY: node-up node-down node-status vol-create vol-attach vol-show vol-delete node-fault node-fault-both multi-vol
-node-up: ## Phase-1 nodes (MAX_VOLUMES=8, MAX_MAINTENANCE=2, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
+node-up: ## Phase-1 nodes (MAX_VOLUMES=8, MAX_MAINTENANCE=2, SCRUB_RATE_MIB=32, SCRUB_PERIOD_HOURS=336 or off, STATE_DIR=/var/lib/flaminio; FORMAT=1 reformats disks and writes a new store UUID)
 	FORMAT=$(or $(FORMAT),0) $(LAB) node up $(VM)
 
 node-down: ## Stop the phase-1 nodes
@@ -345,6 +354,22 @@ capacity-check: ## Creates and a move charge the nodes' capacity ledgers and sto
 .PHONY: rebuild-test
 rebuild-test: ## Automatic rebuild: fl-b stopped, then declared failed, under verified writes; each node alone then serves every byte (no other volume may exist)
 	$(LAB) rebuild-test
+
+.PHONY: scrub-start scrub-stop scrub-status scrub-build scrub-check
+scrub-start: ## Start a scrub pass: a node reads and checks every stored block of its own disk (VM=a|b|c or a physical node; default a and b)
+	$(LAB) scrub-start $(VM)
+
+scrub-stop: ## Stop the scrub pass that runs (VM as above)
+	$(LAB) scrub-stop $(VM)
+
+scrub-status: ## The scrub's running and last pass, with their findings, as JSON (VM as above)
+	$(LAB) scrub-status $(VM)
+
+scrub-build: ## Before a measurement: every data node, or VM="a rhythm", runs its installed build, without the lab's corruption fixture
+	$(LAB) scrub-build $(filter-out all,$(VM))
+
+scrub-check: ## A block damaged on a replica's disk is found by a scrub, and put back (TARGET=a|b|c CONFIRM=yes; needs LAB_TOOLS=1 make deploy); RESTORE=<run> after a killed run; then VOL=<run> make vol-delete
+	TARGET='$(TARGET)' RESTORE='$(RESTORE)' CONFIRM='$(CONFIRM)' $(LAB) scrub-check
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover
@@ -523,8 +548,9 @@ lab-test: ## Every lab test, in order: overlay, metadata, node fault, partition,
 ##@ Lab: build, test, benchmark
 
 .PHONY: deploy vm-lint vm-test vm-crash-test bench-raw bench-store
-deploy: ## Copy the working tree to the VMs and build (release)
-	$(LAB) deploy $(VM)
+# As a part of lab-up it takes no LAB_TOOLS: a fixture build is only ever asked for by name.
+deploy: ## Copy the working tree to the VMs and build (release; LAB_TOOLS=1: flaminio-io with the lab's corruption fixture, until the next deploy)
+	LAB_TOOLS='$(if $(filter deploy,$(MAKECMDGOALS)),$(LAB_TOOLS))' $(LAB) deploy $(VM)
 
 vm-lint: ## clippy inside a VM: also checks the Linux-only code (io_uring, ublk)
 	$(LAB) lint $(if $(filter all,$(VM)),a,$(VM))

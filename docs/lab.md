@@ -400,7 +400,8 @@ A node is `flaminio-io node` as the systemd unit `flaminio-node`:
 The current runtime takes `--max-volumes 1..16` (default 8), passed by `node.sh` as
 `MAX_VOLUMES`, `--max-maintenance 0..16` (default 2, 0 starts none; `MAX_MAINTENANCE`, passed only if
 set), the [maintenance targets](#a-third-data-node-and-drains-step-6) it runs at a time, which take no
-device and none of the volumes' places, and `--state-dir` (default `/var/lib/flaminio`, `STATE_DIR` in the script).
+device and none of the volumes' places, the scrub's `--scrub-rate-mib` and `--scrub-period-hours`
+([below](#scrub-passes-46)), and `--state-dir` (default `/var/lib/flaminio`, `STATE_DIR` in the script).
 Persist this directory across process and host restarts; its `epochs/VOLUME` marks must not be
 removed when a volume is detached or recreated. The directory is mode 0700 and owned by the
 node user. Mark persistence runs outside the engine lock and precedes every new target Hello.
@@ -463,6 +464,98 @@ scripts/lab.sh phys node-up rhythm        # restore: the node with its default s
 - Exit 0 is a pass, 1 a failure, 2 a refusal (nothing was changed), 3 unsupported. The result is
   also in `.lab/block-contracts/<run>.json`.
 
+### Scrub passes (#46)
+
+A pass reads every stored block of one node's disk and compares it with its checksum
+([spec](issues/46/spec.md)). It only reads. **Nothing is repaired:** the replica stays in its ISRs, and serves a
+bad block as before. A node starts a pass by itself 14 days after its start, and then 14 days after each pass
+ended. **A restart begins the period again**, and forgets the last pass and its findings: a node restarted more
+often than its period runs no pass by itself.
+
+```bash
+make scrub-start VM=b             # "started 3", or "already-running 3"; VM=a|b|c or a physical node; default a and b
+make scrub-status VM=b            # JSON; scripts/lab.sh scrub-status b | jq .last   leaves make's own lines out
+make scrub-stop VM=b              # "stopping 3", or "idle"; the pass ends once its read is back
+SCRUB_RATE_MIB=64 SCRUB_PERIOD_HOURS=off make node-up      # 1 to 1024 (default 32); 1 to 87600 (default 336), or off
+```
+
+A start or a stop that got no answer may still have happened: look at the status. The rate is a ceiling. What a pass
+costs the clients, and how long it takes, **has not been measured**; at 32 MiB/s, 100 GiB of stored blocks take at
+least 53 minutes.
+
+**The status:**
+- `running` and `last` are passes: number (`pass`), `start`, `end`, `result` (`complete`, `stopped`, `failed`),
+  `reason` (`operator`, `shutdown`, `poisoned`), blocks checked, skipped (written meanwhile) and about how many
+  are left, and the findings. `since_start` has the sums since the node started, with the running pass.
+- A finding is a block that did not match its checksum twice (`mismatch`), or that could not be read
+  (`unreadable`): volume, chunk, layer, and the 4 KiB block within the chunk. A pass lists its first 1,024;
+  `omitted_findings` counts the others. A later write to the block does not take it off the list; the next pass
+  does. The node logs each one that is listed.
+- `next_start` is when the next pass starts by itself. Times are in seconds since 1970, worked out anew for each
+  answer: do not compare those of two answers. Passes count from 1 again after a restart: a pass is known by its
+  number and `generation`.
+- `state` `unavailable`, with reason `buffered`: a node started with `--buffered` runs no pass.
+
+**Which volume is it?** A replica knows no volume names. A finding has the store's id, as `node.sh copies` prints
+it: the first 16 bytes of the SHA-256 of `flaminio-volume:` and the name. For `vol1`:
+
+```bash
+printf 'flaminio-volume:%s' vol1 | sha256sum | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12}).*/\1-\2-\3-\4-\5/'
+```
+
+**Measuring beside a pass.** This is not done yet. Before any measurement:
+1. `make scrub-build`: every data node must run the flaminio-io that is installed there, and a default build. A
+   node that does not run fails it; to ask only some, `make scrub-build VM="rhythm rhythm-backup"`. The bench
+   targets do not ask by themselves;
+2. start the nodes with `SCRUB_PERIOD_HOURS=off`, so that no pass starts by itself;
+3. then the [performance plan](performance-plan.md)'s rules: fio's 4K QD32 and 1M reads and writes on vol1, three
+   interleaved runs with and without a pass, on the target's node and then on the other replica's. Record the pass's
+   rate and length, the throughput and p99 of fio, the binaries' hashes and the raw logs. The default rate stays if the
+   results with a pass are within 10%.
+
+**`make scrub-check TARGET=a CONFIRM=yes`** shows that a pass finds a damaged block, and nothing else. **It has not
+run: the run is owed, and no result exists.** The lab's VMs cannot run the data plane since #83: there it refuses with
+that reason, before it changes anything. The physical nodes get no fixture build. On a volume of its own (1 GiB,
+RF 2, `scrub-…`), attached on TARGET, with fio writing and verifying from 64 MiB on:
+1. on the other replica's node, one bit of the volume's first block is flipped **on the disk, under the running
+   node**. The block is saved first;
+2. a pass there ends complete, with exactly that block as its finding;
+3. a pass on TARGET ends complete, with none;
+4. no epoch or ISR changed, no session failed, and fio's data verifies;
+5. the saved block is written back, and a pass there finds nothing.
+
+It needs a build that can lease the block meanwhile, on every data node:
+
+```bash
+LAB_TOOLS=1 make deploy                    # flaminio-io with the lab's fixture; VM=c for fl-c
+make node-down && make node-up             # it runs from the node's next start. fl-c too: VM=c, not data-node-up
+make scrub-check TARGET=a CONFIRM=yes      # a pass reads the whole disk: it runs two on one node, one on the other
+VOL=<run> make vol-delete                  # <run>: the id that the check prints
+make deploy && make node-down && make node-up       # back to a default build
+make deploy VM=c && make node-down VM=c && make node-up VM=c       # fl-c too, if there is one
+make scrub-build                           # every node runs the default build again
+```
+
+- **It refuses, with nothing changed:** a default build; a clock that is not admitted; anything attached on
+  TARGET; a data node that is not active and alive; a node outside the data VMs that takes replicas (drain it); and
+  whatever an earlier run left.
+- **Before each write to the disk** it checks that the one flaminio-io that runs stores on this disk, that the
+  superblock has the id the node gave, that the place is a block of the data area, and, last, that the node still
+  has the block as it was. It asks that again after the write: any other answer is reported as a `POSSIBLE STRAY
+  WRITE`, with its offset. That takes a restart of the node just then.
+- **However it ends, it tries to put the block back.** It writes nothing if the node restarted or the block changed
+  since: then the check fails, and the block stays wrong until its volume is deleted.
+- **After a run that was killed,** or if it says that the outcome is not known:
+
+  ```bash
+  make scrub-check RESTORE=<run> CONFIRM=yes       # on every data node; it can be run again
+  VOL=<run> make vol-delete
+  ```
+
+  It says for each node whether the block is back, was not put back, or that there is nothing to put back there. What was saved is
+  on the node, in `/var/lib/flaminio/scrub-check/<run>`, until then.
+- Its logs are in `.lab/scrub/<run>/`.
+
 ### A third data node, and drains (step 6)
 
 ```bash
@@ -508,7 +601,8 @@ block devices and applies the claim policy:
    show pending creations (earlier hidden reservations) and incoming moves; a zero visible
    replica count alone never finishes the drain.
    It also counts unavailable (quarantined) volumes: their replicas cannot move, so a drain of a
-   node that holds or may hold one waits until the volume is corrected.
+   node that holds or may hold one waits until the volume is corrected. A very large volume from before the
+   identity records is read by pages, and can be listed for a step or two while it changes fast.
 
 **Blocked chunks.** A chunk that no node may take is blocked: the drain moves the rest, tries it
 again at every step, and shows it in its progress, with the reason for each volume's first one:
@@ -775,7 +869,8 @@ more), the replicas left by the number of in-sync copies on active nodes (`lost_
 pending off it and to it, and the blocked chunks by reason. A volume being created is not counted, in
 `reprotected` either, until it exists. It fails for a node that is not failed. It reads the records
 only: a request that the service refused is in the log of the metadata instance that made it. A volume in
-`unavailable_volumes` could not be read, and no node counts as re-protected meanwhile. The reasons:
+`unavailable_volumes` could not be read, and no node counts as re-protected meanwhile. One that is read by pages
+(very large, from before the identity records) may be there only because it changes fast: ask again. The reasons:
 
 | Reason | What to do |
 |---|---|
@@ -1509,6 +1604,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |
 | `make capacity-check` | lab | not run yet; refused on the lab VMs (#83) | [the capacity ledgers](#capacity-72) follow creates, a move and deletions exactly, and stop them at the watermarks |
 | `make rebuild-test` | lab | not run yet; refused on the lab VMs (#83) | [the replicas of a failed node are replaced](#node-states-and-the-automatic-rebuild-45) with no command, after a stop and after a declaration, under verified writes; each node alone then serves every byte (needs `make data-node-up` and no volume) |
+| `make scrub-check TARGET=… CONFIRM=yes` | lab | not run yet; refused on the lab VMs (#83) | [a block damaged on a replica's disk](#scrub-passes-46) is found by a scrub pass, and nothing else is; the check puts it back (needs `LAB_TOOLS=1 make deploy`); leaves its volume for `make vol-delete` |
 | `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |
 | `scripts/checks/releases.sh` | lab | not run yet; refused on the lab VMs (#83) | [the copies that moves and deletions leave](#copies-that-moves-and-deletions-leave-13) are deleted, and a volume created again reads zeros |
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |

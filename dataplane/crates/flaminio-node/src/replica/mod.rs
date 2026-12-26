@@ -309,6 +309,11 @@ impl<D: BlockDevice> ReplicaService<D> {
         &self.store
     }
 
+    /// For the scrub pass, which has no session.
+    pub(crate) fn store_mut(&mut self) -> &mut Store<D> {
+        &mut self.store
+    }
+
     /// Opened superblock UUID. Zero is never a valid store identity.
     pub fn store_id(&self) -> StoreId {
         self.store_id

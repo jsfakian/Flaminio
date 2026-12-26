@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: cd dataplane && cargo test --locked
+      - run: make test-fixture
       - run: make fuzz-regressions
 
   go-test:
