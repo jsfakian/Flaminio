@@ -526,7 +526,8 @@ func TestCreateQoSNotStored(t *testing.T) {
 	f.dropQoS = true
 	admin := f.as("admin", pki.AdminID(td, "ops"))
 	out, _, err := f.run(admin, "create", "v", "1M", "1", "1", "1M", "", "", "", "100,0,0,0")
-	want := "volume v was created without its QoS policy (an older metadata instance): delete it and upgrade every instance"
+	want := "volume v exists with another QoS policy than asked for. If an older metadata instance created it just now: " +
+		"upgrade every instance, then delete it, but only if nothing uses it"
 	if err == nil || err.Error() != want || !strings.Contains(out, `"id": "v"`) {
 		t.Fatalf("%q, %v", out, err)
 	}

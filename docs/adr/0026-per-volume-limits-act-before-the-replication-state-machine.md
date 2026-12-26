@@ -34,7 +34,8 @@ delays a request after the target sent it would turn throttling into lost redund
 
 ## Consequences
 
-- An older metadata instance refuses a limited volume, and scans over all volumes stop at it. The only safe rollback deletes the limited volumes first.
+- An older metadata instance refuses a limited volume, and scans over all volumes stop at it. The only safe rollback deletes the limited volumes first,
+  while every instance is new: an older one deletes such a volume as a damaged one, and its space stays charged until `capacity-init --all`.
 - **Waits are long at low limits.** A request can wait for all that came before it: 128 s at 1 request/s with the default depth of 128. Such tasks trip the
   kernel's hung-task warning, so no node that may attach a limited volume may set `kernel.hung_task_panic=1`.
 - That a waiting request does not fail rests on the kernel, which starts the timeout of a privileged ublk request again. This is assumed from 6.6 on. Kernels

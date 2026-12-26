@@ -1582,7 +1582,8 @@ CSI_TEST_NODES="rhythm rhythm-backup" make qos-check
 3. Only then install the older version.
 
 An older metadata instance refuses a limited volume (`DataLoss`): it cannot be attached there, and scans over all volumes,
-such as a drain, fail or stop at it. An older data plane is refused the volume when it attaches it, after the volume's
+such as a drain, fail or stop at it. It can only delete it, as a damaged one: the space then stays charged to the nodes until
+`flaminio-meta capacity-init --all`. An older data plane is refused the volume when it attaches it, after the volume's
 target has moved: the pod waits until a node of this version attaches it. An older metadata service does not know the flag
 either, and would not start with it.
 
@@ -1598,7 +1599,8 @@ either, and would not start with it.
   that it may not. This was counted on a file, not measured on a device. Raw block volumes are not formatted.
 - **A slow unmount holds up the node's other volumes.** An unmount writes what the page cache still has: 1 GiB at 1 MiB/s
   takes 17 minutes. The node plugin does one thing at a time, so until then no other volume of that node is staged, published
-  or removed. Low byte limits suit raw block volumes, or pods that sync before they stop.
+  or removed. Low byte limits suit raw block volumes, or pods that sync before they stop. Any `sync` of the whole host waits for
+  those writes too, that of a shutdown included. A memory limit for the pod bounds what it can leave in the page cache.
 - **Below about 7 requests/s, slow replicas are not found** ([Slow replicas](#slow-replicas-gray-failure-47)): a volume with
   fewer than 32 writes in 5 s is not judged.
 

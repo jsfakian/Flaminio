@@ -684,7 +684,9 @@ func client(args []string, stdout, stderr io.Writer) error {
 			Qos:                 qos,
 		})
 		if err == nil && !sameQoS(r.GetVolume().GetQos(), qos) {
-			unfinished = fmt.Errorf("volume %s was created without its QoS policy (an older metadata instance): delete it and upgrade every instance", args[1])
+			// Not a word that this call created it: an older instance answers a repeat alike.
+			unfinished = fmt.Errorf("volume %s exists with another QoS policy than asked for. If an older metadata instance created it just now: "+
+				"upgrade every instance, then delete it, but only if nothing uses it", args[1])
 		}
 		out = r
 	case "get":

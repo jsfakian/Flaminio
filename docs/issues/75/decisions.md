@@ -263,7 +263,8 @@ where they differ. The code was read at 09d758e2, not run. Two choices are under
    checked. `CreateVolume` and `GetVolume` keep their rights in `Authorize`.
 10. **An older instance refuses a limited volume.** S5, the design and the ADR say that it serves the volume unlimited and erases its policy. That is no longer
     true. Since #90 `DecodeIdentityHeader` and `DecodeCreateSpec` refuse a field that they do not know, so such an instance answers `DataLoss` for that volume,
-    and writes nothing. Its scans over all headers (drain, `capacity-init`, recovery) fail or stop there too. So:
+    and changes nothing in it. It can only delete it, as a damaged one: then the space of its copies stays charged until
+    `flaminio-meta capacity-init --all`. Its scans over all headers (drain, `capacity-init`, recovery) fail or stop there too. So:
     - the requirements of S5 stay: the second rollout, no rollback, and limited volumes deleted before one;
     - the texts change: a rollback makes limited volumes unusable, not unlimited. No text says "erases";
     - an older instance still drops the policy of a **create**, because it does not see tag 40. The checks of points 23 and 24 stay.

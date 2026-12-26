@@ -102,7 +102,7 @@ impl<T> Gate<T> {
 | CSI | the switch is off | `ResourceExhausted`, the service's text (today's mapping) |
 | CSI | `OK`, another policy | deletes nothing: `AlreadyExists`, `volume <id> exists with another QoS policy than the StorageClass asks for`, and what to do |
 | CSI | another policy after `CheckCreateVolume` | the same `AlreadyExists` |
-| `metactl create` | the answer lacks the policy | prints the volume, exit 1: `volume <id> was created without its QoS policy (an older metadata instance): delete it and upgrade every instance` |
+| `metactl create` | the answer lacks the policy | prints the volume, exit 1: `volume <id> exists with another QoS policy than asked for`, and what to do |
 | attach | an unusable policy | `AttachFailed`, `unusable QoS policy: <rule>` |
 
 **Commands** (M writes them; L, I):
