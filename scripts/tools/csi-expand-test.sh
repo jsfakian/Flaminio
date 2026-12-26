@@ -25,8 +25,14 @@ fail() {
 
 # --- The fakes ---
 
-# Time passes faster here.
-echo 'sleep() { command sleep 0.01; SECONDS=$((SECONDS + $1)); }' >"$t/env"
+# Time passes faster here. A namespace that comes late does so in the 15 s between the restore's two passes.
+cat >"$t/env" <<'ENV'
+sleep() {
+    [[ $1 != 15 || ! -e ${STATE:-}/owner.new ]] || mv "$STATE/owner.new" "$STATE/owner"
+    command sleep 0.01
+    SECONDS=$((SECONDS + $1))
+}
+ENV
 stub() {
     { echo '#!/usr/bin/env bash'; cat; } >"$t/bin/$1"
     chmod +x "$t/bin/$1"
@@ -49,7 +55,13 @@ stub sudo <<<'cmd=${1##*/}; shift; exec "$cmd" "$@"'
 #   stays                  the pod starts on the cordoned node
 #   attached               the volume is never detached
 #   volume-stays           the volume outlives its claim
-#   int=PATTERN            a Ctrl-C comes during the first such call; late=PATTERN: and what it does is done only 5 s later
+#   at=MODE.N COMMAND      COMMAND, in the case's directory, once the pod has started for the Nth time in that mode
+#   no-sum                 the pod's sha256sum prints nothing
+#   lost                   the metadata service does not answer for the claim's volume once the claim is gone
+#   tombstone              a node still has a copy of the claim's volume after its deletion
+#   not-ready              the node rhythm is not Ready; no-controller: no CSI controller is
+#   int=PATTERN            a Ctrl-C comes during the first such call
+#   late                   the namespace is made only after the call for it was cut off
 cat >"$t/world.sh" <<'WORLD'
 : "${STATE:?}"
 cd "$STATE" || exit 9
@@ -72,8 +84,8 @@ rpc() { echo "flaminio-meta: rpc error: code = $1 desc = $2" >&2; exit 1; }
 show() { jq -n --arg v "$1" --arg s "$(<"volumes/$1")" --argjson c "$2" '{volume: {id: $v, sizeBytes: $s, chunks: [range($c) | {}]}}'; }
 case $1 in
     volumes) ls volumes | jq -Rn '{ids: [inputs]}' ;;
-    tombstones) echo '{}' ;;
-    get) [[ -e volumes/$2 ]] || rpc NotFound "no $2"; show "$2" 1 ;;
+    tombstones) if [[ -e tombstone ]]; then echo '{"tombstones": [{"volume": "pvc-1"}]}'; else echo '{}'; fi ;;
+    get) [[ ! -e lost || -e claim ]] || rpc Unavailable "no leader"; [[ -e volumes/$2 ]] || rpc NotFound "no $2"; show "$2" 1 ;;
     create) [[ $3 == 1M && $4 == 1 && $6 == 1M ]] || exit 9; echo 1048576 >"volumes/$2"; show "$2" 1 ;;
     expand)
         ! knob flag-off "$vm" || rpc FailedPrecondition "volume expansion is off: run flaminio-meta serve with --volume-expansion"
@@ -114,6 +126,7 @@ start() {
     if [[ $(<claim) == 6 ]] && ! knob no-node-grow "$mode"; then echo 6 >claim-status; fi
     ! knob no-pod "$mode.$start" || touch crash
     touch attached.now
+    if [[ -e at && $(<at) == "$mode.$start "* ]]; then eval "$(cut -d' ' -f2- at)"; fi
 }
 stop() { rm -f pod crash; [[ -e attached ]] || rm -f attached.now; }
 drop() { # everything in the namespace
@@ -122,19 +135,20 @@ drop() { # everything in the namespace
     [[ -e volume-stays ]] || rm -f volumes/pvc-1
 }
 case "$1 $2" in
-    "get node") jq -n --argjson c "$([[ -e cordoned/$3 ]] && echo true || echo false)" '{spec: {unschedulable: $c}, status: {conditions: [{type: "Ready", status: "True"}]}}' ;;
+    "get node") jq -n --argjson c "$([[ -e cordoned/$3 ]] && echo true || echo false)" --arg r "$([[ -e not-ready && $3 == rhythm ]] && echo Unknown || echo True)" \
+        '{spec: {unschedulable: $c}, status: {conditions: [{type: "Ready", status: $r}]}}' ;;
     "get namespace")
         [[ $3 == flaminio-test && $4 == --ignore-not-found ]] || exit 9
         [[ -e owner ]] || exit 0
         if [[ $6 == name ]]; then echo namespace/flaminio-test; else jq -n --arg o "$(<owner)" '{metadata: {labels: {"flaminio.io/csi-expand": $o}}}'; fi ;;
-    "get deployment") jq -n --arg c "$([[ -e no-resizer ]] && echo csi-attacher || echo csi-resizer)" '{status: {readyReplicas: 1}, spec: {template: {spec: {containers: [{name: $c}]}}}}' ;;
+    "get deployment") jq -n --arg c "$([[ -e no-resizer ]] && echo csi-attacher || echo csi-resizer)" --argjson r "$([[ -e no-controller ]] && echo 0 || echo 1)" '{status: {readyReplicas: $r}, spec: {template: {spec: {containers: [{name: $c}]}}}}' ;;
     "get storageclass") [[ -e no-expansion ]] || echo true ;;
     "create -f")
         json=$(cat)
         [[ ! -e taken ]] || echo >owner
         [[ $(jq -r '.kind + .metadata.name' <<<"$json") == Namespaceflaminio-test && ! -e owner ]] || exit 1
         jq -r '.metadata.labels["flaminio.io/csi-expand"]' <<<"$json" >owner.new
-        if [[ -e late ]]; then (command sleep 0.05; mv owner.new owner) >/dev/null 2>&1 & exit 1; fi
+        [[ ! -e late ]] || exit 1
         mv owner.new owner ;;
     "apply -f")
         yaml=$(cat)
@@ -183,6 +197,7 @@ stub pod/df <<<'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 size=$(($(cat "$STATE/fs-size") / 1024 * 98 / 100)) used=262144
 echo "/dev/ublkb7 $size $used $((size - used)) 7% /data"'
 stub pod/sync <<<''
+stub pod/sha256sum <<<'[[ -e $STATE/no-sum ]] || PATH=/usr/bin:/bin exec sha256sum "$@"'
 stub pod/dd <<'DD'
 args=()
 for a; do
@@ -244,6 +259,10 @@ unset nodes
 check "a node that somebody cordoned" 1 cordoned/rhythm-backup
 refused "rhythm-backup must be Ready and not cordoned"
 [[ -e $s/cordoned/rhythm-backup ]] || fail "it was uncordoned"
+check "a node that is not Ready" 1 not-ready
+refused "rhythm must be Ready and not cordoned"
+check "no CSI controller that runs" 1 no-controller
+refused "no CSI controller with a resizer is ready"
 check "a namespace that is not its own" 1 owner=
 refused "this run did not make it"
 [[ -e $s/owner ]] || fail "it was deleted"
@@ -310,6 +329,7 @@ for mode in block ext4; do (
         check "$mode: start $start of the pod fails" 1 no-pod=$mode.$start
         said "the pod did not start ($mode"
         said "Its log ends: CORRUPT"
+        [[ $(grep -c "Back-off restarting" "$s/err") == 1 ]] || fail "the pod's description is not there once"
         restored
     done
     check "$mode: old data damaged by the growth" 1 damage=$mode.2.old
@@ -325,6 +345,40 @@ for mode in block ext4; do (
 check "the filesystem keeps its size" 1 fs=ext4
 said "the filesystem did not grow with its device"
 restored
+) &
+(
+check "the filesystem shrinks in the move" 1 "at=ext4.3 echo 5368709120 >fs-size"
+said "the filesystem has another size after the move"
+restored
+check "the device shrinks in the move" 1 "at=block.3 echo 4294967296 >device-size"
+said "the device has 4294967296 bytes after the move"
+restored
+check "the volume's record keeps its size" 1 "at=block.2 echo 4294967296 >volumes/pvc-1"
+said "pvc-1 has 4294967296 bytes in its record after the growth"
+restored
+check "a pod on a third node" 1 "at=block.1 echo fl-a >pod"
+said "the pod runs on 'fl-a', not on one of CSI_TEST_NODES"
+restored
+check "a node that somebody cordons before the move" 1 "at=block.2 touch cordoned/rhythm"
+said "rhythm was cordoned meanwhile"
+said "restored: no cordon"
+uncalled "^kubectl (un)?cordon"
+[[ -e $s/cordoned/rhythm ]] || fail "it was uncordoned"
+check "a copy that outlives the claim's volume" 1 tombstone
+said "not undone: the claim's volume pvc-1 is not gone"
+check "a volume of which nothing is known" 1 lost
+said "not undone: the claim's volume pvc-1 is not gone"
+check "a claim that has another size from the start" 1 "at=block.1 echo 5368709120 >device-size"
+said "the device has 5368709120 bytes before the growth"
+restored
+check "data without a sum" 1 no-sum
+said "the old data was not written (block)"
+restored
+check "data that cannot be read" 1 "at=block.2 touch no-sum"
+said "the old data cannot be read after the growth (block)"
+restored
+) &
+(
 check "a volume that is never detached" 1 attached
 said "waiting for pvc-1 to be detached"
 uncalled "^kubectl patch"
@@ -350,8 +404,10 @@ for at in "^meta fl-b create" "^kubectl create" "^kubectl apply" "^kubectl patch
     restored
     [[ $(grep -c "restoring after a failure" "$s/err") == 1 ]] || fail "not one restore"
 done
+check "a Ctrl-C before the claim's volume is known, which outlives the claim" 1 "int=^kubectl apply" volume-stays
+said "not undone: the claim's volume pvc-1 is not gone"
 check "a Ctrl-C, and the namespace is made after it" 1 "int=^kubectl create" late
-command sleep 0.1
+[[ ! -e $s/owner.new ]] || fail "the namespace was never made"
 restored
 ) &
 wait
