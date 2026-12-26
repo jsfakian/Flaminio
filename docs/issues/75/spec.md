@@ -65,8 +65,9 @@ data plane runs this version; operators ensure it:
   read it (*corrected 2026-12-26: since #90 it refuses the volume, where it served it unlimited and
   erased its policy; [decisions](decisions.md), point 10*), whatever the switch: rolling
   back is unsupported, and the only safe rollback deletes the limited volumes first;
-- while instances are mixed, the CSI controller deletes a volume it has just created whose
-  stored policy differs from the request (an older instance dropped it), and fails the create;
+- while instances are mixed, the CSI controller fails a create whose volume has another policy than
+  the request (an older instance dropped it), and deletes nothing (*changed 2026-12-26: it deleted the
+  volume; [decisions](decisions.md), "For the user", 3*);
   `metactl` reports such a volume and fails; an older CSI controller refuses the parameters;
 - the metadata service refuses a limited volume to a data plane that does not declare that it
   enforces QoS. The refusal comes after the attach moved the target, so the volume has no

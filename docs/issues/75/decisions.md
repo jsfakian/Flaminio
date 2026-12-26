@@ -311,8 +311,9 @@ where they differ. The code was read at 09d758e2, not run. Two choices are under
 **CSI and metactl**
 
 23. **`OK` no longer proves that this call created the volume:** a repeat with the same identity is `OK` too. If the controller deleted on every `OK` with
-    another policy, it could delete data. It deletes only if the answer has no `target`, so was never attached; then the answer is
-    the design's. With a target it deletes nothing and answers `AlreadyExists`.
+    another policy, it could delete data. So it never deletes: it answers `AlreadyExists`. (Changed while it was built: the first version
+    deleted if the answer had no `target`. That is true only at the moment of the answer. `DeleteVolume` compares neither target nor first epoch, and an
+    attach between the two loses the volume: shown on the memory store. See "For the user", 3.)
 24. **On `AlreadyExists`** the controller no longer compares properties: `CheckCreateVolume` does, with the whole `CreateSpec`. An older instance ignores
     `desired.qos` there, so the controller compares the answer's `qos` as well: `AlreadyExists`, and nothing is deleted.
 25. **`metactl create`** has 8 optional arguments; the policy is the ninth, as designed. On an answer without its policy it prints the volume, then
@@ -367,5 +368,13 @@ staged, published or removed. A slow disk does the same today, but a limit makes
 
 Recommendation: A now, with B as its own issue. The switch is off by default, and only an administrator sets limits.
 
+**3. The CSI controller does not delete a volume that lost its limits.** S5, as approved, says that it deletes one that it has just created and that an older
+instance made without its policy. It cannot know that it has just created it (point 23), and a wrong delete would lose data.
+- **A. Never delete.** The create fails, and says what to do. An empty volume without limits stays until an administrator deletes it. `metactl` does the same.
+- **B. A delete in the metadata service that compares first epoch and target.** It needs a new RPC, as an older instance would ignore a new field and delete.
+
+Recommendation: A. It needs mixed instances and the switch on too early, or a StorageClass with limits before the upgrade; the volume is empty.
+
 **Answers (2026-12-26),** taken under the user's standing instruction to go with the recommendations; the user has not reviewed their text. **1: A,** keep the rule,
 and document `qosIops` of 100 or more for a filesystem. **2: A,** accept the wait and document it; a lock per volume in the node plugin is a follow-up.
+**3: A,** never delete.

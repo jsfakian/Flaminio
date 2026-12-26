@@ -100,8 +100,7 @@ impl<T> Gate<T> {
 | `GetVolume` | limited, the caller is `io`, `enforces_qos` unset | `FailedPrecondition`, `volume <id> has a QoS policy and this data plane does not enforce it` |
 | CSI | a bad parameter | `InvalidArgument`, `parameter <name>=<value in quotes>: <error>` |
 | CSI | the switch is off | `ResourceExhausted`, the service's text (today's mapping) |
-| CSI | `OK`, another policy, no target | deletes, then `FailedPrecondition`, `the metadata service did not store the QoS policy of <id>; the volume was deleted: upgrade every instance first`; if the delete fails, its error |
-| CSI | `OK`, another policy, a target | deletes nothing: `AlreadyExists`, `volume <id> exists with another QoS policy` |
+| CSI | `OK`, another policy | deletes nothing: `AlreadyExists`, `volume <id> exists with another QoS policy than the StorageClass asks for`, and what to do |
 | CSI | another policy after `CheckCreateVolume` | the same `AlreadyExists` |
 | `metactl create` | the answer lacks the policy | prints the volume, exit 1: `volume <id> was created without its QoS policy (an older metadata instance): delete it and upgrade every instance` |
 | attach | an unusable policy | `AttachFailed`, `unusable QoS policy: <rule>` |
@@ -139,7 +138,7 @@ The design's table holds, with these changes:
   - each of the four reads sets `enforces_qos`.
   In `runtime.rs`: `drive` wakes at `qos_due`, and a `pump` on another thread with an earlier one signals it.
 - **C:** `TestControllerQoS`, `TestControllerQoSMixedInstances` as designed, the retry after a lost answer included: on a current instance
-  it is `AlreadyExists` and the volume stays. New: the retry on an older instance finds the volume with `OK`. Without a target it is deleted; with one, nothing is. An older instance that ignores `desired.qos` in `CheckCreateVolume` gives `AlreadyExists`, with no `DeleteVolume`.
+  it is `AlreadyExists` and the volume stays. New: the retry on an older instance finds the volume with `OK`. Nothing is deleted. An older instance that ignores `desired.qos` in `CheckCreateVolume` gives `AlreadyExists`, with no `DeleteVolume`.
   `metaFixture` has the switch off: the tests make a service of their own.
 - **I:** volume `q` with `100,1048576,0,0`: refused to the Rust client without the flag, each field decoded with it. The fixture's `Options` get `QoS: true`.
 - **L,** with fakes only. `meta-flags-test.sh`: each flag alone keeps the other, both together, none given, and `QOS=2` and `QOS='1 x'` refused before any remote call.

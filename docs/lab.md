@@ -1564,7 +1564,8 @@ A volume gets its limits when it is created, and keeps them: neither the Storage
 changes them later. A request over the limit waits; it does not fail. A volume starts without credit at each attach.
 
 **Turn them on in two rollouts.** The metadata service creates a limited volume only if it runs with `--qos`, which is off by
-default. Nothing checks this order:
+default. Nothing checks this order. An older instance creates the volume without its limits: the claim then stays pending, and
+its event says so. The volume is empty; delete it by hand after the upgrade, if no PV names it:
 
 ```bash
 make meta-up                                             # 1. this version everywhere: every metadata instance,
