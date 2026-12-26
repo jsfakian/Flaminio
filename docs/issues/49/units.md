@@ -159,6 +159,12 @@ If the ledger cannot be written, `inject` does nothing and fails; `heal` acts al
 **Settled while building.** `Seal` reads every frame and refuses any name in the directory that starts with `segment-` and is not one of 1..n: a file that is
 still being collected needs another name, and a run whose `seal` fails is undecided. A header names 1 to 16 blocks. No write has the id 0.
 
+- **Signals:** the client's go through a pidfd that is opened before the checks (`sudo python3`, 3.9 or later), as `kill-at`'s does: no reuse of a process id is left.
+- **`kill-node SEGDIR`** refuses a segment with a `kill-ready` or `kill-mark`. It may fail after the kill: the node is then to be healed all the same.
+- **`history.sh`** wants `SEGMENT` equal to the number in `SEGDIR`, at most 1024. It exits 2 on a bad argument, 1 on a refusal.
+- **`run_detached` with a name** returns 1 if the start failed or its answer was lost: the unit may run then, and the ledger's `client` or `fio` line covers it.
+- **`kill-at`** gives up after 10 s without a write in flight, and refuses a home directory that is a link.
+
 ## Tests
 
 The design's table holds, with the points above. By unit, what is new or moves:
