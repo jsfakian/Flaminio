@@ -2398,9 +2398,9 @@ fn a_full_replica_refuses_before_its_fence_moves() {
 }
 
 /// An attempt that a newer target fenced off is refused for that, whatever room there is: the
-/// engine treats `slots` as a member that is merely missing.
+/// engine treats `slots` as a member that is merely missing. So is one of a false size.
 #[test]
-fn a_fenced_off_hello_is_not_refused_for_slots() {
+fn a_fenced_off_hello_is_not_refused_for_slots_or_size() {
     let mut s = service();
     before_growth(&mut s, SMALL);
     fill(&mut s, 0);
@@ -2413,7 +2413,13 @@ fn a_fenced_off_hello_is_not_refused_for_slots() {
     let members = [(0, Role::Member), (1, Role::Member)];
     open_grown(&mut s, Grown { epoch: 5, ..old }, &members).unwrap();
     let rows = [(0, Role::Member), (1, Role::Member), (5, Role::Initial)];
-    let late = finish_grown(&mut s, old, begun, &rows);
+    let store = s.store_id();
+    let rows = rows.map(|(c, role)| assignment(c, role, store)).to_vec();
+    let stated = Committed {
+        size: 5 * CHUNK,
+        chunk_size: CHUNK,
+    };
+    let late = drive_sized(&mut s, begun.0, begun.1, rows, old.epoch, stated);
     assert_eq!(late.unwrap_err(), "fence");
 }
 
