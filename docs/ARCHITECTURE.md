@@ -1093,7 +1093,7 @@ Do not infer supported scale from asymptotic claims alone.
 | Network | Dedicated storage network supported (Multus or host interface selection), kTLS offload, RDMA in phase 6 |
 | Reads | Local short-circuit when in sync, least-loaded replica selection |
 | Background work | Weighted fair queuing per core between classes (foreground, rebuild, scrub, backup), adaptive rebuild rate |
-| QoS | Per-volume IOPS and bandwidth limits and burst, set through StorageClass or PVC annotation |
+| QoS | Per-volume limits on requests and bytes, with bursts, set by the StorageClass when the volume is created (built, off by default, not run in the lab: [ADR 0026](adr/0026-per-volume-limits-act-before-the-replication-state-machine.md)) |
 
 ### 16.2 Targets (to be validated in phase 0–1)
 

@@ -33,6 +33,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 21 | Scrubbing and repair | Built, first step: each node reads its disk's stored blocks and reports those that do not match their checksums. Nothing is repaired. `make scrub-check` has not run yet, and what a pass costs is not measured | A run on hosts that can run the fixture build, and the measurement, then the open steps in §21 | [#46](https://github.com/jsfakian/Flaminio/issues/46) |
 | 22 | Gray failures: a replica that is slow, but not down | Built, first step: a target prefers the other replicas for reads while a node's writes are late. Writes still wait for it. The thresholds are not measured, and `make gray-failure-check` has not run yet | The measurement before a rollout, and a run on hosts that can attach a volume, then the open steps in §22 | [#47](https://github.com/jsfakian/Flaminio/issues/47) |
 | 23 | Growing volumes | Built, offline: raw block and ext4, off by default. One missing node of a new chunk stops the volume, so the flag stays off outside the lab. `make csi-expand` has not run yet | Placing a pending initial copy again, before the flag goes on elsewhere; a run on hosts that can attach a volume; then the open steps in §23 | [#70](https://github.com/jsfakian/Flaminio/issues/70) |
+| 24 | Volume limits and background work | Built, first step: limits on a volume's requests and bytes, from its StorageClass; off by default. `make qos-check` has not run yet | A run on hosts that can attach a volume, then the open steps in §24 | [#75](https://github.com/jsfakian/Flaminio/issues/75) |
 
 **Limits of the capacity ledger (#72):**
 - A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
@@ -601,3 +602,21 @@ A volume grows while no pod uses it, as raw block and ext4 ([lab guide](lab.md#g
 6. **Open in #70:** growth of a volume in use (`UPDATE_SIZE`, and chunks added to a running target), and XFS.
 7. **A growth reads every chunk record of the cluster once,** to spread the new chunks, as each creation does. The CSI driver gives an
    instance 10 s: in a very large cluster no step would commit. Nobody has measured where that begins.
+
+## 24. Volume limits and background work
+
+A StorageClass limits the requests and bytes per second of its volumes ([lab guide](lab.md#volume-limits-75),
+[spec](issues/75/spec.md), [ADR 0026](adr/0026-per-volume-limits-act-before-the-replication-state-machine.md)). It is off by default.
+
+**Steps:**
+1. **Done (docs/issues/75): the limits, in the metadata service, the data plane and the CSI driver, and the lab check.**
+2. **Left: the runs** of `make meta-flags QOS=1` and `make qos-check`, which need the physical nodes. *Done when* the check passes, and
+   ADR 0026 names the kernel that kept a request for longer than its timeout.
+3. **A lock for each volume in the CSI node plugin.** It handles one request at a time, so a slow format, mount or unmount of a limited volume holds
+   up every other volume of the node: 17 minutes for 1 GiB at 1 MiB/s. The ownership rules of #79 rest on that one lock, so it needs a plan of its own.
+4. **The first format under a low request limit.** `mkfs.ext4` can be cut by the kubelet's 2 minutes, and the volume is then spoiled. The guide asks for
+   100 requests/s or more. An attach that only formats could go without limits.
+5. **A volume that an older metadata instance made without its limits** is left for an administrator to delete. Software could do it with a delete that
+   compares the first epoch and the target, as a new call.
+6. **Open in #75:** changing a volume's limits, and overrides by a claim, which need ceilings for tenants; fair scheduling of rebuild, scrub
+   and backup against client I/O; benchmarks of competing volumes; performance gates on fixed hardware.

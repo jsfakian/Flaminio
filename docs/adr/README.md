@@ -23,6 +23,7 @@ its consequences. An ADR's status is one of **Proposed**, **Accepted**, **Supers
 | [0023](0023-placement-charges-a-per-node-capacity-ledger.md) | Placement charges a per-node capacity ledger in its own transaction | Accepted |
 | [0024](0024-node-failure-requests-ordinary-moves-by-an-outage-aware-wait.md) | Node failure requests ordinary moves, after a wait that outages do not count in | Accepted |
 | [0025](0025-volumes-grow-offline-in-committed-steps.md) | Volumes grow offline, in committed steps that the next attach serves | Accepted |
+| [0026](0026-per-volume-limits-act-before-the-replication-state-machine.md) | Per-volume limits act before the replication state machine | Accepted |
 
 The 2026-11-12 review found that ADR 0005's immediate-read rule predates the stricter,
 implemented takeover protocol. Proposed ADR 0007 records the correction; do not use the old
