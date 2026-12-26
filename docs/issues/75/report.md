@@ -520,3 +520,26 @@ Reviewers: r75b10 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the eight units of [units.md](units.md), 68fd89a7 to a064de95. While unit C was built, its implementer showed that the CSI controller could delete a volume in use:
+it never deletes one now (decisions, "For the user", 3).
+
+### Security round 1 — all but the engine, 09d758e2..510e268f
+
+Reviewer: security-reviewer. No way around the limits, and no software deletes a volume for its policy. 2 Mediums, 2 Lows, 1 Nit, fixed.
+
+- **GS1-1, Medium:** `flaminio-meta create` advised to delete a volume that lost its policy, though an older instance answers so for an existing volume too.
+- **GS1-2, Medium:** the lab check imported an image archive that a VM had made into the containerd of a physical node. It comes from the workstation now.
+- **GS1-3, Low:** an older instance can delete a limited volume, as a damaged one, and its space stays charged. **GS1-4, Low:** a `sync` of the host waits for a slow
+  volume. Both are in the docs.
+- **GS1-5, Nit:** a service account's token in the check's pod.
+
+### Code round 1 — the same range
+
+Reviewer: code-reviewer. 4 Lows, 4 Nits.
+
+- **G1-1, Low:** GS1-1. **G1-2, Low:** the spec's tests still asked for the delete. **G1-3, Low:** guards of the check's undoing without a test. **G1-4, Low:** what the check
+  changes was not listed whole. All fixed.
+- **Nits:** a comparison and a guard without a test, and the ADR's confirmation: fixed. `sameQoS` is there twice, in two programs: left, it is four numbers.

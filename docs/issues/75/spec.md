@@ -89,8 +89,7 @@ data plane runs this version; operators ensure it:
   holds requests past blk-mq's timeout without an error.
 - **S5:** the switch off refuses a limited create but answers that an existing id exists, and
   still refuses an undeclared data plane and returns the policy of a limited volume; the CSI
-  controller deletes a create that lost its policy (returning the delete's error if that fails)
-  and never deletes on `AlreadyExists`;
+  controller fails a create whose volume has another policy, and deletes nothing;
   `metactl` checks its policy argument and fails on a lost policy; an undeclared data plane's
   attach fails with no target; the lab's flag script test; the interop test checks the new
   fields.

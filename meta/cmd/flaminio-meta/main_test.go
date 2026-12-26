@@ -520,6 +520,17 @@ func TestCreateQoSArgument(t *testing.T) {
 	}
 }
 
+func TestSameQoS(t *testing.T) {
+	if !sameQoS(nil, &metav1.QosPolicy{}) {
+		t.Fatal("unset is not all zeros")
+	}
+	for _, q := range []*metav1.QosPolicy{{Iops: 1}, {BytesPerSecond: 1}, {BurstIops: 1}, {BurstBytes: 1}} {
+		if sameQoS(q, nil) || sameQoS(nil, q) || !sameQoS(q, q) {
+			t.Fatal(q)
+		}
+	}
+}
+
 // An older instance drops the policy: create prints the volume that it made, fails, and deletes nothing.
 func TestCreateQoSNotStored(t *testing.T) {
 	f := newFixture(t)

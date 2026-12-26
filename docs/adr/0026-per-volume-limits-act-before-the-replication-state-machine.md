@@ -44,3 +44,9 @@ delays a request after the target sent it would turn throttling into lost redund
 - **A slow unmount holds up the node's other volumes,** since the CSI node plugin handles one request at a time.
 - Below about 7 requests/s a volume makes too few writes for its slow replicas to be found (#47).
 - Later steps, such as background scheduling, must keep the rule that nothing delays what a target has sent.
+
+## Confirmation
+
+The gate's tests, with a time of their own (`flaminio-node/src/qos.rs`). The engine's tests (`tests/engine/qos.rs`): held writes outlast the request timeout with no
+change of the ISR, and each held request is answered once however its target ends. The interop test, for the refusal of a data plane that does not enforce limits. In
+the lab `make qos-check`, which has not run.
