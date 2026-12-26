@@ -33,6 +33,8 @@ use rcgen::{
 };
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
+#[path = "engine/growth.rs"]
+mod growth;
 #[path = "engine/latency.rs"]
 mod latency;
 #[path = "engine/scrub.rs"]
