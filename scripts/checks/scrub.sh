@@ -12,7 +12,7 @@
 # nothing changed, without it, where the clock is not admitted (the lab's VMs, #83), while something is attached on
 # TARGET, and after an earlier run that left something. However it ends after step 1, it puts the block back, if the
 # node still holds it as it was; otherwise the block stays wrong until the volume is deleted. It stops, detaches,
-# deletes and formats nothing, and ends with the command that deletes its volume. Logs: .lab/scrub/<run>/.
+# deletes and formats nothing, and names the command that deletes its volume. Logs: .lab/scrub/<run>/.
 #   make scrub-check TARGET=a|b|c CONFIRM=yes
 #   make scrub-check RESTORE=<run> CONFIRM=yes    only the restore, on every data node, after a run that was killed
 set -euo pipefail
@@ -125,7 +125,7 @@ tell() {
 
 # On a failure only.
 restore() {
-    local outcome=""
+    local outcome="" why="" # what this restore says goes to restore.log
     # A Ctrl-C also ends the `tee` this check may write to: PIPE, too.
     trap '' HUP INT TERM PIPE
     set +e

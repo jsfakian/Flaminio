@@ -996,6 +996,9 @@ part_undone() {
     said "NOT KNOWN whether the block is back. Run: make scrub-check RESTORE=$(id) CONFIRM=yes"
     disk bad
     [[ $(grep -c "scrub start" "$s/calls") == 2 ]] || fail "a pass, though the block is not back"
+    check "a restore that settles only after the check gave up" "fl-b.rules=$(printf 'check|%s|=error: x\n' 3 4 5; echo 'check|6|change')"
+    exits 1
+    said "NOT put back (why: $s/lab/scrub/$(id)/restore.log)"
     # The restore by hand, again and again.
     what="the restore by hand"
     run=$(id)

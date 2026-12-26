@@ -293,3 +293,7 @@ Reviewer: code-reviewer. No write to a wrong place, and no false pass. 1 Medium,
 - **S1-3, Low:** a Ctrl-C in the last pass hid the command that deletes the volume. It comes first now.
 - **S1-4, Low:** the guide left the fixture build on fl-c.
 - **Nits:** where the reason of a failed restore is; a stub's exit status; the restore's words after a reboot; the block-device guard is tested.
+
+**Round 2** — `7aadd0e1..18f8f287`, the same reviewer. All ten are closed.
+
+- **S2-1, Low:** a restore after a failed step 5 named the wrong place for its reason. **S2-2, Nit:** the script's header. **Fixed,** with a test.
