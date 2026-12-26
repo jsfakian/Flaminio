@@ -2326,7 +2326,10 @@ impl<D: BlockDevice> Engine<D> {
             },
         );
         self.meta_call(
-            Call::GetVolume(pb::GetVolumeRequest { id: volume.clone() }),
+            Call::GetVolume(pb::GetVolumeRequest {
+                id: volume.clone(),
+                ..Default::default()
+            }),
             MetaWait::Attach {
                 volume: volume.clone(),
                 part: 0,
@@ -4835,6 +4838,7 @@ impl<D: BlockDevice> Engine<D> {
                         self.meta_call(
                             Call::GetVolume(pb::GetVolumeRequest {
                                 id: volume.to_string(),
+                                ..Default::default()
                             }),
                             MetaWait::Refresh {
                                 volume: volume.to_string(),
@@ -5315,7 +5319,10 @@ impl<D: BlockDevice> Engine<D> {
             let node = self.cfg.node.clone();
             match o {
                 MOut::Get(volume) => self.meta_call(
-                    Call::GetVolume(pb::GetVolumeRequest { id: volume.clone() }),
+                    Call::GetVolume(pb::GetVolumeRequest {
+                        id: volume.clone(),
+                        ..Default::default()
+                    }),
                     MetaWait::MaintenanceView {
                         attempt: self.maintainer.attempt(&volume).unwrap_or(0),
                         volume,

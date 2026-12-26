@@ -206,6 +206,7 @@ impl<R> Lookups<R> {
             Some(volume) if volume.paged => first_page(&life, volume),
             _ => Call::GetVolume(pb::GetVolumeRequest {
                 id: life.name.clone(),
+                ..Default::default()
             }),
         };
         self.in_flight = Some(Flight { life, first: 0 });

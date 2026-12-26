@@ -27,6 +27,8 @@ type Options struct {
 	TokenKey ed25519.PrivateKey
 	// ExpandVolume grows volumes. Off, it refuses every request.
 	VolumeExpansion bool
+	// CreateVolume accepts new volumes with QoS limits. Existing ones do not depend on it.
+	QoS bool
 }
 
 type identityKey struct{}

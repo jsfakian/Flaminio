@@ -1533,6 +1533,7 @@ fn native_handoff_fixture_cancels_idle_sessions_writers_and_metadata() {
                 id,
                 flaminio_metaclient::Call::GetVolume(flaminio_metaclient::pb::GetVolumeRequest {
                     id: "clock-fresh_epoch_recovery_and_live_retry".into(),
+                    ..Default::default()
                 }),
             );
         }

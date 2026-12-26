@@ -124,7 +124,10 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
         let budget = identity_bound(count, rf);
         let Answer::GetVolume(get) = call_blocking(
             &cfg,
-            Call::GetVolume(pb::GetVolumeRequest { id: id.clone() }),
+            Call::GetVolume(pb::GetVolumeRequest {
+                id: id.clone(),
+                ..Default::default()
+            }),
         )
         .unwrap() else {
             panic!("GetVolume RF{rf} failed")
@@ -207,9 +210,14 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
             attached.volume.as_ref() == Some(&expected),
             "RF{rf} Attach view mismatch"
         );
-        let Answer::GetVolume(after) =
-            call_blocking(&cfg, Call::GetVolume(pb::GetVolumeRequest { id })).unwrap()
-        else {
+        let Answer::GetVolume(after) = call_blocking(
+            &cfg,
+            Call::GetVolume(pb::GetVolumeRequest {
+                id,
+                ..Default::default()
+            }),
+        )
+        .unwrap() else {
             panic!("GetVolume after Attach RF{rf}")
         };
         assert_eq!(after.volume, Some(expected));
@@ -425,9 +433,14 @@ fn maximum_initialization_replies_use_real_service_and_normal_limits() {
             (353, 134)
         );
         assert_eq!(&attached.target_handoff[..6], b"FLCH\x01\x01");
-        let Answer::GetVolume(after) =
-            call_blocking(&cfg, Call::GetVolume(pb::GetVolumeRequest { id })).unwrap()
-        else {
+        let Answer::GetVolume(after) = call_blocking(
+            &cfg,
+            Call::GetVolume(pb::GetVolumeRequest {
+                id,
+                ..Default::default()
+            }),
+        )
+        .unwrap() else {
             panic!("production GetVolume")
         };
         check_size(after.encoded_len());
@@ -507,7 +520,13 @@ fn interop_with_the_go_service() {
     )
     .unwrap();
     let get = |id| {
-        client.call(id, Call::GetVolume(pb::GetVolumeRequest { id: "v".into() }));
+        client.call(
+            id,
+            Call::GetVolume(pb::GetVolumeRequest {
+                id: "v".into(),
+                ..Default::default()
+            }),
+        );
         rx.recv_timeout(Duration::from_secs(10)).unwrap()
     };
     assert!(matches!(get(1), Answer::Failed { .. }));
@@ -657,6 +676,7 @@ fn batch_volume(cfg: &Config) -> pb::Volume {
         cfg,
         Call::GetVolume(pb::GetVolumeRequest {
             id: BATCH_VOLUME.into(),
+            ..Default::default()
         }),
     )
     .unwrap() else {
@@ -1047,7 +1067,10 @@ impl Io {
 
     fn volume(&self) -> pb::Volume {
         let id = "replaced".into();
-        match self.call(Call::GetVolume(pb::GetVolumeRequest { id })) {
+        match self.call(Call::GetVolume(pb::GetVolumeRequest {
+            id,
+            ..Default::default()
+        })) {
             Answer::GetVolume(r) => r.volume.unwrap(),
             other => panic!("{other:?}"),
         }
@@ -1344,7 +1367,10 @@ fn maintenance_with_the_go_service() {
     a.heartbeat();
     let get = || {
         let id = named().volume;
-        match io(Call::GetVolume(pb::GetVolumeRequest { id })) {
+        match io(Call::GetVolume(pb::GetVolumeRequest {
+            id,
+            ..Default::default()
+        })) {
             Answer::GetVolume(r) => r.volume.unwrap(),
             other => panic!("{other:?}"),
         }

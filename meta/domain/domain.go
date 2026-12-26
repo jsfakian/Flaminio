@@ -225,6 +225,7 @@ type Spec struct {
 	Domain     FailureDomain
 	Policy     PlacementPolicy
 	UseProfile UseProfile
+	QoS        QoS
 }
 
 // CreateSpec is the canonical create identity persisted with an operation (docs/issues/76).
@@ -238,6 +239,8 @@ type CreateSpec struct {
 	Domain     FailureDomain   `json:"failure_domain"`
 	Policy     PlacementPolicy `json:"failure_domain_policy"`
 	UseProfile UseProfile      `json:"use_profile"`
+	// Absent when unlimited.
+	QoS QoS `json:"qos,omitzero"`
 }
 
 // CreateSpecFrom builds the normalized create identity from a validated Spec.
@@ -245,6 +248,7 @@ func CreateSpecFrom(s Spec) CreateSpec {
 	return CreateSpec{
 		SizeBytes: s.SizeBytes, ChunkBytes: s.ChunkBytes, Replicas: s.Replicas, MinISR: s.MinISR,
 		PreferNode: s.PreferNode, Domain: s.Domain, Policy: s.Policy, UseProfile: s.UseProfile,
+		QoS: s.QoS,
 	}
 }
 
@@ -273,6 +277,9 @@ func (c CreateSpec) Validate() error {
 	if c.PreferNode != "" && !ValidID(c.PreferNode) {
 		return fmt.Errorf("%w: prefer node", ErrInvalid)
 	}
+	if err := c.QoS.Validate(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("%w: create identity", ErrInvalid)
@@ -288,10 +295,16 @@ func DecodeCreateSpec(b []byte) (CreateSpec, error) {
 	if len(b) > MaxCreateIdentityBytes {
 		return CreateSpec{}, fmt.Errorf("create identity: data loss: exceeds %d bytes", MaxCreateIdentityBytes)
 	}
-	_, err := strictObject(b, []string{"size_bytes", "chunk_bytes", "replicas", "min_isr", "prefer_node", "failure_domain", "failure_domain_policy", "use_profile"},
+	fields, err := strictObject(b, []string{"size_bytes", "chunk_bytes", "replicas", "min_isr", "prefer_node", "failure_domain", "failure_domain_policy", "use_profile", "qos"},
 		[]string{"size_bytes", "chunk_bytes", "replicas", "min_isr", "failure_domain", "failure_domain_policy"})
 	if err != nil {
 		return CreateSpec{}, fmt.Errorf("create identity: data loss: %w", err)
+	}
+	qos, hasQoS := fields["qos"]
+	if hasQoS {
+		if _, err := strictObject(qos, []string{"iops", "bytes_per_second", "burst_iops", "burst_bytes"}, nil); err != nil {
+			return CreateSpec{}, fmt.Errorf("create identity: data loss: qos: %w", err)
+		}
 	}
 	var c CreateSpec
 	if err := json.Unmarshal(b, &c); err != nil {
@@ -300,6 +313,9 @@ func DecodeCreateSpec(b []byte) (CreateSpec, error) {
 	// A missing additive use_profile is the old immutable Unknown identity.
 	if err := c.Validate(); err != nil {
 		return CreateSpec{}, fmt.Errorf("create identity: data loss: %w", err)
+	}
+	if hasQoS && !c.QoS.Limited() {
+		return CreateSpec{}, fmt.Errorf("create identity: data loss: qos without a limit")
 	}
 	return c, nil
 }
