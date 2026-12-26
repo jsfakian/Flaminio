@@ -135,6 +135,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/rebuild-test.sh
 	@bash scripts/tools/scrub-test.sh
 	@bash scripts/tools/gray-failure-test.sh
+	@bash scripts/tools/chaos-guest-test.sh
 	@bash scripts/tools/csi-expand-test.sh
 	@bash scripts/tools/qos-check-test.sh
 	@bash scripts/tools/pki-renew-test.sh

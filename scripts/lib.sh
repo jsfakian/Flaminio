@@ -379,18 +379,34 @@ member_guarded() {
 # Runs a guest script detached from SSH (as a transient systemd unit in the VM), so long jobs
 # survive a dropped connection. Streams its output while polling, retrying through network
 # errors, and returns its exit status.   run_detached VM SCRIPT [ARGS...]
+# With DETACHED_UNIT, under that name, of a chaos run's client or fio job. One whose files are on the VM already is
+# refused, and a unit that has ended without an exit status (it was killed) ends the wait: a warning, and 1.
 run_detached() {
     local vm=$1 script=$2
     shift 2
-    local unit args rc="" shown=0 out
+    local unit args rc="" shown=0 out named="" new="" active="" gone=""
     unit="flaminio-$(basename "$script" .sh)-$(date +%s)-$BASHPID-$RANDOM"
+    if [[ -n ${DETACHED_UNIT+x} ]]; then
+        [[ $DETACHED_UNIT =~ ^flaminio-(history|fio)-[0-9a-f]{16}-[1-9][0-9]{0,3}$ ]] || {
+            warn "$vm: not the name of a chaos run's unit: $(printf %q "$DETACHED_UNIT")"
+            return 1
+        }
+        named=1 unit=$DETACHED_UNIT
+        # noclobber: of two calls with one name, one makes the script.
+        new=" && for f in sh log rc; do if [ -e ~/.flaminio-lab/$unit.\$f ] || [ -L ~/.flaminio-lab/$unit.\$f ]; then
+                echo \"$unit.\$f is there already\" >&2; exit 1; fi; done && set -C"
+        # The state before the exit code: a unit that had ended by then has left its code, or never will.
+        active="active=\$(systemctl is-active $unit 2>/dev/null); "
+    fi
     args=""
     (($#)) && args=$(printf ' %q' "$@")
-    cat "$SCRIPTS/guest/common.sh" "$script" | vssh "$vm" "mkdir -p ~/.flaminio-lab && cat > ~/.flaminio-lab/$unit.sh"
+    cat "$SCRIPTS/guest/common.sh" "$script" | vssh "$vm" "mkdir -p ~/.flaminio-lab$new && cat > ~/.flaminio-lab/$unit.sh" ||
+        { rc=$?; [[ -z $named ]] || { warn "$vm: $unit was not started"; return 1; }; (exit "$rc"); }
     local command="cd ~; env ${ENV_VARS:-} bash ~/.flaminio-lab/$unit.sh$args > ~/.flaminio-lab/$unit.log 2>&1;
                  echo \$? > ~/.flaminio-lab/$unit.rc"
     vssh "$vm" "sudo systemd-run --quiet --unit=$unit --uid=$(printf %q "$VM_USER") --setenv=$(printf %q "HOME=/home/$VM_USER") \
-        bash -c $(printf %q "$command")"
+        bash -c $(printf %q "$command")" ||
+        { rc=$?; [[ -z $named ]] || { warn "$vm: $unit was not started, or the answer was lost"; return 1; }; (exit "$rc"); }
     log "$vm: running $(basename "$script") as unit $unit (survives SSH drops)"
     # shellcheck disable=SC2088 # expanded by the remote shell
     local logf="~/.flaminio-lab/$unit.log" state
@@ -398,8 +414,10 @@ run_detached() {
         sleep 10
         # Only complete lines are printed while the job runs; the exit code is read in the same
         # round trip, and once it exists the rest of the log is printed.
-        if ! state=$(vssh "$vm" "rc=\$(cat ~/.flaminio-lab/$unit.rc 2>/dev/null); n=\$(wc -l < $logf);
-                if [ -n \"\$rc\" ]; then echo \"RC=\$rc\"; tail -n +$((shown + 1)) $logf;
+        [[ -z $named ]] || gone="
+                elif [ \"\$active\" = inactive ] || [ \"\$active\" = failed ]; then echo GONE; tail -n +$((shown + 1)) $logf || true;"
+        if ! state=$(vssh "$vm" "${active}rc=\$(cat ~/.flaminio-lab/$unit.rc 2>/dev/null); n=\$(wc -l < $logf);
+                if [ -n \"\$rc\" ]; then echo \"RC=\$rc\"; tail -n +$((shown + 1)) $logf;$gone
                 else echo \"N=\$n\"; tail -n +$((shown + 1)) $logf | head -n \$((n - $shown)); fi" 2>/dev/null); then
             warn "$vm unreachable; still waiting for $unit"
             continue
@@ -407,7 +425,17 @@ run_detached() {
         out=${state#*$'\n'}
         [[ $out == "$state" ]] && out=""
         [[ -n $out ]] && printf '%s\n' "$out"
+        # A chaos run takes no other word from a VM than these.
+        [[ -z $named || ${state%%$'\n'*} =~ ^(RC=[0-9]{1,3}|N=(0|[1-9][0-9]{0,8})|GONE)$ ]] || {
+            warn "$vm: no exit status or count of lines from $unit; still waiting"
+            continue
+        }
         case "${state%%$'\n'*}" in
+            GONE)
+                warn "$vm: $unit has ended without an exit status"
+                rc=1
+                break
+                ;;
             RC=*) rc=${state%%$'\n'*}; rc=${rc#RC=}; break ;;
             N=*) shown=${state%%$'\n'*}; shown=${shown#N=} ;;
         esac
