@@ -62,7 +62,11 @@ func seal(dir string, left int64) error {
 	m = le.AppendUint32(m, uint32(count))
 	m = append(m, descriptors...)
 	m = le.AppendUint32(m, crc32.Checksum(m, castagnoli))
-	return writeNew(filepath.Join(dir, "manifest"), m)
+	path := filepath.Join(dir, "manifest")
+	if err := writeNew(path, m); err != nil {
+		return err
+	}
+	return syncParent(path)
 }
 
 // readEnded returns the header and the size of a segment's file whose last frame is its End. It
@@ -100,4 +104,13 @@ func writeNew(path string, b []byte) error {
 		return errors.Join(err, os.Remove(path))
 	}
 	return nil
+}
+
+// syncParent makes the name of the file at path durable.
+func syncParent(path string) error {
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }

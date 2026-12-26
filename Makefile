@@ -391,7 +391,7 @@ chaos: ## ROUNDS (4) of random faults under a verified write load; each round en
 
 .PHONY: chaos-heal
 chaos-heal: ## Undoes what an interrupted chaos run left: its faults, clients and fio jobs (RUN_DIR=.lab/chaos/run-<16 hex>); safe to repeat
-	@RUN_DIR='$(RUN_DIR)' scripts/checks/chaos-heal.sh
+	@scripts/checks/chaos-heal.sh
 
 .PHONY: bench-writes
 bench-writes: ## Writes against raw O_DSYNC, each run from an empty, reset disk (NODE=b, RF=1, REPS=3, IDLE=300, SETTLE=300, ROUND=60, JOBS=regex, RETRIES=n, RESUME=dir); hours

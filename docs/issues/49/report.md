@@ -615,3 +615,23 @@ Reviewed commit 70f1816 (diff 435e159..70f1816). R13-B1 and the Nit fixed; nothi
 Nits included.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the nine units of [units.md](units.md), from 415095c0 on.
+
+### Security round 1 — all units but H2 and D, 0a063d0a..cfefdb17
+
+Reviewer: security-reviewer. No way from a VM to code on the workstation or a physical host. 1 Medium, 4 Lows, 2 Nits.
+
+- **GS1-1, Medium:** a node that did not start again put lines of its journal into the kept `restore.log` (S14).
+- **GS1-2, Low:** a named `run_detached` printed a VM's bytes unchecked, of any length. **GS1-3, Low:** a VM that never answers held up the healing of all others.
+- **GS1-4, Low:** a well-formed history could keep the checker busy for over an hour. **GS1-5, Low:** the caller's environment still reached a healed node.
+- **Nits:** GS1-6, `RUN_DIR` pasted into a recipe; GS1-7, an exit code of 256 taken as success.
+
+### Code round 1 — the same range
+
+Reviewer: code-reviewer. The checker's cuts and deadlines are sound; 22 mutations caught. 1 High, 2 Nits.
+
+- **G1-1, High:** a node whose unit was left `failed` could not be healed: `node.sh up` did not reset it, and systemd refuses such a unit.
+- **Nits:** G1-2, a crash while the ledger completes its last line could lose an open action; G1-3, the manifest's name was not durable.

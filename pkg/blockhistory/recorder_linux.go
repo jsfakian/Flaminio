@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -45,15 +44,6 @@ func (f lockedFile) datasync() error {
 			return os.NewSyscallError("fdatasync", err)
 		}
 	}
-}
-
-// syncParent makes the name of the file at path durable.
-func syncParent(path string) error {
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
 }
 
 var errStopped = errors.New("the recorder is stopped")
