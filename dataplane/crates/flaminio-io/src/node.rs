@@ -26,6 +26,7 @@ use flaminio_node::engine::{Engine, EngineConfig, Input, Output};
 use flaminio_node::net::{self, NetConfig, ServerSide};
 use flaminio_node::replica::ReplicaService;
 use flaminio_node::scrub::ScrubConfig;
+use flaminio_repl::latency::LatencyConfig;
 use flaminio_repl::types::Timing;
 use flaminio_store::{Allocation, BlockDevice, Store, StoreConfig};
 
@@ -358,6 +359,23 @@ fn meta_config(c: &NodeConfig, tls: Arc<ClientConfig>) -> flaminio_metaclient::C
     }
 }
 
+fn engine_config(c: &NodeConfig, listen: SocketAddr) -> EngineConfig {
+    EngineConfig {
+        node: c.node.clone(),
+        address: c.advertise.unwrap_or(listen).to_string(),
+        timing: Timing::default(),
+        max_io: 256,
+        heartbeat: Some(Duration::from_secs(3)),
+        // Without the Linux driver, nothing answers a start.
+        max_maintenance: if cfg!(target_os = "linux") {
+            c.max_maintenance
+        } else {
+            0
+        },
+        latency: Some(LatencyConfig::default()),
+    }
+}
+
 /// Starts everything but the engine's own thread: store, replica service, network thread,
 /// metadata client and, given the store's `medium` to read from, the scrub's reader.
 pub(crate) fn build<D: BlockDevice + 'static>(
@@ -442,27 +460,14 @@ pub(crate) fn build<D: BlockDevice + 'static>(
     )
     .map_err(|e| format!("metadata client: {e}"))?;
 
-    let cfg = EngineConfig {
-        node: c.node.clone(),
-        address: c.advertise.unwrap_or(listen).to_string(),
-        timing: Timing::default(),
-        max_io: 256,
-        heartbeat: Some(Duration::from_secs(3)),
-        // Without the Linux driver, nothing answers a start.
-        max_maintenance: if cfg!(target_os = "linux") {
-            c.max_maintenance
-        } else {
-            0
-        },
-    };
     let mut engine = Engine::new(
-        cfg,
+        engine_config(c, listen),
         service,
         net,
         Box::new(meta),
         admission.domain.clone(),
         admission.nonce,
-    );
+    )?;
     engine.load_run_marks(marks.snapshot())?;
     match medium {
         Some(medium) => {
@@ -1083,6 +1088,15 @@ mod tests {
             assert!(e.contains("refused"), "{e}");
             assert_eq!(recorded(), None);
         }
+    }
+
+    /// Docs/issues/47, S14: every volume's nodes are judged, by the defaults.
+    #[test]
+    fn the_daemon_judges_the_nodes_of_its_volumes() {
+        let c = parse(&args(&[])).unwrap();
+        let cfg = engine_config(&c, c.listen.unwrap());
+        assert_eq!(cfg.latency, Some(LatencyConfig::default()));
+        assert_eq!(LatencyConfig::default().validate(), Ok(()));
     }
 
     #[test]

@@ -270,3 +270,7 @@ rule of the spec is narrowed.
     timer if the delete failed or the script died between the two. `off` fails unless `tc` shows a link without netem. `on` keeps the order.
 15. **The lab check attaches its volume again after the set-up:** the moves and the first write may make a node slow, and the design assumes a
     target without a history. Its timer gets `AccuracySec=1s`: by default a timer may be a minute late, more than the margin.
+16. **An acknowledgement between a window's end and the late tick** counts, for an unfinished write, at the write's age at the end, not at its own
+    time. The design's "known times" would compare a time after the end with an age at the end.
+17. **The others' median in the log** is over all times of the other members in the window. The judgement uses each write's own median (S2).
+18. **`Engine::new` can fail:** a refused latency configuration ends the start, not an attach later.

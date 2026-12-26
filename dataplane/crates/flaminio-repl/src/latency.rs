@@ -369,7 +369,7 @@ impl Judge {
         last: Time,
         now: Time,
         samples: impl Iterator<Item = &'a mut Option<Sample>>,
-        out: &mut Vec<LatencyJudgement>,
+        mut out: impl FnMut(LatencyJudgement),
     ) {
         let next = now / self.cfg.window;
         if next <= self.open {
@@ -395,7 +395,10 @@ impl Judge {
             n.open.clear();
             let f = &n.closed;
             let change = n.judgement.close(&self.cfg, f, first, next - first);
-            out.extend(change.map(|(slow, lapsed, hold, window)| LatencyJudgement {
+            let Some((slow, lapsed, hold, window)) = change else {
+                continue;
+            };
+            out(LatencyJudgement {
                 node,
                 slow,
                 lapsed,
@@ -406,7 +409,7 @@ impl Judge {
                 late_us: f.late_us,
                 median_us_estimate: f.median,
                 peer_median_us_estimate: f.peer_median,
-            }));
+            });
         }
     }
 }
@@ -560,7 +563,8 @@ mod tests {
 
         fn tick(&mut self, now: Time) {
             let samples = self.in_flight.iter_mut();
-            self.j.tick(self.last, now, samples, &mut self.changes);
+            self.j
+                .tick(self.last, now, samples, |c| self.changes.push(c));
             self.last = now;
         }
 
@@ -667,6 +671,33 @@ mod tests {
         b.tick(W);
         b.write(W - SEC, &[SEC + 20 * MS, 0]);
         assert_eq!(b.j.open_window(0), (1, 1, 20 * MS));
+        // With no late span before it to cover the rest.
+        let mut b = Bench::new(LatencyConfig::default());
+        b.tick(W);
+        b.write(W - SEC, &[SEC + 20 * MS, 0]);
+        assert_eq!(b.j.open_window(0), (1, 1, 20 * MS));
+    }
+
+    /// The timer runs late: node 1 acknowledged after the window's end, and node 2 has not yet.
+    #[test]
+    fn an_acknowledgement_after_the_windows_end_counts_at_the_age_then() {
+        let run = |first: Time| {
+            let mut b = Bench::new(LatencyConfig::default());
+            let times = [Some(first), Some(150 * MS), None];
+            let write = sample(W - 100 * MS, times.into_iter());
+            b.in_flight.push(Some(write));
+            b.tick(W - 50 * MS);
+            b.tick(W + 200 * MS);
+            [0, 1, 2].map(|n| b.j.nodes.get(&n).map(|n| n.closed))
+        };
+        for late in &run(MS)[1..] {
+            let f = late.unwrap();
+            assert_eq!(f.samples, 1);
+            let age = f.median.unwrap();
+            assert!((100 * MS..125 * MS).contains(&age), "{age}");
+        }
+        // Nobody had by then: the write says nothing of one against another.
+        assert!(run(120 * MS).iter().all(Option::is_none));
     }
 
     /// Whatever the order of the acknowledgements, the late time is at most the union of the
@@ -806,6 +837,44 @@ mod tests {
         assert!(!c.slow && c.lapsed);
         assert_eq!((c.samples, c.behind, c.late_us), (31, 0, 0));
         assert_eq!(c.window_end, begin + 7 * W);
+    }
+
+    /// Late for long enough, a node is over however few its samples: no window goes unjudged.
+    #[test]
+    fn a_node_over_by_its_late_time_alone_does_not_lapse() {
+        let mut b = Bench::new(LatencyConfig::default());
+        b.j.force(0, true);
+        for w in 0..LatencyConfig::default().lapse + 2 {
+            b.write(w * W, &[3 * SEC, MS]);
+            b.tick((w + 1) * W);
+            assert!(b.slow(), "window {w}");
+        }
+        assert_eq!(b.changes, []);
+    }
+
+    /// At a share exactly, the late time is neither over nor under.
+    #[test]
+    fn the_late_time_is_over_above_half_the_window_and_under_below_a_tenth() {
+        let floor = LatencyConfig::default().floor;
+        for (late, slow) in [(W / 2, false), (W / 2 + 1, true)] {
+            let mut b = Bench::new(LatencyConfig::default());
+            b.write(0, &[floor + late, 0]);
+            assert_eq!(b.j.open_window(0), (1, 1, late));
+            b.tick(W);
+            assert_eq!(b.slow(), slow, "late for {late} us");
+        }
+        for (late, slow) in [(W / 10, true), (W / 10 - 1, false)] {
+            let mut b = Bench::new(LatencyConfig::default());
+            b.j.force(0, true);
+            b.tick(W);
+            for _ in 0..99 {
+                b.write(W, &[0, 0]);
+            }
+            b.write(W, &[floor + late, 0]);
+            assert_eq!(b.j.open_window(0), (100, 1, late));
+            b.tick(2 * W);
+            assert_eq!(b.slow(), slow, "late for {late} us");
+        }
     }
 
     /// The node that serves the reads is late, and quick once they have left.

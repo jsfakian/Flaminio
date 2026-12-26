@@ -280,7 +280,8 @@ pub struct Report {
     /// Reads sent to another member than the usual one, for a slow node (docs/issues/47); 0
     /// outside tests.
     pub redirected_reads: u64,
-    /// Fast reads refused because the local node is slow; 0 outside tests.
+    /// Fast reads refused because the local node is slow, by the choice of the source, whatever
+    /// the lease and the queue would have said; 0 outside tests.
     pub fast_refused_slow_local: u64,
     /// Fast reads served though the local node's judgement changed under them; 0 outside tests.
     pub fast_done_across_judgement: u64,
@@ -1639,6 +1640,8 @@ impl Sim {
         };
         let out = t.take_output();
         let mut events = t.take_events();
+        // Not in the steps: judged or not, a run without a slow node takes the same ones.
+        events.retain(|e| !matches!(e, Event::LatencyJudgement(_)));
         events.retain(|e| {
             !matches!(e, Event::ResyncSummary(_)) || {
                 self.report.resync_summaries += 1;
@@ -1649,7 +1652,6 @@ impl Sim {
         if let Some(steps) = &mut self.steps {
             steps.push(step_hash(&(self.now, node, &out, &events), t));
         }
-        t.take_judgements();
         #[cfg(test)]
         if let Some(asks) = t.stats.unusable.iter().position(|&n| n > 0) {
             let lines = [

@@ -174,11 +174,13 @@ pub struct Stats {
     pub waiting_submits: u64,
     /// With the judgement on (docs/issues/47): reads sent to another member than without it.
     pub redirected_reads: u64,
-    /// Fast reads refused because the local node is slow.
+    /// Fast reads refused because the local node is slow: counted at the choice of the source,
+    /// before the lease and the queue are looked at, which may refuse the read as well.
     pub fast_refused_slow_local: u64,
     /// Fast reads served though the local node's judgement changed under them.
     pub fast_done_across_judgement: u64,
-    /// Choices of a node that is no usable member of its chunk, by [`Asks`].
+    /// Choices of a node that is no usable member of its chunk, by [`Asks`]. A fast read's is
+    /// counted before the lease and the queue are looked at, so it may not have been admitted.
     pub unusable: [u64; 3],
 }
 
@@ -241,6 +243,8 @@ pub enum Event {
     SessionFailed { node: NodeId, reason: &'static str },
     /// A member is back in the ISR of every chunk it holds.
     ResyncSummary(ResyncSummary),
+    /// A node of the target became slow, or no longer is (docs/issues/47).
+    LatencyJudgement(LatencyJudgement),
     /// `node` says that it no longer holds the chunk, and answered with a change that this target
     /// sent and that nothing settled yet: the target goes on without `node`. The caller has
     /// nothing to do. Its rows stay as the metadata service last gave them, and the target sends
@@ -753,7 +757,6 @@ pub struct Target<P> {
     observer: ResyncObserver,
     /// Which nodes are slow (docs/issues/47). None: not judged.
     latency: Option<Judge>,
-    judgements: Vec<LatencyJudgement>,
     last_tick: Time,
     /// Chunks fenced in the current progress pass, and their digests, for
     /// [`Target::queue_newly_fenced`].
@@ -857,7 +860,6 @@ impl<P: Clone + Debug> Target<P> {
             events: Vec::new(),
             observer: ResyncObserver::new(chunks_len),
             latency: None,
-            judgements: Vec::new(),
             last_tick: now,
             newly_fenced: Vec::new(),
             unready: chunks_len,
@@ -932,11 +934,6 @@ impl<P: Clone + Debug> Target<P> {
     /// The judgement of each node, and its last window's figures. Judges nothing by itself.
     pub fn latency(&self, now: Time) -> LatencyReport {
         latency::report(self.latency.as_ref(), self.peers.keys().copied(), now)
-    }
-
-    /// Takes the changes of judgement recorded so far, for logging.
-    pub fn take_judgements(&mut self) -> Vec<LatencyJudgement> {
-        std::mem::take(&mut self.judgements)
     }
 
     fn is_slow(&self, n: NodeId) -> bool {
@@ -1220,7 +1217,9 @@ impl<P: Clone + Debug> Target<P> {
         let last = std::mem::replace(&mut self.last_tick, now);
         if let Some(l) = &mut self.latency {
             let samples = self.writes.values_mut().map(|w| &mut w.sample);
-            l.tick(last, now, samples, &mut self.judgements);
+            l.tick(last, now, samples, |c| {
+                self.events.push(Event::LatencyJudgement(c));
+            });
         }
         let timeout = self.timing.request_timeout;
         let expired: Vec<NodeId> = self
@@ -9256,9 +9255,20 @@ mod tests {
                 .count()
         }
 
-        /// The changes of judgement since the last call: the node, and whether it is slow.
+        /// The changes of judgement since the last call.
+        fn judgements(&mut self) -> Vec<LatencyJudgement> {
+            let events = self.t.take_events().into_iter();
+            events
+                .filter_map(|e| match e {
+                    Event::LatencyJudgement(c) => Some(c),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The same: the node, and whether it is slow.
         fn changes(&mut self) -> Vec<(NodeId, bool)> {
-            let changes = self.t.take_judgements();
+            let changes = self.judgements();
             changes.iter().map(|c| (c.node, c.slow)).collect()
         }
 
@@ -9295,7 +9305,7 @@ mod tests {
         b.end_window();
         assert_eq!(b.isr(), [1, 2, 3].into());
         assert_eq!(b.figures(), [(1, 8, 0), (2, 8, 0), (3, 8, 8)]);
-        let changes = b.t.take_judgements();
+        let changes = b.judgements();
         let [c] = &changes[..] else {
             panic!("{changes:?}")
         };
@@ -9429,7 +9439,7 @@ mod tests {
         b.to(end - 100 * MS);
         b.write_at(0, 0, 42);
         b.now = end + MS;
-        // Started after the end: for the next window. Acknowledged after it: not by then.
+        // Started after the end, so for the next window, though node 1 acknowledges it at once.
         b.write_at(0, 1, 43);
         b.hold.insert(1, is_write);
         b.advance(2 * SEC);
@@ -9539,7 +9549,7 @@ mod tests {
         b.judge();
         assert_eq!(b.t.latency(b.now).slow_total, 0);
         b.window(&[(2, 100 * MS)]);
-        assert_eq!(b.t.take_judgements()[0].hold_windows, 1);
+        assert_eq!(b.judgements()[0].hold_windows, 1);
     }
 
     #[test]
@@ -9551,7 +9561,7 @@ mod tests {
         for late in [&[(2, 100 * MS)][..], &[], &[(2, 100 * MS)]] {
             b.window(late);
         }
-        assert_eq!(b.t.take_judgements().last().unwrap().hold_windows, 2);
+        assert_eq!(b.judgements().last().unwrap().hold_windows, 2);
         b.request_move(2, 3);
         b.until("the move done", |b| b.t.chunks[0].replicas == [1, 3]);
         let nodes = |b: &Bench| -> Vec<NodeId> {
@@ -9567,7 +9577,7 @@ mod tests {
         assert_eq!(b.t.latency(b.now).slow_total, 0);
         b.end_window();
         b.window(&[(2, 100 * MS)]);
-        assert_eq!(b.t.take_judgements()[0].hold_windows, 1);
+        assert_eq!(b.judgements()[0].hold_windows, 1);
     }
 
     #[test]
@@ -9647,9 +9657,15 @@ mod tests {
         // Overdue, it is due at once.
         assert_eq!(b.t.next_wakeup(end + 5), Some(end + 6));
         b.t.tick(end);
-        assert_eq!(b.changes(), [(2, true)]);
+        assert!(matches!(
+            b.t.take_events()[..],
+            [Event::LatencyJudgement(LatencyJudgement {
+                node: 2,
+                slow: true,
+                ..
+            })]
+        ));
         assert_eq!(b.t.take_output(), []);
-        assert_eq!(b.t.take_events(), []);
         b.now = end;
         assert_eq!(b.t.next_wakeup(end), Some(end + SEC));
     }
@@ -9889,8 +9905,14 @@ mod tests {
             assert!(ops.iter().all(|op| b.done[op] == OpResult::Written));
             b.end_window();
         }
-        assert_eq!(b.changes(), [(2, true)]);
-        assert_eq!(b.t.take_events(), []);
+        assert!(matches!(
+            b.t.take_events()[..],
+            [Event::LatencyJudgement(LatencyJudgement {
+                node: 2,
+                slow: true,
+                ..
+            })]
+        ));
         assert_eq!(b.meta.volume(VOL).unwrap().chunks, before);
         assert!(!b.t.chunks[0].change_pending());
 

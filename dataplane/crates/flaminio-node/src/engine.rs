@@ -39,6 +39,7 @@ use flaminio_net::session::AcceptedIdentity;
 use flaminio_repl::extent::Extent;
 use flaminio_repl::geometry::{self, Geometry};
 use flaminio_repl::initialization::{Profile, valid_operation};
+use flaminio_repl::latency::{LatencyConfig, LatencyJudgement};
 use flaminio_repl::maintenance::{End, MAX_LISTED, Maintainer, Output as MOut};
 use flaminio_repl::meta::{
     ChunkMeta, Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
@@ -198,6 +199,8 @@ pub struct EngineConfig {
     pub heartbeat: Option<Duration>,
     /// Most maintenance targets at a time (docs/issues/17, S14); 0 starts none.
     pub max_maintenance: usize,
+    /// How every target judges its nodes by their write latency (docs/issues/47); None: not at all.
+    pub latency: Option<LatencyConfig>,
 }
 
 /// What an attach and its target are for: the volume's record at their epoch decides.
@@ -1632,6 +1635,30 @@ pub fn resync_summary_line(volume: &str, member: &str, s: &ResyncSummary) -> Str
     )
 }
 
+/// The log line of a change of judgement (docs/issues/47, S12), a median without a sample as `-`.
+/// `scripts/checks/gray-failure.sh` reads it.
+pub fn latency_line(volume: &str, node: &str, epoch: u64, j: &LatencyJudgement) -> String {
+    let judged = match (j.slow, j.lapsed) {
+        (true, _) => format!("slow for at least {} windows", j.hold_windows),
+        (false, false) => "not slow".into(),
+        (false, true) => "not slow (unjudged_lapse)".into(),
+    };
+    let mut line = format!(
+        "flaminio-node: {volume}: latency of {node} at epoch {epoch}: {judged}: samples {}, \
+         behind {}, late {} us",
+        j.samples, j.behind, j.late_us
+    );
+    if !j.lapsed {
+        let us = |t: Option<u64>| t.map_or("-".into(), |t| t.to_string());
+        line += &format!(
+            ", median (estimate) {} us, others {} us",
+            us(j.median_us_estimate),
+            us(j.peer_median_us_estimate)
+        );
+    }
+    line
+}
+
 pub struct Engine<D: BlockDevice> {
     cfg: EngineConfig,
     service: ReplicaService<D>,
@@ -1758,6 +1785,7 @@ const MAINTENANCE_SCAN: Duration = Duration::from_secs(5);
 const DELETE_CHUNKS_PER_TURN: usize = 256;
 
 impl<D: BlockDevice> Engine<D> {
+    /// Refuses a configuration that no target could run with.
     pub fn new(
         cfg: EngineConfig,
         service: ReplicaService<D>,
@@ -1765,7 +1793,10 @@ impl<D: BlockDevice> Engine<D> {
         meta: Box<dyn MetaPort>,
         clock: Arc<ClockDomain>,
         nonce: [u8; 32],
-    ) -> Self {
+    ) -> Result<Self, &'static str> {
+        if let Some(latency) = &cfg.latency {
+            latency.validate()?;
+        }
         let now = Instant::now();
         if !Arc::ptr_eq(&clock, net.clock_domain()) {
             clock.quarantine(crate::clock::ClockFault::Profile);
@@ -1844,7 +1875,7 @@ impl<D: BlockDevice> Engine<D> {
         e.cluster_size = e.service.cluster_size();
         e.set_commit_target_bytes(DEFAULT_COMMIT_TARGET_BYTES);
         e.register();
-        e
+        Ok(e)
     }
 
     /// Registers the node's address with the metadata service. A registration that fails is
@@ -4554,6 +4585,9 @@ impl<D: BlockDevice> Engine<D> {
         let us = sample.elapsed_us();
         self.clock.admit(sample).map_err(|e| e.to_string())?;
         let mut sm = Target::new(local, 0, &view, self.cfg.timing, self.cfg.max_io, us);
+        if let Some(latency) = self.cfg.latency {
+            sm.set_latency(latency)?;
+        }
         let identity = v.identity_schema == 2;
         if identity {
             for (i, chunk) in v.chunks.iter().enumerate() {
@@ -4704,6 +4738,7 @@ impl<D: BlockDevice> Engine<D> {
         let Some(rt) = self.targets.get_mut(volume) else {
             return;
         };
+        let epoch = rt.sm.epoch();
         for e in rt.sm.take_events() {
             if let Event::Suspect { node, reason, .. } = e
                 && !rt.log_suspect(now, node, reason)
@@ -4718,6 +4753,9 @@ impl<D: BlockDevice> Engine<D> {
                 }
                 Event::ResyncSummary(s) => {
                     (self.log)(&resync_summary_line(volume, name(s.node), &s));
+                }
+                Event::LatencyJudgement(j) => {
+                    (self.log)(&latency_line(volume, name(j.node), epoch, &j));
                 }
                 Event::Adopted {
                     node,
@@ -7020,13 +7058,15 @@ mod metadata_tests {
                     max_io: 1,
                     heartbeat: None,
                     max_maintenance: 2,
+                    latency: None,
                 },
                 ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
                 net,
                 Box::new(NoMeta),
                 domain,
                 [83; 32],
-            );
+            )
+            .unwrap();
             engine.service.set_store_generation(1);
             engine.net.set_store_generation(1);
             engine
