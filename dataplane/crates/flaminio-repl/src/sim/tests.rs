@@ -951,6 +951,8 @@ fn scenario_config(nodes: u32, min_isr: usize) -> Config {
         forge_epoch_pct: 0,
         invalid_fenced_pct: 0,
         maintenance: false,
+        latency: None,
+        local_slow: false,
     }
 }
 
@@ -1234,6 +1236,9 @@ fn try_seed(bugs: Bugs, config: Configure, seed: u64, skipped: &mut Vec<u64>) ->
         "not its maintenance",
         "hold lost",
         "RunMark",
+        "read sent to an unusable member",
+        "resync asked an unusable member",
+        "fast read admitted on an unusable member",
     ]
     .iter()
     .any(|class| err.contains(class))
@@ -1402,6 +1407,91 @@ fn campaign_with_maintenance() {
 #[ignore = "slow in debug builds: run with `make sim`"]
 fn campaign_with_maintenance_in_release() {
     campaign_maintenance(0..2_000);
+}
+
+/// The judgement of slow nodes (docs/issues/47), with thresholds that the slow links pass, a
+/// node's link to its own replica among them, and fast reads.
+fn gray(seed: u64) -> Config {
+    Config {
+        fast_reads: true,
+        latency: Some(LatencyConfig {
+            window: SEC,
+            floor: MS,
+            k: 2,
+            min_samples: 4,
+            hold_cap: 4,
+            ..LatencyConfig::default()
+        }),
+        local_slow: true,
+        ..Config::random(seed)
+    }
+}
+
+/// Every choice of a source is checked throughout ([`crate::target::Stats::unusable`]).
+fn campaign_gray(seeds: std::ops::Range<u64>) -> Report {
+    let mut total = Report::default();
+    for seed in seeds {
+        let r = Sim::new(seed, gray(seed))
+            .run()
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        total.redirected_reads += r.redirected_reads;
+        total.fast_refused_slow_local += r.fast_refused_slow_local;
+        total.fast_done_across_judgement += r.fast_done_across_judgement;
+    }
+    eprintln!(
+        "{} reads redirected, {} fast reads refused for a slow local node, {} served across a \
+         change of its judgement",
+        total.redirected_reads, total.fast_refused_slow_local, total.fast_done_across_judgement
+    );
+    total
+}
+
+#[test]
+fn campaign_with_slow_nodes() {
+    let total = campaign_gray(seeds());
+    assert!(total.redirected_reads > 0, "no read was redirected");
+}
+
+#[test]
+#[ignore = "slow in debug builds: run with `make sim`"]
+fn campaign_gray_in_release() {
+    let total = campaign_gray(0..2_000);
+    assert!(total.redirected_reads > 0, "no read was redirected");
+    assert!(
+        total.fast_refused_slow_local > 0,
+        "no fast read was refused"
+    );
+    assert!(
+        total.fast_done_across_judgement > 0,
+        "no fast read was served across a change of judgement"
+    );
+}
+
+/// With no node ever slow, the judgement changes nothing that a client, a replica or the metadata
+/// service sees (docs/issues/47, the invariant).
+#[test]
+fn the_judgement_changes_no_run_while_no_node_is_slow() {
+    let configs: [Configure; 3] = [Config::random, more_chunks, Config::maintenance];
+    for config in configs {
+        for seed in 0..12 {
+            let run = |latency| {
+                let cfg = Config {
+                    latency,
+                    ..config(seed)
+                };
+                let (r, history) = Sim::new(seed, cfg).run_with_history();
+                let mut r = r.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                // The windows' ends are wake-ups of their own, and pump the queue.
+                (r.events, r.waited_pumps, r.waited_pumps_with_resync) = (0, 0, 0);
+                (format!("{r:?}"), history)
+            };
+            let never_slow = LatencyConfig {
+                floor: 1 << 40,
+                ..gray(seed).latency.expect("judged")
+            };
+            assert!(run(Some(never_slow)) == run(None), "seed {seed}");
+        }
+    }
 }
 
 fn held(f: impl FnOnce(&mut crate::meta::Bugs)) -> Bugs {
@@ -1661,6 +1751,22 @@ mutation!(
     replica(|b| b.no_resync_filter = true),
     20_000,
     more_chunks
+);
+
+// The checks of the preference among slow nodes (docs/issues/47), each by its own failure.
+mutation!(
+    catches_prefer_open_replicas_on_a_queued_read,
+    target(|b| b.prefer_open_replicas = true),
+    2_000,
+    gray,
+    "read sent to an unusable member"
+);
+mutation!(
+    catches_prefer_open_replicas_on_a_fast_read,
+    target(|b| b.prefer_open_replicas = true),
+    2_000,
+    gray,
+    "fast read admitted on an unusable member"
 );
 
 // The checks of the holds and of maintenance starts (docs/issues/17). First caught, from seed 0 on

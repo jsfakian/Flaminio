@@ -23,6 +23,7 @@ pub mod clock;
 pub mod extent;
 pub mod geometry;
 pub mod initialization;
+pub mod latency;
 pub mod maintenance;
 pub mod meta;
 pub mod msg;
