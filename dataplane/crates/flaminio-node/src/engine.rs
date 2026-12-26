@@ -1643,20 +1643,16 @@ pub fn latency_line(volume: &str, node: &str, epoch: u64, j: &LatencyJudgement) 
         (false, false) => "not slow".into(),
         (false, true) => "not slow (unjudged_lapse)".into(),
     };
-    let mut line = format!(
+    let us = |t: Option<u64>| t.map_or("-".into(), |t| t.to_string());
+    format!(
         "flaminio-node: {volume}: latency of {node} at epoch {epoch}: {judged}: samples {}, \
-         behind {}, late {} us",
-        j.samples, j.behind, j.late_us
-    );
-    if !j.lapsed {
-        let us = |t: Option<u64>| t.map_or("-".into(), |t| t.to_string());
-        line += &format!(
-            ", median (estimate) {} us, others {} us",
-            us(j.median_us_estimate),
-            us(j.peer_median_us_estimate)
-        );
-    }
-    line
+         behind {}, late {} us, median (estimate) {} us, others {} us",
+        j.samples,
+        j.behind,
+        j.late_us,
+        us(j.median_us_estimate),
+        us(j.peer_median_us_estimate)
+    )
 }
 
 pub struct Engine<D: BlockDevice> {

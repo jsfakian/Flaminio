@@ -580,7 +580,7 @@ target's node logs a line for each change:
 ```text
 flaminio-node: vol1: latency of fl-b at epoch 7: slow for at least 1 windows: samples 412, behind 410, late 4871000 us, median (estimate) 114687 us, others 895 us
 flaminio-node: vol1: latency of fl-b at epoch 7: not slow: samples 2210, behind 3, late 9100 us, median (estimate) 895 us, others 767 us
-flaminio-node: vol1: latency of fl-b at epoch 7: not slow (unjudged_lapse): samples 0, behind 0, late 0 us
+flaminio-node: vol1: latency of fl-b at epoch 7: not slow (unjudged_lapse): samples 0, behind 0, late 0 us, median (estimate) - us, others - us
 ```
 
 ```bash
@@ -594,9 +594,10 @@ scripts/lab.sh exec fl-a "sudo journalctl -u flaminio-node -o cat | grep ': late
   log a slow node and its lapse again and again, about twice in 20 s.
 - **It names a node, not a disk.** The target cannot tell a slow disk from a slow link.
 - **A slow link at the target's own node looks like slow peers.** The local replica is served in the process, so every
-  other node is late against it. With two replicas, one of them local, the log names the healthy remote node; with three,
-  the two remote nodes are late alike, and it names nobody. Reads are not affected: they were local anyway. So before you
-  blame the node that a log names, look at what other targets say of it, and at the link of the target's own node.
+  other node is late against it. With two replicas, one of them local, the log names the healthy remote node; with
+  three, the two remote nodes are late alike, and it names nobody. The reads of a chunk with a local replica are not
+  affected: they stay local. Those of the other chunks may leave a healthy node. So before you blame the node that a
+  log names, look at what other targets say of it, and at the link of the target's own node.
 
 **`make gray-failure-check`** slows the link of a replica's node, and shows that the reads leave it and come back once.
 **It has not run: the run is owed, and no result exists.** The lab's VMs cannot run the data plane since #83: there it

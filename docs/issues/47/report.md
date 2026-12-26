@@ -181,3 +181,9 @@ The same reviewer. A2-1 and the Nit are closed; the trimming and the corrected b
 
 - **A3-1, Low:** no test withheld a second chunk from a node that had one withheld already. `a_lost_store_leaves_the_samples` does, and fails with the
   fault put in.
+
+### Conformance — 2fa0839c
+
+S1 to S11, S13 to S15 and the invariant: PASS, with S13's channel (#71) and all lab runs and measurements owed. S12: FAIL, Low: the line of a lapse left the
+medians out, as units.md had it. **Fixed:** every line has them. Nits: the lab guide on a slow link at the target's own node, corrected; the recorded run
+(decisions, item 20); the correction of S3's bound (item 19) is to be named in the pull request.

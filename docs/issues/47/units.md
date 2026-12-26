@@ -13,7 +13,7 @@ The log line (B writes it, L reads it), one line for each change:
 ```text
 flaminio-node: VOLUME: latency of NODE at epoch E: slow for at least H windows: samples N, behind M, late L us, median (estimate) A us, others B us
 flaminio-node: VOLUME: latency of NODE at epoch E: not slow: samples N, behind M, late L us, median (estimate) A us, others B us
-flaminio-node: VOLUME: latency of NODE at epoch E: not slow (unjudged_lapse): samples N, behind M, late L us
+flaminio-node: VOLUME: latency of NODE at epoch E: not slow (unjudged_lapse): samples N, behind M, late L us, median (estimate) A us, others B us
 ```
 
 A figure without a sample is `-`.

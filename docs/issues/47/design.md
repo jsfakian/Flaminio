@@ -1,7 +1,8 @@
 # Issue #47: Measure write latency and prefer responsive read sources — design
 
-Approved 2026-11-13; not implemented. Changed after approval, in rounds 1 and 2 of the plan
-review (2026-11-17; see [decisions](decisions.md)).
+Approved 2026-11-13. Changed after approval, in rounds 1 and 2 of the plan review (2026-11-17), and fitted to the code before
+implementation ([decisions](decisions.md), which win). **Implemented 2026-12-26, but for the report (S13), which waits for #71. The lab runs and
+the measurement of the thresholds are owed.**
 [Spec](spec.md), [intent](intent.md).
 Only measurements and read preference are built; **#47 stays open** for ISR eviction,
 readmission, disk/class health, auto-drain and CSI VolumeCondition.

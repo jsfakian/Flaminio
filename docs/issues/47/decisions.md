@@ -160,8 +160,8 @@ and no risk is accepted.
 - **A pause shorter than a window looks like slowness** (R1-S6). The writes in flight across
   it are late by its length. It can move reads for a hold; it changes no membership.
 - **The target's own slow link is judged as its peers'** (R1-C12): with two replicas and a
-  local one, the log and the report name the healthy remote node. Reads are not affected: the
-  local replica is preferred anyway. The later removal step must not inherit it.
+  local one, the log and the report name the healthy remote node. Reads of a chunk with a
+  local replica are not affected: it is preferred anyway. Those of other chunks may leave that node. The later removal step must not inherit it.
 - **A window can close late** (R1-C7): by up to 10 ms on an attached node, which turns every
   10 ms. Ages are still taken at the window's end.
 - **The lab fault can outlive a killed check** (R1-S8) by the margin, 30 s. `make chaos` keeps
@@ -279,3 +279,5 @@ rule of the spec is narrowed.
     a lapse ends a slow judgement whatever its hold. Both cannot hold: a client that writes in bursts, a window long and three windows apart,
     makes a slow node change twice in every four windows. S4 stays, as approved with Q3: without writes there is no evidence. S3's sentence and
     the named risk are corrected, and a test holds the bound. Each change still gets its log line (S12): about two in 20 s for such a node of a volume.
+20. **"Over a recorded run" (S6)** was checked by hand, not by a committed test: the same 600 random runs before and after the change, with the
+    judgement off, took the same 630,734 steps. A test of a pinned history would break with every later change of the protocol.

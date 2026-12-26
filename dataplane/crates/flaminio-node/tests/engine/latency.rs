@@ -506,7 +506,7 @@ fn each_change_of_judgement_is_logged_once() {
         t.logged(),
         [
             "flaminio-node: v: latency of fl-a at epoch 2: not slow (unjudged_lapse): samples 0, \
-          behind 0, late 0 us"
+          behind 0, late 0 us, median (estimate) - us, others - us"
         ]
     );
     t.end_window();
@@ -577,12 +577,17 @@ fn the_latency_line_is_fixed() {
         line(&quick),
         format!("{head} not slow: {figures}, median (estimate) - us, others - us")
     );
+    // Too few samples to judge by have a median as well.
     let lapsed = LatencyJudgement {
+        slow: false,
         lapsed: true,
-        ..quick
+        ..slow
     };
     assert_eq!(
         line(&lapsed),
-        format!("{head} not slow (unjudged_lapse): {figures}")
+        format!(
+            "{head} not slow (unjudged_lapse): {figures}, median (estimate) 114687 us, others \
+             895 us"
+        )
     );
 }

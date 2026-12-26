@@ -381,7 +381,7 @@ if after:
         wrong.append(f"the reads did not return to {slowed} within {limit} s of the end of the fault, or did not stay there")
     n = "([0-9]+|-)"
     form = re.compile(f"flaminio-node: {re.escape(run)}: latency of (.+) at epoch ([0-9]+): (slow for at least [0-9]+ windows?|not slow|not slow [(]unjudged_lapse[)]): "
-                      f"samples {n}, behind {n}, late {n} us(, median [(]estimate[)] {n} us, others {n} us)?")
+                      f"samples {n}, behind {n}, late {n} us, median [(]estimate[)] {n} us, others {n} us")
     got = []
     for line in (x for x in lines if ": latency of " in x):
         m = form.fullmatch(line)
