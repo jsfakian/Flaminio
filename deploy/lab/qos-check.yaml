@@ -5,6 +5,9 @@
 # The reads meet the limit of 200 requests/s first, the writes that of 1 MiB/s. 64 writes of 1 MiB wait for each other:
 # more than 30 s, after which the kernel times a request out unless the driver keeps it. Each job's fio JSON is
 # printed between "BEGIN <job>" and "END <job>"; DEVICE is the device's name and the kernel's number of its disk.
+#
+# The program comes from a VM, and the node runs other containers, so the pod keeps containerd's seccomp profile. That
+# refuses io_uring: each request in flight is a thread's own, in its own 16 MiB of the volume.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -63,10 +66,11 @@ spec:
             d=/sys/dev/block/$((0x$(stat -c %t $dev))):$((0x$(stat -c %T $dev)))
             echo "DEVICE $(basename "$(readlink "$d")") $(cat "$d/diskseq")"
           }
-          job() { # name rw bs iodepth seconds
+          job() { # name rw bs requests-in-flight seconds
             echo "BEGIN $1"
-            fio --name="$1" --filename="$dev" --rw="$2" --bs="$3" --iodepth="$4" --time_based --runtime="$5" \
-                --numjobs=1 --ioengine=io_uring --direct=1 --invalidate=0 --output-format=json
+            fio --name="$1" --filename="$dev" --rw="$2" --bs="$3" --numjobs="$4" --time_based --runtime="$5" \
+                --thread --group_reporting --size=16m --offset_increment=16m --ioengine=psync --direct=1 --invalidate=0 \
+                --output-format=json
             echo "END $1"
           }
           device
@@ -74,6 +78,7 @@ spec:
           job write-1m-qd64 write 1m 64 90
           device
       securityContext:
+        seccompProfile: {type: RuntimeDefault}
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
         capabilities: {drop: [ALL]}

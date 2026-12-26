@@ -555,3 +555,10 @@ Reviewer: code-reviewer. The invariant holds, and each request is answered once.
 - **E1-1, Low:** a read-only device stops only after the reads held for it, so an unpublish may take several tries. Accepted and in the docs, like the slow unmount: letting
   such reads pass would break S2's bound.
 - **Nits:** an allocation on each flush while a request is held; a test's loop without a bound. Fixed.
+
+### Security round 2 — a064de95..06ba0c56
+
+The same reviewer. GS1-2 and GS1-5 are closed. 1 Low, fixed.
+
+- **GS2-1, Low:** the check's pod, which runs a program from a VM on a production host, had no seccomp profile. It has containerd's own now. That refuses `io_uring`, so
+  fio uses a thread for each request in flight; the JSON was compared on a file, with fio 3.28.

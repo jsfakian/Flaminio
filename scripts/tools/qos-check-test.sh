@@ -340,8 +340,8 @@ for vm in fl-a fl-b fl-w; do
     id=$(cut -d' ' -f2 <<<"$ids")
     [[ $id =~ ^qos-probe-$vm-[0-9]+-[0-9a-f]{8}$ && $ids == "create $id delete $id" ]] || fail "the probe through $vm: $ids"
 done
-called "^fio .*--filename=/dev/flaminio --rw=randread --bs=4k --iodepth=32 --time_based --runtime=60 .*--direct=1"
-called "^fio .*--filename=/dev/flaminio --rw=write --bs=1m --iodepth=64 --time_based --runtime=90 .*--direct=1"
+called "^fio .*--filename=/dev/flaminio --rw=randread --bs=4k --numjobs=32 --time_based --runtime=60 .*--group_reporting .*--ioengine=psync --direct=1"
+called "^fio .*--filename=/dev/flaminio --rw=write --bs=1m --numjobs=64 --time_based --runtime=90 .*--group_reporting .*--ioengine=psync --direct=1"
 called "^ctr rhythm .* images import -"
 # The node takes an archive made here, whatever a VM or an earlier run has.
 [[ $(<"$s/imported") == "made here: docker.io/flaminio/fio:fio-3.41 with fio of fl-a" ]] || fail "the node imported '$(<"$s/imported")'"
