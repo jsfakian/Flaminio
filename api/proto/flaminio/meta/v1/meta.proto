@@ -43,6 +43,8 @@ service MetadataService {
   rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse);
   // Caller: any authenticated identity.
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
+  // Grows a volume to at least size_bytes by whole chunks; never shrinks. Caller: an administrator.
+  rpc ExpandVolume(ExpandVolumeRequest) returns (ExpandVolumeResponse);
   // Deletes a volume. The caller makes sure that no target serves it any more. The volume's
   // metadata is removed at once; a tombstone remains until every node that held its chunks
   // confirms it has deleted them (docs/followups.md §8). Caller: an administrator.
@@ -516,6 +518,15 @@ message ListVolumesRequest {}
 
 message ListVolumesResponse {
   repeated string ids = 1;
+}
+
+message ExpandVolumeRequest {
+  string id = 1;
+  uint64 size_bytes = 2;
+}
+
+message ExpandVolumeResponse {
+  Volume volume = 1;
 }
 
 message DeleteVolumeRequest {
