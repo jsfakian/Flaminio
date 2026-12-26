@@ -566,3 +566,38 @@ Reviewers: r70b10 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the nine units of [units.md](units.md), 7baa33bf to 959ac0e6. While it was built, one gap was closed in the simulator (bc8b9b75): its checks knew one role a
+node, and passed over a grant that mixes MEMBER and INITIAL rows, which every grant after a growth does.
+
+### Security round 1 — data plane, a245428f..474cbd24
+
+Reviewer: security-reviewer. No write acknowledged that is not durable, no fence moved wrongly, no copy without its grant. 1 Medium, 1 Nit, fixed.
+
+- **DS1-1, Medium:** a faulty target could claim a false size, and every honest target after it was then refused, after a restart too. The grant states the
+  committed size and chunk size now (decisions, point 32). The false chunk size was possible before #70 already; the implementer found it with this fix.
+- **DS1-2, Nit:** recovery took a chunk outside its own recorded size (point 33).
+
+### Code round 1 — data plane, the same range
+
+Reviewer: code-reviewer. No wrong behaviour but DS1-1 again (D1-3). 1 Medium, 4 Lows, 1 Nit.
+
+- **D1-1, Medium,** and **D1-2, Low:** no test held that a held copy costs no slot, nor the slot check of a volume with first epoch 0. Both have one.
+- **D1-4, Low:** two rules were missing in the protocol's text. **D1-5, Low:** no simulator check for the replica's refusals: settled, with the reason (point 37).
+- **Nit:** a comment.
+
+### Security round 1 — Go side, a245428f..0bf6cc04
+
+Reviewer: security-reviewer. 1 Low, fixed.
+
+- **GS1-1, Low:** a call could go on into a new volume of the same name (point 34).
+
+### Code round 1 — Go side, the same range
+
+Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, fixed.
+
+- **G1-1, Medium:** no test held that a step reads the placement gate before the nodes. One does, and fails with the two swapped.
+- **G1-2, Low:** a repeated creation of a grown volume was `Internal`, not `AlreadyExists` (point 36). **G1-3, Low:** the resizer took missing nodes for "in use" (point 35).
+- **Nits:** the RPC's comment on the size; the time limit of `expand`.
