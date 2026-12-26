@@ -192,7 +192,22 @@ func creationRoom(candidates, unreported, unledgered []*metav1.Node, chunkBytes 
 // chargeCreation returns the compares and writes that charge a creation's claim: each node's ledger
 // and the claim's key. ok is false if a node no longer has the room it was planned with.
 func (s *Service) chargeCreation(ctx context.Context, volume string, claim domain.CapacityClaim, chunkBytes uint64) (cmps []kv.Cmp, ops []kv.Op, ok bool, err error) {
-	nodes := slices.Sorted(maps.Keys(claim.Charges))
+	cmps, ops, ok, err = s.chargeNodes(ctx, claim.Charges, chunkBytes)
+	if err != nil || !ok {
+		return nil, nil, false, err
+	}
+	b, err := domain.EncodeCapacityClaim(claim)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	key := domain.CapacityClaimKey(volume)
+	return append(cmps, kv.Cmp{Key: key}), append(ops, kv.Op{Key: key, Value: b}), true, nil
+}
+
+// chargeNodes returns the compares and writes that charge new chunks at the soft watermark, one of
+// each for a node. ok is false if a node no longer has the room it was planned with.
+func (s *Service) chargeNodes(ctx context.Context, charges map[string]domain.Charge, chunkBytes uint64) (cmps []kv.Cmp, ops []kv.Op, ok bool, err error) {
+	nodes := slices.Sorted(maps.Keys(charges))
 	ledgers, err := s.readLedgers(ctx, nodes)
 	if err != nil {
 		return nil, nil, false, err
@@ -207,22 +222,17 @@ func (s *Service) chargeCreation(ctx context.Context, volume string, claim domai
 			return nil, nil, false, err
 		}
 		l := ledgers[n]
-		if !found || !reported || !l.ok || domain.Room(l.Ledger, report, domain.SoftPPM, chunkBytes) < claim.Charges[n].Slots {
+		if !found || !reported || !l.ok || domain.Room(l.Ledger, report, domain.SoftPPM, chunkBytes) < charges[n].Slots {
 			return nil, nil, false, nil
 		}
-		op, err := chargeOp(l, claim.Charges[n])
+		op, err := chargeOp(l, charges[n])
 		if err != nil {
 			return nil, nil, false, err
 		}
 		cmps = append(cmps, kv.Cmp{Key: l.key, Rev: l.rev})
 		ops = append(ops, op)
 	}
-	b, err := domain.EncodeCapacityClaim(claim)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	key := domain.CapacityClaimKey(volume)
-	return append(cmps, kv.Cmp{Key: key}), append(ops, kv.Op{Key: key, Value: b}), true, nil
+	return cmps, ops, true, nil
 }
 
 func chargeOp(l nodeLedger, c domain.Charge) (kv.Op, error) {

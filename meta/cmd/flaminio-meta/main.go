@@ -6,6 +6,7 @@
 //	flaminio-meta [--server host:7400] heartbeat <node> [<data-bytes> <slots>]
 //	flaminio-meta [--server host:7400] create <volume> <size> [replicas] [min-isr] [chunk] [prefer-node] [failure-domain] [policy]
 //	flaminio-meta [--server host:7400] get <volume>
+//	flaminio-meta [--server host:7400] expand <volume> <size>     (to at least size; needs serve --volume-expansion)
 //	flaminio-meta [--server host:7400] [--target-nonce HEX] attach <volume> <node> [unless-target|only-if-target]
 //	flaminio-meta [--server host:7400] unhold <volume> <node>     (its client's attach on node has ended)
 //	flaminio-meta [--server host:7400] maintain <volume> <node>     (maintenance attach, if no client holds it)
@@ -30,6 +31,9 @@
 // require identity mode ACTIVE. A new database starts LEGACY; enroll-store is administrator
 // maintenance. After activation, get reports replicaRefs/isrRefs and nodes report storeUuid
 // and storeGeneration.
+//
+// serve --volume-expansion lets volumes grow. It is off by default: volumeExpansionUsage says when to
+// turn it on, and what cannot be rolled back then.
 //
 // The server requires mutual TLS: --tls-cert/--tls-key are its certificate, --tls-ca verifies
 // callers, whose SPIFFE IDs must be in --trust-domain. --token-key signs capability tokens.
@@ -100,6 +104,11 @@ func main() {
 	}
 }
 
+const volumeExpansionUsage = "let volumes grow. Turn it on only once every metadata instance and every data plane node runs this version: " +
+	"an older data plane cannot serve a grown volume. Remove it before a metadata rollback: an older binary does not start with it. " +
+	"A data plane rollback after a growth is unsupported. Leave it off outside the lab until a pending initial copy can be placed again: " +
+	"until then one missing node of a new chunk stops the volume"
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", ":7400", "gRPC listen address")
@@ -116,13 +125,14 @@ func serve(args []string) error {
 	fs.StringVar(&etcdFiles.CA, "etcd-ca", "", "CA bundle for etcd's certificates")
 	insecureMode := fs.Bool("insecure", false, "no TLS, no authentication, no tokens (so the data plane refuses its volumes): development only")
 	storeKind := fs.String("store", "etcd", "etcd, or memory (development and tests: nothing is kept; revisions start at the clock)")
+	volumeExpansion := fs.Bool("volume-expansion", false, volumeExpansionUsage)
 	_ = fs.Parse(args)
 
 	// Ends the watches of the certificates too, so its deferred stop runs last.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	opts := service.Options{TTL: *ttl}
+	opts := service.Options{TTL: *ttl, VolumeExpansion: *volumeExpansion}
 	var serverOpts []grpc.ServerOption
 	etcdCfg := clientv3.Config{
 		Endpoints:   strings.Split(*endpoints, ","),
@@ -277,9 +287,12 @@ func argOr(args []string, i int, def string) string {
 }
 
 // usage is the client's usage text; the doc comment has every command's arguments.
-const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|fail-node|admit-node|forget|rebuild-policy|rebuild-status|releases|capacity-init|tombstones|enroll-store [args]
+const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|expand|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|fail-node|admit-node|forget|rebuild-policy|rebuild-status|releases|capacity-init|tombstones|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
+  expand: grows the volume to at least <size>, a whole number of its chunks, and prints it; it never
+  shrinks one. A client sees the new size at its next attach. An error may leave a part of the growth, and
+  the volume whole at that size: run it again. Refused unless the service runs with --volume-expansion.
   unhold: records that the client's attach on <node> has ended, so that a drain may move the volume:
   only once it is detached there. Without "applied" in the answer, nothing changed.
   maintain: makes <node> the volume's maintenance target, unless a client holds the volume (then the
@@ -634,6 +647,15 @@ func client(args []string, stdout, stderr io.Writer) error {
 	case "get":
 		if err = need(1); err == nil {
 			out, err = c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: args[1]})
+		}
+	case "expand":
+		if len(args) != 3 {
+			err = errors.New("expand needs exactly two arguments, a volume and a size")
+			break
+		}
+		var size uint64
+		if size, err = parseSize(args[2]); err == nil {
+			out, err = c.ExpandVolume(ctx, &metav1.ExpandVolumeRequest{Id: args[1], SizeBytes: size})
 		}
 	case "attach":
 		if err = need(2); err == nil {
