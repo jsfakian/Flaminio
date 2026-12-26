@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Debug;
 
 use crate::extent::{Extent, ExtentSet};
+use crate::latency::{self, Judge, LatencyConfig, LatencyJudgement, LatencyReport, Sample};
 use crate::meta::{
     ChunkMeta, IsrChange, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, VolumeMeta,
 };
@@ -157,6 +158,8 @@ pub struct Bugs {
     pub not_held_ends_join: bool,
     /// Take an adopted drop for committed, and do not send it again.
     pub not_held_is_final: bool,
+    /// Prefer among the chunk's replicas with an open session, not among its usable members.
+    pub prefer_open_replicas: bool,
 }
 
 /// What the target counted, for the simulator's reports (docs/issues/11).
@@ -169,6 +172,26 @@ pub struct Stats {
     pub waited_pumps_with_resync: u64,
     /// Client operations submitted while their chunk was not `Ready`.
     pub waiting_submits: u64,
+    /// With the judgement on (docs/issues/47): reads sent to another member than without it.
+    pub redirected_reads: u64,
+    /// Fast reads refused because the local node is slow: counted at the choice of the source,
+    /// before the lease and the queue are looked at, which may refuse the read as well.
+    pub fast_refused_slow_local: u64,
+    /// Fast reads served though the local node's judgement changed under them.
+    pub fast_done_across_judgement: u64,
+    /// Choices of a node that is no usable member of its chunk, by [`Asks`]. A fast read's is
+    /// counted before the lease and the queue are looked at, so it may not have been admitted.
+    pub unusable: [u64; 3],
+}
+
+/// What a source is chosen for, for the check of the choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// A client read through the queue, a repair or a copy.
+    Read,
+    /// A resync's digest or `Mapped` probe.
+    Resync,
+    FastRead,
 }
 
 /// Fixed operation counts for complete Fenced validation and its sorted merge.
@@ -220,6 +243,8 @@ pub enum Event {
     SessionFailed { node: NodeId, reason: &'static str },
     /// A member is back in the ISR of every chunk it holds.
     ResyncSummary(ResyncSummary),
+    /// A node of the target became slow, or no longer is (docs/issues/47).
+    LatencyJudgement(LatencyJudgement),
     /// `node` says that it no longer holds the chunk, and answered with a change that this target
     /// sent and that nothing settled yet: the target goes on without `node`. The caller has
     /// nothing to do. Its rows stay as the metadata service last gave them, and the target sends
@@ -622,6 +647,8 @@ struct WriteOp<P> {
     client: Option<u64>,
     sent: BTreeSet<NodeId>,
     acked: BTreeSet<NodeId>,
+    /// Its members' times, until they are counted. None with the judgement off.
+    sample: Option<Sample>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -728,6 +755,9 @@ pub struct Target<P> {
     out: Vec<Output<P>>,
     events: Vec<Event>,
     observer: ResyncObserver,
+    /// Which nodes are slow (docs/issues/47). None: not judged.
+    latency: Option<Judge>,
+    last_tick: Time,
     /// Chunks fenced in the current progress pass, and their digests, for
     /// [`Target::queue_newly_fenced`].
     newly_fenced: Vec<(usize, Vec<Extent>)>,
@@ -735,9 +765,10 @@ pub struct Target<P> {
     unready: usize,
     /// Whether the last slot given went to a waited chunk's item (S3).
     last_waited: bool,
-    /// Fast reads admitted and not finished, for the accounting check.
+    /// Fast reads admitted and not finished, for the accounting check, and whether the local node
+    /// was slow at the admission.
     #[cfg(test)]
-    fast_reads: Vec<(ChunkIdx, Extent)>,
+    fast_reads: Vec<(ChunkIdx, Extent, bool)>,
     #[cfg(test)]
     pub stats: Stats,
     #[cfg(test)]
@@ -828,6 +859,8 @@ impl<P: Clone + Debug> Target<P> {
             out: Vec::new(),
             events: Vec::new(),
             observer: ResyncObserver::new(chunks_len),
+            latency: None,
+            last_tick: now,
             newly_fenced: Vec::new(),
             unready: chunks_len,
             last_waited: false,
@@ -888,6 +921,23 @@ impl<P: Clone + Debug> Target<P> {
     /// [`MAX_DIGEST_BLOCKS`] (the default).
     pub fn set_max_digest(&mut self, n: Block) {
         self.max_digest = n.clamp(1, MAX_DIGEST_BLOCKS);
+    }
+
+    /// Judges the target's nodes by their write latency from now on (docs/issues/47). It starts
+    /// off, and stays off if the configuration is refused.
+    pub fn set_latency(&mut self, cfg: LatencyConfig) -> Result<(), &'static str> {
+        cfg.validate()?;
+        self.latency = Some(Judge::new(cfg, self.last_tick));
+        Ok(())
+    }
+
+    /// The judgement of each node, and its last window's figures. Judges nothing by itself.
+    pub fn latency(&self, now: Time) -> LatencyReport {
+        latency::report(self.latency.as_ref(), self.peers.keys().copied(), now)
+    }
+
+    fn is_slow(&self, n: NodeId) -> bool {
+        self.latency.as_ref().is_some_and(|l| l.is_slow(n))
     }
 
     fn release_bulk(&mut self) {
@@ -997,7 +1047,7 @@ impl<P: Clone + Debug> Target<P> {
         #[cfg(test)]
         {
             if fr.is_some() {
-                self.fast_reads.push((chunk, ext));
+                self.fast_reads.push((chunk, ext, self.is_slow(self.node)));
             }
             self.check_accounting();
         }
@@ -1013,7 +1063,7 @@ impl<P: Clone + Debug> Target<P> {
             || c.phase != Phase::Ready
             || c.locks.overlaps(&ext)
             || self.pending_blocked(i)
-            || self.source(i, None) != Some(self.node)
+            || self.choose(i, None, Asks::FastRead) != Some(self.node)
         {
             return None;
         }
@@ -1049,17 +1099,23 @@ impl<P: Clone + Debug> Target<P> {
     /// the caller submits the read again, through the queue.
     pub fn finish_fast_read(&mut self, now: Time, fr: FastRead, ok: bool) -> bool {
         #[cfg(test)]
+        let mut rejudged = false;
+        #[cfg(test)]
         if !self.deposed
             && let Some(k) = self
                 .fast_reads
                 .iter()
-                .position(|&x| x == (fr.chunk, fr.ext))
+                .position(|&(c, x, _)| (c, x) == (fr.chunk, fr.ext))
         {
-            self.fast_reads.remove(k);
+            let (_, _, was_slow) = self.fast_reads.remove(k);
+            rejudged = was_slow != self.is_slow(self.node);
         }
         let served = self.finish_fast_read_inner(now, fr, ok);
         #[cfg(test)]
-        self.check_accounting();
+        {
+            self.stats.fast_done_across_judgement += u64::from(served && rejudged);
+            self.check_accounting();
+        }
         served
     }
 
@@ -1073,8 +1129,10 @@ impl<P: Clone + Debug> Target<P> {
         let lease = self.bugs.fast_read_no_lease || self.lease_ok(i, now);
         #[cfg(not(test))]
         let lease = self.lease_ok(i, now);
+        // Usable still, preferred or not: a judgement redirects only the reads that start later.
         let member = self.chunks[i].local_gen == fr.member_gen
-            && self.source(i, None) == Some(self.node)
+            && !self.pending_blocked(i)
+            && self.is_usable(i, self.node)
             && self.session_of(self.node) == Some(fr.session);
         #[cfg(test)]
         let member = member || self.bugs.fast_read_ignores_membership;
@@ -1140,6 +1198,8 @@ impl<P: Clone + Debug> Target<P> {
             .chain(meta)
             .chain([self.next_heartbeat, self.next_refresh])
             .filter(|&t| t > now)
+            // Due at once if the window is over already.
+            .chain((self.latency.as_ref()).map(|l| l.window_end().max(now.saturating_add(1))))
             .min()
     }
 
@@ -1153,6 +1213,13 @@ impl<P: Clone + Debug> Target<P> {
     fn tick_inner(&mut self, now: Time) {
         if self.deposed {
             return;
+        }
+        let last = std::mem::replace(&mut self.last_tick, now);
+        if let Some(l) = &mut self.latency {
+            let samples = self.writes.values_mut().map(|w| &mut w.sample);
+            l.tick(last, now, samples, |c| {
+                self.events.push(Event::LatencyJudgement(c));
+            });
         }
         let timeout = self.timing.request_timeout;
         let expired: Vec<NodeId> = self
@@ -1316,6 +1383,12 @@ impl<P: Clone + Debug> Target<P> {
                     let counts = w.sent.contains(&from);
                     if counts {
                         w.acked.insert(from);
+                        w.sample.take_if(|s| !s.acknowledge(from, now));
+                        if let Some(l) = &mut self.latency
+                            && let Some(s) = w.sample.take_if(|s| s.is_complete())
+                        {
+                            l.count(&s);
+                        }
                         self.check_write(seq);
                     }
                 }
@@ -1608,6 +1681,7 @@ impl<P: Clone + Debug> Target<P> {
         self.meta_inflight = None;
         self.refresh_inflight = None;
         self.bulk = 0;
+        self.latency = None;
         // What its resyncs did goes with the target, a summary not taken yet included.
         self.observer = ResyncObserver::default();
         self.events
@@ -1675,14 +1749,17 @@ impl<P: Clone + Debug> Target<P> {
     /// failed, whatever its session: the new store confirms no lease, serves no read and counts as
     /// fenced for none of them.
     pub fn withhold(&mut self, n: NodeId, chunks: BTreeSet<ChunkIdx>) {
-        if chunks.is_empty() {
-            self.withheld.remove(&n);
-        } else {
+        let before = self.withheld.remove(&n).unwrap_or_default();
+        if !chunks.is_empty() {
             self.withheld.insert(n, chunks);
         }
         for i in 0..self.chunks.len() {
             if self.lost(i, n) {
                 self.chunks[i].fenced.remove(&n);
+                // Since it was withheld, no sample of the chunk names it.
+                if !before.contains(&(i as ChunkIdx)) {
+                    self.trim_samples(i);
+                }
             }
         }
     }
@@ -1698,6 +1775,25 @@ impl<P: Clone + Debug> Target<P> {
             return false;
         }
         self.is_withheld(n, i as ChunkIdx)
+    }
+
+    /// Chunk `i`'s samples in flight forget the members that left its ISR or its replica list, or
+    /// lost their store: nothing is compared with a node that is gone.
+    fn trim_samples(&mut self, i: usize) {
+        let Some(mut l) = self.latency.take() else {
+            return;
+        };
+        let mut writes = std::mem::take(&mut self.writes);
+        let c = &self.chunks[i];
+        let stays = |n| c.isr.contains(&n) && c.replicas.contains(&n) && !self.lost(i, n);
+        for w in writes.values_mut().filter(|w| w.chunk as usize == i) {
+            w.sample.take_if(|s| !s.retain(stays));
+            if let Some(s) = w.sample.take_if(|s| s.is_complete()) {
+                l.count(&s);
+            }
+        }
+        self.writes = writes;
+        self.latency = Some(l);
     }
 
     /// Sends a request on the peer's session. Only `Hello` may go on a session that is not
@@ -2339,6 +2435,12 @@ impl<P: Clone + Debug> Target<P> {
     ) {
         let seq = self.next_seq;
         self.next_seq += 1;
+        let i = chunk as usize;
+        let sample = self.latency.as_ref().and_then(|_| {
+            let members = self.chunks[i].isr.iter().copied();
+            // A lost store is sent nothing.
+            Sample::new(now, members.filter(|&n| !self.lost(i, n)))
+        });
         self.writes.insert(
             seq,
             WriteOp {
@@ -2348,6 +2450,7 @@ impl<P: Clone + Debug> Target<P> {
                 client,
                 sent: BTreeSet::new(),
                 acked: BTreeSet::new(),
+                sample,
             },
         );
         let c = &mut self.chunks[chunk as usize];
@@ -2631,19 +2734,45 @@ impl<P: Clone + Debug> Target<P> {
             .map_or(0, |c| c.pending_initial)
     }
 
-    /// An ISR member to read from: this node if possible, else the lowest id.
+    /// A usable member to read from: this node if possible, else the lowest id. The slow ones
+    /// only if there is no other (docs/issues/47).
     fn source(&self, i: usize, exclude: Option<NodeId>) -> Option<NodeId> {
         if self.pending_blocked(i) {
             return None;
         }
-        let c = &self.chunks[i];
-        let usable = |n: &NodeId| {
-            self.may_read_from(i, *n) && Some(*n) != exclude && self.session_of(*n).is_some()
-        };
-        if c.isr.contains(&self.node) && usable(&self.node) {
+        self.first_usable(i, |n| Some(n) != exclude && !self.is_slow(n))
+            .or_else(|| self.first_usable(i, |n| Some(n) != exclude))
+    }
+
+    /// The first usable member that `may` admits: this node, then the lowest id.
+    fn first_usable(&self, i: usize, may: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+        #[cfg(test)]
+        if self.bugs.prefer_open_replicas && self.latency.is_some() {
+            let replicas = self.chunks[i].replicas.iter().copied();
+            let mut open = replicas.filter(|&n| may(n) && self.session_of(n).is_some());
+            let local = open.clone().find(|&n| n == self.node);
+            return local.or_else(|| open.next());
+        }
+        let ok = |n: &NodeId| may(*n) && self.is_usable(i, *n);
+        if ok(&self.node) {
             return Some(self.node);
         }
-        c.isr.iter().copied().find(|n| usable(n))
+        self.chunks[i].isr.iter().copied().find(ok)
+    }
+
+    /// Whether a read of chunk `i` may go to `n` now: an ISR member, its session open.
+    fn is_usable(&self, i: usize, n: NodeId) -> bool {
+        self.chunks[i].isr.contains(&n) && self.may_read_from(i, n) && self.session_of(n).is_some()
+    }
+
+    /// [`Target::source`], for `asks`: the test build checks and counts each choice.
+    fn choose(&mut self, i: usize, exclude: Option<NodeId>, asks: Asks) -> Option<NodeId> {
+        let from = self.source(i, exclude);
+        #[cfg(test)]
+        self.check_choice(i, exclude, asks, from);
+        #[cfg(not(test))]
+        let _ = asks;
+        from
     }
 
     /// Whether chunk `i` has an ISR member other than `failed` that reads may go to, now or
@@ -2732,7 +2861,7 @@ impl<P: Clone + Debug> Target<P> {
                             Some((failed, n)) if n >= 2 || other => Some(failed),
                             _ => None,
                         };
-                        let Some(from) = self.source(i, exclude) else {
+                        let Some(from) = self.choose(i, exclude, Asks::Read) else {
                             if exclude.is_some() && !other {
                                 self.avoid.remove(&op);
                                 self.out.push(Output::Done {
@@ -2801,7 +2930,7 @@ impl<P: Clone + Debug> Target<P> {
                 {
                     return false;
                 }
-                let Some(from) = self.source(i, None) else {
+                let Some(from) = self.choose(i, None, Asks::Read) else {
                     return false;
                 };
                 self.bulk += 1;
@@ -2819,7 +2948,7 @@ impl<P: Clone + Debug> Target<P> {
                 if self.bulk >= self.max_bulk {
                     return false;
                 }
-                let Some(from) = self.source(i, Some(member)) else {
+                let Some(from) = self.choose(i, Some(member), Asks::Read) else {
                     return false;
                 };
                 self.bulk += 1;
@@ -2852,7 +2981,7 @@ impl<P: Clone + Debug> Target<P> {
                 if self.bulk >= self.max_bulk || self.session_of(member).is_none() {
                     return false;
                 }
-                let Some(from) = self.source(i, Some(member)) else {
+                let Some(from) = self.choose(i, Some(member), Asks::Resync) else {
                     return false;
                 };
                 if self.session_of(from).is_none() {
@@ -3361,13 +3490,13 @@ impl<P: Clone + Debug> Target<P> {
         }) else {
             return;
         };
-        let Some(from) = self.source(i, Some(member)) else {
+        let Some(from) = self.choose(i, Some(member), Asks::Resync) else {
             return;
         };
         let session = self.session_of(member).expect("open");
         let round = self.next_round;
         self.next_round += 1;
-        let (plan, todo) = match c.dirty.get(&member) {
+        let (plan, todo) = match self.chunks[i].dirty.get(&member) {
             Some(d) => (ResyncPlan::Dirty, d.clone()),
             None => (
                 ResyncPlan::Whole,
@@ -3779,6 +3908,7 @@ impl<P: Clone + Debug> Target<P> {
         if m.replicas != c.replicas {
             self.adopt_replicas(now, i, &m.replicas);
         }
+        self.trim_samples(i);
         // A joiner whose store was lost since has nothing to settle, and its new store no role.
         if let Some(j) = joined.filter(|&j| !self.lost(i, j)) {
             // The joiner holds what the ISR holds: its older entries are settled too.
@@ -3809,6 +3939,9 @@ impl<P: Clone + Debug> Target<P> {
         for n in gone {
             self.fail_peer(now, n);
             self.peers.remove(&n);
+            if let Some(l) = &mut self.latency {
+                l.forget(n);
+            }
         }
         let seqs: Vec<u64> = self.writes.keys().copied().collect();
         for seq in seqs {
@@ -3914,6 +4047,38 @@ impl<P: Clone + Debug> Target<P> {
         let c = &self.chunks[chunk as usize];
         let open = c.open.iter().map(|o| o.proposal.clone()).collect();
         (open, c.closed.iter().cloned().collect())
+    }
+
+    /// Counts what the judgement made of a choice, and asks whether `from` is a usable member,
+    /// whatever `bugs` says. A no is counted: a later step of the same event may change the
+    /// membership.
+    fn check_choice(
+        &mut self,
+        i: usize,
+        exclude: Option<NodeId>,
+        asks: Asks,
+        from: Option<NodeId>,
+    ) {
+        if self.latency.is_none() {
+            return;
+        }
+        let bugs = std::mem::take(&mut self.bugs);
+        let today = (!self.pending_blocked(i))
+            .then(|| self.first_usable(i, |n| Some(n) != exclude))
+            .flatten();
+        let usable = from.is_none_or(|n| self.is_usable(i, n));
+        self.bugs = bugs;
+        if asks == Asks::FastRead {
+            let moved = today == Some(self.node) && from != today;
+            self.stats.fast_refused_slow_local += u64::from(moved);
+            // Another source admits no fast read.
+            if from != Some(self.node) {
+                return;
+            }
+        } else if asks == Asks::Read && from.is_some() {
+            self.stats.redirected_reads += u64::from(from != today);
+        }
+        self.stats.unusable[asks as usize] += u64::from(!usable);
     }
 
     /// Read-only scheduling observations for deterministic deferred-membership scenarios.
@@ -4022,7 +4187,7 @@ impl<P: Clone + Debug> Target<P> {
                     locks.insert(w.ext);
                 }
             }
-            for &(fc, ext) in &self.fast_reads {
+            for &(fc, ext, _) in &self.fast_reads {
                 if fc as usize == i {
                     locks.insert(ext);
                 }
@@ -8993,5 +9158,829 @@ mod tests {
             chunks == [0, 1, 0, 1] || chunks == [1, 0, 1, 0],
             "{chunks:?}"
         );
+    }
+
+    // The judgement of slow nodes (docs/issues/47).
+
+    /// The default window.
+    const WINDOW: Time = 5 * SEC;
+
+    type Change = fn(&mut Bench);
+
+    impl Bench {
+        /// Two chunks on `replicas`: room for eight writes at once.
+        fn judging(replicas: &[NodeId], min_isr: usize) -> Self {
+            let mut b = Self::with_chunks(&[replicas, replicas], min_isr);
+            b.judge();
+            b
+        }
+
+        /// Turns the judgement on, for which a write of each block is enough, and goes to the
+        /// begin of a window.
+        fn judge(&mut self) {
+            let cfg = LatencyConfig {
+                min_samples: self.t.chunks.len() as u64 * u64::from(BLOCKS),
+                ..LatencyConfig::default()
+            };
+            self.t.set_latency(cfg).unwrap();
+            self.to(self.now.next_multiple_of(WINDOW));
+        }
+
+        /// To `at`, in steps of 10 ms at most, so that no session or lease ends for want of a tick.
+        fn to(&mut self, at: Time) {
+            while self.now < at {
+                self.advance((at - self.now).min(10 * MS));
+            }
+        }
+
+        fn end_window(&mut self) {
+            self.to((self.now / WINDOW + 1) * WINDOW);
+        }
+
+        /// A write of each block.
+        fn write_all(&mut self) -> Vec<u64> {
+            let blocks = 0..self.t.chunks.len() as Block * BLOCKS;
+            blocks
+                .map(|i| self.write_at(i / BLOCKS, i % BLOCKS, 7 + u64::from(i)))
+                .collect()
+        }
+
+        /// A window in which each node of `late` acknowledges a write of each block
+        /// after a time, and the others at once.
+        fn window(&mut self, late: &[(NodeId, Time)]) {
+            for &(n, _) in late {
+                self.hold.insert(n, is_write);
+            }
+            let start = self.now;
+            self.write_all();
+            for &(n, t) in late {
+                self.to(start + t);
+                while self.held.iter().any(|(to, ..)| *to == n) {
+                    self.deliver_from(n);
+                }
+                self.hold.remove(&n);
+            }
+            self.end_window();
+        }
+
+        fn force(&mut self, n: NodeId, slow: bool) {
+            self.t.latency.as_mut().unwrap().force(n, slow);
+        }
+
+        fn open_window(&self, n: NodeId) -> (u64, u64, Time) {
+            self.t.latency.as_ref().unwrap().open_window(n)
+        }
+
+        /// The last window's samples of each node, and how many it was behind on.
+        fn figures(&self) -> Vec<(NodeId, u64, u64)> {
+            let nodes = self.t.latency(self.now).nodes;
+            let mut of: Vec<_> = nodes
+                .iter()
+                .map(|n| (n.node, n.samples.unwrap(), n.behind.unwrap()))
+                .collect();
+            of.sort_unstable();
+            of
+        }
+
+        /// The estimate of `n`'s median time in the last window.
+        fn median(&self, n: NodeId) -> Time {
+            let nodes = self.t.latency(self.now).nodes;
+            let of = nodes.iter().find(|of| of.node == n).unwrap();
+            of.median_us_estimate.unwrap()
+        }
+
+        fn samples_in_flight(&self) -> usize {
+            self.t
+                .writes
+                .values()
+                .filter(|w| w.sample.is_some())
+                .count()
+        }
+
+        /// The changes of judgement since the last call.
+        fn judgements(&mut self) -> Vec<LatencyJudgement> {
+            let events = self.t.take_events().into_iter();
+            events
+                .filter_map(|e| match e {
+                    Event::LatencyJudgement(c) => Some(c),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The same: the node, and whether it is slow.
+        fn changes(&mut self) -> Vec<(NodeId, bool)> {
+            let changes = self.judgements();
+            changes.iter().map(|c| (c.node, c.slow)).collect()
+        }
+
+        /// Where a read of chunk 0 goes.
+        fn read_goes_to(&mut self) -> NodeId {
+            self.read(0);
+            *self.reads_to.last().unwrap()
+        }
+
+        fn fast_read(&mut self) -> Option<FastRead> {
+            self.t.try_fast_read(self.now, 0, Extent::new(0, 1))
+        }
+    }
+
+    /// S1, S2: C stops answering with eight writes in flight, and its removal commits before the
+    /// window's end, or after it.
+    #[test]
+    fn a_departed_member_leaves_the_samples() {
+        let mut b = Bench::judging(&[1, 2, 3], 1);
+        b.to(b.now + SEC);
+        b.down.insert(3);
+        let ops = b.write_all();
+        assert_eq!(b.samples_in_flight(), 8);
+        b.end_window();
+        assert_eq!(b.isr(), [1, 2].into());
+        assert!(ops.iter().all(|op| b.done.contains_key(op)));
+        assert_eq!(b.figures(), [(1, 8, 0), (2, 8, 0), (3, 0, 0)]);
+        assert_eq!(b.changes(), []);
+
+        let mut b = Bench::judging(&[1, 2, 3], 1);
+        b.to(b.now + 3 * SEC);
+        b.down.insert(3);
+        b.write_all();
+        b.end_window();
+        assert_eq!(b.isr(), [1, 2, 3].into());
+        assert_eq!(b.figures(), [(1, 8, 0), (2, 8, 0), (3, 8, 8)]);
+        let changes = b.judgements();
+        let [c] = &changes[..] else {
+            panic!("{changes:?}")
+        };
+        // Late for the two seconds less the bar.
+        assert_eq!((c.node, c.slow, c.late_us), (3, true, 2 * SEC - 5 * MS));
+        b.end_window();
+        assert_eq!(b.isr(), [1, 2].into());
+        // The writes are complete once C has left them: counted once more, not for C.
+        assert_eq!(b.figures(), [(1, 8, 0), (2, 8, 0), (3, 0, 0)]);
+        assert_eq!(b.samples_in_flight(), 0);
+    }
+
+    #[test]
+    fn a_sample_left_with_one_member_is_dropped() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.to(b.now + SEC);
+        b.down.insert(2);
+        b.write_all();
+        b.end_window();
+        assert_eq!(b.isr(), [1].into());
+        assert_eq!(b.figures(), [(1, 0, 0), (2, 0, 0)]);
+        // A write to the only member left is none.
+        b.write_all();
+        assert_eq!(b.open_window(1), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_moves_drop_leaves_the_samples() {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        b.hold_meta_if = Some(drops_node_2);
+        b.request_move(2, 3);
+        b.until("node 3 in the ISR", |b| b.isr().contains(&3));
+        b.judge();
+        b.held_meta.clear();
+        b.until("the drop asked again", |b| !b.held_meta.is_empty());
+        b.hold.insert(2, is_write);
+        b.write_at(0, 0, 42);
+        assert_eq!(b.samples_in_flight(), 1);
+        b.hold_meta_if = None;
+        b.release_meta();
+        assert_eq!(b.t.chunks[0].replicas, [1, 3]);
+        assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [1, 0, 1]);
+
+        // The same drop, on node 2's word.
+        let mut d = Dropping::new();
+        d.t.set_latency(LatencyConfig::default()).unwrap();
+        d.t.writes.values_mut().for_each(|w| {
+            w.sample = Sample::new(10, [1, 2, 4].into_iter());
+            let s = w.sample.as_mut().unwrap();
+            assert!(s.acknowledge(1, 10) && s.acknowledge(4, 10));
+        });
+        d.assert_adopted("a drop with a sample in flight");
+        let of = |n| d.t.latency.as_ref().unwrap().open_window(n).0;
+        assert_eq!([1, 2, 4].map(of), [1, 0, 1]);
+    }
+
+    /// A member whose store was lost can never acknowledge: it is in no sample.
+    #[test]
+    fn a_lost_store_leaves_the_samples() {
+        let mut b = Bench::judging(&[1, 2, 3], 3);
+        b.hold.insert(3, is_write);
+        b.write_at(0, 0, 42);
+        lose_store(&mut b, 3);
+        assert!(b.isr().contains(&3));
+        assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [1, 1, 0]);
+        b.write_at(0, 1, 43);
+        assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [2, 2, 0]);
+        // The other chunk, found lost later.
+        b.write_at(1, 0, 44);
+        assert_eq!(b.samples_in_flight(), 1);
+        b.t.withhold(3, [0, 1].into());
+        assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [3, 3, 0]);
+
+        let mut b = Bench::judging(&[1, 2], 2);
+        b.hold.insert(2, is_write);
+        b.write_at(0, 0, 42);
+        assert_eq!(b.samples_in_flight(), 1);
+        lose_store(&mut b, 2);
+        b.write_at(0, 1, 43);
+        assert_eq!(b.samples_in_flight(), 0);
+        assert_eq!(b.open_window(1), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_write_sent_again_is_timed_from_its_start() {
+        // At the minimum, so node 2 stays in the ISR while its session is down.
+        let mut b = Bench::judging(&[1, 2], 2);
+        b.down.insert(2);
+        let start = b.now;
+        let op = b.write_at(0, 0, 42);
+        b.until("node 2's session down", |b| b.t.session_of(2).is_none());
+        b.down.clear();
+        b.until("the write done", |b| b.done.contains_key(&op));
+        let took = b.now - start;
+        assert!(took > 3 * SEC);
+        assert_eq!(b.open_window(2), (1, 1, took - 5 * MS));
+        b.end_window();
+        let median = b.median(2);
+        assert!(median >= took && median < took + took / 4, "{median}");
+    }
+
+    #[test]
+    fn an_unacknowledged_write_counts_in_each_window_at_its_age_then() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.t.timing.request_timeout = 60 * SEC;
+        b.hold.insert(2, is_write);
+        b.to(b.now + 4 * SEC);
+        b.write_at(0, 0, 42);
+        for age in [SEC, 6 * SEC, 11 * SEC] {
+            b.end_window();
+            assert_eq!(b.figures(), [(1, 1, 0), (2, 1, 1)]);
+            let median = b.median(2);
+            assert!((age..age + age / 4).contains(&median), "{median} for {age}");
+        }
+        b.to(b.now + SEC);
+        b.deliver_from(2);
+        assert_eq!(b.open_window(2), (1, 1, SEC));
+        b.end_window();
+        b.end_window();
+        assert_eq!(b.figures(), [(1, 0, 0), (2, 0, 0)]);
+
+        // Unacknowledged by all: there is nothing to compare with.
+        b.hold.insert(1, is_write);
+        b.write_at(0, 1, 43);
+        b.end_window();
+        assert_eq!(b.figures(), [(1, 0, 0), (2, 0, 0)]);
+        b.hold.clear();
+    }
+
+    #[test]
+    fn ages_are_taken_at_the_windows_end_however_late_the_timer() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.hold.insert(2, is_write);
+        let end = b.now + WINDOW;
+        b.to(end - 100 * MS);
+        b.write_at(0, 0, 42);
+        b.now = end + MS;
+        // Started after the end, so for the next window, though node 1 acknowledges it at once.
+        b.write_at(0, 1, 43);
+        b.hold.insert(1, is_write);
+        b.advance(2 * SEC);
+        assert_eq!(b.figures(), [(1, 1, 0), (2, 1, 1)]);
+        let age = b.median(2);
+        assert!((100 * MS..125 * MS).contains(&age), "{age}");
+        assert_eq!(b.t.latency(b.now).window_age_us, Some(2 * SEC + MS));
+    }
+
+    #[test]
+    fn a_write_that_waits_for_a_joiner_counts_once() {
+        fn is_join(m: &MetaRequest) -> bool {
+            matches!(m, MetaRequest::ChangeIsr { .. })
+        }
+        let mut b = Bench::new(&[1, 2, 3], 1);
+        b.out_of_isr(0, 3);
+        b.hold_meta_if = Some(is_join);
+        b.restart(TARGET);
+        b.until("node 3 joining", |b| b.t.chunks[0].joining == Some(3));
+        b.judge();
+        assert_eq!(b.t.chunks[0].joining, Some(3));
+        b.t.timing.request_timeout = 60 * SEC;
+        b.hold.insert(3, is_write);
+        let op = b.write_at(0, 0, 42);
+        assert_eq!(
+            [1, 2, 3].map(|n| b.open_window(n)),
+            [(1, 0, 0), (1, 0, 0), (0, 0, 0)]
+        );
+        b.end_window();
+        assert_eq!(b.figures(), [(1, 1, 0), (2, 1, 0), (3, 0, 0)]);
+        b.end_window();
+        assert_eq!(b.figures(), [(1, 0, 0), (2, 0, 0), (3, 0, 0)]);
+        assert_eq!(b.done.get(&op), None);
+    }
+
+    /// Repairs are samples; what a resync does, reads, and writes to one member are not.
+    #[test]
+    fn repairs_are_samples_and_copies_are_not() {
+        let mut b = Bench::new(&[1, 2, 3], 1);
+        b.diverge(2, 0, 1, 99);
+        b.out_of_isr(0, 3);
+        b.hold_all(is_digest);
+        b.restart(2);
+        b.t.set_latency(LatencyConfig::default()).unwrap();
+        b.hold.clear();
+        while !b.held.is_empty() {
+            b.deliver(0);
+        }
+        b.until("node 3 back", |b| b.isr().contains(&3));
+        assert!(b.log.iter().any(|s| matches!(s, Rp(..))), "{:?}", b.log);
+        assert!(b.log.iter().any(|s| matches!(s, Rs(..))), "{:?}", b.log);
+        b.read(0);
+        let repairs = b.log.iter().filter(|s| matches!(s, Rp(..))).count() as u64;
+        assert_eq!([1, 2, 3].map(|n| b.open_window(n).0), [repairs, repairs, 0]);
+
+        let mut b = Bench::judging(&[1], 1);
+        b.write_all();
+        assert_eq!(b.open_window(1), (0, 0, 0));
+    }
+
+    #[test]
+    fn only_the_answer_to_a_write_acknowledges_it() {
+        let mut b = Bench::judging(&[1, 2], 2);
+        b.hold.insert(2, is_write);
+        b.write_at(0, 0, 42);
+        let (to, _, mut stale) = b.held[0].clone();
+        stale.session += 1;
+        b.t.on_reply(b.now, to, &stale);
+        assert_eq!(b.samples_in_flight(), 1);
+        // Of another type: the session fails, and the write is sent again.
+        let (_, _, first) = b.held[0].clone();
+        b.deliver_wrong(0);
+        b.until("sent again", |b| !b.held.is_empty());
+        b.t.on_reply(b.now, to, &first);
+        assert_eq!((b.samples_in_flight(), b.open_window(2).0), (1, 0));
+        let (_, _, second) = b.held[0].clone();
+        b.deliver(0);
+        b.t.on_reply(b.now, to, &second);
+        assert_eq!((b.samples_in_flight(), b.open_window(2).0), (0, 1));
+    }
+
+    #[test]
+    fn a_fault_of_four_windows_moves_the_reads_and_back() {
+        // No local replica: the reads go to the lowest id.
+        let mut b = Bench::judging(&[2, 3], 1);
+        b.window(&[]);
+        assert_eq!(b.read_goes_to(), 2);
+        for _ in 0..4 {
+            b.window(&[(2, 100 * MS)]);
+            assert_eq!(b.read_goes_to(), 3);
+        }
+        b.window(&[]);
+        assert_eq!(b.read_goes_to(), 2);
+        b.window(&[]);
+        assert_eq!(b.changes(), [(2, true), (2, false)]);
+    }
+
+    #[test]
+    fn a_new_target_starts_clean_and_a_new_session_does_not() {
+        let mut b = Bench::judging(&[1, 2], 2);
+        b.window(&[(2, 100 * MS)]);
+        assert_eq!(b.changes(), [(2, true)]);
+        b.t.fail_peer(b.now, 2);
+        b.until("reopened", |b| b.t.session_of(2).is_some());
+        assert!(b.t.is_slow(2));
+        b.restart(TARGET);
+        b.judge();
+        assert_eq!(b.t.latency(b.now).slow_total, 0);
+        b.window(&[(2, 100 * MS)]);
+        assert_eq!(b.judgements()[0].hold_windows, 1);
+    }
+
+    #[test]
+    fn a_node_that_leaves_the_volume_and_returns_starts_clean() {
+        let mut b = Bench::new(&[1, 2], 1);
+        b.replicas.insert(3, Replica::with_chunk_size(4));
+        b.judge();
+        // To a second hold.
+        for late in [&[(2, 100 * MS)][..], &[], &[(2, 100 * MS)]] {
+            b.window(late);
+        }
+        assert_eq!(b.judgements().last().unwrap().hold_windows, 2);
+        b.request_move(2, 3);
+        b.until("the move done", |b| b.t.chunks[0].replicas == [1, 3]);
+        let nodes = |b: &Bench| -> Vec<NodeId> {
+            let r = b.t.latency(b.now);
+            r.nodes.iter().map(|n| n.node).collect()
+        };
+        assert_eq!(nodes(&b), [1, 3]);
+        assert!(!b.t.is_slow(2));
+        b.replicas.get_mut(&2).unwrap().remove_chunk(VOL, 0);
+        b.request_move(3, 2);
+        b.until("the move back done", |b| b.t.chunks[0].replicas == [1, 2]);
+        assert_eq!(nodes(&b), [1, 2]);
+        assert_eq!(b.t.latency(b.now).slow_total, 0);
+        b.end_window();
+        b.window(&[(2, 100 * MS)]);
+        assert_eq!(b.judgements()[0].hold_windows, 1);
+    }
+
+    #[test]
+    fn a_clock_jump_changes_no_judgement() {
+        let mut b = Bench::judging(&[1, 2, 3], 1);
+        b.t.timing.request_timeout = 600 * SEC;
+        b.window(&[(3, 100 * MS)]);
+        assert_eq!(b.changes(), [(3, true)]);
+        b.hold.insert(2, is_write);
+        b.write_all();
+        assert_eq!(b.samples_in_flight(), 8);
+        b.advance(2 * WINDOW + MS);
+        assert_eq!(b.samples_in_flight(), 0);
+        assert_eq!(b.changes(), []);
+        assert_eq!(b.figures(), [(1, 0, 0), (2, 0, 0), (3, 0, 0)]);
+        // Nor are they counted once they complete.
+        while !b.held.is_empty() {
+            b.deliver(0);
+        }
+        assert_eq!(b.open_window(2), (0, 0, 0));
+        assert!(b.t.is_slow(3));
+    }
+
+    #[test]
+    fn a_deposed_target_judges_nothing() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.window(&[(2, 100 * MS)]);
+        b.hold.insert(2, is_write);
+        b.write_all();
+        b.deposed_ok = true;
+        b.t.invalidate_clock();
+        assert_eq!(b.samples_in_flight(), 0);
+        let r = b.t.latency(b.now);
+        assert_eq!((r.nodes_total, r.slow_total, r.window_age_us), (0, 0, None));
+        assert_eq!(b.t.next_wakeup(b.now), None);
+        b.advance(WINDOW);
+        // The change that was made before is still to be logged.
+        assert_eq!(b.changes(), [(2, true)]);
+    }
+
+    /// The target cannot tell its own slow link from slow peers.
+    #[test]
+    fn the_targets_own_slow_link_names_its_peer_only_with_two_replicas() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.window(&[(2, 100 * MS)]);
+        assert_eq!(b.changes(), [(2, true)]);
+        assert_eq!(b.read_goes_to(), 1);
+        let mut b = Bench::judging(&[1, 2, 3], 1);
+        b.window(&[(2, 100 * MS), (3, 100 * MS)]);
+        assert_eq!(b.figures(), [(1, 8, 0), (2, 8, 0), (3, 8, 0)]);
+        assert_eq!(b.changes(), []);
+    }
+
+    #[test]
+    fn a_windows_end_is_a_wakeup_that_sends_nothing() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.hold.insert(2, is_write);
+        b.write_all();
+        b.to(b.now + 100 * MS);
+        while !b.held.is_empty() {
+            b.deliver(0);
+        }
+        let end = b.now / WINDOW * WINDOW + WINDOW;
+        b.to(end - 10 * MS);
+        // No other timer.
+        (b.t.next_heartbeat, b.t.next_refresh) = (end + SEC, end + SEC);
+        let later = |b: &mut Bench| {
+            let judge = b.t.latency.take();
+            let wake = b.t.next_wakeup(b.now);
+            b.t.latency = judge;
+            wake
+        };
+        assert_eq!(b.t.next_wakeup(b.now), Some(end));
+        assert_eq!(later(&mut b), Some(end + SEC), "not judged, today's");
+        b.t.tick(end - 1);
+        assert_eq!(b.changes(), []);
+        // Overdue, it is due at once.
+        assert_eq!(b.t.next_wakeup(end + 5), Some(end + 6));
+        b.t.tick(end);
+        assert!(matches!(
+            b.t.take_events()[..],
+            [Event::LatencyJudgement(LatencyJudgement {
+                node: 2,
+                slow: true,
+                ..
+            })]
+        ));
+        assert_eq!(b.t.take_output(), []);
+        b.now = end;
+        assert_eq!(b.t.next_wakeup(end), Some(end + SEC));
+    }
+
+    #[test]
+    fn a_target_judges_nothing_unless_it_is_told_to() {
+        let mut b = Bench::with_chunks(&[&[1, 2], &[1, 2]], 1);
+        b.window(&[(2, 100 * MS)]);
+        b.hold.insert(2, is_write);
+        b.write_all();
+        assert_eq!(b.samples_in_flight(), 0);
+        assert_eq!(b.changes(), []);
+        let r = b.t.latency(b.now);
+        assert_eq!((r.nodes_total, r.slow_total, r.window_age_us), (2, 0, None));
+        // A configuration that is refused leaves it off.
+        let bad = LatencyConfig {
+            window: 0,
+            ..LatencyConfig::default()
+        };
+        assert!(b.t.set_latency(bad).is_err());
+        assert!(b.t.latency.is_none());
+    }
+
+    #[test]
+    fn a_read_goes_to_the_first_usable_member_that_is_not_slow() {
+        let sources = |replicas: &[NodeId], slow: &[NodeId]| {
+            let mut b = Bench::judging(replicas, 1);
+            slow.iter().for_each(|&n| b.force(n, true));
+            b.read_goes_to()
+        };
+        // The slow nodes, and where a read goes: the local node is 1.
+        let cases: [(&[NodeId], NodeId); 6] = [
+            (&[], 1),
+            (&[2], 1),
+            (&[1], 2),
+            (&[1, 2], 3),
+            (&[1, 3], 2),
+            (&[1, 2, 3], 1),
+        ];
+        for (slow, goes_to) in cases {
+            assert_eq!(sources(&[1, 2, 3], slow), goes_to, "{slow:?} slow");
+        }
+        assert_eq!(sources(&[2, 3], &[2]), 3);
+        assert_eq!(sources(&[2, 3], &[2, 3]), 2);
+        assert_eq!(sources(&[1], &[1]), 1);
+    }
+
+    #[test]
+    fn a_member_that_is_not_usable_is_never_preferred() {
+        // Node 1 is slow and the only other member, node 2, may not be read from: whatever is
+        // slow, node 1 serves.
+        let unusable: [(&str, Change); 6] = [
+            ("removed", |b| {
+                b.t.chunks[0].removing.insert(2);
+            }),
+            ("dropped", |b| b.t.chunks[0].drop_replica = Some(2)),
+            ("asked to go", |b| {
+                b.t.chunks[0].read_blocked.insert(2, 9);
+            }),
+            ("lost", |b| b.t.withhold(2, [0].into())),
+            ("out of the ISR", |b| {
+                b.t.chunks[0].isr.remove(&2);
+            }),
+            ("without a session", |b| b.t.drop_session(2)),
+        ];
+        for (why, make) in unusable {
+            for slow in [&[1][..], &[1, 2], &[2], &[]] {
+                let mut b = Bench::judging(&[1, 2], 1);
+                b.deposed_ok = true;
+                slow.iter().for_each(|&n| b.force(n, true));
+                make(&mut b);
+                assert_eq!(b.t.source(0, None), Some(1), "{why}, {slow:?} slow");
+                assert_eq!(b.t.source(0, Some(1)), None, "{why}, {slow:?} slow");
+                let read = b.t.first_usable(0, |_| true);
+                assert_eq!(read, Some(1), "{why}");
+            }
+        }
+        // Initial copies pending: no read at all.
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.deposed_ok = true;
+        b.force(1, true);
+        b.t.set_pending_initial(0, 1);
+        assert_eq!(b.t.source(0, None), None);
+    }
+
+    #[test]
+    fn a_failed_read_avoids_its_member_slow_or_not() {
+        // It fails on node 1; node 2 is slow, and serves it unless node 3 can.
+        for (replicas, then) in [(&[1, 2][..], 2), (&[1, 2, 3], 3)] {
+            let mut b = Bench::judging(replicas, 1);
+            b.write(0, 42);
+            b.force(2, true);
+            b.hold.insert(1, is_read);
+            let op = b.read(0);
+            b.fail_held(0);
+            assert_eq!(b.reads_to, [1, then]);
+            assert_eq!(b.done.get(&op), Some(&OpResult::Read(vec![42])));
+        }
+        // It fails on the only one that is not slow: the slow one serves it.
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.write(0, 42);
+        b.force(1, true);
+        b.hold.insert(2, is_read);
+        let op = b.read(0);
+        b.fail_held(0);
+        assert_eq!(b.reads_to, [2, 1]);
+        assert_eq!(b.done.get(&op), Some(&OpResult::Read(vec![42])));
+        // A slow only member that fails it twice: unreadable, as ever.
+        let mut b = Bench::judging(&[1], 1);
+        b.force(1, true);
+        b.hold.insert(1, is_read);
+        let op = b.read(0);
+        b.fail_held(0);
+        b.fail_held(0);
+        assert_eq!(b.done.get(&op), Some(&OpResult::Unreadable));
+    }
+
+    /// Q5: repairs and copies follow the preference.
+    #[test]
+    fn repairs_and_copies_read_from_a_member_that_is_not_slow() {
+        for (slow, source) in [(1, 2), (3, 1)] {
+            let mut b = Bench::new(&[1, 2, 3], 1);
+            b.write(0, 42);
+            b.diverge(2, 0, 1, 99);
+            b.out_of_isr(0, 3);
+            b.hold_all(is_digest);
+            b.restart(2);
+            b.t.set_latency(LatencyConfig::default()).unwrap();
+            b.force(slow, true);
+            b.hold_all(is_read);
+            while let Some(i) = b.held.iter().position(|(_, m, _)| is_digest(m)) {
+                b.deliver(i);
+            }
+            assert_eq!(b.held[b.held_from(source, is_read)].0, source);
+            assert!(b.held.iter().all(|(n, ..)| *n == source));
+            b.diverge(3, 0, 0, 98);
+            while b.isr().len() < 3 {
+                match b.held.iter().position(|(_, m, _)| is_read(m)) {
+                    Some(i) => {
+                        assert_eq!(b.held[i].0, source);
+                        b.deliver(i);
+                    }
+                    None => b.advance(10 * MS),
+                }
+            }
+            assert!(b.log.iter().any(|s| matches!(s, Cp(..))), "{:?}", b.log);
+        }
+    }
+
+    #[test]
+    fn a_slow_local_node_admits_a_fast_read_only_when_no_other_can_serve() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        b.force(1, true);
+        assert_eq!(b.fast_read(), None);
+        assert_eq!(b.read_goes_to(), 2);
+        assert_eq!(b.t.stats.fast_refused_slow_local, 1);
+        assert_eq!(b.t.stats.redirected_reads, 1);
+        // Slow too, node 2 is no better.
+        b.force(2, true);
+        let fr = b.fast_read().unwrap();
+        assert!(b.t.finish_fast_read(b.now, fr, true));
+        b.force(2, false);
+        assert_eq!(b.fast_read(), None);
+        b.force(1, false);
+        let fr = b.fast_read().unwrap();
+        assert!(b.t.finish_fast_read(b.now, fr, true));
+
+        let mut b = Bench::judging(&[1], 1);
+        b.force(1, true);
+        let fr = b.fast_read().unwrap();
+        assert!(b.t.finish_fast_read(b.now, fr, true));
+        assert_eq!(b.t.stats.fast_refused_slow_local, 0);
+    }
+
+    /// S10: a change of judgement redirects only the reads that start after it.
+    #[test]
+    fn a_read_under_way_does_not_follow_a_change_of_judgement() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        let fr = b.fast_read().unwrap();
+        // Waits for the fast read's lock: it has no member yet.
+        let queued = b.read(0);
+        assert!(b.reads_to.is_empty());
+        b.force(1, true);
+        b.hold.insert(2, is_read);
+        assert!(
+            b.t.finish_fast_read(b.now, fr, true),
+            "still a usable member"
+        );
+        assert_eq!(b.t.stats.fast_done_across_judgement, 1);
+        b.run();
+        assert_eq!(b.reads_to, [2], "by the judgement of the moment it starts");
+        // Sent to node 2, it stays there.
+        b.force(1, false);
+        b.force(2, true);
+        b.advance(10 * MS);
+        assert_eq!(
+            (b.reads_to.as_slice(), b.done.get(&queued)),
+            (&[2][..], None)
+        );
+        b.deliver_from(2);
+        assert!(matches!(b.done.get(&queued), Some(OpResult::Read(_))));
+
+        // What ends a fast read today ends it still.
+        let ends: [Change; 4] = [
+            |b| {
+                b.t.chunks[0].removing.insert(1);
+            },
+            |b| b.t.chunks[0].local_gen += 1,
+            |b| b.t.drop_session(1),
+            |b| b.t.set_pending_initial(0, 1),
+        ];
+        for (i, end) in ends.into_iter().enumerate() {
+            let mut b = Bench::judging(&[1, 2], 1);
+            b.deposed_ok = true;
+            let fr = b.fast_read().unwrap();
+            b.force(1, true);
+            end(&mut b);
+            assert!(!b.t.finish_fast_read(b.now, fr, true), "case {i}");
+        }
+    }
+
+    /// S11: just inside the request timeout, for as long as it likes.
+    #[test]
+    fn a_slow_member_stays_in_the_isr_and_is_waited_for() {
+        let mut b = Bench::judging(&[1, 2], 1);
+        let before = b.meta.volume(VOL).unwrap().chunks.clone();
+        b.t.take_events();
+        for _ in 0..3 {
+            b.hold.insert(2, is_write);
+            let start = b.now;
+            let ops = b.write_all();
+            b.to(start + 2_900 * MS);
+            assert!(ops.iter().all(|op| !b.done.contains_key(op)));
+            while !b.held.is_empty() {
+                b.deliver(0);
+            }
+            assert!(ops.iter().all(|op| b.done[op] == OpResult::Written));
+            b.end_window();
+        }
+        assert!(matches!(
+            b.t.take_events()[..],
+            [Event::LatencyJudgement(LatencyJudgement {
+                node: 2,
+                slow: true,
+                ..
+            })]
+        ));
+        assert_eq!(b.meta.volume(VOL).unwrap().chunks, before);
+        assert!(!b.t.chunks[0].change_pending());
+
+        // Out of the ISR, a slow replica is resynced like another.
+        b.hold.clear();
+        b.down.insert(2);
+        b.until("removed", |b| b.isr() == [1].into());
+        assert!(b.t.is_slow(2));
+        b.write(0, 77);
+        b.down.clear();
+        b.until("back", |b| b.isr() == [1, 2].into());
+        assert_eq!(b.replicas[&2].block(VOL, 0, 0), Some(77));
+    }
+
+    /// The simulator's check of the choice covers the two sites of a resync too: the digest and
+    /// the `Mapped` probe.
+    #[test]
+    fn prefer_open_replicas_reaches_the_resync() {
+        for (bug, from) in [(true, 3), (false, 4)] {
+            // Node 2 is resynced, node 3 is out of the ISR as well, node 4 is the ISR; the target's
+            // node holds nothing.
+            let bench = || {
+                let mut b = Bench::new(&[2, 3, 4], 1);
+                b.deposed_ok = true;
+                b.t.set_latency(LatencyConfig::default()).unwrap();
+                b.t.bugs.prefer_open_replicas = bug;
+                b.t.chunks[0].isr = [4].into();
+                assert_eq!(b.t.chunks[0].replicas, [2, 3, 4]);
+                assert!([2, 3, 4].iter().all(|&n| b.t.session_of(n).is_some()));
+                b
+            };
+            let counted = [0, u64::from(bug), 0];
+
+            let mut b = bench();
+            b.t.drive_resync(b.now, 0);
+            let r = b.t.chunks[0].resync.as_ref().unwrap();
+            assert_eq!((r.member, r.source), (2, from));
+            assert_eq!(b.t.stats.unusable, counted, "the probe");
+
+            let mut b = bench();
+            let ext = Extent::new(0, 1);
+            b.t.chunks[0].resync = Some(Resync {
+                member: 2,
+                source: 4,
+                round: 7,
+                session: b.t.session_of(2).unwrap(),
+                awaiting_mapped: 0,
+                mapped: ExtentSet::new(),
+                started: true,
+                todo: ExtentSet::of(ext),
+                force_copy: ExtentSet::new(),
+                discard: ExtentSet::new(),
+                live: ExtentSet::new(),
+                unacked: BTreeSet::new(),
+            });
+            let (chunk, round) = (0, 7);
+            let work = Work::ResyncDigest { chunk, round, ext };
+            assert!(b.t.try_start(b.now, &work));
+            let digest = b.t.digests.values().next().unwrap();
+            assert_eq!(digest.need, [2, from].into());
+            assert_eq!(b.t.stats.unusable, counted, "the digest");
+        }
     }
 }

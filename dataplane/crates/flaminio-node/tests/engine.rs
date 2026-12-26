@@ -33,6 +33,8 @@ use rcgen::{
 };
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
+#[path = "engine/latency.rs"]
+mod latency;
 #[path = "engine/scrub.rs"]
 mod scrub;
 
@@ -823,13 +825,14 @@ fn start_node_with(
         max_io: 64,
         heartbeat: None,
         max_maintenance: 2,
+        latency: None,
     };
     let meta = Box::new(FakeMeta {
         node: name.into(),
         model,
         inbox: tx.clone(),
     });
-    let mut engine = Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE);
+    let mut engine = Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE).unwrap();
     let (log_tx, log) = mpsc::channel();
     engine.set_log(Box::new(move |line| {
         let _ = log_tx.send(line.to_string());
@@ -1224,6 +1227,7 @@ fn hand_driven_on(
         max_io: 64,
         heartbeat,
         max_maintenance: 0,
+        latency: None,
     };
     let meta = Box::new(FakeMeta {
         node: name.into(),
@@ -1231,7 +1235,7 @@ fn hand_driven_on(
         inbox: tx,
     });
     (
-        Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE),
+        Engine::new(cfg, ReplicaService::new(store), net, meta, clock, NONCE).unwrap(),
         rx,
     )
 }
@@ -2299,6 +2303,7 @@ fn commits_in_flight_hold_writes_but_not_reads() {
         max_io: 64,
         heartbeat: None,
         max_maintenance: 0,
+        latency: None,
     };
     let meta = Box::new(FakeMeta {
         node: "fl-a".into(),
@@ -2307,7 +2312,8 @@ fn commits_in_flight_hold_writes_but_not_reads() {
     });
     let dev = store().into_device();
     let deferred = Store::open(DeferredDevice::new(dev), StoreConfig::default()).unwrap();
-    let mut engine = Engine::new(cfg, ReplicaService::new(deferred), net, meta, clock, NONCE);
+    let mut engine =
+        Engine::new(cfg, ReplicaService::new(deferred), net, meta, clock, NONCE).unwrap();
     engine.set_async_commits(true);
     // Count/time gather for the paths below; the byte-floor section turns this back on.
     engine.set_commit_target_bytes(0);
@@ -3018,6 +3024,7 @@ impl Holding {
             max_io: 64,
             heartbeat: None,
             max_maintenance: 0,
+            latency: None,
         };
         let meta = Box::new(FakeMeta {
             node: "fl-a".into(),
@@ -3033,7 +3040,8 @@ impl Holding {
             },
         )
         .unwrap();
-        let mut engine = Engine::new(cfg, ReplicaService::new(deferred), net, meta, clock, NONCE);
+        let mut engine =
+            Engine::new(cfg, ReplicaService::new(deferred), net, meta, clock, NONCE).unwrap();
         engine.set_async_commits(true);
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         engine.set_arrivals(arrivals.clone());

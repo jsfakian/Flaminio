@@ -482,6 +482,8 @@ With data locality enabled, one replica is on the consumer's node, so write late
 
 - It reads from **any ISR replica**: the local one if it is in sync, otherwise the replica with
   the fewest outstanding I/Os and lowest recent latency.
+  **Today (#47):** the local one, then the lowest node id; a replica whose node this target judges slow comes after the
+  others (§11.3).
 - It verifies the stored checksum. On a mismatch it retries an eligible ISR source. Automatic
   repair is planned in #46; a checksum failure must never be reported as good data.
   Target-generated end-to-end checksums are also planned: current write frames carry payloads
@@ -850,6 +852,9 @@ marks never skip that gate:
   **dropped from read selection**. If write latency stays bad, it is **removed from the ISR**
   (only if the ISR stays ≥ min), and its disk is marked `Degraded`.
 - Repeated degradation on one disk triggers an auto-drain if the policy allows it.
+- **Today (#47), the first step, for reads only:** each target compares a replica's write times with those of the chunk's
+  other in-sync replicas, on the same writes, not with a device class; a slow node only comes last for reads, stays in the ISR,
+  and is waited for by every write. No disk is marked and nothing is drained.
 
 ### 11.4 Rebuild, resync and in-flight reconciliation
 

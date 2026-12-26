@@ -317,7 +317,9 @@ fn replicated(name: &str, scrub: bool, damage: bool) -> Trace {
         }
     };
     let deadline = Instant::now() + Duration::from_secs(20);
-    while lab.model.lock().unwrap().nodes.len() < 2 {
+    // Each engine has its registration's answer: before it, a node refuses sessions, and the target
+    // tries again only after a request timeout.
+    while (nodes.iter()).any(|(e, _)| e.service().store_generation() == 0) {
         assert!(Instant::now() < deadline, "not registered");
         nodes.iter_mut().for_each(|(e, rx)| drop(pump(e, rx)));
     }

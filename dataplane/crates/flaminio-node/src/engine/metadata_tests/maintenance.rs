@@ -958,6 +958,30 @@ fn a_maintenance_target_serves_no_client() {
     );
 }
 
+/// Docs/issues/47: a maintenance target judges its nodes as a client's does, with no device to
+/// drive the engine, and none does unless the engine is told how.
+#[test]
+fn a_maintenance_target_judges_its_nodes() {
+    const WINDOW: u64 = 1_000;
+    for judged in [true, false] {
+        let mut n = Node::new(1);
+        n.f.engine.cfg.latency = judged.then(|| LatencyConfig {
+            window: WINDOW,
+            ..LatencyConfig::default()
+        });
+        n.maintained("v");
+        n.run();
+        let start = n.f.clock.0.load(Ordering::Relaxed);
+        let end = (start / WINDOW + 1) * WINDOW;
+        n.f.clock.0.store(end, Ordering::Relaxed);
+        // Whatever drives the engine wakes in time to close a window, with no I/O either.
+        assert!(n.f.engine.next_turn() <= Instant::now() + Duration::from_millis(10));
+        n.f.engine.turn();
+        let report = n.f.engine.targets["v"].sm.latency(end + 1);
+        assert_eq!(report.window_age_us, judged.then_some(1));
+    }
+}
+
 /// S11: a target ends once neither the record nor its own view has a move.
 #[test]
 fn a_target_ends_when_its_own_view_has_no_move_either() {

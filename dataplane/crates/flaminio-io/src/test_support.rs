@@ -451,6 +451,7 @@ impl Fixture {
                 max_io: 64,
                 heartbeat,
                 max_maintenance: 0,
+                latency: None,
             },
             ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
             net,
@@ -465,7 +466,8 @@ impl Fixture {
             }),
             domain,
             NONCE,
-        );
+        )
+        .unwrap();
         let proof = proof("v", 5, &NONCE);
         Self {
             engine,

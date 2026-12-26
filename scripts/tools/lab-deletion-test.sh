@@ -716,6 +716,8 @@ for end in "exit 1:1" 'kill -INT $$:130'; do
     puts_back cmd_domain_drain_test "${end%:*}" "${end#*:}" "metactl undrain fl-b;metactl undrain fl-c;zone '';"
     puts_back cmd_chaos "${end%:*}" "${end#*:}" "fl-a partition.sh off;fl-a chaos.sh slow off;fl-b partition.sh off;fl-b chaos.sh slow off;"
 done
+# Where a fault does not end, the trap goes on to the rest.
+puts_back cmd_chaos 'run_on_vm() { rec "$1 ${2##*/} ${*:3}"; return 1; }; exit 1' 1 "fl-a partition.sh off;fl-a chaos.sh slow off;fl-b partition.sh off;fl-b chaos.sh slow off;"
 # A Ctrl-C during a command whose output is discarded: what is left to do by hand is still said.
 lost="" puts_back cmd_domain_drain_test 'quiet() { kill -INT $$; sleep 1; }; quiet >/dev/null 2>&1' 130 "metactl undrain fl-b;metactl undrain fl-c;zone '';"
 for what in "undrain fl-b by hand" "undrain fl-c by hand" "clear the zone of fl-c by hand"; do

@@ -136,3 +136,62 @@ Reviewed commit d12ebf8. Nothing of Low or worse. One Nit: a SECONDS of `0` pass
 batch's rule for Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+### Unit A, code round 1 — b071fde8
+
+Reviewer: code-reviewer. No wrong behaviour, and the invariant holds. 3 Mediums and 1 Low, each a rule that no test held.
+
+- **A1-1, Medium:** a node over by late time alone is not unjudged. **A1-2, Medium:** an acknowledgement between a window's end and a late tick.
+  **A1-3, Medium:** late time is cut at the window's start. **A1-4, Low:** the share of late time at its exact bounds. Tests are added with unit B.
+- **Nits:** what the count of refused fast reads means is said in its doc. One allocation more for each write stays: its sets of members allocate too.
+
+### Unit L, code round 1 — c579bc4b
+
+Reviewer: code-reviewer. 1 Medium, 2 Lows, 2 Nits, all fixed.
+
+- **L1-1, Medium:** `chaos.sh slow off` stopped the node's timer before it knew that the fault was gone. It confirms that first now, and fails, with the
+  timer left, if it cannot (decisions, item 14).
+- **L1-2, Low:** no test held fio's command line. **L1-3, Low:** nor the thresholds that choose the node to slow. Both have tests.
+- **Nits:** the load is noted before it starts; how long a killed run's load may go on.
+
+**Round 2** — `c579bc4b..87762544`, the same reviewer. All five are closed, nothing Low or worse is left: unit L is clear.
+
+### Unit B and the tests for A1, code round 2 — 7e5357fc..3a72d875
+
+Reviewer: code-reviewer. A1-1 to A1-4 are closed: each fault put back fails a test. No wrong behaviour. 1 Low, 1 Nit, fixed.
+
+- **A2-1, Low:** no engine test had a line that names another node than the target's own. `a_slow_peer_is_named_in_the_log` does, and fails with the
+  wrong name put in. **Nit:** a loop in the maintenance target's test that could not differ.
+
+### Security, round 1 — 25848498..3a72d875
+
+Reviewer: security-reviewer. No way past fencing, the lease, the membership or the end of a fast read. 1 Low, 1 Nit, fixed.
+
+- **SG-1, Low:** S3's bound on changes does not hold with lapses, as S4 has them. The text is corrected, and a test holds the real bound (decisions, item 19).
+- **SG-2, Nit:** each call of `withhold` looked for samples in every lost chunk again. It looks in the newly lost ones only.
+- `make hygiene` found a doc link to a private item, fixed.
+
+**Round 2** — `3a72d875..2fa0839c`, the same reviewer: SG-1 and SG-2 are closed, nothing is left.
+
+### Code round 3 — 3a72d875..2fa0839c
+
+The same reviewer. A2-1 and the Nit are closed; the trimming and the corrected bound are right. 1 Low, fixed.
+
+- **A3-1, Low:** no test withheld a second chunk from a node that had one withheld already. `a_lost_store_leaves_the_samples` does, and fails with the
+  fault put in.
+
+### Conformance — 2fa0839c
+
+S1 to S11, S13 to S15 and the invariant: PASS, with S13's channel (#71) and all lab runs and measurements owed. S12: FAIL, Low: the line of a lapse left the
+medians out, as units.md had it. **Fixed:** every line has them. Nits: the lab guide on a slow link at the target's own node, corrected; the recorded run
+(decisions, item 20); the correction of S3's bound (item 19) is to be named in the pull request.
+
+**Round 2** — `2fa0839c..b4538c8a`, the same checker: PASS for S1 to S15 and the invariant. A Nit, fixed: the lab check's fake still wrote the old line of a lapse.
+
+### CI
+
+The sanitizers failed on `a_pass_and_a_finding_change_nothing`, a test of #46: on main it fails 47 times in 160 runs under load. It attached the volume before
+the second node had its registration's answer; that node refused the session, and with the test's timeouts the target did not try again. The test waits
+for the answer now: no failure in 480 runs. The product tries again after its request timeout of 3 s.

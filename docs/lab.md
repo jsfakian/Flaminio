@@ -556,6 +556,92 @@ make scrub-build                           # every node runs the default build a
   on the node, in `/var/lib/flaminio/scrub-check/<run>`, until then.
 - Its logs are in `.lab/scrub/<run>/`.
 
+### Slow replicas: gray failure (#47)
+
+A volume's target times each write on every replica in the chunk's ISR, and compares each node with the others on the
+same writes. A node that is late for most of a window of 5 s is **slow**: reads prefer the chunk's other in-sync
+replicas until it is quick again. Nothing else changes: the slow node stays in the ISR, and every write still waits for
+it. A bulk copy or a repair reads by the same preference. The judgement is on by default, on every node.
+
+| Threshold | Default |
+|---|---|
+| A replica is behind on a write | above 5 ms, and above 4 times the median of the others |
+| Slow | behind on more than half of a window's writes (at least 32), or late for more than half of the window |
+| Not slow | behind on under 10% of them and late for under 10% of the window, once it has been slow for its hold |
+| The hold | one window; twice as long each time it turns slow again within 64 windows, up to 64 |
+| No writes to judge by for 3 windows | not slow |
+
+**The 5 ms and the 4 are provisional.** The lab's healthy write times with two replicas have not been measured, and must be
+before a rollout ([follow-ups §22](followups.md#22-gray-failures)).
+
+**The log is all there is to see.** There is no report on request yet: it comes with #71's telemetry socket. The
+target's node logs a line for each change:
+
+```text
+flaminio-node: vol1: latency of fl-b at epoch 7: slow for at least 1 windows: samples 412, behind 410, late 4871000 us, median (estimate) 114687 us, others 895 us
+flaminio-node: vol1: latency of fl-b at epoch 7: not slow: samples 2210, behind 3, late 9100 us, median (estimate) 895 us, others 767 us
+flaminio-node: vol1: latency of fl-b at epoch 7: not slow (unjudged_lapse): samples 0, behind 0, late 0 us, median (estimate) - us, others - us
+```
+
+```bash
+scripts/lab.sh exec fl-a "sudo journalctl -u flaminio-node -o cat | grep ': latency of '"      # on the target's node
+```
+
+- The figures are those of the window that decided: the writes counted, how many the node was behind on, how long it was
+  late, and the median times of the node and of the others. A median is an estimate: never below the true one, and less than
+  a quarter above it. A figure without a sample is `-`.
+- `unjudged_lapse`: the writes stopped. Nothing shows that the node is quick again. A volume that is written in bursts can
+  log a slow node and its lapse again and again, about twice in 20 s.
+- **It names a node, not a disk.** The target cannot tell a slow disk from a slow link.
+- **A slow link at the target's own node looks like slow peers.** The local replica is served in the process, so every
+  other node is late against it. With two replicas, one of them local, the log names the healthy remote node; with
+  three, the two remote nodes are late alike, and it names nobody. The reads of a chunk with a local replica are not
+  affected: they stay local. Those of the other chunks may leave a healthy node. So before you blame the node that a
+  log names, look at what other targets say of it, and at the link of the target's own node.
+
+**`make gray-failure-check`** slows the link of a replica's node, and shows that the reads leave it and come back once.
+**It has not run: the run is owed, and no result exists.** The lab's VMs cannot run the data plane since #83: there it
+refuses with that reason, before it changes anything. A slow link stands for a slow disk: the lab has no way to slow a disk.
+
+```bash
+make data-node-up                 # it needs three data nodes: the target holds no replica
+make gray-failure-check TARGET=c REPLICAS="a b" MODE=after CONFIRM=yes
+```
+
+On a volume of its own (4 GiB in 16 chunks, RF 2, `gray-…`), attached on TARGET, with every replica on REPLICAS:
+1. set-up: the replicas are moved there, every ISR fills, and the volume is written once and attached again: a
+   new target has judged nobody yet;
+2. healthy: random reads and writes (16 KiB, 4 in flight each) for four windows. The bytes that each replica's node
+   sends on the overlay, read each second, show which of them serves the reads;
+3. fault: 100 ms on every packet that this node sends on the overlay, for four windows;
+4. recovery: the fault ends, and four windows more;
+5. the verdict, below;
+6. clean-up: the fault ends, the load stops, and the volume is detached and deleted.
+
+| It fails unless | `MODE=before` | `MODE=after` |
+|---|---|---|
+| the volume's epoch, ISRs and their versions are as before the fault, and no I/O failed | yes | yes |
+| each second of writes took 100 ms or more on average during the fault: every write waited for the slow node | yes | yes |
+| the reads are on the other node within two windows of the fault's start, and back within two windows of its end (each plus 1 s), and stay | – | yes |
+| the target's log has exactly two judgements, slow and then not slow, both of the slowed node | – | yes |
+| no session of the volume failed | – | yes |
+
+- **`MODE=before`** gives the latency to compare with. Deploy the build from before the change (`make deploy` in a
+  checkout of the commit before it, then `make node-down && make node-up`, and fl-c too), and run the check from this
+  checkout. Repeat both modes by the [performance plan](performance-plan.md)'s rules. The check does not look at which build runs:
+  record the binaries' hashes with the results.
+- The latency of the reads and the writes, and what each node sent, are in `figures` for each phase, with fio's
+  logs, in `.lab/gray-failure/<run>/`. The load's files stay in `/tmp` on TARGET's node.
+- **It takes the lab over for some minutes,** hence `CONFIRM=yes`. The fault slows everything on the overlay that this
+  node sends: its etcd member and its metadata service too.
+- **It refuses, with nothing changed:** a clock that is not admitted; a store identity mode that is not ACTIVE; anything
+  attached on a data node; one of the three nodes that is not active and alive, or is draining; a qdisc on `wg0`
+  of any of them, such as an earlier fault; and an earlier run's volume.
+- **However it ends, it ends the fault first,** then stops the load and deletes its volume, and only that. What it could not
+  undo it names, with the command.
+- **If it is killed,** a timer on the slowed node ends the fault: 50 s after it began, 30 s later than the check would
+  have. The volume stays: once no fio runs on TARGET, `VOL=<run> make vol-delete`. The next run names it.
+
 ### A third data node, and drains (step 6)
 
 ```bash
@@ -1423,7 +1509,9 @@ driver.
    - fl-w's etcd member and metadata service down for 20 s;
    - 100 ms added to every packet of the replica's for 20 s.
 
-   The load must finish with no errors.
+   The load must finish with no errors. If the run is killed (`kill -9`), the fault of that moment stays: `make chaos`
+   arms no timer that would end it, as `make gray-failure-check` does. A slow link ends with
+   `scripts/lab.sh exec fl-b sudo tc qdisc del dev wg0 root` (or fl-a).
 3. Once every ISR is full again, the target's node is killed with SIGKILL, like a crash. The
    volume fails over to the other node, and fio verifies every byte there.
 
@@ -1605,6 +1693,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make capacity-check` | lab | not run yet; refused on the lab VMs (#83) | [the capacity ledgers](#capacity-72) follow creates, a move and deletions exactly, and stop them at the watermarks |
 | `make rebuild-test` | lab | not run yet; refused on the lab VMs (#83) | [the replicas of a failed node are replaced](#node-states-and-the-automatic-rebuild-45) with no command, after a stop and after a declaration, under verified writes; each node alone then serves every byte (needs `make data-node-up` and no volume) |
 | `make scrub-check TARGET=… CONFIRM=yes` | lab | not run yet; refused on the lab VMs (#83) | [a block damaged on a replica's disk](#scrub-passes-46) is found by a scrub pass, and nothing else is; the check puts it back (needs `LAB_TOOLS=1 make deploy`); leaves its volume for `make vol-delete` |
+| `make gray-failure-check TARGET=c REPLICAS="a b" MODE=… CONFIRM=yes` | lab | not run yet; refused on the lab VMs (#83) | with the link of a replica's node slow, [the reads go to the other replica](#slow-replicas-gray-failure-47) and come back once; no ISR changes (needs `make data-node-up`, and nothing attached) |
 | `scripts/checks/dirty-resync.sh` | lab | not run yet; refused on the lab VMs (#83) | [what a resync moves](#dirty-region-resync-44) after a node's absence, with the same target and with a replaced one |
 | `scripts/checks/releases.sh` | lab | not run yet; refused on the lab VMs (#83) | [the copies that moves and deletions leave](#copies-that-moves-and-deletions-leave-13) are deleted, and a volume created again reads zeros |
 | `make rotation-test` | lab | not run yet; 6 h, or a week | [certificates renewed](#certificates-and-their-renewal-16) again and again under load and faults, with no restart; with `EXPIRE=c`, an expired node refused, then back (needs `make data-node-up`, `vol1` and the CSI driver) |

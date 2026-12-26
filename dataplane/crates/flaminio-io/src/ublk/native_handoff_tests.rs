@@ -136,13 +136,15 @@ fn make_engine(
             max_io: 64,
             heartbeat: None,
             max_maintenance: 0,
+            latency: None,
         },
         ReplicaService::new(Store::open(device, StoreConfig::default()).unwrap()),
         net,
         Box::new(meta),
         domain,
         nonce,
-    );
+    )
+    .unwrap();
     let eventfd = Arc::new(EventFd::new().unwrap());
     let wake: Arc<dyn Fn() + Send + Sync> = {
         let fd = eventfd.clone();

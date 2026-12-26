@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::clock::{ClockAdmissionState, ClockFault};
 use crate::extent::Extent;
+use crate::latency::LatencyConfig;
 use crate::maintenance::{End, Maintainer, Output as Maintain};
 use crate::meta::{Hold, MAX_CHANGES_PER_REQUEST, MetaReply, MetaRequest, Metadata, VolumeMeta};
 use crate::msg::{FromReplica, MAX_MAPPED_BLOCKS, Response, ToReplica};
@@ -169,6 +170,10 @@ pub struct Config {
     pub invalid_fenced_pct: u64,
     /// Volumes without a client, and maintenance targets (docs/issues/17).
     pub maintenance: bool,
+    /// The targets judge their nodes' write latency (docs/issues/47).
+    pub latency: Option<LatencyConfig>,
+    /// A slow link may be a node's to its own replica.
+    pub local_slow: bool,
 }
 
 impl Config {
@@ -215,6 +220,8 @@ impl Config {
             forge_epoch_pct: 0,
             invalid_fenced_pct: 0,
             maintenance: false,
+            latency: None,
+            local_slow: false,
         };
         c.max_digest = c.max_io;
         c
@@ -270,6 +277,14 @@ pub struct Report {
     pub maintenance_moves: u64,
     /// Members the targets reported back in every ISR after a resync (docs/issues/44).
     pub resync_summaries: u64,
+    /// Reads sent to another member than the usual one, for a slow node (docs/issues/47); 0
+    /// outside tests.
+    pub redirected_reads: u64,
+    /// Fast reads refused because the local node is slow, by the choice of the source, whatever
+    /// the lease and the queue would have said; 0 outside tests.
+    pub fast_refused_slow_local: u64,
+    /// Fast reads served though the local node's judgement changed under them; 0 outside tests.
+    pub fast_done_across_judgement: u64,
 }
 
 /// Deliberate faults for cluster runs and focused service models.
@@ -687,6 +702,9 @@ impl Sim {
             self.report.waited_pumps += t.stats.waited_pumps;
             self.report.waited_pumps_with_resync += t.stats.waited_pumps_with_resync;
             self.report.waiting_submits += t.stats.waiting_submits;
+            self.report.redirected_reads += t.stats.redirected_reads;
+            self.report.fast_refused_slow_local += t.stats.fast_refused_slow_local;
+            self.report.fast_done_across_judgement += t.stats.fast_done_across_judgement;
         }
     }
 
@@ -1083,11 +1101,13 @@ impl Sim {
             self.break_conn(from, to, conn);
             return;
         }
+        let slow = self.slow_links.get(&(from.min(to), from.max(to))).copied();
         let latency = if from == to {
-            self.rng.range(5, 50)
+            let (lo, hi) = slow.unwrap_or((5, 50));
+            self.rng.range(lo, hi)
         } else if random && self.rng.pct(self.cfg.spike_pct) {
             self.rng.range(500 * MS, 8 * SEC)
-        } else if let Some(&(lo, hi)) = self.slow_links.get(&(from.min(to), from.max(to))) {
+        } else if let Some((lo, hi)) = slow {
             self.rng.range(lo, hi)
         } else if self.script.is_some() {
             500
@@ -1515,6 +1535,9 @@ impl Sim {
         t.set_max_bulk(self.cfg.max_bulk);
         t.set_max_mapped(self.cfg.max_mapped);
         t.set_max_digest(self.cfg.max_digest);
+        if let Some(cfg) = self.cfg.latency {
+            t.set_latency(cfg).expect("a valid latency configuration");
+        }
         #[cfg(test)]
         {
             t.bugs = self.bugs.target;
@@ -1617,6 +1640,8 @@ impl Sim {
         };
         let out = t.take_output();
         let mut events = t.take_events();
+        // Not in the steps: judged or not, a run without a slow node takes the same ones.
+        events.retain(|e| !matches!(e, Event::LatencyJudgement(_)));
         events.retain(|e| {
             !matches!(e, Event::ResyncSummary(_)) || {
                 self.report.resync_summaries += 1;
@@ -1626,6 +1651,16 @@ impl Sim {
         #[cfg(test)]
         if let Some(steps) = &mut self.steps {
             steps.push(step_hash(&(self.now, node, &out, &events), t));
+        }
+        #[cfg(test)]
+        if let Some(asks) = t.stats.unusable.iter().position(|&n| n > 0) {
+            let lines = [
+                "read sent to an unusable member",
+                "resync asked an unusable member",
+                "fast read admitted on an unusable member",
+            ];
+            self.check_failure
+                .get_or_insert_with(|| format!("{} on node {node}", lines[asks]));
         }
         if let Some(error) = t.resync_rounds().find_map(|r| check::resync_round(r).err()) {
             self.check_failure.get_or_insert(error);
@@ -2066,6 +2101,9 @@ impl Sim {
                 let a = self.rng.pick(&ids);
                 let mut others: Vec<NodeId> = ids.iter().copied().filter(|&x| x != a).collect();
                 others.push(META);
+                if self.cfg.local_slow {
+                    others.push(a);
+                }
                 let b = self.rng.pick(&others);
                 let key = (a.min(b), a.max(b));
                 let lo = self.rng.range(MS, 100 * MS);

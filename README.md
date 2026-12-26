@@ -219,7 +219,7 @@ two-volume fault and performance qualification remain pending on admitted physic
 |---|---|
 | **0. Foundations** | On-disk format, replica store, single-node volumes, `ublk` frontend, benchmark harness |
 | **1. Replicated MVP** | Metadata service (etcd-backed), chunk placement, synchronous replication, ISR + epoch fencing + replica-confirmed leases, CSI driver (RWO, block + fs), device discovery and drain |
-| **2. Resilience** | Dirty-region resync, many-to-many rebuild, scrubbing (built: each node checks its own disk) and repair (not built), gray-failure detection, live data-plane upgrade, chaos test suite |
+| **2. Resilience** | Dirty-region resync, many-to-many rebuild, scrubbing (built: each node checks its own disk) and repair (not built), gray-failure detection (built, first step: reads prefer the quick replicas; its thresholds are not measured), live data-plane upgrade, chaos test suite |
 | **3. Security & DR** | Encryption at rest + KMS (Vault, KMIP), snapshots and clones, incremental S3 backups, immutable backups, restore to another cluster |
 | **4. Edge** | Compact mode, 1-node / 2-node + witness / 3-node topologies, TPM-sealed keys, async cross-cluster replication (edge → central), WAN-tolerant backups |
 | **5. Cloud** | Cloud KMS providers, instance-store NVMe, zone-cost-aware placement, autoscaler integration |
