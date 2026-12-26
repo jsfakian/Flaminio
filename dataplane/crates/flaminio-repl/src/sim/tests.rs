@@ -2437,6 +2437,15 @@ fn catches_mix_initial_operations() {
 }
 
 #[test]
+fn catches_create_missing_member() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.create_missing_member = true;
+    identity_clean();
+    let error = crate::sim::identity::witness_growth(bugs).expect_err("create_missing_member");
+    assert!(error.contains("without a create role grant"), "{error}");
+}
+
+#[test]
 fn identity_clean_witnesses_pass() {
     identity_clean();
 }

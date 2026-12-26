@@ -8,9 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::check::{
-    IdentityObs, check_identity, fence_before_ready, initial_durable_before_earned,
-};
+use super::check::{IdentityObs, check_identity};
 use crate::meta::{IdentityMetadata, InitialResult, MAX_INITIAL_PER_REQUEST, ReplaceRequest};
 use crate::msg::{HelloIdentity, SessionAssignment};
 use crate::replacement::Change;
@@ -345,17 +343,17 @@ impl Model {
                 }
                 BootstrapAction::FinishGrant { id, grant, .. } => {
                     let proof = self.meta.finish_grant(grant).map_err(|e| e.to_string())?;
-                    let role = self
-                        .meta
-                        .grant(grant)
-                        .and_then(|g| g.rows.first().map(|r| r.role))
-                        .unwrap_or(Role::Unspecified);
+                    let rows = &self.meta.grant(grant).ok_or("grant")?.rows;
+                    let rows = rows
+                        .iter()
+                        .map(|r| (r.chunk, r.role, r.operation))
+                        .collect();
                     self.history.push(IdentityObs::GrantChecked {
                         node: node as u32,
                         uuid: self.stores[node].uuid,
                         epoch: hello.epoch,
                         first_epoch: hello.first_epoch,
-                        role,
+                        rows,
                     });
                     actions.extend(self.boots[node].grant_finished(
                         id,
@@ -409,6 +407,7 @@ impl Model {
                         node: node as u32,
                         uuid: self.stores[node].uuid,
                         chunk,
+                        operation,
                     });
                     self.boots[node].set_held(self.stores[node].chunks.keys().copied().collect());
                     actions.extend(
@@ -528,6 +527,7 @@ impl Model {
                     node: node as u32,
                     uuid: self.stores[node].uuid,
                     chunk,
+                    operation,
                 });
                 self.boots[node].set_held(self.stores[node].chunks.keys().copied().collect());
                 let actions = self.boots[node]
@@ -667,7 +667,7 @@ impl Model {
         self.stores[node].uuid
     }
 
-    pub fn grant_role(&mut self, node: usize) -> Result<Role, String> {
+    fn grant_row(&mut self, node: usize) -> Result<SessionAssignment, String> {
         self.next_attempt += 1;
         self.next_session += 1;
         let hello = self.hello(node, vec![0]);
@@ -675,7 +675,7 @@ impl Model {
             .meta
             .open_grant_for(VOL, &hello)
             .map_err(|e| e.to_string())?;
-        Ok(record.rows[0].role)
+        Ok(record.rows[0])
     }
 }
 
@@ -718,9 +718,21 @@ pub fn witness_growth(bugs: IdentityBugs) -> Result<(), String> {
     m.delay_callbacks(false, false, false, false, false);
     m.meta.attach(VOL, 1)?;
     m.earn_grown()?;
-    // The checks by role know one chunk a node: here MEMBER and INITIAL rows share a grant.
-    initial_durable_before_earned(m.history())?;
-    fence_before_ready(m.history())
+    check_identity(m.history())?;
+
+    // An earned copy is lost, and its MEMBER row comes beside an INITIAL one: it is not made anew.
+    m.erase_chunk_same_uuid(0);
+    m.crash(0);
+    m.grow(1)?;
+    m.meta.attach(VOL, 0)?;
+    let state = m.bootstrap(0)?;
+    check_identity(m.history())?;
+    if state != BootstrapState::Cancelled {
+        return Err(format!(
+            "growth: a session without an earned copy: {state:?}"
+        ));
+    }
+    Ok(())
 }
 
 pub fn witness_initial_durable(bugs: IdentityBugs) -> Result<(), String> {
@@ -754,13 +766,15 @@ pub fn witness_consumed_never_reissued(bugs: IdentityBugs) -> Result<(), String>
     m.earn_all()?;
     m.erase_chunk_same_uuid(1);
     m.crash(1);
-    let role = m.grant_role(1)?;
+    let SessionAssignment {
+        role, operation, ..
+    } = m.grant_row(1)?;
     m.history.push(IdentityObs::GrantChecked {
         node: 1,
         uuid: m.stores[1].uuid,
         epoch: m.meta.volume(VOL).expect("volume").epoch,
         first_epoch: 1,
-        role,
+        rows: vec![(0, role, operation)],
     });
     let state = m.bootstrap(1)?;
     if role == Role::Member && state == BootstrapState::Ready {
@@ -905,6 +919,7 @@ pub fn witness_grant_before_create(bugs: IdentityBugs) -> Result<(), String> {
             node: 0,
             uuid: m.store_uuid(0),
             chunk: 0,
+            operation: [5; 16],
         });
     }
     crate::sim::check::check_identity(m.history())

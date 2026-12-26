@@ -11,8 +11,8 @@ use crate::msg::{Request, Response, ToReplica};
 use crate::replica::{Action, ReplicaCore, UNCERTAINTY_BUDGET};
 use crate::target::{FencedAuthority, ResyncRound};
 use crate::types::{
-    Block, BootstrapId, ChunkIdx, Epoch, Profile, Role, StoreGeneration, StoreId, Value, Version,
-    VolumeId,
+    Block, BootstrapId, ChunkIdx, Epoch, OperationId, Profile, Role, StoreGeneration, StoreId,
+    Value, Version, VolumeId,
 };
 
 /// A resync round copies only blocks it compared, and nothing is left to copy or discard once
@@ -44,6 +44,8 @@ pub enum IdentityObs {
         node: u32,
         uuid: StoreId,
         chunk: ChunkIdx,
+        /// What the copy was made under.
+        operation: OperationId,
     },
     DurableFence {
         node: u32,
@@ -55,7 +57,8 @@ pub enum IdentityObs {
         uuid: StoreId,
         epoch: Epoch,
         first_epoch: Epoch,
-        role: Role,
+        /// Role and operation of each chunk: a grown volume's grant mixes them (docs/issues/70).
+        rows: Vec<(ChunkIdx, Role, OperationId)>,
     },
     PendingConsumed {
         node: u32,
@@ -97,7 +100,8 @@ fn durable_chunk(history: &[IdentityObs], node: u32, uuid: StoreId, chunk: Chunk
             IdentityObs::DurableChunk {
                 node: n,
                 uuid: u,
-                chunk: c
+                chunk: c,
+                ..
             } if *n == node && *u == uuid && *c == chunk
         )
     })
@@ -144,11 +148,11 @@ pub fn initial_consumed_never_reissued(history: &[IdentityObs]) -> Result<(), St
                 consumed.push((*node, *uuid, *chunk));
             }
             IdentityObs::GrantChecked {
-                node,
-                uuid,
-                role: Role::Initial,
-                ..
-            } if consumed.iter().any(|(n, u, _)| n == node && u == uuid) => {
+                node, uuid, rows, ..
+            } if rows.iter().any(|&(chunk, role, _)| {
+                role == Role::Initial && consumed.contains(&(*node, *uuid, chunk))
+            }) =>
+            {
                 return Err(
                     "initial_consumed_never_reissued: INITIAL reissued after consume".into(),
                 );
@@ -214,26 +218,35 @@ pub fn fence_before_ready(history: &[IdentityObs]) -> Result<(), String> {
     Ok(())
 }
 
-/// Creation/reconstruction matches the exact granted operation and role.
+/// Creation/reconstruction matches the operation and role that the last grant gives the chunk.
 pub fn grant_role_before_create(history: &[IdentityObs]) -> Result<(), String> {
     for (index, obs) in history.iter().enumerate() {
-        if let IdentityObs::DurableChunk { node, uuid, .. } = obs {
+        if let IdentityObs::DurableChunk {
+            node,
+            uuid,
+            chunk,
+            operation,
+        } = obs
+        {
             let granted = history[..index].iter().rev().find_map(|other| match other {
                 IdentityObs::GrantChecked {
                     node: n,
                     uuid: u,
-                    role,
+                    rows,
                     ..
-                } if n == node && u == uuid => Some(*role),
+                } if n == node && u == uuid => Some(rows),
                 _ => None,
             });
-            let granted = granted.is_some_and(|role| {
+            let row = granted.and_then(|rows| rows.iter().find(|(c, ..)| c == chunk));
+            let Some((.., granted)) = row.filter(|(_, role, _)| {
                 matches!(role, Role::Initial | Role::MoveDest | Role::ReplacementDest)
-            });
-            if !granted {
+            }) else {
                 return Err(
                     "grant_role_before_create: chunk created without a create role grant".into(),
                 );
+            };
+            if granted != operation {
+                return Err("grant_role_before_create: chunk created for another operation".into());
             }
         }
     }
@@ -687,6 +700,46 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each chunk is judged by its own row of a grant that mixes roles (docs/issues/70).
+    #[test]
+    fn a_mixed_grant_is_judged_by_chunk() {
+        let grant = |rows: &[(ChunkIdx, Role, OperationId)]| IdentityObs::GrantChecked {
+            node: 0,
+            uuid: [1; 16],
+            epoch: 2,
+            first_epoch: 1,
+            rows: rows.to_vec(),
+        };
+        let mixed = grant(&[(0, Role::Member, [0; 16]), (1, Role::Initial, [8; 16])]);
+        let create = |chunk, operation| IdentityObs::DurableChunk {
+            node: 0,
+            uuid: [1; 16],
+            chunk,
+            operation,
+        };
+        let made =
+            |chunk, operation| grant_role_before_create(&[mixed.clone(), create(chunk, operation)]);
+        assert_eq!(made(1, [8; 16]), Ok(()));
+        for (chunk, operation, why) in [
+            (0, [0; 16], "without a create role"),
+            (0, [8; 16], "without a create role"),
+            (2, [8; 16], "without a create role"),
+            (1, [7; 16], "for another operation"),
+        ] {
+            let error = made(chunk, operation).unwrap_err();
+            assert!(error.contains(why), "chunk {chunk}: {error}");
+        }
+
+        let consumed = |chunk| IdentityObs::PendingConsumed {
+            node: 0,
+            uuid: [1; 16],
+            chunk,
+        };
+        let granted = |chunk| initial_consumed_never_reissued(&[consumed(chunk), mixed.clone()]);
+        assert_eq!(granted(0), Ok(()));
+        assert!(granted(1).is_err());
+    }
 
     fn op(invoke: u64, ret: u64, kind: CKind) -> COp {
         COp {

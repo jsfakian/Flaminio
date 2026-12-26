@@ -96,9 +96,11 @@ or version of an earlier chunk.
   do not move.
 - **A volume without a recorded first epoch does not grow:** a replica could not tell an initial copy
   from one that an earlier volume of the name left.
-- **A replica's known size** of a volume rises only with a Hello that its fence accepts, once the
-  chunks and the fence of that session are durable. A Hello below the fence gets `Stale` and changes
-  no size, chunk or fence.
+- **A replica's known size** of a volume that it holds chunks of rises only with a Hello that its
+  fence accepts, once the chunks and the fence of that session are durable. After a restart it is the
+  largest size that its chunks recorded. A smaller size is refused, unless the Hello is below the
+  fence: that one gets `Stale`, whatever its size, and changes no size, chunk or fence. Another chunk
+  size is refused at any epoch, below the fence too (`volume exists here`).
 
 Metadata responses preserve a coherent read point for their header and chunk records:
 
@@ -811,6 +813,7 @@ on 2026-11-04 (docs/issues/11):
 | Accept an unsupported snapshot or root profile | `catches_accept_unsupported_profile` | |
 | Ignore a view of a volume that grew since the attach (§2, growth) | `catches_drop_grown_view`: seed 1 of the campaign with growth; the grown volume's scenario | |
 | Complete initial copies of several operations in one request (§3) | `catches_mix_initial_operations` | |
+| Create a lost chunk that a MEMBER row names, beside an INITIAL row (§3) | `catches_create_missing_member` | |
 
 The seed numbers move whenever the simulator changes, so the tests search up to 20 000 seeds,
 and 60 000 for reconciliation pruning, early settling and fast reads without the membership

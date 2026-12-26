@@ -427,6 +427,8 @@ pub struct Bugs {
     pub admit_pending_io: bool,
     /// Complete initial copies of several operations in one request.
     pub mix_initial_operations: bool,
+    /// Create a chunk that a MEMBER grant names and the store lacks.
+    pub create_missing_member: bool,
 }
 
 /// The protocol rules of a replica node.
@@ -1369,15 +1371,23 @@ impl Bootstrap {
         let Some(session) = self.session else {
             return self.refuse(id, "session");
         };
+        #[cfg(test)]
+        let recreate = self.bugs.create_missing_member;
+        #[cfg(not(test))]
+        let recreate = false;
+        let earned = |row: &SessionAssignment| matches!(row.role, Role::Member | Role::Rejoin);
         for row in &self.rows {
-            if matches!(row.role, Role::Member | Role::Rejoin) && !self.held.contains(&row.chunk) {
+            if earned(row) && !self.held.contains(&row.chunk) && !recreate {
                 return self.refuse(id, "missing_member");
             }
         }
         if let Some(row) = self
             .rows
             .iter()
-            .find(|row| row.role.creates_empty() && !self.held.contains(&row.chunk))
+            .find(|row| {
+                (row.role.creates_empty() || recreate && earned(row))
+                    && !self.held.contains(&row.chunk)
+            })
             .copied()
         {
             let action = self.action_id();
