@@ -639,6 +639,11 @@ pub enum Search {
 
 /// Searches an order of one block's operations, starting from value `initial`.
 pub fn search_register(ops: &[COp], initial: Value, max_states: usize) -> Search {
+    search_within(ops, initial, &mut { max_states })
+}
+
+/// As [`search_register`], with the states left for this search and later ones, less those visited.
+pub(super) fn search_within(ops: &[COp], initial: Value, states: &mut usize) -> Search {
     if ops.len() > MAX_OPS {
         return Search::Undecided;
     }
@@ -652,10 +657,12 @@ pub fn search_register(ops: &[COp], initial: Value, max_states: usize) -> Search
     };
     let mut memo = Memo {
         seen: HashSet::new(),
-        max_states,
+        max_states: *states,
         deepest: 0,
     };
-    match search(&sorted, 0, initial, all, &mut memo) {
+    let found = search(&sorted, 0, initial, all, &mut memo);
+    *states -= memo.seen.len();
+    match found {
         Some(true) => Search::Linearizable,
         Some(false) => Search::Violation {
             unplaced: (0..order.len())

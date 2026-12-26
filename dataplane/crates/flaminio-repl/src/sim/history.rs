@@ -11,7 +11,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use super::check::{CKind, COp, MAX_OPS, Search, search_register};
+use super::check::{CKind, COp, MAX_OPS, Search, search_within};
 
 const FRAME: usize = 136;
 const BODY: usize = 128;
@@ -23,8 +23,10 @@ const MAX_PATH: usize = 512;
 const MAX_MANIFEST: u64 = 48 + (MAX_SEGMENTS * (8 + 2 + MAX_PATH + 8)) as u64;
 /// All segment files of a run together.
 const MAX_BYTES: u64 = 128 << 20;
-/// States that the search of one slice may visit.
-const MAX_STATES: usize = 1_000_000;
+/// States that the searches of a run may visit together. The largest run of the workload's bursts
+/// takes at most 1,000,000, and 365,000 when measured; a hostile one ends in half a minute, in a debug
+/// build.
+const MAX_STATES: usize = 3_000_000;
 
 type Nonce = [u8; 32];
 /// Why a history is undecided.
@@ -304,7 +306,7 @@ fn check_files(
             segments.push(parse_segment(&bytes, &nonce, id).map_err(named)?);
         }
         check_complete(&segments)?;
-        Ok(check_blocks(&segments))
+        Ok(check_blocks(&segments, MAX_STATES))
     };
     let verdict = decide().unwrap_or_else(Verdict::Undecided);
     Report { verdict, segments }
@@ -481,8 +483,8 @@ struct Records<'a> {
     index: HashMap<u64, usize>,
     /// The ids of the values written.
     values: HashSet<u64>,
-    /// The block of each operation without an answer.
-    open: HashMap<u64, u64>,
+    /// The operations of each block without an answer.
+    open: HashMap<u64, usize>,
     /// The latest time of any record.
     latest: u64,
     ended: bool,
@@ -579,7 +581,7 @@ impl Records<'_> {
                 self.index.insert(id, place).is_none(),
                 "invokes an operation again",
             )?;
-            self.open.insert(id, block);
+            *self.open.entry(block).or_default() += 1;
             self.segment.ops.push(Op {
                 segment: self.segment.id,
                 id,
@@ -622,7 +624,8 @@ impl Records<'_> {
                     op.foreign =
                         !failed && (foreign || seen.nonce != *self.nonce || seen.block != block);
                 }
-                self.open.remove(&id);
+                // Its Invoke counted it.
+                self.open.entry(block).and_modify(|n| *n -= 1);
                 op.answer = Some(Answer {
                     at,
                     sequence,
@@ -636,9 +639,10 @@ impl Records<'_> {
                     "is a Checkpoint of no answered read",
                 )?;
                 ensure(
-                    !self.open.values().any(|&b| b == block),
+                    self.open.get(&block) == Some(&0),
                     "is a Checkpoint among open operations",
                 )?;
+                ensure(!op.checkpoint, "is a second Checkpoint of a read")?;
                 op.checkpoint = true;
             }
             5 => {
@@ -725,10 +729,11 @@ struct Event<'a> {
     latest: At,
 }
 
-fn check_blocks(segments: &[Segment]) -> Verdict {
+/// Visits at most `states` states. After the last one, a violation shows only as foreign content.
+fn check_blocks(segments: &[Segment], mut states: usize) -> Verdict {
     let mut undecided = None;
     for &block in segments.first().map_or(&[][..], |s| &s.blocks) {
-        match check_block(segments, block, MAX_STATES) {
+        match check_block(segments, block, &mut states) {
             Verdict::Pass => {}
             Verdict::Undecided(why) => {
                 undecided.get_or_insert(why);
@@ -757,7 +762,8 @@ fn events(segments: &[Segment], block: u64) -> Vec<Event<'_>> {
     events
 }
 
-fn check_block(segments: &[Segment], block: u64, max_states: usize) -> Verdict {
+/// Takes the states that it visits from `states`.
+fn check_block(segments: &[Segment], block: u64, states: &mut usize) -> Verdict {
     let events = events(segments, block);
     let violation = |kind, mut places: Vec<usize>| {
         places.sort_unstable();
@@ -798,7 +804,7 @@ fn check_block(segments: &[Segment], block: u64, max_states: usize) -> Verdict {
             continue;
         }
         let slice = &events[start..=i];
-        match search_register(&ranked(slice), initial, max_states) {
+        match search_within(&ranked(slice), initial, states) {
             Search::Linearizable => {}
             Search::Violation { unplaced } => {
                 let unplaced = unplaced.iter().map(|u| start + u).collect();
@@ -811,7 +817,7 @@ fn check_block(segments: &[Segment], block: u64, max_states: usize) -> Verdict {
                     if count > MAX_OPS {
                         format!("block {block}: {count} operations between two quiet checkpoints")
                     } else {
-                        format!("block {block}: the search of {count} operations is too long")
+                        format!("block {block}: the run takes too long to search")
                     }
                 });
             }
@@ -911,6 +917,7 @@ fn classify(
 
 #[cfg(test)]
 mod tests {
+    use super::super::check;
     use super::*;
 
     const RUN: Nonce = [0xA5; 32];
@@ -1583,6 +1590,27 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_waits_for_the_operations_of_its_block_only() {
+        for block in [7, 8] {
+            let mut c = Client::new(1, &[7, 8]);
+            let (v, u) = (c.write(7), c.write(8));
+            let value = if block == 7 { v } else { u };
+            let open = [c.start(false, block), c.start(false, block)];
+            c.answer(open[0], c.now + 1, 0, value);
+            c.checkpoint(7, v);
+            c.answer(open[1], c.now + 1, 0, value);
+            c.read(8, u);
+            c.end((0, 0));
+            if block == 7 {
+                refused(&[c], "is a Checkpoint among open operations");
+            } else {
+                // The last operation on block 7 is its checkpoint.
+                passes(&[c]);
+            }
+        }
+    }
+
+    #[test]
     fn violations_across_several_segments() {
         let (a, old, new, open) = killed(false);
         let (b, ids) = next(&[new, 0]);
@@ -1698,7 +1726,7 @@ mod tests {
             refused(&run, &format!("segment 1: {why}"));
         }
         // Records in a wrong order, numbered as they stand.
-        let orders: [(&str, Change); 8] = [
+        let orders: [(&str, Change); 9] = [
             ("record 3 issues an operation again", |f| {
                 f.insert(2, f[1].clone())
             }),
@@ -1714,6 +1742,9 @@ mod tests {
             }),
             ("record 9 is a Checkpoint of no", |f| f.swap(8, 9)),
             ("record 11 is a Checkpoint among open", |f| f.swap(9, 10)),
+            ("record 11 is a second Checkpoint", |f| {
+                f.insert(10, f[9].clone())
+            }),
             ("record 14 follows the End", |f| f.push(f[12].clone())),
             ("has no End", |f| f.truncate(12)),
         ];
@@ -1962,11 +1993,11 @@ mod tests {
         refused(&[run(MAX_OPS + 1, 1)], "129 operations between two quiet");
         let file = run(9, 0).file();
         let segments = [parse_segment(&file, &RUN, 1).unwrap()];
-        assert_eq!(check_block(&segments, 7, 9), Verdict::Pass);
-        let Verdict::Undecided(why) = check_block(&segments, 7, 8) else {
+        assert_eq!(check_block(&segments, 7, &mut 9), Verdict::Pass);
+        let Verdict::Undecided(why) = check_block(&segments, 7, &mut 8) else {
             panic!("decided beyond its limit")
         };
-        assert!(why.contains("the search of 9 operations"), "{why}");
+        assert!(why.contains("takes too long to search"), "{why}");
 
         // Checkpoints keep a long history decidable, and a violation outweighs what is undecided.
         let mut c = Client::new(1, &[7, 8]);
@@ -1984,6 +2015,78 @@ mod tests {
         c.end((0, 0));
         violates(&[c], Kind::LostWrite, &[v, 1 << 32 | 3, read]);
         assert_ne!(w, v);
+    }
+
+    /// All blocks and slices share the states. What is reached within them is reported.
+    #[test]
+    fn a_run_has_one_budget_of_states() {
+        // Two slices of block 7, and two of block 8, of two operations each. The last read of block 8
+        // finds `last`, or content of no run.
+        let run = |last: Option<u64>| {
+            let mut c = Client::new(1, &[7, 8]);
+            for block in [7, 8] {
+                let v = c.write(block);
+                c.checkpoint(block, v);
+                let w = c.write(block);
+                c.checkpoint(block, w);
+            }
+            c.read(8, last.unwrap_or(1));
+            if last.is_none() {
+                c.frames.last_mut().unwrap().nonce = [1; 32];
+            }
+            c.end((0, 0));
+            [parse_segment(&c.file(), &RUN, 1).unwrap()]
+        };
+        let old = 1 << 32 | 5;
+        let good = run(Some(1 << 32 | 7));
+        assert_eq!(check_blocks(&good, 9), Verdict::Pass);
+        for states in 0..9 {
+            let verdict = check_blocks(&good, states);
+            assert!(matches!(verdict, Verdict::Undecided(_)), "{states}");
+        }
+        let kind = |verdict| match verdict {
+            Verdict::Violation { kind, .. } => Some(kind),
+            _ => None,
+        };
+        assert_eq!(
+            kind(check_blocks(&run(Some(old)), 9)),
+            Some(Kind::LostWrite)
+        );
+        assert_eq!(kind(check_blocks(&run(Some(old)), 8)), None);
+        assert_eq!(
+            kind(check_blocks(&run(None), 0)),
+            Some(Kind::ForeignContent)
+        );
+    }
+
+    /// A run of 128 MiB whose bursts all overlap as much as they can stays far below the limit.
+    #[test]
+    fn the_largest_honest_run_is_far_from_the_budget() {
+        let mut most = 0;
+        for (first, second, last) in (0..27).map(|n| (n / 9, n / 3 % 3, n % 3)) {
+            let op = |kind| COp {
+                invoke: 0,
+                ret: 1,
+                kind,
+                optional: false,
+            };
+            let mut burst = [
+                CKind::Write(1),
+                CKind::Write(2),
+                CKind::Read(first),
+                CKind::Read(second),
+                CKind::Read(last),
+            ]
+            .map(op);
+            (burst[4].invoke, burst[4].ret) = (2, 3);
+            let mut states = 1000;
+            if search_within(&burst, 0, &mut states) == Search::Linearizable {
+                most = most.max(1000 - states);
+            }
+        }
+        // Three records for each of the burst's operations, and the Checkpoint.
+        let bursts = MAX_BYTES as usize / ((3 * 5 + 1) * FRAME);
+        assert!(bursts * most * 3 < MAX_STATES, "{bursts} of {most}");
     }
 
     /// The first segment's own verdict, whatever the check of the values says.
@@ -2155,7 +2258,7 @@ mod tests {
                 .map(|(id, f)| parse_segment(f, &RUN, id).unwrap())
                 .collect();
             let whole = ranked(&events(&segments, 7));
-            let whole = search_register(&whole, 0, usize::MAX);
+            let whole = check::search_register(&whole, 0, usize::MAX);
             let report = check(&run);
             match (&whole, &report.verdict) {
                 (Search::Linearizable, Verdict::Pass) => good += 1,
@@ -2167,7 +2270,7 @@ mod tests {
                 for op in segments.iter_mut().flat_map(|s| &mut s.ops) {
                     op.checkpoint = !op.write && random.below(2) == 0;
                 }
-                let marked = check_block(&segments, 7, MAX_STATES);
+                let marked = check_block(&segments, 7, &mut { MAX_STATES });
                 assert_eq!(marked == Verdict::Pass, whole == Search::Linearizable);
             }
         }
