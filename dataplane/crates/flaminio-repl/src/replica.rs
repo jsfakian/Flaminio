@@ -425,6 +425,8 @@ pub struct Bugs {
     pub identity_alias: bool,
     /// Admit client read/write/repair while initial copies are still pending.
     pub admit_pending_io: bool,
+    /// Complete initial copies of several operations in one request.
+    pub mix_initial_operations: bool,
 }
 
 /// The protocol rules of a replica node.
@@ -1433,21 +1435,29 @@ impl Bootstrap {
         }]
     }
 
-    /// The next batch of INITIAL rows to complete, none when all were sent.
+    /// The next batch of INITIAL rows to complete, none when all were sent. A request names one
+    /// operation, and each step that grew the volume has its own.
     fn complete_initial(
         &mut self,
         id: BootstrapId,
         session: SessionRef,
     ) -> Option<BootstrapAction> {
-        let batch: Vec<_> = self
+        let mut left = self
             .rows
             .iter()
             .filter(|row| row.role == Role::Initial)
             .skip(self.completing)
+            .peekable();
+        let operation = left.peek()?.operation;
+        #[cfg(test)]
+        let mix = self.bugs.mix_initial_operations;
+        #[cfg(not(test))]
+        let mix = false;
+        let batch: Vec<_> = left
+            .take_while(|row| row.operation == operation || mix)
             .take(MAX_INITIAL_PER_REQUEST)
             .copied()
             .collect();
-        let operation = batch.first()?.operation;
         self.completing += batch.len();
         Some(BootstrapAction::CompleteInitialReplicas {
             id,

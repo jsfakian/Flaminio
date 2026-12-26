@@ -953,6 +953,7 @@ fn scenario_config(nodes: u32, min_isr: usize) -> Config {
         maintenance: false,
         latency: None,
         local_slow: false,
+        grow_pct: 0,
     }
 }
 
@@ -1239,6 +1240,7 @@ fn try_seed(bugs: Bugs, config: Configure, seed: u64, skipped: &mut Vec<u64>) ->
         "read sent to an unusable member",
         "resync asked an unusable member",
         "fast read admitted on an unusable member",
+        "did not adopt a view",
     ]
     .iter()
     .any(|class| err.contains(class))
@@ -1407,6 +1409,79 @@ fn campaign_with_maintenance() {
 #[ignore = "slow in debug builds: run with `make sim`"]
 fn campaign_with_maintenance_in_release() {
     campaign_maintenance(0..2_000);
+}
+
+fn campaign_growth(seeds: std::ops::Range<u64>) {
+    let (mut growths, mut writes) = (0, 0);
+    for seed in seeds {
+        let r = Sim::new(seed, Config::growth(seed))
+            .run()
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        growths += r.growths;
+        writes += r.suffix_writes;
+    }
+    eprintln!("{growths} growths, {writes} writes to the chunks they added");
+    assert!(growths > 0 && writes > 0, "the campaign grew nothing");
+}
+
+/// Volumes that grow under their targets, among the usual faults and moves (docs/issues/70).
+#[test]
+fn campaign_with_growth() {
+    campaign_growth(seeds());
+}
+
+#[test]
+#[ignore = "slow in debug builds: run with `make sim`"]
+fn campaign_with_growth_in_release() {
+    campaign_growth(0..2_000);
+}
+
+/// A volume grows under its target, and then loses a member and moves a replica: the target goes
+/// on with both. The next target serves the new chunk too.
+fn growth_scenario(bugs: Bugs, script: &[(u64, Action)]) -> (Sim, Result<Report, String>) {
+    use Action::*;
+    let mut all = vec![
+        (0, Attach(0)),
+        (500 * MS, Write(0, 0, 0)),
+        (1000 * MS, Grow(&[0, 1])),
+    ];
+    all.extend_from_slice(script);
+    let cfg = scenario_config(3, 1);
+    let mut sim = Sim::scripted(cfg, vec![vec![0, 1]], all).with_bugs(bugs);
+    let result = sim.run_mut();
+    (sim, result)
+}
+
+#[test]
+fn scenario_a_grown_volume_keeps_changing_its_first_chunks() {
+    use Action::*;
+    let shrink = [
+        (1500 * MS, Cut(0, 1)),
+        (2000 * MS, Write(0, 0, 0)),
+        (12 * SEC, Attach(2)),
+        (14 * SEC, Write(2, 1, 0)),
+    ];
+    let moved = [
+        (1500 * MS, Move(0, 1, 2)),
+        (9 * SEC, Write(0, 0, 0)),
+        (12 * SEC, Attach(2)),
+        (14 * SEC, Write(2, 1, 0)),
+    ];
+    for script in [&shrink, &moved] {
+        let (sim, report) = growth_scenario(Bugs::default(), script);
+        let report = report.unwrap();
+        assert_eq!((report.growths, report.suffix_writes), (1, 1));
+        // The first target made the change: its write was done before the next attach.
+        let write = sim.history.iter().filter(|h| h.write.is_some()).nth(1);
+        let (done, _) = write.unwrap().result.as_ref().expect("written");
+        assert!(*done < 12 * SEC, "written at {done}");
+        let error = growth_scenario(target(|b| b.drop_grown_view = true), script)
+            .1
+            .expect_err("a view ignored");
+        assert!(error.contains("did not adopt a view: chunk 0"), "{error}");
+    }
+    let (sim, _) = growth_scenario(Bugs::default(), &moved);
+    assert_eq!(sim.meta.volume(VOL).unwrap().chunks[0].replicas, [0, 2]);
 }
 
 /// The judgement of slow nodes (docs/issues/47), with thresholds that the slow links pass, a
@@ -1714,6 +1789,14 @@ fn hinted(name: &str, bugs: Bugs, hint: u64, budget: u64) {
     }
     find_failure(name, bugs, Config::random, budget);
 }
+
+mutation!(
+    catches_drop_grown_view,
+    target(|b| b.drop_grown_view = true),
+    200,
+    Config::growth,
+    "did not adopt a view"
+);
 
 // The checks on the campaign with more chunks (docs/issues/11).
 mutation!(
@@ -2342,6 +2425,15 @@ fn identity_caught(
         !err.is_empty(),
         "{name}: mutant produced an empty counterexample"
     );
+}
+
+#[test]
+fn catches_mix_initial_operations() {
+    let mut bugs = crate::sim::identity::IdentityBugs::default();
+    bugs.replica.mix_initial_operations = true;
+    identity_clean();
+    let error = crate::sim::identity::witness_growth(bugs).expect_err("mix_initial_operations");
+    assert!(error.contains("growth: node 0 never earns"), "{error}");
 }
 
 #[test]

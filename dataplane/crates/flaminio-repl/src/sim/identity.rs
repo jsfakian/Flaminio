@@ -8,8 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use super::check::IdentityObs;
-use crate::meta::{IdentityMetadata, InitialResult, ReplaceRequest};
+use super::check::{
+    IdentityObs, check_identity, fence_before_ready, initial_durable_before_earned,
+};
+use crate::meta::{IdentityMetadata, InitialResult, MAX_INITIAL_PER_REQUEST, ReplaceRequest};
 use crate::msg::{HelloIdentity, SessionAssignment};
 use crate::replacement::Change;
 use crate::replica::{Bootstrap, BootstrapAction, BootstrapState, GrantPage};
@@ -217,8 +219,45 @@ impl Model {
     pub fn bootstrap(&mut self, node: usize) -> Result<BootstrapState, String> {
         self.next_attempt += 1;
         self.next_session += 1;
-        let hello = self.hello(node, vec![0]);
+        let chunks = self.meta.volume(VOL).expect("volume").chunks.len();
+        let hello = self.hello(node, (0..chunks as ChunkIdx).collect());
         self.bootstrap_with(node, hello)
+    }
+
+    /// One growth step of `chunks` chunks on every store, under an operation of its own. It must
+    /// leave the epoch and the earlier chunks as they were.
+    fn grow(&mut self, chunks: usize) -> Result<(), String> {
+        let before = self.meta.volume(VOL).expect("volume").clone();
+        let nodes = 0..self.stores.len();
+        let refs: Vec<_> = nodes
+            .map(|n| ReplicaRef::new(n as u32, self.stores[n].uuid))
+            .collect();
+        let operation = [100 + before.chunks.len() as u8; 16];
+        self.meta.grow(VOL, vec![refs; chunks], operation)?;
+        let after = self.meta.volume(VOL).expect("volume");
+        if after.epoch != before.epoch || !after.chunks.starts_with(&before.chunks) {
+            return Err("growth: a step changed the epoch or an earlier chunk".into());
+        }
+        Ok(())
+    }
+
+    /// Every store earns its initial copies in one session and serves in the next.
+    fn earn_grown(&mut self) -> Result<(), String> {
+        for node in 0..self.stores.len() {
+            let states = [self.bootstrap(node)?, self.bootstrap(node)?];
+            let store = ReplicaRef::new(node as u32, self.stores[node].uuid);
+            let chunks = &self.meta.volume(VOL).expect("volume").chunks;
+            let pending = (chunks.iter())
+                .filter(|c| c.initial_pending.contains(&store))
+                .count();
+            if pending > 0 || states[1] != BootstrapState::Ready {
+                return Err(format!(
+                    "growth: node {node} never earns {pending} of its {} copies: {states:?}",
+                    chunks.len()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Sends `hello` to the replica on `node`, whatever store it names.
@@ -244,6 +283,12 @@ impl Model {
             }
         }
         self.drive(node, hello, actions)
+    }
+
+    /// The copies of `rows` and the fence of `hello` are on the store.
+    fn durable(&self, node: usize, hello: &HelloIdentity, rows: &[(ChunkIdx, u64)]) -> bool {
+        let store = &self.stores[node];
+        rows.iter().all(|(c, _)| store.chunks.contains_key(c)) && store.fence >= hello.epoch
     }
 
     fn drive(
@@ -382,8 +427,7 @@ impl Model {
                             .push(Held::Metadata(node, hello, id, action, operation, rows));
                         return Ok(self.boots[node].state());
                     }
-                    let durable = self.stores[node].chunks.contains_key(&0)
-                        && self.stores[node].fence >= hello.epoch;
+                    let durable = self.durable(node, &hello, &rows);
                     let result =
                         self.meta
                             .complete_initial(VOL, hello.expected, operation, &rows, durable);
@@ -491,8 +535,7 @@ impl Model {
                 self.drive(node, hello, actions)
             }
             Held::Metadata(node, hello, id, action, operation, rows) => {
-                let durable = self.stores[node].chunks.contains_key(&0)
-                    && self.stores[node].fence >= hello.epoch;
+                let durable = self.durable(node, &hello, &rows);
                 let result =
                     self.meta
                         .complete_initial(VOL, hello.expected, operation, &rows, durable);
@@ -649,7 +692,35 @@ pub fn run_clean() -> Result<(), String> {
     witness_unsupported_profiles(IdentityBugs::default())?;
     witness_delayed_callbacks(IdentityBugs::default())?;
     witness_late_callbacks(IdentityBugs::default())?;
+    witness_growth(IdentityBugs::default())?;
     Ok(())
+}
+
+/// A volume that grew before its first attach, and twice between two attaches, serves: each
+/// step's copies are earned under its own operation (docs/issues/70).
+pub fn witness_growth(bugs: IdentityBugs) -> Result<(), String> {
+    let mut m = Model::new(2, bugs);
+    m.setup_rf(2, 1)?;
+    // More than one request's worth.
+    m.grow(MAX_INITIAL_PER_REQUEST + 1)?;
+    m.grow(2)?;
+    m.earn_grown()?;
+    check_identity(m.history())?;
+
+    m.grow(1)?;
+    // A step crosses this grant.
+    m.delay_callbacks(true, false, false, false, false);
+    m.bootstrap(0)?;
+    m.grow(2)?;
+    if m.deliver_held() != Err("gate".into()) {
+        return Err("growth: a grant opened before a step finished after it".into());
+    }
+    m.delay_callbacks(false, false, false, false, false);
+    m.meta.attach(VOL, 1)?;
+    m.earn_grown()?;
+    // The checks by role know one chunk a node: here MEMBER and INITIAL rows share a grant.
+    initial_durable_before_earned(m.history())?;
+    fence_before_ready(m.history())
 }
 
 pub fn witness_initial_durable(bugs: IdentityBugs) -> Result<(), String> {

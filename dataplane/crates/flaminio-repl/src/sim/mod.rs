@@ -13,7 +13,9 @@
 //! - requested replica moves (drain). When a move drops its source, the source's copy of the
 //!   chunk is deleted at once: nothing may still depend on it;
 //! - under [`Config::maintenance`] (docs/issues/17), unholds and maintenance attaches naming any
-//!   node, whatever the record says. Each node's [`Maintainer`] runs its maintenance targets.
+//!   node, whatever the record says. Each node's [`Maintainer`] runs its maintenance targets;
+//! - under [`Config::growth`] (docs/issues/70), growths of the volume, whatever its target does. A
+//!   replica creates its copies of the new chunks at the first Hello that names them.
 //!
 //! During the **settle** phase it heals everything and waits for the current target to finish
 //! resyncing. Then it reads every block and checks the run:
@@ -113,6 +115,8 @@ pub const META: NodeId = NodeId::MAX;
 const VOL: VolumeId = 1;
 /// Maintenance targets a node runs at most: `flaminio-io`'s default.
 const MAX_MAINTENANCE: usize = 2;
+/// Growths a run draws at most.
+const MAX_GROWTHS: u64 = 4;
 /// A run with more events than this is stuck in a loop.
 const MAX_EVENTS: u64 = 3_000_000;
 
@@ -174,6 +178,8 @@ pub struct Config {
     pub latency: Option<LatencyConfig>,
     /// A slow link may be a node's to its own replica.
     pub local_slow: bool,
+    /// Percent chance that a controller round grows the volume.
+    pub grow_pct: u64,
 }
 
 impl Config {
@@ -222,6 +228,7 @@ impl Config {
             maintenance: false,
             latency: None,
             local_slow: false,
+            grow_pct: 0,
         };
         c.max_digest = c.max_io;
         c
@@ -234,6 +241,22 @@ impl Config {
         c.move_pct = c.move_pct.max(30);
         c
     }
+
+    /// [`Config::random`] with growths, and moves that go on beside them.
+    pub fn growth(seed: u64) -> Self {
+        let mut c = Self::random(seed);
+        c.grow_pct = 20;
+        c.move_pct = c.move_pct.max(30);
+        c
+    }
+}
+
+/// `rf` different nodes for a chunk.
+fn place(rng: &mut Rng, nodes: u32, rf: usize) -> Vec<NodeId> {
+    let mut pool: Vec<NodeId> = (0..nodes).collect();
+    (0..rf)
+        .map(|_| pool.remove((rng.next_u64() % pool.len() as u64) as usize))
+        .collect()
 }
 
 /// Statistics of a run that passed.
@@ -285,6 +308,9 @@ pub struct Report {
     pub fast_refused_slow_local: u64,
     /// Fast reads served though the local node's judgement changed under them; 0 outside tests.
     pub fast_done_across_judgement: u64,
+    pub growths: u64,
+    /// Writes completed on chunks that a growth added, so by a target attached after it.
+    pub suffix_writes: usize,
 }
 
 /// Deliberate faults for cluster runs and focused service models.
@@ -315,6 +341,8 @@ pub enum Action {
     AttachMaintenance(NodeId),
     /// Requests a move of the chunk's replica from one node to another.
     Move(ChunkIdx, NodeId, NodeId),
+    /// The volume grows by one chunk, on these nodes.
+    Grow(&'static [NodeId]),
     /// The link between two endpoints fails ([`META`] is the metadata service).
     Cut(NodeId, NodeId),
     Heal(NodeId, NodeId),
@@ -456,6 +484,8 @@ struct Node {
     run_marks: BTreeMap<u32, Epoch>,
     last_start: Option<(VolumeMeta, Credentials)>,
     replica: Replica,
+    /// Chunks that a growth placed here and that no Hello named yet: there is no copy so far.
+    unborn: BTreeSet<ChunkIdx>,
     /// Exact simulator-only records; independent of the bounded production representation.
     uncertainty: Uncertainty,
     target: Option<Target<Data>>,
@@ -538,17 +568,9 @@ pub struct Sim {
 impl Sim {
     pub fn new(seed: u64, cfg: Config) -> Self {
         let mut rng = Rng::new(seed);
-        let ids: Vec<NodeId> = (0..cfg.nodes).collect();
-        let mut placement = Vec::new();
-        for _ in 0..cfg.chunks {
-            let mut pool = ids.clone();
-            let mut replicas = Vec::new();
-            for _ in 0..cfg.rf {
-                let i = (rng.next_u64() % pool.len() as u64) as usize;
-                replicas.push(pool.remove(i));
-            }
-            placement.push(replicas);
-        }
+        let placement = (0..cfg.chunks)
+            .map(|_| place(&mut rng, cfg.nodes, cfg.rf))
+            .collect();
         Self::build(rng, cfg, placement, None)
     }
 
@@ -605,6 +627,7 @@ impl Sim {
                     run_marks: BTreeMap::new(),
                     last_start: None,
                     replica,
+                    unborn: BTreeSet::new(),
                     uncertainty,
                     target: None,
                     maintainer: Maintainer::new(n, MAX_MAINTENANCE),
@@ -749,7 +772,7 @@ impl Sim {
         // Read every block through the settled target.
         let node = self.settled().expect("settled");
         let mut pending = BTreeSet::new();
-        for c in 0..self.cfg.chunks {
+        for c in 0..self.meta.volume(VOL).expect("volume").chunks.len() as ChunkIdx {
             for b in 0..self.cfg.blocks_per_chunk {
                 pending.insert(self.submit(node, c, Extent::new(b, 1), None));
             }
@@ -773,6 +796,9 @@ impl Sim {
         self.report.events = self.seq;
         self.report.ops = self.history.len();
         self.report.completed = self.history.iter().filter(|h| h.result.is_some()).count();
+        self.report.suffix_writes = (self.history.iter())
+            .filter(|h| h.chunk >= self.cfg.chunks && h.write.is_some() && h.result.is_some())
+            .count();
         self.report.final_epoch = self.meta.volume(VOL).expect("volume").epoch;
         for n in &self.nodes {
             let stats = &n.uncertainty.stats;
@@ -820,7 +846,8 @@ impl Sim {
         )
     }
 
-    /// The node whose target holds the current epoch and has settled, if any.
+    /// The node whose target holds the current epoch, serves the whole volume and has settled, if
+    /// any.
     fn settled(&self) -> Option<NodeId> {
         let v = self.meta.volume(VOL)?;
         let n = v.target?;
@@ -830,6 +857,7 @@ impl Sim {
             && node.admission.admits(0)
             && node.pause_until <= self.now
             && t.epoch() == v.epoch
+            && t.chunk_records().len() == v.chunks.len()
             && t.is_settled()
             && !node.maintenance
             && node.client.is_empty())
@@ -1076,7 +1104,10 @@ impl Sim {
                 m.body = match self.rng.range(0, 4) {
                     0 => Response::Ok,
                     1 => Response::Fenced {
-                        uncertain: vec![(self.cfg.chunks, vec![])],
+                        uncertain: vec![(
+                            self.meta.volume(VOL).expect("volume").chunks.len() as ChunkIdx,
+                            vec![],
+                        )],
                     },
                     2 => Response::Fenced {
                         uncertain: vec![(0, vec![]), (0, vec![])],
@@ -1194,6 +1225,16 @@ impl Sim {
                 }
                 let n = &mut self.nodes[p.to as usize];
                 let blocks = self.cfg.blocks_per_chunk;
+                if let crate::msg::Request::Hello { chunks } = &m.body
+                    && m.epoch >= n.replica.core.fenced(VOL)
+                {
+                    for &c in chunks.iter().filter(|c| n.unborn.remove(c)) {
+                        n.replica
+                            .create_chunk(VOL, c, blocks)
+                            .expect("a growth fits the uncertainty budget");
+                        n.uncertainty.add_chunk(c, blocks);
+                    }
+                }
                 let reply = n.replica.handle_observed(&m, |action| {
                     n.uncertainty.observe(&m, action, blocks);
                 });
@@ -1244,7 +1285,11 @@ impl Sim {
                     let invalid_hello = m.vol == VOL
                         && !matches!(m.body, Response::Stale { .. })
                         && t.awaits_hello(p.from, m.epoch, m.session, m.req)
-                        && !valid_fenced(&m.body, self.cfg.chunks, self.cfg.blocks_per_chunk);
+                        && !valid_fenced(
+                            &m.body,
+                            t.chunk_records().len() as ChunkIdx,
+                            self.cfg.blocks_per_chunk,
+                        );
                     let before = invalid_hello.then(|| t.fenced_authority(p.from));
                     // A report the target ignores (a stale session) leaves the reply to it.
                     if fail && t.on_read_failed(local, p.from, m.epoch, m.session, m.req) {
@@ -1313,7 +1358,11 @@ impl Sim {
                 let n = &mut self.nodes[p.to as usize];
                 let local = n.clock.local(self.now);
                 if let Some(t) = n.target.as_mut() {
+                    let taken = t.accepts_meta_reply(req);
                     t.on_meta(local, req, &reply);
+                    if taken && let Err(error) = check_adopted(t, &reply) {
+                        self.check_failure.get_or_insert(error);
+                    }
                 }
                 self.after(p.to);
             }
@@ -1891,15 +1940,16 @@ impl Sim {
         if !self.chaos || n.inc != inc || !n.up {
             return;
         }
-        let live = !n.maintenance && n.target.as_ref().is_some_and(|t| !t.is_deposed());
+        let target = (n.target.as_ref()).filter(|t| !n.maintenance && !t.is_deposed());
+        let attached = target.map(|t| t.chunk_records().len() as u64);
         let busy: Vec<(ChunkIdx, Extent)> = n.client.values().copied().collect();
         let (lo, hi) = self.cfg.client_every;
         let next = self.now + self.rng.range(lo, hi);
         self.at(next, Ev::ClientStep { node, inc });
-        if !live || self.history.len() >= self.cfg.max_ops {
+        let Some(chunks) = attached.filter(|_| self.history.len() < self.cfg.max_ops) else {
             return;
-        }
-        let chunk = self.rng.range(0, self.cfg.chunks as u64 - 1) as ChunkIdx;
+        };
+        let chunk = self.rng.range(0, chunks - 1) as ChunkIdx;
         let bpc = self.cfg.blocks_per_chunk;
         let start = self.rng.range(0, bpc as u64 - 1) as Block;
         let len = self.rng.range(1, self.cfg.max_op.min(bpc - start) as u64) as Block;
@@ -1971,6 +2021,7 @@ impl Sim {
                     to,
                 });
             }
+            Action::Grow(nodes) => self.grow(vec![nodes.to_vec()]),
             Action::Attach(node) | Action::Publish(node) | Action::AgentRestart(node) => {
                 let req = match a {
                     Action::Publish(_) => MetaRequest::Publish { vol: VOL, node },
@@ -2205,6 +2256,16 @@ impl Sim {
         if self.chaos && self.rng.pct(self.cfg.move_pct) {
             self.request_move();
         }
+        if self.chaos
+            && self.cfg.grow_pct > 0
+            && self.report.growths < MAX_GROWTHS
+            && self.rng.pct(self.cfg.grow_pct)
+        {
+            let placement = (0..self.rng.range(1, 2))
+                .map(|_| place(&mut self.rng, self.cfg.nodes, self.cfg.rf))
+                .collect();
+            self.grow(placement);
+        }
         // During chaos nobody waits for a volume that no client holds.
         let wanted = !self.cfg.maintenance || !self.chaos || self.holds.held();
         if wanted && !self.target_alive() {
@@ -2221,9 +2282,33 @@ impl Sim {
         }
     }
 
+    /// Appends chunks to the volume. No replica has a copy of them yet.
+    fn grow(&mut self, placement: Vec<Vec<NodeId>>) {
+        let first = self.meta.volume(VOL).expect("volume").chunks.len();
+        assert!(
+            first + placement.len() <= self.cfg.uncertainty_budget as usize,
+            "chunks exceed uncertainty budget"
+        );
+        for (c, replicas) in (first as ChunkIdx..).zip(&placement) {
+            for &n in replicas {
+                self.nodes[n as usize].unborn.insert(c);
+            }
+        }
+        if self.trace.is_some() {
+            eprintln!("{:>10} grow from chunk {first}: {placement:?}", self.now);
+        }
+        assert!(self.meta.grow(VOL, placement), "volume");
+        self.report.growths += 1;
+    }
+
     /// Requests a move of a random chunk's replica to a node without one (drain).
     fn request_move(&mut self) {
-        let chunk = self.rng.range(0, self.cfg.chunks as u64 - 1) as ChunkIdx;
+        let chunks = self.meta.volume(VOL).expect("volume").chunks.len() as u64;
+        let chunk = self.rng.range(0, chunks - 1) as ChunkIdx;
+        // The service moves no chunk with an initial copy still to be made.
+        if self.nodes.iter().any(|n| n.unborn.contains(&chunk)) {
+            return;
+        }
         let replicas = self.meta.volume(VOL).expect("volume").chunks[chunk as usize]
             .replicas
             .clone();
@@ -2250,17 +2335,19 @@ impl Sim {
         }
     }
 
-    /// The current target is running and reachable from the metadata service.
+    /// The current target is running and reachable from the metadata service. After chaos, it also
+    /// serves the whole volume: a growth is over once the volume is attached again.
     fn target_alive(&self) -> bool {
         let v = self.meta.volume(VOL).expect("volume");
         v.target.is_some_and(|n| {
             let node = &self.nodes[n as usize];
             node.up
                 && !self.link_down(META, n)
-                && node
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| t.epoch() == v.epoch && !t.is_deposed())
+                && node.target.as_ref().is_some_and(|t| {
+                    t.epoch() == v.epoch
+                        && !t.is_deposed()
+                        && (self.chaos || t.chunk_records().len() == v.chunks.len())
+                })
         })
     }
 
@@ -2336,7 +2423,7 @@ impl Sim {
                 return Err(format!("liveness: chunk {c} ISR {:?} not full", m.isr));
             }
         }
-        for c in 0..self.cfg.chunks {
+        for c in 0..v.chunks.len() as ChunkIdx {
             for b in 0..self.cfg.blocks_per_chunk {
                 self.check_block(c, b)?;
                 let values: BTreeSet<Option<Value>> = v.chunks[c as usize]
@@ -2410,6 +2497,30 @@ impl Sim {
             format!("chunk {c} block {b}: {e}\n{}", lines.join("\n"))
         })
     }
+}
+
+/// A target that took a view of its epoch knows as much of each chunk it attached with, also when
+/// the volume has grown since (docs/issues/70).
+fn check_adopted(t: &Target<Data>, reply: &MetaReply) -> Result<(), String> {
+    let (MetaReply::Applied { view, .. } | MetaReply::Rejected { view, .. }) = reply else {
+        return Ok(());
+    };
+    if t.is_deposed() || view.epoch != t.epoch() {
+        return Ok(());
+    }
+    let attached = t.chunk_records().len();
+    for (i, ((ver, moving), m)) in t.chunk_records().zip(&view.chunks).enumerate() {
+        if ver < m.isr_ver || ver == m.isr_ver && moving != m.moving {
+            return Err(format!(
+                "did not adopt a view: chunk {i} of {attached} attached at version {ver}, move \
+                 {moving:?}; the view of {} chunks has version {}, move {:?}",
+                view.chunks.len(),
+                m.isr_ver,
+                m.moving
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Runs one seed with a random configuration.

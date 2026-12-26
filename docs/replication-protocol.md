@@ -83,6 +83,23 @@ moves (§7). Each row is one conditional write of the volume's header; none chan
   settle its unknown use, only while a client holds it.
 - The rule serves clients, not safety: every one of these targets is fenced by the next epoch (§3).
 
+**Growth** (docs/issues/70). `ExpandVolume` appends whole chunks to a volume, in steps of one
+conditional write each, and nothing shrinks a volume. A step changes no epoch, and no placement, ISR
+or version of an earlier chunk.
+
+- **The attached size** is the committed size that a target read at its attach, and it serves that
+  size until it ends. A view of its epoch may have more chunks: the target applies it to the chunks
+  it attached with, so their ISR changes and moves go on, and ignores the others. The next attach
+  serves them, after the usual fencing and reconciliation (§3, §6).
+- **The new copies are initial ones** (§3), all pending, under an operation of the step's own. The
+  chunk serves once every one of them is earned. Until then its ISR does not change and its replicas
+  do not move.
+- **A volume without a recorded first epoch does not grow:** a replica could not tell an initial copy
+  from one that an earlier volume of the name left.
+- **A replica's known size** of a volume rises only with a Hello that its fence accepts, once the
+  chunks and the fence of that session are durable. A Hello below the fence gets `Stale` and changes
+  no size, chunk or fence.
+
 Metadata responses preserve a coherent read point for their header and chunk records:
 
 - `GetVolume` validates the header's modification revision before and after one atomic
@@ -136,7 +153,9 @@ selects the profile from the volume's first epoch.
     destination chunk. INITIAL is consumable per exact chunk and ref: after the create and
     fence are durable, metadata completion consumes that pending authority, and a new Hello
     must obtain MEMBER before the copy can acknowledge, source or confirm a lease. Consumed
-    INITIAL never recreates an absent earned chunk.
+    INITIAL never recreates an absent earned chunk. A completion names one operation and at most
+    32 chunks, and a grown volume may have pending copies of several operations (§2): the replica
+    sends a request for each run of chunks with the same one, in turn, before the new Hello.
   - A proven first-epoch-0 volume never deletes its preserved chunks.
   - After authorization, a positive-incarnation session may delete earlier-incarnation chunks,
     then durably sets `fenced_epoch := epoch`. The checked fence must be durable before the
@@ -656,7 +675,11 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
   moments with the old target alive. In two thirds of the runs it also requests replica moves
   (§7), and the moved-away copies are deleted as soon as a drop commits. A campaign of its own adds
   unholds and maintenance attaches (§2) that name any node, whatever the record says, targets without
-  a client, and moves for them to carry out.
+  a client, and moves for them to carry out. Another grows the volume by one or two chunks at a time,
+  at most 4 times a run, beside moves and failovers (§2, growth). There, a replica creates its copies
+  of the new chunks at the first Hello that names them, and once the faults stop, a volume that grew
+  since its attach is attached again. That simulator has no pending copies, so it allows ISR changes
+  of a new chunk that the service would refuse.
 - **Settle and check.** Heal everything, wait until the current target has full ISRs and
   nothing in flight, read every block, and settle again.
 
@@ -697,6 +720,10 @@ order, from a seed. A seed reproduces a run exactly. Each run has two phases:
 8. **Node states** (docs/issues/45), in runs of their own on the identity simulator: nodes stop, are cut
    off, fail and are admitted, among moves off them and maintenance attaches. A failure or an admission
    leaves every chunk record and epoch as it was, and no move to a failed node is accepted.
+9. **Growth** (docs/issues/70): a target that took a view of its epoch knows each chunk it attached with
+   at least at the view's version, with its move. In the identity simulator, a volume that grew before
+   its first attach, or twice between two attaches, has every initial copy earned in one session, and
+   the next is Ready.
 
 Small-budget campaigns use 8 or 16 slots so normal writes, repairs, partitions and restarts
 exercise coarsening. Forged-epoch campaigns alter Write prunes and Settle bounds only during
@@ -711,7 +738,7 @@ seed to stumble on them:
 
 **Mutation checks:** each rule has a test-only switch that breaks it, and a test asserts that
 the simulator then fails. A failure must break linearizability, convergence, conservative
-uncertainty, the uncertainty budget or invalid-reply authority, and only on a seed that passes
+uncertainty, the uncertainty budget, invalid-reply authority or the adoption of views, and only on a seed that passes
 with no switch on: a seed that fails clean is a bug, and fails the check at once. Other failures
 (liveness) are passed over and counted. Bounded-uncertainty mutations deliberately drop a
 coarse cover, prune it too early, exceed retention, accept a foreign epoch or accept an invalid
@@ -782,6 +809,8 @@ on 2026-11-04 (docs/issues/11):
 | Reconstruct a replacement from the dirty set only | `catches_replacement_dirty_only` |
 | Promote a blank store as source (§6) | `catches_promote_blank_source` |
 | Accept an unsupported snapshot or root profile | `catches_accept_unsupported_profile` | |
+| Ignore a view of a volume that grew since the attach (§2, growth) | `catches_drop_grown_view`: seed 1 of the campaign with growth; the grown volume's scenario | |
+| Complete initial copies of several operations in one request (§3) | `catches_mix_initial_operations` | |
 
 The seed numbers move whenever the simulator changes, so the tests search up to 20 000 seeds,
 and 60 000 for reconciliation pruning, early settling and fast reads without the membership
@@ -794,9 +823,9 @@ split over every core.
 
 **Commands:**
 - `make test` runs the unit tests, the scenarios, a 200-seed campaign, 200 seeds of the
-  campaign with more chunks, and the identity clean witnesses and mutation checks;
-- `make sim` runs 20 000 seeds plus every mutation check, and 2 000 seeds of the campaign with
-  more chunks, in release;
+  campaign with more chunks and of the one with growth, and the identity clean witnesses and mutation checks;
+- `make sim` runs 20 000 seeds plus every mutation check, and 2 000 seeds of the campaigns with
+  more chunks and with growth, in release;
 - `cargo run --release -p flaminio-repl --example sim -- <first> <count>` runs any range of
   seeds;
 - `FLAMINIO_SIM_TRACE=chunk,block` prints every message, ISR change and failover touching
