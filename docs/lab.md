@@ -137,7 +137,8 @@ All of it is idempotent, and everything Flaminio-specific is named or tagged `fl
 | `pki-issue` | In the VMs: keys and certificates in `/etc/flaminio/pki`, `/etc/flaminio/meta-pki` and `/etc/flaminio/agent-pki`, the lock `/etc/flaminio/.pki.lock`, the system group `flaminio-meta-pki`. On the workstation: the two lab CAs and the token key in `.lab/pki` | Delete the directories, the lock and the group |
 | `etcd-up` | In the VMs: etcd in `/usr/local/bin`, `flaminio-etcd.service`, data in `/var/lib/flaminio-etcd` | `make etcd-down`; `lab.sh etcd wipe cluster` with `CONFIRM=yes` deletes the data |
 | `meta-up` | In the VMs: `/usr/local/bin/flaminio-meta`, `flaminio-meta.service` | `make meta-down` |
-| `meta-flags` | In the VMs: `/etc/flaminio/meta-flags`, which `meta-up` keeps | `make meta-flags VOLUME_EXPANSION=0` |
+| `meta-flags` | In the VMs: `/etc/flaminio/meta-flags`, which `meta-up` keeps | `make meta-flags VOLUME_EXPANSION=0 QOS=0` |
+| `qos-check` | If the first of `CSI_TEST_NODES` has no fio image: in its containerd, the image `docker.io/flaminio/fio:<FIO_VERSION>`; in fl-a, `~/fio-static/<FIO_VERSION>/`, where fio is built. On the workstation: the runs' logs in `.lab/qos-check/`, with `fio` and `fio-image.tar` if the import failed, and the checks of the node's containers in `.lab/phys/<node>/docker.log` | The image: `phys-down`, or on the node `sudo /opt/flaminio-k8s/bin/ctr --address /run/flaminio-containerd/containerd.sock -n k8s.io images rm <image>`. The rest: delete it |
 | `k8s-up` | In fl-a, fl-b and fl-w: containerd and `ctr` in `/usr/local/bin`, runc in `/usr/local/sbin`, `containerd.service`, `/etc/containerd`, `/etc/crictl.yaml`; the pkgs.k8s.io keyring and apt pin (its apt source only while the packages install), and the held packages kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni; `/etc/modules-load.d/flaminio-k8s.conf`, `/etc/sysctl.d/90-flaminio-k8s.conf`; kubeadm's `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd` (fl-w), flannel's `/etc/cni/net.d` and `/opt/cni/bin/flannel`. In fl-a and fl-b: `/etc/flaminio/kubelet-inventory.json` | `make k8s-down`; `CONFIRM=yes make k8s-uninstall` removes all of it |
 
 `net-setup` makes the tagged rules exactly the configured set: it removes every `flaminio-lab`
@@ -1344,6 +1345,7 @@ make csi-deploy                   # inventories, image, rbac.yaml, install check
 make csi-status                   # pods, StorageClass, PVs, VolumeAttachments
 make csi-test                     # a PVC is written on one node, then verified on the other; then readonly raw block
 make csi-expand                   # claims grow and keep their data (#70, below); needs CSI_TEST_NODES and make meta-flags
+make qos-check                    # a volume's limits hold (#75, below); needs CSI_TEST_NODES and make meta-flags
 make csi-failover                 # refused on lab VMs (issue #82): no supported shutdown authority
 make csi-logs
 make csi-undeploy                 # the test namespaces, the driver, then the admission policy
@@ -1466,7 +1468,8 @@ The driver is one binary, `flaminio-csi` ([`control/csi`](../control/csi),
   mutation. Epoch fencing still protects Flaminio volumes on attach (see `make partition-test`).
 
 The StorageClass `flaminio` takes `replicas` (default 2), `minIsr` (1), `chunkSize` (256Mi),
-`failureDomain` (`node`|`rack`|`zone`) and `failureDomainPolicy` (`strict`|`bestEffort`).
+`failureDomain` (`node`|`rack`|`zone`) and `failureDomainPolicy` (`strict`|`bestEffort`),
+and the limits of [Volume limits](#volume-limits-75).
 Label storage nodes with `topology.kubernetes.io/zone` and `flaminio.io/rack` so zone/rack
 placement has distinct domains (see docs/followups.md §4). Volumes are `ReadWriteOnce` or
 `ReadWriteOncePod`, as a filesystem or a raw block device. The image is built without a
@@ -1520,7 +1523,8 @@ A claim raised while its pod runs changes the volume's record only: the device k
 `make meta-flags` writes `/etc/flaminio/meta-flags`, which `make meta-up` keeps, and restarts the instances one at a
 time. It stops at the first that does not answer within `META_WAIT` (60 s), and says how to undo it. An instance whose
 binary does not know the flag, or whose unit is from before the flags, is refused before anything changes on it: it would
-only crash and be started again. An answer does not show that the flag is on; `make csi-expand` does.
+only crash and be started again. An answer does not show that the flag is on; `make csi-expand` does. The flag of the
+[volume limits](#volume-limits-75), `QOS=0|1`, is set in the same way; a flag that is not given stays as it is.
 
 While the flag is off, a claim that is made larger waits. The resizer takes the refusal for "in use" and does not ask
 again while a pod uses the claim. Once the flag is on, the claim grows after its pod has stopped.
@@ -1544,6 +1548,89 @@ the node that it cordoned, and deletes what this run made, and only that: its pr
 which carries the run's id as a label, with its claim and volume. It formats no disk. What it cannot undo it names, with the command, on the
 terminal and in `.lab/csi-expand/<run>/restore.log`. After a `kill -9`, uncordon the node and delete the namespace by hand.
 A power failure of a node with a grown volume is not tested: `make csi-failover` refuses to run (#82).
+
+#### Volume limits (#75)
+
+A StorageClass limits each of its volumes with four parameters: decimal numbers without a suffix, 0 by default.
+
+| Parameter | Limit |
+|---|---|
+| `qosIops` | requests per second, reads and writes together; 0: none |
+| `qosBytesPerSecond` | bytes per second, reads and writes together; 0: none, otherwise 1048576 (1 MiB/s) or more |
+| `qosBurstIops` | requests that may come at once after a pause; 0: one second of `qosIops`. Only with `qosIops` |
+| `qosBurstBytes` | the same in bytes; 0: one second of `qosBytesPerSecond`, otherwise 1048576 or more. Only with `qosBytesPerSecond` |
+
+A volume gets its limits when it is created, and keeps them: neither the StorageClass nor an annotation of the claim
+changes them later. A request over the limit waits; it does not fail. A volume starts without credit at each attach.
+
+**Turn them on in two rollouts.** The metadata service creates a limited volume only if it runs with `--qos`, which is off by
+default. Nothing checks this order. An older instance creates the volume without its limits: the claim then stays pending, and
+its event says so. The volume is empty; delete it by hand after the upgrade, if no PV names it. The claim binds once the volume's
+tombstone is gone (`flaminio-meta tombstones`):
+
+```bash
+make meta-up                                             # 1. this version everywhere: every metadata instance,
+CLOCK_ATTESTATION=user-2026-12-11 PHYS=a make phys-up    #    every data plane (PHYS=b too; the VMs: make node-up),
+make csi-deploy                                          #    and the CSI driver
+make meta-flags QOS=1                                    # 2. then the flag, on each instance
+CSI_TEST_NODES="rhythm rhythm-backup" make qos-check
+```
+
+**To go back to an older version,** in this order:
+1. `make meta-flags QOS=0`: no new limited volume. Those that exist keep their limits and are served.
+2. Delete the StorageClasses with limits, and every limited volume, with its claim. Move its data first: nothing takes
+   the limits off a volume.
+3. Only then install the older version.
+
+An older metadata instance refuses a limited volume (`DataLoss`): it cannot be attached there, and scans over all volumes,
+such as a drain, fail or stop at it. It can only delete it, as a damaged one: the space then stays charged to the nodes until
+`flaminio-meta capacity-init --all`. An older data plane is refused the volume when it attaches it, after the volume's
+target has moved: the pod waits until a node of this version attaches it. An older metadata service does not know the flag
+either, and would not start with it.
+
+**Choose the limits with care:**
+- **The longest wait.** Every request that the device has taken can wait for those before it: at the lowest limits (1 request/s,
+  or 1 MiB/s with `--io-buf` 1M) 1 s for each, so 128 s with the default depth of 128 and one queue, and more with more
+  queues. Further requests wait in the kernel, without a bound.
+- **No `kernel.hung_task_panic=1`** on any node that may attach a limited volume, which is every node where its pod may run.
+  The kernel reports a task that waits for more than 120 s as hung, and with that setting it panics.
+- **For a filesystem, `qosIops` of 100 or more.** A volume is formatted once. If `mkfs.ext4` does not end within the 2
+  minutes that the kubelet waits, it is cut, and the volume is never formatted again: it needs a manual recovery, or a
+  new claim. For 591 GiB it makes at least 326 requests, so below 3 requests/s it cannot end in time, and somewhat above
+  that it may not. This was counted on a file, not measured on a device. Raw block volumes are not formatted.
+- **A slow unmount holds up the node's other volumes.** An unmount writes what the page cache still has: 1 GiB at 1 MiB/s
+  takes 17 minutes. The node plugin does one thing at a time, so until then no other volume of that node is staged, published
+  or removed. Low byte limits suit raw block volumes, or pods that sync before they stop. Any `sync` of the whole host waits for
+  those writes too, that of a shutdown included. A memory limit for the pod bounds what it can leave in the page cache.
+- **A read-only device may stop slowly.** The read-only devices of a raw block volume (#79) share its limits. One stops once the reads that it still has
+  were served in their turn, so at a low limit an unpublish can fail with `the device did not stop within 30 s`. The kubelet repeats
+  it, and it succeeds once they are done; each try holds up the node's other volumes for up to 30 s. A new such device can wait in the same way.
+- **A small burst can keep a volume below its rate:** credit above the burst is lost while the data plane is busy with something else.
+- **Below about 7 requests/s, slow replicas are not found** ([Slow replicas](#slow-replicas-gray-failure-47)): a volume with
+  fewer than 32 writes in 5 s is not judged.
+
+**`make qos-check`** (`scripts/checks/qos-check.sh`) checks it. **It has not run: the run is owed,** and so is that of
+`make meta-flags QOS=1`. Until then nobody has seen that the kernel keeps a request that waits for longer than its timeout of
+30 s. It needs `CSI_TEST_NODES` with physical nodes, since the lab's VMs cannot attach a volume (#83), and both rollouts
+above. It takes about 5 minutes; this is an estimate, never measured.
+1. Through each metadata instance, a volume of 1 MiB with limits is created and deleted (`qos-probe-<vm>-<time>-<random>`).
+   An instance without the flag, or an older one, stops the check, which names it.
+2. If the first node has no fio image, it gets one, which stays. fio is built in fl-a, and the image on the workstation: an
+   import takes every image that an archive names, so a node that runs other containers takes none from a VM. Its Docker
+   containers are checked before and after, as for everything that `phys-up` does.
+3. `deploy/lab/qos-check.yaml`: a pod on the first node with a raw block claim of 1 GiB, 200 requests/s and 1 MiB/s. fio reads
+   4 KiB blocks for 60 s, 32 at a time, then writes 1 MiB blocks for 90 s, 64 at a time.
+4. It passes if the volume's record has these limits, and both jobs ran their time without an error. Over its T seconds, the
+   first made 190 T to 200 T + 200 requests, the second wrote 0.95 T to T + 1 MiB, and one write took 30 s or more. The device
+   must be the same disk before and after, and the node's kernel log must have no `I/O error` or `timed out` line for it. The
+   verdict names the kernel's version: another kernel needs a run of its own.
+
+It refuses, with nothing changed, while a namespace, StorageClass or probe of another run exists, unless both nodes are
+Ready and not cordoned, and if the first has another `kernel.hung_task_panic` than 0. It touches no other pod's volume. However it ends, a Ctrl-C
+included, it deletes what this run made, and only that: its probes, and the namespace and the StorageClass
+`qos-check-<time>-<random>`, with the claim and its volume. It formats no disk. What it cannot delete it names, with the command, on
+the terminal and in `.lab/qos-check/<run>/restore.log`. After a `kill -9`, find what is left with
+`make kubectl ARGS='get namespaces,storageclasses -l flaminio.io/qos-check'` and delete it by hand.
 
 ### Phase-1 benchmark and chaos run (step 8)
 
@@ -1762,6 +1849,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make k8s-smoke` | lab | 1 min | Kubernetes over the overlay |
 | `make csi-test` | lab | 5 min | a PVC provisioned, formatted, written, moved to the other node, verified; then readonly raw block on the first node (cannot run on the lab VMs: the data plane needs a host qualified for the physical clock profile, #83; with `CSI_TEST_NODES="rhythm rhythm-backup"` on the [physical nodes](#physical-nodes-qualified-clock); follow-ups §18) |
 | `make csi-expand` | lab | not run yet; about 15 min (an estimate); the lab VMs cannot (#83) | [claims grow](#growing-volumes-70) from 4 to 6 GiB while no pod uses them, as raw block and ext4, and keep their old and added data on both of `CSI_TEST_NODES` (needs `make meta-flags VOLUME_EXPANSION=1`) |
+| `make qos-check` | lab | not run yet; about 5 min (an estimate); the lab VMs cannot (#83) | [a volume's limits](#volume-limits-75) hold: fio on a raw block claim with 200 requests/s and 1 MiB/s is no faster and not much slower, and writes that wait for more than 30 s do not fail (needs `make meta-flags QOS=1`) |
 | `make csi-failover` | lab | — | refused (issue #82): lab VMs have no supported shutdown authority; physical-host qualification is separate |
 | `make lab-test` | lab | about 30 min | every lab test above, in order |
 

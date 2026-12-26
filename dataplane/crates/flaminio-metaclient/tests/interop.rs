@@ -1,7 +1,7 @@
 //! Against the Go metadata service: run with `make meta-interop`, which starts one and sets
 //! `FLAMINIO_META_INTEROP` (its address) and `FLAMINIO_META_INTEROP_DIR` (certificates). The
 //! script has registered fl-a and fl-b, created volume `v` (2 chunks, RF 2) and attached it to
-//! fl-a. A separate `bounded-isr` volume has 129 chunks. These tests are fl-a's data plane.
+//! fl-a. A separate `bounded-isr` volume has 129 chunks, and `q` has limits. These tests are fl-a's data plane.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
@@ -124,7 +124,10 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
         let budget = identity_bound(count, rf);
         let Answer::GetVolume(get) = call_blocking(
             &cfg,
-            Call::GetVolume(pb::GetVolumeRequest { id: id.clone() }),
+            Call::GetVolume(pb::GetVolumeRequest {
+                id: id.clone(),
+                ..Default::default()
+            }),
         )
         .unwrap() else {
             panic!("GetVolume RF{rf} failed")
@@ -207,9 +210,14 @@ fn maximum_future_move_views_use_normal_four_mib_limits() {
             attached.volume.as_ref() == Some(&expected),
             "RF{rf} Attach view mismatch"
         );
-        let Answer::GetVolume(after) =
-            call_blocking(&cfg, Call::GetVolume(pb::GetVolumeRequest { id })).unwrap()
-        else {
+        let Answer::GetVolume(after) = call_blocking(
+            &cfg,
+            Call::GetVolume(pb::GetVolumeRequest {
+                id,
+                ..Default::default()
+            }),
+        )
+        .unwrap() else {
             panic!("GetVolume after Attach RF{rf}")
         };
         assert_eq!(after.volume, Some(expected));
@@ -425,9 +433,14 @@ fn maximum_initialization_replies_use_real_service_and_normal_limits() {
             (353, 134)
         );
         assert_eq!(&attached.target_handoff[..6], b"FLCH\x01\x01");
-        let Answer::GetVolume(after) =
-            call_blocking(&cfg, Call::GetVolume(pb::GetVolumeRequest { id })).unwrap()
-        else {
+        let Answer::GetVolume(after) = call_blocking(
+            &cfg,
+            Call::GetVolume(pb::GetVolumeRequest {
+                id,
+                ..Default::default()
+            }),
+        )
+        .unwrap() else {
             panic!("production GetVolume")
         };
         check_size(after.encoded_len());
@@ -507,7 +520,13 @@ fn interop_with_the_go_service() {
     )
     .unwrap();
     let get = |id| {
-        client.call(id, Call::GetVolume(pb::GetVolumeRequest { id: "v".into() }));
+        client.call(
+            id,
+            Call::GetVolume(pb::GetVolumeRequest {
+                id: "v".into(),
+                ..Default::default()
+            }),
+        );
         rx.recv_timeout(Duration::from_secs(10)).unwrap()
     };
     assert!(matches!(get(1), Answer::Failed { .. }));
@@ -613,6 +632,63 @@ fn interop_with_the_go_service() {
     eprintln!("interop: GetVolume, ChangeIsr (applied, then refused), heartbeats, ListNodes: ok");
 }
 
+/// The script made `q` with these limits, through `flaminio-meta create`.
+#[test]
+#[ignore = "needs a metadata service: make meta-interop"]
+fn volume_limits_with_the_go_service() {
+    let addr = std::env::var("FLAMINIO_META_INTEROP").expect("set by make meta-interop");
+    let cfg = config(vec![addr.clone()]);
+    let get = |enforces_qos| {
+        let id = "q".into();
+        call_blocking(
+            &cfg,
+            Call::GetVolume(pb::GetVolumeRequest { id, enforces_qos }),
+        )
+        .unwrap()
+    };
+    let refused = get(false);
+    let text = "volume q has a QoS policy and this data plane does not enforce it";
+    assert!(
+        matches!(
+            &refused,
+            Answer::Failed { code: tonic::Code::FailedPrecondition, message } if message == text
+        ),
+        "{refused:?}"
+    );
+    let answer = get(true);
+    let Answer::GetVolume(r) = answer else {
+        panic!("GetVolume failed: {answer:?}");
+    };
+    let qos = Some(pb::QosPolicy {
+        iops: 101,
+        bytes_per_second: 2 << 20,
+        burst_iops: 303,
+        burst_bytes: 4 << 20,
+    });
+    assert_eq!(r.volume.unwrap().qos, qos);
+
+    // The same create again is answered only if the service reads the same limits in it.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let again: GeometryVolumeResponse = rt.block_on(geometry_unary(
+        channel_of(&rt, "admin", &addr),
+        "CreateVolume",
+        pb::CreateVolumeRequest {
+            id: "q".into(),
+            size_bytes: 2 << 20,
+            chunk_bytes: 1 << 20,
+            replicas: 2,
+            min_isr: 1,
+            qos,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(again.volume.unwrap().qos, qos);
+    eprintln!("interop: a limited volume, refused without enforces_qos: ok");
+}
+
 const BATCH_VOLUME: &str = "bounded-isr";
 const CORE_VOLUME: u32 = 1;
 
@@ -657,6 +733,7 @@ fn batch_volume(cfg: &Config) -> pb::Volume {
         cfg,
         Call::GetVolume(pb::GetVolumeRequest {
             id: BATCH_VOLUME.into(),
+            ..Default::default()
         }),
     )
     .unwrap() else {
@@ -1047,7 +1124,10 @@ impl Io {
 
     fn volume(&self) -> pb::Volume {
         let id = "replaced".into();
-        match self.call(Call::GetVolume(pb::GetVolumeRequest { id })) {
+        match self.call(Call::GetVolume(pb::GetVolumeRequest {
+            id,
+            ..Default::default()
+        })) {
             Answer::GetVolume(r) => r.volume.unwrap(),
             other => panic!("{other:?}"),
         }
@@ -1344,7 +1424,10 @@ fn maintenance_with_the_go_service() {
     a.heartbeat();
     let get = || {
         let id = named().volume;
-        match io(Call::GetVolume(pb::GetVolumeRequest { id })) {
+        match io(Call::GetVolume(pb::GetVolumeRequest {
+            id,
+            ..Default::default()
+        })) {
             Answer::GetVolume(r) => r.volume.unwrap(),
             other => panic!("{other:?}"),
         }

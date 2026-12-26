@@ -37,6 +37,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 mod growth;
 #[path = "engine/latency.rs"]
 mod latency;
+#[path = "engine/qos.rs"]
+mod qos;
 #[path = "engine/scrub.rs"]
 mod scrub;
 

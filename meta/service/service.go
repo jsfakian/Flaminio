@@ -545,6 +545,9 @@ func volumePB(v *domain.Volume) *metav1.Volume {
 	}
 	if v.CreateSpec != nil {
 		out.UseProfile = metav1.UseProfile(v.CreateSpec.UseProfile)
+		if q := v.CreateSpec.QoS; q.Limited() {
+			out.Qos = &metav1.QosPolicy{Iops: q.IOPS, BytesPerSecond: q.BytesPerSecond, BurstIops: q.BurstIOPS, BurstBytes: q.BurstBytes}
+		}
 	}
 	for _, c := range v.Chunks {
 		out.Chunks = append(out.Chunks, chunkPB(c))
@@ -596,6 +599,10 @@ func requestedCreateSpec(r *metav1.CreateVolumeRequest) (domain.Spec, error) {
 		ID: r.GetId(), SizeBytes: r.GetSizeBytes(), ChunkBytes: r.GetChunkBytes(),
 		Replicas: r.GetReplicas(), MinISR: r.GetMinIsr(), PreferNode: r.GetPreferNode(),
 		Domain: fd, Policy: pol, UseProfile: profile,
+		QoS: domain.QoS{
+			IOPS: r.GetQos().GetIops(), BytesPerSecond: r.GetQos().GetBytesPerSecond(),
+			BurstIOPS: r.GetQos().GetBurstIops(), BurstBytes: r.GetQos().GetBurstBytes(),
+		},
 	}
 	if err := spec.Validate(); err != nil {
 		return domain.Spec{}, err
@@ -620,19 +627,26 @@ func (s *Service) CreateVolume(ctx context.Context, r *metav1.CreateVolumeReques
 }
 
 func (s *Service) GetVolume(ctx context.Context, r *metav1.GetVolumeRequest) (*metav1.GetVolumeResponse, error) {
+	var vol *metav1.Volume
 	if s.identityActive(ctx) {
 		h, chunks, _, err := s.readIdentityVolume(ctx, r.GetId())
 		if err != nil {
 			return nil, errStatus(err)
 		}
-		return &metav1.GetVolumeResponse{Volume: identityVolumePB(h, chunks)}, nil
+		vol = identityVolumePB(h, chunks)
+	} else {
+		// Read-only legacy inventory remains available before activation.
+		v, err := s.readVolume(ctx, r.GetId())
+		if err != nil {
+			return nil, errStatus(err)
+		}
+		vol = volumePB(v)
 	}
-	// Read-only legacy inventory remains available before activation.
-	v, err := s.readVolume(ctx, r.GetId())
-	if err != nil {
-		return nil, errStatus(err)
+	// Whatever the switch: an older data plane would serve the volume without its limits.
+	if caller, ok := callerOf(ctx); ok && caller.Component == "io" && vol.Qos != nil && !r.GetEnforcesQos() {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s has a QoS policy and this data plane does not enforce it", vol.Id)
 	}
-	return &metav1.GetVolumeResponse{Volume: volumePB(v)}, nil
+	return &metav1.GetVolumeResponse{Volume: vol}, nil
 }
 
 // DeleteVolume deletes a volume in two steps (docs/issues/8). First it marks the header as

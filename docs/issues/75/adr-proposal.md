@@ -1,5 +1,6 @@
 # Per-volume QoS limits count client requests and act before the replication state machine
 
+- **Superseded as the record by [ADR 0026](../../adr/0026-per-volume-limits-act-before-the-replication-state-machine.md),** which has what was built.
 - **Status:** Accepted with the plan, 2026-11-13: binding for this plan's implementation from the
   approval on; numbered and moved into docs/adr/ only with the implementation.
 - **Date:** 2026-11-12

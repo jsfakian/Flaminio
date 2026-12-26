@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"github.com/flaminio/flaminio/control/rebuild"
 	"github.com/flaminio/flaminio/meta/domain"
 	"github.com/flaminio/flaminio/meta/kv"
+	"github.com/flaminio/flaminio/meta/kv/kvtest"
 	"github.com/flaminio/flaminio/meta/service"
 	"github.com/flaminio/flaminio/pkg/pki"
 )
@@ -77,6 +79,7 @@ type fixture struct {
 	calls      map[string]int
 	lastCreate *metav1.CreateVolumeRequest
 	timeLeft   time.Duration // until the last call's deadline
+	dropQoS    bool          // answer CreateVolume as an instance that does not know its qos
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -131,11 +134,14 @@ func serveFixtureAs(t *testing.T, store kv.KV, serverID string) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.svc = service.New(f.store, service.Options{TrustDomain: td, VolumeExpansion: true})
+	f.svc = service.New(f.store, service.Options{TrustDomain: td, VolumeExpansion: true, QoS: true})
 	count := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		f.mu.Lock()
 		if r, ok := req.(*metav1.CreateVolumeRequest); ok {
 			f.lastCreate = proto.Clone(r).(*metav1.CreateVolumeRequest)
+			if f.dropQoS {
+				r.Qos = nil
+			}
 		}
 		if d, ok := ctx.Deadline(); ok {
 			f.timeLeft = time.Until(d)
@@ -466,6 +472,141 @@ func TestExpand(t *testing.T) {
 	}
 }
 
+// create's ninth argument is the volume's policy, whole or refused before any call.
+func TestCreateQoSArgument(t *testing.T) {
+	f := newFixture(t)
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	create := func(id string, qos ...string) (string, error) {
+		out, _, err := f.run(admin, append([]string{"create", id, "1M", "1", "1", "1M", "", "", ""}, qos...)...)
+		return out, err
+	}
+	type policy struct{ Iops, BytesPerSecond, BurstIops, BurstBytes string }
+	for i, x := range []struct {
+		arg  string
+		want *policy
+	}{
+		{"100,1048576,7,2097152", &policy{"100", "1048576", "7", "2097152"}},
+		{"18446744073709551615,0,0,0", &policy{Iops: "18446744073709551615"}},
+		{"0,0,0,0", nil},
+	} {
+		id := fmt.Sprintf("v%d", i)
+		created, err := create(id, x.arg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := f.run(admin, "get", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, out := range []string{created, got} {
+			var answer struct{ Volume struct{ Qos *policy } }
+			if err := json.Unmarshal([]byte(out), &answer); err != nil || !reflect.DeepEqual(answer.Volume.Qos, x.want) {
+				t.Fatalf("%s: %s %v", x.arg, out, err)
+			}
+		}
+	}
+	calls := f.total()
+	for _, arg := range []string{"", "1", "1,0,0", "1,0,0,0,0", "1e6,0,0,0", "-1,0,0,0", "+1,0,0,0", "1, 0,0,0", "1,,0,0", "1K,0,0,0", "0x1,0,0,0", "18446744073709551616,0,0,0"} {
+		if out, err := create("bad", arg); err == nil || out != "" || f.total() != calls {
+			t.Fatalf("%q: %q, %v, %d calls", arg, out, err, f.total()-calls)
+		}
+	}
+	if out, err := create("bad", "0,0,1,0"); status.Code(err) != codes.InvalidArgument || !strings.HasSuffix(err.Error(), "qos: burst_iops needs iops") || out != "" {
+		t.Fatalf("an invalid policy: %q, %v", out, err)
+	}
+	// Behind TLS too, a data plane that says nothing gets no limited volume.
+	if _, _, err := f.run(f.as("io-a", pki.NodeID(td, "fl-a", "io")), "get", "v0"); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("an io caller: %v", err)
+	}
+}
+
+func TestSameQoS(t *testing.T) {
+	if !sameQoS(nil, &metav1.QosPolicy{}) {
+		t.Fatal("unset is not all zeros")
+	}
+	for _, q := range []*metav1.QosPolicy{{Iops: 1}, {BytesPerSecond: 1}, {BurstIops: 1}, {BurstBytes: 1}} {
+		if sameQoS(q, nil) || sameQoS(nil, q) || !sameQoS(q, q) {
+			t.Fatal(q)
+		}
+	}
+}
+
+// An older instance drops the policy: create prints the volume that it made, fails, and deletes nothing.
+func TestCreateQoSNotStored(t *testing.T) {
+	f := newFixture(t)
+	f.dropQoS = true
+	admin := f.as("admin", pki.AdminID(td, "ops"))
+	out, _, err := f.run(admin, "create", "v", "1M", "1", "1", "1M", "", "", "", "100,0,0,0")
+	want := "volume v exists with another QoS policy than asked for. If an older metadata instance created it just now: " +
+		"upgrade every instance, then delete it, but only if nothing uses it"
+	if err == nil || err.Error() != want || !strings.Contains(out, `"id": "v"`) {
+		t.Fatalf("%q, %v", out, err)
+	}
+	if f.count("DeleteVolume") != 0 {
+		t.Fatal("it deleted the volume")
+	}
+	for id, args := range map[string][]string{"none": nil, "zeros": {"0,0,0,0"}} {
+		if _, _, err := f.run(admin, append([]string{"create", id, "1M", "1", "1", "1M", "", "", ""}, args...)...); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+}
+
+// withServed runs serve with flags, and call on it, then stops it.
+func withServed(t *testing.T, flags []string, call func(context.Context, metav1.MetadataServiceClient)) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+	done := make(chan error, 1)
+	go func() { done <- serve(append([]string{"--insecure", "--listen", addr}, flags...)) }()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	call(ctx, metav1.NewMetadataServiceClient(conn))
+	// It serves, so it takes the signal as a clean stop.
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// serve refuses new limited volumes unless it runs with --qos. On an etcd, since the switch acts only
+// once the identity mode is active.
+func TestServeQoS(t *testing.T) {
+	etcd := kvtest.Start(t)
+	activate(t, etcd.KV)
+	for _, x := range []struct {
+		flags []string
+		want  string
+	}{
+		{nil, "qos: limits are off on this metadata service"},
+		{[]string{"--qos"}, "not enough nodes for placement"}, // the next check, without nodes
+	} {
+		withServed(t, append([]string{"--etcd", etcd.Client.Endpoints()[0]}, x.flags...), func(ctx context.Context, c metav1.MetadataServiceClient) {
+			_, err := c.CreateVolume(ctx, &metav1.CreateVolumeRequest{
+				Id: "v", SizeBytes: 1 << 20, ChunkBytes: 1 << 20, Replicas: 1, MinIsr: 1, Qos: &metav1.QosPolicy{Iops: 1}})
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), x.want) {
+				t.Fatalf("%v: %v", x.flags, err)
+			}
+		})
+	}
+	for _, part := range []string{"every metadata instance and data plane runs this version", "delete them before any rollback"} {
+		if !strings.Contains(qosUsage, part) {
+			t.Errorf("the flag's usage text lacks %q", part)
+		}
+	}
+}
+
 // serve refuses growth unless it runs with --volume-expansion, whose usage text says what it asks for.
 func TestServeVolumeExpansion(t *testing.T) {
 	for _, x := range []struct {
@@ -475,34 +616,12 @@ func TestServeVolumeExpansion(t *testing.T) {
 		{nil, "volume expansion is off: run flaminio-meta serve with --volume-expansion"},
 		{[]string{"--volume-expansion"}, "identity mode is not active"}, // the next check, on an empty store
 	} {
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := lis.Addr().String()
-		lis.Close()
-		done := make(chan error, 1)
-		go func() {
-			done <- serve(append([]string{"--insecure", "--store", "memory", "--listen", addr}, x.flags...))
-		}()
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, err = metav1.NewMetadataServiceClient(conn).ExpandVolume(ctx, &metav1.ExpandVolumeRequest{Id: "v", SizeBytes: 1 << 20}, grpc.WaitForReady(true))
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), x.want) {
-			t.Fatalf("%v: %v", x.flags, err)
-		}
-		// It serves, so it takes the signal as a clean stop.
-		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+		withServed(t, append([]string{"--store", "memory"}, x.flags...), func(ctx context.Context, c metav1.MetadataServiceClient) {
+			_, err := c.ExpandVolume(ctx, &metav1.ExpandVolumeRequest{Id: "v", SizeBytes: 1 << 20})
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), x.want) {
+				t.Fatalf("%v: %v", x.flags, err)
+			}
+		})
 	}
 	for _, part := range []string{
 		"every data plane node", "before a metadata rollback", "data plane rollback after a growth is unsupported",

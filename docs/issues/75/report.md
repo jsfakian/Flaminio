@@ -520,3 +520,73 @@ Reviewers: r75b10 (incremental design-code and design-security).
 No comments from the requested review scopes, including Nits.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the eight units of [units.md](units.md), 68fd89a7 to a064de95. While unit C was built, its implementer showed that the CSI controller could delete a volume in use:
+it never deletes one now (decisions, "For the user", 3).
+
+### Security round 1 — all but the engine, 09d758e2..510e268f
+
+Reviewer: security-reviewer. No way around the limits, and no software deletes a volume for its policy. 2 Mediums, 2 Lows, 1 Nit, fixed.
+
+- **GS1-1, Medium:** `flaminio-meta create` advised to delete a volume that lost its policy, though an older instance answers so for an existing volume too.
+- **GS1-2, Medium:** the lab check imported an image archive that a VM had made into the containerd of a physical node. It comes from the workstation now.
+- **GS1-3, Low:** an older instance can delete a limited volume, as a damaged one, and its space stays charged. **GS1-4, Low:** a `sync` of the host waits for a slow
+  volume. Both are in the docs.
+- **GS1-5, Nit:** a service account's token in the check's pod.
+
+### Code round 1 — the same range
+
+Reviewer: code-reviewer. 4 Lows, 4 Nits.
+
+- **G1-1, Low:** GS1-1. **G1-2, Low:** the spec's tests still asked for the delete. **G1-3, Low:** guards of the check's undoing without a test. **G1-4, Low:** what the check
+  changes was not listed whole. All fixed.
+- **Nits:** a comparison and a guard without a test, and the ADR's confirmation: fixed. `sameQoS` is there twice, in two programs: left, it is four numbers.
+
+### Security round 1 — the engine, a064de95; and round 2 for ab4e313a
+
+The same reviewer. No finding in the engine. GS1-1, GS1-3 and GS1-4 are closed.
+
+### Code round 1 — the engine, a064de95
+
+Reviewer: code-reviewer. The invariant holds, and each request is answered once. 1 Low, 2 Nits.
+
+- **E1-1, Low:** a read-only device stops only after the reads held for it, so an unpublish may take several tries. Accepted and in the docs, like the slow unmount: letting
+  such reads pass would break S2's bound.
+- **Nits:** an allocation on each flush while a request is held; a test's loop without a bound. Fixed.
+
+### Security round 2 — a064de95..06ba0c56
+
+The same reviewer. GS1-2 and GS1-5 are closed. 1 Low, fixed.
+
+- **GS2-1, Low:** the check's pod, which runs a program from a VM on a production host, had no seccomp profile. It has containerd's own now. That refuses `io_uring`, so
+  fio uses a thread for each request in flight; the JSON was compared on a file, with fio 3.28.
+
+### Code round 2 — 510e268f..06ba0c56
+
+The same reviewer. G1-1 to G1-4 and E1-1 to E1-3 are closed, and the documents hold against the engine. 1 Nit, fixed: the design still had the old text of `flaminio-meta create`.
+
+### Conformance round 1 — 09d758e2..06ba0c56
+
+Reviewer: conformance-checker. FAIL on documents and records only: the invariant and S1 to S5 hold, with S4's and S5's lab runs owed. 4 Lows, 6 Nits.
+
+- **D1, D2, D4, Low:** open steps missing in followups; help texts of the Makefile; two choices missing in decisions.md. **D3, Low:** no test of the lab check where no instance
+  deletes the probe. All fixed.
+- **Nits:** the ADR on a fast read that is charged again, the status lines, two rows of the Rust rule table, the claim that waits for the tombstone: fixed. The probes' names:
+  recorded. `held` drops an ended volume at the next release, with no effect: left.
+
+Where the spec as approved is not met: S5, the CSI controller deletes nothing; and an older instance refuses a limited volume, where S5 said that it serves it.
+
+### Conformance round 2 — 06ba0c56..bc1e2b0b
+
+The same reviewer. PASS. The new fio job was tried on a file, with fio 3.28: it yields what the check reads. 1 Nit, a long line in the ADR: fixed.
+
+### CI — efad5847
+
+Two failures, both fixed. Neither was in the limits.
+
+- **Lint:** `qos-check-test.sh` ended its reader with SIGPIPE, which CI's shells ignore: it waited until its timeout. SIGKILL now, as in the other checks' tests; it passes with
+  SIGPIPE ignored too.
+- **Go race tests:** `meta/service` hit the 12 minutes of `make race`. It had taken 8.4 to 11.6 in the five runs before, so nothing hung. The limit is 21 minutes now. The nightly's 20
+  runs do not fit in its 50 minutes: open.

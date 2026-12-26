@@ -39,6 +39,8 @@ admin() { "$dir/flaminio-meta" --server "127.0.0.1:$port" --cert "$dir/admin.crt
 for _ in $(seq 50); do admin nodes 2>/dev/null && break; sleep 0.1; done
 admin get v || { cat "$dir/server.log" >&2; exit 1; }
 admin get bounded-isr
+# Four different limits, so that the test sees two of them swapped.
+admin create q 2M 2 1 1M "" "" "" 101,2097152,303,4194304
 
 "$dir/geometry-interop" --dir "$dir" 2>"$dir/geometry.log" &
 geometry_pid=$!

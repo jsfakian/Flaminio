@@ -109,7 +109,7 @@ func compatibleCreateIdentity(h domain.Header, want domain.CreateSpec) (bool, er
 		}
 		// #76's exception applies only to genuinely legacy visible headers. Capacity is
 		// checked against the range by the caller, not against the new initial candidate.
-		if want.UseProfile != domain.UseProfileUnknown || h.ChunkBytes != want.ChunkBytes || h.Replicas != want.Replicas || h.MinISR != want.MinISR {
+		if want.UseProfile != domain.UseProfileUnknown || want.QoS.Limited() || h.ChunkBytes != want.ChunkBytes || h.Replicas != want.Replicas || h.MinISR != want.MinISR {
 			return false, status.Error(codes.AlreadyExists, "existing legacy volume parameters differ")
 		}
 		return true, nil

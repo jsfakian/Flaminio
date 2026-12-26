@@ -193,6 +193,10 @@ publish it anywhere.
   while ext4 hangs so, no other volume on the pod's node can be mounted or unmounted
   ([growing volumes](docs/lab.md#growing-volumes-70); `make csi-expand`, not run yet). After a growth, an older data plane cannot
   serve the volume. Remove the flag before going back to an older metadata service, which would not start with it.
+- A StorageClass can limit the requests and bytes per second of its volumes (`qosIops`, `qosBytesPerSecond`), once every metadata
+  instance runs with `--qos`: off by default, and a second rollout too. Before going back to an older version, remove the flag,
+  then delete the limited volumes. Low limits have side effects: read [volume limits](docs/lab.md#volume-limits-75) first
+  (`make qos-check`, not run yet).
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
   - Meets the baseline: Ubuntu 24.04 (6.8), Ubuntu 22.04 with the HWE kernel, RHEL / Rocky /
     Alma 10 (6.12), Debian 13 (6.12)

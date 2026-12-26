@@ -1,6 +1,6 @@
 # Issue #75: QoS, background scheduling and performance gates — specification
 
-[Intent](intent.md). [Design](design.md). Approved 2026-11-13; not implemented. This
+[Intent](intent.md). [Design](design.md). Approved 2026-11-13. Implemented 2026-12-26, off by default; the lab runs are owed. This
 specification covers the issue's first step only, per-volume limits; the
 [intent](intent.md#what-stays-open) lists the steps that stay open.
 
@@ -61,11 +61,13 @@ data plane runs this version; operators ensure it:
   existing id still answers that it exists, so a retry matches); the switch gates creates only,
   never how an existing limited volume is read. Operators turn it on,
   on every instance, in a second rollout once all instances and data planes run this version.
-  Nothing enforces that order. Once a limited volume exists, an older metadata instance serves
-  it unlimited and erases its policy for good on its next attach, whatever the switch: rolling
+  Nothing enforces that order. Once a limited volume exists, an older metadata instance cannot
+  read it (*corrected 2026-12-26: since #90 it refuses the volume, where it served it unlimited and
+  erased its policy; [decisions](decisions.md), point 10*), whatever the switch: rolling
   back is unsupported, and the only safe rollback deletes the limited volumes first;
-- while instances are mixed, the CSI controller deletes a volume it has just created whose
-  stored policy differs from the request (an older instance dropped it), and fails the create;
+- while instances are mixed, the CSI controller fails a create whose volume has another policy than
+  the request (an older instance dropped it), and deletes nothing (*changed 2026-12-26: it deleted the
+  volume; [decisions](decisions.md), "For the user", 3*);
   `metactl` reports such a volume and fails; an older CSI controller refuses the parameters;
 - the metadata service refuses a limited volume to a data plane that does not declare that it
   enforces QoS. The refusal comes after the attach moved the target, so the volume has no
@@ -87,8 +89,7 @@ data plane runs this version; operators ensure it:
   holds requests past blk-mq's timeout without an error.
 - **S5:** the switch off refuses a limited create but answers that an existing id exists, and
   still refuses an undeclared data plane and returns the policy of a limited volume; the CSI
-  controller deletes a create that lost its policy (returning the delete's error if that fails)
-  and never deletes on `AlreadyExists`;
+  controller fails a create whose volume has another policy, and deletes nothing;
   `metactl` checks its policy argument and fails on a lost policy; an undeclared data plane's
   attach fails with no target; the lab's flag script test; the interop test checks the new
   fields.

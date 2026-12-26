@@ -82,6 +82,13 @@ const (
 	ParamChunkSize           = "chunkSize"           // default 256Mi; a power of two from 1Mi through 1Gi
 	ParamFailureDomain       = "failureDomain"       // default node
 	ParamFailureDomainPolicy = "failureDomainPolicy" // default strict
+
+	// The volume's limits (docs/issues/75): decimal, without a suffix. Default 0: unlimited, and for a
+	// burst one second of its rate.
+	ParamQoSIOPS           = "qosIops"
+	ParamQoSBytesPerSecond = "qosBytesPerSecond"
+	ParamQoSBurstIOPS      = "qosBurstIops"
+	ParamQoSBurstBytes     = "qosBurstBytes"
 )
 
 const (
@@ -118,10 +125,12 @@ type volumeParams struct {
 	replicas, minISR uint32
 	chunk            uint64
 	domain, policy   string
+	qos              *metav1.QosPolicy // nil: unlimited
 }
 
 func parseParams(p map[string]string) (volumeParams, error) {
 	out := volumeParams{replicas: 2, minISR: 1, chunk: 256 << 20}
+	qos := &metav1.QosPolicy{}
 	for k, v := range p {
 		var err error
 		switch k {
@@ -141,6 +150,14 @@ func parseParams(p map[string]string) (volumeParams, error) {
 			if err == nil {
 				out.policy = v
 			}
+		case ParamQoSIOPS:
+			qos.Iops, err = strconv.ParseUint(v, 10, 64)
+		case ParamQoSBytesPerSecond:
+			qos.BytesPerSecond, err = strconv.ParseUint(v, 10, 64)
+		case ParamQoSBurstIOPS:
+			qos.BurstIops, err = strconv.ParseUint(v, 10, 64)
+		case ParamQoSBurstBytes:
+			qos.BurstBytes, err = strconv.ParseUint(v, 10, 64)
 		default:
 			// The provisioner's own keys are its business; anything else is a typo.
 			if strings.HasPrefix(k, "csi.storage.k8s.io/") {
@@ -155,7 +172,16 @@ func parseParams(p map[string]string) (volumeParams, error) {
 	if err := geometry.Parameters(out.chunk, out.replicas, out.minISR); err != nil {
 		return out, status.Errorf(codes.InvalidArgument, "parameters: %v", err)
 	}
+	if !sameQoS(qos, nil) {
+		out.qos = qos // the metadata service checks it
+	}
 	return out, nil
+}
+
+// sameQoS compares two policies; an unset one equals all zeros.
+func sameQoS(a, b *metav1.QosPolicy) bool {
+	return a.GetIops() == b.GetIops() && a.GetBytesPerSecond() == b.GetBytesPerSecond() &&
+		a.GetBurstIops() == b.GetBurstIops() && a.GetBurstBytes() == b.GetBurstBytes()
 }
 
 func parseFailureDomain(s string) (string, error) {
@@ -265,6 +291,7 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		FailureDomain:       p.domain,
 		FailureDomainPolicy: p.policy,
 		UseProfile:          metav1.UseProfile(profile),
+		Qos:                 p.qos,
 	}
 	created, err := c.Meta.CreateVolume(ctx, desired)
 	v := created.GetVolume()
@@ -295,6 +322,12 @@ func (c *Controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	// The create profile is immutable identity: a reply with another one is not this volume.
 	if v.GetUseProfile() != desired.GetUseProfile() {
 		return nil, status.Error(codes.Internal, "metadata returned an incompatible create profile")
+	}
+	// An older metadata instance ignores the policy, in a create and in the check above. The volume is
+	// not deleted: OK may answer a repeat too, and the volume may be in use by now.
+	if !sameQoS(v.GetQos(), desired.GetQos()) {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s exists with another QoS policy than the StorageClass asks for. If an older metadata instance created it: "+
+			"upgrade every instance, then delete the volume by hand, but only if nothing uses it", req.GetName())
 	}
 	if _, err := geometry.Admit(v.GetSizeBytes(), v.GetChunkBytes(), v.GetReplicas(), v.GetMinIsr()); err != nil {
 		return nil, status.Errorf(codes.Internal, "metadata returned unsupported geometry: %v", err)

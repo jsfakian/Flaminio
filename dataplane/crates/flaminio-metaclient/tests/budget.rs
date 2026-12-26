@@ -197,7 +197,13 @@ fn a_stalled_sweep_and_lookup_do_not_delay_a_change_isr() {
     )
     .unwrap();
     client.call(1, Call::ListTombstones(Default::default()));
-    client.call(2, Call::GetVolume(pb::GetVolumeRequest { id: "v".into() }));
+    client.call(
+        2,
+        Call::GetVolume(pb::GetVolumeRequest {
+            id: "v".into(),
+            ..Default::default()
+        }),
+    );
     let change = pb::ChangeIsrRequest {
         volume: "v".into(),
         ..Default::default()

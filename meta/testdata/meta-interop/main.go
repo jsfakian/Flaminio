@@ -174,7 +174,7 @@ func run() error {
 	if err := activateIdentity(store); err != nil {
 		return err
 	}
-	svc := service.New(store, service.Options{TrustDomain: "lab", TokenKey: key})
+	svc := service.New(store, service.Options{TrustDomain: "lab", TokenKey: key, QoS: true})
 	ctx := context.Background()
 	for _, n := range []string{"fl-a", "fl-b"} {
 		if _, err := svc.RegisterNode(ctx, &metav1.RegisterNodeRequest{Node: &metav1.Node{Id: n, Address: n + ":7410", StoreUuid: testStoreUUID(n)}}); err != nil {

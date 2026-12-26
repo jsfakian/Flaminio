@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use flaminio_metaclient::{Answer, Call, Code, pb};
 use flaminio_net::frame::{Frame, RecordRef, valid_record_refs};
 
-use crate::engine::{PAGE_ROWS, identity_chunk, page_request, valid_page_row};
+use crate::engine::{PAGE_ROWS, get_volume, identity_chunk, page_request, valid_page_row};
 use crate::replica::{Lookup, parse_uuid};
 
 /// Most requests that wait for a read, on the node.
@@ -204,9 +204,7 @@ impl<R> Lookups<R> {
         let life = self.turn.pop_front()?;
         let call = match self.volumes.get(&life) {
             Some(volume) if volume.paged => first_page(&life, volume),
-            _ => Call::GetVolume(pb::GetVolumeRequest {
-                id: life.name.clone(),
-            }),
+            _ => Call::GetVolume(get_volume(&life.name)),
         };
         self.in_flight = Some(Flight { life, first: 0 });
         Some(call)

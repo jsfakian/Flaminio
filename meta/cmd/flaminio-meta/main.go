@@ -4,7 +4,8 @@
 //	flaminio-meta [--server host:7400] nodes
 //	flaminio-meta [--server host:7400] register <node> <address> [label=value...]
 //	flaminio-meta [--server host:7400] heartbeat <node> [<data-bytes> <slots>]
-//	flaminio-meta [--server host:7400] create <volume> <size> [replicas] [min-isr] [chunk] [prefer-node] [failure-domain] [policy]
+//	flaminio-meta [--server host:7400] create <volume> <size> [replicas] [min-isr] [chunk] [prefer-node] [failure-domain] [policy] [qos]
+//	                  (qos: IOPS,BYTES_PER_SECOND,BURST_IOPS,BURST_BYTES, 0 for no limit; needs serve --qos)
 //	flaminio-meta [--server host:7400] get <volume>
 //	flaminio-meta [--server host:7400] expand <volume> <size>     (to at least size; needs serve --volume-expansion)
 //	flaminio-meta [--server host:7400] [--target-nonce HEX] attach <volume> <node> [unless-target|only-if-target]
@@ -33,7 +34,8 @@
 // and storeGeneration.
 //
 // serve --volume-expansion lets volumes grow. It is off by default: volumeExpansionUsage says when to
-// turn it on, and what cannot be rolled back then.
+// turn it on, and what cannot be rolled back then. serve --qos does the same for new volumes with
+// limits: see qosUsage.
 //
 // The server requires mutual TLS: --tls-cert/--tls-key are its certificate, --tls-ca verifies
 // callers, whose SPIFFE IDs must be in --trust-domain. --token-key signs capability tokens.
@@ -109,6 +111,9 @@ const volumeExpansionUsage = "let volumes grow. Turn it on only once every metad
 	"A data plane rollback after a growth is unsupported. Leave it off outside the lab until a pending initial copy can be placed again: " +
 	"until then one missing node of a new chunk stops the volume"
 
+const qosUsage = "allow new volumes with QoS limits; only once every metadata instance and data plane runs this version: " +
+	"an older one cannot serve them, so delete them before any rollback"
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", ":7400", "gRPC listen address")
@@ -126,13 +131,14 @@ func serve(args []string) error {
 	insecureMode := fs.Bool("insecure", false, "no TLS, no authentication, no tokens (so the data plane refuses its volumes): development only")
 	storeKind := fs.String("store", "etcd", "etcd, or memory (development and tests: nothing is kept; revisions start at the clock)")
 	volumeExpansion := fs.Bool("volume-expansion", false, volumeExpansionUsage)
+	qos := fs.Bool("qos", false, qosUsage)
 	_ = fs.Parse(args)
 
 	// Ends the watches of the certificates too, so its deferred stop runs last.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	opts := service.Options{TTL: *ttl, VolumeExpansion: *volumeExpansion}
+	opts := service.Options{TTL: *ttl, VolumeExpansion: *volumeExpansion, QoS: *qos}
 	var serverOpts []grpc.ServerOption
 	etcdCfg := clientv3.Config{
 		Endpoints:   strings.Split(*endpoints, ","),
@@ -279,6 +285,28 @@ func parseSize(s string) (uint64, error) {
 	return v * mult, nil
 }
 
+// parseQoS reads create's policy: iops,bytes_per_second,burst_iops,burst_bytes.
+func parseQoS(s string) (*metav1.QosPolicy, error) {
+	fields := strings.Split(s, ",")
+	if len(fields) != 4 {
+		return nil, fmt.Errorf("qos %q: want IOPS,BYTES_PER_SECOND,BURST_IOPS,BURST_BYTES", s)
+	}
+	var n [4]uint64
+	for i, f := range fields {
+		var err error
+		if n[i], err = strconv.ParseUint(f, 10, 64); err != nil {
+			return nil, fmt.Errorf("qos %q: %w", s, err)
+		}
+	}
+	return &metav1.QosPolicy{Iops: n[0], BytesPerSecond: n[1], BurstIops: n[2], BurstBytes: n[3]}, nil
+}
+
+// sameQoS compares policies by their numbers: one that is not set is all zeros.
+func sameQoS(a, b *metav1.QosPolicy) bool {
+	return a.GetIops() == b.GetIops() && a.GetBytesPerSecond() == b.GetBytesPerSecond() &&
+		a.GetBurstIops() == b.GetBurstIops() && a.GetBurstBytes() == b.GetBurstBytes()
+}
+
 func argOr(args []string, i int, def string) string {
 	if i < len(args) {
 		return args[i]
@@ -290,6 +318,9 @@ func argOr(args []string, i int, def string) string {
 const usage = `usage: flaminio-meta serve|nodes|register|heartbeat|create|get|expand|attach|unhold|maintain|delete|volumes|stores|move|drain|undrain|fail-node|admit-node|forget|rebuild-policy|rebuild-status|releases|capacity-init|tombstones|enroll-store [args]
   --target-nonce HEX attach <volume> <node> [only-if-target]: bind the new epoch to the healthy
   daemon's 64-lowercase-hex attach-challenge. JSON token and targetHandoff are standard base64.
+  create: the ninth argument, IOPS,BYTES_PER_SECOND,BURST_IOPS,BURST_BYTES, limits the volume's client
+  I/O for good: four decimal numbers, 0 for no limit, or for a burst of one second. Refused unless the
+  service runs with --qos.
   expand: grows the volume to at least <size>, a whole number of its chunks, and prints it; it never
   shrinks one. A client sees the new size at its next attach. An error may leave a part of the growth, and
   the volume whole at that size: run it again. Refused unless the service runs with --volume-expansion.
@@ -638,12 +669,26 @@ func client(args []string, stdout, stderr io.Writer) error {
 		if chunk, err = parseSize(argOr(args, 5, "256M")); err != nil {
 			break
 		}
-		out, err = c.CreateVolume(ctx, &metav1.CreateVolumeRequest{
+		var qos *metav1.QosPolicy
+		if len(args) > 9 {
+			if qos, err = parseQoS(args[9]); err != nil {
+				break
+			}
+		}
+		var r *metav1.CreateVolumeResponse
+		r, err = c.CreateVolume(ctx, &metav1.CreateVolumeRequest{
 			Id: args[1], SizeBytes: size, ChunkBytes: chunk, Replicas: uint32(rf), MinIsr: uint32(min),
 			PreferNode:          argOr(args, 6, ""),
 			FailureDomain:       argOr(args, 7, ""),
 			FailureDomainPolicy: argOr(args, 8, ""),
+			Qos:                 qos,
 		})
+		if err == nil && !sameQoS(r.GetVolume().GetQos(), qos) {
+			// Not a word that this call created it: an older instance answers a repeat alike.
+			unfinished = fmt.Errorf("volume %s exists with another QoS policy than asked for. If an older metadata instance created it just now: "+
+				"upgrade every instance, then delete it, but only if nothing uses it", args[1])
+		}
+		out = r
 	case "get":
 		if err = need(1); err == nil {
 			out, err = c.GetVolume(ctx, &metav1.GetVolumeRequest{Id: args[1]})

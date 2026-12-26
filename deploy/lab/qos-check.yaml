@@ -1,0 +1,89 @@
+# Workload of make qos-check (docs/issues/75): fio on a raw block claim of 1 GiB with limits, on one node. A template:
+# scripts/checks/qos-check.sh fills in the run's name, the node and fio's image. Every name is the run's own, and the
+# label finds what a run that was killed has left.
+#
+# The reads meet the limit of 200 requests/s first, the writes that of 1 MiB/s. 64 writes of 1 MiB wait for each other:
+# more than 30 s, after which the kernel times a request out unless the driver keeps it. Each job's fio JSON is
+# printed between "BEGIN <job>" and "END <job>"; DEVICE is the device's name and the kernel's number of its disk.
+#
+# The program comes from a VM, and the node runs other containers, so the pod keeps containerd's seccomp profile. That
+# refuses io_uring: each request in flight is a thread's own, in its own 16 MiB of the volume.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{RUN}}
+  labels:
+    flaminio.io/qos-check: {{RUN}}
+    # fio opens the device as root: the volume's device node is root's.
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{RUN}}
+  labels:
+    flaminio.io/qos-check: {{RUN}}
+provisioner: csi.flaminio.io
+parameters:
+  replicas: "2"
+  qosIops: "200"
+  qosBytesPerSecond: "1048576"
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: {{RUN}}
+spec:
+  accessModes: [ReadWriteOncePod]
+  volumeMode: Block
+  storageClassName: {{RUN}}
+  resources:
+    requests: {storage: 1Gi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fio
+  namespace: {{RUN}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: {{NODE}}}
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: fio
+      image: {{FIO_IMAGE}}
+      imagePullPolicy: Never
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          dev=/dev/flaminio
+          device() {
+            d=/sys/dev/block/$((0x$(stat -c %t $dev))):$((0x$(stat -c %T $dev)))
+            echo "DEVICE $(basename "$(readlink "$d")") $(cat "$d/diskseq")"
+          }
+          job() { # name rw bs requests-in-flight seconds
+            echo "BEGIN $1"
+            fio --name="$1" --filename="$dev" --rw="$2" --bs="$3" --numjobs="$4" --time_based --runtime="$5" \
+                --thread --group_reporting --size=16m --offset_increment=16m --ioengine=psync --direct=1 --invalidate=0 \
+                --output-format=json
+            echo "END $1"
+          }
+          device
+          job randread-4k-qd32 randread 4k 32 60
+          job write-1m-qd64 write 1m 64 90
+          device
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeDevices:
+        - {name: data, devicePath: /dev/flaminio}
+  volumes:
+    - name: data
+      persistentVolumeClaim: {claimName: data}

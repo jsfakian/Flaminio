@@ -135,6 +135,19 @@ pub enum MoveKind {
     Replacement = 2,
 }
 
+/// Limits on client I/O. A rate of 0 is unlimited; a burst of 0 is one second of its rate.
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct QosPolicy {
+    #[prost(uint64, tag = "1")]
+    pub iops: u64,
+    #[prost(uint64, tag = "2")]
+    pub bytes_per_second: u64,
+    #[prost(uint64, tag = "3")]
+    pub burst_iops: u64,
+    #[prost(uint64, tag = "4")]
+    pub burst_bytes: u64,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Volume {
     #[prost(string, tag = "1")]
@@ -173,6 +186,8 @@ pub struct Volume {
     pub first_epoch: u64,
     #[prost(bytes = "vec", tag = "26")]
     pub legacy_incarnation: Vec<u8>,
+    #[prost(message, optional, tag = "40")]
+    pub qos: Option<QosPolicy>,
 }
 
 // Keep enum fields as i32 on messages: unknown wire values must survive decoding for
@@ -232,6 +247,8 @@ pub struct CreateVolumeRequest {
     pub failure_domain_policy: String,
     #[prost(enumeration = "UseProfile", tag = "9")]
     pub use_profile: i32,
+    #[prost(message, optional, tag = "40")]
+    pub qos: Option<QosPolicy>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -320,6 +337,9 @@ pub struct InitializationCredentials {
 pub struct GetVolumeRequest {
     #[prost(string, tag = "1")]
     pub id: String,
+    /// The caller is a data plane that enforces `Volume.qos`.
+    #[prost(bool, tag = "40")]
+    pub enforces_qos: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

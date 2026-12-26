@@ -224,3 +224,164 @@ needs_incremental_review).
 - **Probe ids carry lab.sh's pid as well as the time** (R8-3): `<prefix>-<vm>-<unix time>-<pid>`,
   so two runs in the same second neither collide nor delete each other's probes; the shared
   rule says so for #70.
+
+## Settled before implementation (2026-12-26)
+
+The code moved since the design's last review (#13, #15, #17, #45, #46, #47, #70, #72, #76, #77, #79, #83, #90). These points win over the design
+where they differ. The code was read at 09d758e2, not run. Two choices are under "For the user" below; the units build their option A.
+
+**Metadata**
+
+1. **References by name.** The design's line numbers are old. `Service.CreateVolume` now goes through `requestedCreateSpec`, `createVolume` and
+   `createIdentityVolume` (create_identity.go), not through one transaction. It works only once the identity mode is ACTIVE.
+2. **The policy is part of `domain.CreateSpec`,** as `QoS` (JSON `create_spec.qos`, `omitzero`). The design had a separate `Header.QoS`, and said that
+   the policy joins #76's create identity once #76 lands. It has landed. Three things follow without more code:
+   - `CreateSpec.Equal` compares it on a repeated create and in `CheckCreateVolume`;
+   - the create root carries it (`Spec`), so whichever instance finishes an interrupted create stores the same policy;
+   - every later writer of a header keeps it (point 4).
+   `QoS` is a plain struct of four `uint64`, since `CreateSpec` is compared with `==`. `DecodeCreateSpec` lists its fields: it takes `qos`, with known
+   fields only, valid, and never all zero.
+3. **A volume without a `CreateSpec`** (from before #76) is unlimited. Its repeats compare four numbers (`ScalarEqual`). A request with a policy never
+   matches such a volume: `AlreadyExists`, in `resumeOrRefuse` and in `CheckCreateVolume`.
+4. **The header's writers.** Each one changes a header that it decoded, so none drops the policy: `tryAdmitIdentityCreate`, `finalizeIdentityCreate`;
+   `attachIdentity`, `AttachIdentityVolume`; `commitUsePlan` (use and initialization); `changeHold` (holds and maintenance); `growOnce` (#70, `SizeBytes`
+   only); `DeleteVolume`'s mark; `clearVolumeFenceHolds`; and, for legacy volumes only, the enrollment and `finalizeCreate`. `capacity-init` writes
+   ledgers, and ISR changes write no header. One test takes a limited volume through every writer that such a volume can reach.
+5. **The paths that create a volume.** `CreateVolume` is the only one, for CSI and `metactl`. `helpIdentityCreate` and create_recovery.go continue a
+   create from its root. No code of the service calls `domain.NewVolume`.
+6. **Volumes read by pages are never limited.** They are legacy volumes beyond `AdmitIdentity`, which every create and every growth must pass.
+   `ReadIdentityVolumePage` gets no field.
+7. **The tags stay as designed.** Taken now: `Volume` 1–10, 16–19, 22–26; `CreateVolumeRequest` 1–9; `GetVolumeRequest` 1. 40 is free in all three.
+   `volumePB` sets `Volume.qos` when the policy is limited, and leaves it unset otherwise.
+8. **The switch acts where a new create starts,** in `createIdentityVolume`, once `resumeOrRefuse` has found nothing. The design's `readHeader` before the
+   create goes. With the switch off:
+   - an existing volume answers as with it on: the same identity `OK`, with the volume (since #76; the design had `AlreadyExists`), another identity or a
+     tombstone `AlreadyExists`, one being deleted `Aborted`;
+   - a create that was admitted is finished;
+   - a new limited create is `FailedPrecondition`, and a store error stays `Unavailable`.
+9. **`GetVolume`'s check** stays as designed: after the read, for a caller whose component is `io`. The service's own reads, agents and administrators are not
+   checked. `CreateVolume` and `GetVolume` keep their rights in `Authorize`.
+10. **An older instance refuses a limited volume.** S5, the design and the ADR say that it serves the volume unlimited and erases its policy. That is no longer
+    true. Since #90 `DecodeIdentityHeader` and `DecodeCreateSpec` refuse a field that they do not know, so such an instance answers `DataLoss` for that volume,
+    and changes nothing in it. It can only delete it, as a damaged one: then the space of its copies stays charged until
+    `flaminio-meta capacity-init --all`. Its scans over all headers (drain, `capacity-init`, recovery) fail or stop there too. So:
+    - the requirements of S5 stay: the second rollout, no rollback, and limited volumes deleted before one;
+    - the texts change: a rollback makes limited volumes unusable, not unlimited. No text says "erases";
+    - an older instance still drops the policy of a **create**, because it does not see tag 40. The checks of points 23 and 24 stay.
+
+**Data plane**
+
+11. **One engine, several volumes** (#15). A node has one `Engine` with one `TargetRt` per volume, up to 16. The gate is `TargetRt.qos`: buckets and held queue are
+    per volume, and no volume waits for another's credit. `prepare_target` builds it, not `start_target`, and for `Kind::Client` only: a maintenance
+    target (#17) serves no client, and a policy must not stop a move. The read-only devices of #79 use their volume's target, so they share its buckets.
+12. **Locks.** The engine is behind one mutex, `Node.core` (runtime.rs), which the queue threads and the thread `flaminio-engine` take. This was so before #75, and
+    AGENTS.md's rule is not met today (ARCHITECTURE names it). QoS adds no lock and no metadata call to a request. An unlimited volume pays one `Option`
+    test per request, and the engine one test of an empty set per pump.
+13. **The timer.** The thread `flaminio-engine` (`Node::drive`) turns the engine now; queue 0 does not, and the queues have no gather timer. So
+    `runtime.rs` changes, not `ublk.rs`:
+    - `Engine::qos_due()` is the earliest instant at which a held request is covered. `Node::drive` waits no longer than that, as for `scrub_due`, and
+      `next_wakeup` counts it for `Engine::run`. `next_turn` does not: a release needs a flush, not a turn;
+    - `Engine::take_qos_timer()` answers once each time that instant becomes earlier. `Node::pump` then signals the `eventfd`, as for the gather timer;
+    - the turn every 10 ms stays the backstop.
+14. **Release.** `turn` and `flush` call `release_held` just before `flush_local`, not first: the released writes then join that commit. The answers reach other
+    devices' queues by their routes' `wake`.
+15. **Fast reads.** `try_fast_read` serves a read only when the local replica is the choice (#47), it is leased and no write overlaps. A read that another
+    member serves always goes through the queue. The charge:
+    - after the validation, `covers` or `None`; `take` once every piece is admitted;
+    - a fast read refused for any reason, "another member is the better choice" included, costs nothing there, and is charged once in the queue;
+    - one refused by `finish_fast_read` is charged again, as approved;
+    - a read that the target sends again to another member after a failure is not charged again: that is inside the target, behind the gate.
+16. **How held requests end.** More paths than the design named remove a target today. Each one empties the gate:
+    - `remove_target`: a detach (`NotAttached`), or a failed store (`StoreFailed`);
+    - the deposition branch of `drain_one`, a deleted volume included (`Deposed`);
+    - `invalidate_clock` (`ClockQuarantined`), which also clears `held` and the timer, or the engine's thread would spin;
+    - SIGTERM: `flaminio-io` has no handler and dies. Nobody answers held requests or those in flight, and the kernel ends both with the device.
+17. **Which calls declare `enforces_qos`.** The data plane reads a volume in four places, not two: the attach (`begin_attach`), the refresh (`drain_one`), the
+    maintenance (`drive_maintenance`) and the look-up of a replica's record (`Lookups::start`, #13). All four use one function, `get_volume`.
+18. **An older data plane** is refused all four. Its attach fails, after CSI's `PrepareVolumeUse` moved the target. It maintains no limited volume, and it
+    keeps copies that it could delete. Nothing is lost.
+19. **Growth (#70)** changes `SizeBytes` alone. The policy stays, and a target never reads it again: its buckets do not restart. The next attach
+    starts empty, as any attach does.
+20. **Slow nodes (#47).** A write's sample starts in `begin_write`, when the target sends it. A held write has no sample and looks neither late nor slow. A volume
+    with fewer than 32 writes in a window of 5 s is not judged, like an idle one: with `qosIops` below about 7 its slow replicas are not found.
+    Accepted, and in the docs.
+21. **The commit's gather window** counts the writes that were acknowledged, never held ones. A released write waits at most that window, as today.
+22. **The attach itself** may read the device: for a privileged ublk device the kernel looks for partitions. These reads wait for credit like any other. At 1 IOPS they take
+    seconds, against the 50 s of `ATTACH_LIMIT`. How many there are was not checked.
+
+**CSI and metactl**
+
+23. **`OK` no longer proves that this call created the volume:** a repeat with the same identity is `OK` too. If the controller deleted on every `OK` with
+    another policy, it could delete data. So it never deletes: it answers `AlreadyExists`. (Changed while it was built: the first version
+    deleted if the answer had no `target`. That is true only at the moment of the answer. `DeleteVolume` compares neither target nor first epoch, and an
+    attach between the two loses the volume: shown on the memory store. See "For the user", 3.)
+24. **On `AlreadyExists`** the controller no longer compares properties: `CheckCreateVolume` does, with the whole `CreateSpec`. An older instance ignores
+    `desired.qos` there, so the controller compares the answer's `qos` as well: `AlreadyExists`, and nothing is deleted.
+25. **`metactl create`** has 8 optional arguments; the policy is the ninth, as designed. On an answer without its policy it prints the volume, then
+    fails with the text in units.md: the design's advised to delete a volume that may be in use.
+
+**Lab**
+
+26. **#70 brought the flag mechanism,** with one variable. `make meta-flags` takes `VOLUME_EXPANSION=0|1` and `QOS=0|1`, at least one of them. One that
+    is not given keeps its flag as it is. `meta.sh flags` already keeps flags that it does not know, and refuses a binary that lacks one of them. The
+    message to undo names the flags that were given.
+27. **The check is a script of its own,** `scripts/checks/qos-check.sh`, in the form of csi-expand.sh, with fakes in `scripts/tools/qos-check-test.sh`. The lab's VMs
+    cannot attach a volume (#83), so it takes `CSI_TEST_NODES`, not `NODE=fl-a|fl-b`; fio runs on the first node. It detaches no `$VOL`: a
+    node serves several volumes now. The probes through each VM's metadata instance, and the design's pass criteria, stay. The volume is raw
+    block, so the two questions below do not touch it. `fio_image` (lab.sh) loads fio's image into the VMs only: the check needs it on
+    the physical nodes' containerd too.
+28. **Owed runs, none authorized:** `make meta-flags QOS=1` and `make qos-check`. Until then nobody has seen that the kernel re-arms the timeout of a held request.
+
+**The ADR** is 0026: 0025 is taken. [The proposal](adr-proposal.md) must change first:
+- an older instance refuses a limited volume (point 10);
+- the policy is part of the create identity (point 2);
+- the file references, and the notes on review rounds, go;
+- the answers to the two questions below.
+
+### For the user
+
+Both come from #79, which landed after the approval. Neither blocks the units.
+
+**1. A very low IOPS limit can spoil a new ext4 volume for good.** #79 formats a volume once. If `mkfs.ext4` is cut, the volume is never formatted again and
+needs manual recovery. Kubelet waits 2 minutes for the stage, then the plugin kills `mkfs`. S1 allows `qosIops: 1`, and S2 charges each request of `mkfs`. With the
+plugin's arguments, `mkfs.ext4` 1.46.5 on a sparse file wrote:
+
+| Size | Written | Requests of 512 KiB, at least |
+|---|---|---|
+| 1 GiB | 0.6 MiB | 11 |
+| 100 GiB | 5.1 MiB | 77 |
+| 591 GiB | 10.5 MiB | 326 |
+
+These are lower bounds: reads and rewrites come on top, and nothing was measured on a device. So 591 GiB cannot finish in time below 3 IOPS, and may not at
+somewhat more. The byte limit is no problem: its floor is 1 MiB/s. The volume holds no data yet; the way out is a new claim.
+- **A. Keep the rule,** and document it: for a filesystem, `qosIops` of 100 or more.
+- **B. No limit during the format.** The private attach that formats (`AttachmentAuthority::Initialization`) gets no gate. No pod sees that device. It is one
+  condition, but an exception to S2 and S3, and the mount that follows is still slow.
+- **C. A floor for `qosIops`** in S1. It would also hold for raw block volumes, which do not need it.
+
+Recommendation: A. It changes no approved rule, and B can still be added.
+
+**2. One limited volume can hold up the others on its node.** The CSI node plugin handles one request at a time (`Node.mu`), and holds that lock while it formats, mounts and
+unmounts. An unmount writes out what the page cache still holds: 1 GiB at 1 MiB/s takes 17 minutes. Until then no other volume on that node is
+staged, published or removed. A slow disk does the same today, but a limit makes it ordinary.
+- **A. Accept it,** and document it: low byte limits suit raw block volumes, or pods that sync before they stop.
+- **B. A lock per volume in the node plugin first.** It changes #79's ownership rules, which rest on that one lock.
+
+Recommendation: A now, with B as its own issue. The switch is off by default, and only an administrator sets limits.
+
+**3. The CSI controller does not delete a volume that lost its limits.** S5, as approved, says that it deletes one that it has just created and that an older
+instance made without its policy. It cannot know that it has just created it (point 23), and a wrong delete would lose data.
+- **A. Never delete.** The create fails, and says what to do. An empty volume without limits stays until an administrator deletes it. `metactl` does the same.
+- **B. A delete in the metadata service that compares first epoch and target.** It needs a new RPC, as an older instance would ignore a new field and delete.
+
+Recommendation: A. It needs mixed instances and the switch on too early, or a StorageClass with limits before the upgrade; the volume is empty.
+
+**Answers (2026-12-26),** taken under the user's standing instruction to go with the recommendations; the user has not reviewed their text. **1: A,** keep the rule,
+and document `qosIops` of 100 or more for a filesystem. **2: A,** accept the wait and document it; a lock per volume in the node plugin is a follow-up.
+**3: A,** never delete.
+
+**From the reviews (2026-12-26),** settled by the orchestrator:
+
+- **A read-only device stops only after the reads held for it** (E1-1): accepted and documented, like question 2. Letting such reads pass without credit would break S2's bound.
+- **`sameQoS` stays twice,** in the CSI controller and in `flaminio-meta`: it compares four numbers.
+- **The probes' names end in random hex,** not in lab.sh's process id: two runs cannot meet.

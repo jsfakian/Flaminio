@@ -18,6 +18,7 @@ pub mod engine;
 pub mod fixture;
 mod lookup;
 pub mod net;
+mod qos;
 pub mod replica;
 pub mod scrub;
 

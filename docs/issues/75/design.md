@@ -1,7 +1,7 @@
 # Issue #75: Per-volume QoS limits (first step) — design
 
-[Spec](spec.md). Settled choices: [decisions](decisions.md). Approved 2026-11-13; not
-implemented. The step: [intent](intent.md).
+[Spec](spec.md). Settled choices: [decisions](decisions.md), whose "Settled before implementation"
+wins over this text; [units](units.md). Approved 2026-11-13. Implemented 2026-12-26, off by default; the lab runs are owed. The step: [intent](intent.md).
 
 The facts it starts from:
 - **One volume per node, one engine.** The daemon serves one attached volume
@@ -182,9 +182,8 @@ message QosPolicy {
   volume of that id, `FailedPrecondition` `qos: limits are off on this metadata service`.
   GetVolume `FailedPrecondition` `volume <id> has a QoS policy and this data plane does not
   enforce it`. CSI `FailedPrecondition` `the metadata service did not store the QoS policy of
-  <id>; the volume was deleted: upgrade every instance first`. metactl, exit 1: `volume <id> was
-  created without its QoS policy (an older metadata instance): delete it and upgrade every
-  instance`. Attach `unusable QoS policy: <rule>`, on the control socket's `error` line.
+  <id>; the volume was deleted: upgrade every instance first`. metactl, exit 1: the text in
+  [units](units.md) (decisions, point 25). Attach `unusable QoS policy: <rule>`, on the control socket's `error` line.
 - **etcd.** The header's `qos` object, keys as the proto fields, absent when unlimited.
 - **StorageClass.** `qosIops`, `qosBytesPerSecond`, `qosBurstIops`, `qosBurstBytes`: decimal
   integers, default 0; errors keep `parameter %s=%q: %v`. PVC annotations are not read.

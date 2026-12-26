@@ -547,18 +547,24 @@ meta_build() {
 # How long an instance may take to answer after its restart by `meta flags`, in s.
 : "${META_WAIT:=60}"
 
-# meta flags [VM selector]: VOLUME_EXPANSION=0|1 on each metadata instance, one at a time. It stops at the first that
-# does not answer after its restart. An answer shows no flag: a check does what the flag allows, through each instance.
+# meta flags [VM selector]: VOLUME_EXPANSION=0|1, QOS=0|1 or both on each metadata instance, one at a time; a flag that
+# is not given stays as it is. It stops at the first that does not answer after its restart. An answer shows no flag: a
+# check does what the flag allows, through each instance.
 meta_flags() {
-    local vm vms
-    [[ ${VOLUME_EXPANSION:-} =~ ^[01]$ ]] || die "usage: make meta-flags VOLUME_EXPANSION=0|1 [VM=a|b|w]"
+    local vm vms name given="" undo=""
+    for name in VOLUME_EXPANSION QOS; do
+        [[ -n ${!name:-} ]] || continue
+        [[ ${!name} =~ ^[01]$ ]] || die "$name must be 0 or 1: make meta-flags [VOLUME_EXPANSION=0|1] [QOS=0|1] [VM=a|b|w]"
+        given+="$name=${!name} " undo+="$name=0 "
+    done
+    [[ -n $given ]] || die "no flag given: make meta-flags [VOLUME_EXPANSION=0|1] [QOS=0|1] [VM=a|b|w]"
     [[ $META_WAIT =~ ^[1-9][0-9]{0,3}$ ]] || die "META_WAIT must be 1 to 9999 seconds"
     vms=$(vms_of "${1:-cluster}") || return
     for vm in $vms; do
-        ENV_VARS="VOLUME_EXPANSION=$VOLUME_EXPANSION" run_on_vm "$vm" "$SCRIPTS/guest/meta.sh" flags ||
+        ENV_VARS="$given" run_on_vm "$vm" "$SCRIPTS/guest/meta.sh" flags ||
             die "$vm: setting its flags failed (above). No VM after it was touched"
         (wait_for "the metadata service on $vm" "$META_WAIT" metactl "$VM_A" "$vm" nodes) ||
-            die "the metadata service on $vm does not answer. No VM after it was touched. Its log: scripts/lab.sh exec $vm sudo journalctl -n 30 -u flaminio-meta. To undo: make meta-flags VOLUME_EXPANSION=0 VM=$vm"
+            die "the metadata service on $vm does not answer. No VM after it was touched. Its log: scripts/lab.sh exec $vm sudo journalctl -n 30 -u flaminio-meta. To undo: make meta-flags ${undo}VM=$vm"
     done
 }
 

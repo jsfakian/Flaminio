@@ -666,7 +666,12 @@ mod tests {
     #[test]
     fn volumes_take_turns_and_each_keeps_its_order() {
         let queue = ClassQueue::new(CONTROL_QUEUE);
-        let refresh = |id: &str| Call::GetVolume(pb::GetVolumeRequest { id: id.into() });
+        let refresh = |id: &str| {
+            Call::GetVolume(pb::GetVolumeRequest {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
         for id in 0..CONTROL_QUEUE as u64 - 2 {
             assert!(queue.try_push((id, refresh("busy"))));
         }

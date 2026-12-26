@@ -441,6 +441,17 @@ message InitializationState {
   UseProfile effective_profile = 6;
 }
 
+// Per-volume limits on client I/O (docs/issues/75). Reads and writes share them.
+message QosPolicy {
+  // READ and WRITE requests per second; 0: unlimited.
+  uint64 iops = 1;
+  // 0: unlimited.
+  uint64 bytes_per_second = 2;
+  // A burst of 0 on a limited dimension is one second of its rate.
+  uint64 burst_iops = 3;
+  uint64 burst_bytes = 4;
+}
+
 message Volume {
   string id = 1;
   uint64 size_bytes = 2;
@@ -469,6 +480,8 @@ message Volume {
   uint64 first_epoch = 25;
   // Empty, or the exact 16-byte legacy incarnation.
   bytes legacy_incarnation = 26;
+  // Fixed at creation. Unset: unlimited.
+  QosPolicy qos = 40;
 }
 
 message CreateVolumeRequest {
@@ -489,6 +502,8 @@ message CreateVolumeRequest {
   string failure_domain_policy = 8;
   // Only genuinely new explicit filesystem creation grants first initialization.
   UseProfile use_profile = 9;
+  // Unset or all zeros: unlimited.
+  QosPolicy qos = 40;
 }
 
 message CreateVolumeResponse {
@@ -509,6 +524,8 @@ message CheckCreateVolumeResponse {
 
 message GetVolumeRequest {
   string id = 1;
+  // The caller is a data plane that enforces qos.
+  bool enforces_qos = 40;
 }
 
 message GetVolumeResponse {
