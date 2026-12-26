@@ -242,6 +242,15 @@ func (m *Meta) AttachIdentityVolume(ctx context.Context, r *metav1.AttachIdentit
 	})
 }
 
+// ExpandVolume grows a volume to at least size. An instance that takes over a call cut short goes
+// on from the steps already committed.
+func (m *Meta) ExpandVolume(ctx context.Context, id string, size uint64) (*metav1.Volume, error) {
+	r, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.ExpandVolumeResponse, error) {
+		return c.ExpandVolume(ctx, &metav1.ExpandVolumeRequest{Id: id, SizeBytes: size})
+	})
+	return r.GetVolume(), err
+}
+
 func (m *Meta) DeleteVolume(ctx context.Context, id string) error {
 	_, err := metaCall(ctx, m, func(ctx context.Context, c metav1.MetadataServiceClient) (*metav1.DeleteVolumeResponse, error) {
 		return c.DeleteVolume(ctx, &metav1.DeleteVolumeRequest{Id: id})

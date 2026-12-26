@@ -660,6 +660,26 @@ shared = {c["name"]: [m for m in c.get("volumeMounts", []) if m["name"] == "sock
 (ok if c.get("args", [None])[0] == "--endpoint=unix:///csi/csi.sock" and all("--csi-address=/csi/csi.sock" in x.get("args", []) for x in pod["containers"][1:]) else fail)(
     "the plugin serves, and the sidecars reach, /csi/csi.sock")
 
+# docs/issues/70 S9: the resizer runs as the attacher does, and the controller's role lets it do
+# its work and no more on what only it uses.
+cpod = find(drv, "Deployment", "flaminio-csi-controller", "flaminio-system")["spec"]["template"]["spec"]
+side = {x["name"]: x for x in cpod["containers"]}
+rz, at = side.get("csi-resizer", {}), side["csi-attacher"]
+(ok if rz.get("image") == "registry.k8s.io/sig-storage/csi-resizer:v2.3.1" else fail)(f"the controller has the pinned resizer: {rz.get('image')!r}")
+(ok if {k: v for k, v in rz.items() if k not in ("name", "image")} == {k: v for k, v in at.items() if k not in ("name", "image")} else fail)(
+    "the resizer has the attacher's arguments, security context and mounts, and nothing else")
+granted = {}
+for rule in find(rbac, "ClusterRole", "flaminio-csi-controller")["rules"]:
+    for g in rule["apiGroups"]:
+        for res in rule["resources"]:
+            granted.setdefault((g, res), set()).update(rule["verbs"])
+read = {"get", "list", "watch"}
+for key, verbs in {("", "persistentvolumeclaims/status"): {"patch"}, ("", "pods"): read, ("storage.k8s.io", "volumeattributesclasses"): read}.items():
+    (ok if granted.get(key) == verbs else fail)(f"the resizer's {key[1]}: {sorted(granted.get(key, []))}, want exactly {sorted(verbs)}")
+for key, verbs in {("", "persistentvolumes"): read | {"patch"}, ("", "persistentvolumeclaims"): read, ("", "events"): {"list", "watch", "create", "update", "patch"}}.items():
+    (ok if verbs <= granted.get(key, set()) else fail)(f"the resizer's {key[1]}: {sorted(granted.get(key, []))}, want at least {sorted(verbs)}")
+(ok if find(drv, "StorageClass", "flaminio").get("allowVolumeExpansion") is True else fail)("the StorageClass allows expansion")
+
 def check(name, admission, driver, live, want_rc, want="", stream=False):
     for f, docs in (("admission.json", admission), ("driver.json", driver), ("live.json", live)):
         with open(os.path.join(work, f), "w") as out:

@@ -83,6 +83,12 @@ spec:
           args: [--csi-address=/csi/csi.sock, --leader-election, --leader-election-namespace=flaminio-system, --timeout=60s]
           securityContext: *restricted
           volumeMounts: [{name: socket-dir, mountPath: /csi}]
+        - name: csi-resizer
+          # A growth cut by the timeout is retried, and goes on from the size that is committed.
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.3.1
+          args: [--csi-address=/csi/csi.sock, --leader-election, --leader-election-namespace=flaminio-system, --timeout=60s]
+          securityContext: *restricted
+          volumeMounts: [{name: socket-dir, mountPath: /csi}]
         - name: liveness-probe
           image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
           args: [--csi-address=/csi/csi.sock]
@@ -271,4 +277,5 @@ parameters:
   failureDomainPolicy: bestEffort
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
-allowVolumeExpansion: false
+# Offline only. Refused while the metadata service runs without --volume-expansion.
+allowVolumeExpansion: true
