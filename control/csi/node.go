@@ -24,10 +24,10 @@ type Node struct {
 	// Keep one node operation at a time; the daemon serializes attachment setup too.
 	mu sync.Mutex
 
-	// lifecycle is the ownership-checking stage/publish/unpublish/unstage lifecycle of
+	// lifecycle is the ownership-checking stage/publish/expand/unpublish/unstage lifecycle of
 	// docs/issues/79 (S1–S8), with its qualified session and open state store. NewNode,
 	// the only production constructor, always sets it; there is no other lifecycle, and a
-	// Node without one refuses all four RPCs (79-U6a-R1-1, 79-U7b-1).
+	// Node without one refuses all five volume RPCs (79-U6a-R1-1, 79-U7b-1).
 	lifecycle *nodeLifecycle
 }
 
@@ -113,6 +113,7 @@ func (n *Node) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequ
 	for _, t := range []csi.NodeServiceCapability_RPC_Type{
 		csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
 		csi.NodeServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
+		csi.NodeServiceCapability_RPC_EXPAND_VOLUME,
 	} {
 		caps = append(caps, &csi.NodeServiceCapability{Type: &csi.NodeServiceCapability_Rpc{
 			Rpc: &csi.NodeServiceCapability_RPC{Type: t},
@@ -147,4 +148,11 @@ func (n *Node) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVo
 		return nil, errNoLifecycle
 	}
 	return n.unpublishOwned(ctx, req)
+}
+
+func (n *Node) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
+	if n.lifecycle == nil {
+		return nil, errNoLifecycle
+	}
+	return n.expandOwned(ctx, req)
 }

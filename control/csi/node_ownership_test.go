@@ -269,6 +269,14 @@ func (o *seamOps) formatHeldExt4(ctx context.Context, s *qualifiedSession, pin *
 	return o.p.do("ops.format", func() error { return o.lifecycleOps.formatHeldExt4(ctx, s, pin, expected) })
 }
 
+func (o *seamOps) heldDeviceSize(pin *devicePin, expected DeviceIdentity) (uint64, error) {
+	return seamCall(o.p, "ops.size", func() (uint64, error) { return o.lifecycleOps.heldDeviceSize(pin, expected) })
+}
+
+func (o *seamOps) growHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error {
+	return o.p.do("ops.grow", func() error { return o.lifecycleOps.growHeldExt4(ctx, s, pin, expected) })
+}
+
 func (o *seamOps) mountStage(ctx context.Context, s *qualifiedSession, stage *pinnedPath, pin *devicePin, expected DeviceIdentity, c ownerCapability, readonly bool) (mountEvidence, error) {
 	o.readonly = append(o.readonly, readonly)
 	return seamCall(o.p, "ops.mount", func() (mountEvidence, error) {
@@ -366,7 +374,7 @@ func (s *seamHarness) mutations(mark int) []string {
 		switch {
 		case strings.HasPrefix(name, "state."), name == "meta.attach", name == "meta.reserve", name == "meta.start",
 			name == "meta.finish", name == "dp.attach", name == "dp.attach-init", name == "dp.detach", name == "dp.attach-ro", name == "dp.detach-ro",
-			name == "ops.format", name == "ops.mount", name == "ops.bind", name == "ops.unmount", name == "ops.pin":
+			name == "ops.format", name == "ops.grow", name == "ops.mount", name == "ops.bind", name == "ops.unmount", name == "ops.pin":
 			out = append(out, e)
 		}
 	}

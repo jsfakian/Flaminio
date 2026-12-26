@@ -73,8 +73,10 @@ const (
 	toolBlkid    = "/usr/sbin/blkid"
 	toolMkfsExt4 = "/usr/sbin/mkfs.ext4"
 	toolMount    = "/usr/bin/mount"
+	toolResize   = "/usr/sbin/resize2fs"
 
 	maxToolOutput   = 64 << 10
+	maxResizeReport = 4 << 10
 	toolWaitDelay   = 5 * time.Second
 	probeZeroWindow = 1 << 20
 
@@ -105,6 +107,11 @@ func blkidArgs() []string { return []string{"-p", "-o", "export", "--", heldFD(0
 func mkfsArgs() []string {
 	return []string{"-q", "-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard", "--", heldFD(0)}
 }
+
+// resizeArgs: no size, so the filesystem grows to its device. The operand must be fd 3's
+// name: every ext4 stage was mounted from it, so each has it as its source in /proc/mounts,
+// where resize2fs looks for the operand's mount and then checks the mount's device.
+func resizeArgs() []string { return []string{"--", heldFD(0)} }
 
 // mountArgs: no canonicalization, helpers or mtab; explicit type; the device and
 // the pinned leaf are inherited descriptors 3 and 4.
@@ -144,7 +151,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 type hostToolRunner struct{}
 
 func (hostToolRunner) run(ctx context.Context, tool string, args []string, files []*os.File) (toolResult, error) {
-	if tool != toolBlkid && tool != toolMkfsExt4 && tool != toolMount {
+	if tool != toolBlkid && tool != toolMkfsExt4 && tool != toolMount && tool != toolResize {
 		return toolResult{}, fmt.Errorf("tool %q is not a fixed CSI tool", tool)
 	}
 	var stdout, stderr boundedOutput
@@ -418,6 +425,21 @@ func verifyHeldDevice(pin *devicePin, expected DeviceIdentity) error {
 		return errors.New("held device differs from the verified lifetime")
 	}
 	return nil
+}
+
+// heldDeviceSize is the size of the held device, read on the pin's own descriptor.
+func (HostMounter) heldDeviceSize(pin *devicePin, expected DeviceIdentity) (uint64, error) {
+	if err := verifyHeldDevice(pin, expected); err != nil {
+		return 0, err
+	}
+	state, err := pin.blockState()
+	if err != nil {
+		return 0, err
+	}
+	if state.size == 0 {
+		return 0, errors.New("held device has no size")
+	}
+	return state.size, nil
 }
 
 // checkPinnedPath requires a pinned path whose exact qualified mapping is this

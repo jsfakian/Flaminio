@@ -1,8 +1,10 @@
 package csi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -284,6 +286,102 @@ func TestHostToolsUseInheritedDescriptorOperands(t *testing.T) {
 	cancel()
 	if _, err := (hostToolRunner{}).run(ctx, toolBlkid, blkidArgs(), nil); err == nil {
 		t.Fatal("cancelled run reported a result")
+	}
+}
+
+func TestGrowHeldExt4RunsResize2fsOnTheVerifiedDevice(t *testing.T) {
+	version := []byte("resize2fs 1.47.2 (1-Jan-2025)\n")
+	for _, c := range []struct {
+		name   string
+		result toolResult
+		runErr error
+		before func(*fixtureDeviceFS)
+		during func(*fixtureDeviceFS)
+		calls  int
+		want   string // in the error; empty is success
+	}{
+		{name: "success", result: toolResult{stderr: version}, calls: 1},
+		{name: "exit", result: toolResult{exit: 1, stdout: []byte("progress"), stderr: append(slices.Clone(version), "No space"...)}, calls: 1, want: "No space"},
+		{name: "deadline", runErr: context.DeadlineExceeded, calls: 1, want: context.DeadlineExceeded.Error()},
+		{name: "another device before", before: func(fs *fixtureDeviceFS) { fs.seq++ }, want: "verified lifetime"},
+		{name: "another device after", during: func(fs *fixtureDeviceFS) { fs.seq++ }, calls: 1, want: "verified lifetime"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pin, fs, path, expected := heldFixture(t, nil, 4<<20)
+			if c.before != nil {
+				c.before(fs)
+			}
+			tools := &fakeTools{t: t, step: func(_ int, call toolCall) (toolResult, error) {
+				if call.tool != toolResize || !slices.Equal(call.args, resizeArgs()) || len(call.files) != 1 || !sameInode(t, call.files[0], path) {
+					t.Errorf("resize2fs call %+v", call)
+				}
+				if c.during != nil {
+					c.during(fs)
+				}
+				return c.result, c.runErr
+			}}
+			err := (HostMounter{native: &nativeOps{tools: tools}}).growHeldExt4(context.Background(), fixturePathSession("/k"), pin, expected)
+			if (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) || c.runErr != nil && !errors.Is(err, c.runErr) {
+				t.Fatalf("got %v, want %q", err, c.want)
+			}
+			if len(tools.calls) != c.calls {
+				t.Fatalf("%d tool runs, want %d", len(tools.calls), c.calls)
+			}
+		})
+	}
+	// The report keeps the end of the output, where the reason is, and no more than its bound.
+	pin, _, _, expected := heldFixture(t, nil, 4<<20)
+	tools := &fakeTools{t: t, step: func(int, toolCall) (toolResult, error) {
+		return toolResult{exit: 1, stdout: bytes.Repeat([]byte("o"), 10<<10), stderr: append(bytes.Repeat([]byte("e"), 100), "reason"...)}, nil
+	}}
+	err := (HostMounter{native: &nativeOps{tools: tools}}).growHeldExt4(context.Background(), fixturePathSession("/k"), pin, expected)
+	if err == nil || !strings.Contains(err.Error(), "ereason") || len(err.Error()) < maxResizeReport || len(err.Error()) > maxResizeReport+64 {
+		t.Fatalf("report of %d bytes", len(fmt.Sprint(err)))
+	}
+}
+
+// The workstation's resize2fs on an owned regular file inherited as fd 3: the operand's
+// shape and that no size means the whole device. TestRootGrowsMountedExt4OnLoops grows online.
+func TestHostResize2fsGrowsTheInheritedFile(t *testing.T) {
+	for _, tool := range []string{toolMkfsExt4, toolResize} {
+		if _, err := os.Stat(tool); err != nil {
+			t.Skipf("%s not installed: %v", tool, err)
+		}
+	}
+	ctx, s := context.Background(), fixturePathSession("/k")
+	pin, _, path, expected := heldFixture(t, nil, 16<<20)
+	h := HostMounter{native: &nativeOps{deviceSize: fileSize}}
+	if err := h.formatHeldExt4(ctx, s, pin, expected); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 32<<20); err != nil {
+		t.Fatal(err)
+	}
+	size := func() uint64 {
+		t.Helper()
+		sb := make([]byte, 1024)
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.ReadAt(sb, 1024); err != nil {
+			t.Fatal(err)
+		}
+		return uint64(binary.LittleEndian.Uint32(sb[4:])) << (10 + binary.LittleEndian.Uint32(sb[24:]))
+	}
+	if got := size(); got != 16<<20 {
+		t.Fatalf("filesystem of %d bytes before", got)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := h.growHeldExt4(cancelled, s, pin, expected); !errors.Is(err, context.Canceled) || size() != 16<<20 {
+		t.Fatalf("cancelled growth: %v, %d bytes", err, size())
+	}
+	for range 2 { // the second finds nothing to grow
+		if err := h.growHeldExt4(ctx, s, pin, expected); err != nil || size() != 32<<20 {
+			t.Fatalf("growth: %v, %d bytes", err, size())
+		}
 	}
 }
 
@@ -1337,6 +1435,136 @@ func TestRootNativeMountRefusalsAndInjectedFailuresOnLoops(t *testing.T) {
 }
 
 // writeAt sets bytes of the held fixture through its path (the same inode).
+// Two mounted ext4 stages whose devices both grew, for `make csi-mount-test`: both have
+// /proc/self/fd/3 as their source in /proc/mounts, and only the one whose device resize2fs
+// gets may grow (docs/issues/70, S7). Needs FLAMINIO_CSI_ROOT_LOOP_TEST=1 and
+// FLAMINIO_CSI_PATH_ROOT_TEST=1.
+func TestRootGrowsMountedExt4OnLoops(t *testing.T) {
+	if os.Getenv("FLAMINIO_CSI_ROOT_LOOP_TEST") != "1" {
+		t.Skip("set FLAMINIO_CSI_ROOT_LOOP_TEST=1 and FLAMINIO_CSI_PATH_ROOT_TEST=1 on an authorized scratch host")
+	}
+	const before, after = 32 << 20, 64 << 20
+	dir, root, state := rootPathFixture(t)
+	s := rootPathSession(t, root, state)
+	ctx, h, rw := context.Background(), HostMounter{}, fsCapability("nodev", "nosuid")
+	type stage struct {
+		volume, path string
+		pin          *devicePin
+		expected     DeviceIdentity
+		ev           mountEvidence
+		data         []byte
+	}
+	// The other stage is mounted first, so a lookup by name alone would find it.
+	other, grown := &stage{volume: "other"}, &stage{volume: "grown"}
+	stages := []*stage{other, grown}
+	loops := map[string]rootLoopDevice{}
+	for _, st := range stages {
+		st.path = filepath.Join(root, "plugins/kubernetes.io/csi", DriverName, fmt.Sprintf("%x", sha256.Sum256([]byte(st.volume))), "globalmount")
+		s.profile.mappings[st.path] = volumePathMapping{volume: st.volume, kind: volumeStagePath}
+		loops[st.volume] = rootWritableLoop(t, dir, st.volume, before)
+	}
+	t.Cleanup(func() {
+		// Registered last, so it runs before loop detach and scratch removal: a
+		// failed test must not leave its own mounts. Normal unmount only.
+		for _, st := range stages {
+			for i := 0; i < 4 && unix.Unmount(st.path, unix.UMOUNT_NOFOLLOW) == nil; i++ {
+				t.Logf("cleanup unmounted own %s", st.path)
+			}
+		}
+	})
+	mount := func(st *stage) {
+		t.Helper()
+		p, err := s.pinVolumePath(st.path, st.volume, volumeStagePath, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.ev, err = h.mountStage(ctx, s, p, st.pin, st.expected, rw, false)
+		if err = errors.Join(err, p.Close()); err != nil {
+			t.Fatalf("stage %s: %v", st.volume, err)
+		}
+	}
+	unmount := func(st *stage) {
+		t.Helper()
+		p, err := s.pinVolumePath(st.path, st.volume, volumeStagePath, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(h.unmountOwned(s, p, st.volume, volumeStagePath, st.ev), p.Close()); err != nil {
+			t.Fatalf("unstage %s: %v", st.volume, err)
+		}
+	}
+	blocks := func(st *stage) uint64 {
+		t.Helper()
+		var fs unix.Statfs_t
+		if err := unix.Statfs(st.path, &fs); err != nil {
+			t.Fatal(err)
+		}
+		return fs.Blocks * uint64(fs.Bsize)
+	}
+	intact := func(st *stage) {
+		t.Helper()
+		if got, err := os.ReadFile(filepath.Join(st.path, "data")); err != nil || !bytes.Equal(got, st.data) {
+			t.Fatalf("%s: data changed: %d bytes, %v", st.volume, len(got), err)
+		}
+	}
+	for i, st := range stages {
+		loop := loops[st.volume]
+		st.pin, st.expected = rootHeldLoop(t, loop, st.volume)
+		if err := h.formatHeldExt4(ctx, s, st.pin, st.expected); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(loop.backing, after); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("losetup", "--set-capacity", loop.path).CombinedOutput(); err != nil {
+			t.Fatalf("grow own %s: %s: %v", loop.path, out, err)
+		}
+		if size, err := h.heldDeviceSize(st.pin, st.expected); err != nil || size != after {
+			t.Fatalf("%s: device of %d bytes, %v", st.volume, size, err)
+		}
+		mount(st)
+		st.data = bytes.Repeat([]byte{byte(i + 1), 0xa5, byte(i), 0x5a}, 1<<20)
+		if err := os.WriteFile(filepath.Join(st.path, "data"), st.data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grownBefore, otherBefore := blocks(grown), blocks(other)
+	if grownBefore > before || otherBefore > before {
+		t.Fatalf("filesystems of %d and %d bytes before the growth", grownBefore, otherBefore)
+	}
+	for range 2 { // the second finds nothing to grow
+		if err := h.growHeldExt4(ctx, s, grown.pin, grown.expected); err != nil {
+			t.Fatal(err)
+		}
+		if got := blocks(grown); got <= before || got > after {
+			t.Fatalf("grown filesystem has %d bytes, had %d", got, grownBefore)
+		}
+		if got := blocks(other); got != otherBefore {
+			t.Fatalf("the other filesystem changed from %d to %d bytes", otherBefore, got)
+		}
+	}
+	// More than fitted before.
+	if err := os.WriteFile(filepath.Join(grown.path, "more"), make([]byte, before), 0o600); err != nil {
+		t.Fatalf("the added space is not usable: %v", err)
+	}
+	for _, st := range stages {
+		intact(st)
+		// Later RPCs compare the stage's mount with its record, options included.
+		insp, err := h.Inspect(s.bootstrap, st.path)
+		if err != nil || len(insp.Matches) != 1 || !sameMountEntry(insp.Matches[0], st.ev.Entry) ||
+			!slices.Equal(insp.Matches[0].Options, st.ev.Entry.Options) || !slices.Equal(insp.Matches[0].SuperOptions, st.ev.Entry.SuperOptions) {
+			t.Fatalf("%s: mount changed: %+v, was %+v, %v", st.volume, insp.Matches, st.ev.Entry, err)
+		}
+		unmount(st)
+		if out, err := exec.Command("e2fsck", "-f", "-n", loops[st.volume].path).CombinedOutput(); err != nil {
+			t.Fatalf("e2fsck of %s: %s: %v", st.volume, out, err)
+		}
+		mount(st)
+		intact(st)
+		unmount(st)
+	}
+}
+
 func writeAt(t *testing.T, path string, off int64, b []byte) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_WRONLY, 0)
@@ -1853,6 +2081,9 @@ func TestEveryNativePrimitiveRefusesAnUnqualifiedSession(t *testing.T) {
 		},
 		"format": func(e env, s *qualifiedSession) error {
 			return e.h.formatHeldExt4(context.Background(), s, e.pin, e.expected)
+		},
+		"grow": func(e env, s *qualifiedSession) error {
+			return e.h.growHeldExt4(context.Background(), s, e.pin, e.expected)
 		},
 		"stage": func(e env, s *qualifiedSession) error {
 			_, err := e.h.mountStage(context.Background(), s, e.stage, e.pin, e.expected, fs, false)

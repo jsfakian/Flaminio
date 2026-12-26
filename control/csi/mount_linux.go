@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"unsafe"
 
@@ -211,6 +212,34 @@ func (h HostMounter) formatHeldExt4(ctx context.Context, s *qualifiedSession, pi
 		return fmt.Errorf("%w: probe after format found %s", errFormatUnverified, class)
 	}
 	return nil
+}
+
+// growHeldExt4 grows the mounted ext4 filesystem of the held device to the device's size
+// with resize2fs, whose only inherited descriptor is the device. The kernel journals an
+// online growth, so a retry after any failure is safe. An exit status of 0 is success
+// whatever stderr holds: resize2fs always writes its version there.
+func (h HostMounter) growHeldExt4(ctx context.Context, s *qualifiedSession, pin *devicePin, expected DeviceIdentity) error {
+	if err := s.qualified(); err != nil {
+		return err
+	}
+	if err := verifyHeldDevice(pin, expected); err != nil {
+		return err
+	}
+	dup, err := pin.duplicateFile()
+	if err != nil {
+		return err
+	}
+	defer dup.Close()
+	res, err := h.ops().tools.run(ctx, toolResize, resizeArgs(), []*os.File{dup})
+	if err != nil {
+		return err
+	}
+	if res.exit != 0 {
+		// The reason comes last, after the version and the progress.
+		out := slices.Concat(res.stdout, res.stderr)
+		return fmt.Errorf("resize2fs exit %d: %q", res.exit, out[max(0, len(out)-maxResizeReport):])
+	}
+	return verifyHeldDevice(pin, expected)
 }
 
 // unmountedLeaf (b.mu held) re-checks a pinned leaf before a new mount on it: the
