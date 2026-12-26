@@ -117,7 +117,7 @@ cat >"$t/world.sh" <<'WORLD'
 : "${CASE:?}"
 judge() { # NODE TEXT [EPOCH]
     local figures="samples 400, behind 399, late 4800000 us" medians=", median (estimate) 114687 us, others 895 us"
-    [[ $2 != *lapse* ]] || medians="" figures="samples 0, behind 0, late 0 us"
+    [[ $2 != *lapse* ]] || medians=", median (estimate) - us, others - us" figures="samples 0, behind 0, late 0 us"
     echo "flaminio-node: $(<"$CASE/volume"): latency of $1 at epoch ${3:-7}: $2: $figures$medians" >>"$CASE/fl-c/log"
 }
 # Its first line in `value`. Without a process, as all that each second does.
