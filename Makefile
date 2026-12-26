@@ -59,7 +59,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test test-fixture crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test test-fixture crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop history-lies csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -100,6 +100,9 @@ initialization-interop: ## Signed initialization tickets: real Go issuer against
 	trap 'rm -f -- "$$initialization_vectors_file"' EXIT; \
 	FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(GO) test ./pkg/captoken -run '^TestInitializationInteropVectors$$' -count=1; \
 	cd $(DATAPLANE) && FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(CARGO) test -p flaminio-net --test initialization go_issued_initialization_credentials -- --exact --ignored
+
+history-lies: ## The check of a chaos run's block histories names each lie of a lying device (#49)
+	CARGO=$(CARGO) scripts/dev/history-lies.sh
 
 csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops, readonly raw block on a local flaminio-io's read-only ublk devices (#79); not in test/CI, never on lab VMs
 	bash scripts/dev/csi-mount-test.sh
@@ -188,7 +191,7 @@ contracts: ## Generated code, shared vectors, fuzz lockfile and Rust/Go interop
 	git diff --exit-code -- api/gen meta/testdata
 	cd $(DATAPLANE)/fuzz && $(CARGO) metadata --locked --format-version 1 >/dev/null
 	$(GO) test ./meta/service -count=1 -run '^TestReplicaIdentityV4Fixture$$'
-	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop
+	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop history-lies
 
 miri: ## Miri (nightly) on the data plane's unsafe code that runs without system calls
 	cd $(DATAPLANE) && MIRIFLAGS=-Zmiri-strict-provenance $(CARGO) +$(NIGHTLY) miri test -p flaminio-uring --lib aligned::tests::
