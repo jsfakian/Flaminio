@@ -452,3 +452,6 @@ two texts themselves, and is told of both.
     resizer would take it for "in use" (point 27) and not ask again while a pod uses the claim, even once the nodes are back. The flag, the identity mode,
     a missing first epoch and a missing gate stay `FailedPrecondition`. Creations answer as before.
 36. **Point 9 holds in the CSI controller too** (G1-2): a repeated `CreateVolume` whose volume has grown above the request's limit is `AlreadyExists`.
+37. **Points 15 to 17 have no simulator check** (D1-5), and stay in `flaminio-node`. They only refuse: a replica that takes no part is an unreachable
+    one, which the simulator has. What safety needs of them, that nothing is created or fenced without its grant and that a new copy waits for all
+    initial ones, is in `flaminio-repl` and checked there. The tests of `flaminio-node` hold the rest, each shown by a mutation.
