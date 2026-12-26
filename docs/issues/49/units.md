@@ -174,6 +174,14 @@ still being collected needs another name, and a run whose `seal` fails is undeci
   If it ends with a call still in the device, the history stays locked until that call ends: `end` refuses until then. `end` also refuses a second End.
 - **A `Device`** gets memory aligned to 4096 bytes: one that wraps another passes that buffer on.
 
+- **`inject` does not wait:** the run sleeps `${hold[$fault]}` seconds between `inject` and `heal`. `heal_all` makes one pass: its caller repeats it 15 s later if something is left.
+  `ledger_new`, `heal_all`, `seed_set` and `next_fault` set variables, so they are never called in a `$(…)`.
+- **An exit status alone confirms nothing:** with a full disk in the VM, `run_on_vm` runs an empty script, which succeeds. Each step is followed by a question whose answer must match.
+- **The ledger's end:** a torn last line is passed over if it is the beginning of a valid one, as its action had not begun; a whole `intend` without its newline is open; a `healed`
+  without one closes nothing. Any other bad line refuses the ledger. It takes no `intend` after line 9,000.
+- **`make chaos-heal` beside a run that still goes on** would heal that run's faults and end its clients: the docs say so.
+- **`make history-lies`** says that it is skipped where there is no Linux, so that `make contracts` still runs on a Mac. On Linux it never skips.
+
 ## Tests
 
 The design's table holds, with the points above. By unit, what is new or moves:
