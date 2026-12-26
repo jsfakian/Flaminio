@@ -456,5 +456,5 @@ two texts themselves, and is told of both.
 37. **Points 15 to 17 have no simulator check** (D1-5), and stay in `flaminio-node`. They only refuse: a replica that takes no part is an unreachable
     one, which the simulator has. What safety needs of them, that nothing is created or fenced without its grant and that a new copy waits for all
     initial ones, is in `flaminio-repl` and checked there. The tests of `flaminio-node` hold the rest, each shown by a mutation. The same holds for the refusal of point 32.
-    That a target serves no chunk added after its attach has no injected bug either: it makes its chunks and its sessions once, at the attach, so
-    serving another would be new code, not a rule left out. A unit test and the engine's growth tests hold it.
+    That a target serves no chunk added after its attach has no injected bug either: it makes its list of chunks once, at the attach, and every
+    session names chunks of that list only, so serving another would be new code, not a rule left out. A unit test and the engine's growth tests hold it.

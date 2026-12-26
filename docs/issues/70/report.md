@@ -625,3 +625,6 @@ S1 to S8 and the invariant: PASS, with S2 and S6 as the two answers changed them
   volume of the node.
 - **Lows:** the upgrade note on the second rollout and on removing the flag; no simulator check for two refusals (settled, point 37); this report had no round 2 yet.
 - **Nits:** ADR 0025 on a grant of an older service, fixed. A growth's placement on a preferred node without room has no test of its own: the code is a creation's.
+
+**Round 2** — `384acd03..cacbc112`, the same checker: PASS for S1 to S9 and the invariant. 1 Low and 3 Nits in the new text, fixed: the steps to grow a volume left out
+the wait for the PV's new size.

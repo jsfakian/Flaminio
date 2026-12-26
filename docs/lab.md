@@ -1509,8 +1509,10 @@ not know the flag, and would not start.
 1. Stop its pod, and wait until the volume is detached: no `kubectl get volumeattachment` row names its PV.
 2. Raise the claim's `spec.resources.requests.storage`. The size is rounded up to whole chunks of the volume (256 MiB by
    default), so the PV can become a little larger than asked. `flaminio-meta expand <volume> <size>` does not round: it
-   refuses a size that is not whole chunks. No volume shrinks.
-3. Start the pod. The device has the new size from this attach on, and an ext4 filesystem grows before the pod starts.
+   refuses a larger size that is not whole chunks. No volume shrinks: a smaller size changes nothing.
+3. Wait until the PV has the new size (`kubectl get pv`). A pod started before that attaches with the old size, or a
+   part of the growth, and must be stopped and started again.
+4. Start the pod. The device has the new size from this attach on, and an ext4 filesystem grows before the pod starts.
 
 A claim raised while its pod runs changes the volume's record only: the device keeps its size, and the kubelet reports
 "unstage and stage it again (offline expansion)". Stop the pod, wait for the detach, and start it again.
