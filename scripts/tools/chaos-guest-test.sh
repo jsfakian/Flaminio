@@ -612,21 +612,26 @@ sudo systemctl reset-failed $u"
 # --- run_detached ---
 
 # detached WANT-RC [UNIT]: a job that prints its arguments and exits with 7, under that name. Its remote commands go to
-# `remote`. Of the Nth, `lost.N` loses the connection, and `says.N` is the answer.
+# `remote`. Of the Nth, `lost.N` loses the connection, `says.N` is the answer, `hangs.N` gives none and goes on, and
+# `floods.N` gives one without an end.
 detached() {
     local want=$1
     shift
     what="run_detached ${1-without a name}"
     rc=0
     printf 'printf "%%s\\n" "$@"\nexit "$CODE"\n' >"$s/job.sh"
-    env "STATE=$s" "HOME=$s/home" "PATH=$t/bin:$PATH" "LOCAL_STATE_DIR=$s/lab" ENV_VARS=CODE=7 ${1+"DETACHED_UNIT=$1"} timeout 60 bash -c 'set -euo pipefail
+    mkdir -p "$s/tmp"
+    env "STATE=$s" "HOME=$s/home" "PATH=$t/bin:$PATH" "LOCAL_STATE_DIR=$s/lab" "TMPDIR=$s/tmp" "REAL_SLEEP=$real_sleep" ENV_VARS=CODE=7 ${1+"DETACHED_UNIT=$1"} timeout 60 bash -c 'set -euo pipefail
         source "$1/lib.sh"
+        [[ ! -e $STATE/limit ]] || POLL_LIMIT=$(<"$STATE/limit")
         vssh() {
             local count
             printf "%s\n--\n" "$2" >>"$STATE/remote"
             count=$(grep -cx -e -- "$STATE/remote")
             [[ ! -e $STATE/lost.$count ]] || return 255
             [[ ! -e $STATE/says.$count ]] || { cat "$STATE/says.$count"; return; }
+            [[ ! -e $STATE/floods.$count ]] || { yes RC=0; return; }
+            [[ ! -e $STATE/hangs.$count ]] || { bash -c "echo \$\$ >\"\$STATE/hung\"; echo RC=0; exec \"\$REAL_SLEEP\" 1000"; return; }
             bash -c "$2"
         }
         if [[ -e $STATE/in-condition ]]; then run_detached fl-a "$2" one "two  2" || exit; else run_detached fl-a "$2" one "two  2"; fi' _ "$scripts" "$s/job.sh" \
@@ -635,7 +640,8 @@ detached() {
 }
 remotes() { [[ $(grep -cx -e -- "$s/remote") == "$1" ]] || fail "not $1 round trips: $(<"$s/remote")"; }
 part_detached() {
-    local word lab u=flaminio-fio-$h-3
+    local word lab other hung real_sleep u=flaminio-fio-$h-3
+    real_sleep=$(command -v sleep)
     # Without a name, the remote commands of before, to the byte.
     fresh
     detached 7
@@ -650,6 +656,11 @@ rc=$(cat ~/.flaminio-lab/U.rc 2>/dev/null); n=$(wc -l < ~/.flaminio-lab/U.log);
                 else echo "N=$n"; tail -n +1 ~/.flaminio-lab/U.log | head -n $((n - 0)); fi
 --'
     [[ $(sed -E 's/flaminio-job-[0-9]+-[0-9]+-[0-9]+/U/g' "$s/remote") == "$word" ]] || fail "other remote commands: $(<"$s/remote")"
+    # And its output as it comes.
+    fresh
+    printf 'RC=0\n\033[1mone\033[0m\n' >"$s/says.3"
+    detached 0
+    printed $'\033[1mone\033[0m'
     # A step that fails ends the caller, as before.
     for word in 1 2; do
         fresh "lost.$word"
@@ -660,6 +671,8 @@ rc=$(cat ~/.flaminio-lab/U.rc 2>/dev/null); n=$(wc -l < ~/.flaminio-lab/U.log);
     fresh
     detached 7 "$u"
     printed $'one\ntwo  2'
+    grep -v "^head -c" "$s/calls" >"$s/calls.new"
+    mv "$s/calls.new" "$s/calls"
     calls "$(printf '%s\n' "mkdir -p $s/lab" "mkdir -p ~/.flaminio-lab" "sudo systemd-run $u" "systemctl is-active $u")"
     remotes 3
     fresh
@@ -702,12 +715,45 @@ rc=$(cat ~/.flaminio-lab/U.rc 2>/dev/null); n=$(wc -l < ~/.flaminio-lab/U.log);
     fresh lost.3
     detached 7 "$u"
     said "unreachable"
-    for word in "" "N=x[\$(touch $t/evil)]" N=08 RC= "RC=0 1" RC=x GONE1; do
+    for word in "" "N=x[\$(touch $t/evil)]" N=08 RC= "RC=0 1" RC=x RC=256 RC=300 RC=999 RC=007 GONE1 $'x\nRC=0'; do
         fresh "says.3=$word"
         detached 7 "$u"
         said "still waiting"
+        printed $'one\ntwo  2'
     done
     [[ ! -e $t/evil ]] || fail "it ran a VM's answer"
+    for word in 0 9 10 99 100 199 249 255; do
+        fresh "says.3=RC=$word"
+        detached "$word" "$u"
+    done
+    # What a terminal would obey is not shown. An ordinary line is as it was.
+    fresh
+    printf 'RC=0\n  wrote 4096 MiB, p99\t1.5%% ~\n\033]0;x\007\033[2J\r\000\302\233\177\n\nend\n' >"$s/says.3"
+    detached 0 "$u"
+    printed $'  wrote 4096 MiB, p99\t1.5% ~\n?]0;x??[2J?????\n\nend'
+    # An answer of the largest size, and one of a byte more, which gives neither a status nor a count.
+    for word in 0 1; do
+        fresh
+        { echo RC=0; head -c $((1048576 - 5 + word)) /dev/zero | tr '\0' '\n'; } >"$s/says.3"
+        detached $((word * 7)) "$u"
+    done
+    fresh floods.3
+    detached 7 "$u"
+    said "unreachable"
+    printed $'one\ntwo  2'
+    # A VM that does not end its answer: only that connection is ended.
+    fresh hangs.3 limit=1
+    "$real_sleep" 1000 &
+    other=$!
+    detached 7 "$u"
+    said "unreachable"
+    hung=$(<"$s/hung")
+    until ! kill -0 "$hung" 2>/dev/null; do
+        ((SECONDS < 60)) || { fail "the connection is left"; kill "$hung"; break; }
+        "$real_sleep" 0.05
+    done
+    kill "$other" || fail "it ended another process"
+    [[ -z $(find "$s/tmp" -mindepth 1) ]] || fail "it left files"
 }
 
 pids=()

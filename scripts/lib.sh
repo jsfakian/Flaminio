@@ -376,6 +376,27 @@ member_guarded() {
     fi
 }
 
+# One question of a named run_detached:   polled VM COMMAND
+# Prints the answer, with a ? for each byte that is no printable ASCII, tab or newline. It fails without a whole answer in
+# POLL_LIMIT seconds, or with one over POLL_MAX bytes: 10 s of a chaos run's log are a few lines.
+POLL_LIMIT=120 POLL_MAX=1048576
+polled() (
+    set +e -o pipefail
+    # A process group for the job, so that the end of this shell takes its ssh, and that of a relay, and nothing else.
+    set -m
+    trap 'kill -KILL %1 2>/dev/null' EXIT
+    d=$(mktemp -d) && mkfifo "$d/answer" || exit 1
+    # Both ends are open before the name goes. The one for reading and writing keeps the other from waiting.
+    exec 4<>"$d/answer"
+    exec 3<"$d/answer"
+    rm -r "${d:?}"
+    # The last byte says that ssh succeeded. No answer has it.
+    { vssh "$1" "$2" </dev/null | head -c $((POLL_MAX + 1)) | tr -c '\n\t\40-\176' '?' && printf '\001'; } >&4 2>/dev/null 3<&- 4>&- &
+    exec 4>&-
+    IFS= read -r -d '' -t "$POLL_LIMIT" state <&3
+    ((${#state} <= POLL_MAX + 1)) && [[ $state == *$'\001' ]] && printf '%s' "${state%?}"
+)
+
 # Runs a guest script detached from SSH (as a transient systemd unit in the VM), so long jobs
 # survive a dropped connection. Streams its output while polling, retrying through network
 # errors, and returns its exit status.   run_detached VM SCRIPT [ARGS...]
@@ -384,14 +405,14 @@ member_guarded() {
 run_detached() {
     local vm=$1 script=$2
     shift 2
-    local unit args rc="" shown=0 out named="" new="" active="" gone=""
+    local unit args rc="" shown=0 out named="" new="" active="" gone="" ask=vssh
     unit="flaminio-$(basename "$script" .sh)-$(date +%s)-$BASHPID-$RANDOM"
     if [[ -n ${DETACHED_UNIT+x} ]]; then
         [[ $DETACHED_UNIT =~ ^flaminio-(history|fio)-[0-9a-f]{16}-[1-9][0-9]{0,3}$ ]] || {
             warn "$vm: not the name of a chaos run's unit: $(printf %q "$DETACHED_UNIT")"
             return 1
         }
-        named=1 unit=$DETACHED_UNIT
+        named=1 unit=$DETACHED_UNIT ask=polled
         # noclobber: of two calls with one name, one makes the script.
         new=" && for f in sh log rc; do if [ -e ~/.flaminio-lab/$unit.\$f ] || [ -L ~/.flaminio-lab/$unit.\$f ]; then
                 echo \"$unit.\$f is there already\" >&2; exit 1; fi; done && set -C"
@@ -416,20 +437,20 @@ run_detached() {
         # round trip, and once it exists the rest of the log is printed.
         [[ -z $named ]] || gone="
                 elif [ \"\$active\" = inactive ] || [ \"\$active\" = failed ]; then echo GONE; tail -n +$((shown + 1)) $logf || true;"
-        if ! state=$(vssh "$vm" "${active}rc=\$(cat ~/.flaminio-lab/$unit.rc 2>/dev/null); n=\$(wc -l < $logf);
+        if ! state=$("$ask" "$vm" "${active}rc=\$(cat ~/.flaminio-lab/$unit.rc 2>/dev/null); n=\$(wc -l < $logf);
                 if [ -n \"\$rc\" ]; then echo \"RC=\$rc\"; tail -n +$((shown + 1)) $logf;$gone
                 else echo \"N=\$n\"; tail -n +$((shown + 1)) $logf | head -n \$((n - $shown)); fi" 2>/dev/null); then
             warn "$vm unreachable; still waiting for $unit"
             continue
         fi
-        out=${state#*$'\n'}
-        [[ $out == "$state" ]] && out=""
-        [[ -n $out ]] && printf '%s\n' "$out"
-        # A chaos run takes no other word from a VM than these.
-        [[ -z $named || ${state%%$'\n'*} =~ ^(RC=[0-9]{1,3}|N=(0|[1-9][0-9]{0,8})|GONE)$ ]] || {
+        # A chaos run takes no other word from a VM than these, and shows nothing without one.
+        [[ -z $named || ${state%%$'\n'*} =~ ^(RC=([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])|N=(0|[1-9][0-9]{0,8})|GONE)$ ]] || {
             warn "$vm: no exit status or count of lines from $unit; still waiting"
             continue
         }
+        out=${state#*$'\n'}
+        [[ $out == "$state" ]] && out=""
+        [[ -n $out ]] && printf '%s\n' "$out"
         case "${state%%$'\n'*}" in
             GONE)
                 warn "$vm: $unit has ended without an exit status"
