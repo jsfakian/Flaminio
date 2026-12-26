@@ -132,6 +132,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/capacity-test.sh
 	@bash scripts/tools/rebuild-test.sh
 	@bash scripts/tools/scrub-test.sh
+	@bash scripts/tools/gray-failure-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -370,6 +371,10 @@ scrub-build: ## Before a measurement: every data node, or VM="a rhythm", runs it
 
 scrub-check: ## A block damaged on a replica's disk is found by a scrub, and put back (TARGET=a|b|c CONFIRM=yes; needs LAB_TOOLS=1 make deploy); RESTORE=<run> after a killed run; then VOL=<run> make vol-delete
 	TARGET='$(TARGET)' RESTORE='$(RESTORE)' CONFIRM='$(CONFIRM)' $(LAB) scrub-check
+
+.PHONY: gray-failure-check
+gray-failure-check: ## With the link of a replica's node slow, reads go to the other replica and come back once (TARGET=c REPLICAS="a b" MODE=before|after CONFIRM=yes; nothing may be attached); takes the lab over, needs make data-node-up
+	TARGET='$(TARGET)' REPLICAS='$(REPLICAS)' MODE='$(MODE)' CONFIRM='$(CONFIRM)' scripts/checks/gray-failure.sh
 
 .PHONY: chaos
 chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover

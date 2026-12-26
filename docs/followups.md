@@ -31,6 +31,7 @@ in [milestones](https://github.com/jsfakian/Flaminio/milestones) ordered by what
 | 19 | Capacity that placement knows | Built, first step: a ledger of what each node has promised, charged by creates, moves and replacements and refused beyond the watermarks. `make capacity-check` has not run yet. Open: a policy for each device class, with overcommit and the 90% watermark for moves by choice; an error for writes, and what a target does, when space runs out; a reserve for the largest failure domain ([#45](https://github.com/jsfakian/Flaminio/issues/45)); rebalancing; locality; alerts and metrics; several disks per node; measured operating limits; growth ([#70](https://github.com/jsfakian/Flaminio/issues/70)); retiring a lost store. Limits below | A run on hosts that can attach a volume | [#72](https://github.com/jsfakian/Flaminio/issues/72) |
 | 20 | Replacing the replicas of a failed node | Built, first step: node states, a wait that the service's outages do not count in, and moves that the metadata service requests; off by default. `make rebuild-test` has not run yet | A run on hosts that can attach a volume, then the open steps in §20 | [#45](https://github.com/jsfakian/Flaminio/issues/45) |
 | 21 | Scrubbing and repair | Built, first step: each node reads its disk's stored blocks and reports those that do not match their checksums. Nothing is repaired. `make scrub-check` has not run yet, and what a pass costs is not measured | A run on hosts that can run the fixture build, and the measurement, then the open steps in §21 | [#46](https://github.com/jsfakian/Flaminio/issues/46) |
+| 22 | Gray failures: a replica that is slow, but not down | Built, first step: a target prefers the other replicas for reads while a node's writes are late. Writes still wait for it. The thresholds are not measured, and `make gray-failure-check` has not run yet | The measurement before a rollout, and a run on hosts that can attach a volume, then the open steps in §22 | [#47](https://github.com/jsfakian/Flaminio/issues/47) |
 
 **Limits of the capacity ledger (#72):**
 - A copy is charged until its node confirms its deletion. Those of a lost disk cannot be confirmed, not even once their
@@ -547,3 +548,32 @@ Each node reads the stored blocks of its own disk every 14 days and reports the 
 4. **Findings and the last pass's time do not outlive a restart.** Keeping them is a change of the on-disk format.
    Until then a node restarted within its period runs no pass by itself.
 5. **No schedule across nodes:** two replicas of one chunk may be read at the same time, and during a rebuild.
+
+## 22. Gray failures
+
+A target compares its replicas' write times, and prefers the quick ones for reads
+([lab guide](lab.md#slow-replicas-gray-failure-47), [spec](issues/47/spec.md)). A write is still as slow as the slowest
+replica in the ISR.
+
+**Steps:**
+1. **Done (docs/issues/47): the measurement of each replica, the judgement, the preference for reads, and the log.**
+2. **Left, before a rollout: the thresholds.** The judgement is on by default, with a floor of 5 ms and `k` = 4, which nobody has
+   measured. Too low, and healthy nodes lose their reads; too high, and slow ones keep them. *Done when* the healthy write times
+   of each replica with RF 2 are recorded in `docs/benchmarks/`, at low and high load, and the floor and `k` are kept or
+   changed by them.
+3. **Left: the lab run** of `make gray-failure-check`, in both modes. Neither has been done. It runs on the data VMs, which
+   cannot run the data plane since #83. *Done when* both modes pass on a lab whose clocks are admitted, and the latency
+   before and after is recorded. `make chaos` must pass too, and the read and write benchmarks without a fault must not
+   change.
+4. **Left: the report on request** (S13). The target has the figures; they leave the node with #71's telemetry socket, in
+   its schema 2. Until then there is the log only. The lab check is then to read it too.
+5. **`make chaos` can leave its fault behind.** Its trap heals the replica's node, but nothing does if the run is killed or
+   the workstation loses the VM: a slow link or a cut stays until somebody ends it. `chaos.sh slow on DELAY SECONDS`
+   has a timer on the node; `make chaos` does not use it yet, and `partition.sh` has none.
+6. **Open in #47:**
+   - writes: a node that stays slow leaves the ISR, if enough replicas stay. A new safety rule, with its simulator
+     check and injected bug. It must not inherit the judgement of a target whose own link is slow, which blames its peers;
+   - the comparison across the cluster, by disk and device class, and the mark on a disk (`Degraded`);
+   - a drain of a disk that is slow again and again, if the policy allows it;
+   - a load without writes: a target does not judge by reads, and a slow judgement lapses;
+   - a slow disk in the lab (`dm-delay`): until then a slow link stands for it.
