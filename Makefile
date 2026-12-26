@@ -37,10 +37,11 @@ ACTIONLINT  := $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 # (scripts/ci/toolchain.sh installs it); NIGHTLY=nightly for the latest.
 NIGHTLY   ?= nightly-2026-10-28
 COUNT     ?= 1
-# go test's -timeout covers all COUNT runs of a package, and one meta/service run takes about
-# 40 s under -race: 10 minutes plus 2 per run. COUNT=20 gives 50, under the nightly job's 60,
-# so a real hang still prints its goroutine dump.
-RACE_TIMEOUT ?= $(shell expr 10 + 2 \* $(COUNT))m
+# go test's -timeout covers all COUNT runs of a package, and one meta/service run took 8 to 12
+# minutes under -race on CI's machines (December 2026): COUNT=1 gives 21, under the job's 30. COUNT=20
+# gives 50, under the nightly job's 60, so a real hang still prints its goroutine dump; 20 runs of
+# meta/service no longer fit in it.
+RACE_TIMEOUT ?= $(shell expr 20 + 3 \* $(COUNT) / 2)m
 # The data plane crates with threads, io_uring or unsafe code, for the sanitizers.
 SANITIZE_CRATES := -p flaminio-uring -p flaminio-store -p flaminio-node -p flaminio-net -p flaminio-io
 # Instrumented builds go apart from the normal ones, under CARGO_TARGET_DIR when it is set (CI).

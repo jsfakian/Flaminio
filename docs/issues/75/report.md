@@ -581,3 +581,12 @@ Where the spec as approved is not met: S5, the CSI controller deletes nothing; a
 ### Conformance round 2 — 06ba0c56..bc1e2b0b
 
 The same reviewer. PASS. The new fio job was tried on a file, with fio 3.28: it yields what the check reads. 1 Nit, a long line in the ADR: fixed.
+
+### CI — efad5847
+
+Two failures, both fixed. Neither was in the limits.
+
+- **Lint:** `qos-check-test.sh` ended its reader with SIGPIPE, which CI's shells ignore: it waited until its timeout. SIGKILL now, as in the other checks' tests; it passes with
+  SIGPIPE ignored too.
+- **Go race tests:** `meta/service` hit the 12 minutes of `make race`. It had taken 8.4 to 11.6 in the five runs before, so nothing hung. The limit is 21 minutes now. The nightly's 20
+  runs do not fit in its 50 minutes: open.

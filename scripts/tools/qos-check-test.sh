@@ -72,7 +72,7 @@ rec() {
     fi
     if [[ -e gone && $* =~ $(<gone) ]]; then
         rm gone
-        kill -PIPE "$(<reader)"
+        kill -KILL "$(<reader)"
         # Its end of the pipe is closed once it is a zombie, or no more.
         while [[ $(ps -o stat= -p "$(<reader)") == [!Z]* ]]; do command sleep 0.01; done
     fi
@@ -244,10 +244,10 @@ check() {
     cat "$s/pipe" >"$s/err" &
     echo $! >"$s/reader"
     rc=0
-    # timeout also undoes an ignored SIGINT, which bash could not trap.
-    env "PATH=$t/bin:$PATH" "BIN=$t/bin" "BASH_ENV=$t/env" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" "CSI_TEST_NODES=${nodes-rhythm rhythm-backup}" \
+    # timeout also undoes an ignored SIGINT, which bash could not trap. Without bash's notice that the reader was killed.
+    { env "PATH=$t/bin:$PATH" "BIN=$t/bin" "BASH_ENV=$t/env" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" "CSI_TEST_NODES=${nodes-rhythm rhythm-backup}" \
         timeout 60 bash -c 'echo $$ >"$STATE/pid"; exec "$0" "$@"' "$scripts/checks/qos-check.sh" ${ARG:+"$ARG"} >"$s/out" 2>"$s/pipe" || rc=$?
-    wait "$(<"$s/reader")" 2>/dev/null
+    wait "$(<"$s/reader")"; } 2>/dev/null
     [[ $rc == "$want" ]] || fail "exit $rc, want $want: $(tail -2 "$s/err")"
     [[ ! -e $s/int && ! -e $s/unsent && ! -e $s/gone ]] || fail "the Ctrl-C, or the loss of the terminal, did not come"
 }
