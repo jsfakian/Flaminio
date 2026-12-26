@@ -232,3 +232,37 @@ No rule is narrowed and nothing is accepted.
 - **The script test's fakes and cases** (R5-L3): `sudo` is faked too, and the cases gain a
   five-digit SECONDS, `slow on DELAY` with three arguments and `slow off`. `design.md`, the
   S15 row.
+
+## Settled before implementation (2026-12-26)
+
+The code moved since the design's last review (#13, #17, #44, #45, #46, #83, #90). These points win over the design where they differ. No
+rule of the spec is narrowed.
+
+1. **References by name.** The design's line numbers are old. Its functions exist still, but `apply_view` is split: `apply_chunk` takes over
+   one chunk's record, `after_view` ends the sessions of nodes that hold nothing any more. The exclusion of a departed member goes into
+   `apply_chunk` and `adopt_replicas`, the forgetting of a node into `after_view`.
+2. **A drop adopted from its member's word** (#13, `on_not_held`) goes through `apply_chunk` too: it is a departure like a committed one.
+3. **A member whose store was lost** (#90, `Target::lost`) is still in the ISR for a while, but the target sends it no write: it can never
+   acknowledge. It is no member of a new sample, and it leaves the samples in flight when the target learns of the loss, as a departed member
+   does (S1): its times would be those of a store that is gone. `require_full_copy` forgets acknowledgements of a node out of the ISR: such a
+   node is in no sample.
+4. **The usable member** is what `source` takes today: the session is open, and `may_read_from` holds, which covers a removal in flight, a
+   removal that may still commit (`read_blocked`), a move's drop and a lost store. `pending_blocked` stays in front of both the preference and
+   the end of a fast read. `may_read_from` and `has_other_source` do not change.
+5. **The end of a fast read** asks whether the local node is still a usable member, no longer whether it is the preferred source. Every other
+   condition stays as it is: `local_gen`, the session, the lease.
+6. **The clock** (#83) has landed: windows and samples use the `Time` that the target is driven with, the process's elapsed clock.
+   `invalidate_clock` ends the target through `depose`, which drops the samples and the judgements.
+7. **No report yet** (S13): #71 has not landed, so its socket does not exist. As the design's "Order" says, this change ships
+   `Target::latency` with its unit tests; the schema-2 line is added by #71.
+8. **The log line** (S12) goes through the engine's `log`, as `ResyncSummary` does, so that a test can take it.
+9. **Maintenance targets** (#17) are targets like any other: the judgement is on for them. Their copies follow the preference (Q5).
+10. **The simulator's three new failure lines** join the list in `try_seed`. `find_failure_class` exists by now and does what the design asks
+    of the two mutation checks: each passes on its own line only.
+11. **The simulator's slow link to itself.** `Sim::send` takes the 5 to 50 us for `from == to` first; the lookup of `(n, n)` goes before it.
+    `Config::random` must draw nothing new: the seeds that existing checks name stay valid.
+12. **The lab check** follows `scripts/checks/scrub.sh` and `rebuild.sh` as they are now for its guards, run id, cleanup and fakes. ISRs and
+    versions are read with `replicaRefs` and `isrRefs` (#90). It is not run: the lab needs the user's go-ahead, and machines whose clocks are
+    admitted (#83).
+13. **The thresholds** are on by default with the values settled at approval. The floor and `k` stay provisional: the pull request and
+    `docs/followups.md` say that they were not measured, and that they must be before a rollout.
