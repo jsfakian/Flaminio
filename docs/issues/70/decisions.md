@@ -437,3 +437,14 @@ two texts themselves, and is told of both.
 1. **A:** growth of a volume without a recorded first epoch is refused. B is a follow-up.
 2. **#90's rule holds,** and `--volume-expansion` stays off outside the lab until a pending initial copy can be placed again (B, a follow-up that must
    land first). The flag's usage text, the ADR and the docs say so.
+
+**After review round 1** (they win over the points above):
+
+32. **The grant states the volume's committed size** (DS1-1). Point 15 let a replica take any larger size that a target sent, and nothing checked it: a
+    faulty target could claim a false size, and every honest target after it would then be refused, after a restart too. `ReplicaGrantProof` gets
+    `size_bytes`, from the header that the grant's finish compares. `grant_finished` refuses a Hello with a larger size (reason `size`), before any
+    cleanup, fence or creation. A smaller, older attached size stays legal, as in point 15. Zero comes from an older metadata service and is
+    not checked: a metadata rollback after a growth stays possible with the flag removed.
+33. **A recovered chunk lies inside its own recorded size** (DS1-2), besides the largest one of point 16.
+34. **One call grows one volume** (GS1-1). `ExpandVolume` keeps the first epoch of its first read, and answers `Aborted` if a later read finds another:
+    the volume was deleted and created again. The gap between the CSI controller's read and its call stays: CSI's volume names are not reused.
