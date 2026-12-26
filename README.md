@@ -187,6 +187,11 @@ publish it anywhere.
   to 32 MiB/s, and reports those that do not match their checksums. It repairs none. A restart begins the 14 days
   again ([scrub passes](docs/lab.md#scrub-passes-46); neither `make scrub-check` nor a measurement of its cost has
   run yet).
+- Volumes can grow while no pod uses them, as raw block and ext4, once every metadata instance runs with
+  `--volume-expansion`. It is off by default. **Leave it off outside the lab:** if one node of a new chunk is down or full at the next
+  attach, the volume does not mount until that node is back, or never if it is gone
+  ([growing volumes](docs/lab.md#growing-volumes-70); `make csi-expand`, not run yet). After a growth, an older data plane cannot
+  serve the volume.
 - Linux kernel ≥ 6.6 with `ublk_drv` ([ADR 0003](docs/adr/0003-kernel-baseline.md))
   - Meets the baseline: Ubuntu 24.04 (6.8), Ubuntu 22.04 with the HWE kernel, RHEL / Rocky /
     Alma 10 (6.12), Debian 13 (6.12)

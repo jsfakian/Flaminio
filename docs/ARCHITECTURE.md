@@ -216,7 +216,7 @@ This gives stricter effective per-volume limits:
 Maximum capacity is N times chunk size. These limits cover representation, including long
 IDs and temporary R+1 membership; physical slots/data capacity and operating scale remain
 separate. Store preflight checks the actual formatted layout and free chunk slots. Growth
-[#70](issues/70/spec.md), distributed reservations [#72](issues/72/spec.md), and measured
+([ADR 0025](adr/0025-volumes-grow-offline-in-committed-steps.md)), distributed reservations [#72](issues/72/spec.md), and measured
 aggregate limits [#75](issues/75/spec.md) must preserve this envelope.
 
 Upgrade metadata admission before CSI/nodes and pause new creates during mixed-admission
@@ -1123,7 +1123,8 @@ configuration details.
 | Dynamic provisioning, delete, `WaitForFirstConsumer` topology | 1 |
 | Raw block and filesystem (ext4, xfs) volume modes | 1 |
 | ReadWriteOnce, ReadWriteOncePod | 1 |
-| Online expansion | 1 (where the kernel supports ublk resize; offline otherwise) |
+| Expansion, offline: raw block and ext4 | 1 (built, off by default, not run in the lab: [ADR 0025](adr/0025-volumes-grow-offline-in-committed-steps.md)) |
+| Online expansion (where the kernel supports ublk resize), and XFS | 1 (not built) |
 | VolumeSnapshot, clone from snapshot or PVC | 3 |
 | VolumeGroupSnapshot | 3 |
 | Volume health monitoring (`VolumeCondition`) | 2 |

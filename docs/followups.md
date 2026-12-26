@@ -577,3 +577,26 @@ replica in the ISR.
    - a drain of a disk that is slow again and again, if the policy allows it;
    - a load without writes: a target does not judge by reads, and a slow judgement lapses;
    - a slow disk in the lab (`dm-delay`): until then a slow link stands for it.
+
+## 23. Growing volumes
+
+A volume grows while no pod uses it, as raw block and ext4 ([lab guide](lab.md#growing-volumes-70),
+[spec](issues/70/spec.md), [ADR 0025](adr/0025-volumes-grow-offline-in-committed-steps.md)). It is off by default.
+
+**Steps:**
+1. **Done (docs/issues/70): growth in the metadata service, the data plane and the CSI driver, and its lab check.**
+2. **First, before the flag goes on outside the lab: place a pending initial copy again.** A chunk serves once every initial copy is
+   earned, and until then no copy of it moves. A node that is down or full at the attach after a growth stops the new chunk, and with
+   it the mount of an ext4 volume and the way to its old data; a node that is gone stops it for ever. The same holds for a new
+   volume, which has no data yet. No client write is served while a copy is pending, so the chunk is empty and nothing can be lost. *Done when*
+   the drain and the rebuild (§20) move such a copy, as a new transition with its simulator check and injected bug.
+3. **Left: the runs.** None has been done: `make csi-mount-test` (root; `resize2fs` on one of two real mounts), `make meta-flags`,
+   and `make csi-expand`, which needs the physical nodes. *Done when* they pass. A power failure of a node with a grown volume
+   waits for #82.
+4. **Volumes without a recorded first epoch** (enrolled from before #90) do not grow. They would need the operation of each creation on
+   disk, so that a replica knows its own copy: a change of the format and the protocol, with an ADR. Until then, copy the
+   data to a new volume.
+5. **#73 adds its part:** the roles, the owner of a volume, and the quota charge of each step.
+6. **Open in #70:** growth of a volume in use (`UPDATE_SIZE`, and chunks added to a running target), and XFS.
+7. **A growth reads every chunk record of the cluster once,** to spread the new chunks, as each creation does. The CSI driver gives an
+   instance 10 s: in a very large cluster no step would commit. Nobody has measured where that begins.
