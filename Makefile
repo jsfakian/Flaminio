@@ -135,6 +135,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/scrub-test.sh
 	@bash scripts/tools/gray-failure-test.sh
 	@bash scripts/tools/csi-expand-test.sh
+	@bash scripts/tools/qos-check-test.sh
 	@bash scripts/tools/pki-renew-test.sh
 	@bash scripts/tools/rotation-test.sh
 	@bash scripts/tools/lab-kubernetes-test.sh
@@ -445,8 +446,8 @@ etcd-status: ## etcd member status
 meta-up: ## Build flaminio-meta for Linux and run it on each VM (identity mode starts LEGACY until enroll-store activate)
 	$(LAB) meta up $(if $(filter-out all,$(VM)),$(VM),cluster)
 
-meta-flags: ## Restart the metadata service with a flag on or off, one instance at a time (VOLUME_EXPANSION=0|1, META_WAIT=60 s for each; lab only: a data plane rollback then cannot serve grown volumes)
-	VOLUME_EXPANSION='$(VOLUME_EXPANSION)' $(LAB) meta flags $(if $(filter-out all,$(VM)),$(VM),cluster)
+meta-flags: ## Restart the metadata service with a flag on or off, one instance at a time (VOLUME_EXPANSION=0|1, QOS=0|1, one that is not given stays; META_WAIT=60 s for each; lab only: after a rollback, grown and limited volumes cannot be served)
+	VOLUME_EXPANSION='$(VOLUME_EXPANSION)' QOS='$(QOS)' $(LAB) meta flags $(if $(filter-out all,$(VM)),$(VM),cluster)
 
 meta-down: ## Stop the metadata service
 	$(LAB) meta down $(if $(filter-out all,$(VM)),$(VM),cluster)
@@ -487,7 +488,7 @@ k8s-tunnel: ## Forward 127.0.0.1:16443 to the API server (foreground; KUBECONFIG
 kubectl: ## kubectl on fl-w, no tunnel needed: make kubectl ARGS='get pods -A'
 	$(LAB) kubectl $(ARGS)
 
-.PHONY: csi-deploy csi-status csi-logs csi-test csi-expand csi-failover csi-undeploy
+.PHONY: csi-deploy csi-status csi-logs csi-test csi-expand qos-check csi-failover csi-undeploy
 csi-deploy: ## Inventories, image, rbac.yaml, install check, admission.yaml, driver.yaml, live install check (needs node-up)
 	$(LAB) csi deploy
 
@@ -502,6 +503,9 @@ csi-test: ## A pod writes to a Flaminio PVC, moves to the other node, verifies i
 
 csi-expand: ## A block and an ext4 claim grow from 4 to 6 GiB while no pod uses them, then move to the other node with their data (CSI_TEST_NODES="rhythm rhythm-backup"; needs make meta-flags VOLUME_EXPANSION=1)
 	CSI_TEST_NODES='$(CSI_TEST_NODES)' scripts/checks/csi-expand.sh
+
+qos-check: ## fio on a raw block claim with limits, on the first node: no faster than they allow, not much slower, no kernel timeout (CSI_TEST_NODES="rhythm rhythm-backup"; needs make meta-flags QOS=1)
+	CSI_TEST_NODES='$(CSI_TEST_NODES)' scripts/checks/qos-check.sh
 
 csi-failover: ## Refused on lab VMs (issue #82): no supported shutdown authority; physical-host qualification is separate
 	KEEP=$(KEEP) $(LAB) csi failover

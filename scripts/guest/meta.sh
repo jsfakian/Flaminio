@@ -2,7 +2,8 @@
 # The metadata service, beside each etcd member. Usage: meta.sh up | flags | down | status
 #   up   LISTEN (overlay address:port), ETCD (comma-separated endpoints), TRUST_DOMAIN; the
 #        binary was copied to ~/flaminio-meta by lab.sh
-#   flags  VOLUME_EXPANSION=0|1: writes the server's flags that are off by default, and restarts it. `up` keeps them
+#   flags  VOLUME_EXPANSION=0|1, QOS=0|1, one or both: writes the server's flags that are off by default, and restarts
+#        it. One that is not given stays as it is; `up` keeps them all
 # It runs as an unprivileged, sandboxed systemd service. Its two pairs are in /etc/flaminio/meta-pki,
 # readable by root and the group flaminio-meta-pki, which has no member but this service: it reads
 # them where a renewal replaces them (ADR 0013). The CAs and the token key, read once, stay root-only
@@ -77,12 +78,19 @@ UNIT
         log "flaminio-meta listening on $LISTEN"
         ;;
     flags)
-        [[ ${VOLUME_EXPANSION:-} =~ ^[01]$ ]] || die "VOLUME_EXPANSION must be 0 or 1"
+        [[ -n ${VOLUME_EXPANSION:-}${QOS:-} && ${VOLUME_EXPANSION:-0}${QOS:-0} =~ ^[01][01]$ ]] || die "VOLUME_EXPANSION and QOS must be 0 or 1, one of them at least"
         sudo grep -qxF "EnvironmentFile=-$flags_file" "$unit" 2>/dev/null || die "flaminio-meta's unit reads no flags: run make meta-up first; nothing changed"
         read -ra old <<<"$(present)"
         flags=()
-        for flag in "${old[@]}"; do [[ $flag == --volume-expansion ]] || flags+=("$flag"); done
-        [[ $VOLUME_EXPANSION == 0 ]] || flags+=(--volume-expansion)
+        for flag in "${old[@]}"; do
+            case $flag in
+                --volume-expansion) [[ -z ${VOLUME_EXPANSION:-} ]] || continue ;;
+                --qos) [[ -z ${QOS:-} ]] || continue ;;
+            esac
+            flags+=("$flag")
+        done
+        [[ ${VOLUME_EXPANSION:-0} == 0 ]] || flags+=(--volume-expansion)
+        [[ ${QOS:-0} == 0 ]] || flags+=(--qos)
         known /usr/local/bin/flaminio-meta "${flags[@]}"
         printf 'FLAGS=%s\n' "${flags[*]}" | sudo install -m 644 /dev/stdin "$flags_file"
         sudo systemctl reset-failed flaminio-meta 2>/dev/null || true # after a crash loop

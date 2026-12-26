@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the metadata service's lab flags offline (docs/issues/70, S9): scripts/lab.sh meta flags and
+# Checks the metadata service's lab flags offline (docs/issues/70, S9; docs/issues/75, S5): scripts/lab.sh meta flags and
 # scripts/guest/meta.sh, run whole, with a fake ssh that runs what lab.sh sends in a directory a VM, where sudo,
 # systemctl and flaminio-meta are fakes. Whether systemd passes the flags is shown only in the lab. Run by `make lint`.
 if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
@@ -10,7 +10,7 @@ set -uo pipefail
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "${t:?}"' EXIT
-unset VOLUME_EXPANSION META_WAIT ENV_VARS AS SSH_IDENTITY VM_A VM_B VM_W
+unset VOLUME_EXPANSION QOS META_WAIT ENV_VARS AS SSH_IDENTITY VM_A VM_B VM_W
 mkdir "$t/bin"
 failed=0 n=0 what="" s="" rc=0
 fail() {
@@ -67,7 +67,7 @@ fresh() {
         for f in "$s/$vm/bin/flaminio-meta" "$s/$vm/home/flaminio-meta"; do
             echo "$binary" >"$f"
             chmod +x "$f"
-            printf 'volume-expansion\nqos\n' >"$f.knows"
+            printf 'volume-expansion\nqos\nother\n' >"$f.knows"
         done
         printf 'EnvironmentFile=-%s\nExecStart=flaminio-meta serve $FLAGS\n' "$s/$vm/etc/meta-flags" >"$s/$vm/flaminio-meta.service"
     done
@@ -78,7 +78,10 @@ run() { # CMD...: with the fakes
     env "PATH=$t/bin:$PATH" "BASH_ENV=$t/env" "STATE=$s" "LOCAL_STATE_DIR=$s/lab" "$@" >"$s/out" 2>"$s/err" </dev/null || rc=$?
 }
 flags() { # RC VALUE [VM]
-    run "VOLUME_EXPANSION=$2" "$scripts/lab.sh" meta flags "${3:-cluster}"
+    set_flags "$1" "${3:-cluster}" "VOLUME_EXPANSION=$2"
+}
+set_flags() { # RC VM [NAME=VALUE...]
+    run "${@:3}" "$scripts/lab.sh" meta flags "$2"
     [[ $rc == "$1" ]] || fail "exit $rc, want $1: $(tail -2 "$s/err")"
 }
 up() { # VM: as lab.sh runs it, once the binary is there
@@ -115,12 +118,37 @@ flags 0 0 b
 file 1 "FLAGS=--qos"
 untouched 0
 
-for bad in "" 2 "1 x" "1;id" "0
+fresh "the limits' flag, which keeps the other"
+echo "FLAGS=--volume-expansion --other" >"$s/1/etc/meta-flags"
+set_flags 0 b QOS=1
+file 1 "FLAGS=--volume-expansion --other --qos"
+serves 1 "--volume-expansion --other --qos"
+set_flags 0 b QOS=0
+file 1 "FLAGS=--volume-expansion --other"
+what="an empty value is none"
+set_flags 0 b QOS=1 VOLUME_EXPANSION=
+file 1 "FLAGS=--volume-expansion --other --qos"
+fresh "both flags"
+set_flags 0 a QOS=1 VOLUME_EXPANSION=1
+file 0 "FLAGS=--volume-expansion --qos"
+set_flags 0 a QOS=1 VOLUME_EXPANSION=0
+file 0 "FLAGS=--qos"
+set_flags 0 a QOS=0 VOLUME_EXPANSION=0
+file 0 "FLAGS="
+untouched 1
+
+fresh "no flag given"
+set_flags 1 cluster
+said "no flag given"
+[[ ! -s $s/calls ]] || fail "reached a VM"
+for name in VOLUME_EXPANSION QOS; do
+    for bad in 2 "1 x" "1;id" "0
 1"; do
-    fresh "the value '$bad'"
-    flags 1 "$bad"
-    said "VOLUME_EXPANSION=0|1"
-    [[ ! -s $s/calls ]] || fail "reached a VM"
+        fresh "$name='$bad'"
+        set_flags 1 cluster VOLUME_EXPANSION=1 QOS=1 "$name=$bad"
+        said "$name must be 0 or 1"
+        [[ ! -s $s/calls ]] || fail "reached a VM"
+    done
 done
 fresh "a wait that is none"
 META_WAIT='a[$(id)]' flags 1 1
@@ -137,6 +165,14 @@ said "the metadata service on fl-b does not answer"
 said "make meta-flags VOLUME_EXPANSION=0 VM=fl-b"
 file 0 "FLAGS=--volume-expansion"
 untouched 2
+for given in "QOS=1" "VOLUME_EXPANSION=1 QOS=1"; do
+    fresh "the first does not come back, with $given"
+    touch "$s/0/broken"
+    read -ra words <<<"META_WAIT=20 $given"
+    set_flags 1 cluster "${words[@]}"
+    said "To undo: make meta-flags ${given//=1/=0} VM=fl-a"
+    untouched 1
+done
 
 fresh "a binary without the flag"
 echo qos >"$s/0/bin/flaminio-meta.knows"
