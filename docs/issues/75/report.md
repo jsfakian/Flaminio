@@ -577,3 +577,7 @@ Reviewer: conformance-checker. FAIL on documents and records only: the invariant
   recorded. `held` drops an ended volume at the next release, with no effect: left.
 
 Where the spec as approved is not met: S5, the CSI controller deletes nothing; and an older instance refuses a limited volume, where S5 said that it serves it.
+
+### Conformance round 2 — 06ba0c56..bc1e2b0b
+
+The same reviewer. PASS. The new fio job was tried on a file, with fio 3.28: it yields what the check reads. 1 Nit, a long line in the ADR: fixed.

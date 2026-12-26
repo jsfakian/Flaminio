@@ -13,8 +13,8 @@ delays a request after the target sent it would turn throttling into lost redund
 ## Decision
 
 - **What counts:** the client's READ and WRITE requests per second, and its bytes per second, reads and writes together. A request is charged once, when it
-  is admitted, before the engine splits it at chunk boundaries or replicates it. The one exception: a fast read that is refused after its reads takes the slow path, and is charged there again. FLUSH and DISCARD cost
-  nothing.
+  is admitted, before the engine splits it at chunk boundaries or replicates it. The one exception: a fast read that is refused after its
+  reads takes the slow path, and is charged there again. FLUSH and DISCARD cost nothing.
 - **Where:** in the engine, for the volume's target, before the target's state machine and before a fast read. A request without credit waits there, in
   the order of arrival, and keeps its ublk tag. Limits fail no request, and never hold, reorder or drop what a target sends. A maintenance
   target serves no client and has no limits.
