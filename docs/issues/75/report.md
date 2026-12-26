@@ -562,3 +562,7 @@ The same reviewer. GS1-2 and GS1-5 are closed. 1 Low, fixed.
 
 - **GS2-1, Low:** the check's pod, which runs a program from a VM on a production host, had no seccomp profile. It has containerd's own now. That refuses `io_uring`, so
   fio uses a thread for each request in flight; the JSON was compared on a file, with fio 3.28.
+
+### Code round 2 — 510e268f..06ba0c56
+
+The same reviewer. G1-1 to G1-4 and E1-1 to E1-3 are closed, and the documents hold against the engine. 1 Nit, fixed: the design still had the old text of `flaminio-meta create`.

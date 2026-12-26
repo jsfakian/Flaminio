@@ -318,7 +318,7 @@ where they differ. The code was read at 09d758e2, not run. Two choices are under
 24. **On `AlreadyExists`** the controller no longer compares properties: `CheckCreateVolume` does, with the whole `CreateSpec`. An older instance ignores
     `desired.qos` there, so the controller compares the answer's `qos` as well: `AlreadyExists`, and nothing is deleted.
 25. **`metactl create`** has 8 optional arguments; the policy is the ninth, as designed. On an answer without its policy it prints the volume, then
-    fails with the design's text.
+    fails with the text in units.md: the design's advised to delete a volume that may be in use.
 
 **Lab**
 

@@ -182,9 +182,8 @@ message QosPolicy {
   volume of that id, `FailedPrecondition` `qos: limits are off on this metadata service`.
   GetVolume `FailedPrecondition` `volume <id> has a QoS policy and this data plane does not
   enforce it`. CSI `FailedPrecondition` `the metadata service did not store the QoS policy of
-  <id>; the volume was deleted: upgrade every instance first`. metactl, exit 1: `volume <id> was
-  created without its QoS policy (an older metadata instance): delete it and upgrade every
-  instance`. Attach `unusable QoS policy: <rule>`, on the control socket's `error` line.
+  <id>; the volume was deleted: upgrade every instance first`. metactl, exit 1: the text in
+  [units](units.md) (decisions, point 25). Attach `unusable QoS policy: <rule>`, on the control socket's `error` line.
 - **etcd.** The header's `qos` object, keys as the proto fields, absent when unlimited.
 - **StorageClass.** `qosIops`, `qosBytesPerSecond`, `qosBurstIops`, `qosBurstBytes`: decimal
   integers, default 0; errors keep `parameter %s=%q: %v`. PVC annotations are not read.
