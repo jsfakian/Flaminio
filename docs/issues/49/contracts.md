@@ -42,7 +42,7 @@ segment than the header is malformed (undecided). A Read's observed value ID may
 or an earlier segment. Return references exactly one Invoke; Write result reports the invoked value
 ID. Error Read has no value. A foreign read's checksum summarizes the raw4096-byte content; no
 checker accepts it as a valid value. Recorder itself validates complete4096-byte encoding before
-classifying a read. Checkpoint references an acknowledged nonforeign Read after all burst
+classifying a read. Checkpoint references an acknowledged Read (nonforeign, as the client writes it; the checker finds foreign content before) after all burst
 operations on that block answered. It grants no extra completion and is only a potential
 decomposition cut.
 

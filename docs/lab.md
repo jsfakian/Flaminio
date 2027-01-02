@@ -1686,7 +1686,8 @@ fio overwrites `VOL`. Each node that the run restarts starts with the lab's defa
 `STATE_DIR` or `ZERO_COPY`, does not get them back.
 
 **What is kept,** in `.lab/chaos/run-<16 hex>/`: `report`, `verdict.json`, the histories (`segment-<n>`) and their `manifest`, `faults.log`, `fio.log`,
-`seed`, `heal-ledger`, and after a failure `restore.log`. The run deletes none of it, nor the histories on the VMs, in
+`seed`, `heal-ledger`, and after a failure `restore.log`. The `manifest` and `verdict.json` are written by the check at the end: a run that fails before
+it says why in `report`, and has no verdict. The run deletes none of it, nor the histories on the VMs, in
 `~/.flaminio-lab/chaos-<16 hex>/`. To check a kept run again:
 
 ```bash

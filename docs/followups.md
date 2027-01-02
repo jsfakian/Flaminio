@@ -569,7 +569,7 @@ replica in the ISR.
    change.
 4. **Left: the report on request** (S13). The target has the figures; they leave the node with #71's telemetry socket, in
    its schema 2. Until then there is the log only. The lab check is then to read it too.
-5. **Done (#49): what `make chaos` leaves behind.** Its delay ends by a timer on the node. A run that is killed leaves a ledger, from which
+5. **Done (#49, not yet run in the lab: §25): what `make chaos` leaves behind.** Its delay ends by a timer on the node. A run that is killed leaves a ledger, from which
    `make chaos-heal` undoes the rest. A cut still has no timer (`partition.sh`): it stays until that command.
 6. **Open in #47:**
    - writes: a node that stays slow leaves the ISR, if enough replicas stay. A new safety rule, with its simulator

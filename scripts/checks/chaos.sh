@@ -89,7 +89,7 @@ quote() { note "it said: $(tail -c 500 "$1" 2>/dev/null | tr -d '\0' | { IFS= re
 number() { [[ $1 =~ ^[1-9][0-9]*$ ]]; }
 
 refuse_arguments() {
-    local ours='^((pvc|bench|bc|cap|csi-expand|dirty-resync|gray|qos|rebuild|releases|resync|scrub|smoke)-|wbench$)'
+    local ours='^((pvc|bench|bc|cap|csi-expand|dirty-resync|du17|gray|qos|rebuild|releases|resync|rot16|scrub|smoke)-|wbench$|dz18)'
     [[ $rounds =~ ^[1-9][0-9]{0,2}$ ]] || die "ROUNDS must be 1 to 999"
     ((rounds <= MOST)) || die "ROUNDS can be $MOST at most: the ledger of a run holds no more, with up to $FAULTS faults in each"
     [[ -n ${SEED:-} ]] || SEED=$((16#$(od -An -v -N7 -tx1 /dev/urandom | tr -d ' \n') % 999999999999999999 + 1))

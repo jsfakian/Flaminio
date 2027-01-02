@@ -674,3 +674,18 @@ Reviewer: code-reviewer, 12 mutations. Round 2's five findings fixed. 2 Lows, an
 ### Code round 4 — 904495c0..5a21f760
 
 Reviewer: code-reviewer, 4 mutations, each caught. Nothing found. **Clear.**
+
+### Conformance round 1 — 0a063d0a..db4988d5
+
+Reviewer: conformance-checker. S1 to S19 pass. FAIL for the records only:
+
+- **Blocking, Low:** this report and follow-up 22.5 did not say that the lab run is owed.
+- **Low:** the refused volume names left out those of three checks: `du17-`, `rot16-` and `dz18`.
+- **Nits:** the lab guide did not say that a run which fails early has no verdict; `contracts.md` wanted of the checker that a Checkpoint's read is not foreign, which only the client ensures.
+
+**Resolution:** all fixed in the commit of this entry.
+
+### What is owed
+
+**`make chaos` has not run in the lab in this form.** The harness (S9 to S15) is tested against faked VMs only. The run needs data nodes whose clocks are admitted (#83), and no lab
+host that it reaches has one ([follow-ups §25](../../followups.md)). #49 stays open for it, and for its other steps.

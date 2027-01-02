@@ -708,7 +708,7 @@ part_arguments() {
     for v in 125 999; do refused "ROUNDS=$v" "ROUNDS can be 124 at most" "ROUNDS=$v"; done
     for v in 0 01 1x 1234567890123456789 '1;id'; do refused "SEED=$v" "SEED must be 1 to 18 digits" "SEED=$v"; done
     for v in 'vol1;id' '../x' $'vol1\nx' -x; do refused "VOL=$v" "VOL is not a volume id" "VOL=$v"; done
-    for v in pvc- bench- bc- cap- csi-expand- dirty-resync- gray- qos- rebuild- releases- resync- scrub- smoke-; do refused "VOL=${v}1" "is named as a volume of" "VOL=${v}1"; done
+    for v in pvc- bench- bc- cap- csi-expand- dirty-resync- du17- gray- qos- rebuild- releases- resync- rot16- scrub- smoke- dz18s-; do refused "VOL=${v}1" "is named as a volume of" "VOL=${v}1"; done
     refused "VOL=wbench" "is named as a volume of" VOL=wbench
     for v in 0 4T 4g 1.5G 64K 1048577 '4G x'; do refused "SIZE=$v" "SIZE must be" "SIZE=$v"; done
     [[ ! -s $s/calls ]] || fail "it called $(head -1 "$s/calls")"
