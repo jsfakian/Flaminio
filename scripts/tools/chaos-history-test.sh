@@ -304,6 +304,8 @@ run_on_vm() { call "$1 ${2##*/}${3:+ ${*:3}}"; }
 sleep() {
     # The test is over.
     [[ -e $CASE ]] || kill -KILL "$BASHPID"
+    # As bash 5.2 ends the run when it cannot read a signal's handler.
+    if [[ -e $CASE/dies && -n ${load_pid:-} ]] && ((BASH_SUBSHELL == 0)); then rm "${CASE:?}/dies"; exit 2; fi
     if [[ ${FUNCNAME[1]} == run_detached ]]; then
         command sleep 0.08
         # As its first look comes 10 s after the start: with faults=0, fio has long ended by then.
@@ -840,6 +842,7 @@ part_kill() {
     broken "a node that does not come back at first" "the node of fl-a is not confirmed to run again" "hollow=fl-a node.sh up" "once=hollow"
 }
 part_client() {
+    broken "a shell that ends with another status" "undone, each step confirmed" dies
     broken "no directory" "no directory for segment 1" "fail=prepare"
     broken "a client that never answers" "the client of segment 1 gets no answers" stalled hurry
     broken "a client that is not started" "is not shown to run" hurry "lost=start flaminio-history"

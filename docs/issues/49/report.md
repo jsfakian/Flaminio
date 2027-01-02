@@ -695,6 +695,10 @@ Reviewer: conformance-checker. **PASS:** S1 to S19, the lab run pending.
 and ends with a syntax error. Reproduced in a container with the same two traps: 11 of 3,000 signals. The undoing ran each time, from the EXIT trap; only the status was wrong. That
 trap now sets it.
 
+### Code round 5 — 5a21f760..6b912013
+
+Reviewer: code-reviewer. The change is sound. **G5-1, Low:** no test failed without it on bash 5.1. Fixed with the reviewer's case, in which the run's shell ends with 2; it fails with the old trap.
+
 ### What is owed
 
 **`make chaos` has not run in the lab in this form.** The harness (S9 to S15) is tested against faked VMs only. The run needs data nodes whose clocks are admitted (#83), and no lab
