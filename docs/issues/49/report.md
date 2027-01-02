@@ -661,3 +661,16 @@ Reviewer: code-reviewer, about 40 mutations. Round 1's fixes hold. No way to an 
 Reviewer: security-reviewer. Both fixed, tried against a VM that floods, drips, closes or never ends either stream. Clear, with one Nit, left as it is:
 
 - **GS3-1, Nit:** the terminal's hint can be empty when a client gets no answers while its start still runs, as `head` has not written yet. The run fails all the same.
+
+### Code round 3 — the same range
+
+Reviewer: code-reviewer, 12 mutations. Round 2's five findings fixed. 2 Lows, and GS3-1 again as a Nit.
+
+- **G3-1, Low:** the limit on the error output of fio's start had no test that fails without it.
+- **G3-2, Low:** a fio that failed under the first fault was reported as too short a load.
+
+**Resolution:** both fixed in 5a21f760.
+
+### Code round 4 — 904495c0..5a21f760
+
+Reviewer: code-reviewer, 4 mutations, each caught. Nothing found. **Clear.**
