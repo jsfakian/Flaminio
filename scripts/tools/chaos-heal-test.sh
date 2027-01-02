@@ -6,7 +6,7 @@ if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); 
     echo "chaos-heal-test: needs bash >= 4.4 (found $BASH_VERSION); skipped"
     exit 0
 fi
-for tool in python3 jq; do
+for tool in python3 jq pgrep; do
     command -v "$tool" >/dev/null || {
         echo "chaos-heal-test: needs $tool"
         exit 1
@@ -39,14 +39,38 @@ for tool in ssh scp sudo systemctl systemd-run tc iptables ping virsh; do
     chmod +x "$t/bin/$tool"
 done
 
+# In a VM, for node.sh up, which runs whole: its unit's state is in STATE. Knob crashes: the node ends at once.
+mkdir -p "$t/vm" "$t/home/flaminio/dataplane/target/release"
+stub() {
+    printf '#!/usr/bin/env bash\n%s\n' "$2" >"$t/vm/$1"
+    chmod +x "$t/vm/$1"
+}
+stub sudo 'exec "$@"'
+stub modprobe :
+stub findmnt 'exit 1'
+stub flaminio-io :
+mv "$t/vm/flaminio-io" "$t/home/flaminio/dataplane/target/release/"
+stub journalctl 'if [[ $(<"$STATE") == active ]]; then echo serving replicas; else echo JOURNAL-LINE; fi'
+stub systemctl 'case "$*" in
+    "is-active --quiet flaminio-node") [[ $(<"$STATE") == active ]] ;;
+    "stop flaminio-node") echo inactive >"$STATE" ;;
+    "reset-failed flaminio-node") [[ $(<"$STATE") == failed ]] && echo inactive >"$STATE" ;;
+    *) exit 1 ;;
+esac'
+# As the real one: a unit that has failed is still loaded.
+stub systemd-run '[[ $(<"$STATE") == inactive ]] || { echo "Unit flaminio-node.service was already loaded" >&2; exit 1; }
+if [[ -e $CASE/crashes ]]; then echo failed; else echo active; fi >"$STATE"'
+
 # The VMs. Files of the case: node.VM (its unit's state), cut.VM (cut off), qdisc.VM, etcd and meta (fl-w's units), unit.NAME.
 # Knobs, each "PATTERN" of calls, or "PATTERN|TEXT":
 #   lost       not done, and ssh fails      late      done, but ssh fails       fail     exits 1, not done
 #   hollow     exits 0, but nothing is done or said (a full disk in the VM)     say      the same, and it says TEXT
 #   once       a knob's name: that one goes after its first call
 #   signal     the signals TEXT come during the first such call     unread    the terminal is closed then: its reader ends
-# And: full (no file of this machine grows past 1 KiB by python3), no-sync (its fsync fails), sick (fl-w's member needs so
+#   hang       it never ends, nor by a Ctrl-C  flood    it prints without end, and does not mind that nobody reads it
+# And: crash (this machine goes as it writes to the ledger), full (no file of this machine grows past 1 KiB by python3), no-sync (its fsync fails), sick (fl-w's member needs so
 # many more `sleep`s).
+printf 'VM_BIN=%q VM_HOME=%q\n' "$t/vm" "$t/home" >>"$t/repo/scripts/lib.sh"
 cat >>"$t/repo/scripts/lib.sh" <<'FAKES'
 # The first to source this is the script under test; `node up` is another.
 [[ -e $CASE/pid ]] || echo $$ >"$CASE/pid"
@@ -70,6 +94,8 @@ call() { # WORDS: the whole call
         rm "${CASE:?}/signal"
         for sig in $text; do kill "-$sig" "$(<"$CASE/pid")"; done
     fi
+    if matches hang "$1"; then bash -c 'trap "" INT; echo $$ >>"$CASE/hung"; exec sleep 98765'; return 0; fi
+    if matches flood "$1"; then echo "$BASHPID" >>"$CASE/hung"; while :; do echo active; done 2>/dev/null; fi
     if matches lost "$1"; then return 255; fi
     if matches fail "$1"; then echo $'no\e[31m' >&2; return 1; fi
     if matches hollow "$1"; then return 0; fi
@@ -82,7 +108,11 @@ effect() {
     local vm=${1%% *} c=${1#* } unit
     case $c in
         "node.sh down") echo inactive >"$CASE/node.$vm" ;;
-        "node.sh up") echo active >"$CASE/node.$vm"; printf '%s\n' "$ENV_VARS" >>"$CASE/env" ;;
+        "node.sh up")
+            printf '%s\n' "$ENV_VARS" >>"$CASE/env"
+            cat "$SCRIPTS/guest/common.sh" "$SCRIPTS/guest/node.sh" >"$CASE/node-script.$vm"
+            eval "env $ENV_VARS DEVICE=/dev/x HOME=\$VM_HOME PATH=\$VM_BIN:\$PATH STATE=\$CASE/node.$vm FLAMINIO_SCRIPT_TEST=1 RECORDS_DIR=\$CASE/none \
+                bash \$CASE/node-script.$vm up" ;;
         "node.sh list") [[ $(<"$CASE/node.$vm") == active ]] && echo "ok limit 8 vol1 target" ;;
         "partition.sh on") touch "$CASE/cut.$vm" ;;
         "partition.sh off") rm -f "${CASE:?}/cut.$vm" ;;
@@ -120,10 +150,19 @@ sleep() {
     SECONDS=$((SECONDS + $1))
     [[ ! -e $CASE/sick ]] || (($(wc -l <"$CASE/slept") < $(<"$CASE/sick"))) || rm "${CASE:?}/sick"
 }
+# The time limit of a call: a short one if something hangs, but for LONG.
+read() {
+    if [[ $* == *" -t "* ]]; then
+        echo "$3 $(tail -n 1 "$CASE/calls")" >>"$CASE/limits"
+        [[ ! -e $CASE/hang || -n ${LONG:-} ]] || set -- "$1" "$2" 0.7 "${@:4}"
+    fi
+    builtin read "$@"
+}
 python3() {
     if [[ -e $CASE/no-sync ]]; then
         set -- "${@//os.fsync(fd)/os.fsync(999)}"
     fi
+    if [[ -e $CASE/crash ]]; then set -- "${@//os.write(fd, line)/os._exit(9)}"; fi
     if [[ -e $CASE/full ]]; then (ulimit -f 1; command python3 "$@"); else command python3 "$@"; fi
 }
 FAKES
@@ -144,7 +183,8 @@ fresh() {
     for knob; do if [[ $knob == *=* ]]; then printf '%s\n' "${knob#*=}"; fi >"$s/${knob%%=*}"; done
 }
 has() { printf '%s\n' "$@" >>"$d/heal-ledger"; } # LINE...: in the ledger
-world() { env ${unpipe[@]+"${unpipe[@]}"} "PATH=$t/bin:$PATH" "CASE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 AS=io BENCH_HASH=x FLAMINIO_IO=/x timeout 60 "$@"; }
+extra=() # of the caller's environment
+world() { env ${extra[@]+"${extra[@]}"} ${unpipe[@]+"${unpipe[@]}"} "PATH=$t/bin:$PATH" "CASE=$s" "LOCAL_STATE_DIR=$s/lab" FORMAT=1 AS=io BENCH_HASH=x FLAMINIO_IO=/x timeout 60 "$@"; }
 # run COMMANDS: in a shell that has sourced the script, as the run does.
 run() {
     rc=0
@@ -168,6 +208,18 @@ ledger_is() {
     (($# == 0)) || want=$(printf '%s\n' "$@")
     got=$(tail -n +2 "$d/heal-ledger")
     [[ $got == "$want" ]] || fail "the ledger has: ${got//$'\n'/; }"
+}
+# No process of a call that was given up is left.
+gone() {
+    local pid
+    [[ -s $s/hung ]] || fail "the case: nothing hung"
+    while read -r pid; do
+        ! kill -0 "$pid" 2>/dev/null || {
+            fail "process $pid is left"
+            # Only if it is that one.
+            [[ $(ps -o args= -p "$pid") != *"sleep 98765"* && $(ps -o args= -p "$pid") != *"$t/repo/"* ]] || kill -KILL "$pid"
+        }
+    done <"$s/hung"
 }
 # Every VM is as before the run.
 healthy() {
@@ -278,6 +330,13 @@ part_ledger() {
     has "healed restart fl-b"
     run "ledger_open \$d"
     fails
+
+    what="a full ledger, whose last line has no newline"
+    fresh
+    { python3 -c 'print("healed restart fl-b\n" * 9998, end="")'; printf 'intend restart fl-b'; } >>"$d/heal-ledger"
+    run "ledger healed restart fl-b"
+    fails
+    said "it is full"
 
     what="what is open"
     fresh
@@ -431,6 +490,18 @@ part_torn() {
     exits 0
     healthy
     ledger_is "intend delay fl-a" "healed delay fl-a" "intend partition fl-b" "healed partition fl-b"
+    what="the same, and then a crash at the next write"
+    fresh
+    printf 'intend partition fl-b' >>"$d/heal-ledger"
+    touch "$s/crash"
+    run "ledger intend delay fl-b"
+    exits 9
+    opened "partition fl-b"
+    fresh
+    printf 'intend partition fl-b\000\000' >>"$d/heal-ledger"
+    run "ledger intend delay fl-b"
+    exits 0
+    ledger_is "intend partition fl-b" "intend delay fl-b"
     what="the same, and then a write that fails"
     fresh
     printf 'intend partition fl-b' >>"$d/heal-ledger"
@@ -549,6 +620,38 @@ part_kinds() {
     # Nothing of the caller's environment, and never a format.
     grep -q "FORMAT=0" "$s/env" || fail "the node was started with $(<"$s/env")"
     ! grep -q "FLAMINIO_IO=/x" "$s/env" || fail "the node was started with another binary"
+
+    what="the caller's environment"
+    # Every variable that node_env reads, but for those of lab.conf.
+    # shellcheck disable=SC2016 # the shell's
+    run 'declare -f node_env | grep -oE "[$][{]?[A-Z][A-Z0-9_]*" | tr -d "\${" | sort -u; node_env fl-b >"$CASE/plain"'
+    mapfile -t names < <(grep -vxF "$(sed -nE 's/^: "\$\{([A-Z0-9_]+):=.*/\1/p' "$scripts/lab.conf")" "$s/out")
+    { ((${#names[@]} >= 20)) && [[ " ${names[*]} " == *" STATE_DIR "* ]]; } || fail "it found only: ${names[*]}"
+    extra=("${names[@]/%/=77}")
+    # shellcheck disable=SC2016 # the shell's
+    run 'node_env fl-b >"$CASE/set"; diff "$CASE/plain" "$CASE/set" >&2'
+    extra=()
+    exits 0
+
+    what="a node that crashes as it starts"
+    fresh crashes
+    has "intend restart fl-b"
+    broken restart
+    again
+    exits 1
+    [[ $(<"$s/node.fl-b") == failed ]] || fail "the case: it is $(<"$s/node.fl-b")"
+    ! grep -rl JOURNAL-LINE "$d" "$s/out" "$s/err" || fail "a line of the journal is kept"
+    grep -qF "node up fl-b failed (exit 1). Its log: scripts/lab.sh exec fl-b sudo journalctl -n 50 -u flaminio-node" "$d/restore.log" || fail "it does not name the log"
+    rm "${s:?}/crashes"
+    again
+    exits 0
+    healthy
+    what="a node whose stop fails"
+    fresh "fail=node.sh down"
+    run "inject restart fl-b fl-a"
+    fails
+    said "node down fl-b failed (exit 1)"
+    unsaid "31m"
 
     what="the line is in the ledger before the first call"
     fresh lost=.
@@ -746,6 +849,67 @@ CALLS
     (($(grep -c "not undone:" "$s/err") == 7)) || fail "it names $(grep -c "not undone:" "$s/err") of 7"
     opened "$(printf '%s\n' "restart fl-b" "partition fl-b" "witness fl-w" "delay fl-b" "kill fl-a" "client fl-a $history-3" "fio fl-b $fio-3")"
 }
+# A VM that never answers, or that never ends its answer.
+part_silent() {
+    local a mode pattern
+    for a in restart partition witness delay kill client fio; do
+        what="the limits of $a"
+        fresh
+        [[ $a == client || $a == fio ]] || run "inject $(args "$a")"
+        broken "$a"
+        run "heal $(args "$a")"
+        exits 0
+        # What the scripts themselves wait for, and the connection. The call may not have begun when the limit is noted, so
+        # each has its own number of them.
+        case $a in
+            restart) pattern="180 180 " ;;
+            witness) pattern="240 " ;;
+            kill) pattern="120 180 " ;;
+            client | fio) pattern="90 " ;;
+            *) pattern="" ;;
+        esac
+        [[ $(cut -d' ' -f1 "$s/limits" | grep -vx 60 | tr '\n' ' ') == "$pattern" ]] || fail "$(<"$s/limits")"
+    done
+    for mode in hang flood; do
+        what="$mode: one VM, and the others are healed"
+        everything "$mode=^fl-b "
+        again
+        exits 1
+        grep -q "ended: " "$d/restore.log" || fail "it does not say why"
+        said "not undone: partition on fl-b"
+        [[ $(<"$s/unit.$history-3") == inactive && $(<"$s/node.fl-a") == active && $(<"$s/meta") == active ]] || fail "it healed no other"
+        opened "$(printf '%s\n' "restart fl-b" "partition fl-b" "delay fl-b" "fio fl-b $fio-3")"
+        gone
+        rm "${s:?}/$mode"
+        again
+        exits 0
+        healthy
+    done
+    what="a Ctrl-C during a call that never ends"
+    fresh "hang=slow off"
+    has "intend delay fl-b"
+    broken delay
+    rm -f "${s:?}/pid"
+    # In a group of its own, as a terminal has it. The limit is far away.
+    # shellcheck disable=SC2016 # Python
+    python3 -I -c 'import os, signal, subprocess, sys, time
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, start_new_session=True)
+for _ in range(1000):
+    if os.path.exists(sys.argv[1] + "/hung"):
+        break
+    time.sleep(0.02)
+os.killpg(p.pid, signal.SIGINT)
+try:
+    sys.exit(p.wait(20))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    sys.exit(99)' "$s" env "PATH=$t/bin:$PATH" "CASE=$s" "LOCAL_STATE_DIR=$s/lab" "RUN_DIR=$d" LONG=1 bash "$t/repo/scripts/checks/chaos-heal.sh" >"$s/out" 2>"$s/err"
+    rc=$?
+    exits 1
+    said "interrupted: what is not healed yet stays in the ledger"
+    gone
+    opened "delay fl-b"
+}
 part_ends() {
     local sig
     what="a full disk"
@@ -798,7 +962,7 @@ part_ends() {
 # At the same time, each with cases of its own. PARTS: only these.
 pids=()
 for part in ${PARTS:-seed ledger refused refused2 torn inject_restart inject_partition inject_witness inject_delay inject_kill \
-    heal_restart heal_partition heal_witness heal_delay heal_client heal_fio kinds all left ends}; do
+    heal_restart heal_partition heal_witness heal_delay heal_client heal_fio kinds all left silent ends}; do
     ("part_$part"; exit "$failed") &
     pids+=($!)
 done

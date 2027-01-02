@@ -12,8 +12,12 @@
 # A fault counts as healed only on an answer that says so. An `ssh` that fails is no answer, nor is a script's exit
 # status alone: in a VM whose disk is full, run_on_vm runs an empty script, which succeeds.
 
-# Nothing of the caller's environment changes a node's binary or its disk, or who asks the metadata service.
-unset ENV_VARS BENCH_HASH FLAMINIO_IO AS DEVICE RERUN
+# Nothing of the caller's environment changes how a node starts, or who asks the metadata service. The second to the last
+# line are all that node_env reads but for lab.conf's: a node always starts with its defaults, also its directories.
+unset ENV_VARS AS DEVICE RERUN
+unset BENCH_HASH FLAMINIO_IO ZERO_COPY NO_VERIFY QUEUES POLL_US GATHER_US COMMIT_TARGET_MIB FLUSH_COALESCE SYNC_COMMITS
+unset PIPELINED_COMMITS FIRST_FIT DEFER_TASKRUN CLOCK_CONTRACT STATE_DIR MAX_VOLUMES MAX_MAINTENANCE SCRUB_RATE_MIB
+unset SCRUB_PERIOD_HOURS
 export FORMAT=0
 # lab.sh's functions: with `help` it runs nothing else.
 # shellcheck source=../lab.sh
@@ -144,21 +148,21 @@ def append(words):
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
     fcntl.flock(fd, fcntl.LOCK_EX)
     lines, end, tail = read(fd)
-    before = b""
+    line += b"\n"
     if isinstance(tail, list) and tail[0] != "healed":
-        before = " ".join(tail).encode() + b"\n"
+        # It stays where it is: without it, a crash here would lose an open action.
+        end += len(" ".join(tail))
+        line = b"\n" + line
         lines.append(tail)
     # With the first line and this one.
     if len(lines) + 2 > (LAST_INTEND if words[0] == "intend" else LINES):
         refuse("it is full")
     try:
         os.ftruncate(fd, end)
-        put(fd, before + line + b"\n")
+        put(fd, line)
     except OSError:
-        # No part of a line stays, but what it had said before. If that fails too, what stays is passed over.
+        # No part of the line stays. If that fails too, what stays is passed over.
         os.ftruncate(fd, end)
-        if before:
-            os.write(fd, before[:-1])
         raise
 
 
@@ -254,11 +258,67 @@ next_fault() {
 
 # --- What a VM is told and asked ---
 
-# act CMD...: its output is a VM's, and shown only quoted, if it fails. A VM that prints without end ends the call.
+# How long a call may take, in s, with its connection: `patience=N act ...` for one that needs longer than `act` allows it.
+patience=60
+
+# end_call PID: ends a process that this shell has not waited for, and all that it started. Each one is stopped before its
+# children are listed, so none of them can go, and leave its number to another process, before it is killed.
+end_call() {
+    local child
+    kill -STOP "$1" 2>/dev/null
+    for child in $(pgrep -P "$1"); do end_call "$child"; done
+    kill -KILL "$1" 2>/dev/null
+}
+
+# limited CMD...: CMD, and its output once it has ended. After `patience` s, or 64 KiB, it is ended here instead, with
+# everything that it started here, and that is a failure.
+limited() (
+    out="" rc=0
+    # It waits for its input's end after CMD, so its number is its own until then.
+    coproc call {
+        ("$@") </dev/null
+        rc=$?
+        exec >&-
+        read -r _
+        exit "$rc"
+    }
+    # shellcheck disable=SC2154 # coproc sets it
+    pid=$call_PID
+    # Such a job may ignore a Ctrl-C. While this shell ignores one as well, it goes on.
+    for sig in INT TERM; do
+        # shellcheck disable=SC2064 # now
+        [[ $(trap -p "$sig") == "trap -- '' "* ]] || trap "end_call $pid; exit 1" "$sig"
+    done
+    read -r -t "$patience" -N 65536 -u "${call[0]}" out || rc=$?
+    if ((rc == 1)); then
+        to=${call[1]}
+        exec {to}>&-
+        rc=0
+        wait "$pid" || rc=$?
+    else
+        # wait would tell that it was killed.
+        { end_call "$pid"; wait "$pid"; } 2>/dev/null
+        if ((rc == 0)); then note "ended: it prints without end"; else note "ended: no answer within $patience s"; fi
+        rc=124
+    fi
+    printf '%s' "$out"
+    exit "$rc"
+)
+merged() { "$@" 2>&1; }
+quiet() { "$@" 2>/dev/null; }
+
+# act CMD...: if it fails, its output is shown, quoted: it is a VM's. Not that of a node's start or stop, which has lines
+# of the node's journal: they do not belong in a file that a run keeps (S14).
 act() {
-    local out rc=0
-    out=$("$@" 2>&1 </dev/null | head -c 65536) || rc=$?
+    local out rc=0 patience=$patience
+    # A command of lab.sh makes several calls, and a node may take 90 s to stop and 60 s to start.
+    [[ $patience != 60 || $1 == guest || $1 == vssh ]] || patience=180
+    out=$(limited merged "$@") || rc=$?
     ((rc == 0)) && return
+    if [[ $1 == node ]]; then
+        note "node $2 $3 failed (exit $rc). Its log: scripts/lab.sh exec $3 sudo journalctl -n 50 -u flaminio-node"
+        return "$rc"
+    fi
     ((${#out} <= 500)) || out=${out: -500}
     note "failed (exit $rc): $(printf %q "$out")"
     return "$rc"
@@ -268,7 +328,7 @@ act() {
 says() {
     local pattern=$1 rc=0
     shift
-    answer=$("$@" 2>/dev/null </dev/null | head -c 65536) || rc=$?
+    answer=$(limited quiet "$@") || rc=$?
     ((rc != 0)) || [[ ! $answer =~ $pattern ]] || return 0
     note "not confirmed (exit $rc): $(printf %q "${answer:0:500}")"
     return 1
@@ -323,12 +383,13 @@ do_fault() {
                 says '^ping=1$' ping_from "$peer" "$vm"
             ;;
         witness)
-            act vssh "$vm" "sudo systemctl stop flaminio-meta && sudo systemctl stop flaminio-etcd" &&
+            # systemd gives each of them 90 s to stop.
+            patience=240 act vssh "$vm" "sudo systemctl stop flaminio-meta && sudo systemctl stop flaminio-etcd" &&
                 says $'^inactive\ninactive$' states "$vm" flaminio-etcd flaminio-meta
             ;;
         # A timer on the VM ends it after 80 s, whatever becomes of this machine.
         delay) act guest "$vm" chaos.sh slow on 100ms 80 && says $'^qdisc netem 49: root( [^\n]*)?$' link "$vm" ;;
-        kill) act guest "$vm" chaos.sh kill-node "$peer" && says '^(inactive|failed)$' states "$vm" flaminio-node ;;
+        kill) patience=120 act guest "$vm" chaos.sh kill-node "$peer" && says '^(inactive|failed)$' states "$vm" flaminio-node ;;
     esac
 }
 
@@ -345,7 +406,7 @@ undo() {
         delay) act guest "$vm" chaos.sh slow off && undelayed "$vm" ;;
         # One that has ended by itself is no failure: its state decides.
         client | fio)
-            act guest "$vm" history.sh unit-kill "$peer" || true
+            patience=90 act guest "$vm" history.sh unit-kill "$peer" || true
             says '^(inactive|failed)$' guest "$vm" history.sh unit-state "$peer"
             ;;
     esac

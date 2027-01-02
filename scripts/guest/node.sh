@@ -98,6 +98,8 @@ up() {
     [[ ${PIPELINED_COMMITS:-0} == 1 ]] && args+=(--pipelined-commits)
     [[ ${FIRST_FIT:-0} == 1 ]] && args+=(--first-fit)
     [[ ${DEFER_TASKRUN:-0} == 1 ]] && args+=(--defer-taskrun)
+    # One that has crashed is still loaded, and would refuse the new one.
+    sudo systemctl reset-failed "$unit" 2>/dev/null || true
     sudo systemd-run --quiet --unit="$unit" --property=Restart=no "$bin" "${args[@]}"
     local ready="serving replicas"
     for _ in $(seq 1 120); do
