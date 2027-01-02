@@ -638,3 +638,18 @@ Reviewer: code-reviewer. The checker's cuts and deadlines are sound; 22 mutation
 
 **Resolution:** all fixed. GS1-2, GS1-6, GS1-7 and G1-3 in ed8e2ae1 and 8c657ec1; GS1-4 in f521a4ea, one budget for the whole run; G1-1, GS1-1, GS1-3, GS1-5 and G1-2 in f15fcb8c.
 Between the rounds: the run (H2) in 32aefd36, and the docs (D).
+
+### Security round 2 — round 1's fixes, H2 and D, cfefdb17..7658588f
+
+Reviewer: security-reviewer. Round 1's seven fixes hold. No way from a VM to code on the workstation or a physical server. 1 Medium, 1 Low.
+
+- **GS2-1, Medium:** the error output of a client's or fio's start had no limit: a VM could fill the workstation's disk.
+- **GS2-2, Low:** the run ended a child by its number after bash had reaped it: the number could be another process's.
+
+### Code round 2 — the same range
+
+Reviewer: code-reviewer, about 40 mutations. Round 1's fixes hold. No way to an OK after a lost write, nor to a fault, client or fio job left behind. 2 Lows, 3 Nits.
+
+- **G2-1, Low:** a fio that ended before the first fault was not noticed, as its local waiter outlives it by up to 10 s.
+- **G2-2, Low:** three guards had no test: the pairing of a fault with its healing, the restore's wait, and its end of fio's waiter.
+- **Nits:** G2-3, the build changed the run's directory; G2-4, the lab guide left out three refusals; G2-5, the test could signal a reused process id.

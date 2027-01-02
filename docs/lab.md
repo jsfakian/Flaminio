@@ -1679,7 +1679,8 @@ fails the run too. So does a round without a fault, a kill without a write in fl
 - a clock is not admitted, the store identity mode is not active, a link is cut or slow, or fl-w's services do not answer;
 - an earlier run from this workstation is not healed;
 - either data node has another volume, which the kills would hit;
-- `VOL` is named as a volume of the CSI driver or of another check, has other than 2 replicas with a minimum of 1, or fewer than 8 chunks.
+- `VOL` is named as a volume of the CSI driver or of another check, has other than 2 replicas with a minimum of 1, or fewer than 8 chunks;
+- one of the four checked chunks is not on fl-a and fl-b, `SIZE` is not whole MiB, or fio would reach the checked block of chunk n/2.
 
 fio overwrites `VOL`. Each node that the run restarts starts with the lab's defaults: a node that you had started with other settings, such as
 `STATE_DIR` or `ZERO_COPY`, does not get them back.
