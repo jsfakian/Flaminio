@@ -140,6 +140,7 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/gray-failure-test.sh
 	@bash scripts/tools/chaos-guest-test.sh
 	@bash scripts/tools/chaos-heal-test.sh
+	@bash scripts/tools/chaos-history-test.sh
 	@bash scripts/tools/csi-expand-test.sh
 	@bash scripts/tools/qos-check-test.sh
 	@bash scripts/tools/pki-renew-test.sh
@@ -386,8 +387,8 @@ gray-failure-check: ## With the link of a replica's node slow, reads go to the o
 	TARGET='$(TARGET)' REPLICAS='$(REPLICAS)' MODE='$(MODE)' CONFIRM='$(CONFIRM)' scripts/checks/gray-failure.sh
 
 .PHONY: chaos
-chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover
-	ROUNDS=$(or $(ROUNDS),4) $(LAB) chaos
+chaos: ## ROUNDS (4) of random faults on VOL (vol1) under SIZE (4G) of verified writes, each ending with the target killed and a verified failover; then four blocks' histories are checked for lost writes and stale reads (SEED=n: the same faults again)
+	@$(LAB) chaos
 
 .PHONY: chaos-heal
 chaos-heal: ## Undoes what an interrupted chaos run left: its faults, clients and fio jobs (RUN_DIR=.lab/chaos/run-<16 hex>); safe to repeat

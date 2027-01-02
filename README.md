@@ -40,7 +40,8 @@ and you restore from an encrypted, immutable backup.
 > - a pod reads its volume at 91% of the raw disk at QD1 (69% at QD32, 55% for 1M sequential:
 >   [work in progress](docs/followups.md));
 > - a chaos run (replica restarts, partitions, metadata outages, slow links, crashed targets)
->   loses no byte.
+>   found no corruption and no I/O error on 2026-10-09. It did not check for lost writes: `make chaos`
+>   now checks the histories of four blocks for them ([#49](docs/issues/49/spec.md); not yet run in the lab).
 
 ---
 
@@ -229,7 +230,7 @@ two-volume fault and performance qualification remain pending on admitted physic
 |---|---|
 | **0. Foundations** | On-disk format, replica store, single-node volumes, `ublk` frontend, benchmark harness |
 | **1. Replicated MVP** | Metadata service (etcd-backed), chunk placement, synchronous replication, ISR + epoch fencing + replica-confirmed leases, CSI driver (RWO, block + fs), device discovery and drain |
-| **2. Resilience** | Dirty-region resync, many-to-many rebuild, scrubbing (built: each node checks its own disk) and repair (not built), gray-failure detection (built, first step: reads prefer the quick replicas; its thresholds are not measured), live data-plane upgrade, chaos test suite |
+| **2. Resilience** | Dirty-region resync, many-to-many rebuild, scrubbing (built: each node checks its own disk) and repair (not built), gray-failure detection (built, first step: reads prefer the quick replicas; its thresholds are not measured), live data-plane upgrade, chaos test suite (built, first step: block histories are checked under `make chaos`'s faults; not run yet) |
 | **3. Security & DR** | Encryption at rest + KMS (Vault, KMIP), snapshots and clones, incremental S3 backups, immutable backups, restore to another cluster |
 | **4. Edge** | Compact mode, 1-node / 2-node + witness / 3-node topologies, TPM-sealed keys, async cross-cluster replication (edge → central), WAN-tolerant backups |
 | **5. Cloud** | Cloud KMS providers, instance-store NVMe, zone-cost-aware placement, autoscaler integration |

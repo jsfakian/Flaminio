@@ -180,6 +180,10 @@ still being collected needs another name, and a run whose `seal` fails is undeci
 - **An exit status alone confirms nothing:** with a full disk in the VM, `run_on_vm` runs an empty script, which succeeds. Each step is followed by a question whose answer must match.
 - **Each call to a VM has a limit** of time (60 s; `patience=N act …` for more) and of 64 KiB, after which it is ended and counts as not confirmed. A failed start or stop of a node shows its exit
   code and the command for its log, never the log (S14). A node always starts with `node_env`'s defaults, its directories too.
+- **The run (H2):** `ROUNDS` is 124 at most, as a round has at most 20 faults and the ledger takes no action after line 9,000. All histories together have 128 MiB, each client what is left
+  of it. `SIZE` is whole MiB. It also refuses an identity mode that is not active, a witness that is down, and a link that is not clean. Beyond the checker's pass, the verdict wants: each
+  round with a fault, its kill and both fio jobs logged; the segments of just this run, each on its node; a write in flight at each kill; no error of a live target. A failed `seal` is undecided.
+  After a failure the running segment's history is still fetched, without a verdict. A kill is marked after the client's SIGKILL. A second run that starts before the first has its ledger is not refused.
 - **The ledger's end:** a torn last line is passed over if it is the beginning of a valid one, as its action had not begun; a whole `intend` without its newline is open; a `healed`
   without one closes nothing. Any other bad line refuses the ledger. It takes no `intend` after line 9,000.
 - **`make chaos-heal` beside a run that still goes on** would heal that run's faults and end its clients: the docs say so.

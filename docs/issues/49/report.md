@@ -635,3 +635,6 @@ Reviewer: code-reviewer. The checker's cuts and deadlines are sound; 22 mutation
 
 - **G1-1, High:** a node whose unit was left `failed` could not be healed: `node.sh up` did not reset it, and systemd refuses such a unit.
 - **Nits:** G1-2, a crash while the ledger completes its last line could lose an open action; G1-3, the manifest's name was not durable.
+
+**Resolution:** all fixed. GS1-2, GS1-6, GS1-7 and G1-3 in ed8e2ae1 and 8c657ec1; GS1-4 in f521a4ea, one budget for the whole run; G1-1, GS1-1, GS1-3, GS1-5 and G1-2 in f15fcb8c.
+Between the rounds: the run (H2) in 32aefd36, and the docs (D).
