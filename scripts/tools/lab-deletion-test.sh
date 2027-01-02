@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Checks lab.sh's deletions (docs/issues/14, S5-S6; docs/issues/13, S13): delete_volume, the write
 # campaign's start, write_volume and its restore, extracted from lab.sh, against fake VMs and a
-# fake metadata service that record every call. Also what partition-test, domain-drain-test and
-# chaos put back when they are cut short. Run by `make lint`.
+# fake metadata service that record every call. Also what partition-test and domain-drain-test put
+# back when they are cut short. Run by `make lint`.
 #
 # The stubs are called indirectly, which shellcheck 0.9 (CI) takes for unreachable.
 # shellcheck disable=SC2317
@@ -714,10 +714,7 @@ puts_back() { # FUNCTION END RC CALLS: ended by END, it exits RC
 for end in "exit 1:1" 'kill -INT $$:130'; do
     puts_back cmd_partition "${end%:*}" "${end#*:}" "fl-a partition.sh off;probe fl-a stop reader;probe fl-a stop writer;"
     puts_back cmd_domain_drain_test "${end%:*}" "${end#*:}" "metactl undrain fl-b;metactl undrain fl-c;zone '';"
-    puts_back cmd_chaos "${end%:*}" "${end#*:}" "fl-a partition.sh off;fl-a chaos.sh slow off;fl-b partition.sh off;fl-b chaos.sh slow off;"
 done
-# Where a fault does not end, the trap goes on to the rest.
-puts_back cmd_chaos 'run_on_vm() { rec "$1 ${2##*/} ${*:3}"; return 1; }; exit 1' 1 "fl-a partition.sh off;fl-a chaos.sh slow off;fl-b partition.sh off;fl-b chaos.sh slow off;"
 # A Ctrl-C during a command whose output is discarded: what is left to do by hand is still said.
 lost="" puts_back cmd_domain_drain_test 'quiet() { kill -INT $$; sleep 1; }; quiet >/dev/null 2>&1' 130 "metactl undrain fl-b;metactl undrain fl-c;zone '';"
 for what in "undrain fl-b by hand" "undrain fl-c by hand" "clear the zone of fl-c by hand"; do

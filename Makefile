@@ -59,7 +59,7 @@ help: ## Show this help
 
 ##@ Development (local)
 
-.PHONY: build release test test-fixture crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
+.PHONY: build release test test-fixture crash-test sim fuzz fuzz-regressions meta-interop clock-interop initialization-interop history-lies csi-mount-test csi-admission-test lint fmt proto meta-vectors geometry-vectors disk-demo clean
 build: ## Build the data plane (debug) and the Go services
 	cd $(DATAPLANE) && $(CARGO) build
 	$(GO) build ./...
@@ -101,6 +101,9 @@ initialization-interop: ## Signed initialization tickets: real Go issuer against
 	FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(GO) test ./pkg/captoken -run '^TestInitializationInteropVectors$$' -count=1; \
 	cd $(DATAPLANE) && FLAMINIO_INITIALIZATION_VECTORS="$$initialization_vectors_file" $(CARGO) test -p flaminio-net --test initialization go_issued_initialization_credentials -- --exact --ignored
 
+history-lies: ## The check of a chaos run's block histories names each lie of a lying device (#49)
+	CARGO=$(CARGO) scripts/dev/history-lies.sh
+
 csi-mount-test: ## Opt-in, local root (sudo): the CSI image's own tools on disposable ext4 loops, readonly raw block on a local flaminio-io's read-only ublk devices (#79); not in test/CI, never on lab VMs
 	bash scripts/dev/csi-mount-test.sh
 
@@ -135,6 +138,9 @@ lint: ## clippy (warnings are errors), rustfmt, go vet, gofmt, buf lint, shellch
 	@bash scripts/tools/rebuild-test.sh
 	@bash scripts/tools/scrub-test.sh
 	@bash scripts/tools/gray-failure-test.sh
+	@bash scripts/tools/chaos-guest-test.sh
+	@bash scripts/tools/chaos-heal-test.sh
+	@bash scripts/tools/chaos-history-test.sh
 	@bash scripts/tools/csi-expand-test.sh
 	@bash scripts/tools/qos-check-test.sh
 	@bash scripts/tools/pki-renew-test.sh
@@ -187,7 +193,7 @@ contracts: ## Generated code, shared vectors, fuzz lockfile and Rust/Go interop
 	git diff --exit-code -- api/gen meta/testdata
 	cd $(DATAPLANE)/fuzz && $(CARGO) metadata --locked --format-version 1 >/dev/null
 	$(GO) test ./meta/service -count=1 -run '^TestReplicaIdentityV4Fixture$$'
-	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop
+	$(MAKE) --no-print-directory meta-interop clock-interop initialization-interop history-lies
 
 miri: ## Miri (nightly) on the data plane's unsafe code that runs without system calls
 	cd $(DATAPLANE) && MIRIFLAGS=-Zmiri-strict-provenance $(CARGO) +$(NIGHTLY) miri test -p flaminio-uring --lib aligned::tests::
@@ -381,8 +387,12 @@ gray-failure-check: ## With the link of a replica's node slow, reads go to the o
 	TARGET='$(TARGET)' REPLICAS='$(REPLICAS)' MODE='$(MODE)' CONFIRM='$(CONFIRM)' scripts/checks/gray-failure.sh
 
 .PHONY: chaos
-chaos: ## ROUNDS (4) of random faults under a verified write load; each round ends with the target killed and a verified failover
-	ROUNDS=$(or $(ROUNDS),4) $(LAB) chaos
+chaos: ## ROUNDS (4) of random faults on VOL (vol1) under SIZE (4G) of verified writes, each ending with the target killed and a verified failover; then four blocks' histories are checked for lost writes and stale reads (SEED=n: the same faults again)
+	@$(LAB) chaos
+
+.PHONY: chaos-heal
+chaos-heal: ## Undoes what an interrupted chaos run left: its faults, clients and fio jobs (RUN_DIR=.lab/chaos/run-<16 hex>); safe to repeat
+	@scripts/checks/chaos-heal.sh
 
 .PHONY: bench-writes
 bench-writes: ## Writes against raw O_DSYNC, each run from an empty, reset disk (NODE=b, RF=1, REPS=3, IDLE=300, SETTLE=300, ROUND=60, JOBS=regex, RETRIES=n, RESUME=dir); hours

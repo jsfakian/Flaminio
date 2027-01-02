@@ -558,3 +558,141 @@ Fixed by the orchestrator, taking the reviewer's fix. No rule narrowed; no risk 
   issuance has stopped.
 - **Nit (easy, fixed):** the rule now reads "never exits on its own except on a recorder
   failure", then the waiting behaviour.
+
+## Settled before implementation (2026-12-26)
+
+The code moved since the design's last review (#13, #15, #16, #17, #18, #44, #45, #46, #47, #70, #75, #83, #84, #90). These points win over the design
+and the contracts where they differ. The code was read at 0a063d0a. The lab was not touched. One choice is under "For the user" below; the units build its
+option A.
+
+**What the lab can do today**
+
+1. **`make chaos` runs on no host today.** `cmd_chaos` (`scripts/lab.sh:2600`) knows fl-a, fl-b and fl-w only. The data plane refuses to start on fl-a and
+   fl-b: a VM's clock is not admitted (#83, `clock_preflight` in `scripts/guest/common.sh`). The two physical servers are admitted, but nothing of the run
+   reaches them: `cmd_node`, `cmd_vol attach`, `run_detached`, `partition.sh` and `chaos.sh` go to VMs. So:
+   - **buildable and provable now:** the workload, the recorder, the checker and the lying device, in CI (S1–S8, S16, S17), and the harness against faked VMs
+     (S9–S15);
+   - **owed and blocked:** the lab run of the spec's Tests, with its figures (writes in flight at each kill, duration, fio measured again). It waits for a lab
+     whose data nodes are admitted. No bypass.
+2. **The run refuses up front.** Today it calls `ensure_nodes` first, which may activate the identity mode before the clock is refused. The new run asks each
+   data VM's `clock-check` before it changes anything, with the text of `gray-failure.sh:77`.
+3. **The Lab workflow is gone** (dcbb0caa: CI is on GitHub's runners; `.github/workflows/` has `ci`, `fuzz` and `nightly`). There is no artifact upload and no
+   `chaos` row of a workflow. S14 holds for what is kept in `.lab/chaos/`; S19's row is the one in `docs/ci.md`, "Lab checks". The spec's "Lab
+   workflow's `chaos` check" falls away: the owed run is one, by hand.
+
+**What exists already**
+
+4. **`golang.org/x/sys` is a direct requirement** (`go.mod:15`). `go.mod` does not change.
+5. **`write-load.sh` has `OFFSET`** (#46), default 0. There is no `OFFSET_BYTES`, and the script does not change. `write_load` (`lab.sh:953`) does not pass an
+   offset, so the run calls `run_detached` itself, as `scrub.sh:214` does.
+6. **No `node.sh attached`.** Since #15 a node serves several volumes, and `node_device VM VOL` (`lab.sh:945`) asks for one by name: it answers only with the running
+   device of exactly that volume. That is S9's check. The device is `/dev/ublkb<N>`, another one at each attach, never a fixed `/dev/ublkb1`.
+7. **`chaos.sh slow on DELAY SECONDS`** has a timer on the VM that ends the delay (#47). The run uses it, with 80 s for the 20 s fault. This answers half of
+   follow-up 22.5. A cut has no timer: `make chaos-heal` ends it, over the libvirt network, which the cut does not touch.
+8. **`metactl attach`'s answer** stays inside `cmd_vol` and is not printed. S14's rule and its test stay.
+
+**Where things live**
+
+9. **The run is a script of its own,** `scripts/checks/chaos.sh`, in the form of `rebuild.sh` and `gray-failure.sh`. `cmd_chaos` becomes the one line that
+   `cmd_rebuild_test` is, and `chaos_fault` goes. The ledger, the faults and the healing are `scripts/checks/chaos-heal.sh`, which the run sources and
+   `make chaos-heal RUN_DIR=…` runs. The two cases of `cmd_chaos` in `lab-deletion-test.sh:717-720` test a trap that no longer exists: they go, and the new tests cover
+   more.
+10. **Undoing has the form of the newer checks:**
+    - `trap interrupted HUP INT TERM PIPE` and `trap restore EXIT`; `restore` ignores further signals and turns `errexit` off;
+    - it writes to `restore.log`, or to nothing if the disk is full, and tells the terminal through descriptor 3 if that is still there;
+    - each step runs in a subshell; what is left is named with its command;
+    - it runs twice, 15 s apart, if something is left: a call cut off here may still be going on there.
+    The difference is the source of what to undo: the ledger, not variables, so that `make chaos-heal` does the same after a `kill -9`.
+11. **The caller's environment changes nothing.** The script unsets `ENV_VARS BENCH_HASH FLAMINIO_IO AS DEVICE RERUN` and sets `FORMAT=0`. Today
+    `FORMAT=1 make chaos` would reformat a replica at its first restart (`node_env`, `lab.sh:932`).
+
+**The run**
+
+12. **`SEED` changes its meaning.** Today it is fio's seed for `make chaos` too, undocumented. It is now the seed of the faults (S12): 1 to 18 decimal digits, no leading
+    zero; without one, the run draws it. fio keeps 7410. Bash's `>>` is arithmetic, so the generator masks; units.md has the formula and vectors, checked
+    in bash and Python. The state lives in the run's own shell: a `$(…)` would draw the same fault again and again.
+13. **Another volume on a data node** is a refusal, with nothing changed. When the design was written a node had one volume; now the kill and the restarts would
+    hit every volume there. `node.sh list` must show none but `VOL`.
+14. **More refused names.** The checks that came since make volumes too. S9's rule "named as another user's volume" now covers: `pvc-`, `bench-`, `bc-`, `cap-`,
+    `csi-expand-`, `dirty-resync-`, `gray-`, `qos-`, `rebuild-`, `releases-`, `resync-`, `scrub-`, `smoke-`, and `wbench`.
+15. **The blocks come from the volume's record,** not from 16 GiB: chunks 0, n/2, 3n/4 and n−1, the first block of each. fio writes from 4096 on, `SIZE` (4G). The run refuses a
+    volume with fewer than 8 chunks, one whose chunk n/2 fio would reach, and one without 2 replicas and a minimum of 1. For `vol1` that gives the design's chunks 0,
+    32, 48 and 63.
+16. **An earlier run that is not healed** (a ledger with an open line) is a refusal that names `make chaos-heal`. This also refuses a second run from the same workstation.
+17. **fl-w's fault stops and starts its two units,** `flaminio-meta` and `flaminio-etcd`. Today `cmd_meta up w` builds the service from the checkout and installs it on fl-w alone:
+    a chaos run could leave one instance on another version, or without a flag that it needs (#70, #75). Healthy means: both units active, the member's
+    `etcdctl endpoint health`, and an answer of that instance to `metactl`.
+18. **Each confirmation rests on a positive answer.** `partition.sh status` says `connected` also when `iptables` fails. So a cut is confirmed by `partitioned` and a
+    ping from the target that fails with ping's own exit code 1; a healed one by `connected` and a ping that is answered. An `ssh` that fails (255) confirms nothing.
+19. **The order at a kill:** `kill-at`; SIGKILL to the client's unit; wait until it is not active; `end`; collect; attach on the other node; the next client; fio's
+    verification; last, the killed node's start. The start deletes the dead device (`devices::cleanup`), and a client that still had it open could hold
+    that up.
+20. **Nothing is trusted that comes from a VM.** Every answer is matched whole against a pattern before it is used, and shown only with `printf %q` or
+    after such a match, fio's summary line included. A history is read with `head -c` of its budget plus one byte, never `cat`: one byte too many fails the run. The
+    decoders bound every length, and the report prints only parsed fields.
+
+**The delay's qdisc**
+
+21. **The handle does the whole of R2-S1, with no check before it.** Tried in a network namespace (iproute2 5.15): `tc qdisc del dev wg0 root handle 49:` fails with
+    "Invalid handle" on any other root qdisc, the default included, and changes nothing. `tc qdisc add … root handle 49: netem …` succeeds on the default
+    `noqueue 0:` and fails on any other. So `slow on` is delete ours, then add; `slow off` is delete ours, then show; the timer deletes ours only.
+    - `slow off` still fails if wg0 shows any netem, ours or not, as it does since #47.
+    - A delay left by the version before this one has another handle. `slow off` then fails and shows it; the lab guide has the command.
+    - `gray-failure.sh` does not change, and `gray-failure-test.sh` expects the new calls.
+
+**The tool**
+
+22. **`run --device` and S17 contradict each other** in the design: only `/dev/ublkb<N>` is valid, yet CI runs the tool on a temporary file. Settled: a block device
+    must be `/dev/ublkb<N>`; a regular file is taken only when the process is not root. In the lab the client is root, so it can never overwrite a file.
+23. **The final read had no trigger.** The design's client "exits after its final read", but nothing tells it when every ISR is full. Settled: on SIGTERM the client stops issuing,
+    waits up to 30 s for its answers, reads every block once, with a Checkpoint for each, and exits 0. The run waits for the full ISRs, then sends it. The segment before a
+    move back ends the same way, which costs nothing. After a failed operation, or with `kill-ready` made, SIGTERM ends the client with 1 and no such read.
+24. **A failed operation before `kill-ready`:** the client stops issuing, records the answers that still come, and exits 1. The design said only what happens after it. The run fails
+    either way (S10); going on would leave a write without an answer in every later slice of the check, until it cannot decide.
+25. **`end` finds the kill's samples in `kill-mark`,** beside the history. The CLI had no flag for them. No file: no kill. The run requires `killed` in the verdict for
+    each segment that it killed, so a lost `kill-mark` fails it.
+26. **Fields that the contract leaves open:**
+    - a Read's Invoke has zeros at offsets 40, 48 and 80;
+    - a Read that finds a whole value of another run or block records that value's id, nonce and block, with flag 0. Flag bit 0 is for content that is no whole
+      value; then 40, 48 and 80 are zero and 88 has the digest. The checker names both foreign content;
+    - an error Return of a Read has zeros there, one of a Write repeats its Invoke's;
+    - a Checkpoint has kind 1 and the op id and block of its Read, and zeros elsewhere; an End has op id 0 and kind 0.
+    Any other nonzero field is malformed. The value's 4096 bytes are in units.md: only the Go library reads them.
+27. **The last read of a block:** in the last segment, each block's last Invoke is a Read with a successful Return, invoked after every Write of that block has its Return. Otherwise
+    undecided.
+28. **`seal` works on macOS,** as `lib.sh` does; the rest of the tool uses Linux calls and lies in `_linux.go` files.
+
+**`run_detached`**
+
+29. **A name is optional,** through `DETACHED_UNIT`. A named unit's files (`~/.flaminio-lab/<unit>.rc`) could be an earlier job's, and the first poll would take its exit
+    code: so a name whose files exist is refused. A round's two fio jobs share the contract's name `flaminio-fio-<h>-<round>`, but run on different VMs.
+30. **Without a name nothing changes,** not even the remote command: seven scripts and their tests depend on it.
+
+**Checks and CI**
+
+31. **`check.rs` grew** (877 lines, most of it identity history). `COp`, `CKind` and `check_register` are at 587–706. The search is shared: a function with a budget and an initial value, which
+    `check_register` calls without a budget. `replacement.rs` and `mod.rs` call `check_register` as before.
+32. **Time.** `make race` has 21 minutes for a package and 30 for the job, and `meta/service` alone takes 8 to 12: `pkg/blockhistory` gets at most 20 s under the race detector.
+    `make contracts` has 30 minutes for the job; the lies add one small Rust example and a Go test. Each new script test ends in under 40 s, its groups in parallel;
+    `rebuild-test.sh` takes 34 s here.
+33. **CI's traps:** shellcheck 0.9.0 reports SC2317 for functions called through `try` or a trap (the workstation's 0.8.0 does not). SIGPIPE is ignored there: a test undoes it with
+    `env --default-signal=PIPE`, and ends a reader with SIGKILL.
+
+**ADRs.** None is needed, and none is contradicted. The history is a test's file format, not the product's. The kill ends a process, not a node: no shutdown is asserted
+(0015). Clock admission has no bypass (0020). The next free number is 0027.
+
+### For the user
+
+**Build the harness now, though no host can run it?** The tool, the checker and the lying device prove themselves in CI. The harness (units G, H1, H2, about half of the work) can be
+tested only against fakes until a lab has admitted data nodes (point 1).
+- **A. Build all of it now,** refusing the VMs, with the run owed. #13, #44, #45, #46 and #47 did the same. The risk: what the fakes get wrong shows only at the first real run.
+- **B. Build the tool, the checker and the lies now,** and the harness when a host can run it. Less unproven code. But `make chaos` keeps today's faults of its own (a fault that did not
+  happen is counted; an interrupted run heals two kinds of four), and S9–S15 stay open.
+- **C. Bring the run to the two physical servers in this step.** It would be the only way to a result soon. It cuts the overlay of shared servers and kills their data plane, beside
+  their Docker containers: this needs the guard of `phys_guarded` around every fault, a physical form of five helpers, a security review of its own, and your authorization
+  for each run.
+
+Recommendation: A, with C as a follow-up of #49. A keeps every approved rule, and C needs all of A first.
+
+**Answer (2026-12-26),** taken under the user's standing instruction to go with the recommendations; the user has not reviewed the text: **A,** build all of it now, with the lab
+run owed, and C as a follow-up.

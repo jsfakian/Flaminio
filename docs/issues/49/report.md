@@ -615,3 +615,91 @@ Reviewed commit 70f1816 (diff 435e159..70f1816). R13-B1 and the Nit fixed; nothi
 Nits included.
 
 Status: clear. Approval remains separate; no approval is inferred.
+
+## Implementation
+
+Built in the nine units of [units.md](units.md), from 415095c0 on.
+
+### Security round 1 — all units but H2 and D, 0a063d0a..cfefdb17
+
+Reviewer: security-reviewer. No way from a VM to code on the workstation or a physical host. 1 Medium, 4 Lows, 2 Nits.
+
+- **GS1-1, Medium:** a node that did not start again put lines of its journal into the kept `restore.log` (S14).
+- **GS1-2, Low:** a named `run_detached` printed a VM's bytes unchecked, of any length. **GS1-3, Low:** a VM that never answers held up the healing of all others.
+- **GS1-4, Low:** a well-formed history could keep the checker busy for over an hour. **GS1-5, Low:** the caller's environment still reached a healed node.
+- **Nits:** GS1-6, `RUN_DIR` pasted into a recipe; GS1-7, an exit code of 256 taken as success.
+
+### Code round 1 — the same range
+
+Reviewer: code-reviewer. The checker's cuts and deadlines are sound; 22 mutations caught. 1 High, 2 Nits.
+
+- **G1-1, High:** a node whose unit was left `failed` could not be healed: `node.sh up` did not reset it, and systemd refuses such a unit.
+- **Nits:** G1-2, a crash while the ledger completes its last line could lose an open action; G1-3, the manifest's name was not durable.
+
+**Resolution:** all fixed. GS1-2, GS1-6, GS1-7 and G1-3 in ed8e2ae1 and 8c657ec1; GS1-4 in f521a4ea, one budget for the whole run; G1-1, GS1-1, GS1-3, GS1-5 and G1-2 in f15fcb8c.
+Between the rounds: the run (H2) in 32aefd36, and the docs (D).
+
+### Security round 2 — round 1's fixes, H2 and D, cfefdb17..7658588f
+
+Reviewer: security-reviewer. Round 1's seven fixes hold. No way from a VM to code on the workstation or a physical server. 1 Medium, 1 Low.
+
+- **GS2-1, Medium:** the error output of a client's or fio's start had no limit: a VM could fill the workstation's disk.
+- **GS2-2, Low:** the run ended a child by its number after bash had reaped it: the number could be another process's.
+
+### Code round 2 — the same range
+
+Reviewer: code-reviewer, about 40 mutations. Round 1's fixes hold. No way to an OK after a lost write, nor to a fault, client or fio job left behind. 2 Lows, 3 Nits.
+
+- **G2-1, Low:** a fio that ended before the first fault was not noticed, as its local waiter outlives it by up to 10 s.
+- **G2-2, Low:** three guards had no test: the pairing of a fault with its healing, the restore's wait, and its end of fio's waiter.
+- **Nits:** G2-3, the build changed the run's directory; G2-4, the lab guide left out three refusals; G2-5, the test could signal a reused process id.
+
+**Resolution:** all fixed in 904495c0, but G2-4 in bb8ea43e.
+
+### Security round 3 — the fixes, 7658588f..904495c0
+
+Reviewer: security-reviewer. Both fixed, tried against a VM that floods, drips, closes or never ends either stream. Clear, with one Nit, left as it is:
+
+- **GS3-1, Nit:** the terminal's hint can be empty when a client gets no answers while its start still runs, as `head` has not written yet. The run fails all the same.
+
+### Code round 3 — the same range
+
+Reviewer: code-reviewer, 12 mutations. Round 2's five findings fixed. 2 Lows, and GS3-1 again as a Nit.
+
+- **G3-1, Low:** the limit on the error output of fio's start had no test that fails without it.
+- **G3-2, Low:** a fio that failed under the first fault was reported as too short a load.
+
+**Resolution:** both fixed in 5a21f760.
+
+### Code round 4 — 904495c0..5a21f760
+
+Reviewer: code-reviewer, 4 mutations, each caught. Nothing found. **Clear.**
+
+### Conformance round 1 — 0a063d0a..db4988d5
+
+Reviewer: conformance-checker. S1 to S19 pass. FAIL for the records only:
+
+- **Blocking, Low:** this report and follow-up 22.5 did not say that the lab run is owed.
+- **Low:** the refused volume names left out those of three checks: `du17-`, `rot16-` and `dz18`.
+- **Nits:** the lab guide did not say that a run which fails early has no verdict; `contracts.md` wanted of the checker that a Checkpoint's read is not foreign, which only the client ensures.
+
+**Resolution:** all fixed in the commit of this entry.
+
+### Conformance round 2 — db4988d5..964de57f
+
+Reviewer: conformance-checker. **PASS:** S1 to S19, the lab run pending.
+
+### CI round 1 — c279048a
+
+`make lint` failed in `chaos-history-test.sh`, "TERM as fio starts": exit 2, not 1. bash 5.2 (CI's; 5.1 here) cannot read the handler of a signal that comes while it reads a `$(…)`,
+and ends with a syntax error. Reproduced in a container with the same two traps: 11 of 3,000 signals. The undoing ran each time, from the EXIT trap; only the status was wrong. That
+trap now sets it.
+
+### Code round 5 — 5a21f760..6b912013
+
+Reviewer: code-reviewer. The change is sound. **G5-1, Low:** no test failed without it on bash 5.1. Fixed with the reviewer's case, in which the run's shell ends with 2; it fails with the old trap.
+
+### What is owed
+
+**`make chaos` has not run in the lab in this form.** The harness (S9 to S15) is tested against faked VMs only. The run needs data nodes whose clocks are admitted (#83), and no lab
+host that it reaches has one ([follow-ups §25](../../followups.md)). #49 stays open for it, and for its other steps.

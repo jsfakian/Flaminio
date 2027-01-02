@@ -1636,7 +1636,7 @@ the terminal and in `.lab/qos-check/<run>/restore.log`. After a `kill -9`, find 
 
 ```bash
 make bench-pod                    # NODE=fl-b RUNTIME=30: reads from a pod, against the raw disk
-make chaos                        # ROUNDS=4: faults under a verified write load, then a crash
+make chaos                        # ROUNDS=4 SEED=n SIZE=4G: faults under load, crashes, then the block histories are checked
 ```
 
 **`make bench-pod`.** A pod on `NODE` gets a 16 GiB Flaminio volume as a raw block device.
@@ -1650,19 +1650,59 @@ The table shows both, and the pod's share of raw. fio in the pod is built static
 `FIO_VERSION` tag of fio's repository (in fl-a), on the same pinned base image as the CSI
 driver.
 
-**`make chaos`.** `ROUNDS` rounds, alternating the target between fl-a and fl-b. Each round:
-1. fio writes 4 GiB of verified data on the target.
-2. Meanwhile, random faults hit the rest, one after another, until the load ends:
-   - a restart of the replica's node;
-   - the replica cut off the overlay for 15 s;
-   - fl-w's etcd member and metadata service down for 20 s;
-   - 100 ms added to every packet of the replica's for 20 s.
+**`make chaos`** (#49). `ROUNDS` rounds of faults on `VOL` (vol1), under two loads: fio writes `SIZE` (4G) of verified data, and a
+client, `flaminio-history`, writes and reads four blocks and records each request and its answer. The target alternates between
+fl-a and fl-b. **Not run yet in this form:** it refuses the lab VMs, whose clocks are not admitted (#83), and does not reach the
+physical servers ([follow-ups §25](followups.md)).
 
-   The load must finish with no errors. If the run is killed (`kill -9`), the fault of that moment stays: `make chaos`
-   arms no timer that would end it, as `make gray-failure-check` does. A slow link ends with
-   `scripts/lab.sh exec fl-b sudo tc qdisc del dev wg0 root` (or fl-a).
-3. Once every ISR is full again, the target's node is killed with SIGKILL, like a crash. The
-   volume fails over to the other node, and fio verifies every byte there.
+Each round:
+1. Once every ISR is full, fio starts on the target. Until it ends, faults hit the rest, one after another, 20 at most:
+   - the other data node stops for 10 s;
+   - it is cut off the overlay for 15 s;
+   - 100 ms are added to each packet that it sends, for 20 s (a timer there ends this after 80 s, whatever becomes of the run);
+   - fl-w's etcd member and metadata service stop for 20 s.
+
+   Each fault must be confirmed in effect, and then confirmed healed. fio must end with no error.
+2. Once every ISR is full again, the target's node is killed with SIGKILL while writes of the client are in flight.
+3. The volume fails over to the other node. A new client goes on there, and fio verifies every byte. Then the killed node starts.
+
+**What is checked.** At the end the checker looks for an order of all the client's requests that explains each answer, across the
+kills. If there is none, it names the block and the kind: `lost_write`, `stale_read`, `resurfaced_write` or `foreign_content`.
+This covers the first block of four chunks (0, n/2, 3n/4 and n−1 of n), not the volume: of the rest, fio's verification says only that
+its own writes are there. A record that is incomplete, or that the checker cannot decide within its limits, is `undecided`, and that
+fails the run too. So does a round without a fault, a kill without a write in flight, or an error while the target was alive.
+
+**The seed.** `SEED` (1 to 18 digits) fixes the sequence of the faults, not their timing. Without one, the run draws it, and prints and keeps it.
+`ROUNDS` is 124 at most, and all histories together 128 MiB: a run that needs more fails.
+
+**It refuses, with nothing changed,** if:
+- a clock is not admitted, the store identity mode is not active, a link is cut or slow, or fl-w's services do not answer;
+- an earlier run from this workstation is not healed;
+- either data node has another volume, which the kills would hit;
+- `VOL` is named as a volume of the CSI driver or of another check, has other than 2 replicas with a minimum of 1, or fewer than 8 chunks;
+- one of the four checked chunks is not on fl-a and fl-b, `SIZE` is not whole MiB, or fio would reach the checked block of chunk n/2.
+
+fio overwrites `VOL`. Each node that the run restarts starts with the lab's defaults: a node that you had started with other settings, such as
+`STATE_DIR` or `ZERO_COPY`, does not get them back.
+
+**What is kept,** in `.lab/chaos/run-<16 hex>/`: `report`, `verdict.json`, the histories (`segment-<n>`) and their `manifest`, `faults.log`, `fio.log`,
+`seed`, `heal-ledger`, and after a failure `restore.log`. The `manifest` and `verdict.json` are written by the check at the end: a run that fails before
+it says why in `report`, and has no verdict. The run deletes none of it, nor the histories on the VMs, in
+`~/.flaminio-lab/chaos-<16 hex>/`. To check a kept run again:
+
+```bash
+cargo run --release --manifest-path dataplane/Cargo.toml -p flaminio-repl --example check_history -- \
+    --manifest .lab/chaos/run-<16 hex>/manifest
+```
+
+**If it is interrupted** it heals its faults and ends its clients and fio jobs, and names what it could not undo. After a `kill -9`:
+
+```bash
+make chaos-heal RUN_DIR=.lab/chaos/run-<16 hex>   # from the run's ledger; safe to repeat
+```
+
+Never run it beside a run that still goes on: it cannot tell, and would heal that run's faults and end its clients, so the run fails. A delay that a version
+before #49 left behind is not its own; end that with `scripts/lab.sh exec fl-b sudo tc qdisc del dev wg0 root` (or fl-a).
 
 ## Physical nodes (qualified clock)
 
@@ -1835,7 +1875,7 @@ an image file without its marker, and leaves a `wg0.conf` that is not the lab's.
 | `make partition-test` | lab | 3–5 min | the old target, cut off, serves no stale reads and loses no acknowledged write |
 | `make bench-pod` | lab | 10 min | reads from a pod with a Flaminio volume against the raw disk |
 | `make bench-reads` | lab | 15 min per run | `VOL` (vol1) against raw by the [performance plan](performance-plan.md)'s rules: raw reads where the volume's data is on the disk, found by tracing a read of it (bpftrace); ends with fio's check of every block. `MODE=zero-copy\|verify`, `QUEUES`, `POLL_US`, `NUMJOBS` |
-| `make chaos` | lab | 20–30 min | random faults under a verified write load; each round ends with a crashed target and a verified failover |
+| `make chaos` | lab | not run yet in this form; refused on the lab VMs (#83) | [random faults](#phase-1-benchmark-and-chaos-run-step-8) under a verified write load, each round ending with a crashed target and a verified failover; then the histories of four blocks are checked for lost writes and stale reads (#49) |
 | `make drain-test` | lab | 15–25 min | a node drained under a verified write load; the destination then serves every byte alone; the drained node keeps no copy (this last check has not run yet) (needs `make data-node-up`) |
 | `make domain-drain-test` | lab | not run yet | drains keep a `zone`/`strict` volume's zones or fail with the reason; `bestEffort` falls back (needs `make data-node-up` and no volume) |
 | `make drain-unattached` | lab | not run yet | drains move volumes that no client holds, through a crash of the maintenance node; ends with `drain-test` (needs `make data-node-up` and no volume) |

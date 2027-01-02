@@ -37,6 +37,7 @@ What the targets check:
   admitted maximum future-move views under the normal 4 MiB receive limit. `clock-interop`
   replays signed process-handoff fixtures through real mTLS metadata CAS/crypto and the Rust
   control/engine path with injected clocks and completion sinks; it does not qualify hardware.
+  `history-lies` runs the chaos run's client on a device that lies, and its checker must name each lie (#49).
   `initialization-interop` checks actual Go-signed initialization tickets and purpose-2
   process handoffs against the Rust verifier using a temporary manifest removed on exit.
 - **`sim`:** the replication-protocol simulator, 20 000 random runs, then every injected bug
@@ -130,7 +131,8 @@ when it is not the default one (on centaur, `~/.ssh/id_rsa_mac`):
 | `make rebuild-test` | [#45](lab.md#node-states-and-the-automatic-rebuild-45): the replicas of a failed node are replaced under verified writes; not run yet, and refused on the lab VMs (#83) |
 | `make gray-failure-check` | [#47](lab.md#slow-replicas-gray-failure-47): with the link of a replica's node slow, the reads go to the other replica and come back once; not run yet, and refused on the lab VMs (#83) |
 | `scripts/checks/pvc-loop.sh` | follow-ups §8: 100 PVC create/use/delete cycles, fails unless the stores end where they started |
-| `make node-fault`, `make partition-test`, `make chaos` | fault injection |
+| `make node-fault`, `make partition-test` | fault injection |
+| `make chaos` | [#49](lab.md#phase-1-benchmark-and-chaos-run-step-8): random faults under a verified write load, each round ending with a crashed target and a verified failover; then the histories of four blocks are checked for lost writes and stale reads; not run yet in this form, and refused on the lab VMs (#83) |
 | `scripts/lab.sh csi test` | the CSI driver on the lab's Kubernetes |
 
 Every check but `status` takes the lab over (it restarts nodes, attaches and moves volumes). Run

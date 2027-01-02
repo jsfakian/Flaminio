@@ -569,9 +569,8 @@ replica in the ISR.
    change.
 4. **Left: the report on request** (S13). The target has the figures; they leave the node with #71's telemetry socket, in
    its schema 2. Until then there is the log only. The lab check is then to read it too.
-5. **`make chaos` can leave its fault behind.** Its trap heals the replica's node, but nothing does if the run is killed or
-   the workstation loses the VM: a slow link or a cut stays until somebody ends it. `chaos.sh slow on DELAY SECONDS`
-   has a timer on the node; `make chaos` does not use it yet, and `partition.sh` has none.
+5. **Done (#49, not yet run in the lab: §25): what `make chaos` leaves behind.** Its delay ends by a timer on the node. A run that is killed leaves a ledger, from which
+   `make chaos-heal` undoes the rest. A cut still has no timer (`partition.sh`): it stays until that command.
 6. **Open in #47:**
    - writes: a node that stays slow leaves the ISR, if enough replicas stay. A new safety rule, with its simulator
      check and injected bug. It must not inherit the judgement of a target whose own link is slow, which blames its peers;
@@ -622,3 +621,19 @@ A StorageClass limits the requests and bytes per second of its volumes ([lab gui
 6. **Open in #75:** changing a volume's limits, and overrides by a claim, which need ceilings for tenants; fair scheduling of rebuild, scrub
    and backup against client I/O, with bounded queues, memory reservations and priority for fencing and lease traffic; benchmarks of
    competing volumes; performance gates on fixed hardware; comparisons across RF, encryption (#50), raw devices and peer systems, with #84.
+
+## 25. Chaos test suite
+
+`make chaos` records what a client on the target wrote and read, and checks after the faults and crashes whether some order of its requests
+explains each answer ([lab guide](lab.md#phase-1-benchmark-and-chaos-run-step-8), [spec](issues/49/spec.md)).
+
+**Steps:**
+1. **Done (docs/issues/49): step 3 of #49 for the faults of `make chaos`.** The client, the checker, the run and its healing. CI proves on a lying device that each
+   kind of lie is named. The run itself has been tested against faked VMs only.
+2. **Left: the lab run.** It needs data nodes whose clocks are admitted (#83), and no lab host that it reaches has one. *Done when* `make chaos` passes with 4
+   rounds, and the writes in flight at each kill, the duration and fio's figures are recorded.
+3. **The run on the two physical servers.** The only way to a result soon. It cuts the overlay of shared servers and kills their data plane, beside what else
+   runs there: each fault then needs the guards of `phys_guarded`, and the change a security review of its own. Each run needs the owner's word.
+4. **Open in #49:** disk faults (`dm-flakey`, `dm-dust`, `dm-delay`, hot-unplug); packet loss, the loss of a zone, an API server that is down; crash replay with
+   `dm-log-writes`; upgrades under I/O; a scheduled run; and for each kind of fault a check that fails on a build with an injected bug. #56 uses the client and the
+   checker for a node that loses its power.

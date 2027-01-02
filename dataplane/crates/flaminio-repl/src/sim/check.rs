@@ -605,48 +605,95 @@ pub const MAX_OPS: usize = 128;
 /// Checks one block's history, starting from value 0. Returns an explanation on failure.
 pub fn check_register(ops: &[COp]) -> Result<(), String> {
     assert!(ops.len() <= MAX_OPS, "too many operations for one block");
-    let mut ops = ops.to_vec();
-    ops.sort_by_key(|o| (o.invoke, o.ret));
-    let all: u128 = if ops.len() == 128 {
-        u128::MAX
-    } else {
-        (1u128 << ops.len()) - 1
+    let unplaced = match search_register(ops, 0, usize::MAX) {
+        Search::Linearizable => return Ok(()),
+        Search::Violation { unplaced } => unplaced,
+        Search::Undecided => return Err("the search was given up".into()),
     };
-    let mut seen = HashSet::new();
-    let mut deepest = 0u128;
-    if search(&ops, 0, 0, all, &mut seen, &mut deepest) {
-        return Ok(());
-    }
     // Explain from the longest prefix found: the first operation that could not be placed.
-    let stuck: Vec<String> = (0..ops.len())
-        .filter(|i| deepest & (1 << i) == 0)
+    let stuck: Vec<String> = unplaced
+        .iter()
         .take(6)
-        .map(|i| format!("{:?}", ops[i]))
+        .map(|&i| format!("{:?}", ops[i]))
         .collect();
     Err(format!(
         "not linearizable; placed {} of {} operations; next unplaced: {}",
-        deepest.count_ones(),
+        ops.len() - unplaced.len(),
         ops.len(),
         stuck.join(", ")
     ))
 }
 
-fn search(
-    ops: &[COp],
-    done: u128,
-    value: Value,
-    all: u128,
-    seen: &mut HashSet<(u128, Value)>,
-    deepest: &mut u128,
-) -> bool {
+/// What a bounded search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Search {
+    Linearizable,
+    /// No order fits. `unplaced` indexes the operations that the longest order found left out, by
+    /// invocation.
+    Violation {
+        unplaced: Vec<usize>,
+    },
+    /// More than [`MAX_OPS`] operations, or more than `max_states` states to visit.
+    Undecided,
+}
+
+/// Searches an order of one block's operations, starting from value `initial`.
+pub fn search_register(ops: &[COp], initial: Value, max_states: usize) -> Search {
+    search_within(ops, initial, &mut { max_states })
+}
+
+/// As [`search_register`], with the states left for this search and later ones, less those visited.
+pub(super) fn search_within(ops: &[COp], initial: Value, states: &mut usize) -> Search {
+    if ops.len() > MAX_OPS {
+        return Search::Undecided;
+    }
+    let mut order: Vec<usize> = (0..ops.len()).collect();
+    order.sort_by_key(|&i| (ops[i].invoke, ops[i].ret));
+    let sorted: Vec<COp> = order.iter().map(|&i| ops[i]).collect();
+    let all: u128 = if ops.len() == 128 {
+        u128::MAX
+    } else {
+        (1u128 << ops.len()) - 1
+    };
+    let mut memo = Memo {
+        seen: HashSet::new(),
+        max_states: *states,
+        deepest: 0,
+    };
+    let found = search(&sorted, 0, initial, all, &mut memo);
+    *states -= memo.seen.len();
+    match found {
+        Some(true) => Search::Linearizable,
+        Some(false) => Search::Violation {
+            unplaced: (0..order.len())
+                .filter(|i| memo.deepest & (1 << i) == 0)
+                .map(|i| order[i])
+                .collect(),
+        },
+        None => Search::Undecided,
+    }
+}
+
+struct Memo {
+    seen: HashSet<(u128, Value)>,
+    max_states: usize,
+    deepest: u128,
+}
+
+/// Whether the open operations can be ordered; `None` once the states are used up.
+fn search(ops: &[COp], done: u128, value: Value, all: u128, memo: &mut Memo) -> Option<bool> {
     if done == all {
-        return true;
+        return Some(true);
     }
-    if !seen.insert((done, value)) {
-        return false;
+    if memo.seen.contains(&(done, value)) {
+        return Some(false);
     }
-    if done.count_ones() > deepest.count_ones() {
-        *deepest = done;
+    if memo.seen.len() >= memo.max_states {
+        return None;
+    }
+    memo.seen.insert((done, value));
+    if done.count_ones() > memo.deepest.count_ones() {
+        memo.deepest = done;
     }
     // An operation can go next only if it was invoked before every other open operation
     // returned.
@@ -677,24 +724,20 @@ fn search(
             break;
         }
         let next = done | (1 << i);
-        match o.kind {
-            CKind::Read(v) if v == value => {
-                if search(ops, next, value, all, seen, deepest) {
-                    return true;
-                }
-            }
-            CKind::Read(_) => {}
-            CKind::Write(v) => {
-                if search(ops, next, v, all, seen, deepest) {
-                    return true;
-                }
-            }
+        let after = match o.kind {
+            CKind::Read(v) => (v == value).then_some(value),
+            CKind::Write(v) => Some(v),
+        };
+        if let Some(after) = after
+            && search(ops, next, after, all, memo)?
+        {
+            return Some(true);
         }
-        if o.optional && search(ops, next, value, all, seen, deepest) {
-            return true;
+        if o.optional && search(ops, next, value, all, memo)? {
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 #[cfg(test)]
@@ -794,6 +837,30 @@ mod tests {
                 .is_err()
         );
         assert!(check_register(&[opt(0, 4, 1), op(2, 4, W(2)), op(5, 6, R(2))]).is_ok());
+    }
+
+    #[test]
+    fn a_bounded_search_decides_or_says_that_it_did_not() {
+        let ops = [op(4, 5, R(7)), op(0, 1, R(7)), op(2, 3, W(9))];
+        // Indices are the caller's, whatever its order.
+        let unplaced = vec![0];
+        assert_eq!(
+            search_register(&ops, 7, usize::MAX),
+            Search::Violation { unplaced }
+        );
+        assert_eq!(search_register(&ops[1..], 7, 2), Search::Linearizable);
+        assert_eq!(search_register(&ops[1..], 7, 1), Search::Undecided);
+        assert_eq!(search_register(&ops, 7, 2), Search::Undecided);
+        assert_eq!(search_register(&[], 0, 0), Search::Linearizable);
+        let full = |n: usize| vec![op(0, 1, W(1)); n];
+        assert_eq!(
+            search_register(&full(MAX_OPS), 0, 1000),
+            Search::Linearizable
+        );
+        assert_eq!(
+            search_register(&full(MAX_OPS + 1), 0, 1000),
+            Search::Undecided
+        );
     }
 }
 

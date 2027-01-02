@@ -26,6 +26,7 @@ cat >"$t/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
     "is-active --quiet flaminio-node") [[ $(cat "$STATE/active") == active ]] ;;
+    "reset-failed flaminio-node") [[ $(cat "$STATE/active") == failed ]] && echo inactive >"$STATE/active" ;;
     *) echo "systemctl stub: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -151,6 +152,7 @@ done
 mkdir -p "$t/home/flaminio/dataplane/target/release"
 cat >"$t/bin/systemd-run" <<'STUB'
 #!/usr/bin/env bash
+[[ $(cat "$STATE/active") != failed ]] || { echo "Failed to start transient service unit: Unit flaminio-node.service was already loaded or has a fragment file." >&2; exit 1; }
 echo "$*" >"$STATE/started"
 echo active >"$STATE/active"
 STUB
@@ -159,12 +161,14 @@ printf '#!/usr/bin/env bash\necho serving replicas\n' >"$t/bin/journalctl"
 chmod +x "$t/bin"/* "$t/home/flaminio/dataplane/target/release/flaminio-io"
 up() { # RATE PERIOD
     fresh
-    echo inactive >"$s/active"
+    echo "${was:-inactive}" >"$s/active"
     HOME="$t/home" NODE=fl-a LISTEN=x META=x TRUST_DOMAIN=x DEVICE=/dev/x SCRUB_RATE_MIB=$1 SCRUB_PERIOD_HOURS=$2 guest node.sh up
 }
 up "" "" && want "up" 0 ""
 logged "up" started "^--quiet --unit=flaminio-node .* node --device /dev/x"
 logged "up" started scrub no
+was=failed up "" "" && want "up, after a crash" 0 ""
+logged "up, after a crash" started "^--quiet --unit=flaminio-node "
 for set in "1 1" "1024 87600" "64 off"; do
     up "${set% *}" "${set#* }" && want "up, the scrub '$set'" 0 ""
     logged "up, the scrub '$set'" started " --scrub-rate-mib ${set% *} --scrub-period-hours ${set#* }( |$)"

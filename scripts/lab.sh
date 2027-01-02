@@ -2559,101 +2559,9 @@ cmd_bench_pod() {
     [[ ${KEEP:-0} == 1 ]] || kubectl_lab delete namespace flaminio-bench --wait=false >/dev/null
 }
 
-# One fault on the replica node $1 (not the target), for about 15–25 s; prints what it was.
-chaos_fault() {
-    local other=$1 kind=$((RANDOM % 4))
-    case $kind in
-        0)
-            echo "restart of $other's node"
-            cmd_node down "$(vms_of "$other")" >/dev/null 2>&1
-            sleep 10
-            cmd_node up "$(vms_of "$other")" >/dev/null 2>&1
-            ;;
-        1)
-            echo "$other cut off the overlay for 15 s"
-            run_on_vm "$other" "$SCRIPTS/guest/partition.sh" on >/dev/null
-            sleep 15
-            run_on_vm "$other" "$SCRIPTS/guest/partition.sh" off >/dev/null
-            ;;
-        2)
-            echo "$VM_W's etcd member and metadata service down for 20 s"
-            cmd_meta down w >/dev/null 2>&1
-            cmd_etcd down w >/dev/null 2>&1
-            sleep 20
-            cmd_etcd up w >/dev/null 2>&1
-            cmd_meta up w >/dev/null 2>&1
-            ;;
-        3)
-            echo "100 ms on every packet to and from $other for 20 s"
-            run_on_vm "$other" "$SCRIPTS/guest/chaos.sh" slow on 100ms
-            sleep 20
-            run_on_vm "$other" "$SCRIPTS/guest/chaos.sh" slow off
-            ;;
-    esac
-}
-
-# Step 8: ROUNDS rounds (default 4). Each: a verified fio write load on the target while random
-# faults hit the rest (replica restarts, partitions, a metadata member down, slow links); the
-# load must complete with no errors. Then the target's node is killed (SIGKILL), the volume
-# fails over to the other replica, and fio verifies every byte there. The new target starts
-# the next round.
-cmd_chaos() {
-    valid_id "$VOL" || die "invalid volume id"
-    local rounds=${ROUNDS:-4} target=$VM_A other=$VM_B r load_pid rc start faults t0 summary=() dev
-    ensure_nodes
-    exec 3>&2 # as in cmd_partition
-    trap 'trap "" HUP INT TERM PIPE; set +e; exec 2>&3; warn "chaos run interrupted: healing"
-          for v in $(vms_of all); do
-            run_on_vm "$v" "$SCRIPTS/guest/partition.sh" off >/dev/null 2>&1
-            run_on_vm "$v" "$SCRIPTS/guest/chaos.sh" slow off >/dev/null 2>&1; done' EXIT
-    # Attached once: after each failover the new target is already serving, and another attach
-    # would depose it.
-    cmd_vol attach "${target#fl-}" >/dev/null
-    for r in $(seq 1 "$rounds"); do
-        log "round $r/$rounds: target $target, replica $other"
-        wait_isr_full
-        dev=$(node_device "$target" "$VOL")
-        write_load "$target" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/chaos-$VOL-$r" >"$LOCAL_STATE_DIR/chaos-load.log" 2>&1 3>&- &
-        load_pid=$!
-        faults=0
-        sleep 5
-        while kill -0 "$load_pid" 2>/dev/null; do
-            log "  fault: $(chaos_fault "$other")"
-            faults=$((faults + 1))
-            sleep 5
-        done
-        rc=0
-        wait "$load_pid" || rc=$?
-        ((rc == 0)) || { cat "$LOCAL_STATE_DIR/chaos-load.log"; die "round $r: the write load failed under faults"; }
-        log "  load: $(grep -o 'wrote .*' "$LOCAL_STATE_DIR/chaos-load.log")"
-        # A failover needs an in-sync copy elsewhere: a replica still resyncing has none.
-        t0=$SECONDS
-        wait_isr_full
-        log "  every ISR full $((SECONDS - t0)) s after the load"
-
-        log "  killing $target's node (SIGKILL); failing over to $other"
-        t0=$SECONDS
-        run_on_vm "$target" "$SCRIPTS/guest/chaos.sh" kill-node
-        cmd_vol attach "${other#fl-}" >/dev/null
-        start=$((SECONDS - t0))
-        dev=$(node_device "$other" "$VOL")
-        write_load "$other" "$dev" "${SEED:-7410}" "${SIZE:-4G}" "/tmp/chaos-$VOL-$r-verify" 1 \
-            >"$LOCAL_STATE_DIR/chaos-verify.log" 2>&1 ||
-            { cat "$LOCAL_STATE_DIR/chaos-verify.log"; die "round $r: verification on $other failed"; }
-        log "  attached on $other ${start} s after the kill; $(grep -o 'verified .*' "$LOCAL_STATE_DIR/chaos-verify.log")"
-        summary+=("round $r: $faults faults during the load, failover $target -> $other in ${start} s, every byte verified")
-        cmd_node up "$(vms_of "$target")" >/dev/null 2>&1
-        local tmp=$target
-        target=$other
-        other=$tmp
-    done
-    trap - EXIT
-    # Back to the usual layout, without deposing a target that is already there.
-    [[ $target == "$VM_A" ]] || cmd_vol attach a >/dev/null
-    wait_isr_full
-    printf '  %s\n' "${summary[@]}"
-    log "OK: $rounds rounds of faults under a verified write load, each ending in a crash and a verified failover"
-}
+# Step 8, and docs/issues/49: ROUNDS rounds of faults under two loads, each ending with the target killed and a failover;
+# then the client's block histories are checked.
+cmd_chaos() { "$SCRIPTS/checks/chaos.sh" "$@"; }
 
 # --- Reads against the raw disk, by the rules of docs/performance-plan.md ---
 
@@ -3635,7 +3543,9 @@ usage: scripts/lab.sh COMMAND [a|b|w|all|cluster]   (all: the data VMs a and b; 
   domain-drain-test  drains of $VM_B keep a zone/strict volume's zones, or fail; needs no other volume (docs/issues/18)
   rebuild-test  automatic rebuild: $VM_B stopped, then declared failed, under verified writes; each node alone then
                serves every byte; needs no other volume (docs/issues/45)
-  chaos        ROUNDS (4) of random faults under a verified write load, each ending with a crashed target
+  chaos        ROUNDS (4) of faults on VOL under verified writes, each ending with a crashed target; then the histories
+               of four of its blocks are checked: lost writes, stale reads (docs/issues/49). SEED: the faults'
+               sequence; SIZE (4G): the writes. To undo what a killed run left: make chaos-heal RUN_DIR=.lab/chaos/run-ID
   bench-writes writes against raw O_DSYNC from an empty state each run: NODE, RF, REPS, IDLE, ROUND, JOBS, QUEUES, NUMJOBS
   bench-reads  VOL against the raw disk where its data is: MODE=zero-copy|verify, NODE, REPS, RUNTIME, QUEUES, NUMJOBS
   bench-pod    reads from a pod with a Flaminio volume (NODE=fl-b, RUNTIME=30), against the raw disk
@@ -3691,7 +3601,7 @@ case "$cmd" in
     bench-pod) cmd_bench_pod ;;
     bench-reads) cmd_bench_reads ;;
     bench-writes) if ((${RETRIES:-0} > 0)); then cmd_bench_writes_retrying; else cmd_bench_writes; fi ;;
-    chaos) cmd_chaos ;;
+    chaos) cmd_chaos "$@" ;;
     agent) cmd_agent "$@" ;;
     data-node-up) cmd_data_node_up ;;
     drain-test) cmd_drain_test ;;

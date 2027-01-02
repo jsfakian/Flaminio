@@ -39,6 +39,7 @@ Fuzz targets: `dataplane/fuzz/` (regression inputs in `regressions/<target>/`).
 | `control/drain`, `control/failover` | Drain and failover controllers |
 | `control/rebuild` | Requests new replicas for those on failed nodes, and reports what is left; run by `meta/service` |
 | `control/relocate` | What the drain and the rebuild share: destinations, move requests, maintenance targets |
+| `pkg/blockhistory`, `control/cmd/flaminio-history` | The chaos run's client: writes and reads blocks, and records each answer for the checker (`flaminio-repl`, `sim/history.rs`) |
 | `pkg/pki`, `pkg/captoken` | Identities (SPIFFE URI SANs), capability tokens |
 | `api/proto` → `api/gen` | Protobuf contracts and generated Go code (`make proto`) |
 

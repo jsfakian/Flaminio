@@ -44,13 +44,13 @@ rm "${STATE:?}/dies"
 kill -KILL "$PPID"'
 stub tc 'echo "tc $*" >>"$STATE/guest-calls"
 case "$*" in
-    "qdisc del dev wg0 root")
-        [[ ! -e $STATE/stuck && $(<"$STATE/qdisc") != "qdisc noqueue "* ]] || { echo "Error: Cannot delete qdisc with handle of zero." >&2; exit 2; }
+    "qdisc del dev wg0 root handle 49:")
+        [[ ! -e $STATE/stuck && $(<"$STATE/qdisc") == "qdisc "*" 49: "* ]] || { echo "Error: Invalid handle." >&2; exit 2; }
         echo "qdisc noqueue 0: root refcnt 2" >"$STATE/qdisc" ;;
     "qdisc show dev wg0") [[ ! -e $STATE/no-show ]] || exit 1; cat "$STATE/qdisc" ;;
-    "qdisc add dev wg0 root netem delay "?*)
+    "qdisc add dev wg0 root handle 49: netem delay "?*)
         [[ $(<"$STATE/qdisc") == "qdisc noqueue "* ]] || { echo "Error: Exclusivity flag on, cannot modify." >&2; exit 2; }
-        echo "qdisc netem 8001: root refcnt 2 limit 1000 delay ${*##* }" >"$STATE/qdisc" ;;
+        echo "qdisc netem 49: root refcnt 2 limit 1000 delay ${*##* }" >"$STATE/qdisc" ;;
     *) exit 1 ;;
 esac'
 stub systemctl 'echo "systemctl $*" >>"$STATE/guest-calls"
@@ -322,7 +322,7 @@ meta() {
             [[ -e $CASE/chunks ]] || { echo "$c" >&2; return 1; }
             act "metactl $*" || return
             rm "${CASE:?}/chunks"
-            [[ ! -e $CASE/late-fault ]] || { rm "${CASE:?}/late-fault"; echo "qdisc netem 8001: root" >"$CASE/fl-a/qdisc"; }
+            [[ ! -e $CASE/late-fault ]] || { rm "${CASE:?}/late-fault"; echo "qdisc netem 49: root" >"$CASE/fl-a/qdisc"; }
             ;;
         *) act "metactl $*" && echo '{"volume":{"epoch":"7"}}' ;;
     esac
@@ -396,7 +396,7 @@ world() { (export CASE=$s BIN=$t/bin logs=$s; source "$t/world.sh"; tick "$1"); 
 
 stop="systemctl stop flaminio-chaos-unslow.timer flaminio-chaos-unslow.service;"
 stop+="systemctl reset-failed flaminio-chaos-unslow.timer flaminio-chaos-unslow.service;"
-del="tc qdisc del dev wg0 root;" add="tc qdisc add dev wg0 root netem delay 100ms;" show="tc qdisc show dev wg0;"
+del="tc qdisc del dev wg0 root handle 49:;" add="tc qdisc add dev wg0 root handle 49: netem delay 100ms;" show="tc qdisc show dev wg0;"
 # slow WANT-RC CALLS ARGS...: `chaos.sh slow ARGS` exits with that and calls just that, in that order.
 slow() {
     local want=$1 calls=$2 got=""
@@ -411,21 +411,21 @@ slow() {
 }
 link() { [[ $(<"$s/fl-b/qdisc") == "qdisc $1 "* ]] || fail "wg0 has: $(<"$s/fl-b/qdisc")"; }
 part_chaos() {
-    local word arm='systemd-run --quiet --unit=flaminio-chaos-unslow --on-active=N --timer-property=AccuracySec=1s bash -c tc qdisc del dev wg0 root 2>/dev/null || true;'
+    local word arm='systemd-run --quiet --unit=flaminio-chaos-unslow --on-active=N --timer-property=AccuracySec=1s bash -c tc qdisc del dev wg0 root handle 49: 2>/dev/null || true;'
     for word in "" 0 00000 123456 -5 5s 1.5 "5 5" "5;id" 0x10 $'5\n5'; do
-        fresh link.fl-b="qdisc netem 8001: root" fl-b.timer=x
+        fresh link.fl-b="qdisc netem 49: root" fl-b.timer=x
         slow 2 "" on 100ms "$word"
         said "SECONDS must be 1 to 99999"
         link netem
     done
     for word in 50 1 99999 00050; do
-        fresh fl-b.timer=x fl-b.unit-failed link.fl-b="qdisc netem 8001: root"
+        fresh fl-b.timer=x fl-b.unit-failed link.fl-b="qdisc netem 49: root"
         slow 0 "$stop$del${arm/N/$((10#$word))}$add" on 100ms "$word"
         link netem
         [[ -s $s/fl-b/timer ]] || fail "no timer"
     done
     # A fault without its timer: none, and no earlier one either.
-    fresh fl-b.no-timer link.fl-b="qdisc netem 8001: root"
+    fresh fl-b.no-timer link.fl-b="qdisc netem 49: root"
     slow 1 "$stop$del${arm/N/50}" on 100ms 50
     said "no fault"
     link noqueue
@@ -434,24 +434,24 @@ part_chaos() {
     slow 0 "$stop$del$add" on 100ms
     link netem
     [[ ! -e $s/fl-b/timer ]] || fail "an earlier timer would end the fault"
-    fresh fl-b.timer=x link.fl-b="qdisc netem 8001: root"
+    fresh fl-b.timer=x link.fl-b="qdisc netem 49: root"
     slow 0 "$del$show$stop" off
     link noqueue
     [[ ! -e $s/fl-b/timer ]] || fail "the timer is left"
     fresh
     slow 0 "$del$show$stop" off
-    fresh link.fl-b="qdisc netem 8001: root"
+    fresh link.fl-b="qdisc netem 49: root"
     slow 0 "$del$show$stop"
     link noqueue
     # A fault that is not shown to be over keeps its timer.
     for word in stuck no-show qdisc=; do
-        fresh fl-b.timer=x link.fl-b="qdisc netem 8001: root" "fl-b.$word"
+        fresh fl-b.timer=x link.fl-b="qdisc netem 49: root" "fl-b.$word"
         [[ $word != qdisc= ]] || touch "$s/fl-b/stuck"
         slow 1 "$del$show" off
         said "the fault is not shown to be over"
         [[ -e $s/fl-b/timer ]] || fail "($word) it stopped the timer"
     done
-    fresh fl-b.timer=x link.fl-b="qdisc netem 8001: root" fl-b.dies
+    fresh fl-b.timer=x link.fl-b="qdisc netem 49: root" fl-b.dies
     slow 137 "$del" off
     link noqueue
     [[ -e $s/fl-b/timer ]] || fail "it stopped the timer first"
