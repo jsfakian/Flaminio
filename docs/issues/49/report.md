@@ -689,6 +689,12 @@ Reviewer: conformance-checker. S1 to S19 pass. FAIL for the records only:
 
 Reviewer: conformance-checker. **PASS:** S1 to S19, the lab run pending.
 
+### CI round 1 — c279048a
+
+`make lint` failed in `chaos-history-test.sh`, "TERM as fio starts": exit 2, not 1. bash 5.2 (CI's; 5.1 here) cannot read the handler of a signal that comes while it reads a `$(…)`,
+and ends with a syntax error. Reproduced in a container with the same two traps: 11 of 3,000 signals. The undoing ran each time, from the EXIT trap; only the status was wrong. That
+trap now sets it.
+
 ### What is owed
 
 **`make chaos` has not run in the lab in this form.** The harness (S9 to S15) is tested against faked VMs only. The run needs data nodes whose clocks are admitted (#83), and no lab

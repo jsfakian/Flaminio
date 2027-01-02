@@ -561,7 +561,8 @@ mkdir -p "$LOCAL_STATE_DIR/chaos"
 mkdir -m 0700 "$dir"
 ledger_new "$dir" "$nonce"
 trap interrupted HUP INT TERM PIPE
-trap restore EXIT
+# With its status: bash 5.2 fails to read the handler of a signal that comes while it reads a $(…), and ends with 2.
+trap 'restore; exit 1' EXIT
 echo "$SEED" >"$dir/seed"
 echo "run $h: $rounds rounds, seed $SEED, volume $VOL, SIZE=$size; the checked blocks: $blocks" >"$dir/report"
 log "$rounds rounds on $VOL with the seed $SEED; the checked blocks: $blocks (kept in $dir)"
