@@ -178,6 +178,8 @@ still being collected needs another name, and a run whose `seal` fails is undeci
 - **`inject` does not wait:** the run sleeps `${hold[$fault]}` seconds between `inject` and `heal`. `heal_all` makes one pass: its caller repeats it 15 s later if something is left.
   `ledger_new`, `heal_all`, `seed_set` and `next_fault` set variables, so they are never called in a `$(…)`.
 - **An exit status alone confirms nothing:** with a full disk in the VM, `run_on_vm` runs an empty script, which succeeds. Each step is followed by a question whose answer must match.
+- **Each call to a VM has a limit** of time (60 s; `patience=N act …` for more) and of 64 KiB, after which it is ended and counts as not confirmed. A failed start or stop of a node shows its exit
+  code and the command for its log, never the log (S14). A node always starts with `node_env`'s defaults, its directories too.
 - **The ledger's end:** a torn last line is passed over if it is the beginning of a valid one, as its action had not begun; a whole `intend` without its newline is open; a `healed`
   without one closes nothing. Any other bad line refuses the ledger. It takes no `intend` after line 9,000.
 - **`make chaos-heal` beside a run that still goes on** would heal that run's faults and end its clients: the docs say so.
