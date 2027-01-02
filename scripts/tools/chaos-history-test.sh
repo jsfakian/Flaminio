@@ -880,7 +880,8 @@ part_fio() {
     broken "fio is killed" "fio on fl-a (load) failed" "do=partition.sh off|for f in \$CASE/unit.fl-a.flaminio-fio-*; do echo failed >\$f; done"
     broken "fio without a fault" "fio ended before the first fault" "faults=0"
     called "partition.sh on"
-    broken "fio of which nobody knows whether it has ended" "fio ended before the first fault" "lost=rc flaminio-fio"
+    broken "fio that fails under the first fault" "fio on fl-a (load) failed" "faults=0" fio-fails.fl-a
+    broken "fio of which nobody knows whether it has ended" "fio is not shown to run during its first fault" "lost=rc flaminio-fio"
     what="a verification that writes nothing"
     fresh "do=^fl-b poll flaminio-fio|echo '  wrote 0 MiB, verified 16 MiB, errors 0; p99 write 0 ns, read 3 ns' >\$CASE/fio-says"
     chaos
@@ -1097,7 +1098,7 @@ part_hang() {
 
 # A VM that answers the start of a unit with errors, more than any run needs. The connection then stays open.
 flood() { # UNIT
-    fresh "${@:2}" "then=start flaminio-$1|head -c 20000000 /dev/zero | tr '\\0' x >&2; wc -c <\$(ls \$TMPDIR/tmp.*/${1/history/client}) >>\$CASE/sizes; while [[ -e \$CASE ]]; do command sleep 0.2; done"
+    fresh "${@:2}" "then=start flaminio-$1|head -c 20000000 /dev/zero | tr '\\0' x >&2; cat \$TMPDIR/tmp.*/${1/history/client}* | wc -c >>\$CASE/sizes; while [[ -e \$CASE ]]; do command sleep 0.2; done"
     # Should the run not bound it: this test's own.
     (ulimit -f 40000; chaos; echo "$rc" >"$s/rc")
     rc=$(<"$s/rc")

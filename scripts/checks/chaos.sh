@@ -380,7 +380,12 @@ one_fault() {
     log "  fault: $fault on $vm, for ${hold[$fault]} s"
     inject "$fault" "$vm" "$target" || fail "round $round: $fault on $vm is not confirmed in effect"
     # A short job ends on its VM long before the process here that waits for it sees that.
-    ((done_here > 0)) || says '^none$' exit_code "$target" "$fio-$round" || fail "round $round: $too_short"
+    ((done_here > 0)) || says '^none$' exit_code "$target" "$fio-$round" || {
+        [[ $answer =~ ^rc=[0-9]+$ ]] || fail "round $round: fio is not shown to run during its first fault"
+        # It may have failed under the fault: that is no matter of SIZE.
+        end_fio "$target" load
+        fail "round $round: $too_short"
+    }
     mark "$fault" "$vm" injected
     sleep "${hold[$fault]}"
     heal "$fault" "$vm" "$target" || fail "round $round: $fault on $vm is not confirmed healed"
