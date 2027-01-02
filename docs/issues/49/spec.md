@@ -1,5 +1,6 @@
 # Issue #49: Chaos test suite — specification
 
+Approved 2026-11-13. Implemented 2027-01-02; the lab run is owed.
 Step 3 of the issue, for the faults `make chaos` injects today ([intent](intent.md)). Settled
 choices: decisions.md, after the review. How: design.md, after approval.
 

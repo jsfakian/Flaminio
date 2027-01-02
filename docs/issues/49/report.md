@@ -653,3 +653,11 @@ Reviewer: code-reviewer, about 40 mutations. Round 1's fixes hold. No way to an 
 - **G2-1, Low:** a fio that ended before the first fault was not noticed, as its local waiter outlives it by up to 10 s.
 - **G2-2, Low:** three guards had no test: the pairing of a fault with its healing, the restore's wait, and its end of fio's waiter.
 - **Nits:** G2-3, the build changed the run's directory; G2-4, the lab guide left out three refusals; G2-5, the test could signal a reused process id.
+
+**Resolution:** all fixed in 904495c0, but G2-4 in bb8ea43e.
+
+### Security round 3 — the fixes, 7658588f..904495c0
+
+Reviewer: security-reviewer. Both fixed, tried against a VM that floods, drips, closes or never ends either stream. Clear, with one Nit, left as it is:
+
+- **GS3-1, Nit:** the terminal's hint can be empty when a client gets no answers while its start still runs, as `head` has not written yet. The run fails all the same.

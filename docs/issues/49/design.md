@@ -1,6 +1,7 @@
 # Issue #49: Check real block histories under existing chaos faults — design
 
-Approved 2026-11-13; not implemented. [Spec](spec.md), [intent](intent.md).
+Approved 2026-11-13. Implemented 2027-01-02; the lab run is owed. [Spec](spec.md), [intent](intent.md). [Decisions](decisions.md), whose "Settled before
+implementation" wins over this text; [units](units.md).
 Only step3/existing faults and reliable harness evidence: **#49 stays open** for new disk/
 cluster faults, dm-log-writes, live upgrades and scheduling/lab locking. No runtime storage
 behavior changes or mutated build is deployed by this slice. Exact v1 bytes: [contracts](contracts.md).
