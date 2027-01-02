@@ -685,6 +685,10 @@ Reviewer: conformance-checker. S1 to S19 pass. FAIL for the records only:
 
 **Resolution:** all fixed in the commit of this entry.
 
+### Conformance round 2 — db4988d5..964de57f
+
+Reviewer: conformance-checker. **PASS:** S1 to S19, the lab run pending.
+
 ### What is owed
 
 **`make chaos` has not run in the lab in this form.** The harness (S9 to S15) is tested against faked VMs only. The run needs data nodes whose clocks are admitted (#83), and no lab
