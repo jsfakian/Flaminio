@@ -26,7 +26,8 @@ end_tree() {
 ended_here() {
     local p
     trap '' HUP INT TERM PIPE
-    for p in ${pids[@]+"${pids[@]}"}; do end_tree "$p"; done
+    # Not `pids`: the number of a part that has ended may be another process's.
+    for p in $(jobs -pr); do end_tree "$p"; done
     # A client of the real run that a failure left.
     for p in "$t"/*/real/pid; do [[ ! -e $p ]] || kill -KILL "$(<"$p")"; done
     rm -rf "${t:?}"
@@ -109,9 +110,10 @@ PY
 #   lost       not done, and ssh fails      late      done, but ssh fails       fail     exits 1, not done, and shows TEXT
 #   hollow     exits 0, but nothing is done or said (a full disk in the VM)     say      the same, and it says TEXT
 #   hang       it never ends                do, then  shell code TEXT, before or after the call
+#   later      the connection hangs, and the call is done 8 s later, whatever became of it here
 #   once       a knob's name: that one goes after its first call
 #   signal     the signals TEXT come during the first such call     unread    the terminal is closed then: its reader ends
-# And: faults (in each round, before fio ends; 1), ledger (it is written by the real tool), no-sync (python3's fsync fails), hurry (time runs ten times as fast), stalled (the client gets no answers).
+# And: flooding (time stands still from fio's start until `sizes` is there), foreign ("VARIABLE PID": once fio runs, the waiter in VARIABLE is gone, and its number is another process's), faults (in each round, before fio ends; 1), ledger (it is written by the real tool), no-sync (python3's fsync fails), hurry (time runs ten times as fast), stalled (the client gets no answers).
 cat >>"$t/repo/scripts/lib.sh" <<'FAKES'
 # The first to source this is the script under test; `lab.sh node up` is another.
 [[ -e $CASE/pid ]] || echo $$ >"$CASE/pid"
@@ -125,9 +127,15 @@ matches() {
     [[ ! -e $CASE/once || $(<"$CASE/once") != "$1" ]] || rm "${CASE:?}/$1"
 }
 call() { # WORDS: the whole call
-    local rc=0 text="" sig
+    local rc=0 text="" sig later=""
     # How often it polls is no matter.
     [[ $1 == *" poll "* ]] || echo "$1" >>"$CASE/calls"
+    [[ -z ${SSH_IDENTITY:-} || -e $SSH_IDENTITY ]] || echo "no $SSH_IDENTITY in $PWD" >>"$CASE/unknown"
+    if matches later "$1"; then
+        rm "${CASE:?}/later"
+        echo "$(($(paste -sd+ "$CASE/slept") + 8)) $1" >"$CASE/due"
+        later=1
+    fi
     if matches unread "$1"; then
         kill -KILL "$(<"$CASE/reader")"
         rm "${CASE:?}/unread"
@@ -136,6 +144,7 @@ call() { # WORDS: the whole call
         rm "${CASE:?}/signal"
         for sig in $text; do kill "-$sig" "$(<"$CASE/pid")"; done
     fi
+    while [[ -n $later && -e $CASE ]]; do command sleep 0.1; done
     if matches hang "$1"; then
         # Not the process that was started, but a child of it, as ssh is.
         (echo $BASHPID >>"$CASE/hung"; while [[ -e $CASE ]]; do command sleep 1; done)
@@ -215,7 +224,7 @@ effect() {
         "history.sh unit-state "*) settle "$vm" "$unit"; cat "$CASE/unit.$vm.$unit" 2>/dev/null || echo inactive ;;
         "history.sh unit-kill "*)
             [[ $(cat "$CASE/unit.$vm.$unit" 2>/dev/null) == active ]] || return 0
-            [[ $unit != *-history-* || ! -e $CASE/real ]] || kill -KILL "$(<"$CASE/real/pid")" 2>/dev/null || true
+            [[ $unit != *-history-* || ! -e $CASE/real/pid ]] || kill -KILL "$(<"$CASE/real/pid")" 2>/dev/null || true
             [[ $unit != *-history-* ]] || rm -f "${CASE:?}/open.$vm"
             echo failed >"$CASE/unit.$vm.$unit" ;;
         "install") cmp -s - "$CASE/lab/bin/flaminio-history" ;;
@@ -245,6 +254,8 @@ effect() {
 }
 start() { # VM "UNIT ENV"
     local unit=${2%% *} env=" ${2#* } " word dev=""
+    # The process that waits for this unit.
+    echo "$BASHPID" >>"$CASE/waiters"
     [[ $unit != *-fio-* ]] || echo "$env" >"$CASE/fio.$1"
     echo active >"$CASE/unit.$1.$unit"
     for word in $env; do [[ $word != DEV=* ]] || dev=${word#DEV=}; done
@@ -261,6 +272,8 @@ start() { # VM "UNIT ENV"
         echo $! >"$CASE/real/pid"
         rc=0
         wait $! || rc=$?
+        # Its number may soon be another process's.
+        rm -f "${CASE:?}/real/pid"
         # A SIGKILL ends the whole unit.
         ((rc == 137)) || { rm -f "$CASE/open.$1"; echo "$rc" >"$CASE/rc.$1.$unit"; echo inactive >"$CASE/unit.$1.$unit"; }
     ) </dev/null >/dev/null 2>&1 3>&- &
@@ -291,17 +304,36 @@ run_on_vm() { call "$1 ${2##*/}${3:+ ${*:3}}"; }
 sleep() {
     # The test is over.
     [[ -e $CASE ]] || kill -KILL "$BASHPID"
-    if [[ ${FUNCNAME[1]} == run_detached ]]; then command sleep 0.08; return; fi
+    if [[ ${FUNCNAME[1]} == run_detached ]]; then
+        command sleep 0.08
+        # As its first look comes 10 s after the start: with faults=0, fio has long ended by then.
+        while [[ -e $CASE/faults && $(<"$CASE/faults") == 0 ]] && ! grep -qE '^confirmed (restart|partition|witness|delay)' "$CASE"/lab/chaos/run-*/heal-ledger; do command sleep 0.05; done
+        return
+    fi
+    if [[ -e $CASE/foreign && -n ${load_pid:-} ]] && ((BASH_SUBSHELL == 0)); then
+        set -- "$1" $(<"$CASE/foreign")
+        rm "${CASE:?}/foreign"
+        end_tree "${!2}"
+        printf -v "$2" %s "$3"
+        return
+    fi
+    # The unit runs already, but the time of this case stands still until the errors are there.
+    while [[ -e $CASE/flooding && -n ${load_pid:-} && ! -s $CASE/sizes ]]; do command sleep 0.01; done
     # A watch on a call, in a shell of its own.
     if ((BASH_SUBSHELL > 0 && ${1%.*} >= 20)); then command sleep "$1"; return; fi
     echo "$1" >>"$CASE/slept"
     SECONDS=$((SECONDS + $1))
+    if [[ -e $CASE/due ]] && (($(paste -sd+ "$CASE/slept") >= $(cut -d ' ' -f 1 "$CASE/due"))); then
+        set -- "$1" "$(cut -d ' ' -f 2- "$CASE/due")"
+        rm "${CASE:?}/due"
+        effect "$2"
+    fi
     [[ ! -e $CASE/hurry ]] || SECONDS=$((SECONDS + 9 * $1))
     if [[ -e $CASE/real ]]; then command sleep 0.15; else command sleep 0.01; fi
     # It sees that fio has ended before it goes on to another fault.
     [[ $1 != 5 || -z ${load_pid:-} ]] || { settle fl-a "$fio-$round"; settle fl-b "$fio-$round"; }
     if [[ $1 == 5 && -n ${load_pid:-} ]] && ! grep -qx active "$CASE"/unit.*."$fio-$round"; then
-        while kill -0 "$load_pid" 2>/dev/null; do command sleep 0.01; done
+        while [[ ! -e $CASE/faults || $(<"$CASE/faults") != 0 ]] && kill -0 "$load_pid" 2>/dev/null; do command sleep 0.01; done
     fi
 }
 python3() {
@@ -372,6 +404,43 @@ trap "rm -r $work" EXIT
 check
 echo "PASSED $operations $faults" >&2'
 } >"$t/repo/scripts/checks/only-check.sh"
+# The same functions, on processes of its own: in the script, in its traps and in a subshell. $1: one that is not.
+{
+    sed '/^# --- The run ---$/,$d' "$scripts/checks/chaos.sh"
+    cat <<'ENDS'
+foreign=$1 mine=""
+bad() {
+    echo "$*" >&2
+    trap - EXIT
+    # It may be stopped, and would stay.
+    [[ -z $mine ]] || kill -KILL "$mine" $(cat "$CASE/child" 2>/dev/null)
+    exit 1
+}
+# A child with a child.
+begin() { (command sleep 300 & echo $! >"$CASE/child"; wait) & mine=$!; until [[ -s $CASE/child ]]; do command sleep 0.01; done; }
+ends() {
+    local child
+    ! runs_here "$foreign" || bad "$1: another process is taken for a child"
+    end_tree "$foreign"
+    begin
+    runs_here "$mine" || bad "$1: the child does not count"
+    child=$(<"$CASE/child")
+    kill -STOP "$mine"
+    runs_here "$mine" || bad "$1: a stopped child does not count"
+    end_tree "$mine"
+    ! runs_here "$mine" || bad "$1: the child still runs"
+    for ((i = 0; i < 500; i++)); do kill -0 "$child" 2>/dev/null || break; command sleep 0.01; done
+    ((i < 500)) || bad "$1: what the child started still runs"
+    rm "$CASE/child"
+}
+ends "the script"
+(ends "a subshell") || exit 1
+[[ $(for_at_most 9 echo out; for_at_most 9 false || echo "$?") == $'out\n1' ]] || bad "a call's status is lost"
+trap 'ends "a trap of TERM"; printf "TERM "' TERM
+trap 'ends "the trap of EXIT"; printf "EXIT "' EXIT
+kill -TERM $$
+ENDS
+} >"$t/repo/scripts/checks/only-ends.sh"
 jq -n '{volume: {id: "vol1", chunkBytes: "268435456", sizeBytes: "17179869184", replicas: 2, minIsr: 1,
     chunks: [range(64) | {index: ., replicas: (if . % 2 == 0 then ["fl-a", "fl-b"] else ["fl-b", "fl-a"] end), isr: ["fl-b", "fl-a"]}]}}' >"$t/record"
 
@@ -419,8 +488,17 @@ said() { grep -qF -- "$1" "$s/err" || fail "did not say '$1': $(tail -4 "$s/err"
 unsaid() { ! grep -qF -- "$1" "$s/err" || fail "said '$1'"; }
 called() { grep -qE -- "$1" "$s/calls" || fail "did not call '$1'"; }
 uncalled() { ! grep -qE -- "$1" "$s/calls" || fail "called $(grep -m1 -E -- "$1" "$s/calls")"; }
-# In every case: no call without a fake, no escape sequence of a VM, and no secret or journal excerpt in what is kept.
+# gone PID: soon, as whoever has to reap it may be slow.
+gone() {
+    local i
+    for ((i = 0; i < 100; i++)); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.05; done
+    return 1
+}
+# In every case: no call without a fake, no escape sequence of a VM, no secret or journal excerpt in what is kept, and no
+# process that still waits for a unit.
 sane() {
+    local pid
+    [[ ! -e $s/waiters ]] || while read -r pid; do gone "$pid" || fail "a process here still waits for a unit"; done <"$s/waiters"
     [[ ! -e $s/unknown ]] || fail "$(head -2 "$s/unknown")"
     ! grep -q $'\e\[31m \|no\e' "$s/err" || fail "it shows an escape sequence of a VM"
     [[ -z $d ]] || ! grep -rqE 'SECRET-TOKEN|JOURNAL-MARK' "$d" || fail "it keeps a secret or a journal: $(grep -rlE 'SECRET-TOKEN|JOURNAL-MARK' "$d")"
@@ -544,6 +622,14 @@ fl-a history.sh collect chaos-H/3 134217701"
     grep -q "^segment 1 on fl-a: 100 operations, 3 without an answer; killed with 2 writes in flight; 0 errors of a live target$" "$d/report" || fail "$(<"$d/report")"
     ! ls "$s/lab/pki" 2>/dev/null || fail "it made identities"
 
+    what="paths relative to where it is called"
+    fresh
+    : >"$s/key"
+    cd "$s" || exit 1
+    chaos LOCAL_STATE_DIR=lab SSH_IDENTITY=key CARGO_TARGET_DIR=relative
+    ok
+    cd "$t" || exit 1
+
     what="the builds"
     [[ $(<"$s/builds") == "go GOOS=linux build -trimpath -o $s/lab/bin/flaminio-history ./control/cmd/flaminio-history
 go GOOS= build -trimpath -o $s/lab/bin/flaminio-history-here ./control/cmd/flaminio-history
@@ -596,6 +682,7 @@ part_real() {
     chaos
     ok
     cat "$s/real/said" 2>/dev/null
+    [[ ! -e $s/real/pid ]] || fail "the number of a client that has ended is kept, to be killed"
     [[ $(jq -r '.verdict, (.segments[] | "\(.node) \(.killed) \(.in_flight_at_kill > 0)")' "$d/verdict.json" | tr '\n' ';') == "pass;fl-a true true;fl-b false false;fl-a false false;" ]] ||
         fail "$(head -c 600 "$d/verdict.json")"
 }
@@ -791,8 +878,9 @@ part_fio() {
     broken "the verification fails" "fio on fl-b (verify) failed" fio-fails.fl-b
     broken "fio is not started" "fio is not shown to run on fl-a" hurry "lost=start flaminio-fio"
     broken "fio is killed" "fio on fl-a (load) failed" "do=partition.sh off|for f in \$CASE/unit.fl-a.flaminio-fio-*; do echo failed >\$f; done"
-    broken "fio that never ends" "fio on fl-a has not ended after 1804 s" "faults=99" hurry
     broken "fio without a fault" "fio ended before the first fault" "faults=0"
+    called "partition.sh on"
+    broken "fio of which nobody knows whether it has ended" "fio ended before the first fault" "lost=rc flaminio-fio"
     what="a verification that writes nothing"
     fresh "do=^fl-b poll flaminio-fio|echo '  wrote 0 MiB, verified 16 MiB, errors 0; p99 write 0 ns, read 3 ns' >\$CASE/fio-says"
     chaos
@@ -888,6 +976,8 @@ v["violation"] = {"kind": "lost_write", "block": 2097152, "operations": [op, dic
     judged "a violation of no kind" "no verdict" 'v["verdict"], code, v["violation"] = "violation", 1, {"kind": "\u001b[31m x", "block": 1, "operations": []}'
     # The logs are evidence, too.
     judged "a fault that is not logged" "not every fault and its kill are logged" 'open(where + "/faults.log", "w").write("")'
+    judged "a healing that is not logged" "not every fault and its kill are logged" 'p = where + "/faults.log"; l = open(p).readlines(); l.remove([x for x in l if "healed" in x][0]); open(p, "w").writelines(l)'
+    judged "a healing that is logged as a fault" "not every fault and its kill are logged" 'p = where + "/faults.log"; l = open(p).read(); open(p, "w").write(l.replace("healed", "injected", 1))'
     judged "a fio job that is not logged" "fio is not logged as verified on both nodes" 'open(where + "/fio.log", "w").write("")'
     judged "a log with another line" "faults.log cannot be read" 'open(where + "/faults.log", "a").write("x\n")'
     broken "an action that is still open" "the ledger shows something that is not healed" 'verdict=open(where + "/heal-ledger", "a").write("intend delay fl-b\n")'
@@ -933,6 +1023,9 @@ part_signals() {
     ended "TERM at the first attach" "signal=attach vol1|TERM"
     ended "INT as the client starts" "signal=start flaminio-history|INT"
     ended "TERM as fio starts" "signal=start flaminio-fio|TERM"
+    ended "TERM as fio starts, which its VM does 8 s later" "signal=start flaminio-fio|TERM" "later=start flaminio-fio"
+    [[ ! -e $s/due ]] || fail "the undoing was over before fio started"
+    called "unit-kill flaminio-fio"
 }
 part_signals2() {
     ended "INT in a fault" "signal=partition.sh on|INT"
@@ -1002,8 +1095,54 @@ part_hang() {
     refused "a VM that never answers" "fl-b cannot be reached: this run changed nothing"
 }
 
+# A VM that answers the start of a unit with errors, more than any run needs. The connection then stays open.
+flood() { # UNIT
+    fresh "${@:2}" "then=start flaminio-$1|head -c 20000000 /dev/zero | tr '\\0' x >&2; wc -c <\$(ls \$TMPDIR/tmp.*/${1/history/client}) >>\$CASE/sizes; while [[ -e \$CASE ]]; do command sleep 0.2; done"
+    # Should the run not bound it: this test's own.
+    (ulimit -f 40000; chaos; echo "$rc" >"$s/rc")
+    rc=$(<"$s/rc")
+    found
+    [[ -s $s/sizes ]] || fail "the case: no errors were shown"
+    while read -r size; do ((size <= 65536)) || fail "$size bytes of the VM are in a file here"; done <"$s/sizes"
+}
+part_flood() {
+    local size
+    what="a client's start that shows errors without end"
+    flood history
+    ok
+    # Nor does fio itself end.
+    what="fio's start that shows errors without end"
+    flood fio hurry flooding "faults=99"
+    undone "fio on fl-a has not ended after 1804 s"
+    what="a warning of ssh before fio's result"
+    fresh "do=start flaminio-|echo \"Warning: Permanently added 'fl' (ED25519) to the list of known hosts.\" >&2"
+    chaos
+    ok
+    broken "a failure while a client's start goes on" "the kill of fl-a is not confirmed" "fail=kill-node" \
+        "then=start flaminio-history|while [[ -e \$CASE ]]; do command sleep 0.2; done"
+    broken "a client's start that never ends" "the client of segment 1 is not shown to run" hurry "hang=start flaminio-history"
+    broken "fio's start that never ends" "fio is not shown to run on fl-a" hurry "hang=start flaminio-fio"
+}
+# A process that waited here has ended, and another one, not of this run, has its number.
+part_foreign() {
+    local other
+    command sleep 600 &
+    other=$!
+    broken "the client's waiter is gone" "the client on fl-a ended by itself" "foreign=client_pid $other"
+    kill -0 "$other" 2>/dev/null || fail "another process was ended"
+    broken "fio's waiter is gone" "fio on fl-a (load) failed" "foreign=load_pid $other"
+    kill -0 "$other" 2>/dev/null || fail "another process was ended"
+
+    what="end_tree"
+    fresh
+    world bash "$t/repo/scripts/checks/only-ends.sh" "$other" >"$s/out" 2>"$s/err" </dev/null || fail "$(tail -n 3 "$s/err")"
+    kill -0 "$other" 2>/dev/null || fail "another process was ended"
+    [[ $(<"$s/out") == "TERM EXIT " ]] || fail "it ended early: $(<"$s/out") $(tail -n 3 "$s/err")"
+    kill "$other"
+}
+
 # At the same time, each with cases of its own. PARTS: only these.
-for part in ${PARTS:-real order two cap seed arguments unhealed refusals volume faults kill client collect fio device verdict verdict2 violation kept signals signals2 signals3 terminal hang}; do
+for part in ${PARTS:-real order two cap seed arguments unhealed refusals volume faults kill client collect fio device verdict verdict2 violation kept signals signals2 signals3 terminal hang flood foreign}; do
     (trap - EXIT HUP INT TERM; "part_$part"; exit "$failed") &
     pids+=($!)
 done

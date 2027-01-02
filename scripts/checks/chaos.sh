@@ -43,8 +43,13 @@ why="it was interrupted, or a command failed (above)"
 
 # --- Calls ---
 
-# end_tree PID: that child of this shell, and all that it started.
+# runs_here PID: that child of this shell still runs. Not `kill -0`: bash reaps a child as soon as it ends, and its number
+# may then be that of any other process.
+runs_here() { [[ $'\n'$(jobs -pr)$'\n' == *$'\n'"$1"$'\n'* ]]; }
+
+# end_tree PID: that child of this shell, if it still runs, and all that it started.
 end_tree() {
+    runs_here "$1" || return 0
     { end_call "$1"; wait "$1"; } 2>/dev/null || true
 }
 
@@ -56,7 +61,7 @@ for_at_most() {
     "$@" <&0 &
     pid=$!
     for ((i = 0; i < limit * 10; i++)); do
-        kill -0 "$pid" 2>/dev/null || {
+        runs_here "$pid" || {
             wait "$pid" || rc=$?
             # Named: in a trap, a bare return gives the status from before it.
             return "$rc"
@@ -151,13 +156,20 @@ refuse_unless_ready() {
 
 # The client for the VMs, the same for this machine, which seals, and the checker.
 build() {
+    local bin
     log "building flaminio-history and the checker"
     mkdir -p "$LOCAL_STATE_DIR/bin"
-    { cd "$REPO_ROOT" &&
-        GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$LOCAL_STATE_DIR/bin/flaminio-history" ./control/cmd/flaminio-history &&
-        env -u GOOS -u GOARCH go build -trimpath -o "$LOCAL_STATE_DIR/bin/flaminio-history-here" ./control/cmd/flaminio-history &&
-        cd dataplane && "${CARGO:-cargo}" build -q --release -p flaminio-repl --example check_history &&
-        checker=$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/examples/check_history && [[ -x $checker ]]; } ||
+    # In a shell of its own: the caller's LOCAL_STATE_DIR and SSH_IDENTITY may be relative to where this one is.
+    # CARGO_TARGET_DIR is cargo's, so relative to where cargo runs.
+    { bin=$(cd "$LOCAL_STATE_DIR/bin" && pwd) && checker=$(
+        {
+            cd "$REPO_ROOT" &&
+                GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$bin/flaminio-history" ./control/cmd/flaminio-history &&
+                env -u GOOS -u GOARCH go build -trimpath -o "$bin/flaminio-history-here" ./control/cmd/flaminio-history &&
+                cd dataplane && "${CARGO:-cargo}" build -q --release -p flaminio-repl --example check_history &&
+                cd "${CARGO_TARGET_DIR:-target}"
+        } >&2 && pwd
+    )/release/examples/check_history && [[ -x $checker ]]; } ||
         die "flaminio-history or its checker cannot be built (above): this run changed nothing"
 }
 
@@ -256,7 +268,7 @@ answers() {
 }
 
 client_runs() {
-    kill -0 "$client_pid" 2>/dev/null && return
+    runs_here "$client_pid" && return
     quote "$work/client"
     fail "round $round: the client on $where ended by itself"
 }
@@ -272,7 +284,8 @@ start_client() {
     serving "$where"
     uncollected=1
     env=$(guest_env "DEV=$dev" "SEGMENT=$segment" "RUN_NONCE=$nonce" "NODE=$where" "BLOCKS=$blocks" "MAX_BYTES=$most")
-    (DETACHED_UNIT=$unit ENV_VARS=$env run_detached "$where" "$SCRIPTS/guest/history.sh" run "$segdir" | head -c 65536) >"$work/client" 2>&1 &
+    # Its errors are bounded, too: they have what ssh shows of the VM's.
+    (DETACHED_UNIT=$unit ENV_VARS=$env run_detached "$where" "$SCRIPTS/guest/history.sh" run "$segdir" 2>&1 | head -c 65536) >"$work/client" &
     client_pid=$!
     { within 60 began "$where" "$unit" && ledger confirmed client "$where" "$unit"; } || fail "$where: the client of segment $segment is not shown to run"
     # The first operation on each block.
@@ -322,7 +335,7 @@ start_fio() {
     ledger intend fio "$1" "$fio-$round" || fail "the ledger cannot be written: no fio was started"
     serving "$1"
     env=$(guest_env "DEV=$dev" SEED=7410 "SIZE=$size" "OFFSET=$OFFSET" "LOG=/tmp/chaos-$h-$round" "VERIFY_ONLY=$2")
-    (DETACHED_UNIT=$fio-$round ENV_VARS=$env run_detached "$1" "$SCRIPTS/guest/write-load.sh" | head -c 65536) >"$work/fio" 2>"$work/fio.err" &
+    (DETACHED_UNIT=$fio-$round ENV_VARS=$env run_detached "$1" "$SCRIPTS/guest/write-load.sh" 2>&1 | head -c 65536) >"$work/fio" &
     load_pid=$!
     load_since=$SECONDS
     { within 60 began "$1" "$fio-$round" && ledger confirmed fio "$1" "$fio-$round"; } || fail "round $round: fio is not shown to run on $1"
@@ -331,7 +344,7 @@ start_fio() {
 # end_fio VM load|verify: it has ended, with no error, and verified every byte.
 end_fio() {
     local rc=0 line mib=$((bytes >> 20)) limit=$((1800 + (bytes >> 22)))
-    while kill -0 "$load_pid" 2>/dev/null; do
+    while runs_here "$load_pid"; do
         client_runs
         ((SECONDS - load_since < limit)) || fail "round $round: fio on $1 has not ended after $limit s"
         sleep 5
@@ -342,7 +355,6 @@ end_fio() {
     { [[ $rc == 0 && $line =~ ^\ \ (wrote\ ([0-9]{1,12})\ MiB,\ verified\ ([0-9]{1,12})\ MiB,\ errors\ 0\;\ p99\ write\ [0-9]+\ ns,\ read\ [0-9]+\ ns)$ ]] &&
         ((10#${BASH_REMATCH[3]} >= mib)) && { [[ $2 == verify ]] || ((10#${BASH_REMATCH[2]} >= mib)); }; } || {
         quote "$work/fio"
-        quote "$work/fio.err"
         fail "round $round: fio on $1 ($2) failed, or did not verify $size (exit $rc)"
     }
     echo "$round $1 $2 ${BASH_REMATCH[1]}" >>"$dir/fio.log" || fail "fio.log cannot be written"
@@ -358,12 +370,17 @@ mark() {
     echo "$round $1 $2 $3 $answer" >>"$dir/faults.log" || fail "faults.log cannot be written"
 }
 
+too_short="fio ended before the first fault: a larger SIZE is needed"
+
+# one_fault: after `done_here` others in this round.
 one_fault() {
     local vm=$other
     next_fault
     [[ $fault != witness ]] || vm=$VM_W
     log "  fault: $fault on $vm, for ${hold[$fault]} s"
     inject "$fault" "$vm" "$target" || fail "round $round: $fault on $vm is not confirmed in effect"
+    # A short job ends on its VM long before the process here that waits for it sees that.
+    ((done_here > 0)) || says '^none$' exit_code "$target" "$fio-$round" || fail "round $round: $too_short"
     mark "$fault" "$vm" injected
     sleep "${hold[$fault]}"
     heal "$fault" "$vm" "$target" || fail "round $round: $fault on $vm is not confirmed healed"
@@ -561,7 +578,7 @@ for ((round = 1; round <= rounds; round++)); do
     start_fio "$target" 0
     done_here=0
     sleep 5
-    while kill -0 "$load_pid" 2>/dev/null; do
+    while runs_here "$load_pid"; do
         client_runs
         if ((done_here == FAULTS)); then
             log "  $FAULTS faults in this round: fio goes on without more"
@@ -572,7 +589,7 @@ for ((round = 1; round <= rounds; round++)); do
         sleep 5
     done
     end_fio "$target" load
-    ((done_here > 0)) || fail "round $round: fio ended before the first fault: a larger SIZE is needed"
+    ((done_here > 0)) || fail "round $round: $too_short"
     wait_full
     client_runs
     within 30 answers "$healed_at" || fail "round $round: a stalled device: the client got no answer since the last fault was healed"
